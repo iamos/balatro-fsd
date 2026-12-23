@@ -1,0 +1,568 @@
+"""Atomic checkpointing, RNG state, weight hashes, and v8->v9 warm-start helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import random
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from balatro_fsd.training.encoder import ENTITY_DIM, GLOBAL_DIM, MAX_ENTITIES
+from balatro_fsd.training.token_encoder import (
+    ENTITY_SLOTS,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_OFFSETS_V8,
+    GROUP_MAX_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    encode_entity_tokens,
+    group_dims_for_version,
+    normalize_obs_version,
+)
+from balatro_fsd.training.token_model import (
+    POINTER_CARD_ENTITY_SLOTS,
+    POINTER_CARD_MAX_STEPS,
+    POINTER_CARD_STOP_INDEX,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    PRIV_DIM,
+    SUBSET_FEAT_DIM,
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+
+SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
+NUM_MACRO_ACTIONS = 36
+# Flattened group offsets in the native Rust token buffer (`[hand, jokers, consumables, shop, pack]`).
+GROUP_FLAT_OFFSETS: tuple[int, ...] = tuple(
+    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
+    for i in range(len(TOKEN_GROUPS) + 1)
+)
+GROUP_FLAT_DIM = GROUP_FLAT_OFFSETS[-1]
+
+
+def group_flat_offsets_for_version(version: str = "v7") -> tuple[int, ...]:
+    normalized = normalize_obs_version(version)
+    return GROUP_FLAT_OFFSETS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_OFFSETS
+
+
+def group_flat_dim_for_version(version: str = "v7") -> int:
+    normalized = normalize_obs_version(version)
+    return GROUP_FLAT_DIM_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_DIM
+
+
+def global_token_dim_for_version(version: str = "v7") -> int:
+    normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V9:
+        return GLOBAL_TOKEN_DIM_V9
+    if normalized == OBS_VERSION_V8:
+        return GLOBAL_TOKEN_DIM_V8
+    return GLOBAL_TOKEN_DIM
+
+# Canonical phase one-hot order (matches encoder.py / Rust encoder):
+# 0=blind_select, 1=selecting_hand, 2=round_eval, 3=shop, 4=pack_opening, 5=game_over.
+PHASE_NAMES: tuple[str, ...] = (
+    "blind_select",
+    "selecting_hand",
+    "round_eval",
+    "shop",
+    "pack_opening",
+    "game_over",
+)
+# Teacher-head routing used by both the MLP teacher and the token policy heads:
+# blind/round_eval -> blind_head, selecting_hand -> combat_head, shop -> shop_head,
+# pack_opening -> pack_head, game_over/other -> action_net fallback.
+PHASE_HEAD: tuple[str, ...] = (
+    "blind",
+    "combat",
+    "blind",
+    "shop",
+    "pack",
+    "other",
+)
+CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
+    "value_head.",
+    "p_win_head.",
+    "ante_head.",
+    "critic_mlp.",
+)
+
+
+from balatro_fsd.training.policy_math import POLICY_HEAD_MODES, TeacherKlSchedule
+
+def weights_hash(
+    model: torch.nn.Module,
+    *,
+    include_prefixes: tuple[str, ...] | None = None,
+    exclude_prefixes: tuple[str, ...] | None = None,
+) -> str:
+    """Stable hash of selected model state tensors."""
+    h = hashlib.sha256()
+    for name, tensor in model.state_dict().items():
+        if include_prefixes is not None and not name.startswith(include_prefixes):
+            continue
+        if exclude_prefixes is not None and name.startswith(exclude_prefixes):
+            continue
+        h.update(name.encode("utf-8"))
+        h.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
+def actor_hash(model: torch.nn.Module) -> str:
+    return weights_hash(model, exclude_prefixes=CRITIC_PARAM_PREFIXES)
+
+
+def critic_hash(model: torch.nn.Module) -> str:
+    return weights_hash(model, include_prefixes=CRITIC_PARAM_PREFIXES)
+
+
+def model_weight_hashes(model: torch.nn.Module) -> dict[str, str]:
+    """Compute all actor/critic/trunk/subset digests in a single state_dict pass.
+
+    This is bit-identical to calling ``actor_hash`` / ``critic_hash`` /
+    ``weights_hash(...)`` separately but copies each parameter tensor to CPU once,
+    eliminating the 8 full-model CPU copies per PPO cycle in the legacy trainer path.
+    """
+    hashers = {
+        "all": hashlib.sha256(),
+        "actor": hashlib.sha256(),
+        "critic": hashlib.sha256(),
+        "macro_trunk": hashlib.sha256(),
+        "subset": hashlib.sha256(),
+    }
+    subset_prefixes = ("play_scorer.", "disc_scorer.")
+    for name, tensor in model.state_dict().items():
+        name_bytes = name.encode("utf-8")
+        raw = tensor.detach().cpu().contiguous().numpy().tobytes()
+        hashers["all"].update(name_bytes)
+        hashers["all"].update(raw)
+        in_critic = name.startswith(CRITIC_PARAM_PREFIXES)
+        in_subset = name.startswith(subset_prefixes)
+        if not in_critic:
+            hashers["actor"].update(name_bytes)
+            hashers["actor"].update(raw)
+            if not in_subset:
+                hashers["macro_trunk"].update(name_bytes)
+                hashers["macro_trunk"].update(raw)
+        if in_critic:
+            hashers["critic"].update(name_bytes)
+            hashers["critic"].update(raw)
+        if in_subset:
+            hashers["subset"].update(name_bytes)
+            hashers["subset"].update(raw)
+    return {key: h.hexdigest() for key, h in hashers.items()}
+
+
+def checkpoint_obs_version(cfg: dict[str, Any]) -> str:
+    return normalize_obs_version(cfg.get("obs_version", "v7"))
+
+
+class ObsVersionMismatchError(ValueError, RuntimeError):
+    """Strict observation-version mismatch; also matches legacy RuntimeError callers."""
+
+
+def ensure_obs_version_match(
+    cfg: dict[str, Any],
+    requested_version: str,
+    *,
+    source: str = "checkpoint",
+    allow_v8_to_v9_warmstart: bool = False,
+) -> str:
+    ckpt_version = checkpoint_obs_version(cfg)
+    requested = normalize_obs_version(requested_version)
+    if ckpt_version != requested:
+        if (
+            allow_v8_to_v9_warmstart
+            and ckpt_version == OBS_VERSION_V8
+            and requested == OBS_VERSION_V9
+        ):
+            return requested
+        raise ObsVersionMismatchError(
+            f"obs_version mismatch: {source} uses {ckpt_version!r} but requested "
+            f"encoder version is {requested!r}"
+        )
+    return requested
+
+
+def adapt_v8_state_dict_to_v9(
+    state_dict: dict[str, torch.Tensor],
+    *,
+    v8_global_dim: int = GLOBAL_TOKEN_DIM_V8,
+    v9_global_dim: int = GLOBAL_TOKEN_DIM_V9,
+) -> dict[str, torch.Tensor]:
+    """Explicit opt-in warm-start adapter: v8 ``global_proj.0.weight`` zero-padding.
+
+    Only the first projection weight grows from ``(d_model, 190)`` to ``(d_model, 211)``.
+    New columns ``[:, 190:211]`` are exactly zero so step-0 outputs are identical to the
+    source v8 model when v9's appended deck features are zero (and also when arbitrary
+    v9-only features are supplied because the corresponding weights start at zero).
+    All other 164 keys are copied bit-identically.
+    """
+    if "global_proj.0.weight" not in state_dict:
+        raise ValueError("v8 state_dict missing global_proj.0.weight")
+    src = state_dict["global_proj.0.weight"]
+    if src.ndim != 2 or int(src.shape[1]) != int(v8_global_dim):
+        raise ValueError(
+            "adapt_v8_state_dict_to_v9 expects global_proj.0.weight shape "
+            f"(*, {v8_global_dim}), got {tuple(src.shape)}"
+        )
+    out: dict[str, torch.Tensor] = {}
+    for key, tensor in state_dict.items():
+        if key == "global_proj.0.weight":
+            expanded = tensor.new_zeros((int(tensor.shape[0]), int(v9_global_dim)))
+            expanded[:, : int(v8_global_dim)] = tensor
+            out[key] = expanded
+        else:
+            out[key] = tensor.clone()
+    return out
+
+def checkpoint_policy_head_mode(cfg: dict[str, Any]) -> str:
+    return str(cfg.get("policy_head_mode", "phase_multi"))
+
+
+def ensure_policy_head_mode_match(
+    cfg: dict[str, Any],
+    requested_mode: str,
+    *,
+    source: str = "checkpoint",
+) -> str:
+    ckpt_mode = checkpoint_policy_head_mode(cfg)
+    requested = str(requested_mode)
+    if requested not in POLICY_HEAD_MODES:
+        raise RuntimeError(
+            f"unsupported policy_head_mode {requested!r} (expected one of {POLICY_HEAD_MODES})"
+        )
+    if ckpt_mode != requested:
+        raise RuntimeError(
+            f"policy_head_mode mismatch: {source} uses {ckpt_mode!r} but requested "
+            f"policy-head mode is {requested!r}"
+        )
+    return requested
+
+def load_token_checkpoint(
+    path: Path | str,
+    device: torch.device | str = "cpu",
+    *,
+    dropout: float = 0.0,
+    use_privileged_critic: bool | None = None,
+    priv_dim: int | None = None,
+    enable_subset_scorer: bool | None = None,
+    policy_head_mode: str | None = None,
+    play_score_prior_init: float | None = None,
+    allow_v8_to_v9_warmstart: bool = False,
+    target_obs_version: str | None = None,
+) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
+    """Load a token checkpoint for online training or frozen evaluation.
+
+    ``use_privileged_critic`` optionally overrides the checkpoint config (e.g. enabling
+    the training-only asymmetric critic when initializing from a Stage-1 checkpoint).
+    Missing `critic_mlp.*` weights are transplanted from the public `value_head` so the
+    privileged critic starts function-preserving. ``enable_subset_scorer`` optionally
+    enables the pure-physics Play/Discard subset scorer; when loading a legacy
+    checkpoint that predates it, only ``play_scorer.*`` and ``disc_scorer.*`` are
+    freshly initialized. Optional ``allow_v8_to_v9_warmstart`` + ``target_obs_version``
+    explicitly upgrades a v8 checkpoint into a v9 model by zero-padding only
+    ``global_proj.0.weight``. Returns
+    ``(model, config, stats, value_mean, value_std, online_state)``.
+    """
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    cfg = dict(ckpt.get("config") or {})
+    source_version = checkpoint_obs_version(cfg)
+    upgrade_v8_to_v9 = False
+    if target_obs_version is not None:
+        requested_target = normalize_obs_version(target_obs_version)
+        if source_version != requested_target:
+            if (
+                allow_v8_to_v9_warmstart
+                and source_version == OBS_VERSION_V8
+                and requested_target == OBS_VERSION_V9
+            ):
+                upgrade_v8_to_v9 = True
+                cfg["obs_version"] = OBS_VERSION_V9
+                cfg["global_token_dim"] = GLOBAL_TOKEN_DIM_V9
+                cfg["context_key_visible"] = True
+            else:
+                ensure_obs_version_match(
+                    cfg,
+                    requested_target,
+                    source=str(path),
+                    allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
+                )
+    kwargs = model_kwargs_from_config(cfg, dropout=float(dropout))
+    if "policy_head_mode" not in cfg:
+        kwargs["policy_head_mode"] = "phase_multi"
+    if policy_head_mode is not None:
+        ensure_policy_head_mode_match(cfg, policy_head_mode, source=str(path))
+        kwargs["policy_head_mode"] = str(policy_head_mode)
+        if str(policy_head_mode) == "pointer_v1":
+            kwargs["enable_subset_scorer"] = True
+    if use_privileged_critic is not None:
+        kwargs["use_privileged_critic"] = bool(use_privileged_critic)
+    if priv_dim is not None:
+        kwargs["priv_dim"] = int(priv_dim)
+    if enable_subset_scorer is not None:
+        kwargs["enable_subset_scorer"] = bool(enable_subset_scorer)
+    if play_score_prior_init is not None and float(play_score_prior_init) > 0.0:
+        kwargs["play_score_prior_init"] = float(play_score_prior_init)
+    model = BalatroEntityTokenTransformer(**kwargs)
+    state_dict = dict(ckpt["state_dict"])
+    if upgrade_v8_to_v9:
+        state_dict = adapt_v8_state_dict_to_v9(state_dict)
+    try:
+        model.load_state_dict(state_dict)
+    except RuntimeError:
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if unexpected:
+            raise RuntimeError(f"Unexpected checkpoint keys: {unexpected[:8]}")
+        prior_missing = [
+            k
+            for k in missing
+            if k == "play_scorer.play_score_prior"
+            and getattr(model, "play_scorer", None) is not None
+            and getattr(model.play_scorer, "play_score_prior", None) is not None
+        ]
+        subset_missing = [
+            k
+            for k in missing
+            if k.startswith(("play_scorer.", "disc_scorer."))
+            and k not in prior_missing
+        ]
+        other_missing = [
+            k for k in missing if k not in subset_missing and k not in prior_missing
+        ]
+        critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
+        if len(critic_missing) != len(other_missing):
+            raise RuntimeError(f"Unexpected missing checkpoint keys: {other_missing[:8]}")
+        if subset_missing and not model.enable_subset_scorer:
+            raise RuntimeError(
+                f"Checkpoint is missing subset scorer weights: {subset_missing[:8]}"
+            )
+        if critic_missing and model.critic_mlp is None:
+            raise RuntimeError(
+                "Checkpoint is missing critic_mlp weights but privileged critic is disabled"
+            )
+        if critic_missing:
+            with torch.no_grad():
+                model.critic_mlp.base.weight.copy_(model.value_head.weight)
+                model.critic_mlp.base.bias.copy_(model.value_head.bias)
+                model.critic_mlp.residual[-1].weight.zero_()
+                model.critic_mlp.residual[-1].bias.zero_()
+    model.to(device)
+    model.eval()
+    stats = dict(ckpt.get("stats") or {})
+    distill = dict(stats.get("distill") or {})
+    value_mean = float(distill.get("value_mean", 0.0))
+    value_std = float(distill.get("value_std", 1.0))
+    if not math.isfinite(value_std) or abs(value_std) < 1e-6:
+        value_std = 1.0
+    online_state = dict(ckpt.get("online_state") or {})
+    if upgrade_v8_to_v9:
+        online_state["warm_start"] = {
+            "from": source_version,
+            "to": OBS_VERSION_V9,
+            "zero_padded_global_columns": [int(GLOBAL_TOKEN_DIM_V8), int(GLOBAL_TOKEN_DIM_V9)],
+            "optimizer_reset": True,
+        }
+    return model, cfg, stats, value_mean, value_std, online_state
+
+
+def _fsync_directory(path: Path) -> None:
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _atomic_tmp_path(path: Path) -> Path:
+    return path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+
+
+def _to_rng_primitive(value: Any) -> Any:
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, tuple):
+        return [_to_rng_primitive(v) for v in value]
+    if isinstance(value, list):
+        return [_to_rng_primitive(v) for v in value]
+    return value
+
+
+def _from_rng_sequence(value: Any) -> Any:
+    if isinstance(value, list):
+        return tuple(_from_rng_sequence(v) for v in value)
+    return value
+
+
+def capture_rng_state() -> dict[str, Any]:
+    """Capture Python/NumPy/PyTorch CPU RNG states (no CUDA/MPS calls)."""
+    np_state = np.random.get_state()
+    return {
+        "python": _to_rng_primitive(random.getstate()),
+        "numpy": {
+            "name": str(np_state[0]),
+            "keys": [int(x) for x in np.asarray(np_state[1]).reshape(-1).tolist()],
+            "pos": int(np_state[2]),
+            "has_gauss": int(np_state[3]),
+            "cached_gaussian": float(np_state[4]),
+        },
+        "torch_cpu": torch.get_rng_state().detach().cpu().clone(),
+    }
+
+
+def restore_rng_state(state: dict[str, Any] | None) -> bool:
+    """Restore RNG state if present; returns True when any component was restored."""
+    if not isinstance(state, dict):
+        return False
+    restored = False
+    if "python" in state:
+        try:
+            random.setstate(_from_rng_sequence(_from_rng_sequence(state["python"])))
+            restored = True
+        except Exception:
+            pass
+    if isinstance(state.get("numpy"), dict):
+        try:
+            ns = state["numpy"]
+            np.random.set_state(
+                (
+                    str(ns.get("name", "MT19937")),
+                    np.asarray(ns.get("keys", []), dtype=np.uint32),
+                    int(ns.get("pos", 0)),
+                    int(ns.get("has_gauss", 0)),
+                    float(ns.get("cached_gaussian", 0.0)),
+                )
+            )
+            restored = True
+        except Exception:
+            pass
+    if "torch_cpu" in state:
+        try:
+            t = state["torch_cpu"]
+            if isinstance(t, torch.Tensor):
+                torch.set_rng_state(t.detach().to("cpu", dtype=torch.uint8))
+                restored = True
+        except Exception:
+            pass
+    return restored
+
+
+def load_training_resume_state(path: Path | str) -> dict[str, Any]:
+    """Read optional optimizer/RNG/cycle metadata from a checkpoint (legacy keys absent)."""
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    out: dict[str, Any] = {}
+    for key in (
+        "optimizer_state_dict",
+        "rng_state",
+        "cycle",
+        "global_cycle",
+        "obs_version",
+    ):
+        if key in payload and payload[key] is not None:
+            out[key] = payload[key]
+    return out
+
+
+def save_token_checkpoint(
+    path: Path | str,
+    model: BalatroEntityTokenTransformer,
+    cfg: dict[str, Any],
+    stats: dict[str, Any],
+    online_state: dict[str, Any],
+    *,
+    optimizer_state_dict: dict[str, Any] | None = None,
+    rng_state: dict[str, Any] | None = None,
+    cycle: int | None = None,
+    global_cycle: int | None = None,
+    obs_version: str | None = None,
+) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "config": dict(cfg),
+        "state_dict": model.state_dict(),
+        "stats": dict(stats),
+        "online_state": dict(online_state),
+    }
+    if optimizer_state_dict is not None:
+        payload["optimizer_state_dict"] = optimizer_state_dict
+    if rng_state is not None:
+        payload["rng_state"] = rng_state
+    if cycle is not None:
+        payload["cycle"] = int(cycle)
+    if global_cycle is not None:
+        payload["global_cycle"] = int(global_cycle)
+    if obs_version is not None:
+        payload["obs_version"] = normalize_obs_version(obs_version)
+    elif "obs_version" in cfg:
+        payload["obs_version"] = normalize_obs_version(cfg["obs_version"])
+    tmp = _atomic_tmp_path(path)
+    try:
+        with tmp.open("wb") as fh:
+            torch.save(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        _fsync_directory(path.parent)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
+def milestone_checkpoint_path(out_path: Path | str, cycle: int) -> Path:
+    path = Path(out_path)
+    return path.with_name(f"{path.stem}_milestone_c{int(cycle)}{path.suffix}")
+
+
+def prune_milestone_checkpoints(out_path: Path | str, keep: int) -> list[Path]:
+    """Keep only the newest `keep` milestone files; return remaining paths."""
+    if int(keep) <= 0:
+        return []
+    path = Path(out_path)
+    prefix = f"{path.stem}_milestone_c"
+    suffix = path.suffix
+    found: list[tuple[int, Path]] = []
+    if path.parent.exists():
+        for candidate in path.parent.glob(f"{prefix}*{suffix}"):
+            tail = candidate.name[len(prefix) :]
+            if not tail.endswith(suffix):
+                continue
+            num_text = tail[: -len(suffix)] if suffix else tail
+            if not num_text.isdigit():
+                continue
+            found.append((int(num_text), candidate))
+    found.sort(key=lambda item: item[0])
+    remove = found[:-int(keep)] if len(found) > int(keep) else []
+    for _, candidate in remove:
+        try:
+            candidate.unlink()
+        except Exception:
+            pass
+    removed_names = {p for _, p in remove}
+    return [p for _, p in found if p not in removed_names]
+

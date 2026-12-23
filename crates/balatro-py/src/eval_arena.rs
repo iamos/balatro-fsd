@@ -1,0 +1,597 @@
+//! PyO3 `NativeEvalArena` binding.
+
+use super::*;
+
+#[pyclass(name = "NativeEvalArena", module = "balatro_fsd._native")]
+pub(super) struct NativeEvalArena {
+    pub(super) inner: NativeEvalArenaCore,
+}
+
+#[pymethods]
+impl NativeEvalArena {
+    #[new]
+    #[pyo3(signature = (
+        n_games,
+        seed_prefix = "FSD_BENCH_".to_string(),
+        seed_offset = 0,
+        stake = 1,
+        n_slots = 64,
+        n_threads = 16,
+        max_steps = 2000,
+        num_macro_actions = 36,
+        stop_on_win = false,
+        optimize_order = false,
+        obs_version = "v7".to_string(),
+        deck = "b_red".to_string(),
+        back = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        py: Python<'_>,
+        n_games: usize,
+        seed_prefix: String,
+        seed_offset: usize,
+        stake: u8,
+        n_slots: usize,
+        n_threads: usize,
+        max_steps: u64,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        obs_version: String,
+        deck: String,
+        back: Option<String>,
+    ) -> PyResult<Self> {
+        let token_version = TokenVersion::parse(&obs_version)
+            .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
+        let back_id =
+            parse_deck_back(back.as_deref().unwrap_or(deck.as_str())).map_err(value_error)?;
+        let inner = py
+            .detach(|| {
+                NativeEvalArenaCore::new_with_order_and_back(
+                    n_games,
+                    seed_offset,
+                    seed_prefix,
+                    stake,
+                    n_slots,
+                    n_threads,
+                    max_steps,
+                    num_macro_actions,
+                    stop_on_win,
+                    optimize_order,
+                    token_version,
+                    Some(back_id),
+                )
+            })
+            .map_err(value_error)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    pub(super) fn max_slots(&self) -> usize {
+        self.inner.max_slots()
+    }
+
+    #[getter]
+    pub(super) fn active_count(&self) -> usize {
+        self.inner.active_count()
+    }
+
+    #[getter]
+    pub(super) fn is_done(&self) -> bool {
+        self.inner.is_done()
+    }
+
+    pub(super) fn write_batch_into(
+        &self,
+        mut obs: PyBuffer<f32>,
+        mut masks: PyBuffer<u8>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let m = self.inner.num_macro_actions();
+        let max_slots = self.inner.max_slots();
+        disjoint(&[span(&obs), span(&masks)])?;
+        if obs.item_count() < max_slots * HYBRID_OBS_DIM && obs.item_count() < k * HYBRID_OBS_DIM {
+            return Err(value_error("obs buffer too small for active batch"));
+        }
+        if masks.item_count() < max_slots * m && masks.item_count() < k * m {
+            return Err(value_error("masks buffer too small for active batch"));
+        }
+        let obs_len = obs.item_count();
+        let mask_len = masks.item_count();
+        let obs_slice = writable(&mut obs, obs_len, "obs")?;
+        let mask_slice = writable(&mut masks, mask_len, "masks")?;
+        self.inner
+            .write_batch_into(obs_slice, mask_slice)
+            .map_err(value_error)
+    }
+
+    pub(super) fn write_token_batch_into(
+        &self,
+        mut global_feats: PyBuffer<f32>,
+        mut group_feats: PyBuffer<f32>,
+        mut cat_ids: PyBuffer<i64>,
+        mut pad_mask: PyBuffer<u8>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let max_slots = self.inner.max_slots();
+        let tv = self.inner.token_version();
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let check = |buf_len: usize, stride: usize, what: &str| -> PyResult<()> {
+            if buf_len < k * stride && buf_len < max_slots * stride {
+                return Err(value_error(format!(
+                    "{what} buffer too small for active batch"
+                )));
+            }
+            Ok(())
+        };
+        check(global_feats.item_count(), tv.global_dim(), "global_feats")?;
+        check(group_feats.item_count(), tv.group_flat_dim(), "group_feats")?;
+        check(cat_ids.item_count(), cat_stride, "cat_ids")?;
+        check(pad_mask.item_count(), TOKEN_SEQ_LEN, "pad_mask")?;
+        disjoint(&[
+            span(&global_feats),
+            span(&group_feats),
+            span(&cat_ids),
+            span(&pad_mask),
+        ])?;
+        let global_len = global_feats.item_count();
+        let group_len = group_feats.item_count();
+        let cat_len = cat_ids.item_count();
+        let pad_len = pad_mask.item_count();
+        let global_slice = writable(&mut global_feats, global_len, "global_feats")?;
+        let group_slice = writable(&mut group_feats, group_len, "group_feats")?;
+        let cat_slice = writable(&mut cat_ids, cat_len, "cat_ids")?;
+        let pad_slice = writable(&mut pad_mask, pad_len, "pad_mask")?;
+        self.inner
+            .write_token_batch_into(global_slice, group_slice, cat_slice, pad_slice)
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (actions, batch_latency_ms = 0.0))]
+    pub(super) fn step_batch(
+        &mut self,
+        py: Python<'_>,
+        actions: Vec<usize>,
+        batch_latency_ms: f64,
+    ) -> PyResult<usize> {
+        let inner = &mut self.inner;
+        py.detach(|| inner.step_batch(&actions, batch_latency_ms))
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (actions, batch_latency_ms = 0.0))]
+    pub(super) fn step_batch_i64(
+        &mut self,
+        py: Python<'_>,
+        actions: PyBuffer<i64>,
+        batch_latency_ms: f64,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let act_usize: Vec<usize> = readable(&actions, k, "actions")?
+            .iter()
+            .map(|&a| a.max(0) as usize)
+            .collect();
+        let inner = &mut self.inner;
+        py.detach(|| inner.step_batch(&act_usize, batch_latency_ms))
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (actions, card_masks, batch_latency_ms = 0.0))]
+    pub(super) fn step_batch_with_cards_i64(
+        &mut self,
+        py: Python<'_>,
+        actions: PyBuffer<i64>,
+        card_masks: PyBuffer<u32>,
+        batch_latency_ms: f64,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let act_usize: Vec<usize> = readable(&actions, k, "actions")?
+            .iter()
+            .map(|&a| a.max(0) as usize)
+            .collect();
+        let card_vec: Vec<u32> = readable(&card_masks, k, "card_masks")?.to_vec();
+        let inner = &mut self.inner;
+        py.detach(|| inner.step_batch_with_cards(&act_usize, &card_vec, batch_latency_ms))
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (actions, card_masks, followups, batch_latency_ms = 0.0))]
+    pub(super) fn step_batch_with_cards_followups_i64(
+        &mut self,
+        py: Python<'_>,
+        actions: PyBuffer<i64>,
+        card_masks: PyBuffer<u32>,
+        followups: PyBuffer<i64>,
+        batch_latency_ms: f64,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let act_usize: Vec<usize> = readable(&actions, k, "actions")?
+            .iter()
+            .map(|&a| a.max(0) as usize)
+            .collect();
+        let card_vec: Vec<u32> = readable(&card_masks, k, "card_masks")?.to_vec();
+        let follow_vec: Vec<i64> = readable(&followups, k, "followups")?.to_vec();
+        let inner = &mut self.inner;
+        py.detach(|| {
+            inner.step_batch_with_cards_followups(
+                &act_usize,
+                &card_vec,
+                &follow_vec,
+                batch_latency_ms,
+            )
+        })
+        .map_err(value_error)
+    }
+
+    pub(super) fn write_solver_card_masks_into(
+        &self,
+        mut play_masks: PyBuffer<u32>,
+        mut discard_masks: PyBuffer<u32>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        if play_masks.item_count() < k || discard_masks.item_count() < k {
+            return Err(value_error("card mask buffer too small for active batch"));
+        }
+        disjoint(&[span(&play_masks), span(&discard_masks)])?;
+        let play_len = play_masks.item_count();
+        let discard_len = discard_masks.item_count();
+        let play_slice = writable(&mut play_masks, play_len, "play_masks")?;
+        let discard_slice = writable(&mut discard_masks, discard_len, "discard_masks")?;
+        self.inner
+            .write_solver_card_masks_into(play_slice, discard_slice)
+            .map_err(value_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_pointer_mask_batch_into(
+        &self,
+        mut action_type_mask: PyBuffer<u32>,
+        mut entity_mask: PyBuffer<u64>,
+        mut card_active: PyBuffer<u8>,
+        mut card_min: PyBuffer<u8>,
+        mut card_max: PyBuffer<u8>,
+        mut card_allowed: PyBuffer<u32>,
+        mut card_forced: PyBuffer<u32>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let max_slots = self.inner.max_slots();
+        let c = POINTER_NUM_CARD_ENTITIES;
+        let check = |buf_len: usize, stride: usize, what: &str| -> PyResult<()> {
+            if buf_len < k * stride && buf_len < max_slots * stride {
+                return Err(value_error(format!(
+                    "{what} buffer too small for active batch"
+                )));
+            }
+            Ok(())
+        };
+        check(action_type_mask.item_count(), 1, "action_type_mask")?;
+        check(
+            entity_mask.item_count(),
+            NUM_POINTER_ACTION_TYPES,
+            "entity_mask",
+        )?;
+        check(card_active.item_count(), c, "card_active")?;
+        check(card_min.item_count(), c, "card_min")?;
+        check(card_max.item_count(), c, "card_max")?;
+        check(card_allowed.item_count(), c, "card_allowed")?;
+        check(card_forced.item_count(), c, "card_forced")?;
+        disjoint(&[
+            span(&action_type_mask),
+            span(&entity_mask),
+            span(&card_active),
+            span(&card_min),
+            span(&card_max),
+            span(&card_allowed),
+            span(&card_forced),
+        ])?;
+        let action_type_len = action_type_mask.item_count();
+        let entity_len = entity_mask.item_count();
+        let card_active_len = card_active.item_count();
+        let card_min_len = card_min.item_count();
+        let card_max_len = card_max.item_count();
+        let card_allowed_len = card_allowed.item_count();
+        let card_forced_len = card_forced.item_count();
+        let action_type_slice =
+            writable(&mut action_type_mask, action_type_len, "action_type_mask")?;
+        let entity_slice = writable(&mut entity_mask, entity_len, "entity_mask")?;
+        let card_active_slice = writable(&mut card_active, card_active_len, "card_active")?;
+        let card_min_slice = writable(&mut card_min, card_min_len, "card_min")?;
+        let card_max_slice = writable(&mut card_max, card_max_len, "card_max")?;
+        let card_allowed_slice = writable(&mut card_allowed, card_allowed_len, "card_allowed")?;
+        let card_forced_slice = writable(&mut card_forced, card_forced_len, "card_forced")?;
+        self.inner
+            .write_pointer_mask_batch_into(
+                action_type_slice,
+                entity_slice,
+                card_active_slice,
+                card_min_slice,
+                card_max_slice,
+                card_allowed_slice,
+                card_forced_slice,
+            )
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (action_types, entity_slots, card_masks, target_masks, batch_latency_ms = 0.0))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_batch_pointer(
+        &mut self,
+        py: Python<'_>,
+        action_types: PyBuffer<u8>,
+        entity_slots: PyBuffer<u8>,
+        card_masks: PyBuffer<u32>,
+        target_masks: PyBuffer<u32>,
+        batch_latency_ms: f64,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let at_vec: Vec<u8> = readable(&action_types, k, "action_types")?.to_vec();
+        let es_vec: Vec<u8> = readable(&entity_slots, k, "entity_slots")?.to_vec();
+        let cm_vec: Vec<u32> = readable(&card_masks, k, "card_masks")?.to_vec();
+        let tm_vec: Vec<u32> = readable(&target_masks, k, "target_masks")?.to_vec();
+        let inner = &mut self.inner;
+        py.detach(|| inner.step_batch_pointer(&at_vec, &es_vec, &cm_vec, &tm_vec, batch_latency_ms))
+            .map_err(value_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_combat_candidates_into(
+        &self,
+        mut play_feats: PyBuffer<f32>,
+        mut play_masks: PyBuffer<u32>,
+        mut play_valid: PyBuffer<u8>,
+        mut disc_feats: PyBuffer<f32>,
+        mut disc_masks: PyBuffer<u32>,
+        mut disc_valid: PyBuffer<u8>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let req_play_feats = k * K_PLAY * PLAY_CAND_FEAT_DIM;
+        let req_play_masks = k * K_PLAY;
+        let req_play_valid = k * K_PLAY;
+        let req_disc_feats = k * K_DISC * DISC_CAND_FEAT_DIM;
+        let req_disc_masks = k * K_DISC;
+        let req_disc_valid = k * K_DISC;
+        if play_feats.item_count() < req_play_feats
+            || play_masks.item_count() < req_play_masks
+            || play_valid.item_count() < req_play_valid
+            || disc_feats.item_count() < req_disc_feats
+            || disc_masks.item_count() < req_disc_masks
+            || disc_valid.item_count() < req_disc_valid
+        {
+            return Err(value_error(
+                "combat candidate buffer too small for active batch",
+            ));
+        }
+        disjoint(&[
+            span(&play_feats),
+            span(&play_masks),
+            span(&play_valid),
+            span(&disc_feats),
+            span(&disc_masks),
+            span(&disc_valid),
+        ])?;
+        let pf_len = play_feats.item_count();
+        let pm_len = play_masks.item_count();
+        let pv_len = play_valid.item_count();
+        let df_len = disc_feats.item_count();
+        let dm_len = disc_masks.item_count();
+        let dv_len = disc_valid.item_count();
+        let pf = writable(&mut play_feats, pf_len, "play_feats")?;
+        let pm = writable(&mut play_masks, pm_len, "play_masks")?;
+        let pv = writable(&mut play_valid, pv_len, "play_valid")?;
+        let df = writable(&mut disc_feats, df_len, "disc_feats")?;
+        let dm = writable(&mut disc_masks, dm_len, "disc_masks")?;
+        let dv = writable(&mut disc_valid, dv_len, "disc_valid")?;
+        self.inner
+            .write_combat_candidates_into(pf, pm, pv, df, dm, dv)
+            .map_err(value_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_combat_subsets_into(
+        &self,
+        mut play_masks: PyBuffer<u16>,
+        mut play_feats: PyBuffer<f32>,
+        mut play_count: PyBuffer<i32>,
+        mut disc_masks: PyBuffer<u16>,
+        mut disc_feats: PyBuffer<f32>,
+        mut disc_count: PyBuffer<i32>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let req_play_masks = k * SUBSET_MAX;
+        let req_play_feats = k * SUBSET_MAX * SUBSET_FEAT_DIM;
+        let req_play_count = k;
+        let req_disc_masks = k * SUBSET_MAX;
+        let req_disc_feats = k * SUBSET_MAX * SUBSET_FEAT_DIM;
+        let req_disc_count = k;
+        if play_masks.item_count() < req_play_masks
+            || play_feats.item_count() < req_play_feats
+            || play_count.item_count() < req_play_count
+            || disc_masks.item_count() < req_disc_masks
+            || disc_feats.item_count() < req_disc_feats
+            || disc_count.item_count() < req_disc_count
+        {
+            return Err(value_error(
+                "combat subset buffer too small for active batch",
+            ));
+        }
+        disjoint(&[
+            span(&play_masks),
+            span(&play_feats),
+            span(&play_count),
+            span(&disc_masks),
+            span(&disc_feats),
+            span(&disc_count),
+        ])?;
+        let pm_len = play_masks.item_count();
+        let pf_len = play_feats.item_count();
+        let pc_len = play_count.item_count();
+        let dm_len = disc_masks.item_count();
+        let df_len = disc_feats.item_count();
+        let dc_len = disc_count.item_count();
+        let pm = writable(&mut play_masks, pm_len, "play_masks")?;
+        let pf = writable(&mut play_feats, pf_len, "play_feats")?;
+        let pc = writable(&mut play_count, pc_len, "play_count")?;
+        let dm = writable(&mut disc_masks, dm_len, "disc_masks")?;
+        let df = writable(&mut disc_feats, df_len, "disc_feats")?;
+        let dc = writable(&mut disc_count, dc_len, "disc_count")?;
+        self.inner
+            .write_combat_subsets_into(pm, pf, pc, dm, df, dc)
+            .map_err(value_error)
+    }
+
+    pub(super) fn active_seeds(&self) -> Vec<String> {
+        self.inner.active_slot_seeds()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_combat_lookahead_into(
+        &self,
+        action_types: PyBuffer<u8>,
+        card_masks: PyBuffer<u32>,
+        counts: PyBuffer<u8>,
+        max_candidates: usize,
+        k_shuffles: usize,
+        budget_ms: f64,
+        debug_hidden_deck_salt: u64,
+        mut cand_flags: PyBuffer<u8>,
+        mut terminal: PyBuffer<u8>,
+        mut global_feats: PyBuffer<f32>,
+        mut group_feats: PyBuffer<f32>,
+        mut cat_ids: PyBuffer<i64>,
+        mut pad_mask: PyBuffer<u8>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let action_types_len = action_types.item_count();
+        let card_masks_len = card_masks.item_count();
+        let counts_len = counts.item_count();
+        if action_types_len < k * max_candidates
+            || card_masks_len < k * max_candidates
+            || counts_len < k
+        {
+            return Err(value_error("lookahead input buffers too small"));
+        }
+        disjoint(&[
+            span(&cand_flags),
+            span(&terminal),
+            span(&global_feats),
+            span(&group_feats),
+            span(&cat_ids),
+            span(&pad_mask),
+        ])?;
+        let at_vec = readable(&action_types, action_types_len, "action_types")?.to_vec();
+        let cm_vec = readable(&card_masks, card_masks_len, "card_masks")?.to_vec();
+        let cnt_vec = readable(&counts, counts_len, "counts")?.to_vec();
+        let cf_len = cand_flags.item_count();
+        let term_len = terminal.item_count();
+        let g_len = global_feats.item_count();
+        let grp_len = group_feats.item_count();
+        let cat_len = cat_ids.item_count();
+        let pad_len = pad_mask.item_count();
+        let cf = writable(&mut cand_flags, cf_len, "cand_flags")?;
+        let term = writable(&mut terminal, term_len, "terminal")?;
+        let g = writable(&mut global_feats, g_len, "global_feats")?;
+        let grp = writable(&mut group_feats, grp_len, "group_feats")?;
+        let cat = writable(&mut cat_ids, cat_len, "cat_ids")?;
+        let pad = writable(&mut pad_mask, pad_len, "pad_mask")?;
+        self.inner
+            .write_combat_lookahead_into(
+                &at_vec,
+                &cm_vec,
+                &cnt_vec,
+                max_candidates,
+                k_shuffles,
+                budget_ms,
+                debug_hidden_deck_salt,
+                cf,
+                term,
+                g,
+                grp,
+                cat,
+                pad,
+            )
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (
+        actions_flat,
+        counts,
+        max_candidates,
+        valid,
+        global_feats,
+        group_feats,
+        cat_ids,
+        pad_mask,
+        budget_ms = 25.0,
+        flags = None
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_shop_lookahead_into(
+        &self,
+        actions_flat: PyBuffer<i64>,
+        counts: PyBuffer<i64>,
+        max_candidates: usize,
+        mut valid: PyBuffer<u8>,
+        mut global_feats: PyBuffer<f32>,
+        mut group_feats: PyBuffer<f32>,
+        mut cat_ids: PyBuffer<i64>,
+        mut pad_mask: PyBuffer<u8>,
+        budget_ms: f64,
+        mut flags: Option<PyBuffer<u8>>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        let actions_len = actions_flat.item_count();
+        let counts_len = counts.item_count();
+        if actions_len < k * max_candidates * 2 || counts_len < k {
+            return Err(value_error("shop lookahead input buffers too small"));
+        }
+        let mut spans = vec![
+            span(&valid),
+            span(&global_feats),
+            span(&group_feats),
+            span(&cat_ids),
+            span(&pad_mask),
+        ];
+        if let Some(f) = flags.as_ref() {
+            spans.push(span(f));
+        }
+        disjoint(&spans)?;
+        let actions_vec = readable(&actions_flat, actions_len, "actions_flat")?.to_vec();
+        let counts_vec = readable(&counts, counts_len, "counts")?.to_vec();
+        let valid_len = valid.item_count();
+        let g_len = global_feats.item_count();
+        let grp_len = group_feats.item_count();
+        let cat_len = cat_ids.item_count();
+        let pad_len = pad_mask.item_count();
+        let valid_slice = writable(&mut valid, valid_len, "valid")?;
+        let g = writable(&mut global_feats, g_len, "global_feats")?;
+        let grp = writable(&mut group_feats, grp_len, "group_feats")?;
+        let cat = writable(&mut cat_ids, cat_len, "cat_ids")?;
+        let pad = writable(&mut pad_mask, pad_len, "pad_mask")?;
+        let flags_slice: Option<&mut [u8]> = match flags.as_mut() {
+            Some(f) => {
+                let fl = f.item_count();
+                Some(writable(f, fl, "flags")?)
+            }
+            None => None,
+        };
+        self.inner
+            .write_shop_lookahead_into(
+                &actions_vec,
+                &counts_vec,
+                max_candidates,
+                budget_ms,
+                valid_slice,
+                flags_slice,
+                g,
+                grp,
+                cat,
+                pad,
+            )
+            .map_err(value_error)
+    }
+
+    pub(super) fn summary_json(&mut self) -> String {
+        self.inner.summary_json()
+    }
+}

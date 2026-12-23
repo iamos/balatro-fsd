@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for online entity-token Transformer PPO training.
+
+Core implementation lives in `balatro_fsd.training.{hardware,native_collector,ppo_trainer}`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+_REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
+if _REPO_SRC not in sys.path:
+    sys.path.insert(0, _REPO_SRC)
+
+from balatro_fsd.training.hardware import *  # noqa: F401,F403
+from balatro_fsd.training.hardware import _probe_cuda_microbatch, _read_sysctl_int
+from balatro_fsd.training.native_collector import *  # noqa: F401,F403
+from balatro_fsd.training.native_collector import (
+    _STAKE_BUCKET_KEYS,
+    _boss_impact_for_snapshot,
+    _bootstrap_value,
+    _empty_stake_bucket_totals,
+    _stake_bucket_totals,
+    _stake_cycle_telemetry,
+    _teacher_step,
+)
+from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
+from balatro_fsd.training.ppo_trainer import (
+    _checkpoint_stats_scale_bits,
+    _save_cycle_checkpoint,
+    _score_and_select_active_subsets,
+    _sparse_subset_log_prob_and_entropy,
+)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage", choices=["dryrun", "critic", "ppo"], required=True)
+    parser.add_argument(
+        "--obs-version",
+        choices=["v7", "v8_physics", "v9_all_deck"],
+        default="v7",
+        help=(
+            "Entity-token observation layout version (default v7; v8_physics adds physics "
+            "features; v9_all_deck appends 15-deck identity/rules)."
+        ),
+    )
+    parser.add_argument(
+        "--deck",
+        default="b_red",
+        help="Deck/back center key for native rollouts (default b_red, e.g. b_erratic, b_black).",
+    )
+    parser.add_argument(
+        "--back",
+        default=None,
+        help="Optional back center alias overriding --deck (default None -> use --deck).",
+    )
+    parser.add_argument(
+        "--policy-head-mode",
+        choices=["phase_multi", "pointer_v1"],
+        default="phase_multi",
+        help=(
+            "Policy head architecture: phase_multi (legacy 36-macro heads, default) or "
+            "pointer_v1 (17-way action type + entity pointer + hand-card target pointer; "
+            "implies --enable-subset-scorer for Play/Discard)."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "Optional resume/init token checkpoint. When omitted (and --init-checkpoint "
+            "is unset), a fresh random-init 4L d=256 model is created."
+        ),
+    )
+    parser.add_argument(
+        "--init-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional init/resume checkpoint alias for --checkpoint (omit for fresh init).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("artifacts/entity_token_2l_online.pt"),
+        help="Checkpoint output for critic/ppo stages (summary JSON path for dryrun if --summary-out unset).",
+    )
+    parser.add_argument("--summary-out", type=Path, default=None)
+    parser.add_argument(
+        "--steering-log",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSONL path for CPU-only rollout steering telemetry "
+            "(default: <out>.steering.jsonl during PPO)."
+        ),
+    )
+    parser.add_argument("--teacher", type=Path, default=Path("artifacts/mlp_v2_pbt_champion.zip"))
+    parser.add_argument(
+        "--infer-bin",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "target" / "release" / "balatro-infer",
+    )
+    parser.add_argument("--reward-config", type=Path, default=Path("configs/v15_transformer.json"))
+    parser.add_argument(
+        "--reward-mode",
+        choices=[
+            "v1",
+            "v2",
+            "pure_win",
+            "pure_progress_win",
+            "convex_progress_win",
+        ],
+        default="v2",
+        help=(
+            "Native reward mode (pure_win = +1 only on Ante-8 win transition, -1 refused; "
+            "pure_progress_win = +0.03 per blind clear + +1.0 on Ante-8 win, -1 refused, "
+            "all other shaping 0.0; convex_progress_win = pure-physics convex blind-clear "
+            "credit c*(b/24)^2 with b=(ante-1)*3+slot, +1.0 on Ante-8 win, log-scaled "
+            "partial loss credit <=0.95*r_clear(b), -1 refused, all other shaping 0.0)."
+        ),
+    )
+    parser.add_argument("--seed-prefix", default="TOKEN_TRAIN_")
+    parser.add_argument("--seed-start", type=int, default=0)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--reset-seed", action="store_true")
+    parser.add_argument(
+        "--hard-seeds",
+        type=Path,
+        default=None,
+        help="Optional file of hard seed strings replayed every 4th episode (25%% mix).",
+    )
+    parser.add_argument(
+        "--kl-anchor-checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "Optional token Transformer checkpoint used as a frozen Moving KL Anchor "
+            "(Iterative Self-KL) instead of obs_v4 teacher logits."
+        ),
+    )
+    parser.add_argument("--stake", type=int, default=1)
+    parser.add_argument(
+        "--stake-mixture",
+        "--stake-mix",
+        dest="stake_mixture",
+        type=str,
+        default=None,
+        help=(
+            "Optional per-episode stake sampling mixture for critic/ppo rollouts, e.g. "
+            "'1:0.30,2-7:0.50,8:0.20' (White 30%% / Mid 50%% / Gold 20%%). "
+            "Omit for fixed --stake."
+        ),
+    )
+    parser.add_argument("--max-steps", type=int, default=2000)
+    parser.add_argument(
+        "--stop-on-win",
+        action="store_true",
+        help=(
+            "End critic/ppo episodes at the Ante-8 win transition instead of playing "
+            "Endless (default off keeps legacy full-Endless episodes)."
+        ),
+    )
+    parser.add_argument(
+        "--optimize-order",
+        action="store_true",
+        help=(
+            "Enable pure-physics execution-time joker/card order optimization in "
+            "NativeHybridVecEnv (default off preserves legacy behavior)."
+        ),
+    )
+    parser.add_argument(
+        "--device",
+        default=None,
+        help="Torch device (legacy default: cpu; overridden by --auto-hw unless set explicitly).",
+    )
+    parser.add_argument("--teacher-device", default="cpu")
+    parser.add_argument(
+        "--torch-threads",
+        type=int,
+        default=None,
+        help="PyTorch intra-op threads (legacy default: 2; --auto-hw proposes 2 unless set explicitly).",
+    )
+    parser.add_argument(
+        "--auto-hw",
+        action="store_true",
+        help=(
+            "Detect host hardware (sysctl on Apple Silicon) and propose device, bf16, "
+            "torch/Rust thread counts, and pin_memory; explicit CLI flags always win. "
+            "RL math parameters are never modified."
+        ),
+    )
+
+    # Dry-run / rollout sizing
+    parser.add_argument("--games", type=int, default=100, help="Games for dryrun stage.")
+    parser.add_argument("--rollout-steps", type=int, default=16384)
+    parser.add_argument("--cycles", type=int, default=1)
+    parser.add_argument("--eval-batch-size", type=int, default=4096)
+    parser.add_argument(
+        "--n-envs",
+        type=int,
+        default=64,
+        help="Parallel NativeHybridVecEnv environments for token rollout collection.",
+    )
+    parser.add_argument(
+        "--n-threads",
+        type=int,
+        default=None,
+        help=(
+            "Rust env pool worker threads (legacy default 24, 0 = native auto clamp; "
+            "--auto-hw proposes a host-sized count unless set explicitly)."
+        ),
+    )
+
+    # Critic warm-up
+    parser.add_argument("--critic-lr", type=float, default=3e-4)
+    parser.add_argument("--critic-epochs", type=int, default=4)
+    parser.add_argument(
+        "--critic-action-mode", choices=["sample", "argmax"], default="sample"
+    )
+
+    # PPO / shared optimization
+    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--n-epochs", type=int, default=4)
+    parser.add_argument("--minibatch-size", type=int, default=4096)
+    parser.add_argument(
+        "--microbatch-size",
+        type=str,
+        default=None,
+        help=(
+            "Optional microbatch size ('auto' or positive integer) for gradient "
+            "accumulation inside each logical PPO minibatch (default None = no "
+            "accumulation, microbatch == minibatch). 'auto' selects full minibatch on "
+            "MPS / >=24GiB-free CUDA and probes [4096,2048,1024] on smaller CUDA GPUs."
+        ),
+    )
+    parser.add_argument(
+        "--post-eval-interval",
+        type=int,
+        default=1,
+        help="Run the post-update buffer evaluation every N PPO cycles (last cycle always runs).",
+    )
+    parser.add_argument(
+        "--amp-bf16",
+        action="store_true",
+        default=None,
+        help=(
+            "Apply torch.amp.autocast(bfloat16) only to PPO minibatch forward/loss on "
+            "MPS/CUDA. Rollout collection, GAE, advantage normalization, value targets, "
+            "KL metrics, and optimizer step stay fp32 (default off = fp32 unless "
+            "--auto-hw enables bf16 and the flag is not explicitly overridden)."
+        ),
+    )
+    parser.add_argument(
+        "--pipelined-rollout",
+        action="store_true",
+        help=(
+            "Double-buffered 1-step pipelined PPO: a single background worker collects "
+            "cycle t+1 with a separate CPU snapshot model while the main thread performs "
+            "the cycle-t PPO update (default off = synchronous rollout then update)."
+        ),
+    )
+    parser.add_argument(
+        "--async-ring-buffer",
+        action="store_true",
+        help=(
+            "Gate-2 Async PPO: spawned rollout-producer process with a persistent "
+            "NativeHybridVecEnv writes raw transitions into two shared-memory ping-pong "
+            "slots (bfsd_<pid>_s0/s1) while the learner computes GAE + PPO update and "
+            "syncs weights via bfsd_<pid>_w (default off = legacy sync behavior)."
+        ),
+    )
+    parser.add_argument(
+        "--async-producer-device",
+        choices=["auto", "cpu", "mps", "cuda"],
+        default=None,
+        help=(
+            "Device for the async rollout producer (default auto = learner device type). "
+            "Use cpu to isolate producer inference from the learner's MPS GPU context."
+        ),
+    )
+    parser.add_argument("--vf-coef", type=float, default=0.5)
+    parser.add_argument(
+        "--value-clip",
+        type=float,
+        default=0.0,
+        help="PPO clipped value-loss range in normalized return units (0 disables).",
+    )
+    parser.add_argument(
+        "--lr-min-frac",
+        type=float,
+        default=1.0,
+        help="Minimum LR fraction for linear decay over --ppo-total-cycles (1.0 = constant).",
+    )
+    parser.add_argument(
+        "--detach-value-trunk",
+        action="store_true",
+        help="Stop value-loss gradients at the shared Transformer trunk (critic head only).",
+    )
+    parser.add_argument(
+        "--use-privileged-critic",
+        action="store_true",
+        help=(
+            "Enable the training-only asymmetric critic reading [cls_out.detach(), "
+            "privileged_vec] from the Rust native env. Actor logits remain public-token only."
+        ),
+    )
+    parser.add_argument("--ent-coef", type=float, default=0.012)
+    parser.add_argument(
+        "--enable-subset-scorer",
+        action="store_true",
+        help=(
+            "Factored PPO: macro policy (36 actions) + pure-physics subset scorer for "
+            "macro 3 (PlayHand) / 4 (Discard) action selection."
+        ),
+    )
+    parser.add_argument(
+        "--subset-ent-coef",
+        type=float,
+        default=0.002,
+        help="Entropy bonus coefficient for the factored play/discard subset distribution.",
+    )
+    parser.add_argument(
+        "--reset-online-state",
+        action="store_true",
+        help="Ignore checkpoint online_state counters/schedule when starting a fresh PPO run.",
+    )
+    parser.add_argument(
+        "--resume-partial",
+        action="store_true",
+        help=(
+            "Restore optimizer_state_dict/rng_state/cycle metadata from a partial "
+            "checkpoint when present (legacy checkpoints without these keys load normally)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-v8-to-v9-warmstart",
+        action="store_true",
+        help=(
+            "Explicitly allow loading a v8_physics checkpoint into a v9_all_deck model, "
+            "zero-padding only global_proj.0.weight columns 190..211."
+        ),
+    )
+    parser.add_argument(
+        "--milestone-interval-sec",
+        type=float,
+        default=1800.0,
+        help="Wall-clock milestone checkpoint interval in seconds (default 1800 = 30 min).",
+    )
+    parser.add_argument(
+        "--milestone-interval-cycles",
+        type=int,
+        default=120,
+        help="Cycle-count milestone checkpoint interval (default 120 cycles).",
+    )
+    parser.add_argument(
+        "--milestone-keep",
+        type=int,
+        default=3,
+        help="Rolling milestone checkpoints to keep (default 3; 0 disables milestones).",
+    )
+    parser.add_argument(
+        "--reset-critic-head",
+        action="store_true",
+        help=(
+            "After loading the checkpoint, reinitialize only value_head / privileged "
+            "critic_mlp parameters; encoder, macro policy heads, and subset scorers "
+            "are left untouched."
+        ),
+    )
+    parser.add_argument(
+        "--critic-burnin-cycles",
+        type=int,
+        default=0,
+        help=(
+            "For the first N PPO cycles, freeze encoder/actor/subset scorers and train "
+            "only the critic head on PureWin returns; cycle N+1 onward unfreezes the "
+            "whole model for end-to-end PPO."
+        ),
+    )
+    parser.add_argument(
+        "--freeze-macro-trunk",
+        action="store_true",
+        help=(
+            "Keep encoder + 36-macro trunk (and aux heads) frozen for the whole PPO run: "
+            "only value_head/critic_mlp train during critic burn-in, then play_scorer/"
+            "disc_scorer are also unfrozen. Macro entropy/KL terms are excluded from the "
+            "loss so only subset policy/entropy + critic value loss update. Requires "
+            "--enable-subset-scorer. Records macro_trunk_hash_changed in the summary."
+        ),
+    )
+    parser.add_argument(
+        "--value-mean-override",
+        type=float,
+        default=None,
+        help="Optional runtime override for reward/value normalization mean (checkpoint stats untouched).",
+    )
+    parser.add_argument(
+        "--value-std-override",
+        type=float,
+        default=None,
+        help="Optional runtime override for reward/value normalization std (checkpoint stats untouched).",
+    )
+    parser.add_argument(
+        "--play-score-prior-init",
+        type=float,
+        default=0.0,
+        help=(
+            "Initial weight of the learnable pure-physics Play subset score-ratio "
+            "prior (0.0 disables it; legacy behavior/checkpoints are bit-identical)."
+        ),
+    )
+    parser.add_argument(
+        "--shop-ent-mult",
+        type=float,
+        default=2.0,
+        help=(
+            "Phase-weighted entropy multiplier for shop/pack samples (default 2.0; "
+            "pure_progress_win / convex_progress_win require <= 1.0, recommended 0.5)."
+        ),
+    )
+    parser.add_argument("--combat-ent-mult", type=float, default=0.35)
+    parser.add_argument("--clip-range", type=float, default=0.2)
+    parser.add_argument("--target-kl", type=float, default=0.03)
+    parser.add_argument("--gamma", type=float, default=0.998)
+    parser.add_argument("--gae-lambda", type=float, default=0.94)
+    parser.add_argument("--max-grad-norm", type=float, default=0.5)
+
+    # Teacher KL schedule
+    parser.add_argument("--kl-beta0", type=float, default=0.05)
+    parser.add_argument(
+        "--phase-kl-mode",
+        choices=["sample", "macro"],
+        default="sample",
+        help="Teacher-KL reduction: sample-weighted (legacy) or equal budget per active phase.",
+    )
+    parser.add_argument("--kl-temp", type=float, default=1.5)
+    parser.add_argument("--kl-decay-fraction", type=float, default=0.25)
+    parser.add_argument(
+        "--shop-kl-mult",
+        type=float,
+        default=1.0,
+        help="Extra anchor-KL weight on shop-phase samples (1.0 = uniform beta).",
+    )
+    parser.add_argument("--kl-hard-cutoff", type=float, default=0.60)
+    parser.add_argument(
+        "--kl-min-beta",
+        type=float,
+        default=0.0,
+        help=(
+            "Constant floor for the teacher-KL beta schedule; disables the 60%% "
+            "hard cutoff/decay drop when set equal to --kl-beta0 (e.g. 0.03)."
+        ),
+    )
+    parser.add_argument("--kl-stable-approx-kl", type=float, default=0.02)
+    parser.add_argument("--kl-stable-ev", type=float, default=0.60)
+    parser.add_argument(
+        "--enable-plr",
+        action="store_true",
+        help=(
+            "Enable Prioritized Level Replay: schedule explicit (seed, stake) "
+            "resets from a priority buffer keyed by completed-episode mean |GAE|."
+        ),
+    )
+    parser.add_argument(
+        "--plr-replay-prob",
+        type=float,
+        default=0.30,
+        help="Probability of replaying a buffered (seed, stake) once buffer >= ready size.",
+    )
+    parser.add_argument(
+        "--plr-buffer-size",
+        type=int,
+        default=4096,
+        help="Max buffered (seed, stake) episodes for PLR (legacy alias for --plr-capacity).",
+    )
+    parser.add_argument(
+        "--plr-capacity",
+        type=int,
+        default=None,
+        help=(
+            "Total PLR buffer capacity (evenly split across stakes when "
+            "--plr-stratified; overrides --plr-buffer-size when set)."
+        ),
+    )
+    parser.add_argument(
+        "--plr-staleness-coef",
+        type=float,
+        default=0.30,
+        help="Mix weight rho for staleness distribution in PLR replay sampling.",
+    )
+    parser.add_argument(
+        "--plr-temperature",
+        type=float,
+        default=1.0,
+        help=(
+            "Rank-prioritized PLR temperature T (paper default 1.0 -> rank^-1); "
+            "used unless the legacy --plr-temp flag is explicitly supplied."
+        ),
+    )
+    parser.add_argument(
+        "--plr-temp",
+        type=float,
+        default=None,
+        help="Legacy alias for --plr-temperature; overrides it when explicitly set.",
+    )
+    parser.add_argument(
+        "--plr-ready-size",
+        type=int,
+        default=512,
+        help=(
+            "Total warmup episode count before PLR replay sampling activates "
+            "(split evenly per stake when stratified; legacy alias for --plr-warmup-seeds)."
+        ),
+    )
+    parser.add_argument(
+        "--plr-warmup-seeds",
+        type=int,
+        default=None,
+        help=(
+            "Total warmup episode count before PLR replay sampling activates "
+            "(overrides --plr-ready-size when set; split evenly per stake when "
+            "--plr-stratified, e.g. 512 / 4 stakes = 128 per stake)."
+        ),
+    )
+    parser.add_argument(
+        "--plr-stratified",
+        action="store_true",
+        help=(
+            "Use independent per-stake PLR buffers: replay picks a stake from "
+            "--stake-mix then samples only within that stake's buffer."
+        ),
+    )
+    parser.add_argument(
+        "--plr-max-replays",
+        type=int,
+        default=8,
+        help=(
+            "Evict and block re-entry for a (seed, stake) PLR entry after this many "
+            "replays (<= 0 disables the limit)."
+        ),
+    )
+    parser.add_argument(
+        "--plr-score-mode",
+        choices=["abs_gae", "pvl"],
+        default="abs_gae",
+        help=(
+            "PLR episode priority score: abs_gae = mean(|GAE|) (legacy), "
+            "pvl = mean(max(GAE, 0)) (Positive Value Loss)."
+        ),
+    )
+    parser.add_argument("--ppo-total-cycles", type=int, default=6)
+
+    args = parser.parse_args()
+    auto_hw_record = finalize_hardware_args(args)
+    if auto_hw_record.get("enabled"):
+        detected = auto_hw_record.get("detected") or {}
+        resolved = auto_hw_record.get("resolved") or {}
+        print(
+            "[auto-hw] "
+            f"system={detected.get('system')} machine={detected.get('machine')} "
+            f"hw.ncpu={detected.get('ncpu')} "
+            f"hw.perflevel0.physicalcpu={detected.get('perflevel0_physicalcpu')} "
+            f"hw.perflevel1.physicalcpu={detected.get('perflevel1_physicalcpu')} "
+            f"mode={resolved.get('mode')} device={args.device} "
+            f"amp_bf16={bool(args.amp_bf16)} torch_threads={int(args.torch_threads)} "
+            f"n_threads={int(args.n_threads)} pin_memory={bool(resolved.get('pin_memory'))}",
+            flush=True,
+        )
+    torch.set_num_threads(int(args.torch_threads))
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    device = torch.device(args.device)
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(
+            0.85,
+            int(device.index) if device.index is not None else torch.cuda.current_device(),
+        )
+    reward_cfg, ppo_cfg = load_config_file(args.reward_config)
+
+    if args.stage == "dryrun":
+        run_dryrun(args, device=device, reward_cfg=reward_cfg)
+    elif args.stage == "critic":
+        run_critic(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
+    else:
+        run_ppo(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
+
+
+if __name__ == "__main__":
+    main()
+

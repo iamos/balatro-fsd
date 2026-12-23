@@ -1,0 +1,1039 @@
+"""Pre-allocated rollout buffer, shared-memory layout specs, and buffer evaluation."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import random
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from balatro_fsd.training.encoder import ENTITY_DIM, GLOBAL_DIM, MAX_ENTITIES
+from balatro_fsd.training.token_encoder import (
+    ENTITY_SLOTS,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_OFFSETS_V8,
+    GROUP_MAX_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    encode_entity_tokens,
+    group_dims_for_version,
+    normalize_obs_version,
+)
+from balatro_fsd.training.token_model import (
+    POINTER_CARD_ENTITY_SLOTS,
+    POINTER_CARD_MAX_STEPS,
+    POINTER_CARD_STOP_INDEX,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    PRIV_DIM,
+    SUBSET_FEAT_DIM,
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+
+SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
+NUM_MACRO_ACTIONS = 36
+# Flattened group offsets in the native Rust token buffer (`[hand, jokers, consumables, shop, pack]`).
+GROUP_FLAT_OFFSETS: tuple[int, ...] = tuple(
+    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
+    for i in range(len(TOKEN_GROUPS) + 1)
+)
+GROUP_FLAT_DIM = GROUP_FLAT_OFFSETS[-1]
+
+
+def group_flat_offsets_for_version(version: str = "v7") -> tuple[int, ...]:
+    normalized = normalize_obs_version(version)
+    return GROUP_FLAT_OFFSETS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_OFFSETS
+
+
+def group_flat_dim_for_version(version: str = "v7") -> int:
+    normalized = normalize_obs_version(version)
+    return GROUP_FLAT_DIM_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_DIM
+
+
+def global_token_dim_for_version(version: str = "v7") -> int:
+    normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V9:
+        return GLOBAL_TOKEN_DIM_V9
+    if normalized == OBS_VERSION_V8:
+        return GLOBAL_TOKEN_DIM_V8
+    return GLOBAL_TOKEN_DIM
+
+# Canonical phase one-hot order (matches encoder.py / Rust encoder):
+# 0=blind_select, 1=selecting_hand, 2=round_eval, 3=shop, 4=pack_opening, 5=game_over.
+PHASE_NAMES: tuple[str, ...] = (
+    "blind_select",
+    "selecting_hand",
+    "round_eval",
+    "shop",
+    "pack_opening",
+    "game_over",
+)
+# Teacher-head routing used by both the MLP teacher and the token policy heads:
+# blind/round_eval -> blind_head, selecting_hand -> combat_head, shop -> shop_head,
+# pack_opening -> pack_head, game_over/other -> action_net fallback.
+PHASE_HEAD: tuple[str, ...] = (
+    "blind",
+    "combat",
+    "blind",
+    "shop",
+    "pack",
+    "other",
+)
+CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
+    "value_head.",
+    "p_win_head.",
+    "ante_head.",
+    "critic_mlp.",
+)
+
+
+from balatro_fsd.training.metrics import PhaseMetrics, ValueBucketMetrics
+from balatro_fsd.training.policy_math import (
+    SUBSET_MAX,
+    encode_step,
+    masked_entropy,
+    masked_teacher_kl,
+    masked_type_teacher_kl,
+    phase_index_from_global,
+    phase_macro_mean,
+    slice_token_inputs_for_model,
+    teacher_logits_and_value,
+)
+
+_ROLLOUT_LAYOUT_ALIGN_BYTES = 64
+
+
+def _align_up(value: int, alignment: int) -> int:
+    align = max(1, int(alignment))
+    return ((int(value) + align - 1) // align) * align
+
+
+def rollout_buffer_field_specs(
+    capacity: int,
+    *,
+    enable_subset_scorer: bool = False,
+    pointer_mode: bool = False,
+    obs_version: str = "v7",
+) -> list[tuple[str, tuple[int, ...], np.dtype, torch.dtype | None]]:
+    """Deterministic ordered layout specs for every ``TokenRolloutBuffer`` array.
+
+    ``torch_dtype is None`` marks arrays that are always plain numpy storage even on
+    CUDA pinned-memory hosts (matching legacy behavior for subset masks/counts and
+    pointer metadata).
+    """
+    if pointer_mode and not enable_subset_scorer:
+        raise ValueError("pointer_mode rollout buffer requires enable_subset_scorer")
+    cap = int(capacity)
+    obs_v = normalize_obs_version(obs_version)
+    global_dim = global_token_dim_for_version(obs_v)
+    g_dims = group_dims_for_version(obs_v)
+    specs: list[tuple[str, tuple[int, ...], np.dtype, torch.dtype | None]] = []
+
+    def _add(
+        key: str,
+        shape: tuple[int, ...],
+        np_dtype: Any,
+        torch_dtype: torch.dtype | None,
+    ) -> None:
+        specs.append(
+            (
+                key,
+                tuple(int(x) for x in shape),
+                np.dtype(np_dtype),
+                torch_dtype,
+            )
+        )
+
+    _add("global_feats", (cap, global_dim), np.float32, torch.float32)
+    for name in TOKEN_GROUPS:
+        _add(
+            f"groups.{name}",
+            (cap, GROUP_MAX_SLOTS[name], g_dims[name]),
+            np.float32,
+            torch.float32,
+        )
+    _add("cat_ids", (cap, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS), np.int64, torch.int64)
+    _add("pad_mask", (cap, TOKEN_SEQ_LEN), np.bool_, torch.bool)
+    # Training-only privileged critic features (never public obs/policy input).
+    _add("privileged", (cap, PRIV_DIM), np.float32, torch.float32)
+    _add("action_mask", (cap, NUM_MACRO_ACTIONS), np.bool_, torch.bool)
+    _add("actions", (cap,), np.int64, torch.int64)
+    _add("log_probs", (cap,), np.float32, torch.float32)
+    _add("values", (cap,), np.float32, torch.float32)
+    _add("rewards", (cap,), np.float32, torch.float32)
+    _add("dones", (cap,), np.bool_, torch.bool)
+    _add("teacher_logits", (cap, NUM_MACRO_ACTIONS), np.float32, torch.float32)
+    _add("teacher_values", (cap,), np.float32, torch.float32)
+    _add("phase_idx", (cap,), np.int64, torch.int64)
+    _add("ante", (cap,), np.float32, torch.float32)
+    _add("dollars", (cap,), np.float32, torch.float32)
+    # Factored PPO subset action storage for macro 3 (PlayHand) / 4 (Discard).
+    # Only rows whose macro action is 3 or 4 are populated; other rows stay zero.
+    if enable_subset_scorer:
+        _add("subset_masks", (cap, SUBSET_MAX), np.uint16, None)
+        _add("subset_feats", (cap, SUBSET_MAX, SUBSET_FEAT_DIM), np.float16, torch.float16)
+        _add("subset_counts", (cap,), np.int16, None)
+        _add("subset_chosen", (cap,), np.int16, None)
+    if pointer_mode:
+        _add("action_type_mask", (cap, POINTER_NUM_ACTION_TYPES), np.bool_, None)
+        _add(
+            "entity_mask",
+            (cap, POINTER_NUM_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN),
+            np.bool_,
+            None,
+        )
+        _add("card_active", (cap, POINTER_NUM_CARD_ENTITIES), np.uint8, None)
+        _add("card_min", (cap, POINTER_NUM_CARD_ENTITIES), np.uint8, None)
+        _add("card_max", (cap, POINTER_NUM_CARD_ENTITIES), np.uint8, None)
+        _add("card_allowed", (cap, POINTER_NUM_CARD_ENTITIES), np.uint32, None)
+        _add("card_forced", (cap, POINTER_NUM_CARD_ENTITIES), np.uint32, None)
+        _add("pointer_entity_slots", (cap,), np.int64, None)
+        _add("pointer_card_targets", (cap,), np.int64, None)
+        _add("teacher_type_log_probs", (cap, POINTER_NUM_ACTION_TYPES), np.float32, None)
+    return specs
+
+
+def compute_rollout_buffer_layout(
+    capacity: int,
+    *,
+    enable_subset_scorer: bool = False,
+    pointer_mode: bool = False,
+    obs_version: str = "v7",
+) -> dict[str, Any]:
+    """Compute 64-byte-aligned byte offsets for a single contiguous shared-memory slot."""
+    specs = rollout_buffer_field_specs(
+        capacity,
+        enable_subset_scorer=enable_subset_scorer,
+        pointer_mode=pointer_mode,
+        obs_version=obs_version,
+    )
+    offset = 0
+    fields: dict[str, dict[str, Any]] = {}
+    for key, shape, dtype, _torch_dtype in specs:
+        off = _align_up(offset, _ROLLOUT_LAYOUT_ALIGN_BYTES)
+        nbytes = int(np.prod(shape, dtype=np.int64)) * int(dtype.itemsize)
+        fields[key] = {
+            "offset": int(off),
+            "shape": list(shape),
+            "dtype": dtype.name,
+            "nbytes": int(nbytes),
+        }
+        offset = off + nbytes
+    return {
+        "capacity": int(capacity),
+        "obs_version": normalize_obs_version(obs_version),
+        "enable_subset_scorer": bool(enable_subset_scorer),
+        "pointer_mode": bool(pointer_mode),
+        "alignment": int(_ROLLOUT_LAYOUT_ALIGN_BYTES),
+        "fields": fields,
+        "used_bytes": int(offset),
+        "total_bytes": int(_align_up(offset, 4096)),
+    }
+
+
+class TokenRolloutBuffer:
+    """Fixed-capacity token rollout buffer for small on-policy PPO pilots."""
+
+    def __init__(
+        self,
+        capacity: int,
+        *,
+        pin_memory: bool = False,
+        enable_subset_scorer: bool = False,
+        pointer_mode: bool = False,
+        obs_version: str = "v7",
+        shared_memory: Any | None = None,
+    ) -> None:
+        self.capacity = int(capacity)
+        self.size = 0
+        self.enable_subset_scorer = bool(enable_subset_scorer)
+        self.pointer_mode = bool(pointer_mode)
+        self.obs_version = normalize_obs_version(obs_version)
+        self.global_token_dim = global_token_dim_for_version(self.obs_version)
+        self.group_dims = group_dims_for_version(self.obs_version)
+        self.group_flat_offsets = group_flat_offsets_for_version(self.obs_version)
+        self.group_flat_dim = self.group_flat_offsets[-1]
+        self.is_pinned = bool(
+            pin_memory and shared_memory is None and torch.cuda.is_available()
+        )
+        self._pinned_backing: list[torch.Tensor] = []
+        self.shared_memory = shared_memory
+        self.shared_layout = compute_rollout_buffer_layout(
+            capacity,
+            enable_subset_scorer=self.enable_subset_scorer,
+            pointer_mode=self.pointer_mode,
+            obs_version=self.obs_version,
+        )
+        specs = rollout_buffer_field_specs(
+            capacity,
+            enable_subset_scorer=self.enable_subset_scorer,
+            pointer_mode=self.pointer_mode,
+            obs_version=self.obs_version,
+        )
+
+        def _zeros(
+            shape: tuple[int, ...],
+            np_dtype: Any,
+            torch_dtype: torch.dtype | None,
+        ) -> np.ndarray:
+            if self.is_pinned and torch_dtype is not None:
+                # Hold the rollout storage in page-locked CPU memory so small-VRAM CUDA
+                # hosts can copy microbatches H2D with non_blocking=True without spill.
+                backing = torch.zeros(shape, dtype=torch_dtype, pin_memory=True)
+                self._pinned_backing.append(backing)
+                return backing.numpy()
+            return np.zeros(shape, dtype=np_dtype)
+
+        arrays: dict[str, np.ndarray] = {}
+        for key, shape, np_dtype, torch_dtype in specs:
+            if shared_memory is not None:
+                offset = int(self.shared_layout["fields"][key]["offset"])
+                arrays[key] = np.ndarray(
+                    shape,
+                    dtype=np_dtype,
+                    buffer=shared_memory.buf,
+                    offset=offset,
+                )
+            else:
+                arrays[key] = _zeros(shape, np_dtype, torch_dtype)
+
+        self.global_feats = arrays["global_feats"]
+        self.groups = {
+            name: arrays[f"groups.{name}"] for name in TOKEN_GROUPS
+        }
+        self.cat_ids = arrays["cat_ids"]
+        self.pad_mask = arrays["pad_mask"]
+        self.privileged = arrays["privileged"]
+        self.action_mask = arrays["action_mask"]
+        self.actions = arrays["actions"]
+        self.log_probs = arrays["log_probs"]
+        self.values = arrays["values"]
+        self.rewards = arrays["rewards"]
+        self.dones = arrays["dones"]
+        self.teacher_logits = arrays["teacher_logits"]
+        self.teacher_values = arrays["teacher_values"]
+        self.phase_idx = arrays["phase_idx"]
+        self.ante = arrays["ante"]
+        self.dollars = arrays["dollars"]
+        if self.enable_subset_scorer:
+            self.subset_masks = arrays["subset_masks"]
+            self.subset_feats = arrays["subset_feats"]
+            self.subset_counts = arrays["subset_counts"]
+            self.subset_chosen = arrays["subset_chosen"]
+        if self.pointer_mode:
+            self.action_type_mask = arrays["action_type_mask"]
+            self.entity_mask = arrays["entity_mask"]
+            self.card_active = arrays["card_active"]
+            self.card_min = arrays["card_min"]
+            self.card_max = arrays["card_max"]
+            self.card_allowed = arrays["card_allowed"]
+            self.card_forced = arrays["card_forced"]
+            self.pointer_entity_slots = arrays["pointer_entity_slots"]
+            self.pointer_card_targets = arrays["pointer_card_targets"]
+            self.teacher_type_log_probs = arrays["teacher_type_log_probs"]
+
+    def zero_in_place(self) -> None:
+        """Zero every field view (used once for fresh shared-memory slots)."""
+        arrays: list[np.ndarray] = [self.global_feats]
+        arrays.extend(self.groups[name] for name in TOKEN_GROUPS)
+        arrays.extend(
+            [
+                self.cat_ids,
+                self.pad_mask,
+                self.privileged,
+                self.action_mask,
+                self.actions,
+                self.log_probs,
+                self.values,
+                self.rewards,
+                self.dones,
+                self.teacher_logits,
+                self.teacher_values,
+                self.phase_idx,
+                self.ante,
+                self.dollars,
+            ]
+        )
+        if self.enable_subset_scorer:
+            arrays.extend(
+                [
+                    self.subset_masks,
+                    self.subset_feats,
+                    self.subset_counts,
+                    self.subset_chosen,
+                ]
+            )
+        if self.pointer_mode:
+            arrays.extend(
+                [
+                    self.action_type_mask,
+                    self.entity_mask,
+                    self.card_active,
+                    self.card_min,
+                    self.card_max,
+                    self.card_allowed,
+                    self.card_forced,
+                    self.pointer_entity_slots,
+                    self.pointer_card_targets,
+                    self.teacher_type_log_probs,
+                ]
+            )
+        for arr in arrays:
+            arr.fill(0)
+
+    def __len__(self) -> int:
+        return self.size
+
+    def add(
+        self,
+        tokens: dict[str, Any],
+        action_mask: np.ndarray,
+        *,
+        action: int,
+        log_prob: float,
+        value: float,
+        reward: float,
+        done: bool,
+        teacher_logits: np.ndarray | torch.Tensor | None,
+        teacher_value: float,
+        phase_idx: int,
+        ante: float = 0.0,
+        dollars: float = 0.0,
+        privileged: np.ndarray | None = None,
+    ) -> None:
+        if self.size >= self.capacity:
+            raise IndexError("TokenRolloutBuffer capacity exceeded")
+        i = self.size
+        self.global_feats[i] = tokens["global"]
+        for name in TOKEN_GROUPS:
+            self.groups[name][i] = tokens["groups"][name]
+        self.cat_ids[i] = tokens["cat_ids"]
+        self.pad_mask[i] = tokens["pad_mask"]
+        if privileged is not None:
+            self.privileged[i] = np.asarray(privileged, dtype=np.float32).reshape(-1)
+        self.action_mask[i] = action_mask
+        self.actions[i] = int(action)
+        self.log_probs[i] = float(log_prob)
+        self.values[i] = float(value)
+        self.rewards[i] = float(reward)
+        self.dones[i] = bool(done)
+        if teacher_logits is None:
+            self.teacher_logits[i] = 0.0
+        else:
+            if isinstance(teacher_logits, torch.Tensor):
+                self.teacher_logits[i] = teacher_logits.detach().cpu().numpy().reshape(-1)
+            else:
+                self.teacher_logits[i] = np.asarray(teacher_logits, dtype=np.float32).reshape(-1)
+        self.teacher_values[i] = float(teacher_value)
+        self.phase_idx[i] = int(phase_idx)
+        self.ante[i] = float(ante)
+        self.dollars[i] = float(dollars)
+        self.size += 1
+
+    def write_native_observations_at(
+        self,
+        indices: np.ndarray,
+        *,
+        global_buf: np.ndarray,
+        group_buf: np.ndarray,
+        cat_buf: np.ndarray,
+        pad_buf: np.ndarray,
+        action_mask: np.ndarray,
+        privileged_buf: np.ndarray | None = None,
+    ) -> None:
+        """Scatter native token/obs buffer rows into ``buffer[indices]``."""
+        idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+        count = int(idx.shape[0])
+        if count == 0:
+            return
+        if idx.min() < 0 or idx.max() >= self.capacity:
+            raise IndexError("TokenRolloutBuffer index out of range")
+        if global_buf.shape[1] != self.global_token_dim:
+            raise ValueError("global buffer width mismatch")
+        if cat_buf.shape[1] != TOKEN_SEQ_LEN - 1 or cat_buf.shape[2] != NUM_CAT_FIELDS:
+            raise ValueError("cat buffer shape mismatch")
+        if privileged_buf is not None:
+            priv_src = np.asarray(privileged_buf, dtype=np.float32)
+            if priv_src.ndim != 2 or priv_src.shape[1] != PRIV_DIM:
+                raise ValueError(f"privileged buffer must be [B, {PRIV_DIM}]")
+            self.privileged[idx] = priv_src[:count]
+        self.global_feats[idx] = global_buf[:count]
+        group_src = np.ascontiguousarray(group_buf[:count], dtype=np.float32)
+        if group_src.shape[1] != self.group_flat_dim:
+            raise ValueError("group buffer width mismatch")
+        for i, name in enumerate(TOKEN_GROUPS):
+            slots, dim = GROUP_MAX_SLOTS[name], self.group_dims[name]
+            block = group_src[:, self.group_flat_offsets[i] : self.group_flat_offsets[i + 1]]
+            self.groups[name][idx] = block.reshape(count, slots, dim)
+        self.cat_ids[idx] = cat_buf[:count]
+        self.pad_mask[idx] = pad_buf[:count].astype(bool, copy=False)
+        self.action_mask[idx] = action_mask[:count].astype(bool, copy=False)
+        max_idx = int(idx.max()) + 1
+        if self.size < max_idx:
+            self.size = max_idx
+
+    def write_native_observations(
+        self,
+        start: int,
+        count: int,
+        *,
+        global_buf: np.ndarray,
+        group_buf: np.ndarray,
+        cat_buf: np.ndarray,
+        pad_buf: np.ndarray,
+        action_mask: np.ndarray,
+        privileged_buf: np.ndarray | None = None,
+    ) -> None:
+        """Copy the first ``count`` rows of native token/obs buffers into ``[start:start+count]``."""
+        end = start + count
+        if end > self.capacity:
+            raise IndexError("TokenRolloutBuffer capacity exceeded")
+        self.write_native_observations_at(
+            np.arange(start, end, dtype=np.int64),
+            global_buf=global_buf,
+            group_buf=group_buf,
+            cat_buf=cat_buf,
+            pad_buf=pad_buf,
+            action_mask=action_mask,
+            privileged_buf=privileged_buf,
+        )
+
+    def write_native_subsets_at(
+        self,
+        indices: np.ndarray,
+        *,
+        actions: np.ndarray,
+        play_masks: np.ndarray,
+        play_feats: np.ndarray,
+        play_counts: np.ndarray,
+        disc_masks: np.ndarray,
+        disc_feats: np.ndarray,
+        disc_counts: np.ndarray,
+        chosen_idx: np.ndarray,
+    ) -> None:
+        """Scatter subset data for macro 3/4 rows into ``buffer[indices]``."""
+        if not self.enable_subset_scorer:
+            return
+        idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+        act = np.asarray(actions, dtype=np.int64).reshape(-1)
+        if idx.shape[0] != act.shape[0]:
+            raise ValueError("subset scatter actions/indices mismatch")
+        chosen = np.asarray(chosen_idx, dtype=np.int64).reshape(-1)
+        play_rows = np.nonzero(act == 3)[0]
+        if play_rows.size:
+            dst = idx[play_rows]
+            cnt = np.asarray(play_counts, dtype=np.int64)[play_rows]
+            self.subset_masks[dst] = play_masks[play_rows].astype(np.uint16, copy=False)
+            self.subset_feats[dst] = play_feats[play_rows].astype(np.float16, copy=False)
+            self.subset_counts[dst] = cnt.astype(np.int16)
+            self.subset_chosen[dst] = chosen[play_rows].astype(np.int16)
+        disc_rows = np.nonzero(act == 4)[0]
+        if disc_rows.size:
+            dst = idx[disc_rows]
+            cnt = np.asarray(disc_counts, dtype=np.int64)[disc_rows]
+            self.subset_masks[dst] = disc_masks[disc_rows].astype(np.uint16, copy=False)
+            self.subset_feats[dst] = disc_feats[disc_rows].astype(np.float16, copy=False)
+            self.subset_counts[dst] = cnt.astype(np.int16)
+            self.subset_chosen[dst] = chosen[disc_rows].astype(np.int16)
+        # Rows that are not Play/Discard must carry zeroed subset metadata so a reused
+        # shared-memory slot is bit-identical to a fresh zero-initialized buffer.
+        other_rows = np.nonzero((act != 3) & (act != 4))[0]
+        if other_rows.size:
+            dst = idx[other_rows]
+            self.subset_masks[dst] = 0
+            self.subset_feats[dst] = 0
+            self.subset_counts[dst] = 0
+            self.subset_chosen[dst] = 0
+
+    def write_native_pointer_at(
+        self,
+        indices: np.ndarray,
+        *,
+        action_type_mask_u32: np.ndarray | None = None,
+        entity_mask_u64: np.ndarray | None = None,
+        action_type_mask_bool: np.ndarray | None = None,
+        entity_mask_bool: np.ndarray | None = None,
+        card_active: np.ndarray,
+        card_min: np.ndarray,
+        card_max: np.ndarray,
+        card_allowed: np.ndarray,
+        card_forced: np.ndarray,
+        entity_slots: np.ndarray,
+        card_targets: np.ndarray,
+    ) -> None:
+        """Scatter pointer mask metadata + sampled entity/card targets into the buffer."""
+        if not self.pointer_mode:
+            return
+        idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+        count = int(idx.shape[0])
+        if count == 0:
+            return
+        if idx.min() < 0 or idx.max() >= self.capacity:
+            raise IndexError("TokenRolloutBuffer index out of range")
+        if action_type_mask_bool is not None:
+            self.action_type_mask[idx] = action_type_mask_bool[:count]
+        else:
+            assert action_type_mask_u32 is not None
+            at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
+            at_u32 = np.asarray(action_type_mask_u32, dtype=np.uint32)[:count]
+            self.action_type_mask[idx] = (
+                (at_u32[:, None] >> at_bits[None, :]) & np.uint32(1)
+            ).astype(bool)
+        if entity_mask_bool is not None:
+            self.entity_mask[idx] = entity_mask_bool[:count]
+        else:
+            assert entity_mask_u64 is not None
+            ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+            ent_u64 = np.asarray(entity_mask_u64, dtype=np.uint64)[:count]
+            self.entity_mask[idx] = (
+                (ent_u64[:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
+            ).astype(bool)
+        self.card_active[idx] = np.asarray(card_active, dtype=np.uint8)[:count]
+        self.card_min[idx] = np.asarray(card_min, dtype=np.uint8)[:count]
+        self.card_max[idx] = np.asarray(card_max, dtype=np.uint8)[:count]
+        self.card_allowed[idx] = np.asarray(card_allowed, dtype=np.uint32)[:count]
+        self.card_forced[idx] = np.asarray(card_forced, dtype=np.uint32)[:count]
+        self.pointer_entity_slots[idx] = np.asarray(entity_slots, dtype=np.int64)[:count]
+        self.pointer_card_targets[idx] = np.asarray(card_targets, dtype=np.int64)[:count]
+
+    def batch_tensors(
+        self,
+        indices: np.ndarray | torch.Tensor | None = None,
+        *,
+        device: torch.device,
+        non_blocking: bool = False,
+        include_subsets: bool = True,
+        include_pointer: bool = True,
+        include_privileged: bool = True,
+    ) -> dict[str, Any]:
+        if self.size == 0:
+            raise ValueError("Empty rollout buffer")
+        if indices is None:
+            idx = np.arange(self.size)
+        elif isinstance(indices, torch.Tensor):
+            idx = indices.detach().cpu().numpy()
+        else:
+            idx = np.asarray(indices)
+        # The rollout buffer itself is always CPU-resident numpy storage. For CUDA
+        # training, stage each requested (micro)batch through pinned host memory so the
+        # H2D copy can overlap with the previous microbatch's forward/backward.
+        use_pinned = bool(non_blocking) and device.type == "cuda"
+
+        def _to_device(arr: np.ndarray, *, dtype: torch.dtype | None = None) -> torch.Tensor:
+            t = torch.from_numpy(arr)
+            if dtype is not None:
+                t = t.to(dtype=dtype)
+            if use_pinned:
+                t = t.pin_memory()
+                return t.to(device, non_blocking=True)
+            return t.to(device)
+
+        g = _to_device(self.global_feats[idx])
+        groups = [_to_device(self.groups[name][idx]) for name in TOKEN_GROUPS]
+        cats = _to_device(self.cat_ids[idx], dtype=torch.long)
+        pad = _to_device(self.pad_mask[idx])
+        priv = (
+            _to_device(self.privileged[idx])
+            if include_privileged
+            else None
+        )
+        mask = _to_device(self.action_mask[idx])
+        out: dict[str, Any] = {
+            "global": g,
+            "groups": groups,
+            "cat_ids": cats,
+            "pad_mask": pad,
+            "privileged": priv,
+            "action_mask": mask,
+        }
+        if include_subsets and self.enable_subset_scorer:
+            out["subset_masks"] = _to_device(
+                np.ascontiguousarray(self.subset_masks[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["subset_feats"] = _to_device(
+                self.subset_feats[idx], dtype=torch.float32
+            )
+            out["subset_counts"] = _to_device(
+                np.ascontiguousarray(self.subset_counts[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["subset_chosen"] = _to_device(
+                np.ascontiguousarray(self.subset_chosen[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+        if include_pointer and self.pointer_mode:
+            out["action_type_mask"] = _to_device(self.action_type_mask[idx])
+            out["entity_mask"] = _to_device(self.entity_mask[idx])
+            out["card_active"] = _to_device(
+                np.ascontiguousarray(self.card_active[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["card_min"] = _to_device(
+                np.ascontiguousarray(self.card_min[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["card_max"] = _to_device(
+                np.ascontiguousarray(self.card_max[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["card_allowed"] = _to_device(
+                np.ascontiguousarray(self.card_allowed[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["card_forced"] = _to_device(
+                np.ascontiguousarray(self.card_forced[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["pointer_entity_slots"] = _to_device(
+                np.ascontiguousarray(self.pointer_entity_slots[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+            out["pointer_card_targets"] = _to_device(
+                np.ascontiguousarray(self.pointer_card_targets[idx], dtype=np.int64),
+                dtype=torch.long,
+            )
+        return out
+
+    def active_subset_batch(
+        self,
+        idx_np: np.ndarray,
+        *,
+        device: torch.device,
+        non_blocking: bool = False,
+    ) -> dict[str, torch.Tensor]:
+        """Transfer only active Play/Discard subset rows (fp16 H2D -> fp32 on device)."""
+        use_pinned = bool(non_blocking) and device.type == "cuda"
+
+        def _to_dev(arr: np.ndarray, *, dtype: torch.dtype | None = None) -> torch.Tensor:
+            t = torch.from_numpy(np.ascontiguousarray(arr))
+            if dtype is not None:
+                t = t.to(dtype=dtype)
+            if use_pinned:
+                t = t.pin_memory()
+                return t.to(device, non_blocking=True)
+            return t.to(device)
+
+        acts = self.actions[idx_np]
+        cnts = self.subset_counts[idx_np].reshape(-1)
+        play_rel = np.nonzero((acts == 3) & (cnts > 0))[0]
+        disc_rel = np.nonzero((acts == 4) & (cnts > 0))[0]
+        out: dict[str, torch.Tensor] = {
+            "play_idx": _to_dev(play_rel.astype(np.int64, copy=False)),
+            "disc_idx": _to_dev(disc_rel.astype(np.int64, copy=False)),
+        }
+        for prefix, rel in (("play", play_rel), ("disc", disc_rel)):
+            if rel.size == 0:
+                continue
+            gidx = idx_np[rel]
+            out[f"{prefix}_masks_act"] = _to_dev(
+                self.subset_masks[gidx].astype(np.int64, copy=False), dtype=torch.long
+            )
+            # IEEE-754 float16 -> float32 widening is 0-ULP exact on CPU/MPS/CUDA.
+            feats_dev = _to_dev(self.subset_feats[gidx])
+            out[f"{prefix}_feats_act"] = (
+                feats_dev.float() if feats_dev.dtype == torch.float16 else feats_dev
+            )
+            out[f"{prefix}_counts_act"] = _to_dev(
+                self.subset_counts[gidx].astype(np.int64, copy=False), dtype=torch.long
+            )
+            out[f"{prefix}_chosen_act"] = _to_dev(
+                self.subset_chosen[gidx].astype(np.int64, copy=False), dtype=torch.long
+            )
+        return out
+
+    def compact_byte_size(
+        self,
+        *,
+        include_pointer: bool = True,
+        include_privileged: bool = True,
+    ) -> int:
+        n = int(self.size)
+        if n <= 0:
+            return 0
+        total = self.global_feats[:n].nbytes + self.pad_mask[:n].nbytes + self.action_mask[:n].nbytes
+        total += self.cat_ids[:n].size * 8
+        total += sum(self.groups[name][:n].nbytes for name in TOKEN_GROUPS)
+        total += n * 8 * 2  # actions + phase_idx as int64
+        if include_privileged:
+            total += self.privileged[:n].nbytes
+        if include_pointer and self.pointer_mode:
+            total += self.action_type_mask[:n].nbytes + self.entity_mask[:n].nbytes
+            total += n * 8 * 7  # 5 card_* + 2 pointer_* as int64
+        return int(total)
+
+    def stage_compact_tensors(
+        self,
+        *,
+        device: torch.device,
+        max_bytes: int = 1_500_000_000,
+        non_blocking: bool = False,
+        include_privileged: bool = True,
+    ) -> dict[str, Any] | None:
+        """Stage compact non-subset tensors on device once per cycle (device-neutral)."""
+        if self.size <= 0:
+            return None
+        est = self.compact_byte_size(
+            include_pointer=self.pointer_mode,
+            include_privileged=include_privileged,
+        )
+        if est > int(max_bytes):
+            return None
+        n = int(self.size)
+        base = self.batch_tensors(
+            np.arange(n, dtype=np.int64),
+            device=device,
+            non_blocking=non_blocking,
+            include_subsets=False,
+            include_pointer=self.pointer_mode,
+            include_privileged=include_privileged,
+        )
+        base["actions"] = torch.from_numpy(np.ascontiguousarray(self.actions[:n])).long().to(device)
+        base["phase_idx"] = torch.from_numpy(np.ascontiguousarray(self.phase_idx[:n])).long().to(device)
+        if self.pointer_mode:
+            base["teacher_type_log_probs"] = torch.from_numpy(
+                np.ascontiguousarray(self.teacher_type_log_probs[:n])
+            ).to(device)
+        else:
+            base["teacher_logits"] = torch.from_numpy(
+                np.ascontiguousarray(self.teacher_logits[:n])
+            ).to(device)
+        return base
+
+
+def fill_anchor_logits(
+    anchor_model: BalatroEntityTokenTransformer,
+    buffer: TokenRolloutBuffer,
+    *,
+    device: torch.device,
+    batch_size: int = 4096,
+) -> None:
+    """Overwrite `buffer.teacher_logits` with a frozen token-model KL anchor.
+
+    This enables Moving KL Anchor / Iterative Self-KL: the anchor can be any previously
+    promoted token checkpoint instead of the original obs_v4 MLP teacher. The anchor is
+    evaluated in eval mode and does not accumulate gradients.
+    """
+    was_training = anchor_model.training
+    anchor_model.eval()
+    with torch.no_grad():
+        for start in range(0, buffer.size, batch_size):
+            end = min(buffer.size, start + batch_size)
+            idx = np.arange(start, end)
+            batch = buffer.batch_tensors(
+                idx,
+                device=device,
+                include_subsets=False,
+                include_pointer=bool(buffer.pointer_mode),
+                include_privileged=False,
+            )
+            g, groups, cats, pad = slice_token_inputs_for_model(
+                anchor_model,
+                batch["global"],
+                batch["groups"],
+                batch["cat_ids"],
+                batch["pad_mask"],
+            )
+            out = anchor_model(
+                g, groups, cats, pad, compute_pointer_entity=False
+            )
+            logits = out["policy_logits"].float()
+            if buffer.pointer_mode:
+                if getattr(anchor_model, "policy_head_mode", "") == "pointer_v1":
+                    at_mask = torch.from_numpy(buffer.action_type_mask[start:end]).to(
+                        device=logits.device
+                    )
+                    type_log_probs = F.log_softmax(
+                        logits.masked_fill(~at_mask, -1e9), dim=-1
+                    )
+                else:
+                    macro_mask = torch.from_numpy(buffer.action_mask[start:end]).to(
+                        device=logits.device
+                    )
+                    type_log_probs = macro_teacher_to_pointer_log_probs(logits, macro_mask)
+                buffer.teacher_type_log_probs[start:end] = (
+                    type_log_probs.detach().cpu().numpy().astype(np.float32, copy=False)
+                )
+            else:
+                logits_np = logits.detach().cpu().numpy()
+                buffer.teacher_logits[start:end] = logits_np.astype(
+                    np.float32, copy=False
+                )
+    if was_training:
+        anchor_model.train()
+
+
+def slice_staged_batch(
+    staged: dict[str, Any],
+    sub_idx: torch.Tensor,
+) -> dict[str, Any]:
+    """Slice a staged compact tensor dict on-device via ``index_select``."""
+    out: dict[str, Any] = {}
+    for k, v in staged.items():
+        if v is None:
+            out[k] = None
+        elif k == "groups":
+            out[k] = [g.index_select(0, sub_idx) for g in v]
+        else:
+            out[k] = v.index_select(0, sub_idx)
+    return out
+
+
+def evaluate_buffer(
+    model: BalatroEntityTokenTransformer,
+    buffer: TokenRolloutBuffer,
+    targets_norm: np.ndarray,
+    *,
+    value_std: float,
+    device: torch.device,
+    batch_size: int = 4096,
+    eval_temp: float = 1.5,
+    staged: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run masked teacher/value metrics over a rollout buffer with the current model."""
+    metrics = PhaseMetrics()
+    buckets = ValueBucketMetrics()
+    was_training = model.training
+    model.eval()
+    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    pointer_mode = bool(
+        getattr(buffer, "pointer_mode", False)
+        or getattr(model, "policy_head_mode", "") == "pointer_v1"
+    )
+    with torch.no_grad():
+        for start in range(0, buffer.size, batch_size):
+            end = min(buffer.size, start + batch_size)
+            idx = np.arange(start, end)
+            if staged is not None:
+                sub_t = torch.arange(start, end, dtype=torch.long, device=device)
+                batch = slice_staged_batch(staged, sub_t)
+            else:
+                batch = buffer.batch_tensors(
+                    idx,
+                    device=device,
+                    include_subsets=False,
+                    include_pointer=pointer_mode,
+                    include_privileged=use_priv,
+                )
+            priv = batch["privileged"] if use_priv else None
+            fwd_kwargs: dict[str, Any] = {}
+            if getattr(model, "policy_head_mode", "") == "pointer_v1":
+                fwd_kwargs["compute_pointer_entity"] = False
+            out = model(
+                batch["global"],
+                batch["groups"],
+                batch["cat_ids"],
+                batch["pad_mask"],
+                privileged=priv,
+                **fwd_kwargs,
+            )
+            student_logits = out["policy_logits"]
+            if pointer_mode:
+                action_mask = batch["action_type_mask"]
+                teacher_log_probs = (
+                    batch["teacher_type_log_probs"]
+                    if staged is not None and "teacher_type_log_probs" in batch
+                    else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(device)
+                )
+                kl1 = masked_type_teacher_kl(
+                    student_logits, teacher_log_probs, action_mask, temperature=1.0
+                )
+                kl15 = masked_type_teacher_kl(
+                    student_logits, teacher_log_probs, action_mask, temperature=eval_temp
+                )
+                s_ent = masked_entropy(student_logits, action_mask)
+                t_logp = F.log_softmax(
+                    teacher_log_probs.float().masked_fill(~action_mask, -1e9), dim=-1
+                )
+                t_ent = -(t_logp.exp() * t_logp).sum(dim=-1)
+                s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(dim=-1)
+                t_argmax = teacher_log_probs.masked_fill(~action_mask, -1e9).argmax(
+                    dim=-1
+                )
+                top1 = (s_argmax == t_argmax).float()
+            else:
+                action_mask = batch["action_mask"]
+                teacher_logits = (
+                    batch["teacher_logits"]
+                    if staged is not None and "teacher_logits" in batch
+                    else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
+                )
+                kl1 = masked_teacher_kl(student_logits, teacher_logits, action_mask, temperature=1.0)
+                kl15 = masked_teacher_kl(student_logits, teacher_logits, action_mask, temperature=eval_temp)
+                s_ent = masked_entropy(student_logits, action_mask)
+                t_ent = masked_entropy(teacher_logits, action_mask)
+                s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(dim=-1)
+                t_argmax = teacher_logits.masked_fill(~action_mask, -1e9).argmax(dim=-1)
+                top1 = (s_argmax == t_argmax).float()
+            values = out["value"].reshape(-1)
+            target_t = torch.from_numpy(np.asarray(targets_norm[idx], dtype=np.float32)).to(device)
+            # Single host transfer per batch instead of 7 separate .cpu().numpy() syncs.
+            stacked = (
+                torch.stack(
+                    [
+                        kl1.float(),
+                        kl15.float(),
+                        top1.float(),
+                        s_ent.float(),
+                        t_ent.float(),
+                        values.float(),
+                        target_t.float(),
+                    ],
+                    dim=1,
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
+            kl1_l = stacked[:, 0]
+            kl15_l = stacked[:, 1]
+            top1_l = stacked[:, 2]
+            se_l = stacked[:, 3]
+            te_l = stacked[:, 4]
+            val_l = stacked[:, 5]
+            tgt_l = stacked[:, 6]
+            ph_l = buffer.phase_idx[idx]
+            act_l = buffer.actions[idx]
+            ante_l = buffer.ante[idx]
+            dollars_l = buffer.dollars[idx]
+            metrics.update_batch(
+                ph_l,
+                kl1=kl1_l,
+                kl15=kl15_l,
+                top1=top1_l,
+                teacher_ent=te_l,
+                student_ent=se_l,
+                target_value=tgt_l,
+                pred_value=val_l,
+                actions=act_l,
+            )
+            buckets.update_batch(
+                ante_l,
+                dollars_l,
+                target_value=tgt_l,
+                pred_value=val_l,
+            )
+    if was_training:
+        model.train()
+    result = metrics.metrics(value_std=value_std)
+    result["value_buckets"] = buckets.metrics(value_std=value_std, min_cell_count=50)
+    return result
+

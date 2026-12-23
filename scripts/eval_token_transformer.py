@@ -1,0 +1,1181 @@
+#!/usr/bin/env python3
+"""Evaluate a distilled entity-token Transformer against the MLP teacher.
+
+Uses the Rust-native batched `NativeEvalArena` (fresh worktree build) with zero-copy
+token buffers (`write_token_batch_into` / `write_batch_into` + `step_batch_i64`) and the
+canonical dual-gate seed prefixes (`FSD_BENCH_0..499`, `BLIND_GEN{N}_0..499`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import numpy as np
+import torch
+
+from balatro_fsd._native import (
+    NativeEvalArena,
+    encode_entity_tokens_json,
+    estimate_boss_impact_json,
+)
+from balatro_fsd.training.encoder import (
+    ENTITY_DIM,
+    GLOBAL_DIM,
+    HYBRID_OBS_DIM,
+    MAX_ENTITIES,
+    encode_hybrid_obs_and_mask,
+)
+from balatro_fsd.training.token_encoder import (
+    ENTITY_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GROUP_DIMS,
+    GROUP_MAX_SLOTS,
+    NUM_CAT_FIELDS,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    encode_entity_tokens,
+    normalize_obs_version,
+)
+from balatro_fsd.training.token_model import (
+    POINTER_CARD_MAX_STEPS,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+from balatro_fsd.training.token_online import (
+    POINTER_ENTITY_ACTION_TYPES,
+    checkpoint_policy_head_mode,
+    ensure_obs_version_match,
+    ensure_policy_head_mode_match,
+    flat_group_arrays,
+    load_token_checkpoint,
+    native_token_tensors,
+    sample_pointer_policy,
+    slice_token_inputs_for_model,
+    teacher_logits_and_value,
+)
+
+SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
+NUM_MACRO_ACTIONS = 36
+GROUP_FLAT_DIM = sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS)
+CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
+
+
+def load_token_model(path: Path, device: torch.device) -> tuple[BalatroEntityTokenTransformer, dict[str, Any]]:
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    cfg = ckpt.get("config") or {}
+    model = BalatroEntityTokenTransformer(
+        **model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
+    )
+    model.load_state_dict(ckpt["state_dict"])
+    model.to(device)
+    model.eval()
+    return model, cfg
+
+
+def _model_out(
+    model: BalatroEntityTokenTransformer,
+    global_feats: torch.Tensor,
+    groups: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    cat_ids: torch.Tensor,
+    pad_mask: torch.Tensor,
+    *,
+    play_masks: torch.Tensor | None = None,
+    play_feats: torch.Tensor | None = None,
+    play_counts: torch.Tensor | None = None,
+    disc_masks: torch.Tensor | None = None,
+    disc_feats: torch.Tensor | None = None,
+    disc_counts: torch.Tensor | None = None,
+    entity_mask: torch.Tensor | None = None,
+) -> dict[str, torch.Tensor]:
+    """Slice current token tensors (groups/slots/feature dims) for legacy checkpoints."""
+    global_feats, groups, cat_ids, pad_mask = slice_token_inputs_for_model(
+        model, global_feats, list(groups), cat_ids, pad_mask
+    )
+    extra_kwargs = {
+        "play_masks": play_masks,
+        "play_feats": play_feats,
+        "play_counts": play_counts,
+        "disc_masks": disc_masks,
+        "disc_feats": disc_feats,
+        "disc_counts": disc_counts,
+        "entity_mask": entity_mask,
+    }
+    if any(v is not None for v in extra_kwargs.values()):
+        return model(
+            global_feats,
+            groups,
+            cat_ids,
+            pad_mask,
+            **extra_kwargs,
+        )
+    return model(global_feats, groups, cat_ids, pad_mask)
+
+
+def check_fixture_logit_parity(
+    model: BalatroEntityTokenTransformer,
+    device: torch.device,
+    obs_version: str = "v7",
+) -> float:
+    """Deterministic inference parity gate (`max_logit_diff == 0.0`) on schema fixtures.
+
+    Verifies Python `encode_entity_tokens` vs Rust `encode_entity_tokens_json` bit-exact
+    equality (float32 bits, cat IDs, pad mask) and compares model logits from both encoders.
+    """
+    fixtures_dir = Path(__file__).resolve().parents[1] / "tests" / "fixtures"
+    files = sorted(fixtures_dir.glob("*.json"))[:8]
+    if not files:
+        return 0.0
+    py_globals, py_groups, py_cats, py_pads, masks_ = [], [], [], [], []
+    rs_globals, rs_groups, rs_cats, rs_pads = [], [], [], []
+    for path in files:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        snap = payload["snapshot"]
+        mask = payload["mask"]
+        combat = payload.get("combat")
+        obs_vec, amask = encode_hybrid_obs_and_mask(snap, mask, combat)
+        obs_arr = np.asarray(obs_vec, dtype=np.float32)
+        boss_impact_json = estimate_boss_impact_json(json.dumps(snap))
+        boss_impact = json.loads(boss_impact_json)
+        tok = encode_entity_tokens(
+            snap,
+            global_feats=obs_arr[:GLOBAL_DIM],
+            solver_feats=obs_arr[SOLVER_START : SOLVER_START + 4],
+            combat=combat,
+            boss_impact=boss_impact,
+            obs_version=obs_version,
+        )
+        rs_global, rs_group, rs_cat, rs_pad, _trunc = encode_entity_tokens_json(
+            json.dumps(snap),
+            json.dumps(combat) if combat is not None else None,
+            boss_impact_json,
+            obs_version,
+            None,
+        )
+        py_g = np.asarray(tok["global"], dtype=np.float32)
+        py_grp = np.concatenate(
+            [np.asarray(tok["groups"][n], dtype=np.float32).reshape(-1) for n in TOKEN_GROUPS]
+        )
+        py_c = np.asarray(tok["cat_ids"], dtype=np.int64).reshape(-1)
+        py_p = np.asarray(tok["pad_mask"], dtype=bool)
+        rs_grp = np.asarray(rs_group, dtype=np.float32)
+        rs_c = np.asarray(rs_cat, dtype=np.int64)
+        rs_p = np.asarray(rs_pad, dtype=bool)
+        if not np.array_equal(py_g.view(np.uint32), np.asarray(rs_global, dtype=np.float32).view(np.uint32)):
+            raise AssertionError(f"global token parity failed on {path.name}")
+        if not np.array_equal(py_grp.view(np.uint32), rs_grp.view(np.uint32)):
+            raise AssertionError(f"group token parity failed on {path.name}")
+        if not np.array_equal(py_c, rs_c) or not np.array_equal(py_p, rs_p):
+            raise AssertionError(f"cat/pad token parity failed on {path.name}")
+        py_globals.append(py_g)
+        py_groups.append(tok["groups"])
+        py_cats.append(tok["cat_ids"])
+        py_pads.append(tok["pad_mask"])
+        masks_.append(amask)
+        rs_globals.append(np.asarray(rs_global, dtype=np.float32))
+        rs_groups.append(rs_grp.reshape(1, -1))
+        rs_cats.append(rs_c.reshape(1, -1))
+        rs_pads.append(rs_p.astype(np.uint8))
+
+    n = len(files)
+    g_t = torch.tensor(np.stack(py_globals), dtype=torch.float32, device=device)
+    grp_t = [
+        torch.tensor(np.stack([g[name] for g in py_groups]), dtype=torch.float32, device=device)
+        for name in TOKEN_GROUPS
+    ]
+    cat_t = torch.tensor(np.stack(py_cats), dtype=torch.long, device=device)
+    pad_t = torch.tensor(np.stack(py_pads), dtype=torch.bool, device=device)
+    mask_t = torch.tensor(masks_, dtype=torch.bool, device=device)
+
+    rs_g, rs_grp_t, rs_cat_t, rs_pad_t = native_token_tensors(
+        np.stack(rs_globals),
+        np.concatenate(rs_groups, axis=0),
+        np.concatenate(rs_cats, axis=0),
+        np.stack(rs_pads),
+        device=device,
+        obs_version=obs_version,
+    )
+    with torch.no_grad():
+        py_logits = _model_out(model, g_t, grp_t, cat_t, pad_t)["policy_logits"]
+        rs_logits = _model_out(model, rs_g, rs_grp_t, rs_cat_t, rs_pad_t)[
+            "policy_logits"
+        ]
+        if getattr(model, "policy_head_mode", "") == "pointer_v1":
+            # Pointer action-type logits are 17-way; schema fixtures carry only the
+            # legacy 36-macro mask, so compare the raw type logits bit-exactly.
+            out_py = py_logits.float()
+            out_rs = rs_logits.float()
+        else:
+            out_py = py_logits.masked_fill(~mask_t, -1e9)
+            out_rs = rs_logits.masked_fill(~mask_t, -1e9)
+    del n
+    return float((out_py - out_rs).abs().max().item())
+
+
+def _run_student_native(
+    *,
+    model: BalatroEntityTokenTransformer,
+    device: torch.device,
+    args: argparse.Namespace,
+    parity_model: BalatroEntityTokenTransformer | None = None,
+) -> dict[str, Any]:
+    subset_mode = bool(getattr(args, "subset_select_mode", False))
+    if subset_mode and not bool(getattr(model, "enable_subset_scorer", False)):
+        raise RuntimeError("--subset-select-mode requires a model with enable_subset_scorer=True")
+    n_slots = max(1, min(int(args.n_slots), int(args.games)))
+    n_threads = max(1, min(int(args.n_threads), n_slots))
+    requested_version = normalize_obs_version(
+        getattr(args, "obs_version", getattr(model, "obs_version", "v7"))
+    )
+    arena = NativeEvalArena(
+        n_games=int(args.games),
+        seed_prefix=args.seed_prefix,
+        seed_offset=int(args.seed_start),
+        stake=int(args.stake),
+        n_slots=n_slots,
+        n_threads=n_threads,
+        max_steps=int(args.max_steps),
+        num_macro_actions=NUM_MACRO_ACTIONS,
+        stop_on_win=bool(getattr(args, "stop_on_win", False)),
+        optimize_order=bool(getattr(args, "optimize_order", False)),
+        obs_version=requested_version,
+        deck=str(getattr(args, "deck", "b_red") or "b_red"),
+        back=getattr(args, "back", None),
+    )
+    max_slots = int(arena.max_slots)
+    obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
+    masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
+    model_global_dim = int(getattr(model, "global_token_dim", GLOBAL_TOKEN_DIM))
+    model_group_dims = getattr(model, "group_dims", GROUP_DIMS)
+    model_group_flat_dim = sum(
+        GROUP_MAX_SLOTS[name] * int(model_group_dims[name]) for name in TOKEN_GROUPS
+    )
+    global_f = np.empty((max_slots, model_global_dim), dtype=np.float32)
+    group_f = np.empty((max_slots, model_group_flat_dim), dtype=np.float32)
+    cat_f = np.empty((max_slots, CAT_STRIDE), dtype=np.int64)
+    pad_f = np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8)
+    play_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
+    play_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
+    play_c = np.empty((max_slots,), dtype=np.int32)
+    disc_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
+    disc_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
+    disc_c = np.empty((max_slots,), dtype=np.int32)
+
+    t0 = time.monotonic()
+    steps_done = 0
+    batches = 0
+    runtime_max_logit_diff = 0.0
+    play_slot_counts = [0] * SUBSET_MAX
+    disc_slot_counts = [0] * SUBSET_MAX
+    subset_missing = 0
+    play_score_ratio_sum = 0.0
+    play_score_ratio_count = 0
+    play_clear_opportunities = 0
+    play_clear_misses = 0
+    pair_play_count = 0
+    pair_play_ge3_count = 0
+    parity_model = parity_model if subset_mode else None
+    if parity_model is not None:
+        parity_model.eval()
+    while not arena.is_done:
+        k = int(arena.write_batch_into(obs, masks))
+        if k <= 0:
+            break
+        kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
+        if kt != k:
+            raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
+        g_t, grp_t, cat_t, pad_t = native_token_tensors(
+            global_f[:k],
+            group_f[:k],
+            cat_f[:k],
+            pad_f[:k],
+            device=device,
+            obs_version=requested_version,
+        )
+        mask_t = torch.from_numpy(masks[:k].view(np.bool_)).to(device)
+        subset_kwargs: dict[str, Any] = {}
+        play_m_k = disc_m_k = play_c_k = disc_c_k = None
+        if subset_mode:
+            ks = int(
+                arena.write_combat_subsets_into(
+                    play_m, play_f, play_c, disc_m, disc_f, disc_c
+                )
+            )
+            if ks != k:
+                raise RuntimeError(f"arena subset batch size mismatch: {ks} != {k}")
+            play_m_k = play_m[:k]
+            play_c_k = play_c[:k]
+            disc_m_k = disc_m[:k]
+            disc_c_k = disc_c[:k]
+            subset_kwargs = {
+                "play_masks": torch.from_numpy(
+                    np.ascontiguousarray(play_m_k, dtype=np.int64)
+                ).to(device),
+                "play_feats": torch.from_numpy(play_f[:k]).to(device),
+                "play_counts": torch.from_numpy(
+                    np.ascontiguousarray(play_c_k, dtype=np.int64)
+                ).to(device),
+                "disc_masks": torch.from_numpy(
+                    np.ascontiguousarray(disc_m_k, dtype=np.int64)
+                ).to(device),
+                "disc_feats": torch.from_numpy(disc_f[:k]).to(device),
+                "disc_counts": torch.from_numpy(
+                    np.ascontiguousarray(disc_c_k, dtype=np.int64)
+                ).to(device),
+            }
+        t_dec = time.perf_counter()
+        with torch.no_grad():
+            out = _model_out(model, g_t, grp_t, cat_t, pad_t, **subset_kwargs)
+            logits = out["policy_logits"]
+            if parity_model is not None:
+                ref_logits = _model_out(parity_model, g_t, grp_t, cat_t, pad_t)["policy_logits"]
+                diff = float((logits - ref_logits).abs().max().item())
+                if diff > runtime_max_logit_diff:
+                    runtime_max_logit_diff = diff
+            actions_t = logits.masked_fill(~mask_t, -1e9).argmax(dim=-1)
+            actions_np = actions_t.detach().cpu().numpy().astype(np.int64, copy=False)
+            card_masks = np.zeros(k, dtype=np.uint32)
+            if subset_mode:
+                play_logits_np = out["play_subset_logits"].detach().float().cpu().numpy()
+                disc_logits_np = out["disc_subset_logits"].detach().float().cpu().numpy()
+                selecting = global_f[:k, :6].argmax(axis=1) == 1
+                play_rows = np.nonzero(selecting & (actions_np == 3))[0]
+                disc_rows = np.nonzero(selecting & (actions_np == 4))[0]
+                for row in play_rows:
+                    cnt = int(play_c_k[row])
+                    if cnt <= 0:
+                        subset_missing += 1
+                        continue
+                    slot = int(np.argmax(play_logits_np[row, :cnt]))
+                    chosen_mask = int(play_m_k[row, slot])
+                    card_masks[row] = chosen_mask
+                    play_slot_counts[slot] += 1
+                    top1_score = math.expm1(float(play_f[row, 0, 0]) * 20.0)
+                    chosen_score = math.expm1(float(play_f[row, slot, 0]) * 20.0)
+                    play_score_ratio_sum += chosen_score / max(top1_score, 1.0)
+                    play_score_ratio_count += 1
+                    clear_top = float(play_f[row, 0, 2]) == 1.0
+                    clear_chosen = float(play_f[row, slot, 2]) == 1.0
+                    if clear_top:
+                        play_clear_opportunities += 1
+                        if not clear_chosen:
+                            play_clear_misses += 1
+                    # `play_subset_features[3] == hand_type_idx / 11.0`; Pair is index 10.
+                    chosen_hand_id = int(round(float(play_f[row, slot, 3]) * 11.0))
+                    if chosen_hand_id == 10:
+                        pair_play_count += 1
+                        if chosen_mask.bit_count() >= 3:
+                            pair_play_ge3_count += 1
+                for row in disc_rows:
+                    cnt = int(disc_c_k[row])
+                    if cnt <= 0:
+                        subset_missing += 1
+                        continue
+                    slot = int(np.argmax(disc_logits_np[row, :cnt]))
+                    card_masks[row] = int(disc_m_k[row, slot])
+                    disc_slot_counts[slot] += 1
+        batch_ms = (time.perf_counter() - t_dec) * 1000.0
+        if subset_mode:
+            arena.step_batch_with_cards_i64(
+                actions_np, np.ascontiguousarray(card_masks), batch_latency_ms=batch_ms
+            )
+        else:
+            arena.step_batch_i64(actions_np, batch_latency_ms=batch_ms)
+        steps_done += k
+        batches += 1
+        if batches % 200 == 0:
+            print(
+                f"[student] batches={batches} decisions={steps_done} active={arena.active_count} "
+                f"elapsed={time.monotonic() - t0:.1f}s",
+                flush=True,
+            )
+
+    summary = json.loads(arena.summary_json())
+    trunc = summary.get("token_truncation") or {"total": 0, "counts": {}}
+    attempts = int(summary.get("card_mask_attempts", 0))
+    fallbacks = int(summary.get("card_mask_fallbacks", 0))
+    play_total = int(sum(play_slot_counts))
+    disc_total = int(sum(disc_slot_counts))
+    play_nonzero_total = int(play_total - play_slot_counts[0])
+    play_slot_nonzero_pct = round(100.0 * play_nonzero_total / max(1, play_total), 3)
+    pair_digging_rate = (
+        pair_play_ge3_count / pair_play_count if pair_play_count else 0.0
+    )
+    mean_score_ratio = (
+        play_score_ratio_sum / play_score_ratio_count
+        if play_score_ratio_count
+        else 0.0
+    )
+    blind_clear_miss_rate_pct = (
+        100.0 * play_clear_misses / play_clear_opportunities
+        if play_clear_opportunities
+        else 0.0
+    )
+    nonzero = lambda counts: [i for i, v in enumerate(counts) if i > 0 and v > 0]
+    result = {
+        "player": "student",
+        "games": int(summary.get("games", args.games)),
+        "seed_prefix": summary.get("seed_prefix", args.seed_prefix),
+        "seed_start": int(args.seed_start),
+        "max_steps": int(args.max_steps),
+        "stop_on_win": bool(getattr(args, "stop_on_win", False)),
+        "wins": int(summary.get("wins", 0)),
+        "win_rate_pct": round(100.0 * float(summary.get("win_rate", 0.0)), 2),
+        "mean_ante": round(float(summary.get("mean_ante", 0.0)), 3),
+        "mean_steps": round(float(summary.get("mean_episode_len", 0.0)), 1),
+        "mean_blinds_beaten": round(float(summary.get("mean_blinds_beaten", 0.0)), 3),
+        "refused_actions": int(summary.get("refused_actions", 0)),
+        "guard_overrides": int(summary.get("guard_overrides", 0)),
+        "truncated_games": int(summary.get("softlocks", 0)),
+        "softlocks": int(summary.get("softlocks", 0)),
+        "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
+        "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
+        "latency_p99_ms": round(float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))), 4),
+        "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
+        "batch_decisions": batches,
+        "batch_mean_size": round(steps_done / max(1, batches), 2),
+        "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
+        "truncation": trunc,
+        "token_truncation_total": int(trunc.get("total", 0)),
+        "card_mask_attempts": attempts,
+        "card_mask_fallbacks": fallbacks,
+        "card_mask_fallback_rate_pct": (
+            round(100.0 * fallbacks / attempts, 4) if attempts else 0.0
+        ),
+        "subset_select_mode": subset_mode,
+        "optimize_order": bool(getattr(args, "optimize_order", False)),
+        "order_optimization": summary.get("order_optimization"),
+        "runtime_max_logit_diff": float(runtime_max_logit_diff),
+        "subset_counts": {
+            "play_total": play_total,
+            "play_slot_counts": play_slot_counts,
+            "play_nonzero": play_nonzero_total,
+            "play_nonzero_indices": nonzero(play_slot_counts),
+            "play_slot_nonzero_pct": play_slot_nonzero_pct,
+            "discard_total": disc_total,
+            "discard_slot_counts": disc_slot_counts,
+            "discard_nonzero": int(disc_total - disc_slot_counts[0]),
+            "discard_nonzero_indices": nonzero(disc_slot_counts),
+            "subset_missing": int(subset_missing),
+        },
+        "play_slot_nonzero_pct": play_slot_nonzero_pct,
+        "pair_digging_rate": round(pair_digging_rate, 6),
+        "mean_score_ratio": round(mean_score_ratio, 6),
+        "blind_clear_miss_rate_pct": round(blind_clear_miss_rate_pct, 4),
+        "play_selection_telemetry": {
+            "play_decisions": play_total,
+            "play_slot_nonzero": play_nonzero_total,
+            "play_slot_nonzero_pct": play_slot_nonzero_pct,
+            "pair_plays": int(pair_play_count),
+            "pair_plays_ge3": int(pair_play_ge3_count),
+            "pair_digging_rate": round(pair_digging_rate, 6),
+            "score_ratio_samples": int(play_score_ratio_count),
+            "mean_score_ratio": round(mean_score_ratio, 6),
+            "clear_opportunities": int(play_clear_opportunities),
+            "clear_misses": int(play_clear_misses),
+            "blind_clear_miss_rate_pct": round(blind_clear_miss_rate_pct, 4),
+        },
+        "failure_telemetry": summary.get("failure_telemetry"),
+        "card_telemetry": summary.get("card_telemetry"),
+        "outcomes": summary.get("outcomes", []),
+    }
+    return result
+
+
+def _run_student_pointer_native(
+    *,
+    model: BalatroEntityTokenTransformer,
+    device: torch.device,
+    args: argparse.Namespace,
+    parity_model: BalatroEntityTokenTransformer | None = None,
+) -> dict[str, Any]:
+    """Evaluate a `pointer_v1` model through the native pointer arena path."""
+    if not bool(getattr(model, "enable_subset_scorer", False)):
+        raise RuntimeError("pointer_v1 evaluation requires a model with enable_subset_scorer=True")
+    if getattr(model, "policy_head_mode", "") != "pointer_v1":
+        raise RuntimeError("_run_student_pointer_native requires policy_head_mode='pointer_v1'")
+    n_slots = max(1, min(int(args.n_slots), int(args.games)))
+    n_threads = max(1, min(int(args.n_threads), n_slots))
+    requested_version = normalize_obs_version(
+        getattr(args, "obs_version", getattr(model, "obs_version", "v7"))
+    )
+    arena = NativeEvalArena(
+        n_games=int(args.games),
+        seed_prefix=args.seed_prefix,
+        seed_offset=int(args.seed_start),
+        stake=int(args.stake),
+        n_slots=n_slots,
+        n_threads=n_threads,
+        max_steps=int(args.max_steps),
+        num_macro_actions=NUM_MACRO_ACTIONS,
+        stop_on_win=bool(getattr(args, "stop_on_win", False)),
+        optimize_order=bool(getattr(args, "optimize_order", False)),
+        obs_version=requested_version,
+        deck=str(getattr(args, "deck", "b_red") or "b_red"),
+        back=getattr(args, "back", None),
+    )
+    max_slots = int(arena.max_slots)
+    obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
+    masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
+    model_global_dim = int(getattr(model, "global_token_dim", GLOBAL_TOKEN_DIM))
+    model_group_dims = getattr(model, "group_dims", GROUP_DIMS)
+    model_group_flat_dim = sum(
+        GROUP_MAX_SLOTS[name] * int(model_group_dims[name]) for name in TOKEN_GROUPS
+    )
+    global_f = np.empty((max_slots, model_global_dim), dtype=np.float32)
+    group_f = np.empty((max_slots, model_group_flat_dim), dtype=np.float32)
+    cat_f = np.empty((max_slots, CAT_STRIDE), dtype=np.int64)
+    pad_f = np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8)
+    play_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
+    play_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
+    play_c = np.empty((max_slots,), dtype=np.int32)
+    disc_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
+    disc_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
+    disc_c = np.empty((max_slots,), dtype=np.int32)
+    c_cards = POINTER_NUM_CARD_ENTITIES
+    action_type_mask_buf = np.empty((max_slots,), dtype=np.uint32)
+    entity_mask_buf = np.empty(
+        (max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64
+    )
+    card_active_buf = np.zeros((max_slots, c_cards), dtype=np.uint8)
+    card_min_buf = np.zeros((max_slots, c_cards), dtype=np.uint8)
+    card_max_buf = np.zeros((max_slots, c_cards), dtype=np.uint8)
+    card_allowed_buf = np.zeros((max_slots, c_cards), dtype=np.uint32)
+    card_forced_buf = np.zeros((max_slots, c_cards), dtype=np.uint32)
+
+    t0 = time.monotonic()
+    steps_done = 0
+    batches = 0
+    runtime_max_logit_diff = 0.0
+    play_slot_counts = [0] * SUBSET_MAX
+    disc_slot_counts = [0] * SUBSET_MAX
+    subset_missing = 0
+    play_score_ratio_sum = 0.0
+    play_score_ratio_count = 0
+    play_clear_opportunities = 0
+    play_clear_misses = 0
+    pair_play_count = 0
+    pair_play_ge3_count = 0
+    pointer_type_counts = [0] * POINTER_NUM_ACTION_TYPES
+    pointer_entity_decisions = 0
+    pointer_card_decisions = 0
+    pointer_card_selected_total = 0
+    pointer_card_max_selected = 0
+    nan_count = 0
+    inf_count = 0
+    parity_model = parity_model if parity_model is not None else None
+    if parity_model is not None:
+        if getattr(parity_model, "policy_head_mode", "") != "pointer_v1":
+            raise RuntimeError(
+                "--parity-checkpoint must also be a pointer_v1 checkpoint for pointer eval"
+            )
+        parity_model.eval()
+    print(
+        f"[student-pointer] games={args.games} slots={n_slots} threads={n_threads} "
+        f"obs_version={requested_version}",
+        flush=True,
+    )
+    while not arena.is_done:
+        k = int(arena.write_batch_into(obs, masks))
+        if k <= 0:
+            break
+        kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
+        if kt != k:
+            raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
+        ks = int(
+            arena.write_combat_subsets_into(
+                play_m, play_f, play_c, disc_m, disc_f, disc_c
+            )
+        )
+        if ks != k:
+            raise RuntimeError(f"arena subset batch size mismatch: {ks} != {k}")
+        kp = int(
+            arena.write_pointer_mask_batch_into(
+                action_type_mask_buf,
+                entity_mask_buf,
+                card_active_buf,
+                card_min_buf,
+                card_max_buf,
+                card_allowed_buf,
+                card_forced_buf,
+            )
+        )
+        if kp != k:
+            raise RuntimeError(f"arena pointer-mask batch size mismatch: {kp} != {k}")
+        g_t, grp_t, cat_t, pad_t = native_token_tensors(
+            global_f[:k],
+            group_f[:k],
+            cat_f[:k],
+            pad_f[:k],
+            device=device,
+            obs_version=requested_version,
+        )
+        subset_kwargs = {
+            "play_masks": torch.from_numpy(
+                np.ascontiguousarray(play_m[:k], dtype=np.int64)
+            ).to(device),
+            "play_feats": torch.from_numpy(play_f[:k]).to(device),
+            "play_counts": torch.from_numpy(
+                np.ascontiguousarray(play_c[:k], dtype=np.int64)
+            ).to(device),
+            "disc_masks": torch.from_numpy(
+                np.ascontiguousarray(disc_m[:k], dtype=np.int64)
+            ).to(device),
+            "disc_feats": torch.from_numpy(disc_f[:k]).to(device),
+            "disc_counts": torch.from_numpy(
+                np.ascontiguousarray(disc_c[:k], dtype=np.int64)
+            ).to(device),
+        }
+        at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
+        action_type_mask_t = torch.from_numpy(
+            ((action_type_mask_buf[:k, None] >> at_bits[None, :]) & np.uint32(1)).astype(bool)
+        ).to(device)
+        ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+        entity_mask_t = torch.from_numpy(
+            (
+                (entity_mask_buf[:k, :, None] >> ent_shifts[None, None, :])
+                & np.uint64(1)
+            ).astype(bool)
+        ).to(device)
+        card_active_t = torch.from_numpy(card_active_buf[:k].astype(np.int64)).to(device)
+        card_min_t = torch.from_numpy(card_min_buf[:k].astype(np.int64)).to(device)
+        card_max_t = torch.from_numpy(card_max_buf[:k].astype(np.int64)).to(device)
+        card_allowed_t = torch.from_numpy(
+            card_allowed_buf[:k].astype(np.int64)
+        ).to(device)
+        card_forced_t = torch.from_numpy(card_forced_buf[:k].astype(np.int64)).to(device)
+        t_dec = time.perf_counter()
+        with torch.no_grad():
+            out = _model_out(
+                model,
+                g_t,
+                grp_t,
+                cat_t,
+                pad_t,
+                **subset_kwargs,
+                entity_mask=entity_mask_t,
+            )
+            logits = out["policy_logits"].float()
+            row_nan = torch.zeros(k, dtype=torch.bool, device=device)
+            row_inf = torch.zeros(k, dtype=torch.bool, device=device)
+            for tensor in (
+                logits,
+                out["pointer_entity_logits"].float(),
+                out["play_subset_logits"].float(),
+                out["disc_subset_logits"].float(),
+                out["value"].float().reshape(k, -1),
+            ):
+                flat = tensor.reshape(k, -1)
+                row_nan |= torch.isnan(flat).any(dim=1)
+                row_inf |= torch.isinf(flat).any(dim=1)
+            nan_count += int(row_nan.sum().item())
+            inf_count += int(row_inf.sum().item())
+            if parity_model is not None:
+                ref_logits = _model_out(
+                    parity_model, g_t, grp_t, cat_t, pad_t, **subset_kwargs
+                )["policy_logits"].float()
+                diff = float((logits - ref_logits).abs().max().item())
+                if diff > runtime_max_logit_diff:
+                    runtime_max_logit_diff = diff
+            pointer_sample = sample_pointer_policy(
+                model,
+                out,
+                action_type_mask=action_type_mask_t,
+                entity_mask=entity_mask_t,
+                pad_mask=pad_t,
+                card_active=card_active_t,
+                card_min=card_min_t,
+                card_max=card_max_t,
+                card_allowed=card_allowed_t,
+                card_forced=card_forced_t,
+                action_mode="argmax",
+            )
+            actions_np = (
+                pointer_sample["action_types"]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.int64, copy=False)
+            )
+            entity_slots_np = (
+                pointer_sample["entity_slots"]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.int64, copy=False)
+            )
+            card_targets_np = (
+                pointer_sample["card_targets"]
+                .detach()
+                .cpu()
+                .numpy()
+                .astype(np.int64, copy=False)
+            )
+            card_masks = np.zeros(k, dtype=np.uint32)
+            play_logits_np = out["play_subset_logits"].detach().float().cpu().numpy()
+            disc_logits_np = out["disc_subset_logits"].detach().float().cpu().numpy()
+            selecting = global_f[:k, :6].argmax(axis=1) == 1
+            play_rows = np.nonzero(selecting & (actions_np == 3))[0]
+            disc_rows = np.nonzero(selecting & (actions_np == 4))[0]
+            for row in play_rows:
+                cnt = int(play_c[row])
+                if cnt <= 0:
+                    subset_missing += 1
+                    continue
+                slot = int(np.argmax(play_logits_np[row, :cnt]))
+                chosen_mask = int(play_m[row, slot])
+                card_masks[row] = chosen_mask
+                play_slot_counts[slot] += 1
+                top1_score = math.expm1(float(play_f[row, 0, 0]) * 20.0)
+                chosen_score = math.expm1(float(play_f[row, slot, 0]) * 20.0)
+                play_score_ratio_sum += chosen_score / max(top1_score, 1.0)
+                play_score_ratio_count += 1
+                clear_top = float(play_f[row, 0, 2]) == 1.0
+                clear_chosen = float(play_f[row, slot, 2]) == 1.0
+                if clear_top:
+                    play_clear_opportunities += 1
+                    if not clear_chosen:
+                        play_clear_misses += 1
+                chosen_hand_id = int(round(float(play_f[row, slot, 3]) * 11.0))
+                if chosen_hand_id == 10:
+                    pair_play_count += 1
+                    if chosen_mask.bit_count() >= 3:
+                        pair_play_ge3_count += 1
+            for row in disc_rows:
+                cnt = int(disc_c[row])
+                if cnt <= 0:
+                    subset_missing += 1
+                    continue
+                slot = int(np.argmax(disc_logits_np[row, :cnt]))
+                card_masks[row] = int(disc_m[row, slot])
+                disc_slot_counts[slot] += 1
+            for at_val in actions_np:
+                pointer_type_counts[int(at_val)] += 1
+            active_entity_rows = np.isin(
+                actions_np, np.asarray(POINTER_ENTITY_ACTION_TYPES, dtype=np.int64)
+            )
+            pointer_entity_decisions += int(active_entity_rows.sum())
+            card_target_bits = card_targets_np & 0xFFFF
+            card_rows = card_target_bits != 0
+            pointer_card_decisions += int(card_rows.sum())
+            if card_rows.any():
+                counts = np.bitwise_count(card_target_bits[card_rows].astype(np.uint32))
+                pointer_card_selected_total += int(counts.sum())
+                pointer_card_max_selected = max(
+                    pointer_card_max_selected, int(counts.max())
+                )
+        batch_ms = (time.perf_counter() - t_dec) * 1000.0
+        arena.step_batch_pointer(
+            actions_np.astype(np.uint8),
+            entity_slots_np.astype(np.uint8),
+            np.ascontiguousarray(card_masks, dtype=np.uint32),
+            np.ascontiguousarray(card_targets_np.astype(np.uint32)),
+            batch_latency_ms=batch_ms,
+        )
+        steps_done += k
+        batches += 1
+        if batches % 200 == 0:
+            print(
+                f"[student-pointer] batches={batches} decisions={steps_done} "
+                f"active={arena.active_count} elapsed={time.monotonic() - t0:.1f}s",
+                flush=True,
+            )
+
+    summary = json.loads(arena.summary_json())
+    trunc = summary.get("token_truncation") or {"total": 0, "counts": {}}
+    attempts = int(summary.get("card_mask_attempts", 0))
+    fallbacks = int(summary.get("card_mask_fallbacks", 0))
+    play_total = int(sum(play_slot_counts))
+    disc_total = int(sum(disc_slot_counts))
+    play_nonzero_total = int(play_total - play_slot_counts[0])
+    play_slot_nonzero_pct = round(100.0 * play_nonzero_total / max(1, play_total), 3)
+    pair_digging_rate = (
+        pair_play_ge3_count / pair_play_count if pair_play_count else 0.0
+    )
+    mean_score_ratio = (
+        play_score_ratio_sum / play_score_ratio_count
+        if play_score_ratio_count
+        else 0.0
+    )
+    blind_clear_miss_rate_pct = (
+        100.0 * play_clear_misses / play_clear_opportunities
+        if play_clear_opportunities
+        else 0.0
+    )
+    nonzero = lambda counts: [i for i, v in enumerate(counts) if i > 0 and v > 0]
+    result = {
+        "player": "student",
+        "policy_head_mode": "pointer_v1",
+        "games": int(summary.get("games", args.games)),
+        "seed_prefix": summary.get("seed_prefix", args.seed_prefix),
+        "seed_start": int(args.seed_start),
+        "max_steps": int(args.max_steps),
+        "stop_on_win": bool(getattr(args, "stop_on_win", False)),
+        "wins": int(summary.get("wins", 0)),
+        "win_rate_pct": round(100.0 * float(summary.get("win_rate", 0.0)), 2),
+        "mean_ante": round(float(summary.get("mean_ante", 0.0)), 3),
+        "mean_steps": round(float(summary.get("mean_episode_len", 0.0)), 1),
+        "mean_blinds_beaten": round(float(summary.get("mean_blinds_beaten", 0.0)), 3),
+        "refused_actions": int(summary.get("refused_actions", 0)),
+        "guard_overrides": int(summary.get("guard_overrides", 0)),
+        "truncated_games": int(summary.get("softlocks", 0)),
+        "softlocks": int(summary.get("softlocks", 0)),
+        "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
+        "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
+        "latency_p99_ms": round(float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))), 4),
+        "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
+        "batch_decisions": batches,
+        "batch_mean_size": round(steps_done / max(1, batches), 2),
+        "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
+        "truncation": trunc,
+        "token_truncation_total": int(trunc.get("total", 0)),
+        "card_mask_attempts": attempts,
+        "card_mask_fallbacks": fallbacks,
+        "card_mask_fallback_rate_pct": (
+            round(100.0 * fallbacks / attempts, 4) if attempts else 0.0
+        ),
+        "subset_select_mode": True,
+        "optimize_order": bool(getattr(args, "optimize_order", False)),
+        "order_optimization": summary.get("order_optimization"),
+        "runtime_max_logit_diff": float(runtime_max_logit_diff),
+        "nan_count": int(nan_count),
+        "inf_count": int(inf_count),
+        "pointer_telemetry": {
+            "action_type_counts": {
+                str(i): int(v) for i, v in enumerate(pointer_type_counts) if v > 0
+            },
+            "entity_decisions": int(pointer_entity_decisions),
+            "card_decisions": int(pointer_card_decisions),
+            "card_selected_total": int(pointer_card_selected_total),
+            "card_max_selected": int(pointer_card_max_selected),
+            "card_max_steps": int(POINTER_CARD_MAX_STEPS),
+        },
+        "subset_counts": {
+            "play_total": play_total,
+            "play_slot_counts": play_slot_counts,
+            "play_nonzero": play_nonzero_total,
+            "play_nonzero_indices": nonzero(play_slot_counts),
+            "play_slot_nonzero_pct": play_slot_nonzero_pct,
+            "discard_total": disc_total,
+            "discard_slot_counts": disc_slot_counts,
+            "discard_nonzero": int(disc_total - disc_slot_counts[0]),
+            "discard_nonzero_indices": nonzero(disc_slot_counts),
+            "subset_missing": int(subset_missing),
+        },
+        "play_slot_nonzero_pct": play_slot_nonzero_pct,
+        "pair_digging_rate": round(pair_digging_rate, 6),
+        "mean_score_ratio": round(mean_score_ratio, 6),
+        "blind_clear_miss_rate_pct": round(blind_clear_miss_rate_pct, 4),
+        "play_selection_telemetry": {
+            "play_decisions": play_total,
+            "play_slot_nonzero": play_nonzero_total,
+            "play_slot_nonzero_pct": play_slot_nonzero_pct,
+            "pair_plays": int(pair_play_count),
+            "pair_plays_ge3": int(pair_play_ge3_count),
+            "pair_digging_rate": round(pair_digging_rate, 6),
+            "score_ratio_samples": int(play_score_ratio_count),
+            "mean_score_ratio": round(mean_score_ratio, 6),
+            "clear_opportunities": int(play_clear_opportunities),
+            "clear_misses": int(play_clear_misses),
+            "blind_clear_miss_rate_pct": round(blind_clear_miss_rate_pct, 4),
+        },
+        "failure_telemetry": summary.get("failure_telemetry"),
+        "card_telemetry": summary.get("card_telemetry"),
+        "outcomes": summary.get("outcomes", []),
+    }
+    return result
+
+
+def _run_teacher_native(
+    *,
+    teacher: Any,
+    device: torch.device,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    n_slots = max(1, min(int(args.n_slots), int(args.games)))
+    n_threads = max(1, min(int(args.n_threads), n_slots))
+    arena = NativeEvalArena(
+        n_games=int(args.games),
+        seed_prefix=args.seed_prefix,
+        seed_offset=int(args.seed_start),
+        stake=int(args.stake),
+        n_slots=n_slots,
+        n_threads=n_threads,
+        max_steps=int(args.max_steps),
+        num_macro_actions=NUM_MACRO_ACTIONS,
+        stop_on_win=bool(getattr(args, "stop_on_win", False)),
+        optimize_order=bool(getattr(args, "optimize_order", False)),
+        obs_version=normalize_obs_version(getattr(args, "obs_version", "v7")),
+        deck=str(getattr(args, "deck", "b_red") or "b_red"),
+        back=getattr(args, "back", None),
+    )
+    max_slots = int(arena.max_slots)
+    obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
+    masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
+    policy = teacher.policy
+    policy.eval()
+    t0 = time.monotonic()
+    batches = 0
+    while not arena.is_done:
+        k = int(arena.write_batch_into(obs, masks))
+        if k <= 0:
+            break
+        obs_t = torch.from_numpy(obs[:k]).to(device)
+        mask_t = torch.from_numpy(masks[:k].view(np.bool_)).to(device)
+        t_dec = time.perf_counter()
+        with torch.no_grad():
+            logits, _values = teacher_logits_and_value(policy, obs_t)
+            actions_t = logits.masked_fill(~mask_t, -1e9).argmax(dim=-1)
+        batch_ms = (time.perf_counter() - t_dec) * 1000.0
+        actions = actions_t.detach().cpu().numpy().astype(np.int64, copy=False)
+        arena.step_batch_i64(actions, batch_latency_ms=batch_ms)
+        batches += 1
+        if batches % 200 == 0:
+            print(
+                f"[teacher] batches={batches} active={arena.active_count} "
+                f"elapsed={time.monotonic() - t0:.1f}s",
+                flush=True,
+            )
+    summary = json.loads(arena.summary_json())
+    return {
+        "player": "teacher",
+        "games": int(summary.get("games", args.games)),
+        "seed_prefix": summary.get("seed_prefix", args.seed_prefix),
+        "seed_start": int(args.seed_start),
+        "max_steps": int(args.max_steps),
+        "stop_on_win": bool(getattr(args, "stop_on_win", False)),
+        "wins": int(summary.get("wins", 0)),
+        "win_rate_pct": round(100.0 * float(summary.get("win_rate", 0.0)), 2),
+        "mean_ante": round(float(summary.get("mean_ante", 0.0)), 3),
+        "mean_steps": round(float(summary.get("mean_episode_len", 0.0)), 1),
+        "mean_blinds_beaten": round(float(summary.get("mean_blinds_beaten", 0.0)), 3),
+        "refused_actions": int(summary.get("refused_actions", 0)),
+        "guard_overrides": int(summary.get("guard_overrides", 0)),
+        "truncated_games": int(summary.get("softlocks", 0)),
+        "softlocks": int(summary.get("softlocks", 0)),
+        "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
+        "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
+        "latency_p99_ms": round(float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))), 4),
+        "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
+        "batch_decisions": batches,
+        "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
+        "optimize_order": bool(getattr(args, "optimize_order", False)),
+        "order_optimization": summary.get("order_optimization"),
+        "truncation": {},
+        "failure_telemetry": summary.get("failure_telemetry"),
+        "card_telemetry": summary.get("card_telemetry"),
+        "outcomes": summary.get("outcomes", []),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, default=Path("artifacts/entity_token_2l_distill.pt"))
+    parser.add_argument(
+        "--obs-version",
+        choices=["v7", "v8_physics", "v9_all_deck"],
+        default="v7",
+        help="Expected checkpoint observation layout version (default v7).",
+    )
+    parser.add_argument(
+        "--deck",
+        default="b_red",
+        help="Deck/back center key for native evaluation (default b_red).",
+    )
+    parser.add_argument(
+        "--back",
+        default=None,
+        help="Optional back center alias overriding --deck (default None -> use --deck).",
+    )
+    parser.add_argument("--teacher", type=Path, default=Path("artifacts/mlp_v2_pbt_champion.zip"))
+    parser.add_argument(
+        "--infer-bin",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "target" / "release" / "balatro-infer",
+    )
+    parser.add_argument("--games", type=int, default=100)
+    parser.add_argument("--seed-prefix", default="FSD_BENCH_")
+    parser.add_argument("--seed-start", type=int, default=0)
+    parser.add_argument("--stake", type=int, default=1)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--teacher-device", default="cpu")
+    parser.add_argument("--max-steps", type=int, default=2000)
+    parser.add_argument("--n-slots", type=int, default=64)
+    parser.add_argument("--n-threads", type=int, default=16)
+    parser.add_argument("--torch-threads", type=int, default=8)
+    parser.add_argument("--compare-teacher", action="store_true")
+    parser.add_argument(
+        "--stop-on-win",
+        action="store_true",
+        help="End an episode at the Ante-8 win transition instead of playing Endless.",
+    )
+    parser.add_argument(
+        "--subset-select-mode",
+        action="store_true",
+        help=(
+            "Score pure-physics Play/Discard subset masks with the subset scorer and "
+            "step the arena with the selected subset card mask."
+        ),
+    )
+    parser.add_argument(
+        "--policy-head-mode",
+        choices=["phase_multi", "pointer_v1"],
+        default="phase_multi",
+        help=(
+            "Expected policy head mode (default 'phase_multi'). "
+            "'pointer_v1' routes through the native pointer arena (17-way action type + "
+            "entity pointer + hand-card target pointer)."
+        ),
+    )
+    parser.add_argument(
+        "--parity-checkpoint",
+        type=Path,
+        default=None,
+        help=(
+            "Optional baseline checkpoint whose macro policy logits are compared "
+            "against the evaluated model each batch."
+        ),
+    )
+    parser.add_argument(
+        "--optimize-order",
+        action="store_true",
+        help=(
+            "Enable pure-physics legal joker/card order optimization "
+            "(exhaustive for <=5 jokers and 2..=5 played cards; hill-climb >5 jokers)."
+        ),
+    )
+    parser.add_argument("--out", type=Path, default=None)
+    args = parser.parse_args()
+
+    if int(args.torch_threads) > 0:
+        torch.set_num_threads(int(args.torch_threads))
+    requested_version = normalize_obs_version(args.obs_version)
+    device_name = args.device
+    if device_name == "auto":
+        device_name = "cpu"
+    device = torch.device(device_name)
+    requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
+    if requested_head_mode not in ("phase_multi", "pointer_v1"):
+        raise ValueError(
+            f"Unsupported --policy-head-mode {requested_head_mode!r}; "
+            "expected 'phase_multi' or 'pointer_v1'"
+        )
+    raw_ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    raw_cfg = dict(raw_ckpt.get("config") or {})
+    del raw_ckpt
+    ensure_policy_head_mode_match(
+        raw_cfg, requested_head_mode, source=str(args.checkpoint)
+    )
+    effective_head_mode = requested_head_mode
+    if effective_head_mode == "pointer_v1":
+        if args.subset_select_mode:
+            print(
+                "[eval] --subset-select-mode is implied by pointer_v1; ignoring flag",
+                flush=True,
+            )
+        model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+            args.checkpoint,
+            device=device,
+            dropout=0.0,
+            enable_subset_scorer=True,
+            policy_head_mode="pointer_v1",
+        )
+        ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
+        model.use_bf16_autocast = False
+        model.eval()
+    elif args.subset_select_mode:
+        model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+            args.checkpoint,
+            device=device,
+            dropout=0.0,
+            enable_subset_scorer=True,
+        )
+        ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
+        model.use_bf16_autocast = False
+        model.eval()
+    else:
+        model, cfg = load_token_model(args.checkpoint, device)
+        ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
+    model_head_mode = str(getattr(model, "policy_head_mode", "phase_multi"))
+    if effective_head_mode == "pointer_v1":
+        if model_head_mode != "pointer_v1":
+            raise RuntimeError(
+                f"policy_head_mode mismatch after load: model is {model_head_mode!r} "
+                "but effective mode is 'pointer_v1'"
+            )
+    elif (
+        "policy_head_mode" in raw_cfg
+        and model_head_mode != effective_head_mode
+    ):
+        raise RuntimeError(
+            f"policy_head_mode mismatch after load: model is {model_head_mode!r} "
+            f"but effective mode is {effective_head_mode!r}"
+        )
+    max_logit_diff = check_fixture_logit_parity(model, device, requested_version)
+    parity_model = None
+    if args.parity_checkpoint is not None:
+        parity_model, _ = load_token_model(args.parity_checkpoint, device)
+        parity_model.use_bf16_autocast = False
+        parity_model.eval()
+        if effective_head_mode == "pointer_v1":
+            if getattr(parity_model, "policy_head_mode", "") != "pointer_v1":
+                raise RuntimeError(
+                    "--parity-checkpoint must be a pointer_v1 checkpoint when evaluating "
+                    "pointer_v1"
+                )
+    teacher = None
+    if args.compare_teacher:
+        from sb3_contrib import MaskablePPO
+
+        teacher = MaskablePPO.load(str(args.teacher), device=args.teacher_device)
+
+    results: dict[str, Any] = {}
+    if effective_head_mode == "pointer_v1":
+        results["student"] = _run_student_pointer_native(
+            model=model, device=device, args=args, parity_model=parity_model
+        )
+    else:
+        results["student"] = _run_student_native(
+            model=model, device=device, args=args, parity_model=parity_model
+        )
+    if args.compare_teacher:
+        assert teacher is not None
+        results["teacher"] = _run_teacher_native(
+            teacher=teacher, device=torch.device(args.teacher_device), args=args
+        )
+    summary = {
+        "checkpoint": str(args.checkpoint),
+        "teacher": str(args.teacher),
+        "infer_bin": str(args.infer_bin),
+        "max_logit_diff": max_logit_diff,
+        "policy_head_mode": effective_head_mode,
+        "deck": str(getattr(args, "deck", "b_red") or "b_red"),
+        "back": getattr(args, "back", None),
+        "config": cfg,
+        "results": results,
+    }
+    out_path = args.out or args.checkpoint.with_suffix(".eval.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    compact = {
+        k: {kk: vv for kk, vv in v.items() if kk not in ("outcomes", "failure_telemetry")}
+        for k, v in results.items()
+    }
+    print(json.dumps(compact, indent=2), flush=True)
+    print(f"[saved] {out_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

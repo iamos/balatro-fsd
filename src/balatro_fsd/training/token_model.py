@@ -1,0 +1,1476 @@
+"""Entity-token Transformer (`entity_token_2l` / expanded 4L) for Balatro tokenized observations."""
+
+from __future__ import annotations
+
+import math
+import warnings
+
+warnings.filterwarnings(
+    "ignore",
+    message="Support for mismatched src_key_padding_mask and mask is deprecated",
+    category=UserWarning,
+)
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from balatro_fsd.training.encoder import GLOBAL_DIM, NUM_MACRO_ACTIONS
+from balatro_fsd.training.token_encoder import (
+    CAT_FIELDS,
+    CAT_VOCAB,
+    CONTEXT_GROUPS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_MAX_SLOTS,
+    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    normalize_obs_version,
+)
+
+# Training-only privileged critic width; must match `balatro_core::privileged::PRIV_DIM`.
+PRIV_DIM = 32
+
+# Pure-physics combat subset dimensions; must match the Rust native side.
+SUBSET_MAX = 256
+SUBSET_FEAT_DIM = 10
+SUBSET_HIDDEN_DIM = 64
+
+# Pointer policy (`pointer_v1`) geometry; must match `balatro_core::pointer`.
+POINTER_NUM_ACTION_TYPES = 17
+POINTER_ENTITY_SEQ_LEN = 49
+POINTER_CARD_ENTITY_SLOTS = (27, 28, 29, 30, 39, 40, 41, 42, 43)
+POINTER_NUM_CARD_ENTITIES = 9
+POINTER_CARD_MAX_STEPS = 5
+POINTER_CARD_HAND_SLOTS = 16
+POINTER_CARD_STOP_INDEX = 16
+POINTER_ACT_PICK_PACK_ITEM = 11
+POINTER_ACT_USE_CONSUMABLE = 15
+
+
+class PrivilegedCriticMLP(nn.Module):
+    """Asymmetric critic MLP: ``value = base(cls) + residual([cls, privileged])``.
+
+    `base` mirrors the public `value_head` (transplanted from the previous checkpoint so
+    the critic starts function-preserving), while `residual` reads the concatenated
+    ``[cls_out.detach(), privileged_vec]`` and is zero-initialized so the initial value is
+    exactly the public value head. Only this critic and the public value/aux heads ever
+    see privileged features; the actor path never receives them.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        priv_dim: int = PRIV_DIM,
+        hidden_dim: int = 256,
+    ) -> None:
+        super().__init__()
+        self.base = nn.Linear(d_model, 1)
+        self.priv_dim = int(priv_dim)
+        self.residual = nn.Sequential(
+            nn.Linear(d_model + self.priv_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        nn.init.zeros_(self.residual[-1].weight)
+        nn.init.zeros_(self.residual[-1].bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base_in = x[..., : self.base.in_features]
+        return (self.base(base_in) + self.residual(x)).squeeze(-1)
+
+
+class SubsetScorerHead(nn.Module):
+    """Score pure-physics Play/Discard subset masks with masked hand-token pooling.
+
+    For each subset mask ``m``:
+      ``sel_sum = M_bin @ W_sel(hand_out)``
+      ``keep_sum = K_bin @ W_keep(hand_out)`` where ``K_bin = valid_hand * (1 - M_bin)``
+      ``h = LayerNorm(sel_sum + keep_sum + W_cls(cls_out) + W_phys([feats, rel_max, is_col_max]))``
+      ``logit = out(GELU(ff(h)))``
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        hidden_dim: int = SUBSET_HIDDEN_DIM,
+        feat_dim: int = SUBSET_FEAT_DIM,
+        is_play: bool = False,
+        play_score_prior_init: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.hidden_dim = int(hidden_dim)
+        self.feat_dim = int(feat_dim)
+        self.is_play = bool(is_play)
+        prior_init = float(play_score_prior_init)
+        if not math.isfinite(prior_init) or prior_init < 0.0:
+            raise ValueError(
+                f"play_score_prior_init must be finite and >= 0, got {play_score_prior_init}"
+            )
+        self.play_score_prior_init = prior_init
+        self.sel_proj = nn.Linear(self.d_model, self.hidden_dim)
+        self.keep_proj = nn.Linear(self.d_model, self.hidden_dim)
+        self.cls_proj = nn.Linear(self.d_model, self.hidden_dim)
+        # Original physics features + within-hand rel-max / is-col-max features.
+        self.phys_proj = nn.Linear(self.feat_dim * 3, self.hidden_dim)
+        self.norm = nn.LayerNorm(self.hidden_dim)
+        self.ff = nn.Linear(self.hidden_dim, self.hidden_dim)
+        self.out = nn.Linear(self.hidden_dim, 1)
+        nn.init.orthogonal_(self.out.weight, gain=0.01)
+        nn.init.constant_(self.out.bias, 0.0)
+        # Optional learnable pure-physics score-ratio prior for the Play subset scorer.
+        # When init == 0.0 the parameter is omitted completely so legacy checkpoints
+        # keep an identical state_dict and bit-exact forward logits.
+        if self.is_play and prior_init > 0.0:
+            self.play_score_prior = nn.Parameter(
+                torch.tensor(prior_init, dtype=torch.float32)
+            )
+        else:
+            self.play_score_prior = None
+        # Non-persistent index/scale buffers to avoid per-forward allocations and H2D copies.
+        self.register_buffer(
+            "_bit_pos", torch.arange(16, dtype=torch.long), persistent=False
+        )
+        self.register_buffer(
+            "_slot_idx",
+            torch.arange(SUBSET_MAX, dtype=torch.long).unsqueeze(0),
+            persistent=False,
+        )
+        if self.is_play:
+            play_scale = torch.ones(self.feat_dim, dtype=torch.float32)
+            play_scale[0] = 20.0
+            self.register_buffer("_play_scale", play_scale, persistent=False)
+        else:
+            self._play_scale = None
+
+
+    def forward(
+        self,
+        cls_out: torch.Tensor,
+        hand_out: torch.Tensor,
+        hand_valid: torch.Tensor,
+        masks: torch.Tensor,
+        feats: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return ``[B, M]`` subset logits; slots ``>= counts`` are masked to ``-1e9``."""
+        b, m, _ = feats.shape
+        h_slots = hand_out.shape[1]
+        dtype = hand_out.dtype
+        device = hand_out.device
+        masks_l = masks.to(device=device, dtype=torch.long)
+        bit_pos = (
+            self._bit_pos[:h_slots]
+            if h_slots <= self._bit_pos.numel()
+            else torch.arange(h_slots, device=device, dtype=torch.long)
+        )
+        m_bin = ((masks_l.unsqueeze(-1) >> bit_pos) & 1).to(dtype=dtype)
+        valid_hand = hand_valid.to(device=device, dtype=dtype).unsqueeze(1)
+        k_bin = valid_hand * (1.0 - m_bin)
+        hand_h = hand_out.to(dtype=dtype)
+        sel_sum = torch.bmm(m_bin, self.sel_proj(hand_h))
+        keep_sum = torch.bmm(k_bin, self.keep_proj(hand_h))
+        ctx = self.cls_proj(cls_out.to(dtype=dtype)).unsqueeze(1)
+        feats_d = feats.to(device=device, dtype=dtype)
+        slot_idx = (
+            self._slot_idx[:, :m]
+            if m <= self._slot_idx.shape[1]
+            else torch.arange(m, device=device).unsqueeze(0)
+        )
+        counts_l = counts.to(device=device, dtype=torch.long).reshape(-1, 1)
+        valid_mask = slot_idx < counts_l
+        neg_fill = torch.finfo(dtype).min
+        col_max = feats_d.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(
+            dim=1, keepdim=True
+        )
+        col_max = torch.where(
+            (counts_l > 0).unsqueeze(-1),
+            col_max,
+            torch.zeros_like(col_max),
+        )
+        diff = feats_d - col_max
+        if self.is_play:
+            assert self._play_scale is not None
+            diff = diff * self._play_scale.to(device=device, dtype=dtype)
+        rel_max = diff.clamp(-5.0, 0.0)
+        is_col_max = (
+            (feats_d >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)
+        ).to(dtype=dtype)
+        phys_in = torch.cat([feats_d, rel_max, is_col_max], dim=-1)
+        phys = self.phys_proj(phys_in)
+        h = self.norm(sel_sum + keep_sum + ctx + phys)
+        logits = self.out(torch.nn.functional.gelu(self.ff(h))).squeeze(-1)
+        if logits.shape != (b, m):
+            raise ValueError(
+                f"subset scorer expected logits shape {(b, m)}, got {tuple(logits.shape)}"
+            )
+        if self.is_play and self.play_score_prior is not None:
+            # Pure-physics score ratio in [0, 1]: feats[..., 0] is
+            # ln(1 + exact_score) / 16, so exp(16 * (f0 - f0_max)) is
+            # (1 + score) / (1 + max_score) over the valid subset slots.
+            f0 = feats_d[..., 0].float()
+            row_max = f0.masked_fill(~valid_mask, -1.0e9).amax(dim=1, keepdim=True)
+            row_max = torch.where(
+                (counts_l > 0).reshape(-1, 1),
+                row_max,
+                torch.zeros_like(row_max),
+            )
+            score_ratio = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
+            score_ratio = torch.where(
+                valid_mask, score_ratio, torch.zeros_like(score_ratio)
+            )
+            logits = logits + (
+                self.play_score_prior.float() * score_ratio
+            ).to(device=logits.device, dtype=logits.dtype)
+        return logits.masked_fill(~valid_mask, -1.0e9)
+
+
+class BalatroEntityTokenTransformer(nn.Module):
+    """Transformer over `GLOBAL + entity-group tokens + context tokens`.
+
+    Default token layout:
+      index 0: GLOBAL token (`Linear(global_token_dim, d)` + type embedding; legacy
+      checkpoints pass `global_token_dim=181`, current v7 layout uses 186)
+      then entity tokens in group order `hand(16), jokers(10), consumables(4), shop(8), pack(5)`,
+      followed by singleton context tokens `boss(1), hand_levels(1), deck_summary(1),
+      vouchers(1), tags(1)`.
+      Each group is projected by its per-group `Linear(D_type, d)` + type embedding +
+      per-group slot position embedding + catalog attribute embeddings.
+
+    Legacy 44-token / 47-token checkpoints are supported by passing the checkpoint's
+    `token_groups` / `group_dims` / `group_max_slots` / `cat_fields` explicitly (see
+    `model_kwargs_from_config`). Context tokens are appended as readout queries whose
+    keys are blocked for every attention row, and their trunk outputs are fused back
+    into the CLS readout through a `Linear(n_ctx * d, d)`. Masked context tokens
+    (`pad_mask=True`, e.g. empty `[VOUCHERS]`/`[TAGS]`) contribute zero to the fusion.
+    """
+
+    def __init__(
+        self,
+        d_model: int = 256,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 1024,
+        dropout: float = 0.0,
+        num_actions: int = NUM_MACRO_ACTIONS,
+        use_bf16_autocast: bool = False,
+        use_pos_embedding: bool = True,
+        use_catalog_embeddings: bool = True,
+        policy_head_mode: str = "phase_multi",
+        detach_value_trunk: bool = False,
+        global_token_dim: int | None = None,
+        token_groups: tuple[str, ...] | list[str] | None = None,
+        group_dims: dict[str, int] | None = None,
+        group_max_slots: dict[str, int] | None = None,
+        cat_fields: tuple[str, ...] | list[str] | None = None,
+        context_groups: tuple[str, ...] | list[str] | None = None,
+        use_privileged_critic: bool = False,
+        priv_dim: int = PRIV_DIM,
+        critic_hidden_dim: int = 256,
+        enable_subset_scorer: bool = False,
+        obs_version: str = "v7",
+        context_key_visible: bool | None = None,
+        play_score_prior_init: float = 0.0,
+    ) -> None:
+        super().__init__()
+        normalized_version = normalize_obs_version(obs_version)
+        is_v9 = normalized_version == OBS_VERSION_V9
+        is_v8 = normalized_version == OBS_VERSION_V8 or is_v9
+        if d_model % nhead != 0:
+            raise ValueError(f"d_model={d_model} must be divisible by nhead={nhead}")
+        head_dim = d_model // nhead
+        if head_dim < 32:
+            raise ValueError(
+                f"d_model/nhead = {d_model}/{nhead} = {head_dim} must be >= 32"
+            )
+
+        if group_max_slots is None and token_groups is None:
+            normalized_slots = {str(k): int(v) for k, v in GROUP_MAX_SLOTS.items()}
+            default_dims = GROUP_DIMS_V8 if is_v8 else GROUP_DIMS
+            normalized_dims = {str(k): int(v) for k, v in default_dims.items()}
+            normalized_groups = tuple(TOKEN_GROUPS)
+        else:
+            if group_max_slots is None or group_dims is None:
+                raise ValueError(
+                    "group_dims and group_max_slots must both be provided with custom token_groups"
+                )
+            normalized_slots = {str(k): int(v) for k, v in group_max_slots.items()}
+            normalized_dims = {str(k): int(v) for k, v in group_dims.items()}
+            normalized_groups = (
+                tuple(str(g) for g in token_groups)
+                if token_groups is not None
+                else tuple(normalized_slots.keys())
+            )
+        for name in normalized_groups:
+            if name not in normalized_slots or name not in normalized_dims:
+                raise ValueError(f"Missing dims/slots for token group {name!r}")
+        normalized_cat_fields = tuple(
+            str(f) for f in (cat_fields if cat_fields is not None else CAT_FIELDS)
+        )
+        if len(normalized_cat_fields) != NUM_CAT_FIELDS:
+            raise ValueError(
+                f"Expected {NUM_CAT_FIELDS} cat fields, got {len(normalized_cat_fields)}"
+            )
+        if context_groups is None:
+            normalized_context = tuple(g for g in normalized_groups if g in CONTEXT_GROUPS)
+        else:
+            normalized_context = tuple(str(g) for g in context_groups)
+        for name in normalized_context:
+            if name not in normalized_groups:
+                raise ValueError(f"Unknown context group {name!r}")
+
+        self.d_model = int(d_model)
+        self.nhead = int(nhead)
+        self.num_layers = int(num_layers)
+        self.dim_feedforward = int(dim_feedforward)
+        self.dropout = float(dropout)
+        self.num_actions = int(num_actions)
+        self.use_bf16_autocast = bool(use_bf16_autocast)
+        self.use_pos_embedding = bool(use_pos_embedding)
+        self.use_catalog_embeddings = bool(use_catalog_embeddings)
+        if policy_head_mode not in ("single", "phase_multi", "pointer_v1"):
+            raise ValueError(f"Unsupported policy_head_mode={policy_head_mode!r}")
+        self.policy_head_mode = str(policy_head_mode)
+        # When enabled, the value head reads the trunk output with stop-gradient so
+        # critic updates cannot move the shared actor representation.
+        self.detach_value_trunk = bool(detach_value_trunk)
+
+        self.token_groups = normalized_groups
+        self.group_dims = normalized_dims
+        self.group_max_slots = normalized_slots
+        self.cat_fields = normalized_cat_fields
+        self.cat_vocab = tuple(int(CAT_VOCAB[field]) for field in normalized_cat_fields)
+        self.context_groups = normalized_context
+        self.token_seq_len = 1 + sum(self.group_max_slots[name] for name in self.token_groups)
+        if self.token_groups == tuple(TOKEN_GROUPS) and self.token_seq_len != TOKEN_SEQ_LEN:
+            raise ValueError(
+                f"token layout mismatch: computed seq len {self.token_seq_len} != {TOKEN_SEQ_LEN}"
+            )
+
+        self.obs_version = normalized_version
+        self.context_key_visible = (
+            bool(is_v8) if context_key_visible is None else bool(context_key_visible)
+        )
+        if global_token_dim is None:
+            if is_v9:
+                global_token_dim = GLOBAL_TOKEN_DIM_V9
+            elif is_v8:
+                global_token_dim = GLOBAL_TOKEN_DIM_V8
+            else:
+                global_token_dim = GLOBAL_TOKEN_DIM
+        self.global_token_dim = int(global_token_dim)
+        if self.global_token_dim <= 0:
+            raise ValueError(f"global_token_dim must be positive, got {self.global_token_dim}")
+        self.global_proj = nn.Sequential(
+            nn.Linear(self.global_token_dim, d_model),
+            nn.LayerNorm(d_model),
+        )
+        self.group_projs = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Linear(self.group_dims[name], d_model), nn.LayerNorm(d_model)
+                )
+                for name in self.token_groups
+            ]
+        )
+        # 0 = GLOBAL, 1..N = token_groups order
+        self.type_embedding = nn.Embedding(1 + len(self.token_groups), d_model)
+        if self.use_pos_embedding:
+            self.pos_embeddings = nn.ModuleList(
+                [
+                    nn.Embedding(self.group_max_slots[name], d_model)
+                    for name in self.token_groups
+                ]
+            )
+            for emb in self.pos_embeddings:
+                nn.init.normal_(emb.weight, mean=0.0, std=0.02)
+        else:
+            self.pos_embeddings = None
+
+        if self.use_catalog_embeddings:
+            self.cat_embeddings = nn.ModuleList(
+                [nn.Embedding(vocab, d_model, padding_idx=0) for vocab in self.cat_vocab]
+            )
+            for emb in self.cat_embeddings:
+                if emb.padding_idx is not None:
+                    nn.init.zeros_(emb.weight[emb.padding_idx])
+        else:
+            self.cat_embeddings = None
+
+        if self.context_groups:
+            self._context_positions_list = self._context_token_positions()
+            ctx_slots = len(self._context_positions_list)
+            self.context_fuse = nn.Linear(d_model * ctx_slots, d_model)
+            nn.init.zeros_(self.context_fuse.weight)
+            nn.init.zeros_(self.context_fuse.bias)
+            self.register_buffer(
+                "_ctx_idx",
+                torch.tensor(self._context_positions_list, dtype=torch.long),
+                persistent=False,
+            )
+        else:
+            self._context_positions_list = []
+            self.context_fuse = None
+            self._ctx_idx = None
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=nhead,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=num_layers,
+            enable_nested_tensor=False,
+        )
+        self.norm = nn.LayerNorm(d_model)
+        self.pointer_action_types = POINTER_NUM_ACTION_TYPES
+        self.pointer_entity_seq_len = POINTER_ENTITY_SEQ_LEN
+        self.pointer_card_entity_slots = POINTER_CARD_ENTITY_SLOTS
+        self.pointer_num_card_entities = POINTER_NUM_CARD_ENTITIES
+        self.pointer_card_max_steps = POINTER_CARD_MAX_STEPS
+        if self.policy_head_mode == "phase_multi":
+            # 1:1 routing with the MLP teacher (`PhaseMultiHeadMaskablePolicy`):
+            #   blind_head   <- BlindSelect (phase[0]) + RoundEval (phase[2])
+            #   combat_head  <- SelectingHand (phase[1])
+            #   shop_head    <- Shop (phase[3])
+            #   pack_head    <- PackOpening (phase[4])
+            #   action_net   <- GameOver / other fallback
+            # All heads share the same 36-way macro-action index space as `single`.
+            self.blind_head = nn.Linear(d_model, num_actions)
+            self.combat_head = nn.Linear(d_model, num_actions)
+            self.shop_head = nn.Linear(d_model, num_actions)
+            self.pack_head = nn.Linear(d_model, num_actions)
+            self.action_net = nn.Linear(d_model, num_actions)
+            for head in (
+                self.blind_head,
+                self.combat_head,
+                self.shop_head,
+                self.pack_head,
+                self.action_net,
+            ):
+                nn.init.orthogonal_(head.weight, gain=0.01)
+                nn.init.constant_(head.bias, 0.0)
+            self.policy_head = None
+        elif self.policy_head_mode == "pointer_v1":
+            # Two-stage pointer policy: 17-way action type, then an entity pointer
+            # over the 49-token trunk (logit_i = q_a^T W_k h_i / sqrt(d) + mask_i),
+            # plus an autoregressive hand-card target pointer for selection-taking
+            # consumables and pack cards. Play/Discard still use SubsetScorerHead.
+            self.policy_head = None
+            self.pointer_type_head = nn.Linear(d_model, POINTER_NUM_ACTION_TYPES)
+            nn.init.orthogonal_(self.pointer_type_head.weight, gain=0.01)
+            nn.init.constant_(self.pointer_type_head.bias, 0.0)
+            self.pointer_type_embed = nn.Embedding(POINTER_NUM_ACTION_TYPES, d_model)
+            nn.init.normal_(self.pointer_type_embed.weight, mean=0.0, std=0.02)
+            self.pointer_entity_query = nn.Linear(d_model * 2, d_model)
+            self.pointer_entity_key = nn.Linear(d_model, d_model)
+            self.pointer_card_query = nn.Linear(d_model * 2, d_model)
+            self.pointer_card_key = nn.Linear(d_model, d_model)
+            self.pointer_card_val = nn.Linear(d_model, d_model)
+            self.pointer_card_prev = nn.Linear(d_model, d_model)
+            self.pointer_card_step_embed = nn.Embedding(POINTER_CARD_MAX_STEPS, d_model)
+            nn.init.normal_(self.pointer_card_step_embed.weight, mean=0.0, std=0.02)
+            self.pointer_card_stop_key = nn.Parameter(torch.randn(d_model) * 0.02)
+        else:
+            self.policy_head = nn.Linear(d_model, num_actions)
+            nn.init.orthogonal_(self.policy_head.weight, gain=0.01)
+            nn.init.constant_(self.policy_head.bias, 0.0)
+        self.value_head = nn.Linear(d_model, 1)
+        self.p_win_head = nn.Linear(d_model, 1)
+        self.ante_head = nn.Linear(d_model, 1)
+        # Training-only asymmetric critic reading `[cls_out.detach(), privileged_vec]`.
+        # Disabled by default so legacy/Stage-1 checkpoints keep their exact value path.
+        self.use_privileged_critic = bool(use_privileged_critic)
+        self.priv_dim = int(priv_dim)
+        self.critic_hidden_dim = int(critic_hidden_dim)
+        if self.use_privileged_critic:
+            self.critic_mlp: PrivilegedCriticMLP | None = PrivilegedCriticMLP(
+                d_model, self.priv_dim, self.critic_hidden_dim
+            )
+            with torch.no_grad():
+                self.critic_mlp.base.weight.copy_(self.value_head.weight)
+                self.critic_mlp.base.bias.copy_(self.value_head.bias)
+        else:
+            self.critic_mlp = None
+
+        self.enable_subset_scorer = bool(enable_subset_scorer)
+        if "hand" in self.token_groups:
+            self._hand_start = 1 + sum(
+                self.group_max_slots[name]
+                for name in self.token_groups[: self.token_groups.index("hand")]
+            )
+            self._hand_slots = int(self.group_max_slots["hand"])
+        else:
+            self._hand_start = 1
+            self._hand_slots = 0
+        if self.policy_head_mode == "pointer_v1":
+            # Pointer metadata is defined over absolute token slots 1..43 in a 49-token
+            # sequence (hand 1..16, jokers 17..26, consumables 27..30, shop 31..38,
+            # pack 39..43). Require the canonical layout.
+            offsets: dict[str, int] = {}
+            cursor = 1
+            for name in self.token_groups:
+                offsets[name] = cursor
+                cursor += self.group_max_slots[name]
+            expected = {
+                "hand": (1, 16),
+                "jokers": (17, 10),
+                "consumables": (27, 4),
+                "shop": (31, 8),
+                "pack": (39, 5),
+            }
+            for name, (start, slots) in expected.items():
+                if name not in offsets or offsets[name] != start or self.group_max_slots[name] != slots:
+                    raise ValueError(
+                        f"pointer_v1 requires canonical token group {name!r} at "
+                        f"slots {start}..{start + slots - 1}"
+                    )
+            if self.token_seq_len < POINTER_ENTITY_SEQ_LEN:
+                raise ValueError(
+                    f"pointer_v1 requires at least {POINTER_ENTITY_SEQ_LEN} tokens, "
+                    f"got {self.token_seq_len}"
+                )
+            if not self.enable_subset_scorer:
+                raise ValueError("pointer_v1 requires enable_subset_scorer=True")
+        if self.enable_subset_scorer:
+            if self._hand_slots <= 0:
+                raise ValueError("enable_subset_scorer requires a 'hand' token group")
+            if self._hand_slots > 16:
+                raise ValueError(
+                    f"enable_subset_scorer supports at most 16 hand slots, got {self._hand_slots}"
+                )
+            self.play_score_prior_init = float(play_score_prior_init)
+            if (
+                not math.isfinite(self.play_score_prior_init)
+                or self.play_score_prior_init < 0.0
+            ):
+                raise ValueError(
+                    f"play_score_prior_init must be finite and >= 0, got {play_score_prior_init}"
+                )
+            self.play_scorer = SubsetScorerHead(
+                d_model=d_model,
+                is_play=True,
+                play_score_prior_init=self.play_score_prior_init,
+            )
+            self.disc_scorer = SubsetScorerHead(d_model=d_model, is_play=False)
+        else:
+            self.play_scorer = None
+            self.disc_scorer = None
+
+        if self.pos_embeddings is not None:
+            for name in self.token_groups:
+                self.register_buffer(
+                    f"_pos_idx_{name}",
+                    torch.arange(self.group_max_slots[name], dtype=torch.long),
+                    persistent=False,
+                )
+        # Non-persistent bit-position/weight buffers for pointer card-target masks.
+        _card_bit_pos = torch.arange(16, dtype=torch.long)
+        self.register_buffer("_card_bit_pos", _card_bit_pos, persistent=False)
+        self.register_buffer(
+            "_hand_bit_weights",
+            torch.bitwise_left_shift(torch.ones(16, dtype=torch.long), _card_bit_pos),
+            persistent=False,
+        )
+
+    def _attribute_sum(self, cat_ids: torch.Tensor) -> torch.Tensor:
+        # cat_ids: [B, entity_slots, NUM_CAT_FIELDS]
+        assert self.cat_embeddings is not None
+        dtype = self.global_proj[0].weight.dtype
+        out = self.cat_embeddings[0](cat_ids[..., 0]).to(dtype=dtype)
+        for i in range(1, len(self.cat_embeddings)):
+            out = out + self.cat_embeddings[i](cat_ids[..., i])
+        return out
+
+    def _context_token_positions(self) -> list[int]:
+        positions: list[int] = []
+        offset = 1
+        for name in self.token_groups:
+            slots = self.group_max_slots[name]
+            if name in self.context_groups:
+                positions.extend(range(offset, offset + slots))
+            offset += slots
+        return positions
+
+    def _context_key_mask(self, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+        """Block context key columns so the trunk stays identical to the 44-token model.
+
+        Context positions still act as queries (they attend over the old tokens) and their
+        trunk outputs are injected into the CLS readout via the zero-initialized
+        `context_fuse` projection.
+        """
+        seq_len = self.token_seq_len
+        mask = torch.zeros((seq_len, seq_len), dtype=dtype, device=device)
+        if self._context_positions_list:
+            pos_t = torch.tensor(self._context_positions_list, dtype=torch.long, device=device)
+            mask[:, pos_t] = -1.0e4
+        return mask
+
+    def encode_sequence(
+        self,
+        global_feats: torch.Tensor,
+        group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        cls_out, _, _, _, _ = self._encode_sequence_impl(
+            global_feats, group_feats, cat_ids, pad_mask
+        )
+        return cls_out
+
+    def encode_hand_context(
+        self,
+        global_feats: torch.Tensor,
+        group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Return the encoder outputs needed by the card-selection heads.
+
+        ``(cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask)``. Used by the
+        frozen-encoder BC warm-up so mini-batches can be replayed through only the
+        2-layer card decoder.
+        """
+        return self._encode_sequence_impl(global_feats, group_feats, cat_ids, pad_mask)
+
+    def _encode_sequence_impl(
+        self,
+        global_feats: torch.Tensor,
+        group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        if len(group_feats) != len(self.token_groups):
+            raise ValueError(
+                f"Expected {len(self.token_groups)} group tensors, got {len(group_feats)}"
+            )
+        dtype = self.global_proj[0].weight.dtype
+        global_tok = self.global_proj(global_feats.to(dtype=dtype))
+        global_tok = global_tok + self.type_embedding.weight[0]
+        tokens = [global_tok.unsqueeze(1)]
+
+        attr = self._attribute_sum(cat_ids.long()) if self.cat_embeddings is not None else None
+        offset = 0
+        for gi, name in enumerate(self.token_groups):
+            proj = self.group_projs[gi](group_feats[gi].to(dtype=dtype)).to(dtype)
+            x = proj + self.type_embedding.weight[gi + 1].unsqueeze(0).unsqueeze(0)
+            if self.pos_embeddings is not None:
+                x = x + self.pos_embeddings[gi].weight.unsqueeze(0)
+            if attr is not None:
+                x = x + attr[:, offset : offset + self.group_max_slots[name]]
+            offset += self.group_max_slots[name]
+            tokens.append(x)
+
+        seq = torch.cat(tokens, dim=1)
+        if seq.shape[1] != self.token_seq_len:
+            raise ValueError(f"Expected sequence length {self.token_seq_len}, got {seq.shape[1]}")
+        cls_unmasked = torch.zeros(
+            (pad_mask.shape[0], 1), dtype=torch.bool, device=pad_mask.device
+        )
+        full_pad_mask = torch.cat([cls_unmasked, pad_mask[:, 1:].to(dtype=torch.bool)], dim=1)
+        attn_mask = None
+        if self._context_positions_list and not self.context_key_visible:
+            attn_mask = self._context_key_mask(seq.dtype, seq.device)
+
+        use_bf16 = self.use_bf16_autocast and (
+            seq.device.type == "mps"
+            or (seq.device.type == "cuda" and torch.cuda.is_bf16_supported())
+        )
+        if use_bf16:
+            with torch.autocast(device_type=seq.device.type, dtype=torch.bfloat16):
+                encoded = self.encoder(
+                    seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
+                )
+            encoded = encoded.float()
+        else:
+            encoded = self.encoder(
+                seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
+            )
+        cls_out = encoded[:, 0, :]
+        if self.context_fuse is not None:
+            assert self._ctx_idx is not None
+            ctx_idx = self._ctx_idx
+            ctx_out = encoded.index_select(1, ctx_idx)
+            # All-zero context tokens (e.g. empty [VOUCHERS]/[TAGS]) are masked out of
+            # both keys (attn mask) and the CLS fusion readout.
+            ctx_valid = (
+                (~full_pad_mask.index_select(1, ctx_idx))
+                .to(dtype=encoded.dtype)
+                .unsqueeze(-1)
+            )
+            ctx_out = (ctx_out * ctx_valid).reshape(encoded.shape[0], -1)
+            cls_out = cls_out + self.context_fuse(ctx_out.to(dtype=cls_out.dtype)).to(
+                cls_out.dtype
+            )
+        cls_out = self.norm(cls_out)
+        hand_out = None
+        hand_pad_mask = None
+        if self.enable_subset_scorer:
+            hand_out = encoded[
+                :, self._hand_start : self._hand_start + self._hand_slots, :
+            ]
+            hand_pad_mask = full_pad_mask[
+                :, self._hand_start : self._hand_start + self._hand_slots
+            ]
+        return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask
+
+    def _policy_logits(self, global_feats: torch.Tensor, cls_out: torch.Tensor) -> torch.Tensor:
+        if self.policy_head_mode == "single":
+            assert self.policy_head is not None
+            return self.policy_head(cls_out)
+        if self.policy_head_mode == "pointer_v1":
+            return self.pointer_type_head(cls_out)
+        phase_oh = global_feats[:, :6].to(dtype=cls_out.dtype)
+        w_blind = (phase_oh[:, 0:1] + phase_oh[:, 2:3]).clamp(0.0, 1.0)
+        w_combat = phase_oh[:, 1:2]
+        w_shop = phase_oh[:, 3:4]
+        w_pack = phase_oh[:, 4:5]
+        w_other = (1.0 - (w_blind + w_combat + w_shop + w_pack)).clamp(0.0, 1.0)
+        return (
+            w_blind * self.blind_head(cls_out)
+            + w_combat * self.combat_head(cls_out)
+            + w_shop * self.shop_head(cls_out)
+            + w_pack * self.pack_head(cls_out)
+            + w_other * self.action_net(cls_out)
+        )
+
+    def _pointer_card_meta_only(
+        self,
+        device: torch.device,
+        chosen_action_type: torch.Tensor,
+        chosen_entity_slot: torch.Tensor,
+        card_active: torch.Tensor,
+        card_min: torch.Tensor,
+        card_max: torch.Tensor,
+        card_allowed: torch.Tensor,
+        card_forced: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Resolve per-row card-target metadata flags/masks without running projections."""
+        slot = chosen_entity_slot.to(device=device, dtype=torch.long).reshape(-1)
+        atype = chosen_action_type.to(device=device, dtype=torch.long).reshape(-1)
+        slot_c = slot.clamp(0, self.token_seq_len - 1)
+        meta = torch.full_like(slot, -1)
+        meta = torch.where((slot >= 27) & (slot <= 30), slot - 27, meta)
+        meta = torch.where((slot >= 39) & (slot <= 43), (slot - 39) + 4, meta)
+        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (
+            atype == POINTER_ACT_USE_CONSUMABLE
+        )
+        row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
+        meta_s = meta.clamp(0, POINTER_NUM_CARD_ENTITIES - 1)
+
+        def _gather(arr: torch.Tensor) -> torch.Tensor:
+            return (
+                arr.to(device=device)
+                .gather(1, meta_s.unsqueeze(1))
+                .squeeze(1)
+                .to(dtype=torch.long)
+            )
+
+        active = row_ok & (_gather(card_active) != 0)
+        allowed = _gather(card_allowed) & 0xFFFF
+        forced = _gather(card_forced) & 0xFFFF
+        min_k = _gather(card_min)
+        max_k = _gather(card_max)
+        zero = torch.zeros_like(allowed)
+        one = torch.ones_like(allowed)
+        allowed = torch.where(active, allowed, zero)
+        forced = torch.where(active, forced, zero)
+        min_k = torch.where(active, min_k, zero)
+        max_k = torch.where(active, max_k, one)
+        return active, allowed, forced, min_k, max_k, atype, slot_c
+
+    def _pointer_card_meta(
+        self,
+        encoded: torch.Tensor,
+        hand_out: torch.Tensor,
+        chosen_action_type: torch.Tensor,
+        chosen_entity_slot: torch.Tensor,
+        card_active: torch.Tensor,
+        card_min: torch.Tensor,
+        card_max: torch.Tensor,
+        card_allowed: torch.Tensor,
+        card_forced: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """Resolve per-row card-target metadata/query for the chosen entity slot."""
+        device = encoded.device
+        bsz = encoded.shape[0]
+        active, allowed, forced, min_k, max_k, atype, slot_c = (
+            self._pointer_card_meta_only(
+                device,
+                chosen_action_type,
+                chosen_entity_slot,
+                card_active,
+                card_min,
+                card_max,
+                card_allowed,
+                card_forced,
+            )
+        )
+        type_e = self.pointer_type_embed(atype)
+        entity_out = encoded[torch.arange(bsz, device=device), slot_c]
+        q_base = self.pointer_card_query(torch.cat([type_e, entity_out], dim=-1))
+        hand_key = self.pointer_card_key(hand_out)
+        hand_val = self.pointer_card_val(hand_out)
+        return active, allowed, forced, min_k, max_k, q_base, hand_key, hand_val
+
+    def _pointer_card_step_logits(
+        self,
+        q_base: torch.Tensor,
+        prev_sum: torch.Tensor,
+        hand_key: torch.Tensor,
+        step_idx: int,
+    ) -> torch.Tensor:
+        dtype = q_base.dtype
+        step_emb = self.pointer_card_step_embed.weight[step_idx].to(dtype=dtype)
+        q = q_base + step_emb + self.pointer_card_prev(prev_sum)
+        scale = self.d_model ** -0.5
+        hand_logits = torch.einsum("bd,bnd->bn", q, hand_key) * scale
+        stop_logit = (
+            (q * self.pointer_card_stop_key.to(dtype=dtype)).sum(dim=-1, keepdim=True)
+            * scale
+        )
+        return torch.cat([hand_logits, stop_logit], dim=-1)
+
+    def _hand_valid_bits(self, pad_mask: torch.Tensor, start: int, slots: int) -> torch.Tensor:
+        hand_valid = ~pad_mask[:, start : start + slots].to(dtype=torch.bool)
+        if slots <= self._hand_bit_weights.numel():
+            weights = self._hand_bit_weights[:slots]
+        else:
+            weights = torch.bitwise_left_shift(
+                torch.ones(slots, dtype=torch.long, device=pad_mask.device),
+                torch.arange(slots, dtype=torch.long, device=pad_mask.device),
+            )
+        return (hand_valid.long() * weights.unsqueeze(0)).sum(dim=1)
+
+    def _pointer_card_choice_mask(
+        self,
+        selected_bits: torch.Tensor,
+        chosen_count: torch.Tensor,
+        allowed: torch.Tensor,
+        forced: torch.Tensor,
+        min_k: torch.Tensor,
+        max_k: torch.Tensor,
+        hand_valid_bits: torch.Tensor,
+        step_active: torch.Tensor,
+    ) -> torch.Tensor:
+        bit_pos = self._card_bit_pos
+        remaining = allowed & (~selected_bits) & hand_valid_bits
+        forced_pending = (forced != 0) & ((selected_bits & forced) == 0)
+        # Canonical ordering: forced card first (if any), then ascending hand slot.
+        nonforced_selected = selected_bits & (~forced)
+        selected_bool = (
+            (nonforced_selected.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1
+        ) == 1
+        suffix_selected = (
+            selected_bool.flip(1).long().cumsum(dim=1).flip(1) > 0
+        )
+        cand_bool = ((remaining.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
+        cand_bool = cand_bool & (~suffix_selected)
+        forced_bool = ((forced.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
+        # Ascending non-forced order means a candidate at slot ``i`` leaves only
+        # remaining slots with index ``> i``. Disallow a choice that makes reaching
+        # ``min_k`` impossible (otherwise sampling could strand itself below min_k).
+        remaining_bool = ((remaining.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
+        remaining_higher = (
+            remaining_bool.flip(1).long().cumsum(dim=1).flip(1)
+            - remaining_bool.long()
+        )
+        enough_after = (
+            chosen_count.unsqueeze(1) + 1 + remaining_higher
+        ) >= min_k.unsqueeze(1)
+        enough_forced = (
+            chosen_count.unsqueeze(1) + remaining_bool.long().sum(dim=1, keepdim=True)
+        ) >= min_k.unsqueeze(1)
+        nonforced_cand = cand_bool & enough_after
+        forced_cand = cand_bool & forced_bool & enough_forced
+        cand_bool = torch.where(
+            forced_pending.unsqueeze(1), forced_cand, nonforced_cand
+        )
+        stop_allowed = (
+            (chosen_count >= min_k)
+            & (chosen_count < max_k)
+            & (~forced_pending)
+        )
+        choice_mask = torch.cat([cand_bool, stop_allowed.unsqueeze(1)], dim=1)
+        # Keep log_softmax finite for inactive rows and pathological metadata.
+        stop_only = torch.zeros_like(choice_mask)
+        stop_only[:, POINTER_CARD_STOP_INDEX] = True
+        no_choice = step_active & ~choice_mask.any(dim=1)
+        choice_mask = torch.where(
+            (~step_active).unsqueeze(1) | no_choice.unsqueeze(1),
+            stop_only,
+            choice_mask,
+        )
+        return choice_mask
+
+    def _pointer_card_target_terms(
+        self,
+        encoded: torch.Tensor,
+        hand_out: torch.Tensor,
+        pad_mask: torch.Tensor,
+        chosen_action_type: torch.Tensor,
+        chosen_entity_slot: torch.Tensor,
+        target_hand_mask: torch.Tensor,
+        card_active: torch.Tensor,
+        card_min: torch.Tensor,
+        card_max: torch.Tensor,
+        card_allowed: torch.Tensor,
+        card_forced: torch.Tensor,
+        *,
+        card_active_idx: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Teacher-forced autoregressive card-target log-prob and entropy.
+
+        Slices to active card-target rows before running the query/key/val projections
+        and 5-step decoder loop, and uses vectorized scatter to avoid host syncs.
+        When ``card_active_idx`` is precomputed on CPU, skips ``torch.nonzero``.
+        """
+        device = encoded.device
+        bsz = encoded.shape[0]
+        active, allowed, forced, min_k, max_k, atype, slot_c = (
+            self._pointer_card_meta_only(
+                device,
+                chosen_action_type,
+                chosen_entity_slot,
+                card_active,
+                card_min,
+                card_max,
+                card_allowed,
+                card_forced,
+            )
+        )
+        out_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
+        out_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
+        if card_active_idx is not None:
+            active_idx = card_active_idx.to(device=device, dtype=torch.long).reshape(-1)
+        else:
+            active_idx = torch.nonzero(active, as_tuple=False).squeeze(1)
+        if active_idx.numel() == 0:
+            return out_logp, out_ent
+
+        a_bsz = int(active_idx.numel())
+        allowed_a = allowed.index_select(0, active_idx)
+        forced_a = forced.index_select(0, active_idx)
+        min_k_a = min_k.index_select(0, active_idx)
+        max_k_a = max_k.index_select(0, active_idx)
+        atype_a = atype.index_select(0, active_idx)
+        slot_c_a = slot_c.index_select(0, active_idx)
+        encoded_a = encoded.index_select(0, active_idx)
+        hand_out_a = hand_out.index_select(0, active_idx)
+        pad_mask_a = pad_mask.index_select(0, active_idx)
+        row_index = torch.arange(a_bsz, device=device)
+
+        type_e = self.pointer_type_embed(atype_a)
+        entity_out = encoded_a[row_index, slot_c_a]
+        q_base = self.pointer_card_query(torch.cat([type_e, entity_out], dim=-1))
+        hand_key = self.pointer_card_key(hand_out_a)
+        hand_val = self.pointer_card_val(hand_out_a)
+        hand_valid_bits = self._hand_valid_bits(pad_mask_a, self._hand_start, 16)
+        target_bits = (
+            target_hand_mask.to(device=device, dtype=torch.long)
+            .reshape(-1)
+            .index_select(0, active_idx)
+            & 0xFFFF
+        )
+
+        bit_pos = self._card_bit_pos
+        selected_mat = ((target_bits.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
+        count_raw = selected_mat.long().sum(dim=1)
+        # Preserve exact highest-set-bit semantics of the original 16-step loop.
+        forced_bits = ((forced_a.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) != 0
+        neg_one = torch.full((1, 16), -1, dtype=torch.long, device=device)
+        forced_slot = torch.where(forced_bits, bit_pos.unsqueeze(0), neg_one).amax(dim=1)
+        forced_safe = forced_slot.clamp(0, 15)
+        has_forced = (forced_slot >= 0) & (
+            (
+                target_bits
+                & torch.bitwise_left_shift(torch.ones_like(target_bits), forced_safe)
+            )
+            != 0
+        )
+        # Zero-sync scatter into [a_bsz, POINTER_CARD_MAX_STEPS + 1]; invalid entries
+        # land in the trailing dummy column and are sliced away.
+        slots_ext = torch.full(
+            (a_bsz, POINTER_CARD_MAX_STEPS + 1),
+            POINTER_CARD_STOP_INDEX,
+            dtype=torch.long,
+            device=device,
+        )
+        slots_ext[:, 0] = torch.where(has_forced, forced_slot, slots_ext[:, 0])
+        first_mat = has_forced.unsqueeze(1) & (
+            bit_pos.unsqueeze(0) == forced_safe.unsqueeze(1)
+        )
+        others = selected_mat & ~first_mat
+        rank = others.long().cumsum(dim=1) - 1 + has_forced.long().unsqueeze(1)
+        rank_valid = others & (rank >= 0) & (rank < POINTER_CARD_MAX_STEPS)
+        dst_col = torch.where(
+            rank_valid,
+            rank.clamp(0, POINTER_CARD_MAX_STEPS - 1),
+            torch.full_like(rank, POINTER_CARD_MAX_STEPS),
+        )
+        src_val = torch.where(
+            rank_valid,
+            bit_pos.unsqueeze(0).expand(a_bsz, 16),
+            torch.full_like(rank, POINTER_CARD_STOP_INDEX),
+        )
+        slots_ext.scatter_(1, dst_col, src_val)
+        slots = slots_ext[:, :POINTER_CARD_MAX_STEPS]
+
+        active_all = torch.ones(a_bsz, dtype=torch.bool, device=device)
+        selected_bits = torch.zeros(a_bsz, dtype=torch.long, device=device)
+        chosen_count = torch.zeros(a_bsz, dtype=torch.long, device=device)
+        prev_sum = torch.zeros(
+            (a_bsz, self.d_model), dtype=q_base.dtype, device=device
+        )
+        total_logp = torch.zeros(a_bsz, dtype=torch.float32, device=device)
+        total_ent = torch.zeros(a_bsz, dtype=torch.float32, device=device)
+        for t in range(POINTER_CARD_MAX_STEPS):
+            step_active = active_all & (t < max_k_a) & (
+                (t < count_raw) | ((t == count_raw) & (count_raw < max_k_a))
+            )
+            choice_mask = self._pointer_card_choice_mask(
+                selected_bits,
+                chosen_count,
+                allowed_a,
+                forced_a,
+                min_k_a,
+                max_k_a,
+                hand_valid_bits,
+                step_active,
+            )
+            logits = self._pointer_card_step_logits(q_base, prev_sum, hand_key, t).float()
+            logits = logits.masked_fill(~choice_mask, -1e9)
+            log_probs = F.log_softmax(logits, dim=-1)
+            probs = log_probs.exp()
+            tgt = slots[:, t].clamp(0, POINTER_CARD_STOP_INDEX)
+            lp_t = log_probs.gather(1, tgt.unsqueeze(1)).squeeze(1)
+            ent_t = -(probs * log_probs).sum(dim=-1)
+            active_f = step_active.to(dtype=torch.float32)
+            total_logp = total_logp + lp_t * active_f
+            total_ent = total_ent + ent_t * active_f
+            take_slot = step_active & (tgt < 16)
+            bit = torch.bitwise_left_shift(
+                torch.ones_like(tgt), tgt.clamp(0, 15)
+            )
+            selected_bits = selected_bits | torch.where(
+                take_slot, bit, torch.zeros_like(bit)
+            )
+            chosen_count = chosen_count + take_slot.long()
+            gathered = hand_val[row_index, tgt.clamp(0, 15)]
+            prev_sum = prev_sum + torch.where(
+                take_slot.unsqueeze(1), gathered.to(dtype=prev_sum.dtype), 0.0
+            )
+        out_logp.index_copy_(0, active_idx, total_logp)
+        out_ent.index_copy_(0, active_idx, total_ent)
+        return out_logp, out_ent
+
+    def sample_pointer_card_targets(
+        self,
+        encoded: torch.Tensor,
+        hand_out: torch.Tensor,
+        pad_mask: torch.Tensor,
+        chosen_action_type: torch.Tensor,
+        chosen_entity_slot: torch.Tensor,
+        card_active: torch.Tensor,
+        card_min: torch.Tensor,
+        card_max: torch.Tensor,
+        card_allowed: torch.Tensor,
+        card_forced: torch.Tensor,
+        *,
+        action_mode: str = "sample",
+        generator: torch.Generator | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Autoregressively select hand cards (or stop) for card-target pointer rows."""
+        device = encoded.device
+        bsz = encoded.shape[0]
+        (
+            active,
+            allowed,
+            forced,
+            min_k,
+            max_k,
+            q_base,
+            hand_key,
+            hand_val,
+        ) = self._pointer_card_meta(
+            encoded,
+            hand_out,
+            chosen_action_type,
+            chosen_entity_slot,
+            card_active,
+            card_min,
+            card_max,
+            card_allowed,
+            card_forced,
+        )
+        hand_valid_bits = self._hand_valid_bits(pad_mask, self._hand_start, 16)
+        row_index = torch.arange(bsz, device=device)
+        selected_bits = torch.zeros(bsz, dtype=torch.long, device=device)
+        chosen_count = torch.zeros(bsz, dtype=torch.long, device=device)
+        target_bits = torch.zeros(bsz, dtype=torch.long, device=device)
+        done = torch.zeros(bsz, dtype=torch.bool, device=device)
+        prev_sum = torch.zeros(
+            (bsz, self.d_model), dtype=q_base.dtype, device=device
+        )
+        total_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
+        total_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
+        for t in range(POINTER_CARD_MAX_STEPS):
+            step_active = active & ~done
+            choice_mask = self._pointer_card_choice_mask(
+                selected_bits,
+                chosen_count,
+                allowed,
+                forced,
+                min_k,
+                max_k,
+                hand_valid_bits,
+                step_active,
+            )
+            logits = self._pointer_card_step_logits(q_base, prev_sum, hand_key, t)
+            logits_f = logits.float().masked_fill(~choice_mask, -1e9)
+            log_probs = F.log_softmax(logits_f, dim=-1)
+            probs = log_probs.exp()
+            if action_mode == "argmax":
+                choice = logits_f.argmax(dim=-1)
+            else:
+                probs_cpu = probs.detach().cpu()
+                sampled_cpu = torch.multinomial(
+                    probs_cpu, num_samples=1, generator=generator
+                ).squeeze(1)
+                choice = sampled_cpu.to(device=device, dtype=torch.long)
+            lp_t = log_probs.gather(1, choice.unsqueeze(1)).squeeze(1)
+            ent_t = -(probs * log_probs).sum(dim=-1)
+            active_f = step_active.to(dtype=torch.float32)
+            total_logp = total_logp + lp_t * active_f
+            total_ent = total_ent + ent_t * active_f
+            is_stop = choice == POINTER_CARD_STOP_INDEX
+            take_slot = step_active & ~is_stop
+            bit = torch.bitwise_left_shift(
+                torch.ones_like(choice), choice.clamp(0, 15)
+            )
+            target_bits = target_bits | torch.where(
+                take_slot, bit, torch.zeros_like(bit)
+            )
+            selected_bits = selected_bits | torch.where(
+                take_slot, bit, torch.zeros_like(bit)
+            )
+            chosen_count = chosen_count + take_slot.long()
+            gathered = hand_val[row_index, choice.clamp(0, 15)]
+            prev_sum = prev_sum + torch.where(
+                take_slot.unsqueeze(1), gathered.to(dtype=prev_sum.dtype), 0.0
+            )
+            done = done | (step_active & is_stop) | (chosen_count >= max_k)
+        return target_bits, total_logp, total_ent
+
+    def forward(
+        self,
+        global_feats: torch.Tensor,
+        group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+        privileged: torch.Tensor | None = None,
+        play_masks: torch.Tensor | None = None,
+        play_feats: torch.Tensor | None = None,
+        play_counts: torch.Tensor | None = None,
+        disc_masks: torch.Tensor | None = None,
+        disc_feats: torch.Tensor | None = None,
+        disc_counts: torch.Tensor | None = None,
+        action_type_mask: torch.Tensor | None = None,
+        entity_mask: torch.Tensor | None = None,
+        chosen_action_type: torch.Tensor | None = None,
+        chosen_entity_slot: torch.Tensor | None = None,
+        target_hand_mask: torch.Tensor | None = None,
+        card_active: torch.Tensor | None = None,
+        card_min: torch.Tensor | None = None,
+        card_max: torch.Tensor | None = None,
+        card_allowed: torch.Tensor | None = None,
+        card_forced: torch.Tensor | None = None,
+        compute_pointer_entity: bool = True,
+        sparse_pointer_entity: bool = False,
+        pointer_entity_active_idx: torch.Tensor | None = None,
+        card_active_idx: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask = (
+            self._encode_sequence_impl(global_feats, group_feats, cat_ids, pad_mask)
+        )
+        # Actor/policy logits depend solely on public tokens; `privileged` is never read here.
+        policy_logits = self._policy_logits(global_feats, cls_out)
+        ent_logits: torch.Tensor | None = None
+        ent_selected_logits: torch.Tensor | None = None
+        if self.policy_head_mode == "pointer_v1" and compute_pointer_entity:
+            entity_mask_in = entity_mask
+            bsz = cls_out.shape[0]
+            if sparse_pointer_entity and chosen_action_type is not None:
+                at_all = chosen_action_type.to(
+                    device=cls_out.device, dtype=torch.long
+                ).reshape(-1)
+                if pointer_entity_active_idx is not None:
+                    act_rows = pointer_entity_active_idx.to(
+                        device=cls_out.device, dtype=torch.long
+                    ).reshape(-1)
+                else:
+                    use_ent = torch.zeros(
+                        bsz, dtype=torch.bool, device=cls_out.device
+                    )
+                    for t_id in (5, 6, 7, 8, 11, 13, 14, 15):
+                        use_ent = use_ent | (at_all == t_id)
+                    act_rows = torch.nonzero(use_ent, as_tuple=False).squeeze(1)
+                ent_selected_logits = torch.full(
+                    (bsz, POINTER_ENTITY_SEQ_LEN),
+                    -1.0e9,
+                    dtype=cls_out.dtype,
+                    device=cls_out.device,
+                )
+                if act_rows.numel() > 0:
+                    at_a = at_all.index_select(0, act_rows)
+                    cls_a = cls_out.index_select(0, act_rows)
+                    type_a = self.pointer_type_embed(at_a).to(dtype=cls_out.dtype)
+                    q_a = self.pointer_entity_query(torch.cat([cls_a, type_a], dim=-1))
+                    k_a = self.pointer_entity_key(
+                        encoded.index_select(0, act_rows)[:, :POINTER_ENTITY_SEQ_LEN, :]
+                    )
+                    sel_a = torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1) * (
+                        self.d_model ** -0.5
+                    )
+                    if entity_mask_in is not None:
+                        em_a = (
+                            entity_mask_in.to(device=sel_a.device, dtype=torch.bool)
+                            .index_select(0, act_rows)
+                        )
+                        em_sel = em_a[
+                            torch.arange(act_rows.numel(), device=sel_a.device),
+                            at_a,
+                            :POINTER_ENTITY_SEQ_LEN,
+                        ]
+                        sel_a = sel_a.masked_fill(~em_sel, -1.0e9)
+                    ent_selected_logits.index_copy_(
+                        0, act_rows, sel_a.to(dtype=ent_selected_logits.dtype)
+                    )
+            else:
+                entity_keys = self.pointer_entity_key(
+                    encoded[:, :POINTER_ENTITY_SEQ_LEN, :]
+                )
+                cls_exp = cls_out.unsqueeze(1).expand(
+                    -1, POINTER_NUM_ACTION_TYPES, -1
+                )
+                type_exp = (
+                    self.pointer_type_embed.weight.unsqueeze(0)
+                    .expand(bsz, -1, -1)
+                    .to(dtype=cls_out.dtype)
+                )
+                q_ent = self.pointer_entity_query(
+                    torch.cat([cls_exp, type_exp], dim=-1)
+                )
+                ent_logits = torch.einsum("bad,bld->bal", q_ent, entity_keys) * (
+                    self.d_model ** -0.5
+                )
+                if entity_mask_in is not None:
+                    em = entity_mask_in.to(device=ent_logits.device, dtype=torch.bool)
+                    em = em[..., :POINTER_ENTITY_SEQ_LEN]
+                    ent_logits = ent_logits.masked_fill(~em, -1e9)
+            # `action_type_mask` is applied by callers after casting logits to fp32.
+            del action_type_mask
+        if self.use_privileged_critic:
+            critic_in = cls_out.detach()
+            aux_in = cls_out.detach()
+            if privileged is not None and self.critic_mlp is not None:
+                priv = privileged.to(device=critic_in.device, dtype=critic_in.dtype)
+                if priv.shape[-1] != self.priv_dim:
+                    raise ValueError(
+                        f"Expected privileged width {self.priv_dim}, got {priv.shape[-1]}"
+                    )
+                value = self.critic_mlp(torch.cat([critic_in, priv], dim=-1))
+            else:
+                # Backward-compatible public value path when no privileged features are passed.
+                value = self.value_head(critic_in).squeeze(-1)
+        else:
+            value_in = cls_out.detach() if self.detach_value_trunk else cls_out
+            aux_in = cls_out
+            value = self.value_head(value_in).squeeze(-1)
+        out = {
+            "policy_logits": policy_logits,
+            "value": value,
+            "p_win_logit": self.p_win_head(aux_in).squeeze(-1),
+            "ante_pred": self.ante_head(aux_in).squeeze(-1),
+            "features": cls_out,
+        }
+        if self.policy_head_mode == "pointer_v1":
+            if ent_logits is not None:
+                out["pointer_entity_logits"] = ent_logits
+            if ent_selected_logits is not None:
+                out["pointer_entity_selected_logits"] = ent_selected_logits
+            out["pointer_encoded"] = encoded
+            assert hand_out is not None
+            out["pointer_hand_out"] = hand_out
+            card_args = (
+                card_active,
+                card_min,
+                card_max,
+                card_allowed,
+                card_forced,
+            )
+            if (
+                chosen_action_type is not None
+                and chosen_entity_slot is not None
+                and target_hand_mask is not None
+                and all(a is not None for a in card_args)
+            ):
+                assert card_active is not None
+                assert card_min is not None
+                assert card_max is not None
+                assert card_allowed is not None
+                assert card_forced is not None
+                card_logp, card_ent = self._pointer_card_target_terms(
+                    encoded,
+                    hand_out,
+                    pad_mask,
+                    chosen_action_type,
+                    chosen_entity_slot,
+                    target_hand_mask,
+                    card_active,
+                    card_min,
+                    card_max,
+                    card_allowed,
+                    card_forced,
+                    card_active_idx=card_active_idx,
+                )
+                out["card_target_log_prob"] = card_logp
+                out["card_target_entropy"] = card_ent
+        if self.enable_subset_scorer:
+            assert hand_out is not None and hand_pad_mask is not None
+            assert self.play_scorer is not None and self.disc_scorer is not None
+            out["hand_out"] = hand_out
+            out["hand_pad_mask"] = hand_pad_mask
+            subset_args = (
+                play_masks,
+                play_feats,
+                play_counts,
+                disc_masks,
+                disc_feats,
+                disc_counts,
+            )
+            if all(a is not None for a in subset_args):
+                hand_valid = (~hand_pad_mask).to(device=cls_out.device)
+                out["play_subset_logits"] = self.play_scorer(
+                    cls_out, hand_out, hand_valid, play_masks, play_feats, play_counts
+                )
+                out["disc_subset_logits"] = self.disc_scorer(
+                    cls_out, hand_out, hand_valid, disc_masks, disc_feats, disc_counts
+                )
+            elif any(a is not None for a in subset_args):
+                raise ValueError(
+                    "play_masks, play_feats, play_counts, disc_masks, disc_feats and "
+                    "disc_counts must all be provided together for subset scoring"
+                )
+        return out
+
+
+def model_kwargs_from_config(
+    cfg: dict,
+    *,
+    dropout: float = 0.0,
+    use_bf16_autocast: bool | None = None,
+) -> dict:
+    """Build constructor kwargs for a checkpoint config (legacy 44/47-token or 49-token)."""
+    obs_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+    is_v9 = obs_version == OBS_VERSION_V9
+    is_v8 = obs_version == OBS_VERSION_V8 or is_v9
+    if "global_token_dim" in cfg:
+        global_token_dim = int(cfg["global_token_dim"])
+    elif is_v9:
+        global_token_dim = GLOBAL_TOKEN_DIM_V9
+    elif is_v8:
+        global_token_dim = GLOBAL_TOKEN_DIM_V8
+    elif "group_dims" in cfg or "token_groups" in cfg:
+        # v1-v6 checkpoints had no `global_token_dim`; they all used the legacy
+        # `GLOBAL_DIM + 4` (177 + 4 = 181) global token width.
+        global_token_dim = GLOBAL_DIM + 4
+    else:
+        global_token_dim = GLOBAL_TOKEN_DIM
+    kwargs: dict = {
+        "d_model": int(cfg.get("d_model", 256)),
+        "nhead": int(cfg.get("nhead", 4)),
+        "num_layers": int(cfg.get("num_layers", 2)),
+        "dim_feedforward": int(cfg.get("dim_feedforward", 1024)),
+        "dropout": float(dropout),
+        "num_actions": int(cfg.get("num_actions", NUM_MACRO_ACTIONS)),
+        "use_pos_embedding": bool(cfg.get("use_pos_embedding", True)),
+        "use_catalog_embeddings": bool(cfg.get("use_catalog_embeddings", True)),
+        "policy_head_mode": str(cfg.get("policy_head_mode", "single")),
+        "detach_value_trunk": bool(cfg.get("detach_value_trunk", False)),
+        "use_privileged_critic": bool(cfg.get("use_privileged_critic", False)),
+        "priv_dim": int(cfg.get("priv_dim", PRIV_DIM)),
+        "critic_hidden_dim": int(cfg.get("critic_hidden_dim", 256)),
+        "enable_subset_scorer": bool(cfg.get("enable_subset_scorer", False)),
+        "obs_version": obs_version,
+        "context_key_visible": bool(cfg.get("context_key_visible", is_v8)),
+        "global_token_dim": global_token_dim,
+        "play_score_prior_init": float(cfg.get("play_score_prior_init", 0.0)),
+    }
+    if use_bf16_autocast is None:
+        kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))
+    else:
+        kwargs["use_bf16_autocast"] = bool(use_bf16_autocast)
+    if "group_max_slots" in cfg or "group_dims" in cfg:
+        group_max_slots = cfg.get("group_max_slots")
+        group_dims = cfg.get("group_dims")
+        if group_max_slots is None or group_dims is None:
+            raise ValueError("checkpoint config must provide both group_dims and group_max_slots")
+        kwargs["group_max_slots"] = {str(k): int(v) for k, v in group_max_slots.items()}
+        kwargs["group_dims"] = {str(k): int(v) for k, v in group_dims.items()}
+        if "token_groups" in cfg:
+            kwargs["token_groups"] = [str(g) for g in cfg["token_groups"]]
+        if "cat_fields" in cfg:
+            kwargs["cat_fields"] = [str(f) for f in cfg["cat_fields"]]
+        if "context_groups" in cfg:
+            kwargs["context_groups"] = [str(g) for g in cfg["context_groups"]]
+        else:
+            # Legacy configs had no context tokens beyond the five entity groups.
+            kwargs["context_groups"] = [
+                str(g) for g in kwargs.get("token_groups", list(kwargs["group_max_slots"].keys()))
+                if str(g) in CONTEXT_GROUPS
+            ]
+    return kwargs

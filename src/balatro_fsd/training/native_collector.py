@@ -1,0 +1,1435 @@
+"""Native Rust rollout collection, stake-bucket telemetry, and GAE finalization."""
+
+import argparse
+import collections
+import json
+import math
+import multiprocessing
+import os
+import platform
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from balatro_fsd._native import NativeHybridVecEnv, estimate_boss_impact_json
+from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG, BalatroHybridEnv
+from balatro_fsd.training.encoder import (
+    GLOBAL_DIM,
+    HYBRID_OBS_DIM,
+    NUM_MACRO_ACTIONS,
+    encode_hybrid_obs_and_mask,
+)
+from balatro_fsd.training.token_encoder import (
+    CAT_FIELDS,
+    CONTEXT_GROUPS,
+    ENTITY_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_MAX_SLOTS,
+    NUM_CAT_FIELDS,
+    OBS_VERSION,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_dims_for_version,
+    normalize_obs_version,
+    reset_truncation_counters,
+    truncation_counters,
+)
+from balatro_fsd.training.token_model import (
+    POINTER_CARD_ENTITY_SLOTS,
+    POINTER_CARD_MAX_STEPS,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    PRIV_DIM,
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+from balatro_fsd.training.shared_ring import (
+    AsyncRingSession,
+    RolloutRingStorage,
+    async_producer_process,
+    build_weight_layout,
+    recv_async_message,
+    write_state_dict_to_shared,
+)
+from balatro_fsd.training.segment_runner import atomic_write_json
+from balatro_fsd.training.token_online import (
+    GROUP_FLAT_DIM,
+    PHASE_NAMES,
+    SOLVER_START,
+    PhaseMetrics,
+    TeacherKlSchedule,
+    TokenRolloutBuffer,
+    actor_hash,
+    capture_rng_state,
+    clipped_value_loss,
+    compute_gae,
+    critic_hash,
+    encode_step,
+    ensure_obs_version_match,
+    entropy_phase_weights,
+    evaluate_buffer,
+    fill_anchor_logits,
+    linear_lr_factor,
+    load_token_checkpoint,
+    load_training_resume_state,
+    macro_teacher_to_pointer_log_probs,
+    masked_distribution,
+    masked_entropy,
+    masked_teacher_kl,
+    masked_type_teacher_kl,
+    milestone_checkpoint_path,
+    model_weight_hashes,
+    native_token_tensors,
+    phase_index_from_global,
+    phase_macro_mean,
+    pointer_entity_log_prob_and_entropy,
+    prune_milestone_checkpoints,
+    restore_rng_state,
+    sample_pointer_policy,
+    sample_subset_selection,
+    save_token_checkpoint,
+    single_token_tensors,
+    subset_entropy,
+    subset_select_log_prob,
+    teacher_logits_and_value,
+    update_running_std,
+    weights_hash,
+)
+
+
+
+from balatro_fsd.training.policy_math import (
+    _score_and_select_active_subsets,
+    compute_gae_2d,
+)
+from balatro_fsd.training.hardware import (
+    apply_auto_hw_profile,
+    detect_hardware_profile,
+    finalize_hardware_args,
+    resolve_auto_hw_profile,
+)
+
+def parse_stake_mixture(spec: str | None) -> list[tuple[int, float]] | None:
+    """Parse ``--stake-mixture`` like ``"1:0.30,2-7:0.50,8:0.20"``.
+
+    Each comma-separated entry is ``stake_or_range:weight``; a range ``a-b`` splits its
+    weight evenly across stakes ``a..=b`` (all stakes must lie in ``1..=8``). Returns
+    ``None`` when omitted/empty (fixed stake).
+    """
+    if spec is None or not str(spec).strip():
+        return None
+    entries: list[tuple[int, float]] = []
+    for raw in str(spec).split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if ":" not in item:
+            raise ValueError(f"invalid stake mixture entry {item!r} (expected stake:weight)")
+        stake_spec, weight_spec = item.split(":", 1)
+        weight = float(weight_spec)
+        if not math.isfinite(weight) or weight <= 0.0:
+            raise ValueError(f"stake mixture weight must be > 0, got {weight} for {item!r}")
+        stake_spec = stake_spec.strip()
+        if "-" in stake_spec:
+            lo_s, hi_s = stake_spec.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if not (1 <= lo <= hi <= 8):
+                raise ValueError(f"stake range out of bounds in {item!r} (must be within 1..8)")
+            stakes = list(range(lo, hi + 1))
+        else:
+            lo = hi = int(stake_spec)
+            if not (1 <= lo <= 8):
+                raise ValueError(f"stake out of bounds in {item!r} (must be within 1..8)")
+            stakes = [lo]
+        share = weight / float(len(stakes))
+        for stake in stakes:
+            entries.append((int(stake), float(share)))
+    if not entries:
+        return None
+    total = sum(w for _, w in entries)
+    if total <= 0.0:
+        raise ValueError("stake mixture weights must sum to > 0")
+    return entries
+
+
+_STAKE_BUCKET_KEYS = ("white_1", "mid_2_7", "gold_8")
+
+
+def _empty_stake_bucket_totals() -> dict[str, dict[str, float]]:
+    return {
+        key: {"episodes": 0.0, "wins": 0.0, "ante_sum": 0.0}
+        for key in _STAKE_BUCKET_KEYS
+    }
+
+
+def _stake_bucket_totals(steering: dict[str, Any]) -> dict[str, dict[str, float]]:
+    buckets = steering.get("by_stake_bucket") or {}
+    totals: dict[str, dict[str, float]] = {}
+    for key in _STAKE_BUCKET_KEYS:
+        metric = buckets.get(key) or {}
+        episodes = float(metric.get("episodes", 0.0) or 0.0)
+        wins = float(metric.get("wins", 0.0) or 0.0)
+        mean_ante = float(metric.get("mean_ante", 0.0) or 0.0)
+        totals[key] = {
+            "episodes": episodes,
+            "wins": wins,
+            "ante_sum": mean_ante * episodes,
+        }
+    return totals
+
+
+def _stake_cycle_telemetry(
+    prev: dict[str, dict[str, float]],
+    curr: dict[str, dict[str, float]],
+) -> dict[str, dict[str, Any]]:
+    """Per-cycle White/Mid/Gold deltas from the env's cumulative steering counters."""
+    out: dict[str, dict[str, Any]] = {}
+    for key in _STAKE_BUCKET_KEYS:
+        c = curr[key]
+        p = prev[key]
+        episodes = max(0.0, c["episodes"] - p["episodes"])
+        wins = max(0.0, c["wins"] - p["wins"])
+        ante_sum = max(0.0, c["ante_sum"] - p["ante_sum"])
+        out[key] = {
+            "episodes": int(round(episodes)),
+            "wins": int(round(wins)),
+            "win_rate_pct": round(100.0 * wins / episodes, 3) if episodes > 0 else 0.0,
+            "mean_ante": round(ante_sum / episodes, 3) if episodes > 0 else 0.0,
+        }
+    return out
+
+
+def load_config_file(path: Path | None) -> tuple[dict[str, float], dict[str, Any]]:
+    if path is None or not path.exists():
+        return {}, {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        return {}, {}
+    reward = raw.get("reward_config")
+    if not isinstance(reward, dict):
+        reward = raw
+    ppo = raw.get("ppo")
+    if not isinstance(ppo, dict):
+        ppo = {}
+    return {str(k): float(v) for k, v in reward.items() if isinstance(v, (int, float))}, ppo
+
+
+def load_hard_seeds(path: Path | None) -> list[str] | None:
+    if path is None or not Path(path).exists():
+        return None
+    seeds = [
+        ln.strip()
+        for ln in Path(path).read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    return seeds or None
+
+
+def rotate_hard_seeds(
+    hard_seeds: list[str] | None,
+    cycle_global: int,
+    n_envs: int,
+) -> list[str] | None:
+    """Rotate the hard-seed order once per persistent rollout env run.
+
+    A persistent native vector env keeps incrementing `episode_counter` across cycles,
+    so the hard-seed index advances continuously through the whole pool. Rotating by
+    `cycle_global * n_envs` at creation time keeps resumed runs on a fresh slice.
+    """
+    if not hard_seeds:
+        return hard_seeds
+    offset = (int(cycle_global) * max(1, int(n_envs))) % len(hard_seeds)
+    if offset == 0:
+        return list(hard_seeds)
+    return list(hard_seeds[offset:]) + list(hard_seeds[:offset])
+
+
+def native_outcome_seed(
+    cycle_prefix: str,
+    env_rank: int,
+    episode_counter: int,
+    hard_seeds: list[str] | None,
+) -> str:
+    """Mirror Rust `HybridVecEnvCore::reset` seed selection for outcome labels.
+
+    The Rust vector env offsets hard-seed slots by environment rank so only 1/4 of
+    concurrent envs replay a hard seed on any given episode and hard-seed indices stay
+    distinct across ranks.
+    """
+    hard_pos = episode_counter + env_rank
+    if hard_seeds and hard_pos % 4 == 0:
+        return hard_seeds[((hard_pos // 4) + env_rank) % len(hard_seeds)]
+    return f"{cycle_prefix}W{env_rank}_{episode_counter}"
+
+
+def make_env(args: argparse.Namespace, reward_cfg: dict[str, float]) -> BalatroHybridEnv:
+    return BalatroHybridEnv(
+        infer_bin=args.infer_bin,
+        stake=args.stake,
+        seed_prefix=args.seed_prefix,
+        max_steps=args.max_steps,
+        reward_mode=args.reward_mode,
+        reward_config=reward_cfg or DEFAULT_REWARD_CONFIG,
+    )
+
+
+def make_teacher(args: argparse.Namespace, device: torch.device) -> Any:
+    from sb3_contrib import MaskablePPO
+
+    teacher = MaskablePPO.load(str(args.teacher), device=device)
+    teacher.policy.eval()
+    for p in teacher.policy.parameters():
+        p.requires_grad_(False)
+    return teacher.policy
+
+
+def _teacher_step(
+    teacher_policy: Any,
+    obs_vec: np.ndarray,
+    teacher_device: torch.device,
+) -> tuple[np.ndarray, float]:
+    with torch.no_grad():
+        obs_t = torch.from_numpy(np.asarray(obs_vec, dtype=np.float32)).unsqueeze(0).to(teacher_device)
+        logits, values = teacher_logits_and_value(teacher_policy, obs_t)
+    return (
+        logits.detach().cpu().numpy().reshape(-1).astype(np.float32),
+        float(values.detach().cpu().reshape(-1)[0].item()),
+    )
+
+
+def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any] | None:
+    """Compute the v6 public-state boss-impact hint via the canonical Rust estimator."""
+    try:
+        return json.loads(estimate_boss_impact_json(json.dumps(snap)))
+    except Exception:
+        return None
+
+
+def _bootstrap_value(
+    model: Any,
+    env: BalatroHybridEnv,
+    device: torch.device,
+) -> float:
+    state = env._state
+    snap = state["snapshot"]
+    obs_vec, amask = encode_hybrid_obs_and_mask(
+        snap, state["mask"], state.get("combat")
+    )
+    tokens, _ = encode_step(
+        snap,
+        obs_vec,
+        amask,
+        state.get("combat"),
+        _boss_impact_for_snapshot(snap),
+        obs_version=getattr(model, "obs_version", "v7"),
+    )
+    g, groups, cats, pad = single_token_tensors(tokens, device)
+    with torch.no_grad():
+        out = model(g, groups, cats, pad)
+    return float(out["value"].reshape(-1)[0].item())
+
+
+def collect_rollout(
+    *,
+    env: BalatroHybridEnv,
+    model: Any,
+    teacher_policy: Any,
+    device: torch.device,
+    teacher_device: torch.device,
+    rollout_steps: int,
+    next_seed: int,
+    seed_prefix: str,
+    action_mode: str,
+    generator: torch.Generator,
+    value_std: float,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[TokenRolloutBuffer, np.ndarray, np.ndarray, int, dict[str, Any]]:
+    """Collect ``rollout_steps`` transitions and compute GAE returns (normalized units)."""
+    buffer = TokenRolloutBuffer(
+        rollout_steps, obs_version=getattr(model, "obs_version", "v7")
+    )
+    outcomes: list[dict[str, Any]] = []
+    latencies_ms: list[float] = []
+    refused = 0
+    truncated = 0
+    episodes_completed = 0
+    unfinished_at_end = False
+
+    env.reset(seed=next_seed)
+    next_seed += 1
+    current_seed = next_seed - 1
+    ep_steps = 0
+
+    for step in range(rollout_steps):
+        state = env._state
+        snap = state["snapshot"]
+        obs_vec, amask = encode_hybrid_obs_and_mask(
+            snap, state["mask"], state.get("combat")
+        )
+        obs_arr = np.asarray(obs_vec, dtype=np.float32)
+        tokens, mask_arr = encode_step(
+            snap,
+            obs_vec,
+            amask,
+            state.get("combat"),
+            _boss_impact_for_snapshot(snap),
+            obs_version=getattr(model, "obs_version", "v7"),
+        )
+        phase_idx = phase_index_from_global(tokens["global"])
+        ante_now = float(snap.get("ante", state.get("ante", 1)))
+        dollars_now = float(snap.get("dollars", 0.0))
+
+        g, groups, cats, pad = single_token_tensors(tokens, device)
+        mask_t = torch.from_numpy(mask_arr).unsqueeze(0).to(device)
+
+        t_dec = time.perf_counter()
+        with torch.no_grad():
+            out = model(g, groups, cats, pad)
+            log_probs, probs = masked_distribution(out["policy_logits"], mask_t)
+            if action_mode == "argmax":
+                action = int(log_probs.argmax(dim=-1).item())
+            else:
+                action = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
+            log_prob = float(log_probs[0, action].item())
+            value = float(out["value"].reshape(-1)[0].item())
+        latencies_ms.append((time.perf_counter() - t_dec) * 1000.0)
+
+        teacher_logits_np: np.ndarray | None = None
+        teacher_value = 0.0
+        if teacher_policy is not None:
+            teacher_logits_np, teacher_value = _teacher_step(teacher_policy, obs_arr, teacher_device)
+
+        _obs, reward, terminated, truncated_flag, info = env.step(action)
+        refused += 1 if info.get("refused") else 0
+        truncated += 1 if truncated_flag else 0
+        done = bool(terminated or truncated_flag)
+        ep_steps += 1
+
+        buffer.add(
+            tokens,
+            mask_arr,
+            action=action,
+            log_prob=log_prob,
+            value=value,
+            reward=reward,
+            done=done,
+            teacher_logits=teacher_logits_np,
+            teacher_value=teacher_value,
+            phase_idx=phase_idx,
+            ante=ante_now,
+            dollars=dollars_now,
+        )
+
+        if done:
+            final_snap = env._state.get("snapshot") or {}
+            ante = int(env._state.get("ante", final_snap.get("ante", 1)))
+            won = bool(env._state.get("won", final_snap.get("won", False)))
+            outcomes.append(
+                {
+                    "seed": f"{seed_prefix}{current_seed}",
+                    "won": won,
+                    "ante": ante,
+                    "steps": ep_steps,
+                    "truncated": bool(truncated_flag),
+                }
+            )
+            episodes_completed += 1
+            if step < rollout_steps - 1:
+                env.reset(seed=next_seed)
+                next_seed += 1
+                current_seed = next_seed - 1
+                ep_steps = 0
+            else:
+                unfinished_at_end = False
+        elif step == rollout_steps - 1:
+            unfinished_at_end = True
+
+    n = buffer.size
+    values = buffer.values[:n].astype(np.float32)
+    dones = buffer.dones[:n]
+    next_values = np.zeros(n, dtype=np.float32)
+    for t in range(n - 1):
+        if not dones[t]:
+            next_values[t] = values[t + 1]
+    if n > 0 and not dones[n - 1]:
+        next_values[n - 1] = _bootstrap_value(model, env, device)
+
+    rewards_norm = (buffer.rewards[:n] / float(value_std)).astype(np.float32)
+    advantages, returns = compute_gae(
+        rewards_norm,
+        values,
+        dones,
+        next_values,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+    )
+    info = {
+        "outcomes": outcomes,
+        "episodes_completed": episodes_completed,
+        "refused_actions": refused,
+        "truncated_games": truncated,
+        "unfinished_at_cycle_end": unfinished_at_end,
+        "latency_p50_ms": round(float(np.percentile(latencies_ms, 50)), 4) if latencies_ms else 0.0,
+        "latency_p95_ms": round(float(np.percentile(latencies_ms, 95)), 4) if latencies_ms else 0.0,
+        "rollout_reward_mean": round(float(np.mean(buffer.rewards[:n])), 6) if n else 0.0,
+        "rollout_reward_std": round(float(np.std(buffer.rewards[:n])), 6) if n else 0.0,
+        "returns_mean_norm": round(float(np.mean(returns)), 6) if n else 0.0,
+        "returns_std_norm": round(float(np.std(returns)), 6) if n else 0.0,
+    }
+    return buffer, advantages, returns, next_seed, info
+
+
+class NativeTokenRolloutState:
+    """Persistent native vector-env + zero-copy buffers shared across PPO cycles.
+
+    Recreating `NativeHybridVecEnv` (or calling `reset_all_tokens_into`) every rollout
+    cycle discards every unfinished episode after 128 steps, so PPO never observes full
+    games, terminal win rewards, or late-ante states. Keeping this state alive lets the
+    Rust auto-reset continue each environment's game exactly like a standard VecEnv.
+    """
+
+    def __init__(
+        self,
+        *,
+        n_envs: int,
+        n_threads: int,
+        stake: int,
+        seed_prefix: str,
+        max_steps: int,
+        reward_mode: str,
+        reward_cfg: dict[str, float],
+        hard_seeds: list[str] | None,
+        stop_on_win: bool = False,
+        stake_mixture: list[tuple[int, float]] | None = None,
+        enable_subset_scorer: bool = False,
+        pointer_mode: bool = False,
+        plr_manager: Any | None = None,
+        optimize_order: bool = False,
+        obs_version: str = "v7",
+        deck: str = "b_red",
+        back: str | None = None,
+    ) -> None:
+        self.obs_version = normalize_obs_version(obs_version)
+        self.deck = str(deck or "b_red")
+        self.back = None if back is None else str(back)
+        self.global_token_dim = global_token_dim_for_version(self.obs_version)
+        self.group_dims = group_dims_for_version(self.obs_version)
+        self.group_flat_dim = sum(
+            GROUP_MAX_SLOTS[name] * self.group_dims[name] for name in TOKEN_GROUPS
+        )
+        self.n_envs = max(1, int(n_envs))
+        self.env_prefix = str(seed_prefix)
+        self.hard_seeds = list(hard_seeds) if hard_seeds else None
+        self.stop_on_win = bool(stop_on_win)
+        self.stake_mixture = list(stake_mixture) if stake_mixture else None
+        self.enable_subset_scorer = bool(enable_subset_scorer)
+        self.pointer_mode = bool(pointer_mode)
+        if self.pointer_mode and not self.enable_subset_scorer:
+            raise ValueError("pointer_mode requires enable_subset_scorer")
+        self.optimize_order = bool(optimize_order)
+        self.plr_manager = plr_manager
+        self.obs = np.empty((self.n_envs, HYBRID_OBS_DIM), dtype=np.float32)
+        self.masks = np.empty((self.n_envs, NUM_MACRO_ACTIONS), dtype=np.uint8)
+        self.rewards = np.empty((self.n_envs,), dtype=np.float32)
+        self.dones = np.empty((self.n_envs,), dtype=np.uint8)
+        self.global_buf = np.empty((self.n_envs, self.global_token_dim), dtype=np.float32)
+        self.group_buf = np.empty((self.n_envs, self.group_flat_dim), dtype=np.float32)
+        self.cat_buf = np.empty(
+            (self.n_envs, ENTITY_SLOTS, NUM_CAT_FIELDS), dtype=np.int64
+        )
+        self.pad_buf = np.empty((self.n_envs, TOKEN_SEQ_LEN), dtype=np.uint8)
+        # Training-only asymmetric critic buffer (never fed to the actor).
+        self.priv_buf = np.empty((self.n_envs, PRIV_DIM), dtype=np.float32)
+        if self.enable_subset_scorer:
+            self.play_masks = np.empty((self.n_envs, SUBSET_MAX), dtype=np.uint16)
+            self.play_feats = np.empty(
+                (self.n_envs, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+            )
+            self.play_counts = np.empty((self.n_envs,), dtype=np.int32)
+            self.disc_masks = np.empty((self.n_envs, SUBSET_MAX), dtype=np.uint16)
+            self.disc_feats = np.empty(
+                (self.n_envs, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+            )
+            self.disc_counts = np.empty((self.n_envs,), dtype=np.int32)
+        if self.pointer_mode:
+            self.action_type_mask_buf = np.empty((self.n_envs,), dtype=np.uint32)
+            self.entity_mask_buf = np.empty(
+                (self.n_envs, POINTER_NUM_ACTION_TYPES), dtype=np.uint64
+            )
+            self.card_active_buf = np.zeros(
+                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8
+            )
+            self.card_min_buf = np.zeros(
+                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8
+            )
+            self.card_max_buf = np.zeros(
+                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint8
+            )
+            self.card_allowed_buf = np.zeros(
+                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint32
+            )
+            self.card_forced_buf = np.zeros(
+                (self.n_envs, POINTER_NUM_CARD_ENTITIES), dtype=np.uint32
+            )
+        self.episode_counters = np.zeros(self.n_envs, dtype=np.int64)
+        self.env = NativeHybridVecEnv(
+            n_envs=self.n_envs,
+            n_threads=int(n_threads),
+            stake=int(stake),
+            seed_prefix=self.env_prefix,
+            max_steps=int(max_steps),
+            reward_mode=reward_mode,
+            reward_config_json=json.dumps(reward_cfg or DEFAULT_REWARD_CONFIG),
+            hard_seeds=self.hard_seeds,
+            num_macro_actions=NUM_MACRO_ACTIONS,
+            stop_on_win=self.stop_on_win,
+            stake_mixture=[(int(s), float(w)) for s, w in (self.stake_mixture or [])] or None,
+            optimize_order=self.optimize_order,
+            obs_version=self.obs_version,
+            deck=self.deck,
+            back=self.back,
+        )
+        if plr_manager is not None:
+            if not hasattr(self.env, "push_reset_seed"):
+                raise RuntimeError(
+                    "--enable-plr requires a native env binding with push_reset_seed"
+                )
+            initial_tasks = plr_manager.initialize_envs(self.n_envs)
+            for env_idx, (seed_i, stake_i) in enumerate(initial_tasks):
+                self.env.push_reset_seed(env_idx, str(seed_i), int(stake_i))
+        if hasattr(self.env, "reset_all_priv_into"):
+            self.env.reset_all_priv_into(
+                self.obs,
+                self.masks,
+                self.global_buf,
+                self.group_buf,
+                self.cat_buf.reshape(self.n_envs, -1),
+                self.pad_buf,
+                self.priv_buf,
+            )
+        else:
+            self.env.reset_all_tokens_into(
+                self.obs,
+                self.masks,
+                self.global_buf,
+                self.group_buf,
+                self.cat_buf.reshape(self.n_envs, -1),
+                self.pad_buf,
+            )
+        if plr_manager is not None:
+            # Initial tasks were consumed by reset_all_*; arm one pending reset per env.
+            plr_manager.ensure_pending(self.env)
+
+
+def finalize_rollout_gae(
+    buffer: TokenRolloutBuffer,
+    *,
+    n_envs: int,
+    steps_per_env: int,
+    bootstrap: np.ndarray,
+    gamma: float,
+    gae_lambda: float,
+    value_std: float = 1.0,
+    value_std_state: dict[str, Any] | None = None,
+    value_std_min: float = 1.0e-3,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Compute MC-return scale update + GAE from raw transitions on the learner side."""
+    env_n = int(n_envs)
+    steps = int(steps_per_env)
+    n = int(buffer.size)
+    if env_n <= 0 or steps <= 0 or n != env_n * steps:
+        raise ValueError(
+            f"GAE layout mismatch: size={n} n_envs={env_n} steps_per_env={steps}"
+        )
+    boot = np.asarray(bootstrap, dtype=np.float32).reshape(-1)
+    if boot.shape[0] != env_n:
+        raise ValueError(
+            f"bootstrap length mismatch: got {boot.shape[0]}, expected {env_n}"
+        )
+    values = buffer.values[:n].astype(np.float32)
+    dones_bool = buffer.dones[:n].astype(bool, copy=False)
+    values_2d = values.reshape(env_n, steps)
+    dones_2d = dones_bool.reshape(env_n, steps)
+    next_2d = np.zeros_like(values_2d)
+    if steps > 1:
+        next_2d[:, :-1] = np.where(dones_2d[:, :-1], 0.0, values_2d[:, 1:])
+    next_2d[:, -1] = np.where(dones_2d[:, -1], 0.0, boot)
+    gae_dones = dones_2d.copy()
+    gae_dones[:, -1] = True
+    value_std_used = float(value_std)
+    mc_return_std: float | None = None
+    if value_std_state is not None:
+        # Estimate the raw (un-normalized) discounted-return scale with a
+        # zero-bootstrap Monte-Carlo return so a fresh random critic cannot
+        # contaminate the reward scale with untrained value noise.
+        raw_rewards = buffer.rewards[:n].astype(np.float32, copy=False)
+        mc_returns = np.zeros(n, dtype=np.float32)
+        future = np.zeros(env_n, dtype=np.float32)
+        env_rows = np.arange(env_n, dtype=np.int64) * steps
+        for t in range(steps - 1, -1, -1):
+            idx_t = env_rows + t
+            g_t = raw_rewards[idx_t] + np.where(
+                dones_2d[:, t], 0.0, float(gamma) * future
+            )
+            mc_returns[idx_t] = g_t
+            future = g_t.astype(np.float32, copy=False)
+        mc_return_std = float(np.std(mc_returns))
+        value_std_used = update_running_std(
+            value_std_state, mc_returns, min_std=float(value_std_min)
+        )
+    rewards_norm = (buffer.rewards[:n] / float(value_std_used)).astype(np.float32)
+    adv_2d, ret_2d = compute_gae_2d(
+        rewards_norm.reshape(n_envs, steps_per_env),
+        values.reshape(n_envs, steps_per_env),
+        gae_dones,
+        next_2d.astype(np.float32, copy=False),
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+    )
+    advantages = adv_2d.reshape(-1)
+    returns = ret_2d.reshape(-1)
+    stats: dict[str, Any] = {
+        "returns_mean_norm": round(float(np.mean(returns)), 6) if n else 0.0,
+        "returns_std_norm": round(float(np.std(returns)), 6) if n else 0.0,
+        "value_std_used": round(float(value_std_used), 9),
+        "mc_return_std": (
+            round(float(mc_return_std), 9) if mc_return_std is not None else None
+        ),
+        "value_std_state": (
+            {k: float(v) for k, v in value_std_state.items()}
+            if value_std_state is not None
+            else None
+        ),
+    }
+    return advantages, returns, stats
+
+
+def collect_rollout_native(
+    *,
+    model: Any,
+    teacher_policy: Any | None,
+    device: torch.device,
+    teacher_device: torch.device,
+    n_envs: int,
+    n_threads: int,
+    rollout_steps: int,
+    cycle_prefix: str,
+    stake: int,
+    max_steps: int,
+    reward_mode: str,
+    reward_cfg: dict[str, float],
+    action_mode: str,
+    generator: torch.Generator,
+    value_std: float,
+    gamma: float,
+    gae_lambda: float,
+    hard_seeds: list[str] | None = None,
+    state: NativeTokenRolloutState | None = None,
+    stop_on_win: bool = False,
+    stake_mixture: list[tuple[int, float]] | None = None,
+    pin_buffer: bool = False,
+    enable_subset_scorer: bool = False,
+    pointer_mode: bool = False,
+    plr_manager: Any | None = None,
+    optimize_order: bool = False,
+    obs_version: str = "v7",
+    deck: str = "b_red",
+    back: str | None = None,
+    value_std_state: dict[str, Any] | None = None,
+    value_std_min: float = 1.0e-3,
+    buffer_override: TokenRolloutBuffer | None = None,
+    defer_gae: bool = False,
+) -> tuple[TokenRolloutBuffer, np.ndarray, np.ndarray, dict[str, Any]]:
+    """Parallel token rollout collector backed by `NativeHybridVecEnv` zero-copy buffers.
+
+    Rows are written env-major (`idx = env * steps_per_env + t`) so each environment's
+    transitions are contiguous for GAE; the native Rust pool fills `obs_v4`, masks, token
+    features/catalog IDs/pad mask and rewards/dones for all envs in one call per step.
+    Pass a persistent ``state`` from the trainer loop so unfinished episodes continue
+    across rollout cycles; without it a fresh env is created and reset (one-shot use).
+    """
+    if state is None:
+        state = NativeTokenRolloutState(
+            n_envs=n_envs,
+            n_threads=n_threads,
+            stake=stake,
+            seed_prefix=cycle_prefix,
+            max_steps=max_steps,
+            reward_mode=reward_mode,
+            reward_cfg=reward_cfg,
+            hard_seeds=hard_seeds,
+            stop_on_win=stop_on_win,
+            stake_mixture=stake_mixture,
+            enable_subset_scorer=enable_subset_scorer,
+            pointer_mode=pointer_mode,
+            plr_manager=plr_manager,
+            optimize_order=optimize_order,
+            obs_version=obs_version,
+            deck=deck,
+            back=back,
+        )
+    elif normalize_obs_version(state.obs_version) != normalize_obs_version(obs_version):
+        raise RuntimeError(
+            f"obs_version mismatch: rollout state uses {state.obs_version!r} but "
+            f"collector requested {normalize_obs_version(obs_version)!r}"
+        )
+    if plr_manager is None:
+        plr_manager = state.plr_manager
+    use_subset = bool(enable_subset_scorer or state.enable_subset_scorer)
+    use_pointer = bool(pointer_mode or getattr(state, "pointer_mode", False))
+    if use_pointer and not use_subset:
+        raise ValueError("pointer rollout collection requires enable_subset_scorer")
+    n_envs = state.n_envs
+    steps_per_env = max(1, int(rollout_steps) // n_envs)
+    total_steps = steps_per_env * n_envs
+    if buffer_override is not None:
+        buffer = buffer_override
+        if int(buffer.capacity) < int(total_steps):
+            raise ValueError(
+                f"shared rollout slot capacity {buffer.capacity} < total_steps {total_steps}"
+            )
+        if (
+            bool(buffer.enable_subset_scorer) != bool(use_subset)
+            or bool(buffer.pointer_mode) != bool(use_pointer)
+            or normalize_obs_version(buffer.obs_version)
+            != normalize_obs_version(obs_version)
+        ):
+            raise ValueError("shared rollout slot layout flags/version mismatch")
+        buffer.size = 0
+    else:
+        buffer = TokenRolloutBuffer(
+            total_steps,
+            pin_memory=bool(pin_buffer and device.type == "cuda"),
+            enable_subset_scorer=use_subset,
+            pointer_mode=use_pointer,
+            obs_version=normalize_obs_version(obs_version),
+        )
+
+    env = state.env
+    obs = state.obs
+    masks = state.masks
+    rewards = state.rewards
+    dones = state.dones
+    global_buf = state.global_buf
+    group_buf = state.group_buf
+    cat_buf = state.cat_buf
+    pad_buf = state.pad_buf
+    priv_buf = state.priv_buf
+    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    has_priv_env = hasattr(env, "step_batch_priv_into")
+    episode_counters = state.episode_counters
+    env_prefix = state.env_prefix
+    run_hard_seeds = state.hard_seeds
+    idx_grid = np.arange(n_envs, dtype=np.int64)[:, None] * steps_per_env + np.arange(
+        steps_per_env, dtype=np.int64
+    )[None, :]
+    outcomes: list[dict[str, Any]] = []
+    latencies_ms: list[float] = []
+    refused = 0
+    truncated = 0
+    episodes_completed = 0
+    subset_play_steps = 0
+    subset_discard_steps = 0
+    subset_play_nonzero = 0
+    subset_discard_nonzero = 0
+    subset_missing = 0
+    pointer_type_counts = [0] * POINTER_NUM_ACTION_TYPES
+    pointer_entity_decisions = 0
+    pointer_card_decisions = 0
+    pointer_card_selected_total = 0
+    pointer_card_max_selected = 0
+    use_plr = plr_manager is not None
+    row_task_ids: np.ndarray | None = None
+    plr_active_ids: np.ndarray | None = None
+    plr_ended_events: list[tuple[int, int, Any]] = []
+    if use_plr:
+        plr_manager.begin_cycle()
+        row_task_ids = np.zeros(total_steps, dtype=np.int64)
+        plr_active_ids = np.fromiter(
+            plr_manager.active_episode_ids(), dtype=np.int64, count=n_envs
+        )
+    if use_subset:
+        play_m = state.play_masks
+        play_f = state.play_feats
+        play_c = state.play_counts
+        disc_m = state.disc_masks
+        disc_f = state.disc_feats
+        disc_c = state.disc_counts
+    at_bits = (
+        np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32) if use_pointer else None
+    )
+    ent_shifts = (
+        np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64) if use_pointer else None
+    )
+    use_fused_pointer = bool(
+        use_pointer and hasattr(env, "step_batch_pointer_full_zero_copy")
+    )
+    need_full_infos = bool(
+        reward_mode == "v2" and reward_cfg.get("ante_advance") is not None
+    )
+    t0 = time.perf_counter()
+    for step in range(steps_per_env):
+        idx = idx_grid[:, step]
+        if use_plr:
+            row_task_ids[idx] = plr_active_ids
+        g, groups, cats, pad = native_token_tensors(
+            global_buf,
+            group_buf,
+            cat_buf,
+            pad_buf,
+            device=device,
+            obs_version=state.obs_version,
+        )
+        priv_t = (
+            torch.from_numpy(np.ascontiguousarray(priv_buf, dtype=np.float32)).to(device)
+            if use_priv
+            else None
+        )
+        mask_t = torch.from_numpy(masks.view(np.bool_)).to(device)
+        if use_subset and (not use_fused_pointer or step == 0):
+            env.write_combat_subsets_into(
+                play_m, play_f, play_c, disc_m, disc_f, disc_c
+            )
+        pointer_tensors: dict[str, torch.Tensor] = {}
+        if use_pointer:
+            if not use_fused_pointer or step == 0:
+                env.write_pointer_masks_into(
+                    state.action_type_mask_buf,
+                    state.entity_mask_buf,
+                    state.card_active_buf,
+                    state.card_min_buf,
+                    state.card_max_buf,
+                    state.card_allowed_buf,
+                    state.card_forced_buf,
+                )
+            assert at_bits is not None and ent_shifts is not None
+            at_u32 = state.action_type_mask_buf
+            ent_u64 = state.entity_mask_buf
+            at_bool = ((at_u32[:, None] >> at_bits[None, :]) & np.uint32(1)).astype(bool)
+            ent_bool = (
+                (ent_u64[:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
+            ).astype(bool)
+            pointer_tensors = {
+                "action_type_mask": torch.from_numpy(at_bool).to(device),
+                "entity_mask": torch.from_numpy(ent_bool).to(device),
+                "card_active": torch.from_numpy(
+                    state.card_active_buf.astype(np.int64)
+                ).to(device),
+                "card_min": torch.from_numpy(
+                    state.card_min_buf.astype(np.int64)
+                ).to(device),
+                "card_max": torch.from_numpy(
+                    state.card_max_buf.astype(np.int64)
+                ).to(device),
+                "card_allowed": torch.from_numpy(
+                    state.card_allowed_buf.astype(np.int64)
+                ).to(device),
+                "card_forced": torch.from_numpy(
+                    state.card_forced_buf.astype(np.int64)
+                ).to(device),
+            }
+        t_dec = time.perf_counter()
+        with torch.no_grad():
+            forward_kwargs: dict[str, Any] = {}
+            if use_pointer:
+                forward_kwargs["entity_mask"] = pointer_tensors["entity_mask"]
+            out = model(g, groups, cats, pad, privileged=priv_t, **forward_kwargs)
+            pointer_sample: dict[str, torch.Tensor] | None = None
+            if use_pointer:
+                pointer_sample = sample_pointer_policy(
+                    model,
+                    out,
+                    action_type_mask=pointer_tensors["action_type_mask"],
+                    entity_mask=pointer_tensors["entity_mask"],
+                    pad_mask=pad,
+                    card_active=pointer_tensors["card_active"],
+                    card_min=pointer_tensors["card_min"],
+                    card_max=pointer_tensors["card_max"],
+                    card_allowed=pointer_tensors["card_allowed"],
+                    card_forced=pointer_tensors["card_forced"],
+                    action_mode=action_mode,
+                    generator=generator,
+                    need_entropy=False,
+                )
+                actions_cpu = pointer_sample["action_types"].detach().cpu()
+                log_probs = None
+                probs = None
+            else:
+                log_probs, probs = masked_distribution(out["policy_logits"], mask_t)
+                if action_mode == "argmax":
+                    actions_cpu = log_probs.detach().cpu().argmax(dim=-1)
+                else:
+                    actions_cpu = torch.multinomial(
+                        probs.detach().cpu(), num_samples=1, generator=generator
+                    ).squeeze(1)
+            actions_dev = actions_cpu.to(device)
+            logp_act = (
+                None
+                if pointer_sample is not None
+                else log_probs.gather(1, actions_dev.unsqueeze(1)).squeeze(1)
+            )
+            values_t = out["value"].reshape(-1)
+            if use_subset:
+                subset_idx_np, subset_logp = _score_and_select_active_subsets(
+                    model=model,
+                    cls_out=out["features"],
+                    hand_out=out["hand_out"],
+                    hand_pad_mask=out["hand_pad_mask"],
+                    actions_cpu=actions_cpu,
+                    play_masks_np=play_m,
+                    play_feats_np=play_f,
+                    play_counts_np=play_c,
+                    disc_masks_np=disc_m,
+                    disc_feats_np=disc_f,
+                    disc_counts_np=disc_c,
+                    action_mode=action_mode,
+                    generator=generator,
+                    device=device,
+                )
+            else:
+                subset_idx_np = np.zeros(n_envs, dtype=np.int64)
+                subset_logp = torch.zeros(n_envs, dtype=torch.float32)
+        batch_ms = (time.perf_counter() - t_dec) * 1000.0
+        latencies_ms.append(batch_ms / max(1, n_envs))
+        actions_np = actions_cpu.numpy().astype(np.int64, copy=False)
+        if pointer_sample is not None:
+            entity_slots_np = (
+                pointer_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
+            )
+            card_targets_np = (
+                pointer_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
+            )
+            logp_np = (
+                pointer_sample["type_logp"]
+                + pointer_sample["entity_logp"]
+                + pointer_sample["card_logp"]
+            ).detach().cpu().float().numpy().astype(np.float32, copy=True)
+        else:
+            entity_slots_np = np.zeros(n_envs, dtype=np.int64)
+            card_targets_np = np.zeros(n_envs, dtype=np.int64)
+            logp_np = (
+                logp_act.detach().cpu().float().numpy().astype(np.float32, copy=True)
+            )
+        if use_subset:
+            logp_np = logp_np + subset_logp.detach().float().cpu().numpy().astype(
+                np.float32, copy=False
+            )
+        if use_pointer:
+            bc = np.bincount(actions_np, minlength=POINTER_NUM_ACTION_TYPES)
+            for at_val in range(POINTER_NUM_ACTION_TYPES):
+                pointer_type_counts[at_val] += int(bc[at_val])
+            active_entity_rows = np.isin(
+                actions_np, np.array([5, 6, 7, 8, 11, 13, 14, 15], dtype=np.int64)
+            )
+            pointer_entity_decisions += int(active_entity_rows.sum())
+            card_target_bits = card_targets_np & 0xFFFF
+            card_rows = card_target_bits != 0
+            pointer_card_decisions += int(card_rows.sum())
+            if card_rows.any():
+                counts = np.bitwise_count(card_target_bits[card_rows].astype(np.uint32))
+                pointer_card_selected_total += int(counts.sum())
+                pointer_card_max_selected = max(
+                    pointer_card_max_selected, int(counts.max())
+                )
+        values_np = values_t.detach().cpu().numpy().astype(np.float32, copy=False)
+        card_masks_np = np.zeros(n_envs, dtype=np.uint32)
+        if use_subset:
+            play_rows = np.nonzero(actions_np == 3)[0]
+            if play_rows.size:
+                play_valid = play_c[play_rows] > 0
+                subset_missing += int((~play_valid).sum())
+                rv = play_rows[play_valid]
+                sv = np.clip(subset_idx_np[rv], 0, SUBSET_MAX - 1)
+                card_masks_np[rv] = play_m[rv, sv].astype(np.uint32)
+                subset_play_steps += int(rv.size)
+                subset_play_nonzero += int((sv != 0).sum())
+            disc_rows = np.nonzero(actions_np == 4)[0]
+            if disc_rows.size:
+                disc_valid = disc_c[disc_rows] > 0
+                subset_missing += int((~disc_valid).sum())
+                rv = disc_rows[disc_valid]
+                sv = np.clip(subset_idx_np[rv], 0, SUBSET_MAX - 1)
+                card_masks_np[rv] = disc_m[rv, sv].astype(np.uint32)
+                subset_discard_steps += int(rv.size)
+                subset_discard_nonzero += int((sv != 0).sum())
+
+        teacher_logits_np: np.ndarray | None = None
+        teacher_values_np: np.ndarray | None = None
+        if teacher_policy is not None:
+            with torch.no_grad():
+                obs_t = torch.from_numpy(obs.copy()).to(teacher_device)
+                t_logits, t_values = teacher_logits_and_value(teacher_policy, obs_t)
+            teacher_logits_np = (
+                t_logits.float().detach().cpu().numpy().astype(np.float32, copy=False)
+            )
+            teacher_values_np = (
+                t_values.float().detach().cpu().reshape(-1).numpy().astype(np.float32, copy=False)
+            )
+
+        phase_idx_np = global_buf[:, :6].argmax(axis=1).astype(np.int64, copy=False)
+        ante_np = (global_buf[:, 6].astype(np.float64) * 8.0).astype(np.float32)
+        dollars_np = (global_buf[:, 9].astype(np.float64) * 25.0).astype(np.float32)
+
+        buffer.write_native_observations_at(
+            idx,
+            global_buf=global_buf,
+            group_buf=group_buf,
+            cat_buf=cat_buf,
+            pad_buf=pad_buf,
+            action_mask=masks,
+            privileged_buf=priv_buf if (use_priv and has_priv_env) else None,
+        )
+        if use_subset:
+            buffer.write_native_subsets_at(
+                idx,
+                actions=actions_np,
+                play_masks=play_m,
+                play_feats=play_f,
+                play_counts=play_c,
+                disc_masks=disc_m,
+                disc_feats=disc_f,
+                disc_counts=disc_c,
+                chosen_idx=subset_idx_np,
+            )
+        if use_pointer:
+            buffer.write_native_pointer_at(
+                idx,
+                action_type_mask_bool=at_bool,
+                entity_mask_bool=ent_bool,
+                card_active=state.card_active_buf,
+                card_min=state.card_min_buf,
+                card_max=state.card_max_buf,
+                card_allowed=state.card_allowed_buf,
+                card_forced=state.card_forced_buf,
+                entity_slots=entity_slots_np,
+                card_targets=card_targets_np,
+            )
+        buffer.actions[idx] = actions_np
+        buffer.log_probs[idx] = logp_np
+        buffer.values[idx] = values_np
+        buffer.phase_idx[idx] = phase_idx_np
+        buffer.ante[idx] = ante_np
+        buffer.dollars[idx] = dollars_np
+        if teacher_logits_np is not None and teacher_values_np is not None:
+            buffer.teacher_logits[idx] = teacher_logits_np
+            buffer.teacher_values[idx] = teacher_values_np
+            if use_pointer:
+                t_lp = macro_teacher_to_pointer_log_probs(
+                    torch.from_numpy(teacher_logits_np).to(device),
+                    mask_t,
+                )
+                buffer.teacher_type_log_probs[idx] = (
+                    t_lp.detach().cpu().numpy().astype(np.float32, copy=False)
+                )
+
+        if use_fused_pointer:
+            infos = env.step_batch_pointer_full_zero_copy(
+                actions_np.astype(np.uint8),
+                entity_slots_np.astype(np.uint8),
+                np.ascontiguousarray(card_masks_np, dtype=np.uint32),
+                np.ascontiguousarray(card_targets_np.astype(np.uint32)),
+                rewards,
+                dones,
+                global_buf,
+                group_buf,
+                cat_buf.reshape(n_envs, -1),
+                pad_buf,
+                priv_buf,
+                play_m,
+                play_f,
+                play_c,
+                disc_m,
+                disc_f,
+                disc_c,
+                state.action_type_mask_buf,
+                state.entity_mask_buf,
+                state.card_active_buf,
+                state.card_min_buf,
+                state.card_max_buf,
+                state.card_allowed_buf,
+                state.card_forced_buf,
+                full_infos=need_full_infos,
+            )
+        elif use_pointer:
+            infos = env.step_batch_pointer_zero_copy_tokens_priv(
+                actions_np.astype(np.uint8),
+                entity_slots_np.astype(np.uint8),
+                np.ascontiguousarray(card_masks_np, dtype=np.uint32),
+                np.ascontiguousarray(card_targets_np.astype(np.uint32)),
+                obs,
+                masks,
+                rewards,
+                dones,
+                global_buf,
+                group_buf,
+                cat_buf.reshape(n_envs, -1),
+                pad_buf,
+                priv_buf,
+                full_infos=True,
+            )
+        elif (
+            use_subset
+            and use_priv
+            and hasattr(env, "step_batch_zero_copy_tokens_priv_with_cards")
+        ):
+            infos = env.step_batch_zero_copy_tokens_priv_with_cards(
+                actions_np,
+                card_masks_np,
+                obs,
+                masks,
+                rewards,
+                dones,
+                global_buf,
+                group_buf,
+                cat_buf.reshape(n_envs, -1),
+                pad_buf,
+                priv_buf,
+                full_infos=True,
+            )
+        elif (
+            use_subset
+            and hasattr(env, "step_batch_zero_copy_tokens_with_cards")
+        ):
+            infos = env.step_batch_zero_copy_tokens_with_cards(
+                actions_np,
+                card_masks_np,
+                obs,
+                masks,
+                rewards,
+                dones,
+                global_buf,
+                group_buf,
+                cat_buf.reshape(n_envs, -1),
+                pad_buf,
+                full_infos=True,
+            )
+        elif use_subset:
+            raise RuntimeError(
+                "subset scorer PPO requires a native env binding with card masks"
+            )
+        elif has_priv_env:
+            infos = env.step_batch_priv_into(
+                actions_np,
+                obs,
+                masks,
+                rewards,
+                dones,
+                global_buf,
+                group_buf,
+                cat_buf.reshape(n_envs, -1),
+                pad_buf,
+                priv_buf,
+                full_infos=True,
+            )
+        else:
+            infos = env.step_batch_zero_copy_tokens(
+                actions_np,
+                obs,
+                masks,
+                rewards,
+                dones,
+                global_buf,
+                group_buf,
+                cat_buf.reshape(n_envs, -1),
+                pad_buf,
+                full_infos=True,
+            )
+        # Optional config-only override of the native hard-coded v2 ante multiplier
+        # (`2.5 * new_ante * delta_ante`). Native Rust is untouched; when the reward
+        # config omits `ante_advance` this branch is skipped and behavior is unchanged.
+        ante_advance = reward_cfg.get("ante_advance") if reward_mode == "v2" else None
+        if ante_advance is not None:
+            pre_ante = np.rint(buffer.ante[idx]).astype(np.int64)
+            post_ante = np.fromiter(
+                (int(info.get("ante", pre_ante[i])) for i, info in enumerate(infos)),
+                dtype=np.int64,
+                count=n_envs,
+            )
+            d_ante = post_ante - pre_ante
+            if np.any(d_ante > 0):
+                rewards += (
+                    (float(ante_advance) - 2.5) * post_ante * d_ante
+                ).astype(np.float32)
+        buffer.rewards[idx] = rewards
+        buffer.dones[idx] = dones.astype(bool, copy=False)
+        for i, info in enumerate(infos):
+            refused += 1 if info.get("refused") else 0
+            if dones[i]:
+                is_truncated = bool(info.get("TimeLimit.truncated", False))
+                truncated += 1 if is_truncated else 0
+                episodes_completed += 1
+                if use_plr:
+                    ended_task = plr_manager.active_tasks[i]
+                    reported_seed = str(info.get("run_seed", ""))
+                    reported_stake = int(info.get("stake", -1))
+                    if (
+                        reported_seed != str(ended_task.seed)
+                        or reported_stake != int(ended_task.stake)
+                    ):
+                        raise RuntimeError(
+                            "PLR reset-queue desync: env "
+                            f"{i} ended seed/stake {reported_seed!r}/{reported_stake} "
+                            f"but active task is {ended_task.seed!r}/{ended_task.stake}"
+                        )
+                    plr_manager.on_env_done(
+                        env=env,
+                        env_idx=i,
+                        ended_task=ended_task,
+                        row_idx=int(idx[i]),
+                        ended_events=plr_ended_events,
+                    )
+                    plr_active_ids[i] = int(plr_manager.active_tasks[i].episode_id)
+                    outcomes.append(
+                        {
+                            "seed": str(ended_task.seed),
+                            "stake": int(ended_task.stake),
+                            "replay": bool(ended_task.is_replay),
+                            "won": bool(info.get("won", False)),
+                            "ante": int(info.get("ante", 1)),
+                            "steps": int(info.get("steps", 0)),
+                            "truncated": is_truncated,
+                        }
+                    )
+                else:
+                    outcomes.append(
+                        {
+                            "seed": native_outcome_seed(
+                                env_prefix,
+                                i,
+                                int(episode_counters[i]),
+                                run_hard_seeds,
+                            ),
+                            "won": bool(info.get("won", False)),
+                            "ante": int(info.get("ante", 1)),
+                            "steps": int(info.get("steps", 0)),
+                            "truncated": is_truncated,
+                        }
+                    )
+                episode_counters[i] += 1
+
+    # Bootstrap values for each environment's unfinished rollout tail (current buffers
+    # hold the post-last-step state, automatically reset for envs that ended).
+    g, groups, cats, pad = native_token_tensors(
+        global_buf,
+        group_buf,
+        cat_buf,
+        pad_buf,
+        device=device,
+        obs_version=state.obs_version,
+    )
+    priv_bootstrap = (
+        torch.from_numpy(np.ascontiguousarray(priv_buf, dtype=np.float32)).to(device)
+        if use_priv
+        else None
+    )
+    with torch.no_grad():
+        bootstrap = (
+            model(g, groups, cats, pad, privileged=priv_bootstrap)["value"]
+            .reshape(-1)
+            .detach()
+            .cpu()
+            .numpy()
+        ).astype(np.float32, copy=False)
+
+    n = buffer.size
+    dones_bool = buffer.dones[:n].astype(bool, copy=False)
+    if defer_gae:
+        if use_plr:
+            raise RuntimeError("defer_gae is incompatible with PLR")
+        advantages = np.zeros(0, dtype=np.float32)
+        returns = np.zeros(0, dtype=np.float32)
+        adv_stats: dict[str, Any] = {
+            "_bootstrap_values": np.ascontiguousarray(bootstrap, dtype=np.float32)
+        }
+    else:
+        advantages, returns, adv_stats = finalize_rollout_gae(
+            buffer,
+            n_envs=n_envs,
+            steps_per_env=steps_per_env,
+            bootstrap=bootstrap,
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            value_std=float(value_std),
+            value_std_state=value_std_state,
+            value_std_min=float(value_std_min),
+        )
+    plr_telemetry: dict[str, Any] | None = None
+    if use_plr:
+        plr_manager.consume_advantages(advantages, row_task_ids, plr_ended_events)
+        plr_telemetry = plr_manager.telemetry()
+    trunc_raw = [int(v) for v in env.token_truncation_totals()]
+    trunc_counts = {name: trunc_raw[i] for i, name in enumerate(TOKEN_GROUPS)}
+    trunc_counts["total"] = sum(trunc_raw)
+    elapsed = max(1e-9, time.perf_counter() - t0)
+    info = {
+        "outcomes": outcomes,
+        "episodes_completed": episodes_completed,
+        "refused_actions": refused,
+        "truncated_games": truncated,
+        "stop_on_win": bool(state.stop_on_win),
+        "unfinished_at_cycle_end": bool(not bool(dones_bool[-1]) if n else False),
+        "unfinished_envs_at_cycle_end": int(
+            n_envs - int(dones.astype(bool, copy=False).sum())
+        ),
+        "latency_p50_ms": round(float(np.percentile(latencies_ms, 50)), 4) if latencies_ms else 0.0,
+        "latency_p95_ms": round(float(np.percentile(latencies_ms, 95)), 4) if latencies_ms else 0.0,
+        "rollout_reward_mean": round(float(np.mean(buffer.rewards[:n])), 6) if n else 0.0,
+        "rollout_reward_std": round(float(np.std(buffer.rewards[:n])), 6) if n else 0.0,
+        **adv_stats,
+        "n_envs": n_envs,
+        "n_threads": int(n_threads),
+        "steps_per_env": steps_per_env,
+        "total_steps": n,
+        "collect_elapsed_s": round(elapsed, 4),
+        "throughput_steps_per_s": round(float(n) / elapsed, 1),
+        "token_truncation": {"counts": trunc_counts, "total": trunc_counts["total"]},
+    }
+    if plr_telemetry is not None:
+        info["plr"] = plr_telemetry
+    if use_subset:
+        info["subset_rollout"] = {
+            "play_steps": int(subset_play_steps),
+            "discard_steps": int(subset_discard_steps),
+            "play_nonzero_slot": int(subset_play_nonzero),
+            "discard_nonzero_slot": int(subset_discard_nonzero),
+            "missing": int(subset_missing),
+        }
+        info["subset_batch_decision_ms"] = round(
+            float(np.mean(latencies_ms)) if latencies_ms else 0.0, 4
+        )
+    if use_pointer:
+        info["pointer_rollout"] = {
+            "action_type_counts": {
+                str(i): int(v) for i, v in enumerate(pointer_type_counts) if v > 0
+            },
+            "entity_decisions": int(pointer_entity_decisions),
+            "card_decisions": int(pointer_card_decisions),
+            "card_selected_total": int(pointer_card_selected_total),
+            "card_max_selected": int(pointer_card_max_selected),
+            "card_max_steps": int(POINTER_CARD_MAX_STEPS),
+        }
+    return buffer, advantages, returns, info
+
+

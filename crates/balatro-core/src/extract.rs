@@ -1,0 +1,1086 @@
+//! Extract `StateSnapshot` and `ActionMask` directly from `jackdaw-core::Game`.
+
+use jackdaw_core::action::Action;
+use jackdaw_core::area::AreaId;
+use jackdaw_core::card::{Card, Rank, Suit};
+use jackdaw_core::event::Event;
+use jackdaw_core::game::Game;
+use jackdaw_core::hand_eval::HandType;
+use jackdaw_core::state::{LuaValue, Phase};
+use jackdaw_data::CenterSet;
+
+use crate::schema::{
+    ActionMask, BlindView, CardView, ConsumableView, DeckSummaryView, JokerView, PhaseKind,
+    PokerHandView, SCHEMA_VERSION, ShopItemView, StateSnapshot, TargetedActionChoice,
+};
+
+fn suit_to_index(suit: Suit) -> usize {
+    match suit {
+        Suit::Hearts => 0,
+        Suit::Diamonds => 1,
+        Suit::Clubs => 2,
+        Suit::Spades => 3,
+    }
+}
+
+fn rank_to_index(rank: Rank) -> usize {
+    match rank {
+        Rank::Two => 0,
+        Rank::Three => 1,
+        Rank::Four => 2,
+        Rank::Five => 3,
+        Rank::Six => 4,
+        Rank::Seven => 5,
+        Rank::Eight => 6,
+        Rank::Nine => 7,
+        Rank::Ten => 8,
+        Rank::Jack => 9,
+        Rank::Queen => 10,
+        Rank::King => 11,
+        Rank::Ace => 12,
+    }
+}
+
+/// Canonical v8 enhancement order `[m_bonus, m_mult, m_wild, m_glass, m_steel, m_stone, m_gold, m_lucky]`.
+fn enhancement_to_index(key: &str) -> Option<usize> {
+    Some(match key {
+        "m_bonus" => 0,
+        "m_mult" => 1,
+        "m_wild" => 2,
+        "m_glass" => 3,
+        "m_steel" => 4,
+        "m_stone" => 5,
+        "m_gold" => 6,
+        "m_lucky" => 7,
+        _ => return None,
+    })
+}
+
+/// Canonical v8 seal order `[red, blue, purple, gold]` (Rust `Seal` enum order differs).
+fn seal_to_index(seal: jackdaw_core::card::Seal) -> usize {
+    match seal {
+        jackdaw_core::card::Seal::Red => 0,
+        jackdaw_core::card::Seal::Blue => 1,
+        jackdaw_core::card::Seal::Purple => 2,
+        jackdaw_core::card::Seal::Gold => 3,
+    }
+}
+
+/// Canonical v8 edition order `[foil, holo, polychrome, negative]`.
+fn edition_to_index(kind: jackdaw_core::card::EditionKind) -> usize {
+    match kind {
+        jackdaw_core::card::EditionKind::Foil => 0,
+        jackdaw_core::card::EditionKind::Holo => 1,
+        jackdaw_core::card::EditionKind::Polychrome => 2,
+        jackdaw_core::card::EditionKind::Negative => 3,
+    }
+}
+
+pub fn to_phase_kind(phase: Phase) -> PhaseKind {
+    match phase {
+        Phase::BlindSelect => PhaseKind::BlindSelect,
+        Phase::SelectingHand => PhaseKind::SelectingHand,
+        Phase::RoundEval => PhaseKind::RoundEval,
+        Phase::Shop => PhaseKind::Shop,
+        Phase::PackOpening => PhaseKind::PackOpening,
+        Phase::GameOver => PhaseKind::GameOver,
+    }
+}
+
+fn is_scaling_joker_key(key: &str) -> bool {
+    matches!(
+        key,
+        "j_green_joker"
+            | "j_ride_the_bus"
+            | "j_red_card"
+            | "j_square"
+            | "j_runner"
+            | "j_ice_cream"
+            | "j_constellation"
+            | "j_hologram"
+            | "j_vampire"
+            | "j_obelisk"
+            | "j_lucky_cat"
+            | "j_campfire"
+            | "j_madness"
+            | "j_ceremonial"
+            | "j_trousers"
+            | "j_flash"
+            | "j_fortune_teller"
+            | "j_castle"
+            | "j_wee"
+            | "j_hiker"
+            | "j_rocket"
+            | "j_caino"
+            | "j_yorick"
+            | "j_glass"
+            | "j_steel_joker"
+            | "j_stone"
+            | "j_bull"
+            | "j_bootstraps"
+            | "j_swashbuckler"
+            | "j_erosion"
+            | "j_throwback"
+            | "j_hit_the_road"
+            | "j_stencil"
+            | "j_blue_joker"
+            | "j_supernova"
+            | "j_egg"
+    )
+}
+
+/// Extract public functional stats strictly from `card.ability` and `card.edition`.
+fn extract_joker_functional_stats(card: &Card) -> (f64, f64, f64, bool, f64) {
+    if card.set() != CenterSet::Joker {
+        return (0.0, 0.0, 0.0, false, 0.0);
+    }
+    let key = card.center.key();
+    let mut chips_val = card.ability.t_chips;
+    let mut mult_val = card.ability.mult + card.ability.t_mult;
+    let mut x_mult_val = card.ability.x_mult.max(1.0);
+
+    if let Some(cx) = card.ability.caino_xmult.get() {
+        x_mult_val = x_mult_val.max(cx);
+    }
+    if let Some(t) = card.ability.extra.table() {
+        if let Some(c) = t.num("chips") {
+            chips_val += c;
+        }
+        if let Some(m) = t.num("mult") {
+            mult_val += m;
+        }
+        if let Some(xm) = t.num("x_mult").or_else(|| t.num("Xmult"))
+            && xm > 1.0
+        {
+            x_mult_val = x_mult_val.max(xm);
+        }
+    }
+    if let Some(e) = card.edition {
+        chips_val += e.chips.unwrap_or(0.0);
+        mult_val += e.mult.unwrap_or(0.0);
+        if let Some(ex) = e.x_mult.get()
+            && ex > 1.0
+        {
+            x_mult_val *= ex;
+        }
+    }
+
+    let is_scaling = is_scaling_joker_key(key);
+    let scaling_counter = if is_scaling {
+        if let Some(cx) = card.ability.caino_xmult.get() {
+            cx
+        } else if card.ability.x_mult > 1.0 {
+            card.ability.x_mult
+        } else if card.ability.mult > 0.0 {
+            card.ability.mult
+        } else if card.ability.t_chips > 0.0 {
+            card.ability.t_chips
+        } else if let Some(t) = card.ability.extra.table() {
+            t.num("chips")
+                .or_else(|| t.num("mult"))
+                .or_else(|| t.num("x_mult"))
+                .or_else(|| t.num("Xmult"))
+                .or_else(|| t.num("dollars"))
+                .unwrap_or(0.0)
+        } else {
+            card.ability.extra.num().unwrap_or(0.0)
+        }
+    } else {
+        0.0
+    };
+
+    (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter)
+}
+
+fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
+    let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
+        extract_joker_functional_stats(card);
+    let is_playing_card = matches!(card.set(), CenterSet::Default | CenterSet::Enhanced);
+    let is_stone = card.is_stone();
+    let base_chips = if is_stone {
+        card.ability.bonus + card.ability.perma_bonus
+    } else {
+        card.base.as_ref().map_or(0.0, |b| b.nominal())
+            + card.ability.bonus
+            + card.ability.perma_bonus
+    };
+    let enhancement = if card.set() == CenterSet::Enhanced {
+        Some(card.center.key().to_string())
+    } else {
+        None
+    };
+    ShopItemView {
+        index,
+        key: card.center.key().to_string(),
+        name: card.name().to_string(),
+        set: card.set().name().to_string(),
+        cost: card.cost.round() as i64,
+        edition: card.edition.map(|e| e.kind.name().to_string()),
+        chips_val,
+        mult_val,
+        x_mult_val,
+        is_scaling,
+        scaling_counter,
+        eternal: card.ability.eternal,
+        perishable: card.ability.perishable,
+        rental: card.ability.rental,
+        perish_tally: card.ability.perish_tally.get().unwrap_or(0.0),
+        rank: if is_stone {
+            None
+        } else {
+            card.base.as_ref().map(|b| b.value.name().to_string())
+        },
+        suit: if is_stone {
+            None
+        } else {
+            card.base.as_ref().map(|b| b.suit.name().to_string())
+        },
+        base_chips,
+        is_playing_card,
+        enhancement,
+        seal: card.seal.map(|s| s.name().to_string()),
+    }
+}
+
+/// Build a canonical observable `StateSnapshot` from `jackdaw_core::Game`.
+pub fn extract_snapshot(game: &Game) -> StateSnapshot {
+    let gs = &game.gs;
+    let phase = to_phase_kind(gs.phase);
+
+    let blind = gs.blind.as_ref().and_then(|b| {
+        b.key.map(|key| BlindView {
+            key: Some(key.key().to_string()),
+            name: key.get().name.to_string(),
+            slot: gs.blind_on_deck.map(|s| s.name().to_string()),
+            chips_required: b.chips,
+            is_boss: b.boss,
+            disabled: b.disabled,
+            mouth_hand: b.mouth_hand.map(|h| h.name().to_string()),
+            eye_hands: b.eye_hands.iter().map(|h| h.name().to_string()).collect(),
+        })
+    });
+
+    let blind_chips = gs.blind.as_ref().map_or(0.0, |b| b.chips);
+
+    let hand = gs
+        .areas
+        .hand()
+        .iter()
+        .enumerate()
+        .map(|(index, card)| {
+            // Public-State-Only: face-down hand cards (The House/Fish/Wheel/Mark) must not
+            // reveal rank/suit/enhancement/seal/edition or hidden identity metadata.
+            let hidden = !jackdaw_core::player_view::shows_face(card, AreaId::Hand);
+            if hidden {
+                return CardView {
+                    index,
+                    sort_id: 0,
+                    rank: None,
+                    suit: None,
+                    enhancement: None,
+                    edition: None,
+                    seal: None,
+                    debuffed: false,
+                    forced_selection: card.ability.forced_selection,
+                    base_chips: 0.0,
+                };
+            }
+            let enhancement = if card.set() == CenterSet::Enhanced {
+                Some(card.center.key().to_string())
+            } else {
+                None
+            };
+            // Stone cards have no rank/suit and their chip value is bonus + perma_bonus only.
+            let is_stone = card.is_stone();
+            let base_chips = if is_stone {
+                card.ability.bonus + card.ability.perma_bonus
+            } else {
+                card.base.as_ref().map_or(0.0, |b| b.nominal())
+                    + card.ability.bonus
+                    + card.ability.perma_bonus
+            };
+
+            CardView {
+                index,
+                sort_id: card.sort_id,
+                rank: if is_stone {
+                    None
+                } else {
+                    card.base.as_ref().map(|b| b.value.name().to_string())
+                },
+                suit: if is_stone {
+                    None
+                } else {
+                    card.base.as_ref().map(|b| b.suit.name().to_string())
+                },
+                enhancement,
+                edition: card.edition.map(|e| e.kind.name().to_string()),
+                seal: card.seal.map(|s| s.name().to_string()),
+                debuffed: card.debuff,
+                forced_selection: card.ability.forced_selection,
+                base_chips,
+            }
+        })
+        .collect();
+
+    let jokers = gs
+        .areas
+        .jokers()
+        .iter()
+        .enumerate()
+        .map(|(index, card)| {
+            // Public-State-Only: face-down jokers (Amber Acorn) reveal no key/stats/stickers.
+            if card.facing != jackdaw_core::card::Facing::Front {
+                return JokerView {
+                    index,
+                    sort_id: 0,
+                    key: "hidden".to_string(),
+                    name: "Hidden Joker".to_string(),
+                    edition: None,
+                    sell_cost: 0,
+                    eternal: false,
+                    perishable: false,
+                    rental: false,
+                    debuffed: false,
+                    chips_val: 0.0,
+                    mult_val: 0.0,
+                    x_mult_val: 1.0,
+                    is_scaling: false,
+                    scaling_counter: 0.0,
+                    perish_tally: 0.0,
+                };
+            }
+            let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
+                extract_joker_functional_stats(card);
+            JokerView {
+                index,
+                sort_id: card.sort_id,
+                key: card.center.key().to_string(),
+                name: card.name().to_string(),
+                edition: card.edition.map(|e| e.kind.name().to_string()),
+                sell_cost: card.sell_cost.round() as i64,
+                eternal: card.ability.eternal,
+                perishable: card.ability.perishable,
+                rental: card.ability.rental,
+                debuffed: card.debuff,
+                chips_val,
+                mult_val,
+                x_mult_val,
+                is_scaling,
+                scaling_counter,
+                perish_tally: card.ability.perish_tally.get().unwrap_or(0.0),
+            }
+        })
+        .collect();
+
+    let consumables = gs
+        .areas
+        .consumables()
+        .iter()
+        .enumerate()
+        .map(|(index, card)| ConsumableView {
+            index,
+            sort_id: card.sort_id,
+            key: card.center.key().to_string(),
+            name: card.name().to_string(),
+            set: card.set().name().to_string(),
+            sell_cost: card.sell_cost.round() as i64,
+        })
+        .collect();
+
+    let shop_items = gs
+        .areas
+        .shop_jokers()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| card_shop_view(i, c))
+        .collect();
+    let shop_vouchers = gs
+        .areas
+        .shop_vouchers()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| card_shop_view(i, c))
+        .collect();
+    let shop_boosters = gs
+        .areas
+        .shop_booster()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| card_shop_view(i, c))
+        .collect();
+    let pack_cards = gs
+        .areas
+        .pack_cards()
+        .iter()
+        .enumerate()
+        .map(|(i, c)| card_shop_view(i, c))
+        .collect();
+
+    let deck_remaining = gs.areas.deck().len();
+    let mut deck_total: usize = 0;
+    let mut deck_summary = DeckSummaryView::default();
+    for area in AreaId::PLAYING {
+        for card in gs.areas.get(area).iter() {
+            deck_total += 1;
+            let key = card.center.key();
+            if card.set() == CenterSet::Enhanced {
+                deck_summary.enhanced_cards += 1;
+                if let Some(idx) = enhancement_to_index(key) {
+                    deck_summary.full_enhancement_counts[idx] += 1;
+                }
+                match key {
+                    "m_steel" => deck_summary.steel_cards += 1,
+                    "m_glass" => deck_summary.glass_cards += 1,
+                    "m_gold" => deck_summary.gold_cards += 1,
+                    _ => {}
+                }
+            }
+            if let Some(ed) = card.edition {
+                deck_summary.edition_cards += 1;
+                deck_summary.full_edition_counts[edition_to_index(ed.kind)] += 1;
+            }
+            if let Some(seal) = card.seal {
+                deck_summary.seal_cards += 1;
+                deck_summary.full_seal_counts[seal_to_index(seal)] += 1;
+            }
+            if key != "m_stone"
+                && let Some(ref base) = card.base
+            {
+                let suit_idx = suit_to_index(base.suit);
+                deck_summary.suit_counts[suit_idx] += 1;
+                deck_summary.full_deck_rank_counts[rank_to_index(base.value)] += 1;
+                match base.value {
+                    Rank::Jack | Rank::Queen | Rank::King => deck_summary.face_cards += 1,
+                    Rank::Ace => deck_summary.aces += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    for card in gs.areas.deck().iter() {
+        let key = card.center.key();
+        if card.set() == CenterSet::Enhanced
+            && let Some(idx) = enhancement_to_index(key)
+        {
+            deck_summary.remaining_enhancement_counts[idx] += 1;
+        }
+        if let Some(ed) = card.edition {
+            deck_summary.remaining_edition_counts[edition_to_index(ed.kind)] += 1;
+        }
+        if let Some(seal) = card.seal {
+            deck_summary.remaining_seal_counts[seal_to_index(seal)] += 1;
+        }
+        if key != "m_stone"
+            && let Some(ref base) = card.base
+        {
+            deck_summary.remaining_suit_counts[suit_to_index(base.suit)] += 1;
+            deck_summary.remaining_rank_counts[rank_to_index(base.value)] += 1;
+        }
+    }
+
+    let poker_hands: Vec<PokerHandView> = HandType::ALL
+        .into_iter()
+        .map(|h| {
+            let st = &gs.hands[h.index()];
+            PokerHandView {
+                name: h.name().to_string(),
+                level: st.level.max(1.0) as u32,
+                chips: st.chips,
+                mult: st.mult,
+                played: st.played.max(0.0) as u32,
+            }
+        })
+        .collect();
+
+    let upcoming_boss_key = gs.round_resets.blind_choices[2].map(|b| b.key().to_string());
+    let blind_tags: Vec<Option<String>> = match gs.round_resets.blind_tags {
+        Some([t0, t1]) => vec![
+            t0.map(|t| t.key().to_string()),
+            t1.map(|t| t.key().to_string()),
+        ],
+        None => vec![None, None],
+    };
+    let used_vouchers: Vec<String> = gs
+        .sets
+        .used_vouchers
+        .sorted_keys()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let free_rerolls = gs.current_round.free_rerolls.max(0.0) as u32;
+    let held_tags: Vec<String> = gs.tags.iter().map(|t| t.id.key().to_string()).collect();
+    let blind_on_deck = gs.blind_on_deck.map(|s| s.name().to_string());
+    let pack_choices_left = gs
+        .pack
+        .as_ref()
+        .map_or(0, |p| p.choices_remaining.max(0.0) as u32);
+    let last_tarot_planet = gs.last_tarot_planet.map(|c| c.key().to_string());
+    let active_eye = gs
+        .blind
+        .as_ref()
+        .is_some_and(|b| !b.disabled && b.key.is_some_and(|k| k.get().name == "The Eye"));
+    let active_mouth = gs
+        .blind
+        .as_ref()
+        .is_some_and(|b| !b.disabled && b.key.is_some_and(|k| k.get().name == "The Mouth"));
+    let round_played_hands: Vec<bool> = HandType::ALL
+        .into_iter()
+        .map(|h| {
+            if active_eye {
+                gs.blind.as_ref().is_some_and(|b| b.eye_hands.contains(&h))
+            } else if active_mouth {
+                gs.blind.as_ref().is_some_and(|b| b.mouth_hand == Some(h))
+            } else {
+                gs.hands[h.index()].played_this_round > 0.0
+            }
+        })
+        .collect();
+    let most_played_hand = Some(gs.current_round.most_played_poker_hand.name().to_string());
+    let round_idol_suit = Some(gs.current_round.idol_card.0.name().to_string());
+    let round_idol_rank = Some(gs.current_round.idol_card.1.name().to_string());
+    let round_mail_rank = Some(gs.current_round.mail_card.name().to_string());
+    let round_ancient_suit = gs.current_round.ancient_card.map(|s| s.name().to_string());
+    let round_castle_suit = Some(gs.current_round.castle_card.name().to_string());
+
+    StateSnapshot {
+        schema_version: SCHEMA_VERSION.to_string(),
+        phase,
+        ante: gs.round_resets.ante.max(1.0) as u32,
+        round: gs.round.max(0.0) as u32,
+        stake: gs.stake.max(1.0) as u8,
+        won: gs.won,
+        dollars: gs.dollars.round() as i64,
+        interest_cap: gs.interest_cap.round() as i64,
+        reroll_cost: gs.current_round.reroll_cost.round() as i64,
+        hands_left: gs.current_round.hands_left.max(0.0) as u32,
+        discards_left: gs.current_round.discards_left.max(0.0) as u32,
+        chips: gs.chips,
+        blind_chips,
+        blind,
+        hand,
+        jokers,
+        joker_limit: gs.joker_slots.max(0.0) as usize,
+        consumables,
+        consumable_limit: gs.consumable_slots.max(0.0) as usize,
+        shop_items,
+        shop_vouchers,
+        shop_boosters,
+        pack_cards,
+        deck_remaining,
+        deck_total,
+        poker_hands,
+        deck_summary,
+        upcoming_boss_key,
+        blind_tags,
+        used_vouchers,
+        free_rerolls,
+        held_tags,
+        blind_on_deck,
+        pack_choices_left,
+        last_tarot_planet,
+        round_played_hands,
+        most_played_hand,
+        round_idol_suit,
+        round_idol_rank,
+        round_mail_rank,
+        round_ancient_suit,
+        round_castle_suit,
+        skips: gs.skips.max(0.0) as u32,
+        hands_played: gs.hands_played.max(0.0) as u32,
+        unused_discards: gs.unused_discards.max(0.0) as u32,
+        hand_size: gs.hand_size.max(0.0) as u32,
+        bankrupt_at: gs.bankrupt_at.round() as i64,
+        shop_free: gs.sim.shop_free,
+        back: gs.back.key().to_string(),
+        no_blind_reward_small: match gs.modifier("no_blind_reward") {
+            Some(LuaValue::Table(t)) => t.get("Small").is_some_and(|v| v.truthy()),
+            _ => false,
+        },
+        stake_scaling: gs
+            .modifiers
+            .get("scaling")
+            .and_then(LuaValue::as_num)
+            .unwrap_or(0.0),
+        enable_eternals_in_shop: gs.modifier("enable_eternals_in_shop").is_some(),
+        enable_perishables_in_shop: gs.modifier("enable_perishables_in_shop").is_some(),
+        enable_rentals_in_shop: gs.modifier("enable_rentals_in_shop").is_some(),
+        no_interest: gs.modifier("no_interest").is_some(),
+        interest_amount: gs.interest_amount.round() as i32,
+        rental_rate: gs.rental_rate.round() as i32,
+        ante_scaling: gs.starting_params.ante_scaling,
+        money_per_hand: gs
+            .modifiers
+            .get("money_per_hand")
+            .and_then(LuaValue::as_num)
+            .map_or(1, |v| v.round() as i32),
+        money_per_discard: gs
+            .modifiers
+            .get("money_per_discard")
+            .and_then(LuaValue::as_num)
+            .map_or(0, |v| v.round() as i32),
+        spectral_rate: gs.spectral_rate,
+    }
+}
+
+/// Extract legal action flags and valid indices directly from `game.legal_actions()`.
+pub fn extract_action_mask(game: &Game) -> ActionMask {
+    let legal = game.legal_actions();
+    extract_action_mask_from_legal(game, legal)
+}
+
+/// Build both `ActionMask` and `PointerMask` from a single `game.legal_actions()` scan.
+pub fn extract_action_mask_and_pointer_mask(
+    game: &Game,
+) -> (ActionMask, crate::pointer::PointerMask) {
+    let legal = game.legal_actions();
+    let pointer_mask = crate::pointer::extract_pointer_mask_from_legal(game, &legal);
+    let action_mask = extract_action_mask_from_legal(game, legal);
+    (action_mask, pointer_mask)
+}
+
+/// Build [`ActionMask`] from a borrowed `game.legal_actions()` slice (clones only targeted
+/// action payloads, keeping the slice usable for legality revalidation).
+pub fn extract_action_mask_from_legal_ref(game: &Game, legal: &[Action]) -> ActionMask {
+    let legal_count = legal.len();
+    let phase = to_phase_kind(game.gs.phase);
+    let hand_size = game.gs.areas.hand().len();
+    let forced_hand_indices: Vec<usize> = game
+        .gs
+        .areas
+        .hand()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.ability.forced_selection.then_some(i))
+        .collect();
+    let mut mask = ActionMask {
+        phase,
+        can_select_blind: false,
+        can_skip_blind: false,
+        can_reroll_boss: false,
+        can_play_hand: false,
+        can_discard: false,
+        hand_size,
+        forced_hand_indices,
+        can_cash_out: false,
+        can_reroll: false,
+        can_next_round: false,
+        buyable_shop_indices: Vec::new(),
+        redeemable_voucher_indices: Vec::new(),
+        openable_booster_indices: Vec::new(),
+        sellable_joker_indices: Vec::new(),
+        sellable_consumable_indices: Vec::new(),
+        usable_consumable_indices: Vec::new(),
+        usable_consumable_choices: Vec::new(),
+        buy_and_use_choices: Vec::new(),
+        pickable_pack_indices: Vec::new(),
+        pickable_pack_choices: Vec::new(),
+        can_skip_pack: false,
+        legal_action_count: legal_count,
+    };
+    for act in legal {
+        match act {
+            Action::SelectBlind => mask.can_select_blind = true,
+            Action::SkipBlind => mask.can_skip_blind = true,
+            Action::RerollBoss => mask.can_reroll_boss = true,
+            Action::PlayHand(_) => mask.can_play_hand = true,
+            Action::Discard(_) => mask.can_discard = true,
+            Action::CashOut => mask.can_cash_out = true,
+            Action::Reroll => mask.can_reroll = true,
+            Action::NextRound => mask.can_next_round = true,
+            Action::BuyCard(idx) => {
+                if !mask.buyable_shop_indices.contains(idx) {
+                    mask.buyable_shop_indices.push(*idx);
+                }
+            }
+            Action::RedeemVoucher(idx) => {
+                if !mask.redeemable_voucher_indices.contains(idx) {
+                    mask.redeemable_voucher_indices.push(*idx);
+                }
+            }
+            Action::OpenBooster(idx) => {
+                if !mask.openable_booster_indices.contains(idx) {
+                    mask.openable_booster_indices.push(*idx);
+                }
+            }
+            Action::SellCard { area, index } => {
+                if *area == AreaId::Jokers && !mask.sellable_joker_indices.contains(index) {
+                    mask.sellable_joker_indices.push(*index);
+                } else if *area == AreaId::Consumables
+                    && !mask.sellable_consumable_indices.contains(index)
+                {
+                    mask.sellable_consumable_indices.push(*index);
+                }
+            }
+            Action::UseConsumable { index, targets } => {
+                if !mask.usable_consumable_indices.contains(index) {
+                    mask.usable_consumable_indices.push(*index);
+                }
+                mask.usable_consumable_choices.push(TargetedActionChoice {
+                    index: *index,
+                    targets: targets.clone(),
+                });
+            }
+            Action::BuyAndUse { index, targets } => {
+                mask.buy_and_use_choices.push(TargetedActionChoice {
+                    index: *index,
+                    targets: targets.clone(),
+                });
+            }
+            Action::PickPackCard { index, targets } => {
+                if !mask.pickable_pack_indices.contains(index) {
+                    mask.pickable_pack_indices.push(*index);
+                }
+                mask.pickable_pack_choices.push(TargetedActionChoice {
+                    index: *index,
+                    targets: targets.clone(),
+                });
+            }
+            Action::SkipPack => mask.can_skip_pack = true,
+            _ => {}
+        }
+    }
+    mask
+}
+
+/// Build [`ActionMask`] from an already-computed owned `game.legal_actions()` vector,
+/// moving targeted action payloads without cloning.
+pub fn extract_action_mask_from_legal(game: &Game, legal: Vec<Action>) -> ActionMask {
+    let legal_count = legal.len();
+    let phase = to_phase_kind(game.gs.phase);
+    let hand_size = game.gs.areas.hand().len();
+    let forced_hand_indices: Vec<usize> = game
+        .gs
+        .areas
+        .hand()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.ability.forced_selection.then_some(i))
+        .collect();
+
+    let mut mask = ActionMask {
+        phase,
+        can_select_blind: false,
+        can_skip_blind: false,
+        can_reroll_boss: false,
+        can_play_hand: false,
+        can_discard: false,
+        hand_size,
+        forced_hand_indices,
+        can_cash_out: false,
+        can_reroll: false,
+        can_next_round: false,
+        buyable_shop_indices: Vec::new(),
+        redeemable_voucher_indices: Vec::new(),
+        openable_booster_indices: Vec::new(),
+        sellable_joker_indices: Vec::new(),
+        sellable_consumable_indices: Vec::new(),
+        usable_consumable_indices: Vec::new(),
+        usable_consumable_choices: Vec::new(),
+        buy_and_use_choices: Vec::new(),
+        pickable_pack_indices: Vec::new(),
+        pickable_pack_choices: Vec::new(),
+        can_skip_pack: false,
+        legal_action_count: legal_count,
+    };
+
+    // Consume `legal` by value so target vectors move into `TargetedActionChoice` without cloning.
+    for act in legal {
+        match act {
+            Action::SelectBlind => mask.can_select_blind = true,
+            Action::SkipBlind => mask.can_skip_blind = true,
+            Action::RerollBoss => mask.can_reroll_boss = true,
+            Action::PlayHand(_) => mask.can_play_hand = true,
+            Action::Discard(_) => mask.can_discard = true,
+            Action::CashOut => mask.can_cash_out = true,
+            Action::Reroll => mask.can_reroll = true,
+            Action::NextRound => mask.can_next_round = true,
+            Action::BuyCard(idx) => {
+                if !mask.buyable_shop_indices.contains(&idx) {
+                    mask.buyable_shop_indices.push(idx);
+                }
+            }
+            Action::RedeemVoucher(idx) => {
+                if !mask.redeemable_voucher_indices.contains(&idx) {
+                    mask.redeemable_voucher_indices.push(idx);
+                }
+            }
+            Action::OpenBooster(idx) => {
+                if !mask.openable_booster_indices.contains(&idx) {
+                    mask.openable_booster_indices.push(idx);
+                }
+            }
+            Action::SellCard { area, index } => {
+                if area == AreaId::Jokers && !mask.sellable_joker_indices.contains(&index) {
+                    mask.sellable_joker_indices.push(index);
+                } else if area == AreaId::Consumables
+                    && !mask.sellable_consumable_indices.contains(&index)
+                {
+                    mask.sellable_consumable_indices.push(index);
+                }
+            }
+            Action::UseConsumable { index, targets } => {
+                if !mask.usable_consumable_indices.contains(&index) {
+                    mask.usable_consumable_indices.push(index);
+                }
+                mask.usable_consumable_choices
+                    .push(TargetedActionChoice { index, targets });
+            }
+            Action::BuyAndUse { index, targets } => {
+                mask.buy_and_use_choices
+                    .push(TargetedActionChoice { index, targets });
+            }
+            Action::PickPackCard { index, targets } => {
+                if !mask.pickable_pack_indices.contains(&index) {
+                    mask.pickable_pack_indices.push(index);
+                }
+                mask.pickable_pack_choices
+                    .push(TargetedActionChoice { index, targets });
+            }
+            Action::SkipPack => mask.can_skip_pack = true,
+            _ => {}
+        }
+    }
+
+    mask
+}
+
+/// Close a deadlocked Arcana/Spectral pack that exposes no macro-representable action.
+///
+/// A Tarot/Spectral pack deals a hand and only permits skipping while that hand is non-empty
+/// (unless the hand limit is zero). If a pack card destroys the last hand card while choices
+/// remain, every remaining hand-targeted card becomes unusable and `SkipPack` is refused by the
+/// engine, leaving the env with an empty action mask. Repair this rare state deterministically by
+/// closing the pack through the same engine events as `end_consumeable`, returning to the shop
+/// or blind-select screen without consuming hidden RNG or inventing a free pick.
+pub fn repair_deadlocked_pack(game: &mut Game) -> bool {
+    if game.gs.phase != Phase::PackOpening {
+        return false;
+    }
+    let Some(pack) = game.gs.pack.as_ref() else {
+        return false;
+    };
+    if !matches!(pack.kind.as_str(), "Arcana" | "Spectral") {
+        return false;
+    }
+    let mask = extract_action_mask(game);
+    if !mask.pickable_pack_indices.is_empty() || mask.can_skip_pack {
+        return false;
+    }
+    game.queue(Event::PackClose);
+    game.queue(Event::PackHandToDeck);
+    game.settle();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use jackdaw_core::action::Action;
+    use jackdaw_core::run::RunSpec;
+    use jackdaw_data::centers;
+
+    use super::*;
+    use crate::schema::{ActionDecision, ActionProposal, OperationMode};
+
+    fn test_run(seed: &str) -> Game {
+        Game::new_run(&RunSpec {
+            back: centers::B_RED,
+            stake: 1,
+            seed: seed.to_string(),
+            challenge: None,
+        })
+        .expect("valid run")
+    }
+
+    #[test]
+    fn extracts_blind_select_and_selecting_hand_roundtrip() {
+        let mut game = test_run("CORE_TEST_1");
+        let snap1 = extract_snapshot(&game);
+        let mask1 = extract_action_mask(&game);
+        assert_eq!(snap1.phase, PhaseKind::BlindSelect);
+        assert!(mask1.can_select_blind);
+        assert!(mask1.can_skip_blind);
+
+        let json = serde_json::to_string(&snap1).expect("serialize snapshot");
+        let back: StateSnapshot = serde_json::from_str(&json).expect("deserialize snapshot");
+        assert_eq!(snap1, back);
+
+        game.step(&Action::SelectBlind).expect("select blind");
+        let snap2 = extract_snapshot(&game);
+        let mask2 = extract_action_mask(&game);
+        assert_eq!(snap2.phase, PhaseKind::SelectingHand);
+        assert_eq!(snap2.hand.len(), 8);
+        assert!(mask2.can_play_hand);
+        assert!(mask2.can_discard);
+        assert_eq!(mask2.hand_size, 8);
+
+        let dec = ActionDecision {
+            schema_version: SCHEMA_VERSION.to_string(),
+            mode: OperationMode::Advisor,
+            should_execute: false,
+            action: Some(serde_json::json!(["PlayHand", [0]])),
+            proposals: vec![ActionProposal {
+                action: serde_json::json!(["PlayHand", [0]]),
+                score: 10.0,
+                prob: 1.0,
+                label: "High Card".to_string(),
+            }],
+            expected_score: Some(10.0),
+            p_win: None,
+            latency_ms: 0.1,
+            source: "unit-test".to_string(),
+        };
+        let dec_json = serde_json::to_string(&dec).expect("serialize decision");
+        let dec_back: ActionDecision =
+            serde_json::from_str(&dec_json).expect("deserialize decision");
+        assert_eq!(dec, dec_back);
+    }
+
+    #[test]
+    fn extracts_joker_public_functional_stats() {
+        let mut game = test_run("CORE_JOKER_STATS_TEST");
+        let ctx = jackdaw_core::card::CostContext::default();
+        let j_stencil = jackdaw_core::card::Card::new(1001, centers::J_JOKER, None, 0.0, &ctx);
+        let (c, m, xm, scaling, counter) = extract_joker_functional_stats(&j_stencil);
+        assert_eq!(c, 0.0);
+        assert_eq!(m, 4.0);
+        assert_eq!(xm, 1.0);
+        assert!(!scaling);
+        assert_eq!(counter, 0.0);
+
+        let mut j_green =
+            jackdaw_core::card::Card::new(1002, centers::J_GREEN_JOKER, None, 0.0, &ctx);
+        j_green.ability.mult = 12.0;
+        j_green.edition = Some(jackdaw_core::card::Edition::new(
+            jackdaw_core::card::EditionKind::Polychrome,
+        ));
+        let (gc, gm, gxm, g_scaling, g_counter) = extract_joker_functional_stats(&j_green);
+        assert_eq!(gc, 0.0);
+        assert_eq!(gm, 12.0);
+        assert!((gxm - 1.5).abs() < 1e-6);
+        assert!(g_scaling);
+        assert_eq!(g_counter, 12.0);
+
+        game.gs.areas.push(AreaId::Jokers, j_green);
+        let snap = extract_snapshot(&game);
+        assert_eq!(snap.jokers.len(), 1);
+        assert!(snap.jokers[0].is_scaling);
+        assert_eq!(snap.jokers[0].scaling_counter, 12.0);
+        assert!((snap.jokers[0].x_mult_val - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn extracts_public_poker_hands_and_deck_summary() {
+        let mut game = test_run("CORE_DECK_HANDS_TEST");
+        let snap1 = extract_snapshot(&game);
+        assert_eq!(snap1.poker_hands.len(), 12);
+        assert_eq!(snap1.deck_total, 52);
+        assert_eq!(snap1.deck_summary.suit_counts.iter().sum::<usize>(), 52);
+        assert_eq!(snap1.deck_summary.aces, 4);
+        assert_eq!(snap1.deck_summary.face_cards, 12);
+        assert_eq!(snap1.deck_summary.enhanced_cards, 0);
+
+        let flush_idx = HandType::Flush.index();
+        assert_eq!(snap1.poker_hands[flush_idx].name, "Flush");
+        let base_chips = snap1.poker_hands[flush_idx].chips;
+        let base_mult = snap1.poker_hands[flush_idx].mult;
+
+        // Simulate Planet upgrade (Jupiter) via real consumable execution
+        let ctx = jackdaw_core::card::CostContext::default();
+        let jupiter = jackdaw_core::card::Card::new(8801, centers::C_JUPITER, None, 0.0, &ctx);
+        game.gs.areas.push(AreaId::Consumables, jupiter);
+        game.step(&Action::UseConsumable {
+            index: 0,
+            targets: None,
+        })
+        .expect("use jupiter");
+        let snap2 = extract_snapshot(&game);
+        assert_eq!(snap2.poker_hands[flush_idx].level, 2);
+        assert!(snap2.poker_hands[flush_idx].chips > base_chips);
+        assert!(snap2.poker_hands[flush_idx].mult > base_mult);
+        assert!(snap2.upcoming_boss_key.is_some());
+        assert_eq!(snap2.blind_tags.len(), 2);
+
+        game.gs.sets.used_vouchers.insert(centers::V_GRABBER);
+        let snap3 = extract_snapshot(&game);
+        assert!(snap3.used_vouchers.contains(&"v_grabber".to_string()));
+    }
+
+    #[test]
+    fn extracts_v4_full_public_state_and_remaining_deck() {
+        let mut game = test_run("CORE_V4_PUBLIC_STATE");
+        let snap1 = extract_snapshot(&game);
+        assert_eq!(
+            snap1
+                .deck_summary
+                .full_deck_rank_counts
+                .iter()
+                .sum::<usize>(),
+            52
+        );
+        assert_eq!(
+            snap1
+                .deck_summary
+                .remaining_rank_counts
+                .iter()
+                .sum::<usize>(),
+            52
+        );
+        assert_eq!(snap1.blind_on_deck, Some("Small".to_string()));
+        assert_eq!(snap1.back, "b_red");
+        assert_eq!(snap1.round_played_hands.len(), 12);
+        assert!(snap1.most_played_hand.is_some());
+
+        game.step(&Action::SelectBlind).expect("select blind");
+        let snap2 = extract_snapshot(&game);
+        assert_eq!(
+            snap2
+                .deck_summary
+                .remaining_rank_counts
+                .iter()
+                .sum::<usize>()
+                + snap2.hand.len(),
+            52
+        );
+        assert_eq!(
+            snap2
+                .deck_summary
+                .remaining_suit_counts
+                .iter()
+                .sum::<usize>()
+                + snap2.hand.len(),
+            52
+        );
+    }
+
+    #[test]
+    fn repairs_deadlocked_empty_hand_spectral_pack() {
+        use jackdaw_core::game::LuaState;
+        use jackdaw_core::state::PackState;
+
+        let mut game = test_run("CORE_PACK_DEADLOCK_REPAIR");
+        let ctx = jackdaw_core::card::CostContext::default();
+        let familiar = Card::new(9901, centers::C_FAMILIAR, None, 0.0, &ctx);
+        game.gs.areas.push(AreaId::PackCards, familiar);
+        game.gs.phase = Phase::PackOpening;
+        game.rt.state = LuaState::SpectralPack;
+        game.rt.state_complete = true;
+        game.gs.pack = Some(PackState {
+            kind: "Spectral".to_string(),
+            choices_remaining: 1.0,
+            dealt: Vec::new(),
+            return_phase: Phase::Shop,
+        });
+
+        let before = extract_action_mask(&game);
+        assert!(before.pickable_pack_indices.is_empty());
+        assert!(!before.can_skip_pack);
+
+        assert!(repair_deadlocked_pack(&mut game));
+        assert_ne!(game.gs.phase, Phase::PackOpening);
+        assert!(game.gs.pack.is_none());
+        assert!(game.gs.areas.pack_cards().is_empty());
+        // A second call is a no-op once the pack has returned.
+        assert!(!repair_deadlocked_pack(&mut game));
+    }
+}

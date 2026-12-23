@@ -1,0 +1,14 @@
+[package]
+name = "balatro-solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+balatro-core = { path = "../balatro-core" }
+jackdaw-core.workspace = true
+jackdaw-data.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

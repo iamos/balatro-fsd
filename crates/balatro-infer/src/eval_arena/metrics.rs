@@ -1,0 +1,326 @@
+//! Evaluation arena outcome and card/economy/boss telemetry accumulators.
+
+use super::*;
+
+#[derive(Clone, Default)]
+pub(super) struct GameOutcome {
+    pub(super) seed: String,
+    pub(super) won: bool,
+    pub(super) ante: u32,
+    pub(super) boss_key: Option<String>,
+    pub(super) boss_name: Option<String>,
+    pub(super) final_score: f64,
+    pub(super) blind_chips: f64,
+    pub(super) score_ratio: f64,
+    pub(super) hands_left: u32,
+    pub(super) reroll_boss_available: bool,
+    pub(super) reroll_boss_used: bool,
+}
+
+#[derive(Default)]
+pub(super) struct ArenaMetrics {
+    pub(super) completed: usize,
+    pub(super) softlocks: usize,
+    pub(super) refused_actions: usize,
+    pub(super) card_mask_attempts: usize,
+    pub(super) card_mask_fallbacks: usize,
+    pub(super) guard_overrides: usize,
+    pub(super) wins: usize,
+    pub(super) total_ante: u64,
+    pub(super) max_ante: u32,
+    pub(super) total_blinds: u64,
+    pub(super) total_steps: u64,
+    pub(super) decisions: u64,
+    pub(super) ante_dist: BTreeMap<u32, usize>,
+
+    pub(super) death_by_ante: [usize; 8],
+    pub(super) boss_deaths: HashMap<String, usize>,
+    pub(super) dead_runs: usize,
+    pub(super) unused_consumables_at_death_sum: f64,
+    pub(super) shop_exit_dollars_sum: f64,
+    pub(super) shop_exit_count: usize,
+    pub(super) shop_exit_at_cap_count: usize,
+    pub(super) total_rerolls: usize,
+    pub(super) ante4_jokers_sum: f64,
+    pub(super) ante4_jokers_samples: usize,
+    pub(super) oneshot_opportunities: usize,
+    pub(super) missed_oneshot_clears: usize,
+    pub(super) oneshot_opportunities_hands1: usize,
+    pub(super) missed_oneshot_clears_hands1: usize,
+    pub(super) oneshot_opportunities_lost_runs: usize,
+    pub(super) missed_oneshot_clears_lost_runs: usize,
+    pub(super) discard_eval_total: usize,
+    pub(super) discard_zero_gain: usize,
+    pub(super) hand_play_count: usize,
+    pub(super) hand_discard_count: usize,
+    pub(super) shop_buy_count: usize,
+    pub(super) shop_buy_and_use_count: usize,
+    pub(super) shop_reroll_count: usize,
+    pub(super) shop_next_round_count: usize,
+    // Death-shape telemetry (loss-only score ratio at death, hands left, boss/reroll-boss state).
+    pub(super) death_ratio_bucket_lt_0_5: usize,
+    pub(super) death_ratio_bucket_0_5_to_0_8: usize,
+    pub(super) death_ratio_bucket_0_8_to_1_0: usize,
+    pub(super) death_ratio_bucket_ge_1_0: usize,
+    pub(super) death_hands_left_dist: BTreeMap<u32, usize>,
+    pub(super) reroll_boss_available_decisions: usize,
+    pub(super) reroll_boss_used_decisions: usize,
+    pub(super) reroll_boss_available_runs: usize,
+    pub(super) reroll_boss_used_runs: usize,
+    pub(super) reroll_boss_available_lost_runs: usize,
+    pub(super) reroll_boss_used_lost_runs: usize,
+    pub(super) reroll_boss_available_unused_lost_runs: usize,
+    pub(super) reroll_boss_boss_deaths_available: usize,
+    pub(super) reroll_boss_boss_deaths_available_unused: usize,
+    // Won/lost split economy telemetry (per-run sums, normalized at summary time).
+    pub(super) won_shop_exit_dollars_sum: f64,
+    pub(super) won_shop_exit_count: usize,
+    pub(super) won_shop_exit_at_cap_count: usize,
+    pub(super) won_shop_action_count: usize,
+    pub(super) won_buy_and_use_count: usize,
+    pub(super) won_rerolls_sum: usize,
+    pub(super) won_ante4_jokers_sum: f64,
+    pub(super) won_ante4_jokers_samples: usize,
+    pub(super) won_end_jokers_sum: f64,
+    pub(super) won_end_jokers_samples: usize,
+    pub(super) lost_shop_exit_dollars_sum: f64,
+    pub(super) lost_shop_exit_count: usize,
+    pub(super) lost_shop_exit_at_cap_count: usize,
+    pub(super) lost_shop_action_count: usize,
+    pub(super) lost_buy_and_use_count: usize,
+    pub(super) lost_rerolls_sum: usize,
+    pub(super) lost_ante4_jokers_sum: f64,
+    pub(super) lost_ante4_jokers_samples: usize,
+    pub(super) lost_end_jokers_sum: f64,
+    pub(super) lost_end_jokers_samples: usize,
+    pub(super) runs_reached_ante4: usize,
+    pub(super) runs_reached_ante6: usize,
+    pub(super) runs_hit_interest_cap: usize,
+    pub(super) runs_bought_voucher: usize,
+    pub(super) runs_leveled_planet: usize,
+    pub(super) runs_filled_jokers: usize,
+    pub(super) runs_did_reroll: usize,
+    pub(super) total_vouchers_bought: usize,
+    pub(super) total_planet_levels_gained: u64,
+    pub(super) outcomes: Vec<GameOutcome>,
+    // Observation-only card telemetry (offer -> pick rates, held-run win rate, final scaling,
+    // consumable `used` counts). Never affects decisions, rewards, schema, or tokens.
+    pub(super) card_offers: BTreeMap<String, usize>,
+    pub(super) card_picks: BTreeMap<String, usize>,
+    pub(super) card_seen_runs: BTreeMap<String, usize>,
+    pub(super) card_win_runs: BTreeMap<String, usize>,
+    pub(super) card_used: BTreeMap<String, usize>,
+    pub(super) card_scaling_sum: BTreeMap<String, f64>,
+    pub(super) card_scaling_runs: BTreeMap<String, usize>,
+    pub(super) card_names: BTreeMap<String, String>,
+    // Pure-physics order optimization telemetry (PlayHand executions only).
+    pub(super) order_played_hands: usize,
+    pub(super) order_improved_hands: usize,
+    pub(super) order_joker_rearranged_hands: usize,
+    pub(super) order_card_rearranged_hands: usize,
+    pub(super) order_score_gain_ratio_sum: f64,
+}
+
+pub(super) fn is_card_telemetry_key(key: &str) -> bool {
+    key.starts_with("j_") || key.starts_with("c_")
+}
+
+pub(super) fn merge_count_maps(dst: &mut BTreeMap<String, usize>, src: BTreeMap<String, usize>) {
+    for (k, v) in src {
+        *dst.entry(k).or_insert(0) += v;
+    }
+}
+
+pub(super) fn merge_sum_maps(dst: &mut BTreeMap<String, f64>, src: BTreeMap<String, f64>) {
+    for (k, v) in src {
+        *dst.entry(k).or_insert(0.0) += v;
+    }
+}
+
+pub(super) fn record_card_offer(metrics: &mut ArenaMetrics, key: &str, name: &str) {
+    if !is_card_telemetry_key(key) {
+        return;
+    }
+    *metrics.card_offers.entry(key.to_string()).or_insert(0) += 1;
+    metrics
+        .card_names
+        .entry(key.to_string())
+        .or_insert_with(|| name.to_string());
+}
+
+pub(super) fn record_card_pick(metrics: &mut ArenaMetrics, key: &str, name: &str) {
+    if !is_card_telemetry_key(key) {
+        return;
+    }
+    *metrics.card_picks.entry(key.to_string()).or_insert(0) += 1;
+    metrics
+        .card_names
+        .entry(key.to_string())
+        .or_insert_with(|| name.to_string());
+}
+
+pub(super) fn record_card_used(metrics: &mut ArenaMetrics, key: &str, name: &str) {
+    if !is_card_telemetry_key(key) {
+        return;
+    }
+    *metrics.card_used.entry(key.to_string()).or_insert(0) += 1;
+    metrics
+        .card_names
+        .entry(key.to_string())
+        .or_insert_with(|| name.to_string());
+}
+
+pub(super) fn observe_card_telemetry(
+    metrics: &mut ArenaMetrics,
+    run_held_jokers: &mut HashSet<String>,
+    run_held_consumables: &mut HashSet<String>,
+    last_obs_phase: &mut Option<PhaseKind>,
+    shop_offers_pending: &mut bool,
+    snap: &StateSnapshot,
+) {
+    for joker in &snap.jokers {
+        if is_card_telemetry_key(&joker.key) {
+            metrics
+                .card_names
+                .entry(joker.key.clone())
+                .or_insert_with(|| joker.name.clone());
+            run_held_jokers.insert(joker.key.clone());
+        }
+    }
+    for consumable in &snap.consumables {
+        if is_card_telemetry_key(&consumable.key) {
+            metrics
+                .card_names
+                .entry(consumable.key.clone())
+                .or_insert_with(|| consumable.name.clone());
+            run_held_consumables.insert(consumable.key.clone());
+        }
+    }
+    let phase_changed = *last_obs_phase != Some(snap.phase);
+    *last_obs_phase = Some(snap.phase);
+    match snap.phase {
+        PhaseKind::Shop => {
+            if phase_changed || *shop_offers_pending {
+                *shop_offers_pending = false;
+                for item in &snap.shop_items {
+                    record_card_offer(metrics, &item.key, &item.name);
+                }
+            }
+        }
+        PhaseKind::PackOpening if phase_changed => {
+            for item in &snap.pack_cards {
+                record_card_offer(metrics, &item.key, &item.name);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl ArenaMetrics {
+    pub(super) fn merge_from(&mut self, o: ArenaMetrics) {
+        self.completed += o.completed;
+        self.softlocks += o.softlocks;
+        self.refused_actions += o.refused_actions;
+        self.card_mask_attempts += o.card_mask_attempts;
+        self.card_mask_fallbacks += o.card_mask_fallbacks;
+        self.guard_overrides += o.guard_overrides;
+        self.wins += o.wins;
+        self.total_ante += o.total_ante;
+        self.max_ante = self.max_ante.max(o.max_ante);
+        self.total_blinds += o.total_blinds;
+        self.total_steps += o.total_steps;
+        self.decisions += o.decisions;
+        for (k, v) in o.ante_dist {
+            *self.ante_dist.entry(k).or_insert(0) += v;
+        }
+        for i in 0..8 {
+            self.death_by_ante[i] += o.death_by_ante[i];
+        }
+        for (k, v) in o.boss_deaths {
+            *self.boss_deaths.entry(k).or_insert(0) += v;
+        }
+        self.dead_runs += o.dead_runs;
+        self.unused_consumables_at_death_sum += o.unused_consumables_at_death_sum;
+        self.shop_exit_dollars_sum += o.shop_exit_dollars_sum;
+        self.shop_exit_count += o.shop_exit_count;
+        self.shop_exit_at_cap_count += o.shop_exit_at_cap_count;
+        self.total_rerolls += o.total_rerolls;
+        self.ante4_jokers_sum += o.ante4_jokers_sum;
+        self.ante4_jokers_samples += o.ante4_jokers_samples;
+        self.oneshot_opportunities += o.oneshot_opportunities;
+        self.missed_oneshot_clears += o.missed_oneshot_clears;
+        self.oneshot_opportunities_hands1 += o.oneshot_opportunities_hands1;
+        self.missed_oneshot_clears_hands1 += o.missed_oneshot_clears_hands1;
+        self.oneshot_opportunities_lost_runs += o.oneshot_opportunities_lost_runs;
+        self.missed_oneshot_clears_lost_runs += o.missed_oneshot_clears_lost_runs;
+        self.discard_eval_total += o.discard_eval_total;
+        self.discard_zero_gain += o.discard_zero_gain;
+        self.hand_play_count += o.hand_play_count;
+        self.hand_discard_count += o.hand_discard_count;
+        self.shop_buy_count += o.shop_buy_count;
+        self.shop_buy_and_use_count += o.shop_buy_and_use_count;
+        self.shop_reroll_count += o.shop_reroll_count;
+        self.shop_next_round_count += o.shop_next_round_count;
+        self.death_ratio_bucket_lt_0_5 += o.death_ratio_bucket_lt_0_5;
+        self.death_ratio_bucket_0_5_to_0_8 += o.death_ratio_bucket_0_5_to_0_8;
+        self.death_ratio_bucket_0_8_to_1_0 += o.death_ratio_bucket_0_8_to_1_0;
+        self.death_ratio_bucket_ge_1_0 += o.death_ratio_bucket_ge_1_0;
+        for (k, v) in o.death_hands_left_dist {
+            *self.death_hands_left_dist.entry(k).or_insert(0) += v;
+        }
+        self.reroll_boss_available_decisions += o.reroll_boss_available_decisions;
+        self.reroll_boss_used_decisions += o.reroll_boss_used_decisions;
+        self.reroll_boss_available_runs += o.reroll_boss_available_runs;
+        self.reroll_boss_used_runs += o.reroll_boss_used_runs;
+        self.reroll_boss_available_lost_runs += o.reroll_boss_available_lost_runs;
+        self.reroll_boss_used_lost_runs += o.reroll_boss_used_lost_runs;
+        self.reroll_boss_available_unused_lost_runs += o.reroll_boss_available_unused_lost_runs;
+        self.reroll_boss_boss_deaths_available += o.reroll_boss_boss_deaths_available;
+        self.reroll_boss_boss_deaths_available_unused += o.reroll_boss_boss_deaths_available_unused;
+        self.won_shop_exit_dollars_sum += o.won_shop_exit_dollars_sum;
+        self.won_shop_exit_count += o.won_shop_exit_count;
+        self.won_shop_exit_at_cap_count += o.won_shop_exit_at_cap_count;
+        self.won_shop_action_count += o.won_shop_action_count;
+        self.won_buy_and_use_count += o.won_buy_and_use_count;
+        self.won_rerolls_sum += o.won_rerolls_sum;
+        self.won_ante4_jokers_sum += o.won_ante4_jokers_sum;
+        self.won_ante4_jokers_samples += o.won_ante4_jokers_samples;
+        self.won_end_jokers_sum += o.won_end_jokers_sum;
+        self.won_end_jokers_samples += o.won_end_jokers_samples;
+        self.lost_shop_exit_dollars_sum += o.lost_shop_exit_dollars_sum;
+        self.lost_shop_exit_count += o.lost_shop_exit_count;
+        self.lost_shop_exit_at_cap_count += o.lost_shop_exit_at_cap_count;
+        self.lost_shop_action_count += o.lost_shop_action_count;
+        self.lost_buy_and_use_count += o.lost_buy_and_use_count;
+        self.lost_rerolls_sum += o.lost_rerolls_sum;
+        self.lost_ante4_jokers_sum += o.lost_ante4_jokers_sum;
+        self.lost_ante4_jokers_samples += o.lost_ante4_jokers_samples;
+        self.lost_end_jokers_sum += o.lost_end_jokers_sum;
+        self.lost_end_jokers_samples += o.lost_end_jokers_samples;
+        self.runs_reached_ante4 += o.runs_reached_ante4;
+        self.runs_reached_ante6 += o.runs_reached_ante6;
+        self.runs_hit_interest_cap += o.runs_hit_interest_cap;
+        self.runs_bought_voucher += o.runs_bought_voucher;
+        self.runs_leveled_planet += o.runs_leveled_planet;
+        self.runs_filled_jokers += o.runs_filled_jokers;
+        self.runs_did_reroll += o.runs_did_reroll;
+        self.total_vouchers_bought += o.total_vouchers_bought;
+        self.total_planet_levels_gained += o.total_planet_levels_gained;
+        merge_count_maps(&mut self.card_offers, o.card_offers);
+        merge_count_maps(&mut self.card_picks, o.card_picks);
+        merge_count_maps(&mut self.card_seen_runs, o.card_seen_runs);
+        merge_count_maps(&mut self.card_win_runs, o.card_win_runs);
+        merge_count_maps(&mut self.card_used, o.card_used);
+        merge_sum_maps(&mut self.card_scaling_sum, o.card_scaling_sum);
+        merge_count_maps(&mut self.card_scaling_runs, o.card_scaling_runs);
+        for (k, v) in o.card_names {
+            self.card_names.entry(k).or_insert(v);
+        }
+        self.order_played_hands += o.order_played_hands;
+        self.order_improved_hands += o.order_improved_hands;
+        self.order_joker_rearranged_hands += o.order_joker_rearranged_hands;
+        self.order_card_rearranged_hands += o.order_card_rearranged_hands;
+        self.order_score_gain_ratio_sum += o.order_score_gain_ratio_sum;
+        self.outcomes.extend(o.outcomes);
+    }
+}

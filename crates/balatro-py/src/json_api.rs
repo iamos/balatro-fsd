@@ -1,0 +1,451 @@
+//! Stateless JSON parity, boss-impact, and warmstart loader PyO3 functions.
+
+use super::*;
+
+pub(super) fn parse_combat_hint(combat_json: Option<&str>) -> PyResult<Option<CombatHint>> {
+    Ok(match combat_json {
+        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
+            let v: serde_json::Value = serde_json::from_str(s).map_err(value_error)?;
+            Some(CombatHint {
+                expected_score: v
+                    .get("expected_score")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                clears_blind: v
+                    .get("clears_blind")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                hand_type: v
+                    .get("hand_type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                best_discard_ev: v
+                    .get("best_discard_ev")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                discard_upgrade_prob: v
+                    .get("discard_upgrade_prob")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                best_chips: v
+                    .get("best_chips")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+                best_mult: v
+                    .get("best_mult")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+            })
+        }
+        _ => None,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (snapshot_json, mask_json, combat_json = None, num_macro_actions = 36))]
+pub(super) fn encode_hybrid_obs_and_mask_json(
+    snapshot_json: &str,
+    mask_json: &str,
+    combat_json: Option<&str>,
+    num_macro_actions: usize,
+) -> PyResult<(Vec<f32>, Vec<bool>)> {
+    let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
+    let mask: ActionMask = serde_json::from_str(mask_json).map_err(value_error)?;
+    let combat = parse_combat_hint(combat_json)?;
+    let limit = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
+    let (obs, amask) = encode_hybrid_obs_and_mask(&snap, &mask, combat.as_ref(), limit);
+    Ok((obs.to_vec(), amask[..limit].to_vec()))
+}
+
+pub(super) fn parse_boss_impact(
+    boss_impact_json: Option<&str>,
+) -> PyResult<Option<BossImpactHint>> {
+    Ok(match boss_impact_json {
+        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
+            let v: serde_json::Value = serde_json::from_str(s).map_err(value_error)?;
+            Some(BossImpactHint {
+                boss_score_ratio: v
+                    .get("boss_score_ratio")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(1.0),
+                boss_expected_hands_ratio: v
+                    .get("boss_expected_hands_ratio")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or(0.0),
+            })
+        }
+        _ => None,
+    })
+}
+
+pub(super) fn parse_physics_hint(physics_json: Option<&str>) -> PyResult<Option<PhysicsHint>> {
+    Ok(match physics_json {
+        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
+            let v: serde_json::Value = serde_json::from_str(s).map_err(value_error)?;
+            let parse_arr = |key: &str, len: usize| -> [f64; 10] {
+                let mut out = [0.0f64; 10];
+                if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
+                    for (i, x) in arr.iter().take(len.min(10)).enumerate() {
+                        out[i] = x.as_f64().unwrap_or(0.0);
+                    }
+                }
+                out
+            };
+            let parse_arr_small = |key: &str, len: usize| -> [f64; 5] {
+                let mut out = [0.0f64; 5];
+                if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
+                    for (i, x) in arr.iter().take(len.min(5)).enumerate() {
+                        out[i] = x.as_f64().unwrap_or(0.0);
+                    }
+                }
+                out
+            };
+            let parse_arr8 = |key: &str, len: usize| -> [f64; 8] {
+                let mut out = [0.0f64; 8];
+                if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
+                    for (i, x) in arr.iter().take(len.min(8)).enumerate() {
+                        out[i] = x.as_f64().unwrap_or(0.0);
+                    }
+                }
+                out
+            };
+            Some(PhysicsHint {
+                joker_drop_delta_score: parse_arr("joker_drop_delta_score", 10),
+                joker_drop_delta_chips: parse_arr("joker_drop_delta_chips", 10),
+                joker_drop_delta_mult: parse_arr("joker_drop_delta_mult", 10),
+                shop_delta_score: parse_arr8("shop_delta_score", 8),
+                shop_delta_chips: parse_arr8("shop_delta_chips", 8),
+                shop_delta_mult: parse_arr8("shop_delta_mult", 8),
+                pack_delta_score: parse_arr_small("pack_delta_score", 5),
+                pack_delta_chips: parse_arr_small("pack_delta_chips", 5),
+                pack_delta_mult: parse_arr_small("pack_delta_mult", 5),
+            })
+        }
+        _ => None,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (snapshot_json, combat_json = None, boss_impact_json = None, obs_version = "v7", physics_json = None))]
+#[allow(clippy::type_complexity)]
+pub(super) fn encode_entity_tokens_json(
+    snapshot_json: &str,
+    combat_json: Option<&str>,
+    boss_impact_json: Option<&str>,
+    obs_version: &str,
+    physics_json: Option<&str>,
+) -> PyResult<(Vec<f32>, Vec<f32>, Vec<i64>, Vec<bool>, Vec<u32>)> {
+    let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
+    let combat = parse_combat_hint(combat_json)?;
+    let boss_impact = parse_boss_impact(boss_impact_json)?;
+    let physics = parse_physics_hint(physics_json)?;
+    let version = TokenVersion::parse(obs_version)
+        .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
+    let tokens = encode_entity_tokens_for(
+        version,
+        &snap,
+        combat.as_ref(),
+        boss_impact.as_ref(),
+        physics.as_ref(),
+    );
+    Ok((
+        tokens.global_active().to_vec(),
+        tokens.group_active().to_vec(),
+        tokens.cat_ids.to_vec(),
+        tokens.pad_mask.iter().map(|&v| v != 0).collect(),
+        tokens.truncation.to_vec(),
+    ))
+}
+
+#[pyfunction]
+pub(super) fn estimate_boss_impact_json(snapshot_json: &str) -> PyResult<String> {
+    let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
+    let impact = estimate_boss_impact(&snap);
+    Ok(json!({
+        "boss_score_ratio": impact.boss_score_ratio,
+        "boss_expected_hands_ratio": impact.boss_expected_hands_ratio,
+    })
+    .to_string())
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawCombatHint {
+    #[serde(default)]
+    pub(super) expected_score: f64,
+    #[serde(default)]
+    pub(super) clears_blind: bool,
+    #[serde(default)]
+    pub(super) hand_type: String,
+    #[serde(default)]
+    pub(super) best_discard_ev: f64,
+    #[serde(default)]
+    pub(super) discard_upgrade_prob: f64,
+    #[serde(default)]
+    pub(super) best_chips: f64,
+    #[serde(default)]
+    pub(super) best_mult: f64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RawWarmstartRow {
+    pub(super) seed: String,
+    pub(super) snapshot: StateSnapshot,
+    pub(super) mask: ActionMask,
+    #[serde(default)]
+    pub(super) combat: Option<RawCombatHint>,
+    #[serde(default)]
+    pub(super) action: Option<Vec<serde_json::Value>>,
+}
+
+pub(super) fn action_value_to_macro_id(action: Option<&[serde_json::Value]>) -> Option<usize> {
+    let act = action?;
+    let op = act.first()?.as_str()?;
+    let arg1_usize = act.get(1).and_then(serde_json::Value::as_i64);
+    let arg2_usize = act.get(2).and_then(serde_json::Value::as_i64);
+    match op {
+        "SelectBlind" => Some(0),
+        "SkipBlind" => Some(1),
+        "CashOut" => Some(2),
+        "PlayHand" => Some(3),
+        "Discard" => Some(4),
+        "SwapJokersRight" | "SwapJokersLeft" => Some(5),
+        "BuyCard" => arg1_usize
+            .filter(|&i| (0..4).contains(&i))
+            .map(|i| 6 + i as usize),
+        "BuyAndUse" => arg1_usize
+            .filter(|&i| (0..4).contains(&i))
+            .map(|i| 10 + i as usize),
+        "RedeemVoucher" => arg1_usize
+            .filter(|&i| (0..2).contains(&i))
+            .map(|i| 14 + i as usize),
+        "OpenBooster" => arg1_usize
+            .filter(|&i| (0..2).contains(&i))
+            .map(|i| 16 + i as usize),
+        "Reroll" => Some(18),
+        "NextRound" => Some(19),
+        "PickPackCard" => arg1_usize
+            .filter(|&i| (0..5).contains(&i))
+            .map(|i| 20 + i as usize),
+        "SkipPack" => Some(25),
+        "SellCard" => {
+            let area = act.get(1).and_then(serde_json::Value::as_str)?;
+            let idx = arg2_usize?;
+            if area == "jokers" && (0..5).contains(&idx) {
+                Some(26 + idx as usize)
+            } else if area == "consumables" && (0..2).contains(&idx) {
+                Some(34 + idx as usize)
+            } else {
+                None
+            }
+        }
+        "UseConsumable" => arg1_usize
+            .filter(|&i| (0..2).contains(&i))
+            .map(|i| 31 + i as usize),
+        "RerollBoss" => Some(MACRO_ID_REROLL_BOSS),
+        _ => None,
+    }
+}
+
+pub(super) struct EncodedWarmstartItem {
+    pub(super) seed: String,
+    pub(super) obs: [f32; HYBRID_OBS_DIM],
+    pub(super) mask: [u8; NUM_MACRO_ACTIONS],
+    pub(super) target: i64,
+}
+
+pub(super) type WarmstartLoadedTuple<'py> = (
+    Bound<'py, PyByteArray>,
+    Bound<'py, PyByteArray>,
+    Bound<'py, PyByteArray>,
+    Bound<'py, PyByteArray>,
+    Bound<'py, PyByteArray>,
+    Bound<'py, PyByteArray>,
+    String,
+);
+
+pub(super) struct PackedWarmstartData {
+    pub(super) train_obs: Vec<f32>,
+    pub(super) train_masks: Vec<u8>,
+    pub(super) train_targets: Vec<i64>,
+    pub(super) val_obs: Vec<f32>,
+    pub(super) val_masks: Vec<u8>,
+    pub(super) val_targets: Vec<i64>,
+    pub(super) stats_json: String,
+}
+
+pub(super) fn load_warmstart_jsonl_core(
+    path: &str,
+    n_threads: usize,
+) -> Result<PackedWarmstartData, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return Err(format!("No valid warmstart rows loaded from {path}"));
+    }
+
+    let threads = if n_threads == 0 {
+        16
+    } else {
+        n_threads.clamp(1, 24)
+    }
+    .min(lines.len());
+    let chunk_size = lines.len().div_ceil(threads);
+
+    let chunk_results: Vec<Result<(Vec<EncodedWarmstartItem>, usize), String>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for chunk in lines.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut kept = Vec::with_capacity(chunk.len());
+                    let mut skipped = 0usize;
+                    for &line in chunk {
+                        let row: RawWarmstartRow =
+                            serde_json::from_str(line).map_err(|e| e.to_string())?;
+                        let Some(macro_id) = action_value_to_macro_id(row.action.as_deref()) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        let hint = row.combat.as_ref().map(|c| CombatHint {
+                            expected_score: c.expected_score,
+                            clears_blind: c.clears_blind,
+                            hand_type: c.hand_type.clone(),
+                            best_discard_ev: c.best_discard_ev,
+                            discard_upgrade_prob: c.discard_upgrade_prob,
+                            best_chips: c.best_chips,
+                            best_mult: c.best_mult,
+                        });
+                        let (obs, amask) = encode_hybrid_obs_and_mask(
+                            &row.snapshot,
+                            &row.mask,
+                            hint.as_ref(),
+                            NUM_MACRO_ACTIONS,
+                        );
+                        if !amask[macro_id] {
+                            skipped += 1;
+                            continue;
+                        }
+                        let mut mask_u8 = [0u8; NUM_MACRO_ACTIONS];
+                        for (dst, &val) in mask_u8.iter_mut().zip(amask.iter()) {
+                            *dst = u8::from(val);
+                        }
+                        kept.push(EncodedWarmstartItem {
+                            seed: row.seed,
+                            obs,
+                            mask: mask_u8,
+                            target: macro_id as i64,
+                        });
+                    }
+                    Ok((kept, skipped))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("warmstart worker panicked".to_string()))
+                })
+                .collect()
+        });
+
+    let mut items: Vec<EncodedWarmstartItem> = Vec::with_capacity(lines.len());
+    let mut skipped_total = 0usize;
+    let mut seed_set: HashSet<String> = HashSet::new();
+    for res in chunk_results {
+        let (chunk_items, sk) = res?;
+        skipped_total += sk;
+        for it in chunk_items {
+            seed_set.insert(it.seed.clone());
+            items.push(it);
+        }
+    }
+    if items.is_empty() {
+        return Err(format!("No valid warmstart rows loaded from {path}"));
+    }
+
+    let mut seeds: Vec<String> = seed_set.into_iter().collect();
+    seeds.sort();
+    let num_seeds = seeds.len();
+    let split_idx = ((num_seeds as f64) * 0.9).floor().max(1.0) as usize;
+    let val_seeds: HashSet<String> = if num_seeds > 1 && split_idx < num_seeds {
+        seeds.into_iter().skip(split_idx).collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut train_obs = Vec::with_capacity(items.len() * HYBRID_OBS_DIM);
+    let mut train_masks = Vec::with_capacity(items.len() * NUM_MACRO_ACTIONS);
+    let mut train_targets = Vec::with_capacity(items.len());
+    let mut val_obs = Vec::new();
+    let mut val_masks = Vec::new();
+    let mut val_targets = Vec::new();
+
+    for it in &items {
+        if val_seeds.contains(&it.seed) {
+            val_obs.extend_from_slice(&it.obs);
+            val_masks.extend_from_slice(&it.mask);
+            val_targets.push(it.target);
+        } else {
+            train_obs.extend_from_slice(&it.obs);
+            train_masks.extend_from_slice(&it.mask);
+            train_targets.push(it.target);
+        }
+    }
+
+    if val_targets.is_empty() && !train_targets.is_empty() {
+        let fallback_n = (train_targets.len() / 10).max(1);
+        val_obs.extend_from_slice(&train_obs[..fallback_n * HYBRID_OBS_DIM]);
+        val_masks.extend_from_slice(&train_masks[..fallback_n * NUM_MACRO_ACTIONS]);
+        val_targets.extend_from_slice(&train_targets[..fallback_n]);
+    }
+
+    let stats_json = json!({
+        "total_kept": items.len(),
+        "skipped": skipped_total,
+        "train_steps": train_targets.len(),
+        "val_steps": val_targets.len(),
+        "num_seeds": num_seeds,
+    })
+    .to_string();
+
+    Ok(PackedWarmstartData {
+        train_obs,
+        train_masks,
+        train_targets,
+        val_obs,
+        val_masks,
+        val_targets,
+        stats_json,
+    })
+}
+
+#[pyfunction]
+#[pyo3(signature = (path, n_threads = 0))]
+pub(super) fn load_warmstart_jsonl<'py>(
+    py: Python<'py>,
+    path: String,
+    n_threads: usize,
+) -> PyResult<WarmstartLoadedTuple<'py>> {
+    let packed = py
+        .detach(|| load_warmstart_jsonl_core(&path, n_threads))
+        .map_err(value_error)?;
+    Ok((
+        f32_slice_to_pybytes(py, &packed.train_obs)?,
+        u8_slice_to_pybytes(py, &packed.train_masks)?,
+        i64_slice_to_pybytes(py, &packed.train_targets)?,
+        f32_slice_to_pybytes(py, &packed.val_obs)?,
+        u8_slice_to_pybytes(py, &packed.val_masks)?,
+        i64_slice_to_pybytes(py, &packed.val_targets)?,
+        packed.stats_json,
+    ))
+}
+
+#[pyfunction]
+pub(super) fn hybrid_obs_dim() -> usize {
+    HYBRID_OBS_DIM
+}
+
+#[pyfunction]
+pub(super) fn num_macro_actions() -> usize {
+    NUM_MACRO_ACTIONS
+}

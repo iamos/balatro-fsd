@@ -1,0 +1,3497 @@
+"""Online PPO update loop, staleness KL, dryrun, critic warmup, and run_ppo driver."""
+
+import argparse
+import collections
+import json
+import math
+import multiprocessing
+import os
+import platform
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from balatro_fsd._native import NativeHybridVecEnv, estimate_boss_impact_json
+from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG, BalatroHybridEnv
+from balatro_fsd.training.encoder import (
+    GLOBAL_DIM,
+    HYBRID_OBS_DIM,
+    NUM_MACRO_ACTIONS,
+    encode_hybrid_obs_and_mask,
+)
+from balatro_fsd.training.token_encoder import (
+    CAT_FIELDS,
+    CONTEXT_GROUPS,
+    ENTITY_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_MAX_SLOTS,
+    NUM_CAT_FIELDS,
+    OBS_VERSION,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_dims_for_version,
+    normalize_obs_version,
+    reset_truncation_counters,
+    truncation_counters,
+)
+from balatro_fsd.training.token_model import (
+    POINTER_CARD_ENTITY_SLOTS,
+    POINTER_CARD_MAX_STEPS,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    PRIV_DIM,
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+from balatro_fsd.training.shared_ring import (
+    AsyncRingSession,
+    RolloutRingStorage,
+    async_producer_process,
+    build_weight_layout,
+    recv_async_message,
+    write_state_dict_to_shared,
+)
+from balatro_fsd.training.segment_runner import atomic_write_json
+from balatro_fsd.training.token_online import (
+    GROUP_FLAT_DIM,
+    PHASE_NAMES,
+    SOLVER_START,
+    PhaseMetrics,
+    TeacherKlSchedule,
+    TokenRolloutBuffer,
+    actor_hash,
+    capture_rng_state,
+    clipped_value_loss,
+    compute_gae,
+    critic_hash,
+    encode_step,
+    ensure_obs_version_match,
+    entropy_phase_weights,
+    evaluate_buffer,
+    fill_anchor_logits,
+    linear_lr_factor,
+    load_token_checkpoint,
+    load_training_resume_state,
+    macro_teacher_to_pointer_log_probs,
+    masked_distribution,
+    masked_entropy,
+    masked_teacher_kl,
+    masked_type_teacher_kl,
+    milestone_checkpoint_path,
+    model_weight_hashes,
+    native_token_tensors,
+    phase_index_from_global,
+    phase_macro_mean,
+    pointer_entity_log_prob_and_entropy,
+    prune_milestone_checkpoints,
+    restore_rng_state,
+    sample_pointer_policy,
+    sample_subset_selection,
+    save_token_checkpoint,
+    single_token_tensors,
+    subset_entropy,
+    subset_select_log_prob,
+    teacher_logits_and_value,
+    update_running_std,
+    weights_hash,
+)
+
+
+
+from balatro_fsd.training.hardware import (
+    _probe_cuda_microbatch,
+    apply_auto_hw_profile,
+    detect_hardware_profile,
+    finalize_hardware_args,
+    resolve_auto_hw_profile,
+    resolve_runtime_microbatch,
+)
+from balatro_fsd.training.native_collector import (
+    _STAKE_BUCKET_KEYS,
+    NativeTokenRolloutState,
+    _boss_impact_for_snapshot,
+    _bootstrap_value,
+    _empty_stake_bucket_totals,
+    _stake_bucket_totals,
+    _stake_cycle_telemetry,
+    _teacher_step,
+    collect_rollout,
+    collect_rollout_native,
+    finalize_rollout_gae,
+    load_config_file,
+    load_hard_seeds,
+    make_env,
+    make_teacher,
+    native_outcome_seed,
+    parse_stake_mixture,
+    rotate_hard_seeds,
+)
+
+CRITIC_HEAD_PREFIXES: tuple[str, ...] = ("value_head.", "critic_mlp.")
+SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
+
+
+def macro_trunk_hash(model: Any) -> str:
+    """Stable hash of encoder + 36-macro trunk (everything except subset/critic heads)."""
+    return weights_hash(
+        model,
+        exclude_prefixes=SUBSET_HEAD_PREFIXES + CRITIC_HEAD_PREFIXES,
+    )
+
+
+def subset_head_hash(model: Any) -> str:
+    """Stable hash of the play/discard SubsetScorerHead parameters."""
+    return weights_hash(model, include_prefixes=SUBSET_HEAD_PREFIXES)
+
+
+def reset_critic_head(model: Any) -> None:
+    """Reinitialize only the public value head and privileged critic MLP.
+
+    Shared encoder/trunk, 36-macro policy heads, and the play/discard subset scorers
+    are left bit-identical.  The reset starts the critic near a small positive
+    PureWin prior (``value_mean=0.0, value_std=1.0`` -> [0, 1] returns) so the
+    initial value scale cannot shock the actor.
+    """
+    with torch.no_grad():
+        if hasattr(model, "value_head") and isinstance(model.value_head, torch.nn.Linear):
+            nn.init.normal_(model.value_head.weight, mean=0.0, std=0.01)
+            nn.init.constant_(model.value_head.bias, 0.15)
+        critic = getattr(model, "critic_mlp", None)
+        if critic is not None:
+            base = getattr(critic, "base", None)
+            if isinstance(base, torch.nn.Linear):
+                base.weight.copy_(model.value_head.weight)
+                base.bias.copy_(model.value_head.bias)
+            residual = getattr(critic, "residual", None)
+            if residual is not None:
+                for i, layer in enumerate(residual):
+                    if not isinstance(layer, torch.nn.Linear):
+                        continue
+                    if layer.out_features == 1:
+                        nn.init.zeros_(layer.weight)
+                        nn.init.zeros_(layer.bias)
+                    else:
+                        nn.init.kaiming_uniform_(layer.weight, a=math.sqrt(5))
+                        bound = 1.0 / math.sqrt(max(1, layer.in_features))
+                        nn.init.uniform_(layer.bias, -bound, bound)
+
+
+def set_critic_only_trainable(model: Any, critic_only: bool) -> None:
+    for name, p in model.named_parameters():
+        if critic_only:
+            p.requires_grad_(name.startswith(CRITIC_HEAD_PREFIXES))
+        else:
+            p.requires_grad_(True)
+
+
+def set_cycle_trainable(
+    model: Any,
+    *,
+    critic_only: bool,
+    freeze_macro_trunk: bool = False,
+) -> None:
+    """Configure requires_grad for the current PPO cycle.
+
+    With ``freeze_macro_trunk`` the encoder + 36-macro trunk (and aux heads) stay frozen
+    for the entire run.  During critic burn-in only ``value_head.*`` / ``critic_mlp.*``
+    train; afterwards ``play_scorer.*`` / ``disc_scorer.*`` are unfrozen as well.
+    """
+    if not freeze_macro_trunk:
+        set_critic_only_trainable(model, critic_only)
+        return
+    allowed = (
+        CRITIC_HEAD_PREFIXES
+        if critic_only
+        else SUBSET_HEAD_PREFIXES + CRITIC_HEAD_PREFIXES
+    )
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.startswith(allowed))
+
+
+from balatro_fsd.training.policy_math import (
+    POINTER_ENTITY_ACTION_TYPES,
+    _score_and_select_active_subsets,
+    _sparse_subset_log_prob_and_entropy,
+)
+from balatro_fsd.training.rollout_buffer import slice_staged_batch
+from balatro_fsd.training.metrics import ValueBucketMetrics
+from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared
+
+
+def _cpu_active_pointer_indices(
+    actions_np: np.ndarray,
+    card_active_np: np.ndarray | None,
+    entity_slots_np: np.ndarray | None,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute active entity-pointer and card-target row indices on CPU.
+
+    Mirrors `BalatroEntityTokenTransformer._pointer_card_meta_only` exactly.
+    """
+    from balatro_fsd.training.token_model import (
+        POINTER_ACT_PICK_PACK_ITEM,
+        POINTER_ACT_USE_CONSUMABLE,
+        POINTER_NUM_CARD_ENTITIES,
+    )
+
+    ent_mask_np = np.isin(actions_np, POINTER_ENTITY_ACTION_TYPES)
+    ent_idx = np.nonzero(ent_mask_np)[0].astype(np.int64, copy=False)
+    if card_active_np is not None and entity_slots_np is not None:
+        slot = np.asarray(entity_slots_np, dtype=np.int64).reshape(-1)
+        atype = np.asarray(actions_np, dtype=np.int64).reshape(-1)
+        meta = np.full_like(slot, -1)
+        c_mask = (slot >= 27) & (slot <= 30)
+        p_mask = (slot >= 39) & (slot <= 43)
+        meta[c_mask] = slot[c_mask] - 27
+        meta[p_mask] = (slot[p_mask] - 39) + 4
+        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (
+            atype == POINTER_ACT_USE_CONSUMABLE
+        )
+        row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
+        meta_s = np.clip(meta, 0, POINTER_NUM_CARD_ENTITIES - 1)
+        ca = np.asarray(card_active_np)
+        if ca.ndim == 2:
+            active_flag = ca[np.arange(slot.shape[0]), meta_s] != 0
+        else:
+            active_flag = ca.reshape(-1) != 0
+        card_idx = np.nonzero(row_ok & active_flag)[0].astype(np.int64, copy=False)
+    else:
+        card_idx = np.empty(0, dtype=np.int64)
+    return (
+        torch.from_numpy(ent_idx).to(device=device, dtype=torch.long),
+        torch.from_numpy(card_idx).to(device=device, dtype=torch.long),
+    )
+
+
+def ppo_update(
+    *,
+    model: Any,
+    optimizer: torch.optim.Optimizer,
+    buffer: TokenRolloutBuffer,
+    returns: np.ndarray,
+    advantages: np.ndarray,
+    beta: float,
+    args: argparse.Namespace,
+    device: torch.device,
+    non_blocking_staging: bool = False,
+    critic_only: bool = False,
+    amp_bf16: bool = False,
+    staged: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    n = buffer.size
+    minibatch_size = int(args.minibatch_size)
+    microbatch_size = int(getattr(args, "microbatch_size", None) or minibatch_size)
+    if microbatch_size <= 0 or microbatch_size > minibatch_size:
+        raise ValueError(
+            f"microbatch_size must be in 1..minibatch_size, got {microbatch_size} "
+            f"(minibatch_size={minibatch_size})"
+        )
+    # Gradient accumulation is mathematically exact for the separable sample-weighted
+    # KL reduction. The non-separable phase-macro reduction is rejected to avoid silent
+    # drift from the unaccumulated minibatch math.
+    if (
+        microbatch_size != minibatch_size
+        and getattr(args, "phase_kl_mode", "sample") == "macro"
+    ):
+        raise ValueError(
+            "--microbatch-size gradient accumulation requires --phase-kl-mode sample"
+        )
+    returns_t = torch.from_numpy(returns.astype(np.float32)).to(device)
+    adv_t = torch.from_numpy(advantages.astype(np.float32)).to(device)
+    old_log_probs_t = torch.from_numpy(buffer.log_probs[:n].astype(np.float32)).to(device)
+    old_values_t = torch.from_numpy(buffer.values[:n].astype(np.float32)).to(device)
+    teacher_logits_all = (
+        staged["teacher_logits"]
+        if staged is not None and "teacher_logits" in staged
+        else torch.from_numpy(buffer.teacher_logits[:n].astype(np.float32)).to(device)
+    )
+    teacher_type_log_probs_all = (
+        staged["teacher_type_log_probs"]
+        if staged is not None and "teacher_type_log_probs" in staged
+        else (
+            torch.from_numpy(buffer.teacher_type_log_probs[:n].astype(np.float32)).to(device)
+            if bool(getattr(buffer, "pointer_mode", False))
+            else None
+        )
+    )
+    use_priv = bool(getattr(model, "use_privileged_critic", False))
+
+    use_subset = bool(
+        getattr(args, "enable_subset_scorer", False)
+        and getattr(model, "enable_subset_scorer", False)
+    )
+    if use_subset and not getattr(buffer, "enable_subset_scorer", False):
+        raise RuntimeError("subset PPO update requires a subset-enabled rollout buffer")
+    pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
+    if pointer_mode:
+        if not use_subset:
+            raise RuntimeError(
+                "pointer_v1 PPO update requires subset scorer support "
+                "(--enable-subset-scorer)"
+            )
+        if not getattr(buffer, "pointer_mode", False):
+            raise RuntimeError("pointer_v1 PPO update requires a pointer-enabled rollout buffer")
+    freeze_macro_trunk = bool(getattr(args, "freeze_macro_trunk", False))
+    if freeze_macro_trunk and not use_subset:
+        raise RuntimeError(
+            "--freeze-macro-trunk requires --enable-subset-scorer (subset heads are the only actor parameters unfrozen after burn-in)"
+        )
+    policy_losses: list[float] = []
+    value_losses: list[float] = []
+    entropy_losses: list[float] = []
+    macro_entropies: list[float] = []
+    pointer_entropies: list[float] = []
+    card_target_entropies: list[float] = []
+    subset_entropies: list[float] = []
+    teacher_kls_t1: list[float] = []
+    teacher_kls_temp: list[float] = []
+    teacher_kls_macro: list[float] = []
+    approx_kls: list[float] = []
+    clip_fractions: list[float] = []
+    epoch_approx_kls: list[float] = []
+    epochs_run = 0
+    last_grad_norm = 0.0
+
+    for _epoch in range(args.n_epochs):
+        perm = torch.randperm(n, device=device)
+        # Single host transfer per epoch instead of per microbatch.
+        perm_np = perm.detach().cpu().numpy()
+        epoch_stat_rows: list[torch.Tensor] = []
+        epoch_grad_norms: list[torch.Tensor] = []
+        epoch_finite_flags: list[torch.Tensor] = []
+        for start in range(0, n, minibatch_size):
+            end = min(n, start + minibatch_size)
+            mb_idx = perm[start:end]
+            mb_count = int(mb_idx.numel())
+            if mb_count <= 0:
+                continue
+            # Advantage normalization is defined over the full logical minibatch so
+            # splitting it into gradient-accumulation microbatches keeps the same math.
+            adv_mb = adv_t[mb_idx]
+            if mb_count > 1:
+                adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
+
+            optimizer.zero_grad(set_to_none=True)
+            stat_sums: dict[str, torch.Tensor] = {}
+            kl_temp_parts: list[torch.Tensor] = []
+            phase_parts: list[torch.Tensor] = []
+            logp_parts: list[torch.Tensor] = []
+            old_lp_parts: list[torch.Tensor] = []
+            mb_finite = torch.ones((), dtype=torch.bool, device=device)
+            shop_kl_mult = float(getattr(args, "shop_kl_mult", 1.0))
+            phase_kl_mode = getattr(args, "phase_kl_mode", "sample")
+
+            for micro_start in range(0, mb_count, microbatch_size):
+                micro_end = min(mb_count, micro_start + microbatch_size)
+                micro_n = micro_end - micro_start
+                micro_weight = float(micro_n) / float(mb_count)
+                sub_idx = mb_idx[micro_start:micro_end]
+                idx_np = perm_np[start + micro_start : start + micro_end]
+                if staged is not None:
+                    batch = slice_staged_batch(staged, sub_idx)
+                    actions = batch["actions"]
+                    phase_idx_mb = batch["phase_idx"]
+                else:
+                    batch = buffer.batch_tensors(
+                        idx_np,
+                        device=device,
+                        non_blocking=bool(non_blocking_staging),
+                        include_subsets=False,
+                        include_pointer=pointer_mode,
+                        include_privileged=use_priv,
+                    )
+                    actions = torch.from_numpy(buffer.actions[idx_np]).long().to(
+                        device, non_blocking=bool(non_blocking_staging)
+                    )
+                    phase_idx_mb = torch.from_numpy(buffer.phase_idx[idx_np]).long().to(
+                        device
+                    )
+                priv = batch["privileged"] if use_priv else None
+                sub_act = (
+                    buffer.active_subset_batch(
+                        idx_np,
+                        device=device,
+                        non_blocking=bool(non_blocking_staging),
+                    )
+                    if use_subset
+                    else None
+                )
+                # Omit subset tensors from model(...) so SubsetScorerHead runs only on
+                # active Play (3) / Discard (4) rows below.
+                model_forward_kwargs: dict[str, Any] = {}
+                if pointer_mode:
+                    ent_active_idx, card_active_idx = _cpu_active_pointer_indices(
+                        buffer.actions[idx_np],
+                        buffer.card_active[idx_np],
+                        buffer.pointer_entity_slots[idx_np],
+                        device,
+                    )
+                    model_forward_kwargs.update(
+                        {
+                            "entity_mask": batch["entity_mask"],
+                            "chosen_action_type": actions,
+                            "chosen_entity_slot": batch["pointer_entity_slots"],
+                            "target_hand_mask": batch["pointer_card_targets"],
+                            "card_active": batch["card_active"],
+                            "card_min": batch["card_min"],
+                            "card_max": batch["card_max"],
+                            "card_allowed": batch["card_allowed"],
+                            "card_forced": batch["card_forced"],
+                            "sparse_pointer_entity": True,
+                            "pointer_entity_active_idx": ent_active_idx,
+                            "card_active_idx": card_active_idx,
+                        }
+                    )
+                use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
+                if use_amp:
+                    with torch.amp.autocast(
+                        device_type=device.type, dtype=torch.bfloat16
+                    ):
+                        out = model(
+                            batch["global"],
+                            batch["groups"],
+                            batch["cat_ids"],
+                            batch["pad_mask"],
+                            privileged=priv,
+                            **model_forward_kwargs,
+                        )
+                        if use_subset:
+                            assert sub_act is not None
+                            subset_lp, subset_ent = _sparse_subset_log_prob_and_entropy(
+                                model=model,
+                                cls_out=out["features"],
+                                hand_out=out["hand_out"],
+                                hand_pad_mask=out["hand_pad_mask"],
+                                actions=actions,
+                                **sub_act,
+                            )
+                else:
+                    out = model(
+                        batch["global"],
+                        batch["groups"],
+                        batch["cat_ids"],
+                        batch["pad_mask"],
+                        privileged=priv,
+                        **model_forward_kwargs,
+                    )
+                    if use_subset:
+                        assert sub_act is not None
+                        subset_lp, subset_ent = _sparse_subset_log_prob_and_entropy(
+                            model=model,
+                            cls_out=out["features"],
+                            hand_out=out["hand_out"],
+                            hand_pad_mask=out["hand_pad_mask"],
+                            actions=actions,
+                            **sub_act,
+                        )
+                # Keep every downstream loss/KL/advantage computation in fp32.
+                logits = out["policy_logits"].float()
+                if pointer_mode:
+                    mask = batch["action_type_mask"]
+                    log_probs, probs = masked_distribution(logits, mask)
+                    type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    ent_logits_in = out.get("pointer_entity_selected_logits")
+                    if ent_logits_in is None:
+                        ent_logits_in = out["pointer_entity_logits"]
+                    ent_lp, ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
+                        ent_logits_in,
+                        batch["entity_mask"],
+                        actions,
+                        batch["pointer_entity_slots"],
+                    )
+                    card_lp = out.get("card_target_log_prob")
+                    card_ent = out.get("card_target_entropy")
+                    if card_lp is None or card_ent is None:
+                        raise RuntimeError(
+                            "pointer_v1 forward did not return card-target terms"
+                        )
+                    logp_macro = type_logp + ent_lp + card_lp.float()
+                    pointer_ent_rows = ent_ent.float()
+                    card_ent_rows = card_ent.float()
+                else:
+                    mask = batch["action_mask"]
+                    log_probs, probs = masked_distribution(logits, mask)
+                    logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    pointer_ent_rows = logits.new_zeros(logits.shape[0])
+                    card_ent_rows = logits.new_zeros(logits.shape[0])
+                if use_subset:
+                    logp_act = logp_macro + subset_lp
+                    subset_entropy_loss = -subset_ent
+                else:
+                    logp_act = logp_macro
+                    subset_ent = logits.new_zeros(())
+                    subset_entropy_loss = logits.new_zeros(())
+                old_lp = old_log_probs_t[sub_idx]
+                ratio = torch.exp(logp_act - old_lp)
+
+                adv = adv_mb[micro_start:micro_end]
+                policy_loss = -torch.min(
+                    adv * ratio,
+                    adv * torch.clamp(
+                        ratio, 1.0 - args.clip_range, 1.0 + args.clip_range
+                    ),
+                ).mean()
+
+                values = out["value"].float().reshape(-1)
+                value_loss = clipped_value_loss(
+                    values,
+                    old_values_t[sub_idx],
+                    returns_t[sub_idx],
+                    float(getattr(args, "value_clip", 0.0)),
+                )
+
+                type_entropy = -(probs * log_probs).sum(dim=-1)
+                if pointer_mode:
+                    entropy_rows = type_entropy + pointer_ent_rows + card_ent_rows
+                else:
+                    entropy_rows = type_entropy
+                ent_weights = entropy_phase_weights(
+                    batch["global"],
+                    shop_ent_mult=args.shop_ent_mult,
+                    combat_ent_mult=args.combat_ent_mult,
+                )
+                entropy_loss = -(ent_weights * entropy_rows).mean()
+
+                kl_needs_grad = (
+                    (not critic_only)
+                    and (not freeze_macro_trunk)
+                    and (float(beta) != 0.0)
+                )
+                kl_ctx = (
+                    torch.enable_grad() if kl_needs_grad else torch.no_grad()
+                )
+                with kl_ctx:
+                    if pointer_mode:
+                        assert teacher_type_log_probs_all is not None
+                        t_type_log_probs = teacher_type_log_probs_all[sub_idx]
+                        kl_temp_samples = masked_type_teacher_kl(
+                            logits, t_type_log_probs, mask, temperature=args.kl_temp
+                        )
+                        kl_t1_samples = (
+                            kl_temp_samples
+                            if float(args.kl_temp) == 1.0
+                            else masked_type_teacher_kl(
+                                logits, t_type_log_probs, mask, temperature=1.0
+                            )
+                        )
+                    else:
+                        t_logits = teacher_logits_all[sub_idx]
+                        kl_temp_samples = masked_teacher_kl(
+                            logits, t_logits, mask, temperature=args.kl_temp
+                        )
+                        kl_t1_samples = (
+                            kl_temp_samples
+                            if float(args.kl_temp) == 1.0
+                            else masked_teacher_kl(
+                                logits, t_logits, mask, temperature=1.0
+                            )
+                        )
+                kl_temp_macro = phase_macro_mean(kl_temp_samples, phase_idx_mb)
+                if shop_kl_mult != 1.0:
+                    w_shop = batch["global"][:, 3].to(kl_temp_samples.dtype)
+                    kl_samples_weighted = kl_temp_samples * (
+                        1.0 + (shop_kl_mult - 1.0) * w_shop
+                    )
+                    kl_temp_for_loss = (
+                        phase_macro_mean(kl_samples_weighted, phase_idx_mb)
+                        if phase_kl_mode == "macro"
+                        else kl_samples_weighted.mean()
+                    )
+                else:
+                    kl_temp_for_loss = (
+                        kl_temp_macro if phase_kl_mode == "macro" else kl_temp_samples.mean()
+                    )
+                kl_temp = kl_temp_for_loss
+                kl_t1 = kl_t1_samples.mean()
+
+                if critic_only:
+                    # Actor/encoder/subset are frozen during burn-in and only the
+                    # PureWin critic objective contributes to the loss.
+                    loss_raw = float(args.vf_coef) * value_loss
+                elif freeze_macro_trunk:
+                    # Encoder + 36-macro trunk are frozen: drop the macro entropy term
+                    # (and macro KL term) so only subset policy loss, subset entropy,
+                    # and the critic value loss update the trainable heads.
+                    loss_raw = (
+                        policy_loss
+                        + float(args.vf_coef) * value_loss
+                        + float(getattr(args, "subset_ent_coef", 0.002))
+                        * subset_entropy_loss
+                    )
+                else:
+                    loss_raw = (
+                        policy_loss
+                        + float(args.vf_coef) * value_loss
+                        + float(args.ent_coef) * entropy_loss
+                        + float(beta) * kl_temp
+                    )
+                    if use_subset:
+                        loss_raw = loss_raw + float(
+                            getattr(args, "subset_ent_coef", 0.002)
+                        ) * subset_entropy_loss
+                # Track finiteness on device and raise at epoch sync to avoid per-microbatch stalls.
+                mb_finite = mb_finite & torch.isfinite(loss_raw.detach())
+
+                # Scale by microbatch share so the accumulated gradient equals the
+                # mean loss gradient over the full logical minibatch.
+                (loss_raw * micro_weight).backward()
+
+                micro_stats: dict[str, torch.Tensor] = {
+                    "policy": policy_loss.detach(),
+                    "value": value_loss.detach(),
+                    "entropy": entropy_loss.detach(),
+                    "kl_t1": kl_t1.detach(),
+                    "kl_temp": kl_temp_samples.mean().detach(),
+                    "macro_entropy": type_entropy.mean().detach(),
+                }
+                if use_subset:
+                    micro_stats["subset"] = subset_ent.detach()
+                if pointer_mode:
+                    micro_stats["pointer_entropy"] = pointer_ent_rows.mean().detach()
+                    micro_stats["card_target_entropy"] = card_ent_rows.mean().detach()
+                for stat_key, stat_val in micro_stats.items():
+                    scaled = stat_val * micro_weight
+                    stat_sums[stat_key] = (
+                        scaled if stat_key not in stat_sums else stat_sums[stat_key] + scaled
+                    )
+                kl_temp_parts.append(kl_temp_samples.detach())
+                phase_parts.append(phase_idx_mb)
+                logp_parts.append(logp_act.detach())
+                old_lp_parts.append(old_lp.detach())
+
+            grad_norm_t = torch.nn.utils.clip_grad_norm_(
+                model.parameters(), args.max_grad_norm
+            ).detach()
+            optimizer.step()
+
+            kl_temp_all = torch.cat(kl_temp_parts)
+            phase_all = torch.cat(phase_parts)
+            kl_temp_macro_all = phase_macro_mean(kl_temp_all, phase_all)
+            logp_all = torch.cat(logp_parts)
+            old_lp_all = torch.cat(old_lp_parts)
+            with torch.no_grad():
+                log_ratio = logp_all - old_lp_all
+                approx_kl = ((torch.exp(log_ratio) - 1.0) - log_ratio).mean()
+                clip_frac = (torch.abs(torch.exp(log_ratio) - 1.0) > args.clip_range).float().mean()
+            zero_s = torch.zeros((), dtype=torch.float32, device=device)
+            row_t = torch.stack(
+                [
+                    stat_sums.get("policy", zero_s).float(),
+                    stat_sums.get("value", zero_s).float(),
+                    stat_sums.get("entropy", zero_s).float(),
+                    stat_sums.get("macro_entropy", zero_s).float(),
+                    stat_sums.get("pointer_entropy", zero_s).float(),
+                    stat_sums.get("card_target_entropy", zero_s).float(),
+                    stat_sums.get("subset", zero_s).float(),
+                    stat_sums.get("kl_t1", zero_s).float(),
+                    stat_sums.get("kl_temp", zero_s).float(),
+                    kl_temp_macro_all.float(),
+                    approx_kl.float(),
+                    clip_frac.float(),
+                ]
+            )
+            epoch_stat_rows.append(row_t)
+            epoch_grad_norms.append(grad_norm_t.float())
+            epoch_finite_flags.append(mb_finite)
+
+        # Single device->host sync per epoch (instead of ~14 syncs per minibatch).
+        if epoch_stat_rows:
+            stats_np = torch.stack(epoch_stat_rows, dim=0).cpu().numpy()
+            gnorms_np = torch.stack(epoch_grad_norms, dim=0).cpu().numpy()
+            finite_ok = bool(torch.stack(epoch_finite_flags, dim=0).all().item())
+            if not finite_ok:
+                raise RuntimeError("Non-finite PPO loss detected in epoch")
+            last_grad_norm = float(gnorms_np[-1])
+            for r in stats_np:
+                policy_losses.append(float(r[0]))
+                value_losses.append(float(r[1]))
+                entropy_losses.append(float(r[2]))
+                macro_entropies.append(float(r[3]))
+                if pointer_mode:
+                    pointer_entropies.append(float(r[4]))
+                    card_target_entropies.append(float(r[5]))
+                if use_subset:
+                    subset_entropies.append(float(r[6]))
+                teacher_kls_t1.append(float(r[7]))
+                teacher_kls_temp.append(float(r[8]))
+                teacher_kls_macro.append(float(r[9]))
+                approx_kls.append(float(r[10]))
+                clip_fractions.append(float(r[11]))
+            epoch_approx = [float(r[10]) for r in stats_np]
+        else:
+            epoch_approx = []
+
+        epochs_run += 1
+        if epoch_approx:
+            epoch_approx_mean = float(np.mean(epoch_approx))
+            epoch_approx_kls.append(epoch_approx_mean)
+            if args.target_kl is not None and epoch_approx_mean > 1.5 * args.target_kl:
+                break
+
+    def _mean(xs: list[float]) -> float:
+        return round(float(np.mean(xs)), 6) if xs else 0.0
+
+    result = {
+        "epochs_run": epochs_run,
+        "policy_loss": _mean(policy_losses),
+        "value_loss": _mean(value_losses),
+        "entropy_loss": _mean(entropy_losses),
+        "macro_entropy": _mean(macro_entropies),
+        "teacher_kl_t1": _mean(teacher_kls_t1),
+        "teacher_kl_temp": _mean(teacher_kls_temp),
+        "teacher_kl_macro": _mean(teacher_kls_macro),
+        "approx_kl": _mean(approx_kls),
+        "epoch_approx_kl": [round(v, 6) for v in epoch_approx_kls],
+        "clip_fraction": _mean(clip_fractions),
+        "subset_entropy": _mean(subset_entropies),
+        "subset_entropy_loss": round(-_mean(subset_entropies), 6),
+        "grad_norm": round(float(last_grad_norm), 6),
+        "freeze_macro_trunk": freeze_macro_trunk,
+        "macro_entropy_in_loss": not bool(freeze_macro_trunk),
+        "kl_scope": "macro_only",
+    }
+    if pointer_mode:
+        result["type_entropy"] = _mean(macro_entropies)
+        result["pointer_entropy"] = _mean(pointer_entropies)
+        result["card_target_entropy"] = _mean(card_target_entropies)
+    return result
+
+
+def eval_pre_and_staleness(
+    model: Any,
+    buffer: TokenRolloutBuffer,
+    targets_norm: np.ndarray,
+    *,
+    value_std: float,
+    device: torch.device,
+    args: argparse.Namespace,
+    batch_size: int = 4096,
+    eval_temp: float = 1.5,
+    amp_bf16: bool = False,
+    staged: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, float]]:
+    """Fused single-pass FP32 pre-eval (`metrics_pre`) + sparse staleness KL."""
+    n = int(buffer.size)
+    if n <= 0:
+        empty_metrics = PhaseMetrics().metrics(value_std=value_std)
+        empty_metrics["value_buckets"] = ValueBucketMetrics().metrics(
+            value_std=value_std, min_cell_count=50
+        )
+        return empty_metrics, {
+            "staleness_kl": 0.0,
+            "staleness_max_abs_logp_diff": 0.0,
+            "staleness_clip_fraction": 0.0,
+            "staleness_rows": 0,
+        }
+    use_subset = bool(
+        getattr(args, "enable_subset_scorer", False)
+        and getattr(model, "enable_subset_scorer", False)
+    )
+    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    pointer_mode = bool(
+        getattr(buffer, "pointer_mode", False)
+        or getattr(model, "policy_head_mode", "") == "pointer_v1"
+    )
+    metrics = PhaseMetrics()
+    buckets = ValueBucketMetrics()
+    logp_parts: list[torch.Tensor] = []
+    old_parts: list[torch.Tensor] = []
+    was_training = bool(model.training)
+    model.eval()
+    bs = max(1, int(batch_size))
+    try:
+        with torch.no_grad():
+            for start in range(0, n, bs):
+                end = min(n, start + bs)
+                idx = np.arange(start, end, dtype=np.int64)
+                if staged is not None:
+                    sub_t = torch.arange(start, end, dtype=torch.long, device=device)
+                    batch = slice_staged_batch(staged, sub_t)
+                    actions = batch["actions"]
+                else:
+                    batch = buffer.batch_tensors(
+                        idx,
+                        device=device,
+                        include_subsets=False,
+                        include_pointer=pointer_mode,
+                        include_privileged=use_priv,
+                    )
+                    actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
+                priv = batch["privileged"] if use_priv else None
+                model_forward_kwargs: dict[str, Any] = {}
+                if pointer_mode:
+                    ent_active_idx, card_active_idx = _cpu_active_pointer_indices(
+                        buffer.actions[idx],
+                        buffer.card_active[idx],
+                        buffer.pointer_entity_slots[idx],
+                        device,
+                    )
+                    model_forward_kwargs.update(
+                        {
+                            "entity_mask": batch["entity_mask"],
+                            "chosen_action_type": actions,
+                            "chosen_entity_slot": batch["pointer_entity_slots"],
+                            "target_hand_mask": batch["pointer_card_targets"],
+                            "card_active": batch["card_active"],
+                            "card_min": batch["card_min"],
+                            "card_max": batch["card_max"],
+                            "card_allowed": batch["card_allowed"],
+                            "card_forced": batch["card_forced"],
+                            "sparse_pointer_entity": True,
+                            "pointer_entity_active_idx": ent_active_idx,
+                            "card_active_idx": card_active_idx,
+                        }
+                    )
+                sub_act = (
+                    buffer.active_subset_batch(idx, device=device)
+                    if use_subset
+                    else None
+                )
+                use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
+                if use_amp:
+                    with torch.amp.autocast(
+                        device_type=device.type, dtype=torch.bfloat16
+                    ):
+                        out = model(
+                            batch["global"],
+                            batch["groups"],
+                            batch["cat_ids"],
+                            batch["pad_mask"],
+                            privileged=priv,
+                            **model_forward_kwargs,
+                        )
+                        if use_subset:
+                            assert sub_act is not None
+                            subset_lp, _sub_ent = _sparse_subset_log_prob_and_entropy(
+                                model=model,
+                                cls_out=out["features"],
+                                hand_out=out["hand_out"],
+                                hand_pad_mask=out["hand_pad_mask"],
+                                actions=actions,
+                                **sub_act,
+                            )
+                else:
+                    out = model(
+                        batch["global"],
+                        batch["groups"],
+                        batch["cat_ids"],
+                        batch["pad_mask"],
+                        privileged=priv,
+                        **model_forward_kwargs,
+                    )
+                    if use_subset:
+                        assert sub_act is not None
+                        subset_lp, _sub_ent = _sparse_subset_log_prob_and_entropy(
+                            model=model,
+                            cls_out=out["features"],
+                            hand_out=out["hand_out"],
+                            hand_pad_mask=out["hand_pad_mask"],
+                            actions=actions,
+                            **sub_act,
+                        )
+                student_logits = out["policy_logits"]
+                logits_f = student_logits.float()
+                if pointer_mode:
+                    action_mask = batch["action_type_mask"]
+                    log_probs, _probs = masked_distribution(logits_f, action_mask)
+                    type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    ent_logits_in = out.get("pointer_entity_selected_logits")
+                    if ent_logits_in is None:
+                        ent_logits_in = out["pointer_entity_logits"]
+                    ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
+                        ent_logits_in,
+                        batch["entity_mask"],
+                        actions,
+                        batch["pointer_entity_slots"],
+                    )
+                    card_lp = out.get("card_target_log_prob")
+                    if card_lp is None:
+                        raise RuntimeError(
+                            "pointer_v1 forward did not return card-target terms"
+                        )
+                    logp_macro = type_logp + ent_lp + card_lp.float()
+                    teacher_log_probs = (
+                        batch["teacher_type_log_probs"]
+                        if staged is not None and "teacher_type_log_probs" in batch
+                        else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(
+                            device
+                        )
+                    )
+                    kl1 = masked_type_teacher_kl(
+                        student_logits, teacher_log_probs, action_mask, temperature=1.0
+                    )
+                    kl15 = masked_type_teacher_kl(
+                        student_logits,
+                        teacher_log_probs,
+                        action_mask,
+                        temperature=eval_temp,
+                    )
+                    s_ent = masked_entropy(student_logits, action_mask)
+                    t_logp = F.log_softmax(
+                        teacher_log_probs.float().masked_fill(~action_mask, -1e9),
+                        dim=-1,
+                    )
+                    t_ent = -(t_logp.exp() * t_logp).sum(dim=-1)
+                    s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(
+                        dim=-1
+                    )
+                    t_argmax = teacher_log_probs.masked_fill(~action_mask, -1e9).argmax(
+                        dim=-1
+                    )
+                    top1 = (s_argmax == t_argmax).float()
+                else:
+                    action_mask = batch["action_mask"]
+                    log_probs, _probs = masked_distribution(logits_f, action_mask)
+                    logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    teacher_logits = (
+                        batch["teacher_logits"]
+                        if staged is not None and "teacher_logits" in batch
+                        else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
+                    )
+                    kl1 = masked_teacher_kl(
+                        student_logits, teacher_logits, action_mask, temperature=1.0
+                    )
+                    kl15 = masked_teacher_kl(
+                        student_logits,
+                        teacher_logits,
+                        action_mask,
+                        temperature=eval_temp,
+                    )
+                    s_ent = masked_entropy(student_logits, action_mask)
+                    t_ent = masked_entropy(teacher_logits, action_mask)
+                    s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(
+                        dim=-1
+                    )
+                    t_argmax = teacher_logits.masked_fill(~action_mask, -1e9).argmax(
+                        dim=-1
+                    )
+                    top1 = (s_argmax == t_argmax).float()
+                logp_act = logp_macro + subset_lp if use_subset else logp_macro
+                old = torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
+                    device
+                )
+                logp_parts.append(logp_act.detach().float())
+                old_parts.append(old.detach().float())
+
+                values = out["value"].reshape(-1)
+                target_t = torch.from_numpy(
+                    np.asarray(targets_norm[idx], dtype=np.float32)
+                ).to(device)
+                stacked = (
+                    torch.stack(
+                        [
+                            kl1.float(),
+                            kl15.float(),
+                            top1.float(),
+                            s_ent.float(),
+                            t_ent.float(),
+                            values.float(),
+                            target_t.float(),
+                        ],
+                        dim=1,
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
+                metrics.update_batch(
+                    buffer.phase_idx[idx],
+                    kl1=stacked[:, 0],
+                    kl15=stacked[:, 1],
+                    top1=stacked[:, 2],
+                    teacher_ent=stacked[:, 4],
+                    student_ent=stacked[:, 3],
+                    target_value=stacked[:, 6],
+                    pred_value=stacked[:, 5],
+                    actions=buffer.actions[idx],
+                )
+                buckets.update_batch(
+                    buffer.ante[idx],
+                    buffer.dollars[idx],
+                    target_value=stacked[:, 6],
+                    pred_value=stacked[:, 5],
+                )
+    finally:
+        if was_training:
+            model.train()
+    logp_all = torch.cat(logp_parts)
+    old_all = torch.cat(old_parts)
+    log_ratio = logp_all - old_all
+    clip_range = float(getattr(args, "clip_range", 0.2))
+    staleness_stacked = torch.stack(
+        [
+            ((torch.exp(log_ratio) - 1.0) - log_ratio).mean().float(),
+            log_ratio.abs().max().float(),
+            (torch.abs(torch.exp(log_ratio) - 1.0) > clip_range).float().mean(),
+        ]
+    ).cpu()
+    result = metrics.metrics(value_std=value_std)
+    result["value_buckets"] = buckets.metrics(value_std=value_std, min_cell_count=50)
+    staleness = {
+        "staleness_kl": float(staleness_stacked[0].item()),
+        "staleness_max_abs_logp_diff": float(staleness_stacked[1].item()),
+        "staleness_clip_fraction": float(staleness_stacked[2].item()),
+        "staleness_rows": int(n),
+    }
+    return result, staleness
+
+
+def compute_policy_staleness_kl(
+    model: Any,
+    buffer: TokenRolloutBuffer,
+    *,
+    device: torch.device,
+    args: argparse.Namespace,
+    batch_size: int = 4096,
+    amp_bf16: bool = False,
+) -> dict[str, float]:
+    """Measure KL(current theta_t || behavior theta_{t-1}) before epoch 1.
+
+    ``buffer.log_probs`` is the producer-recorded behavior log-probability and is never
+    recomputed.  Only the current policy logprob is evaluated here (no_grad).
+    """
+    n = int(buffer.size)
+    if n <= 0:
+        return {
+            "staleness_kl": 0.0,
+            "staleness_max_abs_logp_diff": 0.0,
+            "staleness_clip_fraction": 0.0,
+            "staleness_rows": 0,
+        }
+    use_subset = bool(
+        getattr(args, "enable_subset_scorer", False)
+        and getattr(model, "enable_subset_scorer", False)
+    )
+    pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
+    was_training = bool(model.training)
+    model.eval()
+    logp_parts: list[torch.Tensor] = []
+    old_parts: list[torch.Tensor] = []
+    bs = max(1, int(batch_size))
+    try:
+        with torch.no_grad():
+            for start in range(0, n, bs):
+                end = min(n, start + bs)
+                idx = np.arange(start, end, dtype=np.int64)
+                batch = buffer.batch_tensors(idx, device=device)
+                priv = (
+                    batch["privileged"]
+                    if getattr(model, "use_privileged_critic", False)
+                    else None
+                )
+                subset_model_kwargs: dict[str, Any] = {}
+                if use_subset:
+                    subset_model_kwargs = {
+                        "play_masks": batch["subset_masks"],
+                        "play_feats": batch["subset_feats"],
+                        "play_counts": batch["subset_counts"],
+                        "disc_masks": batch["subset_masks"],
+                        "disc_feats": batch["subset_feats"],
+                        "disc_counts": batch["subset_counts"],
+                    }
+                actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
+                model_forward_kwargs: dict[str, Any] = dict(subset_model_kwargs)
+                if pointer_mode:
+                    model_forward_kwargs.update(
+                        {
+                            "entity_mask": batch["entity_mask"],
+                            "chosen_action_type": actions,
+                            "chosen_entity_slot": batch["pointer_entity_slots"],
+                            "target_hand_mask": batch["pointer_card_targets"],
+                            "card_active": batch["card_active"],
+                            "card_min": batch["card_min"],
+                            "card_max": batch["card_max"],
+                            "card_allowed": batch["card_allowed"],
+                            "card_forced": batch["card_forced"],
+                        }
+                    )
+                use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
+                if use_amp:
+                    with torch.amp.autocast(
+                        device_type=device.type, dtype=torch.bfloat16
+                    ):
+                        out = model(
+                            batch["global"],
+                            batch["groups"],
+                            batch["cat_ids"],
+                            batch["pad_mask"],
+                            privileged=priv,
+                            **model_forward_kwargs,
+                        )
+                else:
+                    out = model(
+                        batch["global"],
+                        batch["groups"],
+                        batch["cat_ids"],
+                        batch["pad_mask"],
+                        privileged=priv,
+                        **model_forward_kwargs,
+                    )
+                logits = out["policy_logits"].float()
+                if pointer_mode:
+                    log_probs, _probs = masked_distribution(
+                        logits, batch["action_type_mask"]
+                    )
+                    type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    ent_lp, _ent_ent, _use_ent = pointer_entity_log_prob_and_entropy(
+                        out["pointer_entity_logits"],
+                        batch["entity_mask"],
+                        actions,
+                        batch["pointer_entity_slots"],
+                    )
+                    card_lp = out.get("card_target_log_prob")
+                    if card_lp is None:
+                        raise RuntimeError(
+                            "pointer_v1 forward did not return card-target terms"
+                        )
+                    logp_macro = type_logp + ent_lp + card_lp.float()
+                else:
+                    log_probs, _probs = masked_distribution(
+                        logits, batch["action_mask"]
+                    )
+                    logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
+                if use_subset:
+                    subset_lp = subset_select_log_prob(
+                        out["play_subset_logits"].float(),
+                        out["disc_subset_logits"].float(),
+                        actions,
+                        batch["subset_chosen"],
+                        batch["subset_counts"],
+                        batch["subset_counts"],
+                    )
+                    logp_act = logp_macro + subset_lp
+                else:
+                    logp_act = logp_macro
+                old = torch.from_numpy(
+                    buffer.log_probs[idx].astype(np.float32)
+                ).to(device)
+                logp_parts.append(logp_act.detach().float().cpu())
+                old_parts.append(old.detach().float().cpu())
+    finally:
+        if was_training:
+            model.train()
+    logp_all = torch.cat(logp_parts)
+    old_all = torch.cat(old_parts)
+    log_ratio = logp_all - old_all
+    approx_kl = ((torch.exp(log_ratio) - 1.0) - log_ratio).mean()
+    clip_range = float(getattr(args, "clip_range", 0.2))
+    clip_frac = (
+        torch.abs(torch.exp(log_ratio) - 1.0) > clip_range
+    ).float().mean()
+    return {
+        "staleness_kl": float(approx_kl.item()),
+        "staleness_max_abs_logp_diff": float(log_ratio.abs().max().item()),
+        "staleness_clip_fraction": float(clip_frac.item()),
+        "staleness_rows": int(n),
+    }
+
+
+def run_dryrun(
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+    reward_cfg: dict[str, float],
+) -> None:
+    requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
+    if requested_head_mode == "pointer_v1":
+        raise RuntimeError(
+            "dryrun stage uses the legacy 36-macro env step; pointer_v1 evaluation "
+            "must use eval_token_transformer.py or the native ppo/critic stages"
+        )
+    model, _cfg, stats, value_mean, value_std, _online_state = load_token_checkpoint(
+        args.checkpoint,
+        device=device,
+        dropout=0.0,
+        policy_head_mode=requested_head_mode,
+    )
+    requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
+    ensure_obs_version_match(_cfg, requested_version, source=str(args.checkpoint))
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    teacher_policy = make_teacher(args, torch.device(args.teacher_device))
+    teacher_device = torch.device(args.teacher_device)
+
+    before_hash = weights_hash(model)
+    reset_truncation_counters()
+    env = make_env(args, reward_cfg)
+    metrics = PhaseMetrics()
+    outcomes: list[dict[str, Any]] = []
+    latencies_ms: list[float] = []
+    wins = 0
+    ante_sum = 0.0
+    steps_total = 0
+    refused_total = 0
+    truncated_total = 0
+    phase_names_counter: collections.Counter[str] = collections.Counter()
+    t0 = time.monotonic()
+
+    try:
+        for g in range(args.games):
+            seed = args.seed_start + g
+            env.reset(seed=seed)
+            done = False
+            steps = 0
+            while not done:
+                state = env._state
+                snap = state["snapshot"]
+                obs_vec, amask = encode_hybrid_obs_and_mask(
+                    snap, state["mask"], state.get("combat")
+                )
+                obs_arr = np.asarray(obs_vec, dtype=np.float32)
+                tokens, mask_arr = encode_step(
+                    snap,
+                    obs_vec,
+                    amask,
+                    state.get("combat"),
+                    _boss_impact_for_snapshot(snap),
+                    obs_version=requested_version,
+                )
+                phase_idx = phase_index_from_global(tokens["global"])
+                phase_names_counter[str(snap.get("phase"))] += 1
+
+                g_t, groups_t, cats_t, pad_t = single_token_tensors(tokens, device)
+                mask_t = torch.from_numpy(mask_arr).unsqueeze(0).to(device)
+
+                t_dec = time.perf_counter()
+                with torch.no_grad():
+                    out = model(g_t, groups_t, cats_t, pad_t)
+                    s_logits = out["policy_logits"]
+                    s_masked = s_logits.masked_fill(~mask_t, -1e9)
+                    action = int(s_masked.argmax(dim=-1).item())
+                    s_value_norm = float(out["value"].reshape(-1)[0].item())
+                latencies_ms.append((time.perf_counter() - t_dec) * 1000.0)
+
+                t_logits_np, t_value_raw = _teacher_step(teacher_policy, obs_arr, teacher_device)
+                t_value_norm = (t_value_raw - value_mean) / value_std
+                t_logits = torch.from_numpy(t_logits_np).unsqueeze(0).to(device)
+                t_masked = t_logits.masked_fill(~mask_t, -1e9)
+                kl1 = masked_teacher_kl(s_logits, t_logits, mask_t, temperature=1.0)
+                kl15 = masked_teacher_kl(s_logits, t_logits, mask_t, temperature=1.5)
+                top1 = (s_masked.argmax(dim=-1) == t_masked.argmax(dim=-1)).float()
+                metrics.update(
+                    phase_idx,
+                    kl1=float(kl1.item()),
+                    kl15=float(kl15.item()),
+                    top1=float(top1.item()),
+                    teacher_ent=float(masked_entropy(t_logits, mask_t).item()),
+                    student_ent=float(masked_entropy(s_logits, mask_t).item()),
+                    target_value=t_value_norm,
+                    pred_value=s_value_norm,
+                    action=action,
+                )
+
+                _, _, terminated, truncated, info = env.step(action)
+                steps += 1
+                refused_total += 1 if info.get("refused") else 0
+                truncated_total += 1 if truncated else 0
+                done = bool(terminated or truncated)
+
+            final_snap = env._state.get("snapshot") or {}
+            ante = int(env._state.get("ante", final_snap.get("ante", 1)))
+            won = bool(env._state.get("won", final_snap.get("won", False)))
+            ante_sum += ante
+            wins += 1 if won else 0
+            steps_total += steps
+            outcomes.append(
+                {
+                    "seed": f"{args.seed_prefix}{seed}",
+                    "won": won,
+                    "ante": ante,
+                    "steps": steps,
+                }
+            )
+            if (g + 1) % 10 == 0 or (g + 1) == args.games:
+                print(
+                    f"[dryrun] {args.seed_start}+{g + 1}/{args.games} wins={wins} "
+                    f"ante_avg={ante_sum / (g + 1):.3f} elapsed={time.monotonic() - t0:.1f}s",
+                    flush=True,
+                )
+    finally:
+        env.close()
+
+    after_hash = weights_hash(model)
+    lat = np.asarray(latencies_ms, dtype=np.float64) if latencies_ms else np.zeros(1)
+    metric_report = metrics.metrics(value_std=value_std)
+    summary = {
+        "stage": "dryrun",
+        "checkpoint": str(args.checkpoint),
+        "teacher": str(args.teacher),
+        "infer_bin": str(args.infer_bin),
+        "seed_prefix": args.seed_prefix,
+        "seed_start": args.seed_start,
+        "games": args.games,
+        "stake": args.stake,
+        "max_steps": args.max_steps,
+        "value_mean": value_mean,
+        "value_std": value_std,
+        "wins": wins,
+        "win_rate_pct": round(100.0 * wins / max(1, args.games), 2),
+        "mean_ante": round(ante_sum / max(1, args.games), 3),
+        "mean_steps": round(steps_total / max(1, args.games), 2),
+        "refused_actions": refused_total,
+        "truncated_games": truncated_total,
+        "phase_names_counter": dict(phase_names_counter),
+        "metrics": metric_report,
+        "phase_stats_raw": metrics.to_state(),
+        "latency_p50_ms": round(float(np.percentile(lat, 50)), 4),
+        "latency_p95_ms": round(float(np.percentile(lat, 95)), 4),
+        "weights_hash_before": before_hash,
+        "weights_hash_after": after_hash,
+        "weights_unchanged": before_hash == after_hash,
+        "truncation": truncation_counters(),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "outcomes": outcomes,
+    }
+    summary_path = args.summary_out or args.out.with_suffix(".summary.json")
+    atomic_write_json(summary_path, summary)
+    print(
+        json.dumps(
+            {
+                k: v
+                for k, v in summary.items()
+                if k not in ("outcomes", "phase_stats_raw", "metrics")
+            },
+            indent=2,
+        ),
+        flush=True,
+    )
+    print(json.dumps(metric_report, indent=2), flush=True)
+
+
+def _checkpoint_stats_scale_bits(stats: dict[str, Any]) -> tuple[str, str]:
+    """Return IEEE-754 hex bits of the distilled value scale metadata."""
+    distill = dict(stats.get("distill") or {})
+    value_mean = float(distill.get("value_mean", stats.get("value_mean", 0.0)))
+    value_std = float(distill.get("value_std", stats.get("value_std", 1.0)))
+    return value_mean.hex(), value_std.hex()
+
+
+def _save_cycle_checkpoint(
+    args: argparse.Namespace,
+    model: Any,
+    cfg: dict[str, Any],
+    stats: dict[str, Any],
+    online_state: dict[str, Any],
+    *,
+    optimizer: torch.optim.Optimizer,
+    cycle: int,
+    global_cycle: int,
+    obs_version: str,
+    milestone_state: dict[str, Any],
+) -> Path | None:
+    """Atomic latest checkpoint + optional time/cycle milestone save/prune."""
+    save_kwargs = {
+        "optimizer_state_dict": optimizer.state_dict(),
+        "rng_state": capture_rng_state(),
+        "cycle": int(cycle),
+        "global_cycle": int(global_cycle),
+        "obs_version": obs_version,
+    }
+    save_token_checkpoint(
+        args.out,
+        model,
+        cfg,
+        stats,
+        online_state,
+        **save_kwargs,
+    )
+    keep = int(getattr(args, "milestone_keep", 3) or 0)
+    if keep <= 0:
+        return None
+    interval_sec = float(getattr(args, "milestone_interval_sec", 1800) or 0)
+    interval_cycles = int(getattr(args, "milestone_interval_cycles", 120) or 0)
+    now = time.monotonic()
+    due = (
+        interval_cycles > 0
+        and int(global_cycle) - int(milestone_state.get("last_cycle", 0)) >= interval_cycles
+    ) or (
+        interval_sec > 0
+        and now - float(milestone_state.get("last_time", now)) >= interval_sec
+    )
+    if not due:
+        return None
+    mpath = milestone_checkpoint_path(args.out, int(global_cycle))
+    save_token_checkpoint(
+        mpath,
+        model,
+        cfg,
+        stats,
+        online_state,
+        **save_kwargs,
+    )
+    kept = prune_milestone_checkpoints(args.out, keep)
+    milestone_state["last_time"] = now
+    milestone_state["last_cycle"] = int(global_cycle)
+    milestone_state["last_path"] = str(mpath)
+    print(
+        f"[milestone] saved {mpath.name} global_cycle={global_cycle} kept={len(kept)}/{keep}",
+        flush=True,
+    )
+    return mpath
+
+
+def run_critic(
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+    reward_cfg: dict[str, float],
+    ppo_cfg: dict[str, Any],
+) -> None:
+    want_priv = True if bool(getattr(args, "use_privileged_critic", False)) else None
+    requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
+    if requested_head_mode not in ("phase_multi", "pointer_v1"):
+        raise ValueError(
+            f"Unsupported --policy-head-mode {requested_head_mode!r}; "
+            "expected 'phase_multi' or 'pointer_v1'"
+        )
+    if requested_head_mode == "pointer_v1" and not bool(
+        getattr(args, "enable_subset_scorer", False)
+    ):
+        args.enable_subset_scorer = True
+    requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
+    allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
+    model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
+        args.checkpoint,
+        device=device,
+        dropout=0.0,
+        use_privileged_critic=want_priv,
+        enable_subset_scorer=(
+            True
+            if bool(getattr(args, "enable_subset_scorer", False))
+            or requested_head_mode == "pointer_v1"
+            else None
+        ),
+        policy_head_mode=requested_head_mode,
+        allow_v8_to_v9_warmstart=allow_v8_to_v9,
+        target_obs_version=requested_version,
+    )
+    pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
+    if pointer_mode != bool(requested_head_mode == "pointer_v1"):
+        raise RuntimeError(
+            f"policy_head_mode mismatch: model is {getattr(model, 'policy_head_mode', None)!r} "
+            f"but requested {requested_head_mode!r}"
+        )
+    if pointer_mode:
+        cfg["policy_head_mode"] = "pointer_v1"
+        cfg["enable_subset_scorer"] = True
+    ensure_obs_version_match(
+        cfg,
+        requested_version,
+        source=str(args.checkpoint),
+        allow_v8_to_v9_warmstart=allow_v8_to_v9,
+    )
+    cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
+    cfg["back"] = getattr(args, "back", None)
+    value_scale_before = (float(value_mean), float(value_std))
+    if getattr(args, "value_mean_override", None) is not None:
+        value_mean = float(args.value_mean_override)
+    if getattr(args, "value_std_override", None) is not None:
+        value_std = float(args.value_std_override)
+        if not math.isfinite(value_std) or abs(value_std) < 1e-6:
+            raise ValueError(f"invalid --value-std-override: {value_std}")
+    if model.use_privileged_critic:
+        cfg["use_privileged_critic"] = True
+        cfg["priv_dim"] = int(model.priv_dim)
+        cfg["critic_hidden_dim"] = int(model.critic_hidden_dim)
+    stats_snapshot = json.dumps(stats, sort_keys=True)
+    scale_before = _checkpoint_stats_scale_bits(stats)
+    teacher_device = torch.device(args.teacher_device)
+    kl_anchor_checkpoint = getattr(args, "kl_anchor_checkpoint", None)
+    if kl_anchor_checkpoint is not None:
+        anchor_model, _a_cfg, _a_stats, _am, _av, _ast = load_token_checkpoint(
+            Path(kl_anchor_checkpoint), device=device, dropout=0.0
+        )
+        ensure_obs_version_match(
+            _a_cfg, requested_version, source=str(kl_anchor_checkpoint)
+        )
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
+    else:
+        # Critic warm-up freezes the policy, so the current policy is an exact self-anchor.
+        # No obs_v4 MLP teacher dependency is needed.
+        anchor_model = model
+    teacher_policy = None
+    hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
+    stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
+
+    for name, p in model.named_parameters():
+        p.requires_grad_(name.startswith(("value_head.", "critic_mlp.")))
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    optimizer = torch.optim.AdamW(trainable, lr=float(args.critic_lr), weight_decay=0.0)
+    resume_cycle_base = 0
+    if bool(getattr(args, "resume_partial", False)) and Path(args.checkpoint).exists():
+        resume_meta = load_training_resume_state(args.checkpoint)
+        if resume_meta.get("optimizer_state_dict") is not None:
+            optimizer.load_state_dict(resume_meta["optimizer_state_dict"])
+            print("[resume-partial] restored optimizer_state_dict (critic)", flush=True)
+        if restore_rng_state(resume_meta.get("rng_state")):
+            print("[resume-partial] restored rng_state (critic)", flush=True)
+        if resume_meta.get("cycle") is not None:
+            resume_cycle_base = max(0, int(resume_meta["cycle"]))
+        if "critic_cycle" not in online_state and resume_meta.get("global_cycle") is not None:
+            online_state["critic_cycle"] = int(resume_meta["global_cycle"])
+        if "ppo_cycle" not in online_state and resume_meta.get("global_cycle") is not None:
+            online_state["ppo_cycle"] = int(resume_meta["global_cycle"])
+    effective_cycles = max(
+        0,
+        int(args.cycles) - resume_cycle_base
+        if bool(getattr(args, "resume_partial", False))
+        else int(args.cycles),
+    )
+    if resume_cycle_base > 0 and effective_cycles != int(args.cycles):
+        print(
+            f"[resume-partial] critic cycle={resume_cycle_base}/{args.cycles}; "
+            f"running remaining {effective_cycles} cycles",
+            flush=True,
+        )
+
+    critic_cycle = int(online_state.get("critic_cycle", 0))
+    ppo_cycle = int(online_state.get("ppo_cycle", 0))
+    next_seed = int(
+        args.seed_start if args.reset_seed else online_state.get("next_seed", args.seed_start)
+    )
+    hashes_prev = model_weight_hashes(model)
+    actor_before_all = hashes_prev["actor"]
+    records: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+    milestone_state: dict[str, Any] = {
+        "last_time": time.monotonic(),
+        "last_cycle": int(ppo_cycle),
+    }
+    env_prefix = f"{args.seed_prefix}C{critic_cycle}_"
+    run_hard_seeds = (
+        rotate_hard_seeds(hard_seeds, critic_cycle, int(args.n_envs)) if hard_seeds else None
+    )
+    rollout_state = NativeTokenRolloutState(
+        n_envs=int(args.n_envs),
+        n_threads=int(args.n_threads),
+        stake=int(args.stake),
+        seed_prefix=env_prefix,
+        max_steps=int(args.max_steps),
+        reward_mode=str(args.reward_mode),
+        reward_cfg=reward_cfg,
+        hard_seeds=run_hard_seeds,
+        stop_on_win=bool(args.stop_on_win),
+        stake_mixture=stake_mixture,
+        enable_subset_scorer=bool(
+            getattr(args, "enable_subset_scorer", False) or pointer_mode
+        ),
+        pointer_mode=bool(pointer_mode),
+        optimize_order=bool(getattr(args, "optimize_order", False)),
+        obs_version=requested_version,
+        deck=str(getattr(args, "deck", "b_red") or "b_red"),
+        back=getattr(args, "back", None),
+    )
+
+    for local_cycle in range(effective_cycles):
+        cycle_global = critic_cycle + local_cycle
+        generator = torch.Generator().manual_seed(int(args.seed) + cycle_global)
+        buffer, advantages, returns, rollout_info = collect_rollout_native(
+            model=model,
+            teacher_policy=teacher_policy,
+            device=device,
+            teacher_device=teacher_device,
+            n_envs=int(args.n_envs),
+            n_threads=int(args.n_threads),
+            rollout_steps=args.rollout_steps,
+            cycle_prefix=env_prefix,
+            stake=int(args.stake),
+            max_steps=int(args.max_steps),
+            reward_mode=str(args.reward_mode),
+            reward_cfg=reward_cfg,
+            action_mode=args.critic_action_mode,
+            generator=generator,
+            value_std=value_std,
+            obs_version=requested_version,
+            gamma=float(args.gamma),
+            gae_lambda=float(args.gae_lambda),
+            hard_seeds=run_hard_seeds,
+            state=rollout_state,
+            stop_on_win=bool(args.stop_on_win),
+            stake_mixture=stake_mixture,
+            enable_subset_scorer=bool(
+                getattr(args, "enable_subset_scorer", False) or pointer_mode
+            ),
+            pointer_mode=bool(pointer_mode),
+            optimize_order=bool(getattr(args, "optimize_order", False)),
+        )
+        next_seed += 1
+        fill_anchor_logits(
+            anchor_model,
+            buffer,
+            device=device,
+            batch_size=int(args.eval_batch_size),
+        )
+        actor_before = hashes_prev["actor"]
+        critic_before = hashes_prev["critic"]
+        metrics_pre = evaluate_buffer(
+            model,
+            buffer,
+            returns,
+            value_std=value_std,
+            device=device,
+            batch_size=args.eval_batch_size,
+        )
+
+        model.eval()
+        losses: list[float] = []
+        n = buffer.size
+        for _epoch in range(args.critic_epochs):
+            perm = torch.randperm(n, device=device)
+            for start in range(0, n, args.minibatch_size):
+                mb_idx = perm[start : start + args.minibatch_size]
+                idx_np = mb_idx.detach().cpu().numpy()
+                batch = buffer.batch_tensors(idx_np, device=device)
+                priv = (
+                    batch["privileged"]
+                    if getattr(model, "use_privileged_critic", False)
+                    else None
+                )
+                out = model(
+                    batch["global"],
+                    batch["groups"],
+                    batch["cat_ids"],
+                    batch["pad_mask"],
+                    privileged=priv,
+                )
+                values = out["value"].reshape(-1)
+                target = torch.from_numpy(returns[idx_np].astype(np.float32)).to(device)
+                loss = F.mse_loss(values, target)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"Non-finite critic loss: {float(loss.item())}")
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(trainable, args.max_grad_norm)
+                optimizer.step()
+                losses.append(float(loss.item()))
+
+        metrics_post = evaluate_buffer(
+            model,
+            buffer,
+            returns,
+            value_std=value_std,
+            device=device,
+            batch_size=args.eval_batch_size,
+        )
+        hashes_after = model_weight_hashes(model)
+        actor_after = hashes_after["actor"]
+        critic_after = hashes_after["critic"]
+        if actor_after != actor_before:
+            raise RuntimeError("Critic warm-up modified trunk/policy weights")
+        record = {
+            "stage": "critic",
+            "cycle": cycle_global + 1,
+            "beta": 0.0,
+            "rollout": rollout_info,
+            "critic_loss": round(float(np.mean(losses)), 6) if losses else 0.0,
+            "metrics_pre": metrics_pre,
+            "metrics_post": metrics_post,
+            "cell_weighted_ev_pre": metrics_pre["value_buckets"]["cell_weighted_ev"],
+            "cell_weighted_ev_post": metrics_post["value_buckets"]["cell_weighted_ev"],
+            "actor_hash_unchanged": actor_before == actor_after,
+            "critic_hash_before": critic_before,
+            "critic_hash_after": critic_after,
+            "stop_on_win": bool(args.stop_on_win),
+            "elapsed_s": round(time.monotonic() - t0, 2),
+        }
+        records.append(record)
+        print(
+            f"[critic] cycle={cycle_global + 1} episodes={rollout_info['episodes_completed']} "
+            f"pre_ev={metrics_pre['overall']['value_ev']:.4f} "
+            f"post_ev={metrics_post['overall']['value_ev']:.4f} "
+            f"pre_mse={metrics_pre['overall']['value_mse_norm']:.4f} "
+            f"post_mse={metrics_post['overall']['value_mse_norm']:.4f} "
+            f"loss={record['critic_loss']:.4f}",
+            flush=True,
+        )
+        print(
+            "  phase post EV/MSE: "
+            + " ".join(
+                f"{name}={m['value_ev']:.3f}/{m['value_mse_norm']:.4f}"
+                for name, m in metrics_post["per_phase"].items()
+            ),
+            flush=True,
+        )
+        print(
+            "  cell weighted EV pre/post: "
+            f"{metrics_pre['value_buckets']['cell_weighted_ev']['ev']:.4f}"
+            f"/{metrics_post['value_buckets']['cell_weighted_ev']['ev']:.4f}"
+            "  ante pre->post: "
+            + " ".join(
+                f"{k}={metrics_pre['value_buckets']['by_ante'].get(k, {}).get('value_ev', float('nan')):.3f}"
+                f"->{m['value_ev']:.3f}"
+                for k, m in metrics_post["value_buckets"]["by_ante"].items()
+            ),
+            flush=True,
+        )
+
+        online_state = {
+            "stage": "critic",
+            "critic_cycle": cycle_global + 1,
+            "ppo_cycle": ppo_cycle,
+            "next_seed": next_seed,
+            "actor_hash": actor_after,
+            "critic_hash": critic_after,
+            "last_metrics": {
+                "value_ev": metrics_post["overall"]["value_ev"],
+                "value_mse_norm": metrics_post["overall"]["value_mse_norm"],
+                "cell_weighted_ev": metrics_post["value_buckets"]["cell_weighted_ev"]["ev"],
+            },
+        }
+        if warm_start_meta:
+            online_state["warm_start"] = warm_start_meta
+        _save_cycle_checkpoint(
+            args,
+            model,
+            cfg,
+            stats,
+            online_state,
+            optimizer=optimizer,
+            cycle=resume_cycle_base + local_cycle + 1,
+            global_cycle=cycle_global + 1,
+            obs_version=requested_version,
+            milestone_state=milestone_state,
+        )
+        hashes_prev = hashes_after
+
+    actor_after_all = hashes_prev["actor"]
+    if actor_after_all != actor_before_all:
+        raise RuntimeError("Critic warm-up modified trunk/policy weights (final check)")
+    if json.dumps(stats, sort_keys=True) != stats_snapshot:
+        raise RuntimeError("Critic warm-up modified in-memory stats metadata")
+    saved = torch.load(args.out, map_location="cpu", weights_only=True)
+    saved_stats = dict(saved.get("stats") or {})
+    if json.dumps(saved_stats, sort_keys=True) != stats_snapshot:
+        raise RuntimeError("Critic warm-up modified checkpoint stats metadata")
+    scale_after = _checkpoint_stats_scale_bits(saved_stats)
+    if scale_after != scale_before:
+        raise RuntimeError(
+            "Critic warm-up modified value_mean/value_std bits: "
+            f"{scale_before} -> {scale_after}"
+        )
+    summary = {
+        "stage": "critic",
+        "checkpoint_in": str(args.checkpoint),
+        "checkpoint_out": str(args.out),
+        "rollout_steps": args.rollout_steps,
+        "obs_version": requested_version,
+        "warm_start": warm_start_meta,
+        "stop_on_win": bool(args.stop_on_win),
+        "policy_head_mode": requested_head_mode,
+        "cycles": records,
+        "actor_hash_before": actor_before_all,
+        "actor_hash_after": actor_after_all,
+        "actor_unchanged": actor_before_all == actor_after_all,
+        "value_mean": value_mean,
+        "value_std": value_std,
+        "stats_scale_bit_identical": True,
+        "value_mean_bits_before": scale_before[0],
+        "value_mean_bits_after": scale_after[0],
+        "value_std_bits_before": scale_before[1],
+        "value_std_bits_after": scale_after[1],
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+    summary_path = args.summary_out or args.out.with_suffix(".summary.json")
+    atomic_write_json(summary_path, summary)
+
+
+def fresh_token_config(
+    *,
+    num_layers: int = 4,
+    d_model: int = 256,
+    nhead: int = 4,
+    dim_feedforward: int = 1024,
+    enable_subset_scorer: bool = False,
+    use_privileged_critic: bool = False,
+    obs_version: str = "v7",
+    policy_head_mode: str = "phase_multi",
+    play_score_prior_init: float = 0.0,
+) -> dict[str, Any]:
+    """Canonical fresh-init config for the current entity-token layout."""
+    version = normalize_obs_version(obs_version)
+    is_v9 = version == OBS_VERSION_V9
+    is_v8 = version == OBS_VERSION_V8 or is_v9
+    saved_version = (
+        OBS_VERSION_V9
+        if is_v9
+        else (OBS_VERSION_V8 if is_v8 else OBS_VERSION)
+    )
+    group_dims = GROUP_DIMS_V8 if is_v8 else GROUP_DIMS
+    if is_v9:
+        global_dim = GLOBAL_TOKEN_DIM_V9
+    elif is_v8:
+        global_dim = GLOBAL_TOKEN_DIM_V8
+    else:
+        global_dim = GLOBAL_TOKEN_DIM
+    return {
+        "d_model": int(d_model),
+        "nhead": int(nhead),
+        "num_layers": int(num_layers),
+        "dim_feedforward": int(dim_feedforward),
+        "dropout": 0.0,
+        "num_actions": NUM_MACRO_ACTIONS,
+        "use_bf16_autocast": True,
+        "use_pos_embedding": True,
+        "use_catalog_embeddings": True,
+        "policy_head_mode": str(policy_head_mode),
+        "detach_value_trunk": False,
+        "obs_version": saved_version,
+        "context_key_visible": bool(is_v8),
+        "token_seq_len": TOKEN_SEQ_LEN,
+        "group_dims": dict(group_dims),
+        "group_max_slots": dict(GROUP_MAX_SLOTS),
+        "cat_fields": list(CAT_FIELDS),
+        "token_groups": list(TOKEN_GROUPS),
+        "context_groups": list(CONTEXT_GROUPS),
+        "global_token_dim": global_dim,
+        "use_privileged_critic": bool(use_privileged_critic),
+        "priv_dim": PRIV_DIM,
+        "critic_hidden_dim": 256,
+        "enable_subset_scorer": bool(enable_subset_scorer),
+        "play_score_prior_init": float(play_score_prior_init),
+    }
+
+
+def init_fresh_token_model(
+    *,
+    device: torch.device,
+    enable_subset_scorer: bool = False,
+    use_privileged_critic: bool = False,
+    num_layers: int = 4,
+    obs_version: str = "v7",
+    policy_head_mode: str = "phase_multi",
+    play_score_prior_init: float = 0.0,
+) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
+    """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
+    if str(policy_head_mode) == "pointer_v1":
+        enable_subset_scorer = True
+    cfg = fresh_token_config(
+        num_layers=num_layers,
+        enable_subset_scorer=enable_subset_scorer,
+        use_privileged_critic=use_privileged_critic,
+        obs_version=obs_version,
+        policy_head_mode=policy_head_mode,
+        play_score_prior_init=play_score_prior_init,
+    )
+    kwargs = model_kwargs_from_config(cfg, dropout=0.0)
+    model = BalatroEntityTokenTransformer(**kwargs)
+    model.to(device)
+    model.eval()
+    stats: dict[str, Any] = {"init": "fresh_random"}
+    return model, cfg, stats, 0.0, 1.0, {}
+
+
+def resolve_input_checkpoint(args: argparse.Namespace) -> Path | None:
+    init_ckpt = getattr(args, "init_checkpoint", None)
+    if init_ckpt is not None:
+        return Path(init_ckpt)
+    ckpt = getattr(args, "checkpoint", None)
+    return Path(ckpt) if ckpt is not None else None
+
+
+def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.device) -> Any:
+    """Build a separate CPU inference snapshot for pipelined rollout collection."""
+    kwargs = model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
+    kwargs["enable_subset_scorer"] = bool(
+        getattr(model, "enable_subset_scorer", False)
+    )
+    kwargs["use_privileged_critic"] = bool(
+        getattr(model, "use_privileged_critic", False)
+    )
+    kwargs["priv_dim"] = int(getattr(model, "priv_dim", PRIV_DIM))
+    kwargs["critic_hidden_dim"] = int(getattr(model, "critic_hidden_dim", 256))
+    kwargs["play_score_prior_init"] = float(
+        getattr(model, "play_score_prior_init", 0.0)
+    )
+    infer = BalatroEntityTokenTransformer(**kwargs)
+    if hasattr(model, "detach_value_trunk"):
+        infer.detach_value_trunk = bool(model.detach_value_trunk)
+    infer.to(device)
+    infer.eval()
+    for p in infer.parameters():
+        p.requires_grad_(False)
+    return infer
+
+
+def sync_infer_snapshot(infer_model: Any, model: Any) -> None:
+    """Copy the current training model weights into the CPU inference snapshot."""
+    cpu_state = {
+        k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()
+    }
+    with torch.no_grad():
+        infer_model.load_state_dict(cpu_state)
+    infer_model.eval()
+
+
+def run_ppo(
+    args: argparse.Namespace,
+    *,
+    device: torch.device,
+    reward_cfg: dict[str, float],
+    ppo_cfg: dict[str, Any],
+) -> None:
+    requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
+    requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
+    if requested_head_mode not in ("phase_multi", "pointer_v1"):
+        raise ValueError(
+            f"Unsupported --policy-head-mode {requested_head_mode!r}; "
+            "expected 'phase_multi' or 'pointer_v1'"
+        )
+    if requested_head_mode == "pointer_v1" and not bool(
+        getattr(args, "enable_subset_scorer", False)
+    ):
+        # Pointer_v1 always uses the physics subset scorer for Play/Discard; keep the
+        # explicit CLI flag but normalize it here so all downstream checks agree.
+        args.enable_subset_scorer = True
+        print(
+            "[config] policy_head_mode=pointer_v1 implies enable_subset_scorer=True",
+            flush=True,
+        )
+    want_priv = True if bool(getattr(args, "use_privileged_critic", False)) else None
+    want_subset = (
+        True if bool(getattr(args, "enable_subset_scorer", False)) else None
+    )
+    reward_mode = str(args.reward_mode)
+    shop_ent_mult = float(args.shop_ent_mult)
+    combat_ent_mult = float(args.combat_ent_mult)
+    if not math.isfinite(shop_ent_mult) or shop_ent_mult < 0.0:
+        raise ValueError(f"--shop-ent-mult must be finite and >= 0, got {shop_ent_mult}")
+    if not math.isfinite(combat_ent_mult) or combat_ent_mult < 0.0:
+        raise ValueError(f"--combat-ent-mult must be finite and >= 0, got {combat_ent_mult}")
+    if reward_mode in ("pure_progress_win", "convex_progress_win") and shop_ent_mult > 1.0:
+        raise ValueError(
+            f"--reward-mode {reward_mode} requires --shop-ent-mult <= 1.0 "
+            f"(got {shop_ent_mult})"
+        )
+    freeze_macro_trunk = bool(getattr(args, "freeze_macro_trunk", False))
+    if freeze_macro_trunk and not bool(getattr(args, "enable_subset_scorer", False)):
+        raise ValueError(
+            "--freeze-macro-trunk requires --enable-subset-scorer (subset heads are the only actor parameters unfrozen after burn-in)"
+        )
+    print(
+        f"[config] reward_mode={reward_mode} shop_ent_mult={shop_ent_mult:.6g} "
+        f"combat_ent_mult={combat_ent_mult:.6g} "
+        f"subset_ent_coef={float(getattr(args, 'subset_ent_coef', 0.0)):.6g} "
+        f"policy_head_mode={requested_head_mode} "
+        f"enable_subset_scorer={bool(getattr(args, 'enable_subset_scorer', False))} "
+        f"freeze_macro_trunk={freeze_macro_trunk} "
+        f"amp_bf16={bool(getattr(args, 'amp_bf16', False))} "
+        f"pipelined_rollout={bool(getattr(args, 'pipelined_rollout', False))} "
+        f"play_score_prior_init={float(getattr(args, 'play_score_prior_init', 0.0)):.6g}",
+        flush=True,
+    )
+    input_checkpoint = resolve_input_checkpoint(args)
+    play_score_prior_init = float(getattr(args, "play_score_prior_init", 0.0))
+    if not math.isfinite(play_score_prior_init) or play_score_prior_init < 0.0:
+        raise ValueError(
+            f"--play-score-prior-init must be finite and >= 0, got {play_score_prior_init}"
+        )
+    if input_checkpoint is None:
+        model, cfg, stats, value_mean, value_std, online_state = init_fresh_token_model(
+            device=device,
+            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
+            use_privileged_critic=bool(getattr(args, "use_privileged_critic", False)),
+            num_layers=4,
+            obs_version=requested_version,
+            policy_head_mode=requested_head_mode,
+            play_score_prior_init=play_score_prior_init,
+        )
+        print(
+            f"[init] fresh random-init entity_token {requested_version} "
+            f"num_layers={cfg.get('num_layers')} d_model={cfg.get('d_model')} "
+            f"policy_head_mode={cfg.get('policy_head_mode')} "
+            f"enable_subset_scorer={cfg.get('enable_subset_scorer')} "
+            f"play_score_prior_init={cfg.get('play_score_prior_init')}",
+            flush=True,
+        )
+    else:
+        allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
+        model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
+            input_checkpoint,
+            device=device,
+            dropout=0.0,
+            use_privileged_critic=want_priv,
+            enable_subset_scorer=want_subset,
+            policy_head_mode=requested_head_mode,
+            play_score_prior_init=(
+                play_score_prior_init if play_score_prior_init > 0.0 else None
+            ),
+            allow_v8_to_v9_warmstart=allow_v8_to_v9,
+            target_obs_version=requested_version,
+        )
+        ensure_obs_version_match(
+            cfg,
+            requested_version,
+            source=str(input_checkpoint),
+            allow_v8_to_v9_warmstart=allow_v8_to_v9,
+        )
+    cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
+    cfg["back"] = getattr(args, "back", None)
+    pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
+    if pointer_mode != bool(requested_head_mode == "pointer_v1"):
+        raise RuntimeError(
+            f"policy_head_mode mismatch: model is {getattr(model, 'policy_head_mode', None)!r} "
+            f"but requested {requested_head_mode!r}"
+        )
+    if pointer_mode:
+        if not bool(getattr(model, "enable_subset_scorer", False)):
+            raise RuntimeError("pointer_v1 model requires enable_subset_scorer=True")
+        cfg["policy_head_mode"] = "pointer_v1"
+        cfg["enable_subset_scorer"] = True
+    # Training precision is controlled explicitly by --amp-bf16 (default fp32).
+    # Disable the config-level encoder autocast so rollout/GAE stay fp32 and only
+    # PPO minibatch forward/loss uses autocast(bfloat16) when requested.
+    if hasattr(model, "use_bf16_autocast"):
+        model.use_bf16_autocast = False
+    if bool(getattr(args, "enable_subset_scorer", False)):
+        if not model.enable_subset_scorer:
+            raise RuntimeError("--enable-subset-scorer requested but model has no subset scorer")
+        cfg["enable_subset_scorer"] = True
+    warm_start_meta = online_state.get("warm_start")
+    if bool(getattr(args, "reset_online_state", False)):
+        online_state = {}
+    value_scale_before = (float(value_mean), float(value_std))
+    value_std_override_arg = getattr(args, "value_std_override", None)
+    value_mean_override_arg = getattr(args, "value_mean_override", None)
+    if value_mean_override_arg is not None:
+        value_mean = float(value_mean_override_arg)
+    if value_std_override_arg is not None:
+        value_std = float(value_std_override_arg)
+        if not math.isfinite(value_std) or abs(value_std) < 1e-6:
+            raise ValueError(f"invalid --value-std-override: {value_std}")
+    value_std_dynamic = False
+    value_std_state: dict[str, Any] | None = None
+    if value_std_override_arg is None:
+        if input_checkpoint is None:
+            # Fresh random critic: adapt reward normalization to the observed raw
+            # discounted-return std instead of freezing an arbitrary unit scale.
+            value_std_dynamic = True
+            value_std_state = {}
+        elif isinstance(online_state, dict) and bool(
+            online_state.get("value_std_dynamic", False)
+        ):
+            saved_state = online_state.get("value_std_state")
+            if isinstance(saved_state, dict):
+                value_std_dynamic = True
+                value_std_state = {
+                    str(k): float(v)
+                    for k, v in saved_state.items()
+                    if isinstance(v, (int, float))
+                }
+                saved_std = value_std_state.get("std")
+                if (
+                    saved_std is not None
+                    and math.isfinite(float(saved_std))
+                    and float(saved_std) >= 1.0e-3
+                ):
+                    value_std = float(saved_std)
+    if value_std_dynamic:
+        print(
+            f"[value-scale] dynamic_return_std=True value_std={value_std:.6g} "
+            f"value_mean={value_mean:.6g} min_std=0.001",
+            flush=True,
+        )
+    elif (float(value_mean), float(value_std)) != value_scale_before:
+        print(
+            f"[value-scale] override mean/std {value_scale_before[0]:.6g}/"
+            f"{value_scale_before[1]:.6g} -> {value_mean:.6g}/{value_std:.6g}",
+            flush=True,
+        )
+    if model.use_privileged_critic:
+        cfg["use_privileged_critic"] = True
+        cfg["priv_dim"] = int(model.priv_dim)
+        cfg["critic_hidden_dim"] = int(model.critic_hidden_dim)
+    if bool(args.detach_value_trunk):
+        model.detach_value_trunk = True
+        cfg["detach_value_trunk"] = True
+    reset_critic_head_requested = bool(getattr(args, "reset_critic_head", False))
+    if reset_critic_head_requested:
+        reset_critic_head(model)
+        print(
+            "[critic-reset] reinitialized value_head"
+            + (" + critic_mlp" if model.critic_mlp is not None else "")
+            + " only; encoder/policy/subset weights untouched",
+            flush=True,
+        )
+    burnin_cycles = int(getattr(args, "critic_burnin_cycles", 0) or 0)
+    if burnin_cycles < 0:
+        raise ValueError(f"--critic-burnin-cycles must be >= 0, got {burnin_cycles}")
+    for p in model.parameters():
+        p.requires_grad_(True)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=0.0)
+    resume_cycle_base = 0
+    if bool(getattr(args, "resume_partial", False)) and input_checkpoint is not None and input_checkpoint.exists():
+        resume_meta = load_training_resume_state(input_checkpoint)
+        if resume_meta.get("optimizer_state_dict") is not None:
+            try:
+                optimizer.load_state_dict(resume_meta["optimizer_state_dict"])
+                print("[resume-partial] restored optimizer_state_dict", flush=True)
+            except Exception as exc:
+                print(
+                    f"[resume-partial] optimizer_state_dict ignored: {type(exc).__name__}: {exc}",
+                    flush=True,
+                )
+        if restore_rng_state(resume_meta.get("rng_state")):
+            print("[resume-partial] restored rng_state", flush=True)
+        if resume_meta.get("cycle") is not None:
+            resume_cycle_base = max(0, int(resume_meta["cycle"]))
+        if "ppo_cycle" not in online_state and resume_meta.get("global_cycle") is not None:
+            online_state["ppo_cycle"] = int(resume_meta["global_cycle"])
+        if "ppo_cycle" not in online_state and resume_meta.get("cycle") is not None:
+            online_state["ppo_cycle"] = int(resume_meta["cycle"])
+    effective_cycles = max(
+        0,
+        int(args.cycles) - resume_cycle_base
+        if bool(getattr(args, "resume_partial", False))
+        else int(args.cycles),
+    )
+    if resume_cycle_base > 0 and effective_cycles != int(args.cycles):
+        print(
+            f"[resume-partial] cycle={resume_cycle_base}/{args.cycles}; "
+            f"running remaining {effective_cycles} cycles",
+            flush=True,
+        )
+    runtime_cfg = resolve_runtime_microbatch(model=model, args=args, device=device)
+    runtime_cfg["auto_hw"] = getattr(args, "_auto_hw_record", None)
+    use_pinned_rollout = bool(runtime_cfg["pin_memory"])
+    print(
+        "[runtime] "
+        f"device={runtime_cfg['device']} "
+        f"free_vram_gb={runtime_cfg['free_vram_gb']} "
+        f"total_vram_gb={runtime_cfg['total_vram_gb']} "
+        f"microbatch_size={runtime_cfg['microbatch_size']} "
+        f"accum_steps={runtime_cfg['accum_steps']} "
+        f"rollout_buffer={runtime_cfg['rollout_buffer']} "
+        f"non_blocking_staging={runtime_cfg['non_blocking_staging']} "
+        f"bf16_autocast={runtime_cfg['bf16_autocast']} "
+        f"cuda_mem_fraction={runtime_cfg['cuda_mem_fraction']}",
+        flush=True,
+    )
+    if runtime_cfg["probe"]:
+        print(f"[runtime] microbatch_probe={runtime_cfg['probe']}", flush=True)
+    teacher_device = torch.device(args.teacher_device)
+    kl_anchor_checkpoint = getattr(args, "kl_anchor_checkpoint", None)
+    anchor_model = None
+    if kl_anchor_checkpoint is not None:
+        anchor_model, _anchor_cfg, _anchor_stats, _am, _av, _ast = load_token_checkpoint(
+            Path(kl_anchor_checkpoint), device=device, dropout=0.0
+        )
+        ensure_obs_version_match(
+            _anchor_cfg, requested_version, source=str(kl_anchor_checkpoint)
+        )
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
+        teacher_policy = None
+        print(
+            "[kl-anchor] asymmetric_macro_kl_only=True "
+            f"anchor={Path(kl_anchor_checkpoint)} kl_beta0={float(args.kl_beta0):.6g} "
+            "kl_target=36-macro policy_logits only; subset_scorer_kl=False "
+            "mlp_teacher_loaded=False",
+            flush=True,
+        )
+    else:
+        # PureWin / zero-KL PPO does not need MLP teacher logits; skip teacher loading.
+        teacher_policy = (
+            None
+            if float(getattr(args, "kl_beta0", 0.0)) <= 0.0
+            else make_teacher(args, teacher_device)
+        )
+    asymmetric_macro_kl_only = bool(anchor_model is not None)
+    mlp_teacher_loaded = bool(teacher_policy is not None)
+    hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
+    stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
+    plr_manager = None
+    plr_restored = False
+    if bool(getattr(args, "enable_plr", False)):
+        from balatro_fsd.training.plr import PLRBatchManager, PrioritizedLevelReplayBuffer
+
+        if hard_seeds:
+            raise ValueError(
+                "--enable-plr schedules explicit (seed, stake) resets and is "
+                "incompatible with --hard-seeds"
+            )
+        plr_seed_prefix = str(getattr(args, "seed_prefix", ""))
+        effective_stake_mixture = (
+            list(stake_mixture)
+            if stake_mixture
+            else [(int(args.stake), 1.0)]
+        )
+        plr_capacity_arg = getattr(args, "plr_capacity", None)
+        plr_effective_capacity = int(
+            plr_capacity_arg
+            if plr_capacity_arg is not None
+            else getattr(args, "plr_buffer_size", 4096)
+        )
+        plr_temp_alias = getattr(args, "plr_temp", None)
+        plr_effective_temperature = float(
+            plr_temp_alias
+            if plr_temp_alias is not None
+            else getattr(args, "plr_temperature", 1.0)
+        )
+        plr_warmup_arg = getattr(args, "plr_warmup_seeds", None)
+        plr_effective_warmup = int(
+            plr_warmup_arg
+            if plr_warmup_arg is not None
+            else getattr(args, "plr_ready_size", 512)
+        )
+        plr_stratified = bool(getattr(args, "plr_stratified", False))
+        plr_max_replays = int(getattr(args, "plr_max_replays", 8))
+        plr_score_mode = str(getattr(args, "plr_score_mode", "abs_gae"))
+        plr_buffer = PrioritizedLevelReplayBuffer(
+            capacity=plr_effective_capacity,
+            staleness_coef=float(getattr(args, "plr_staleness_coef", 0.30)),
+            temperature=plr_effective_temperature,
+            ready_size=plr_effective_warmup,
+            allowed_prefix=plr_seed_prefix,
+            max_replays=plr_max_replays,
+        )
+        plr_manager = PLRBatchManager(
+            buffer=plr_buffer,
+            seed_prefix=plr_seed_prefix,
+            stake_mixture=effective_stake_mixture,
+            replay_prob=float(getattr(args, "plr_replay_prob", 0.30)),
+            seed=int(args.seed) + 7919,
+            stratified=plr_stratified,
+            capacity=plr_effective_capacity,
+            warmup_seeds=plr_effective_warmup,
+            max_replays=plr_max_replays,
+            score_mode=plr_score_mode,
+        )
+        if online_state.get("plr"):
+            plr_manager.load_state_dict(online_state["plr"])
+            plr_restored = True
+        plr_per_stake_cap = (
+            max(1, plr_effective_capacity // len(plr_manager.buffers))
+            if plr_manager.buffers is not None and plr_manager.buffers
+            else plr_effective_capacity
+        )
+        plr_per_stake_warmup = (
+            max(1, plr_effective_warmup // len(plr_manager.buffers))
+            if plr_manager.buffers is not None and plr_manager.buffers
+            else plr_effective_warmup
+        )
+        print(
+            "[plr] "
+            f"enabled=True restored={plr_restored} seed_prefix={plr_seed_prefix} "
+            f"stratified={plr_stratified} score_mode={plr_score_mode} "
+            f"max_replays={plr_max_replays} "
+            f"buffer={plr_manager.total_buffer_size}/{plr_manager.total_capacity} "
+            f"per_stake_capacity={plr_per_stake_cap} "
+            f"ready_size={plr_manager.total_ready_size} "
+            f"per_stake_warmup={plr_per_stake_warmup} "
+            f"replay_prob={plr_manager.replay_prob:.3g} "
+            f"staleness_coef={plr_buffer.staleness_coef:.3g} "
+            f"temp={plr_buffer.temperature:.3g} "
+            f"stake_mix={plr_manager.stake_mixture} "
+            f"next_seed_counter={plr_manager.next_seed_counter}",
+            flush=True,
+        )
+
+    warm_start_meta = online_state.get("warm_start")
+    critic_cycle = int(online_state.get("critic_cycle", 0))
+    ppo_cycle = int(online_state.get("ppo_cycle", 0))
+    next_seed = int(
+        args.seed_start if args.reset_seed else online_state.get("next_seed", args.seed_start)
+    )
+    schedule = TeacherKlSchedule(
+        beta0=float(args.kl_beta0),
+        decay_fraction=float(args.kl_decay_fraction),
+        hard_cutoff=float(args.kl_hard_cutoff),
+        stable_approx_kl=float(args.kl_stable_approx_kl),
+        stable_ev=float(args.kl_stable_ev),
+        min_beta=float(getattr(args, "kl_min_beta", 0.0) or 0.0),
+    )
+    if online_state.get("schedule"):
+        old = TeacherKlSchedule.from_state_dict(online_state["schedule"])
+        schedule.decay_started = old.decay_started
+        schedule.decay_start_progress = old.decay_start_progress
+    ppo_last_metrics = online_state.get("ppo_last_metrics")
+    hashes_prev = model_weight_hashes(model)
+    actor_before_all = hashes_prev["actor"]
+    macro_trunk_hash_before_all = hashes_prev["macro_trunk"]
+    subset_hash_before_all = hashes_prev["subset"]
+    records: list[dict[str, Any]] = []
+    t0 = time.monotonic()
+    milestone_state: dict[str, Any] = {
+        "last_time": time.monotonic(),
+        "last_cycle": int(ppo_cycle),
+    }
+    env_prefix = f"{args.seed_prefix}C{ppo_cycle}_"
+    run_hard_seeds = (
+        rotate_hard_seeds(hard_seeds, ppo_cycle, int(args.n_envs)) if hard_seeds else None
+    )
+    steering_log_path = Path(
+        args.steering_log
+        if getattr(args, "steering_log", None) is not None
+        else args.out.with_suffix(".steering.jsonl")
+    )
+    steering_log_path.parent.mkdir(parents=True, exist_ok=True)
+    prev_stake_totals = _empty_stake_bucket_totals()
+
+    async_requested = bool(getattr(args, "async_ring_buffer", False))
+    async_fallback_reason: str | None = None
+    if async_requested:
+        if plr_manager is not None:
+            async_fallback_reason = "plr_enabled"
+        elif teacher_policy is not None:
+            async_fallback_reason = "teacher_policy_enabled"
+        elif anchor_model is not None:
+            async_fallback_reason = "kl_anchor_enabled"
+    async_active = bool(async_requested and async_fallback_reason is None)
+    pipeline_requested = bool(getattr(args, "pipelined_rollout", False))
+    pipeline_fallback_reason: str | None = None
+    if pipeline_requested:
+        if async_active:
+            pipeline_fallback_reason = "async_ring_buffer_active"
+        elif plr_manager is not None:
+            pipeline_fallback_reason = "plr_enabled"
+        elif teacher_policy is not None:
+            pipeline_fallback_reason = "teacher_policy_enabled"
+    pipeline_active = bool(
+        pipeline_requested
+        and not async_active
+        and pipeline_fallback_reason is None
+    )
+
+    rollout_state: NativeTokenRolloutState | None = None
+    if not async_active:
+        rollout_state = NativeTokenRolloutState(
+            n_envs=int(args.n_envs),
+            n_threads=int(args.n_threads),
+            stake=int(args.stake),
+            seed_prefix=env_prefix,
+            max_steps=int(args.max_steps),
+            reward_mode=str(args.reward_mode),
+            reward_cfg=reward_cfg,
+            hard_seeds=run_hard_seeds,
+            stop_on_win=bool(args.stop_on_win),
+            stake_mixture=stake_mixture,
+            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
+            pointer_mode=bool(pointer_mode),
+            plr_manager=plr_manager,
+            optimize_order=bool(getattr(args, "optimize_order", False)),
+            obs_version=requested_version,
+            deck=str(getattr(args, "deck", "b_red") or "b_red"),
+            back=getattr(args, "back", None),
+        )
+    infer_device = torch.device("cpu")
+    infer_model: Any | None = None
+    pipeline_executor: ThreadPoolExecutor | None = None
+    if pipeline_active:
+        infer_model = build_infer_snapshot_model(model, cfg, infer_device)
+        sync_infer_snapshot(infer_model, model)
+        pipeline_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ppo-rollout"
+        )
+    steps_per_env_async = max(1, int(args.rollout_steps) // max(1, int(args.n_envs)))
+    total_steps_async = int(steps_per_env_async) * max(1, int(args.n_envs))
+    async_producer_device_arg = getattr(args, "async_producer_device", None)
+    if async_producer_device_arg in (None, "", "auto"):
+        async_producer_device = device.type
+    else:
+        async_producer_device = str(async_producer_device_arg)
+    runtime_cfg["amp_bf16_requested"] = bool(getattr(args, "amp_bf16", False))
+    runtime_cfg["amp_bf16_active"] = bool(runtime_cfg.get("bf16_autocast", False))
+    runtime_cfg["pipelined_rollout_requested"] = pipeline_requested
+    runtime_cfg["pipelined_rollout_active"] = pipeline_active
+    runtime_cfg["pipeline_fallback_reason"] = pipeline_fallback_reason
+    runtime_cfg["pipeline_infer_device"] = (
+        infer_device.type if pipeline_active else None
+    )
+    runtime_cfg["async_ring_buffer_requested"] = async_requested
+    runtime_cfg["async_ring_buffer_active"] = async_active
+    runtime_cfg["async_fallback_reason"] = async_fallback_reason
+    runtime_cfg["async_producer_device"] = (
+        async_producer_device if async_active else None
+    )
+    runtime_cfg["async_torch_threads"] = (
+        int(args.torch_threads) if async_active else None
+    )
+    runtime_cfg["async_env_n_threads"] = int(args.n_threads) if async_active else None
+    runtime_cfg["async_policy_lag_cycles"] = 1 if async_active else 0
+    print(
+        f"[pipeline] requested={pipeline_requested} active={pipeline_active} "
+        f"fallback_reason={pipeline_fallback_reason} "
+        f"infer_device={infer_device.type if pipeline_active else None}",
+        flush=True,
+    )
+    print(
+        f"[async-ring] requested={async_requested} active={async_active} "
+        f"fallback_reason={async_fallback_reason} "
+        f"producer_device={async_producer_device if async_active else None} "
+        f"learner_device={device.type}",
+        flush=True,
+    )
+
+    def collect_cycle_rollout(
+        *,
+        cycle_idx: int,
+        rollout_model: Any,
+        rollout_device: torch.device,
+        generator: torch.Generator,
+        slot_name: str = "sync",
+        value_std_value: float | None = None,
+        value_std_state_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        buffer_c, advantages_c, returns_c, info_c = collect_rollout_native(
+            model=rollout_model,
+            teacher_policy=teacher_policy,
+            device=rollout_device,
+            teacher_device=teacher_device,
+            n_envs=int(args.n_envs),
+            n_threads=int(args.n_threads),
+            rollout_steps=args.rollout_steps,
+            cycle_prefix=env_prefix,
+            stake=int(args.stake),
+            max_steps=int(args.max_steps),
+            reward_mode=str(args.reward_mode),
+            reward_cfg=reward_cfg,
+            action_mode="sample",
+            generator=generator,
+            value_std=(
+                float(value_std) if value_std_value is None else float(value_std_value)
+            ),
+            obs_version=requested_version,
+            gamma=float(args.gamma),
+            gae_lambda=float(args.gae_lambda),
+            hard_seeds=run_hard_seeds,
+            state=rollout_state,
+            stop_on_win=bool(args.stop_on_win),
+            stake_mixture=stake_mixture,
+            pin_buffer=bool(use_pinned_rollout and rollout_device.type == "cuda"),
+            enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
+            pointer_mode=bool(pointer_mode),
+            plr_manager=plr_manager,
+            optimize_order=bool(getattr(args, "optimize_order", False)),
+            value_std_state=value_std_state_snapshot,
+        )
+        # Snapshot cumulative steering on the collector side before any next
+        # pipelined collection mutates the env.
+        steering_snapshot = json.loads(
+            rollout_state.env.steering_metrics_json()
+        )
+        info_c["steering"] = steering_snapshot
+        return {
+            "buffer": buffer_c,
+            "advantages": advantages_c,
+            "returns": returns_c,
+            "info": info_c,
+            "steering": steering_snapshot,
+            "cycle_idx": int(cycle_idx),
+            "pipeline_slot": slot_name,
+        }
+
+    rollout_slots: dict[str, dict[str, Any] | None] = {"A": None, "B": None}
+    pending_future: Any | None = None
+    pending_slot: str | None = None
+    next_slot_name = "A"
+
+    def submit_pipelined_rollout(cycle_idx: int, slot_name: str) -> Any:
+        if pipeline_executor is None or infer_model is None:
+            raise RuntimeError("pipeline executor/infer snapshot is not initialized")
+        generator = torch.Generator().manual_seed(
+            int(args.seed) + 10_000 + int(cycle_idx)
+        )
+        return pipeline_executor.submit(
+            collect_cycle_rollout,
+            cycle_idx=int(cycle_idx),
+            rollout_model=infer_model,
+            rollout_device=infer_device,
+            generator=generator,
+            slot_name=slot_name,
+            value_std_value=float(value_std),
+            value_std_state_snapshot=(
+                dict(value_std_state) if value_std_state is not None else None
+            ),
+        )
+
+    def adopt_rollout_value_scale(payload: dict[str, Any]) -> None:
+        nonlocal value_std, value_std_state
+        if not value_std_dynamic:
+            return
+        info_p = payload.get("info") or {}
+        used = info_p.get("value_std_used")
+        if used is not None:
+            used_f = float(used)
+            if math.isfinite(used_f) and used_f >= 1.0e-3:
+                value_std = used_f
+        state_p = info_p.get("value_std_state")
+        if isinstance(state_p, dict):
+            value_std_state = {
+                str(k): float(v)
+                for k, v in state_p.items()
+                if isinstance(v, (int, float))
+            }
+
+    # Async ring-buffer state (spawned producer + 3 POSIX shared-memory blocks).
+    async_storage: RolloutRingStorage | None = None
+    async_session: AsyncRingSession | None = None
+    async_weight_layout: dict[str, Any] | None = None
+    async_main_buffers: dict[str, TokenRolloutBuffer] = {}
+    async_latest_generation = 1
+    async_cleanup: dict[str, Any] | None = None
+    async_producer_pid: int | None = None
+    last_steering_final: dict[str, Any] | None = None
+    completed_all_cycles = False
+
+    if async_active:
+        async_weight_layout = build_weight_layout(dict(model.state_dict()))
+        async_storage = RolloutRingStorage(
+            slot_capacity=int(total_steps_async),
+            enable_subset_scorer=bool(
+                getattr(args, "enable_subset_scorer", False)
+            ),
+            pointer_mode=bool(pointer_mode),
+            obs_version=requested_version,
+            weight_layout=async_weight_layout,
+            pid=os.getpid(),
+        )
+        try:
+            # Fresh shared slots must behave bit-identically to zero-initialized buffers.
+            for slot_idx, slot_key in enumerate(("A", "B")):
+                main_buf = TokenRolloutBuffer(
+                    int(total_steps_async),
+                    pin_memory=False,
+                    enable_subset_scorer=bool(
+                        getattr(args, "enable_subset_scorer", False)
+                    ),
+                    pointer_mode=bool(pointer_mode),
+                    obs_version=requested_version,
+                    shared_memory=async_storage.slots[slot_idx],
+                )
+                main_buf.zero_in_place()
+                async_main_buffers[slot_key] = main_buf
+            write_state_dict_to_shared(
+                async_storage.weights,
+                async_weight_layout,
+                dict(model.state_dict()),
+                generation=int(async_latest_generation),
+            )
+            async_shared_report = async_storage.report()
+            runtime_cfg["async_shared_memory"] = async_shared_report
+            model_flags = {
+                "enable_subset_scorer": bool(
+                    getattr(model, "enable_subset_scorer", False)
+                ),
+                "use_privileged_critic": bool(
+                    getattr(model, "use_privileged_critic", False)
+                ),
+                "priv_dim": int(getattr(model, "priv_dim", PRIV_DIM)),
+                "critic_hidden_dim": int(getattr(model, "critic_hidden_dim", 256)),
+                "play_score_prior_init": float(
+                    getattr(model, "play_score_prior_init", 0.0)
+                ),
+                "policy_head_mode": str(
+                    getattr(model, "policy_head_mode", requested_head_mode)
+                ),
+                "detach_value_trunk": bool(
+                    getattr(model, "detach_value_trunk", False)
+                ),
+            }
+            async_child_config = {
+                "collector_script": str(Path(__file__).resolve()),
+                "producer_device": str(async_producer_device),
+                "torch_threads": int(args.torch_threads),
+                "model_cfg": dict(cfg),
+                "model_flags": model_flags,
+                "weight_name": async_storage.names["weights"],
+                "slot_names": [
+                    async_storage.names["slot_a"],
+                    async_storage.names["slot_b"],
+                ],
+                "weight_layout": async_weight_layout,
+                "initial_generation": int(async_latest_generation),
+                "slot_capacity": int(total_steps_async),
+                "slot_layout_kwargs": {
+                    "pin_memory": False,
+                    "enable_subset_scorer": bool(
+                        getattr(args, "enable_subset_scorer", False)
+                    ),
+                    "pointer_mode": bool(pointer_mode),
+                    "obs_version": requested_version,
+                },
+                "n_envs": max(1, int(args.n_envs)),
+                "env_n_threads": int(args.n_threads),
+                "stake": int(args.stake),
+                "env_prefix": env_prefix,
+                "max_steps": int(args.max_steps),
+                "reward_mode": str(args.reward_mode),
+                "reward_cfg": dict(reward_cfg),
+                "hard_seeds": run_hard_seeds,
+                "stop_on_win": bool(args.stop_on_win),
+                "stake_mixture": stake_mixture,
+                "enable_subset_scorer": bool(
+                    getattr(args, "enable_subset_scorer", False)
+                ),
+                "pointer_mode": bool(pointer_mode),
+                "optimize_order": bool(getattr(args, "optimize_order", False)),
+                "obs_version": requested_version,
+                "deck": str(getattr(args, "deck", "b_red") or "b_red"),
+                "back": getattr(args, "back", None),
+                "rollout_steps": int(args.rollout_steps),
+                "gamma": float(args.gamma),
+                "gae_lambda": float(args.gae_lambda),
+            }
+            async_ctx = multiprocessing.get_context("spawn")
+            async_session = AsyncRingSession(
+                storage=async_storage,
+                ctx=async_ctx,
+                target=async_producer_process,
+                target_args=(async_child_config,),
+            )
+            try:
+                async_session.start()
+                ready = recv_async_message(
+                    async_session, expected_type="ready", timeout_s=300.0
+                )
+                async_producer_pid = int(ready[1])
+                print(
+                    f"[async-ring] producer ready pid={async_producer_pid} "
+                    f"device={async_producer_device} "
+                    f"shm_total_mb={async_shared_report['total_shm_mb']:.3f} "
+                    f"slot_mb={async_shared_report['slot_size_mb']:.3f} "
+                    f"weights_mb={async_shared_report['weight_size_mb']:.3f} "
+                    f"blocks={async_shared_report['names']}",
+                    flush=True,
+                )
+                if int(effective_cycles) > 0:
+                    prime_seed = int(args.seed) + 10_000 + int(ppo_cycle)
+                    async_session.conn.send(
+                        (
+                            "collect",
+                            int(ppo_cycle),
+                            0,
+                            int(async_latest_generation),
+                            int(prime_seed),
+                        )
+                    )
+                    print(
+                        f"[async-ring] primed slot=A cycle={ppo_cycle + 1} "
+                        f"generation={async_latest_generation}",
+                        flush=True,
+                    )
+            except BaseException:
+                try:
+                    async_session.close(graceful_timeout=0.2)
+                finally:
+                    async_cleanup = async_session.cleanup_report()
+                raise
+        except BaseException:
+            if async_session is not None:
+                try:
+                    async_session.close(graceful_timeout=0.2)
+                except Exception:
+                    pass
+                async_cleanup = async_session.cleanup_report()
+            elif async_storage is not None:
+                async_storage.cleanup()
+                async_cleanup = {
+                    "child_started": False,
+                    "child_joined": False,
+                    "child_terminated": False,
+                    "child_killed": False,
+                    "child_exitcode": None,
+                    "shm_cleaned": True,
+                    "signals_restored": False,
+                }
+            raise
+
+    if pipeline_active:
+        # Prime the pipeline: cycle 0 rollout uses the initial synchronized snapshot.
+        pending_slot = "A"
+        next_slot_name = "B"
+        pending_future = submit_pipelined_rollout(ppo_cycle, pending_slot)
+        print(
+            f"[pipeline] primed slot={pending_slot} cycle={ppo_cycle + 1} "
+            f"infer_device={infer_device.type}",
+            flush=True,
+        )
+
+    try:
+        for local_cycle in range(effective_cycles):
+            cycle_t0 = time.monotonic()
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
+            cycle_global = ppo_cycle + local_cycle
+            total_cycles = max(1, int(args.ppo_total_cycles))
+            progress = float(cycle_global) / float(total_cycles)
+            prev_approx = (
+                float(ppo_last_metrics["approx_kl"])
+                if ppo_last_metrics and ppo_last_metrics.get("approx_kl") is not None
+                else None
+            )
+            prev_ev = (
+                float(ppo_last_metrics["value_ev"])
+                if ppo_last_metrics and ppo_last_metrics.get("value_ev") is not None
+                else None
+            )
+            beta = schedule.beta(progress, approx_kl=prev_approx, explained_variance=prev_ev)
+            critic_only_cycle = local_cycle < burnin_cycles
+            if critic_only_cycle:
+                set_cycle_trainable(
+                    model, critic_only=True, freeze_macro_trunk=freeze_macro_trunk
+                )
+                # Dedicated critic warm-up LR while only value_head/critic_mlp train.
+                lr_now = float(getattr(args, "critic_lr", args.lr))
+            else:
+                set_cycle_trainable(
+                    model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
+                )
+                lr_factor = linear_lr_factor(progress, float(getattr(args, "lr_min_frac", 1.0)))
+                lr_now = float(args.lr) * lr_factor
+            for group in optimizer.param_groups:
+                group["lr"] = lr_now
+            print(
+                f"[ppo] cycle={cycle_global + 1}/{total_cycles} progress={progress:.3f} "
+                f"beta={beta:.5f} lr={lr_now:.3e} decay_started={schedule.decay_started} "
+                f"prev_approx_kl={prev_approx} prev_ev={prev_ev} "
+                f"critic_burnin={critic_only_cycle} freeze_macro_trunk={freeze_macro_trunk}",
+                flush=True,
+            )
+
+            if async_active:
+                if async_session is None or async_storage is None:
+                    raise RuntimeError("async ring session is not initialized")
+                collected_msg = recv_async_message(
+                    async_session, expected_type="collected", timeout_s=900.0
+                )
+                (
+                    _msg_type,
+                    got_cycle,
+                    slot_idx_raw,
+                    weight_generation_raw,
+                    async_info,
+                    async_steering,
+                ) = collected_msg
+                got_cycle = int(got_cycle)
+                slot_idx = int(slot_idx_raw)
+                weight_generation = int(weight_generation_raw)
+                if got_cycle != int(cycle_global):
+                    raise RuntimeError(
+                        f"async ring cycle mismatch: expected {cycle_global + 1}, "
+                        f"got {got_cycle + 1}"
+                    )
+                if slot_idx not in (0, 1):
+                    raise RuntimeError(f"invalid async slot index {slot_idx}")
+                slot_name = "A" if slot_idx == 0 else "B"
+                buffer = async_main_buffers[slot_name]
+                buffer.size = int(total_steps_async)
+                bootstrap = async_info.pop("_bootstrap_values", None)
+                if bootstrap is None:
+                    raise RuntimeError(
+                        "async producer payload missing deferred bootstrap values"
+                    )
+                # Launch cycle t+1 collection (latest synchronized weights) on the
+                # opposite shared-memory slot before main performs GAE + PPO update.
+                prefetch_slot: str | None = None
+                prefetch_generation: int | None = None
+                if local_cycle + 1 < int(effective_cycles):
+                    next_cycle = int(cycle_global) + 1
+                    opposite_slot = 1 - int(slot_idx)
+                    prefetch_slot = "A" if opposite_slot == 0 else "B"
+                    prefetch_generation = int(async_latest_generation)
+                    next_cycle_seed = int(args.seed) + 10_000 + int(next_cycle)
+                    async_session.conn.send(
+                        (
+                            "collect",
+                            int(next_cycle),
+                            int(opposite_slot),
+                            int(prefetch_generation),
+                            int(next_cycle_seed),
+                        )
+                    )
+                advantages, returns, adv_stats = finalize_rollout_gae(
+                    buffer,
+                    n_envs=max(1, int(args.n_envs)),
+                    steps_per_env=int(steps_per_env_async),
+                    bootstrap=np.asarray(bootstrap, dtype=np.float32),
+                    gamma=float(args.gamma),
+                    gae_lambda=float(args.gae_lambda),
+                    value_std=float(value_std),
+                    value_std_state=(
+                        dict(value_std_state) if value_std_state is not None else None
+                    ),
+                    value_std_min=1.0e-3,
+                )
+                async_info.update(adv_stats)
+                adopt_rollout_value_scale({"info": async_info})
+                policy_lag_cycles = 0 if local_cycle == 0 else 1
+                async_info["async_ring"] = {
+                    "slot": slot_name,
+                    "slot_index": int(slot_idx),
+                    "behavior_weight_generation": int(weight_generation),
+                    "policy_lag_cycles": int(policy_lag_cycles),
+                    "prefetch_slot": prefetch_slot,
+                    "prefetch_weight_generation": prefetch_generation,
+                }
+                current_rollout = {
+                    "buffer": buffer,
+                    "advantages": advantages,
+                    "returns": returns,
+                    "info": async_info,
+                    "steering": async_steering,
+                    "cycle_idx": int(got_cycle),
+                    "pipeline_slot": f"async_{slot_name}",
+                }
+                pipeline_slot = f"async_{slot_name}"
+                pipeline_policy_lag = int(policy_lag_cycles)
+            elif pipeline_active:
+                if pending_future is None or pending_slot is None:
+                    raise RuntimeError("pipeline lost pending rollout future")
+                current_rollout = pending_future.result()
+                adopt_rollout_value_scale(current_rollout)
+                collected_slot = pending_slot
+                pending_future = None
+                pending_slot = None
+                got_cycle = int(current_rollout.get("cycle_idx", -1))
+                if got_cycle != int(cycle_global):
+                    raise RuntimeError(
+                        f"pipeline cycle mismatch: expected {cycle_global + 1}, "
+                        f"got {got_cycle + 1}"
+                    )
+                # Keep exactly two buffer sets live: the current slot being
+                # updated and the alternate slot being collected by the worker.
+                other_slot = "B" if collected_slot == "A" else "A"
+                rollout_slots[other_slot] = None
+                rollout_slots[collected_slot] = current_rollout
+                # Launch cycle t+1 collection from current pre-update weights while
+                # this main thread performs the cycle-t PPO update on the training model.
+                if local_cycle + 1 < int(effective_cycles):
+                    sync_infer_snapshot(infer_model, model)
+                    pending_slot = next_slot_name
+                    next_slot_name = "B" if next_slot_name == "A" else "A"
+                    pending_future = submit_pipelined_rollout(
+                        cycle_global + 1, pending_slot
+                    )
+                    current_rollout["info"]["pipeline_next_slot"] = pending_slot
+                pipeline_slot = collected_slot
+                pipeline_policy_lag = 0 if local_cycle == 0 else 1
+            else:
+                generator = torch.Generator().manual_seed(
+                    int(args.seed) + 10_000 + cycle_global
+                )
+                current_rollout = collect_cycle_rollout(
+                    cycle_idx=cycle_global,
+                    rollout_model=model,
+                    rollout_device=device,
+                    generator=generator,
+                    slot_name="sync",
+                    value_std_value=float(value_std),
+                    value_std_state_snapshot=(
+                        dict(value_std_state) if value_std_state is not None else None
+                    ),
+                )
+                adopt_rollout_value_scale(current_rollout)
+                pipeline_slot = "sync"
+                pipeline_policy_lag = 0
+            if current_rollout is None:
+                raise RuntimeError("missing rollout payload")
+            buffer = current_rollout["buffer"]
+            advantages = current_rollout["advantages"]
+            returns = current_rollout["returns"]
+            rollout_info = current_rollout["info"]
+            rollout_info["pipeline_slot"] = pipeline_slot
+            rollout_info["pipeline_policy_lag"] = pipeline_policy_lag
+            steering_now = current_rollout["steering"]
+            last_steering_final = steering_now
+            next_seed += 1
+            curr_stake_totals = _stake_bucket_totals(steering_now)
+            stake_telemetry = _stake_cycle_telemetry(prev_stake_totals, curr_stake_totals)
+            prev_stake_totals = curr_stake_totals
+            if anchor_model is not None:
+                fill_anchor_logits(
+                    anchor_model,
+                    buffer,
+                    device=device,
+                    batch_size=int(args.eval_batch_size),
+                )
+            staged_cycle = buffer.stage_compact_tensors(
+                device=device,
+                non_blocking=bool(runtime_cfg["non_blocking_staging"]),
+                include_privileged=bool(getattr(model, "use_privileged_critic", False)),
+            )
+            actor_before = hashes_prev["actor"]
+            critic_before = hashes_prev["critic"]
+            macro_trunk_before_cycle = hashes_prev["macro_trunk"]
+            subset_before_cycle = hashes_prev["subset"]
+            staleness_stats: dict[str, Any] | None = None
+            if async_active:
+                metrics_pre, staleness_stats = eval_pre_and_staleness(
+                    model,
+                    buffer,
+                    returns,
+                    value_std=value_std,
+                    device=device,
+                    args=args,
+                    batch_size=int(getattr(args, "eval_batch_size", 4096)),
+                    # Producer behavior log-probs are recorded in fp32; measure
+                    # weight staleness in the same precision (no bf16 noise floor).
+                    amp_bf16=False,
+                    staged=staged_cycle,
+                )
+                rollout_info["staleness_kl"] = staleness_stats["staleness_kl"]
+                rollout_info["staleness_max_abs_logp_diff"] = staleness_stats[
+                    "staleness_max_abs_logp_diff"
+                ]
+                rollout_info["staleness_clip_fraction"] = staleness_stats[
+                    "staleness_clip_fraction"
+                ]
+                rollout_info["staleness_rows"] = staleness_stats["staleness_rows"]
+                print(
+                    f"[async-ring] cycle={cycle_global + 1} "
+                    f"staleness_kl={staleness_stats['staleness_kl']:.6f} "
+                    f"max_abs_logp_diff={staleness_stats['staleness_max_abs_logp_diff']:.6f} "
+                    f"clip_frac={staleness_stats['staleness_clip_fraction']:.4f}",
+                    flush=True,
+                )
+            else:
+                metrics_pre = evaluate_buffer(
+                    model,
+                    buffer,
+                    returns,
+                    value_std=value_std,
+                    device=device,
+                    batch_size=args.eval_batch_size,
+                    staged=staged_cycle,
+                )
+            ppo_stats = ppo_update(
+                model=model,
+                optimizer=optimizer,
+                buffer=buffer,
+                returns=returns,
+                advantages=advantages,
+                beta=beta,
+                args=args,
+                device=device,
+                non_blocking_staging=bool(runtime_cfg["non_blocking_staging"]),
+                critic_only=critic_only_cycle,
+                amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
+                staged=staged_cycle,
+            )
+            post_eval_interval = max(1, int(getattr(args, "post_eval_interval", 1)))
+            run_post_eval = (
+                post_eval_interval == 1
+                or (local_cycle + 1) % post_eval_interval == 0
+                or local_cycle == int(effective_cycles) - 1
+            )
+            metrics_post = (
+                evaluate_buffer(
+                    model,
+                    buffer,
+                    returns,
+                    value_std=value_std,
+                    device=device,
+                    batch_size=args.eval_batch_size,
+                    staged=staged_cycle,
+                )
+                if run_post_eval
+                else None
+            )
+            del staged_cycle
+            finite_keys = [
+                "policy_loss",
+                "value_loss",
+                "entropy_loss",
+                "macro_entropy",
+                "approx_kl",
+                "teacher_kl_temp",
+            ]
+            if bool(getattr(args, "enable_subset_scorer", False)):
+                finite_keys.extend(["subset_entropy", "grad_norm"])
+            if pointer_mode:
+                finite_keys.extend(
+                    ["type_entropy", "pointer_entropy", "card_target_entropy"]
+                )
+            if not all(math.isfinite(float(ppo_stats[k])) for k in finite_keys):
+                raise RuntimeError(f"Non-finite PPO stats: {ppo_stats}")
+            if async_active:
+                if async_storage is None or async_weight_layout is None:
+                    raise RuntimeError("async ring weight block is not initialized")
+                async_latest_generation += 1
+                sd_now = dict(model.state_dict())
+                write_state_dict_to_shared(
+                    async_storage.weights,
+                    async_weight_layout,
+                    sd_now,
+                    generation=int(async_latest_generation),
+                )
+                hashes_after_cycle = model_weight_hashes_from_shared(
+                    async_storage.weights,
+                    async_weight_layout,
+                    key_order=list(sd_now.keys()),
+                )
+                async_ring_info = rollout_info.get("async_ring")
+                if isinstance(async_ring_info, dict):
+                    async_ring_info["post_update_weight_generation"] = int(
+                        async_latest_generation
+                    )
+            else:
+                hashes_after_cycle = model_weight_hashes(model)
+            actor_after = hashes_after_cycle["actor"]
+            critic_after = hashes_after_cycle["critic"]
+            macro_trunk_after_cycle = hashes_after_cycle["macro_trunk"]
+            subset_after_cycle = hashes_after_cycle["subset"]
+            macro_trunk_hash_changed_cycle = (
+                macro_trunk_before_cycle != macro_trunk_after_cycle
+            )
+            subset_hash_changed_cycle = subset_before_cycle != subset_after_cycle
+            if critic_only_cycle and actor_after != actor_before:
+                raise RuntimeError(
+                    "Critic burn-in modified encoder/actor/subset weights "
+                    f"(cycle {cycle_global + 1})"
+                )
+            if freeze_macro_trunk and macro_trunk_hash_changed_cycle:
+                raise RuntimeError(
+                    "--freeze-macro-trunk violated: encoder/36-macro weights changed "
+                    f"(cycle {cycle_global + 1})"
+                )
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            cycle_elapsed_s = round(time.monotonic() - cycle_t0, 2)
+            record = {
+                "stage": "ppo",
+                "cycle": cycle_global + 1,
+                "progress": round(progress, 6),
+                "beta": round(float(beta), 8),
+                "lr": round(lr_now, 10),
+                "critic_burnin_cycle": bool(critic_only_cycle),
+                "freeze_macro_trunk": bool(freeze_macro_trunk),
+                "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
+                "reward_mode": reward_mode,
+                "shop_ent_mult": shop_ent_mult,
+                "macro_entropy": float(ppo_stats.get("macro_entropy", 0.0)),
+                "subset_entropy": float(ppo_stats.get("subset_entropy", 0.0)),
+                "policy_head_mode": requested_head_mode,
+                "stake_telemetry": stake_telemetry,
+                "kl_anchor_checkpoint": (
+                    str(kl_anchor_checkpoint) if kl_anchor_checkpoint is not None else None
+                ),
+                "stop_on_win": bool(args.stop_on_win),
+                "schedule": schedule.state_dict(),
+                "rollout": rollout_info,
+                "ppo": ppo_stats,
+                "metrics_pre": metrics_pre,
+                "metrics_post": metrics_post,
+                "cell_weighted_ev_pre": metrics_pre["value_buckets"]["cell_weighted_ev"],
+                "cell_weighted_ev_post": (
+                    metrics_post["value_buckets"]["cell_weighted_ev"]
+                    if metrics_post is not None
+                    else None
+                ),
+                "post_eval_skipped": metrics_post is None,
+                "actor_hash_changed": actor_before != actor_after,
+                "critic_hash_changed": critic_before != critic_after,
+                "macro_trunk_hash_changed": bool(macro_trunk_hash_changed_cycle),
+                "subset_hash_changed": bool(subset_hash_changed_cycle),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "cycle_elapsed_s": cycle_elapsed_s,
+                "cuda_peak_allocated_mb": (
+                    round(torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0), 1)
+                    if device.type == "cuda"
+                    else None
+                ),
+            }
+            if pointer_mode:
+                record["type_entropy"] = float(
+                    ppo_stats.get("type_entropy", ppo_stats.get("macro_entropy", 0.0))
+                )
+                record["pointer_entropy"] = float(
+                    ppo_stats.get("pointer_entropy", 0.0)
+                )
+                record["card_target_entropy"] = float(
+                    ppo_stats.get("card_target_entropy", 0.0)
+                )
+            if async_active:
+                record["async_ring"] = dict(rollout_info.get("async_ring") or {})
+                record["staleness_kl"] = (
+                    float(staleness_stats["staleness_kl"])
+                    if staleness_stats is not None
+                    else 0.0
+                )
+                record["staleness_max_abs_logp_diff"] = (
+                    float(staleness_stats["staleness_max_abs_logp_diff"])
+                    if staleness_stats is not None
+                    else 0.0
+                )
+                record["staleness_clip_fraction"] = (
+                    float(staleness_stats["staleness_clip_fraction"])
+                    if staleness_stats is not None
+                    else 0.0
+                )
+            if plr_manager is not None:
+                plr_now = rollout_info.get("plr") or plr_manager.telemetry()
+                record["plr"] = plr_now
+                for key in (
+                    "plr_buffer_size",
+                    "plr_unique_seeds_seen",
+                    "plr_replay_fraction",
+                    "plr_mean_score",
+                ):
+                    record[key] = plr_now[key]
+            records.append(record)
+            print(
+                f"[ppo] cycle={cycle_global + 1} beta={beta:.5f} "
+                f"pre_ev={metrics_pre['overall']['value_ev']:.4f} "
+                f"pre_mse={metrics_pre['overall']['value_mse_norm']:.4f} "
+                f"val_mean={metrics_pre['overall']['pred_mean_norm']:.4f} "
+                f"approx_kl={ppo_stats['approx_kl']:.4f} "
+                f"clip={ppo_stats['clip_fraction']:.3f} "
+                f"pg={ppo_stats['policy_loss']:.4f} vf={ppo_stats['value_loss']:.4f} "
+                f"kl_t1={ppo_stats['teacher_kl_t1']:.4f} "
+                f"kl_t15={ppo_stats['teacher_kl_temp']:.4f} epochs={ppo_stats['epochs_run']} "
+                f"macro_ent={ppo_stats.get('macro_entropy', 0.0):.4f}"
+                + (
+                    f" ptr_ent={ppo_stats.get('pointer_entropy', 0.0):.4f}"
+                    f" card_ent={ppo_stats.get('card_target_entropy', 0.0):.4f}"
+                    if pointer_mode
+                    else ""
+                )
+                + (
+                    f" sub_ent={ppo_stats.get('subset_entropy', 0.0):.4f}"
+                    f" gnorm={ppo_stats.get('grad_norm', 0.0):.3f}"
+                    if bool(getattr(args, "enable_subset_scorer", False))
+                    else ""
+                ),
+                flush=True,
+            )
+            print(
+                "  phase pre top1/kl1/ev: "
+                + " ".join(
+                    f"{name}={m['top1_match']:.3f}/{m['kl_t1']:.3f}/{m['value_ev']:.3f}"
+                    for name, m in metrics_pre["per_phase"].items()
+                ),
+                flush=True,
+            )
+            steering_line = {
+                "cycle": cycle_global + 1,
+                "progress": round(progress, 6),
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "collect_elapsed_s": rollout_info.get("collect_elapsed_s"),
+                "macro_entropy": float(ppo_stats.get("macro_entropy", 0.0)),
+                "subset_entropy": float(ppo_stats.get("subset_entropy", 0.0)),
+                "stake_telemetry": stake_telemetry,
+                "steering": steering_now,
+            }
+            if async_active and staleness_stats is not None:
+                steering_line["staleness_kl"] = float(
+                    staleness_stats["staleness_kl"]
+                )
+                steering_line["async_ring"] = dict(
+                    rollout_info.get("async_ring") or {}
+                )
+            if plr_manager is not None:
+                plr_now = rollout_info.get("plr") or plr_manager.telemetry()
+                steering_line["plr"] = plr_now
+                for key in (
+                    "plr_buffer_size",
+                    "plr_unique_seeds_seen",
+                    "plr_replay_fraction",
+                    "plr_mean_score",
+                ):
+                    steering_line[key] = plr_now[key]
+            with steering_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(steering_line) + "\n")
+            print(
+                "  steering: "
+                f"episodes={steering_now['episodes_finished']} "
+                f"losses={steering_now['losses']} "
+                f"near_loss={steering_now['near_loss_rate_pct']:.1f}% "
+                f"boss_share={steering_now['boss_death_share_pct']:.1f}% "
+                f"reroll_boss_used_when_avail="
+                f"{steering_now['reroll_boss_used_when_available_rate_pct']:.1f}% "
+                f"oneshot_on_loss={steering_now['missed_oneshot_clear_on_loss_rate_pct']:.1f}% "
+                + " ".join(
+                    f"{bucket}:ep={m['episodes']}/win={m['win_rate_pct']:.1f}%/ante={m['mean_ante']:.2f}"
+                    for bucket, m in (steering_now.get("by_stake_bucket") or {}).items()
+                ),
+                flush=True,
+            )
+            print(
+                "  cycle_stake: "
+                + " ".join(
+                    f"{bucket}:ep={m['episodes']}/win={m['win_rate_pct']:.1f}%/ante={m['mean_ante']:.2f}"
+                    for bucket, m in stake_telemetry.items()
+                )
+                + f" macro_ent={float(ppo_stats.get('macro_entropy', 0.0)):.4f}"
+                + f" sub_ent={float(ppo_stats.get('subset_entropy', 0.0)):.4f}",
+                flush=True,
+            )
+
+            ppo_last_metrics = {
+                "approx_kl": ppo_stats["approx_kl"],
+                "value_ev": metrics_pre["overall"]["value_ev"],
+                "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
+                "beta": beta,
+                "progress": progress,
+                "clip_fraction": ppo_stats["clip_fraction"],
+                "teacher_kl_t1": ppo_stats["teacher_kl_t1"],
+                "teacher_kl_temp": ppo_stats["teacher_kl_temp"],
+            }
+            online_state = {
+                "stage": "ppo",
+                "critic_cycle": critic_cycle,
+                "ppo_cycle": cycle_global + 1,
+                "next_seed": next_seed,
+                "schedule": schedule.state_dict(),
+                "kl_anchor_checkpoint": (
+                    str(kl_anchor_checkpoint) if kl_anchor_checkpoint is not None else None
+                ),
+                "ppo_last_metrics": ppo_last_metrics,
+                "actor_hash": actor_after,
+                "critic_hash": critic_after,
+            }
+            if value_std_dynamic:
+                online_state["value_std_dynamic"] = True
+                online_state["value_std_state"] = (
+                    {k: float(v) for k, v in value_std_state.items()}
+                    if value_std_state is not None
+                    else {}
+                )
+            if plr_manager is not None:
+                online_state["plr"] = plr_manager.state_dict()
+            if warm_start_meta:
+                online_state["warm_start"] = warm_start_meta
+            _save_cycle_checkpoint(
+                args,
+                model,
+                cfg,
+                stats,
+                online_state,
+                optimizer=optimizer,
+                cycle=resume_cycle_base + local_cycle + 1,
+                global_cycle=cycle_global + 1,
+                obs_version=requested_version,
+                milestone_state=milestone_state,
+            )
+            hashes_prev = hashes_after_cycle
+        completed_all_cycles = True
+    finally:
+        if pipeline_executor is not None:
+            if pending_future is not None:
+                try:
+                    pending_future.result()
+                except Exception:
+                    pass
+            pipeline_executor.shutdown(wait=True, cancel_futures=True)
+        if async_session is not None:
+            try:
+                if completed_all_cycles:
+                    async_session.graceful_stop(graceful_timeout=5.0)
+                else:
+                    async_session.close(graceful_timeout=0.2)
+            except Exception as exc:
+                async_cleanup = {
+                    "cleanup_error": f"{type(exc).__name__}: {exc}"
+                }
+            finally:
+                session_cleanup = async_session.cleanup_report()
+                if async_cleanup:
+                    session_cleanup = {**session_cleanup, **async_cleanup}
+                async_cleanup = session_cleanup
+                runtime_cfg["async_cleanup"] = dict(async_cleanup)
+                if async_storage is not None:
+                    runtime_cfg["async_shared_memory"] = {
+                        **async_storage.report(),
+                        "cleanup": dict(async_cleanup),
+                    }
+                print(
+                    f"[async-ring] cleanup child_joined="
+                    f"{async_cleanup.get('child_joined')} "
+                    f"exitcode={async_cleanup.get('child_exitcode')} "
+                    f"terminated={async_cleanup.get('child_terminated')} "
+                    f"shm_cleaned={async_cleanup.get('shm_cleaned')}",
+                    flush=True,
+                )
+
+    actor_after_all = hashes_prev["actor"]
+    macro_trunk_hash_after_all = hashes_prev["macro_trunk"]
+    subset_hash_after_all = hashes_prev["subset"]
+    macro_trunk_hash_changed = macro_trunk_hash_before_all != macro_trunk_hash_after_all
+    if freeze_macro_trunk and macro_trunk_hash_changed:
+        raise RuntimeError(
+            "--freeze-macro-trunk violated: encoder/36-macro weights changed during training"
+        )
+    summary = {
+        "stage": "ppo",
+        "runtime_config": runtime_cfg,
+        "checkpoint_in": (
+            str(input_checkpoint) if input_checkpoint is not None else "fresh_random_init"
+        ),
+        "checkpoint_out": str(args.out),
+        "fresh_init": bool(input_checkpoint is None),
+        "obs_version": requested_version,
+        "warm_start": warm_start_meta,
+        "resume_partial_requested": bool(getattr(args, "resume_partial", False)),
+        "optimize_order": bool(getattr(args, "optimize_order", False)),
+        "rollout_steps": args.rollout_steps,
+        "cycles": records,
+        "actor_hash_before": actor_before_all,
+        "actor_hash_after": actor_after_all,
+        "macro_trunk_hash_before": macro_trunk_hash_before_all,
+        "macro_trunk_hash_after": macro_trunk_hash_after_all,
+        "macro_trunk_hash_changed": bool(macro_trunk_hash_changed),
+        "subset_hash_before": subset_hash_before_all,
+        "subset_hash_after": subset_hash_after_all,
+        "subset_hash_changed": bool(subset_hash_before_all != subset_hash_after_all),
+        "freeze_macro_trunk": bool(freeze_macro_trunk),
+        "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
+        "mlp_teacher_loaded": bool(mlp_teacher_loaded),
+        "kl_anchor_checkpoint": (
+            str(kl_anchor_checkpoint) if kl_anchor_checkpoint is not None else None
+        ),
+        "value_mean": value_mean,
+        "value_std": value_std,
+        "value_std_dynamic": bool(value_std_dynamic),
+        "value_std_state": (
+            {k: float(v) for k, v in value_std_state.items()}
+            if value_std_state is not None
+            else None
+        ),
+        "play_score_prior_init": play_score_prior_init,
+        "reward_mode": reward_mode,
+        "shop_ent_mult": shop_ent_mult,
+        "combat_ent_mult": combat_ent_mult,
+        "macro_entropy_mean": (
+            round(
+                float(
+                    np.mean(
+                        [float(r.get("macro_entropy", 0.0)) for r in records]
+                    )
+                ),
+                6,
+            )
+            if records
+            else 0.0
+        ),
+        "subset_entropy_mean": (
+            round(
+                float(
+                    np.mean(
+                        [float(r.get("subset_entropy", 0.0)) for r in records]
+                    )
+                ),
+                6,
+            )
+            if records
+            else 0.0
+        ),
+        "policy_head_mode": requested_head_mode,
+        "enable_subset_scorer": bool(getattr(args, "enable_subset_scorer", False)),
+        "subset_ent_coef": float(getattr(args, "subset_ent_coef", 0.0)),
+        "value_scale_before": {
+            "value_mean": float(value_scale_before[0]),
+            "value_std": float(value_scale_before[1]),
+        },
+        "value_scale_overridden": bool(
+            value_std_override_arg is not None or value_mean_override_arg is not None
+        ),
+        "stop_on_win": bool(args.stop_on_win),
+        "reset_critic_head": bool(reset_critic_head_requested),
+        "critic_burnin_cycles": int(burnin_cycles),
+        "critic_burnin_lr": float(getattr(args, "critic_lr", args.lr)),
+        "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),
+        "steering_log": str(steering_log_path),
+        "steering_final": (
+            dict(last_steering_final)
+            if async_active and last_steering_final is not None
+            else (
+                json.loads(rollout_state.env.steering_metrics_json())
+                if rollout_state is not None
+                else {}
+            )
+        ),
+        "elapsed_s": round(time.monotonic() - t0, 2),
+    }
+    if async_requested:
+        staleness_values = [
+            float(r.get("staleness_kl", 0.0)) for r in records if "staleness_kl" in r
+        ]
+        summary["async_ring_buffer"] = {
+            "requested": bool(async_requested),
+            "active": bool(async_active),
+            "fallback_reason": async_fallback_reason,
+            "producer_device": async_producer_device if async_active else None,
+            "producer_pid": async_producer_pid,
+            "policy_lag_cycles": 1 if async_active else 0,
+            "slot_capacity": int(total_steps_async) if async_active else None,
+            "steps_per_env": int(steps_per_env_async) if async_active else None,
+            "shared_memory": (
+                dict(runtime_cfg.get("async_shared_memory") or {})
+                if async_active
+                else None
+            ),
+            "weight_layout": (
+                {
+                    "field_count": len(async_weight_layout["fields"]),
+                    "used_bytes": int(async_weight_layout["used_bytes"]),
+                    "total_bytes": int(async_weight_layout["total_bytes"]),
+                    "initial_generation": 1,
+                    "final_generation": int(async_latest_generation),
+                }
+                if async_active and async_weight_layout is not None
+                else None
+            ),
+            "cleanup": dict(async_cleanup) if async_cleanup is not None else None,
+            "staleness_kl_mean": (
+                round(float(np.mean(staleness_values)), 8)
+                if staleness_values
+                else None
+            ),
+            "staleness_kl_max": (
+                round(float(np.max(staleness_values)), 8)
+                if staleness_values
+                else None
+            ),
+            "staleness_kl_by_cycle": [
+                round(float(v), 8) for v in staleness_values
+            ],
+        }
+    if plr_manager is not None:
+        summary["plr"] = {
+            "enabled": True,
+            "restored_from_checkpoint": bool(plr_restored),
+            "seed_prefix": str(getattr(args, "seed_prefix", "")),
+            "replay_prob": float(getattr(args, "plr_replay_prob", 0.30)),
+            "buffer_size": int(plr_effective_capacity),
+            "capacity": int(plr_effective_capacity),
+            "per_stake_capacity": int(plr_per_stake_cap),
+            "staleness_coef": float(getattr(args, "plr_staleness_coef", 0.30)),
+            "temperature": float(plr_effective_temperature),
+            "ready_size": int(plr_effective_warmup),
+            "per_stake_warmup": int(plr_per_stake_warmup),
+            "stratified": bool(plr_stratified),
+            "max_replays": int(plr_max_replays),
+            "score_mode": str(plr_score_mode),
+            "stake_mixture": [
+                [int(s), float(w)] for s, w in plr_manager.stake_mixture
+            ],
+            "final": plr_manager.telemetry(),
+        }
+    summary_path = args.summary_out or args.out.with_suffix(".summary.json")
+    atomic_write_json(summary_path, summary)
+
+

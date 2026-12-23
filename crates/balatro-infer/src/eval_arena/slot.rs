@@ -1,0 +1,1233 @@
+//! Single-game `EvalSlot` state machine.
+
+use super::*;
+
+pub(super) struct EvalSlot {
+    pub(super) active: bool,
+    pub(super) optimize_order: bool,
+    pub(super) game: Option<Game>,
+    pub(super) solver_scratch: SolverScratch,
+    pub(super) steps: u64,
+    pub(super) blinds_beaten: u64,
+    pub(super) swaps_this_hand: usize,
+    pub(super) rerolls_this_shop: usize,
+    pub(super) last_phase: Option<Phase>,
+    pub(super) recorded_ante4_jokers: bool,
+    pub(super) run_hit_interest_cap: bool,
+    pub(super) run_bought_voucher: bool,
+    pub(super) run_filled_jokers: bool,
+    pub(super) run_rerolls: usize,
+    pub(super) pending_discard_prev_score: Option<f64>,
+    pub(super) last_blind_name: Option<String>,
+    pub(super) last_blind_is_boss: bool,
+    pub(super) last_consumables_len: usize,
+    pub(super) run_oneshot_opportunities: usize,
+    pub(super) run_missed_oneshot_clears: usize,
+    pub(super) run_shop_exit_dollars_sum: f64,
+    pub(super) run_shop_exit_count: usize,
+    pub(super) run_shop_exit_at_cap_count: usize,
+    pub(super) run_shop_action_count: usize,
+    pub(super) run_buy_and_use_count: usize,
+    pub(super) run_ante4_jokers: Option<usize>,
+    pub(super) run_reroll_boss_available: bool,
+    pub(super) run_reroll_boss_used: bool,
+    pub(super) run_reroll_boss_available_decisions: usize,
+    pub(super) run_reroll_boss_used_decisions: usize,
+    pub(super) run_held_jokers: HashSet<String>,
+    pub(super) run_held_consumables: HashSet<String>,
+    pub(super) last_obs_phase: Option<PhaseKind>,
+    pub(super) shop_offers_pending: bool,
+    pub(super) current_seed: String,
+
+    pub(super) snap: Option<StateSnapshot>,
+    pub(super) mask: Option<ActionMask>,
+    pub(super) pointer_mask: Option<PointerMask>,
+    pub(super) combat: Option<CombatSolution>,
+    pub(super) play_candidates: CombatCandidates,
+    pub(super) play_subsets: PlaySubsets,
+    pub(super) obs: [f32; HYBRID_OBS_DIM],
+    pub(super) action_mask: [bool; NUM_MACRO_ACTIONS],
+    pub(super) token: EntityTokens,
+    pub(super) token_version: TokenVersion,
+    pub(super) physics_cache: PhysicsProbeCache,
+    pub(super) token_truncation_total: [u64; TOKEN_GROUPS],
+    pub(super) metrics: ArenaMetrics,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ArenaCfg<'a> {
+    pub(super) n_games: usize,
+    pub(super) seed_offset: usize,
+    pub(super) seed_prefix: &'a str,
+    pub(super) stake: u8,
+    pub(super) back: CenterId,
+    pub(super) max_steps: u64,
+    pub(super) num_macro_actions: usize,
+    pub(super) stop_on_win: bool,
+}
+
+impl EvalSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            active: false,
+            optimize_order: false,
+            game: None,
+            solver_scratch: SolverScratch::default(),
+            steps: 0,
+            blinds_beaten: 0,
+            swaps_this_hand: 0,
+            rerolls_this_shop: 0,
+            last_phase: None,
+            recorded_ante4_jokers: false,
+            run_hit_interest_cap: false,
+            run_bought_voucher: false,
+            run_filled_jokers: false,
+            run_rerolls: 0,
+            pending_discard_prev_score: None,
+            last_blind_name: None,
+            last_blind_is_boss: false,
+            last_consumables_len: 0,
+            run_oneshot_opportunities: 0,
+            run_missed_oneshot_clears: 0,
+            run_shop_exit_dollars_sum: 0.0,
+            run_shop_exit_count: 0,
+            run_shop_exit_at_cap_count: 0,
+            run_shop_action_count: 0,
+            run_buy_and_use_count: 0,
+            run_ante4_jokers: None,
+            run_reroll_boss_available: false,
+            run_reroll_boss_used: false,
+            run_reroll_boss_available_decisions: 0,
+            run_reroll_boss_used_decisions: 0,
+            run_held_jokers: HashSet::new(),
+            run_held_consumables: HashSet::new(),
+            last_obs_phase: None,
+            shop_offers_pending: false,
+            current_seed: String::new(),
+            snap: None,
+            mask: None,
+            pointer_mask: None,
+            combat: None,
+            play_candidates: CombatCandidates::default(),
+            play_subsets: PlaySubsets::default(),
+            obs: [0.0; HYBRID_OBS_DIM],
+            action_mask: [false; NUM_MACRO_ACTIONS],
+            token: EntityTokens::zeroed(),
+            token_version: TokenVersion::V7,
+            physics_cache: PhysicsProbeCache::default(),
+            token_truncation_total: [0; TOKEN_GROUPS],
+            metrics: ArenaMetrics::default(),
+        }
+    }
+
+    pub(super) fn start_next_game(
+        &mut self,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= cfg.n_games {
+                self.active = false;
+                self.game = None;
+                return Ok(false);
+            }
+            let seed = format!("{}{}", cfg.seed_prefix, cfg.seed_offset + idx);
+            self.current_seed = seed.clone();
+            let game = Game::new_run(&RunSpec {
+                back: cfg.back,
+                stake: cfg.stake,
+                seed,
+                challenge: None,
+            })?;
+            self.steps = 0;
+            self.blinds_beaten = 0;
+            self.swaps_this_hand = 0;
+            self.rerolls_this_shop = 0;
+            self.last_phase = None;
+            self.recorded_ante4_jokers = false;
+            self.run_hit_interest_cap = false;
+            self.run_bought_voucher = false;
+            self.run_filled_jokers = false;
+            self.run_rerolls = 0;
+            self.pending_discard_prev_score = None;
+            self.last_blind_name = None;
+            self.last_blind_is_boss = false;
+            self.last_consumables_len = 0;
+            self.run_oneshot_opportunities = 0;
+            self.run_missed_oneshot_clears = 0;
+            self.run_shop_exit_dollars_sum = 0.0;
+            self.run_shop_exit_count = 0;
+            self.run_shop_exit_at_cap_count = 0;
+            self.run_shop_action_count = 0;
+            self.run_buy_and_use_count = 0;
+            self.run_ante4_jokers = None;
+            self.run_reroll_boss_available = false;
+            self.run_reroll_boss_used = false;
+            self.run_reroll_boss_available_decisions = 0;
+            self.run_reroll_boss_used_decisions = 0;
+            self.run_held_jokers.clear();
+            self.run_held_consumables.clear();
+            self.last_obs_phase = None;
+            self.shop_offers_pending = false;
+            self.game = Some(game);
+
+            if self.prepare_decision(cfg.max_steps, cfg.num_macro_actions, cfg.stop_on_win)? {
+                self.active = true;
+                return Ok(true);
+            }
+            self.finish_current_game(cfg.max_steps, false, cfg.stop_on_win);
+        }
+    }
+
+    /// Advance auto steps (`CashOut`, `SwapJokersRight`) until a policy decision is needed or game ends.
+    pub(super) fn prepare_decision(
+        &mut self,
+        max_steps: u64,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+    ) -> Result<bool, String> {
+        let Some(ref mut game) = self.game else {
+            return Ok(false);
+        };
+        self.play_candidates = CombatCandidates::default();
+        self.play_subsets.clear();
+
+        while game.gs.phase != Phase::GameOver && self.steps < max_steps {
+            if stop_on_win && game.gs.won {
+                break;
+            }
+            if repair_deadlocked_pack(game) {
+                continue;
+            }
+            if self.last_phase != Some(game.gs.phase) {
+                if game.gs.phase != Phase::SelectingHand {
+                    self.swaps_this_hand = 0;
+                }
+                if game.gs.phase != Phase::Shop {
+                    self.rerolls_this_shop = 0;
+                }
+                self.last_phase = Some(game.gs.phase);
+            }
+
+            if game.gs.phase == Phase::RoundEval {
+                let mask = extract_action_mask(game);
+                if mask.can_cash_out && game.step(&Action::CashOut).is_ok() {
+                    self.steps += 1;
+                    self.swaps_this_hand = 0;
+                    continue;
+                }
+            }
+
+            let mut play_candidates = CombatCandidates::default();
+            let mut play_subsets = PlaySubsets::default();
+            let mut combat = if game.gs.phase == Phase::SelectingHand {
+                let check_swaps = self.swaps_this_hand < 4;
+                let (sol, cands) = solve_combat_with_subsets_and_candidates_opt(
+                    game,
+                    check_swaps,
+                    self.optimize_order,
+                    &mut self.solver_scratch,
+                    &mut play_subsets,
+                );
+                play_candidates = cands;
+                if !self.optimize_order
+                    && check_swaps
+                    && let Some(ref s) = sol
+                    && let Some(&swap_idx) = s.joker_swaps.first()
+                    && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+                {
+                    self.steps += 1;
+                    self.swaps_this_hand += 1;
+                    continue;
+                }
+                sol
+            } else {
+                None
+            };
+
+            let snap = extract_snapshot(game);
+            let (mask, pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(game);
+            if let Some(sol) = combat.as_mut() {
+                enrich_combat_features(&snap, &mask, sol);
+            }
+            observe_card_telemetry(
+                &mut self.metrics,
+                &mut self.run_held_jokers,
+                &mut self.run_held_consumables,
+                &mut self.last_obs_phase,
+                &mut self.shop_offers_pending,
+                &snap,
+            );
+
+            self.last_consumables_len = snap.consumables.len();
+            if let Some(ref b) = snap.blind {
+                self.last_blind_name = Some(b.name.clone());
+                self.last_blind_is_boss = b.is_boss;
+            }
+            if snap.joker_limit > 0 && snap.jokers.len() >= snap.joker_limit {
+                self.run_filled_jokers = true;
+            }
+            if !self.recorded_ante4_jokers
+                && snap.ante == 4
+                && game.gs.phase == Phase::SelectingHand
+            {
+                self.metrics.ante4_jokers_sum += snap.jokers.len() as f64;
+                self.metrics.ante4_jokers_samples += 1;
+                self.run_ante4_jokers = Some(snap.jokers.len());
+                self.recorded_ante4_jokers = true;
+            }
+            if game.gs.phase == Phase::SelectingHand
+                && let Some(prev_score) = self.pending_discard_prev_score.take()
+            {
+                let cur_score = combat.as_ref().map_or(0.0, |c| c.expected_score);
+                self.metrics.discard_eval_total += 1;
+                if cur_score <= prev_score {
+                    self.metrics.discard_zero_gain += 1;
+                }
+            }
+
+            let hint = combat.as_ref().map(|s| CombatHint {
+                expected_score: s.expected_score,
+                clears_blind: s.clears_blind,
+                hand_type: s.hand_type.clone(),
+                best_discard_ev: s.best_discard_ev,
+                discard_upgrade_prob: s.discard_upgrade_prob,
+                best_chips: s.best_chips,
+                best_mult: s.best_mult,
+            });
+            let (obs, amask) = if self.token_version.uses_v8_layout() {
+                (
+                    [0.0f32; HYBRID_OBS_DIM],
+                    encode_macro_mask(&snap, &mask, hint.as_ref(), num_macro_actions),
+                )
+            } else {
+                encode_hybrid_obs_and_mask(&snap, &mask, hint.as_ref(), num_macro_actions)
+            };
+            let boss_impact = estimate_boss_impact(&snap);
+            let physics_hint = if self.token_version.uses_v8_layout() {
+                Some(compute_physics_hint_cached(game, &mut self.physics_cache))
+            } else {
+                None
+            };
+            let token = encode_entity_tokens_for(
+                self.token_version,
+                &snap,
+                hint.as_ref(),
+                Some(&boss_impact),
+                physics_hint.as_ref(),
+            );
+            for (total, &count) in self
+                .token_truncation_total
+                .iter_mut()
+                .zip(token.truncation.iter())
+            {
+                *total += u64::from(count);
+            }
+            self.token = token;
+            self.obs = obs;
+            self.action_mask = amask;
+            self.snap = Some(snap);
+            self.mask = Some(mask);
+            self.pointer_mask = Some(pointer_mask);
+            self.combat = combat;
+            if game.gs.phase == Phase::SelectingHand {
+                self.play_candidates = play_candidates;
+                self.play_subsets = play_subsets;
+            } else {
+                self.play_subsets.clear();
+            }
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    /// Read-only solver PlayHand/Discard bitmasks for the current state (BC warm-up only).
+    pub(super) fn solver_card_masks(&self) -> (u32, u32) {
+        let Some(ref snap) = self.snap else {
+            return (0, 0);
+        };
+        let Some(ref mask) = self.mask else {
+            return (0, 0);
+        };
+        if self.game.as_ref().map(|g| g.gs.phase) != Some(Phase::SelectingHand) {
+            return (0, 0);
+        }
+        let play_indices: Vec<usize> = if let Some(ref sol) = self.combat {
+            sol.play_indices.clone()
+        } else if !mask.forced_hand_indices.is_empty() {
+            mask.forced_hand_indices.iter().take(5).copied().collect()
+        } else {
+            vec![0]
+        };
+        let mut discard_indices = smart_discard_indices(snap, mask, self.combat.as_ref());
+        if discard_indices.is_empty() {
+            discard_indices = fallback_discard_picks(snap, mask);
+        }
+        (
+            card_mask_from_indices(&play_indices),
+            card_mask_from_indices(&discard_indices),
+        )
+    }
+
+    pub(super) fn combat_candidates(&self) -> (CombatCandidates, DiscardCandidates) {
+        if self.game.as_ref().map(|g| g.gs.phase) != Some(Phase::SelectingHand) {
+            return (CombatCandidates::default(), DiscardCandidates::default());
+        }
+        let (Some(snap), Some(mask)) = (self.snap.as_ref(), self.mask.as_ref()) else {
+            return (CombatCandidates::default(), DiscardCandidates::default());
+        };
+        (
+            self.play_candidates,
+            extract_discard_candidates(snap, mask, self.combat.as_ref()),
+        )
+    }
+
+    pub(super) fn step_action_internal(
+        &mut self,
+        macro_id: usize,
+        card_mask: Option<u32>,
+        followup_macro: Option<usize>,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        if !self.active {
+            return Ok(false);
+        }
+
+        let Some(ref mut game) = self.game else {
+            self.active = false;
+            return Ok(false);
+        };
+        let Some(ref snap) = self.snap else {
+            self.active = false;
+            return Ok(false);
+        };
+        let Some(ref mask) = self.mask else {
+            self.active = false;
+            return Ok(false);
+        };
+
+        self.metrics.decisions += 1;
+        if mask.can_reroll_boss {
+            self.run_reroll_boss_available = true;
+            self.run_reroll_boss_available_decisions += 1;
+        }
+
+        let cur_phase = game.gs.phase;
+        let cur_combat_clears = self.combat.as_ref().is_some_and(|c| c.clears_blind);
+        let cur_combat_score = self.combat.as_ref().map(|c| c.expected_score);
+
+        let canonical_op = canonical_op_for_macro(macro_id);
+        let was_reroll_guard = cur_phase == Phase::Shop
+            && canonical_op == MacroOp::Reroll
+            && self.rerolls_this_shop >= 3;
+        let mut rerolls = self.rerolls_this_shop;
+        let legacy_action = {
+            let policy = crate::env_common::DefaultActionPolicy {
+                combat: self.combat.as_ref(),
+            };
+            resolve_macro_action(macro_id, cur_phase, snap, mask, &policy, &mut rerolls)
+        };
+        self.rerolls_this_shop = rerolls;
+        let chosen_op_str: &'static str = if was_reroll_guard {
+            "NextRound"
+        } else if canonical_op == MacroOp::SwapJokersRight && cur_phase == Phase::SelectingHand {
+            "PlayHand"
+        } else {
+            canonical_op.as_str()
+        };
+        if was_reroll_guard {
+            self.metrics.guard_overrides += 1;
+        }
+        if cur_phase == Phase::SelectingHand && matches!(macro_id, 3 | 4 | 5 | 26..=30) {
+            self.swaps_this_hand = 0;
+        }
+        if canonical_op == MacroOp::UseConsumable {
+            let idx = macro_id - 31;
+            if mask
+                .usable_consumable_choices
+                .iter()
+                .any(|c| c.index == idx)
+            {
+                self.swaps_this_hand = 0;
+            }
+        }
+        let mut card_mask_attempt = false;
+        let mut card_mask_fallback = false;
+        let mut action = legacy_action.clone();
+        if let Some(mask) = card_mask
+            && mask != 0
+            && matches!(macro_id, 3 | 4)
+            && cur_phase == Phase::SelectingHand
+        {
+            card_mask_attempt = true;
+            match decode_card_mask(mask, snap.hand.len()) {
+                Some(indices) => {
+                    self.swaps_this_hand = 0;
+                    action = if macro_id == 3 {
+                        Action::PlayHand(indices)
+                    } else {
+                        Action::Discard(indices)
+                    };
+                }
+                None => {
+                    card_mask_fallback = true;
+                    action = legacy_action.clone();
+                }
+            }
+        }
+        if card_mask_attempt {
+            self.metrics.card_mask_attempts += 1;
+        }
+
+        let mut order_telemetry: Option<(f64, f64, bool, bool)> = None;
+        if self.optimize_order
+            && cur_phase == Phase::SelectingHand
+            && matches!(&action, Action::PlayHand(_))
+        {
+            let selected: Vec<usize> = match &action {
+                Action::PlayHand(v) => v.clone(),
+                _ => Vec::new(),
+            };
+            if !selected.is_empty() {
+                let mut indices = selected;
+                indices.sort_unstable();
+                indices.dedup();
+                if let Some(opt) =
+                    optimize_hand_order_with_scratch(game, &indices, &mut self.solver_scratch)
+                {
+                    for &idx in &opt.joker_swaps {
+                        if game.step(&Action::SwapJokersRight(idx)).is_ok() {
+                            self.steps += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for &idx in &opt.hand_swaps {
+                        if game.step(&Action::SwapHandRight(idx)).is_ok() {
+                            self.steps += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Action::PlayHand(v) = &mut action {
+                        v.sort_unstable();
+                        v.dedup();
+                    }
+                    order_telemetry = Some((
+                        opt.base_score,
+                        opt.optimized_score,
+                        opt.joker_reordered,
+                        opt.cards_reordered,
+                    ));
+                }
+            }
+        }
+
+        if chosen_op_str == "RerollBoss" {
+            self.run_reroll_boss_used = true;
+            self.run_reroll_boss_used_decisions += 1;
+        }
+
+        if cur_phase == Phase::SelectingHand {
+            if cur_combat_clears {
+                let last_hand = snap.hands_left <= 1;
+                self.metrics.oneshot_opportunities += 1;
+                self.run_oneshot_opportunities += 1;
+                if last_hand {
+                    self.metrics.oneshot_opportunities_hands1 += 1;
+                }
+                if chosen_op_str == "Discard" {
+                    self.metrics.missed_oneshot_clears += 1;
+                    self.run_missed_oneshot_clears += 1;
+                    if last_hand {
+                        self.metrics.missed_oneshot_clears_hands1 += 1;
+                    }
+                }
+            }
+            match chosen_op_str {
+                "PlayHand" => self.metrics.hand_play_count += 1,
+                "Discard" => {
+                    self.metrics.hand_discard_count += 1;
+                    self.pending_discard_prev_score = cur_combat_score;
+                }
+                _ => {}
+            }
+        } else if cur_phase == Phase::Shop {
+            match chosen_op_str {
+                "BuyCard" | "BuyAndUse" | "RedeemVoucher" | "OpenBooster" => {
+                    self.metrics.shop_buy_count += 1;
+                    self.run_shop_action_count += 1;
+                    if chosen_op_str == "BuyAndUse" {
+                        self.metrics.shop_buy_and_use_count += 1;
+                        self.run_buy_and_use_count += 1;
+                    }
+                }
+                "Reroll" => {
+                    self.metrics.shop_reroll_count += 1;
+                    self.metrics.total_rerolls += 1;
+                    self.run_shop_action_count += 1;
+                }
+                "NextRound" => {
+                    self.metrics.shop_next_round_count += 1;
+                    self.metrics.shop_exit_count += 1;
+                    self.metrics.shop_exit_dollars_sum += snap.dollars as f64;
+                    self.run_shop_action_count += 1;
+                    self.run_shop_exit_count += 1;
+                    self.run_shop_exit_dollars_sum += snap.dollars as f64;
+                    if snap.dollars >= snap.interest_cap {
+                        self.metrics.shop_exit_at_cap_count += 1;
+                        self.run_shop_exit_at_cap_count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let shop_dollars = snap.dollars;
+        let pick_offer: Option<(String, String)> = match chosen_op_str {
+            "BuyCard" => snap
+                .shop_items
+                .iter()
+                .find(|c| c.index == macro_id - 6)
+                .map(|c| (c.key.clone(), c.name.clone())),
+            "BuyAndUse" => snap
+                .shop_items
+                .iter()
+                .find(|c| c.index == macro_id - 10)
+                .map(|c| (c.key.clone(), c.name.clone())),
+            "PickPackCard" => snap
+                .pack_cards
+                .iter()
+                .find(|c| c.index == macro_id - 20)
+                .map(|c| (c.key.clone(), c.name.clone())),
+            _ => None,
+        };
+        let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
+            snap.consumables
+                .iter()
+                .find(|c| c.index == macro_id - 31)
+                .map(|c| (c.key.clone(), c.name.clone()))
+        } else {
+            None
+        };
+        self.finish_action_execution(
+            action,
+            Some(legacy_action),
+            chosen_op_str,
+            cur_phase,
+            shop_dollars,
+            pick_offer,
+            used_card,
+            card_mask_attempt,
+            card_mask_fallback,
+            order_telemetry,
+            followup_macro,
+            next_idx,
+            cfg,
+        )
+    }
+
+    pub(super) fn step_pointer_action_internal(
+        &mut self,
+        action_type: usize,
+        entity_slot: usize,
+        card_mask: u32,
+        target_mask: u32,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        if !self.active {
+            return Ok(false);
+        }
+        if self.game.is_none()
+            || self.snap.is_none()
+            || self.mask.is_none()
+            || self.pointer_mask.is_none()
+        {
+            self.active = false;
+            return Ok(false);
+        }
+
+        self.metrics.decisions += 1;
+        let can_reroll_boss = self.mask.as_ref().is_some_and(|m| m.can_reroll_boss);
+        if can_reroll_boss {
+            self.run_reroll_boss_available = true;
+            self.run_reroll_boss_available_decisions += 1;
+        }
+
+        let (
+            cur_phase,
+            cur_combat_clears,
+            cur_combat_score,
+            snap_dollars,
+            hands_left,
+            interest_cap,
+        ) = {
+            let Some(ref game) = self.game else {
+                self.active = false;
+                return Ok(false);
+            };
+            let Some(ref snap) = self.snap else {
+                self.active = false;
+                return Ok(false);
+            };
+            (
+                game.gs.phase,
+                self.combat.as_ref().is_some_and(|c| c.clears_blind),
+                self.combat.as_ref().map(|c| c.expected_score),
+                snap.dollars,
+                snap.hands_left,
+                snap.interest_cap,
+            )
+        };
+
+        let mut rerolls = self.rerolls_this_shop;
+        let resolution = {
+            let Some(ref snap) = self.snap else {
+                self.active = false;
+                return Ok(false);
+            };
+            let Some(ref mask) = self.mask else {
+                self.active = false;
+                return Ok(false);
+            };
+            let Some(ref pm) = self.pointer_mask else {
+                self.active = false;
+                return Ok(false);
+            };
+            let policy = crate::env_common::DefaultActionPolicy {
+                combat: self.combat.as_ref(),
+            };
+            resolve_pointer_action(
+                action_type,
+                entity_slot,
+                card_mask,
+                target_mask,
+                cur_phase,
+                snap,
+                mask,
+                pm,
+                &policy,
+                &mut rerolls,
+            )?
+        };
+        self.rerolls_this_shop = rerolls;
+        let chosen_op_str: &'static str = if resolution.guard_overridden {
+            self.metrics.guard_overrides += 1;
+            "NextRound"
+        } else {
+            resolution.op.as_str()
+        };
+        let action = resolution.action;
+        let buy_index = resolution.buy_index;
+        let pack_index = resolution.pack_index;
+        let use_index = resolution.use_index;
+        let card_mask_attempt = resolution.card_mask_attempt;
+        let card_mask_fallback = resolution.card_mask_fallback;
+        if resolution.use_consumable_legal {
+            self.swaps_this_hand = 0;
+        }
+        if cur_phase == Phase::SelectingHand
+            && matches!(
+                action_type,
+                POINTER_ACT_PLAY_SUBSET
+                    | POINTER_ACT_DISCARD_SUBSET
+                    | POINTER_ACT_SELL_JOKER
+                    | POINTER_ACT_SELL_CONSUMABLE
+            )
+        {
+            self.swaps_this_hand = 0;
+        }
+
+        if card_mask_attempt {
+            self.metrics.card_mask_attempts += 1;
+        }
+        let mut order_telemetry: Option<(f64, f64, bool, bool)> = None;
+        if self.optimize_order
+            && cur_phase == Phase::SelectingHand
+            && matches!(&action, Action::PlayHand(_))
+        {
+            let selected: Vec<usize> = match &action {
+                Action::PlayHand(v) => v.clone(),
+                _ => Vec::new(),
+            };
+            if !selected.is_empty() {
+                let mut indices = selected;
+                indices.sort_unstable();
+                indices.dedup();
+                if let Some(opt) = {
+                    let Some(ref mut game) = self.game else {
+                        return Ok(false);
+                    };
+                    optimize_hand_order_with_scratch(game, &indices, &mut self.solver_scratch)
+                } {
+                    if let Some(ref mut game) = self.game {
+                        for &idx in &opt.joker_swaps {
+                            if game.step(&Action::SwapJokersRight(idx)).is_ok() {
+                                self.steps += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        for &idx in &opt.hand_swaps {
+                            if game.step(&Action::SwapHandRight(idx)).is_ok() {
+                                self.steps += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    order_telemetry = Some((
+                        opt.base_score,
+                        opt.optimized_score,
+                        opt.joker_reordered,
+                        opt.cards_reordered,
+                    ));
+                }
+            }
+        }
+
+        if chosen_op_str == "RerollBoss" {
+            self.run_reroll_boss_used = true;
+            self.run_reroll_boss_used_decisions += 1;
+        }
+
+        if cur_phase == Phase::SelectingHand {
+            if cur_combat_clears {
+                let last_hand = hands_left <= 1;
+                self.metrics.oneshot_opportunities += 1;
+                self.run_oneshot_opportunities += 1;
+                if last_hand {
+                    self.metrics.oneshot_opportunities_hands1 += 1;
+                }
+                if chosen_op_str == "Discard" {
+                    self.metrics.missed_oneshot_clears += 1;
+                    self.run_missed_oneshot_clears += 1;
+                    if last_hand {
+                        self.metrics.missed_oneshot_clears_hands1 += 1;
+                    }
+                }
+            }
+            match chosen_op_str {
+                "PlayHand" => self.metrics.hand_play_count += 1,
+                "Discard" => {
+                    self.metrics.hand_discard_count += 1;
+                    self.pending_discard_prev_score = cur_combat_score;
+                }
+                _ => {}
+            }
+        } else if cur_phase == Phase::Shop {
+            match chosen_op_str {
+                "BuyCard" | "BuyAndUse" | "RedeemVoucher" | "OpenBooster" => {
+                    self.metrics.shop_buy_count += 1;
+                    self.run_shop_action_count += 1;
+                    if chosen_op_str == "BuyAndUse" {
+                        self.metrics.shop_buy_and_use_count += 1;
+                        self.run_buy_and_use_count += 1;
+                    }
+                }
+                "Reroll" => {
+                    self.metrics.shop_reroll_count += 1;
+                    self.metrics.total_rerolls += 1;
+                    self.run_shop_action_count += 1;
+                }
+                "NextRound" => {
+                    self.metrics.shop_next_round_count += 1;
+                    self.metrics.shop_exit_count += 1;
+                    self.metrics.shop_exit_dollars_sum += snap_dollars as f64;
+                    self.run_shop_action_count += 1;
+                    self.run_shop_exit_count += 1;
+                    self.run_shop_exit_dollars_sum += snap_dollars as f64;
+                    if snap_dollars >= interest_cap {
+                        self.metrics.shop_exit_at_cap_count += 1;
+                        self.run_shop_exit_at_cap_count += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (pick_offer, used_card) = {
+            let Some(ref snap) = self.snap else {
+                self.active = false;
+                return Ok(false);
+            };
+            let pick_offer: Option<(String, String)> = match chosen_op_str {
+                "BuyCard" | "BuyAndUse" => buy_index.and_then(|idx| {
+                    snap.shop_items
+                        .iter()
+                        .find(|c| c.index == idx)
+                        .map(|c| (c.key.clone(), c.name.clone()))
+                }),
+                "PickPackCard" => pack_index.and_then(|idx| {
+                    snap.pack_cards
+                        .iter()
+                        .find(|c| c.index == idx)
+                        .map(|c| (c.key.clone(), c.name.clone()))
+                }),
+                _ => None,
+            };
+            let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
+                use_index.and_then(|idx| {
+                    snap.consumables
+                        .iter()
+                        .find(|c| c.index == idx)
+                        .map(|c| (c.key.clone(), c.name.clone()))
+                })
+            } else {
+                None
+            };
+            (pick_offer, used_card)
+        };
+
+        self.finish_action_execution(
+            action,
+            None,
+            chosen_op_str,
+            cur_phase,
+            snap_dollars,
+            pick_offer,
+            used_card,
+            card_mask_attempt,
+            card_mask_fallback,
+            order_telemetry,
+            None,
+            next_idx,
+            cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_action_execution(
+        &mut self,
+        mut action: Action,
+        legacy_action: Option<Action>,
+        chosen_op_str: &'static str,
+        cur_phase: Phase,
+        shop_dollars: i64,
+        pick_offer: Option<(String, String)>,
+        used_card: Option<(String, String)>,
+        card_mask_attempt: bool,
+        mut card_mask_fallback: bool,
+        order_telemetry: Option<(f64, f64, bool, bool)>,
+        followup_macro: Option<usize>,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        let Some(ref mut game) = self.game else {
+            return Ok(false);
+        };
+        let was_selecting = cur_phase == Phase::SelectingHand;
+        let mut refused = false;
+        let used_direct = card_mask_attempt && !card_mask_fallback;
+        let mut step_result = game.step(&action);
+        if step_result.is_err()
+            && used_direct
+            && let Some(fallback) = legacy_action
+        {
+            // Illegal selection (e.g. boss constraint): fall back to the legacy solver action.
+            card_mask_fallback = true;
+            action = fallback;
+            step_result = game.step(&action);
+        }
+        if card_mask_fallback {
+            self.metrics.card_mask_fallbacks += 1;
+        }
+        match step_result {
+            Ok(()) => {
+                self.steps += 1;
+                if let Some((key, name)) = &pick_offer {
+                    record_card_pick(&mut self.metrics, key, name);
+                }
+                if let Some((key, name)) = &used_card {
+                    record_card_used(&mut self.metrics, key, name);
+                }
+                if !card_mask_fallback
+                    && let Some((base_score, optimized_score, joker_re, card_re)) = order_telemetry
+                {
+                    self.metrics.order_played_hands += 1;
+                    if optimized_score > base_score + 1e-9 {
+                        self.metrics.order_improved_hands += 1;
+                        let gain = if base_score > 0.0 {
+                            (optimized_score - base_score) / base_score
+                        } else {
+                            0.0
+                        };
+                        self.metrics.order_score_gain_ratio_sum += gain;
+                    }
+                    if joker_re {
+                        self.metrics.order_joker_rearranged_hands += 1;
+                    }
+                    if card_re {
+                        self.metrics.order_card_rearranged_hands += 1;
+                    }
+                }
+                if was_selecting && game.gs.phase == Phase::RoundEval {
+                    self.blinds_beaten += 1;
+                }
+                if cur_phase == Phase::Shop {
+                    match chosen_op_str {
+                        "NextRound" if shop_dollars >= 25 => {
+                            self.run_hit_interest_cap = true;
+                        }
+                        "RedeemVoucher" => {
+                            self.run_bought_voucher = true;
+                            self.metrics.total_vouchers_bought += 1;
+                        }
+                        "Reroll" => {
+                            self.run_rerolls += 1;
+                            self.shop_offers_pending = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => {
+                self.metrics.refused_actions += 1;
+                refused = true;
+            }
+        }
+
+        if !refused && let Some(follow_macro) = followup_macro {
+            let followup = (|| -> Result<(), String> {
+                let Some(ref mut game) = self.game else {
+                    return Err("followup without active game".to_string());
+                };
+                let snap2 = extract_snapshot(game);
+                let legal2 = game.legal_actions();
+                let mask2 = extract_action_mask_from_legal_ref(game, &legal2);
+                let mut rerolls = self.rerolls_this_shop;
+                let policy = crate::env_common::DefaultActionPolicy {
+                    combat: self.combat.as_ref(),
+                };
+                let action2 = resolve_macro_action(
+                    follow_macro,
+                    game.gs.phase,
+                    &snap2,
+                    &mask2,
+                    &policy,
+                    &mut rerolls,
+                );
+                self.rerolls_this_shop = rerolls;
+                game.step(&action2).map_err(|e| e.to_string())?;
+                self.steps += 1;
+                if snap2.phase == PhaseKind::Shop {
+                    match canonical_op_for_macro(follow_macro) {
+                        MacroOp::BuyCard | MacroOp::BuyAndUse | MacroOp::RedeemVoucher => {
+                            self.metrics.shop_buy_count += 1;
+                            self.run_shop_action_count += 1;
+                            if matches!(canonical_op_for_macro(follow_macro), MacroOp::BuyAndUse) {
+                                self.metrics.shop_buy_and_use_count += 1;
+                                self.run_buy_and_use_count += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            })();
+            if followup.is_err() {
+                self.metrics.refused_actions += 1;
+                refused = true;
+            }
+        }
+
+        if !refused
+            && self.prepare_decision(cfg.max_steps, cfg.num_macro_actions, cfg.stop_on_win)?
+        {
+            return Ok(true);
+        }
+
+        self.finish_current_game(cfg.max_steps, refused, cfg.stop_on_win);
+        self.start_next_game(next_idx, cfg)
+    }
+
+    pub(super) fn finish_current_game(&mut self, max_steps: u64, refused: bool, stop_on_win: bool) {
+        let Some(ref game) = self.game else {
+            return;
+        };
+        if !refused {
+            let stop_on_win_finish = stop_on_win && game.gs.won;
+            if self.steps >= max_steps && game.gs.phase != Phase::GameOver && !stop_on_win_finish {
+                self.metrics.softlocks += 1;
+            } else {
+                self.metrics.completed += 1;
+            }
+        }
+        let ante = game.gs.round_resets.ante.max(1.0) as u32;
+        let won = game.gs.won;
+        let final_score = game.gs.chips;
+        let blind_chips = game.gs.blind.as_ref().map_or(0.0, |b| b.chips);
+        let score_ratio = if blind_chips > 0.0 {
+            final_score / blind_chips
+        } else {
+            0.0
+        };
+        let hands_left = game.gs.current_round.hands_left.max(0.0) as u32;
+        let (boss_key, boss_name) = match game.gs.blind.as_ref().and_then(|b| b.key) {
+            Some(k) => (Some(k.key().to_string()), Some(k.get().name.to_string())),
+            None => (None, None),
+        };
+        let end_jokers = game.gs.areas.jokers().len();
+        self.metrics.outcomes.push(GameOutcome {
+            seed: self.current_seed.clone(),
+            won,
+            ante,
+            boss_key,
+            boss_name,
+            final_score,
+            blind_chips,
+            score_ratio,
+            hands_left,
+            reroll_boss_available: self.run_reroll_boss_available,
+            reroll_boss_used: self.run_reroll_boss_used,
+        });
+        self.metrics.reroll_boss_available_decisions += self.run_reroll_boss_available_decisions;
+        self.metrics.reroll_boss_used_decisions += self.run_reroll_boss_used_decisions;
+        if self.run_reroll_boss_available {
+            self.metrics.reroll_boss_available_runs += 1;
+        }
+        if self.run_reroll_boss_used {
+            self.metrics.reroll_boss_used_runs += 1;
+        }
+        if won {
+            self.metrics.wins += 1;
+            self.metrics.won_shop_exit_dollars_sum += self.run_shop_exit_dollars_sum;
+            self.metrics.won_shop_exit_count += self.run_shop_exit_count;
+            self.metrics.won_shop_exit_at_cap_count += self.run_shop_exit_at_cap_count;
+            self.metrics.won_shop_action_count += self.run_shop_action_count;
+            self.metrics.won_buy_and_use_count += self.run_buy_and_use_count;
+            self.metrics.won_rerolls_sum += self.run_rerolls;
+            if let Some(j) = self.run_ante4_jokers {
+                self.metrics.won_ante4_jokers_sum += j as f64;
+                self.metrics.won_ante4_jokers_samples += 1;
+            }
+            self.metrics.won_end_jokers_sum += end_jokers as f64;
+            self.metrics.won_end_jokers_samples += 1;
+        } else {
+            self.metrics.dead_runs += 1;
+            self.metrics.oneshot_opportunities_lost_runs += self.run_oneshot_opportunities;
+            self.metrics.missed_oneshot_clears_lost_runs += self.run_missed_oneshot_clears;
+            if score_ratio < 0.5 {
+                self.metrics.death_ratio_bucket_lt_0_5 += 1;
+            } else if score_ratio < 0.8 {
+                self.metrics.death_ratio_bucket_0_5_to_0_8 += 1;
+            } else if score_ratio < 1.0 {
+                self.metrics.death_ratio_bucket_0_8_to_1_0 += 1;
+            } else {
+                self.metrics.death_ratio_bucket_ge_1_0 += 1;
+            }
+            *self
+                .metrics
+                .death_hands_left_dist
+                .entry(hands_left)
+                .or_insert(0) += 1;
+            if self.run_reroll_boss_available {
+                self.metrics.reroll_boss_available_lost_runs += 1;
+                if !self.run_reroll_boss_used {
+                    self.metrics.reroll_boss_available_unused_lost_runs += 1;
+                }
+            }
+            if self.run_reroll_boss_used {
+                self.metrics.reroll_boss_used_lost_runs += 1;
+            }
+            if self.last_blind_is_boss && self.run_reroll_boss_available {
+                self.metrics.reroll_boss_boss_deaths_available += 1;
+                if !self.run_reroll_boss_used {
+                    self.metrics.reroll_boss_boss_deaths_available_unused += 1;
+                }
+            }
+            let d_idx = (ante.clamp(1, 8) - 1) as usize;
+            self.metrics.death_by_ante[d_idx] += 1;
+            self.metrics.unused_consumables_at_death_sum += self.last_consumables_len as f64;
+            if self.last_blind_is_boss
+                && let Some(ref bname) = self.last_blind_name
+            {
+                *self.metrics.boss_deaths.entry(bname.clone()).or_insert(0) += 1;
+            }
+            self.metrics.lost_shop_exit_dollars_sum += self.run_shop_exit_dollars_sum;
+            self.metrics.lost_shop_exit_count += self.run_shop_exit_count;
+            self.metrics.lost_shop_exit_at_cap_count += self.run_shop_exit_at_cap_count;
+            self.metrics.lost_shop_action_count += self.run_shop_action_count;
+            self.metrics.lost_buy_and_use_count += self.run_buy_and_use_count;
+            self.metrics.lost_rerolls_sum += self.run_rerolls;
+            if let Some(j) = self.run_ante4_jokers {
+                self.metrics.lost_ante4_jokers_sum += j as f64;
+                self.metrics.lost_ante4_jokers_samples += 1;
+            }
+            self.metrics.lost_end_jokers_sum += end_jokers as f64;
+            self.metrics.lost_end_jokers_samples += 1;
+        }
+        self.metrics.total_steps += self.steps;
+        self.metrics.total_ante += u64::from(ante);
+        self.metrics.max_ante = self.metrics.max_ante.max(ante);
+        self.metrics.total_blinds += self.blinds_beaten;
+        *self.metrics.ante_dist.entry(ante).or_insert(0) += 1;
+        if ante >= 4 {
+            self.metrics.runs_reached_ante4 += 1;
+        }
+        if ante >= 6 {
+            self.metrics.runs_reached_ante6 += 1;
+        }
+        if self.run_hit_interest_cap {
+            self.metrics.runs_hit_interest_cap += 1;
+        }
+        if self.run_bought_voucher {
+            self.metrics.runs_bought_voucher += 1;
+        }
+        if self.run_filled_jokers {
+            self.metrics.runs_filled_jokers += 1;
+        }
+        if self.run_rerolls > 0 {
+            self.metrics.runs_did_reroll += 1;
+        }
+        let planet_lvls = total_planet_levels_gained(game);
+        if planet_lvls > 0 {
+            self.metrics.runs_leveled_planet += 1;
+            self.metrics.total_planet_levels_gained += planet_lvls;
+        }
+        let held_jokers: Vec<String> = self.run_held_jokers.iter().cloned().collect();
+        let held_consumables: Vec<String> = self.run_held_consumables.iter().cloned().collect();
+        for key in held_jokers.iter().chain(held_consumables.iter()) {
+            *self.metrics.card_seen_runs.entry(key.clone()).or_insert(0) += 1;
+            if won {
+                *self.metrics.card_win_runs.entry(key.clone()).or_insert(0) += 1;
+            }
+        }
+        if let Some(ref end_snap) = self.snap {
+            for joker in &end_snap.jokers {
+                if is_card_telemetry_key(&joker.key) {
+                    *self
+                        .metrics
+                        .card_scaling_sum
+                        .entry(joker.key.clone())
+                        .or_insert(0.0) += joker.scaling_counter;
+                    *self
+                        .metrics
+                        .card_scaling_runs
+                        .entry(joker.key.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        self.run_held_jokers.clear();
+        self.run_held_consumables.clear();
+        self.last_obs_phase = None;
+        self.shop_offers_pending = false;
+        self.run_oneshot_opportunities = 0;
+        self.run_missed_oneshot_clears = 0;
+        self.run_shop_exit_dollars_sum = 0.0;
+        self.run_shop_exit_count = 0;
+        self.run_shop_exit_at_cap_count = 0;
+        self.run_shop_action_count = 0;
+        self.run_buy_and_use_count = 0;
+        self.run_ante4_jokers = None;
+        self.run_reroll_boss_available = false;
+        self.run_reroll_boss_used = false;
+        self.run_reroll_boss_available_decisions = 0;
+        self.run_reroll_boss_used_decisions = 0;
+    }
+}

@@ -1,0 +1,138 @@
+# Balatro FSD AI — MASTER PLAN (v3.0, Single Source of Truth)
+
+> **Single Source of Truth**: 본 문서는 Balatro 실시간 자율주행(FSD) AI 에이전트의 현행 아키텍처, 검증된 기준선·인과 교훈, 확정된 **Stage A–D 로드맵**, 그리고 표준 실험·운영 규격을 통합 정의한다.
+> 도메인 전략·보스 블라인드·이자·텔레메트리 기준은 [`docs/BALATRO_DOMAIN_GUIDE.md`](docs/BALATRO_DOMAIN_GUIDE.md)를 참조한다.
+
+## 1. 최종 목표 및 핵심 원칙
+
+### 북극성 (North Star)
+- **White Stake (Phase 1 — CLOSED)**: `v4` 4L Entity Token Transformer로 **Sealed Holdout `87.0%` (`870/1000`, `SEALED_HOLDOUT2`)** 달성. 이후 `v31b Seg 9`에서 `92.0%` (`DIAG_PROBE_W_0..99`) 확인.
+- **Gold Stake & All-Deck × All-Stake (활성 목표)**: **15개 표준 덱 × 8개 스테이크 단일 체크포인트**로 Gold Stake `50%+` → `70–80%+` → `90%+` (상위 인간 수준) 달성.
+- **Windows 라이브 게임 연동 (Stage D — 최종)**: Steam Balatro + Steamodded 얇은 Lua 브릿지 ↔ 로컬 실시간 추론 서버(`Combat + 2-ply Shop Lookahead`, `p95 <= 100ms`).
+
+### 실행 환경 및 디바이스 중립 원칙
+- **디바이스 중립(Device-Neutral) 설계**: 특정 하드웨어 전용 하드코딩(예: 전체 롤아웃 버퍼 VRAM 상주)을 금지하고 CPU/MPS/CUDA 공용 최적화를 유지한다.
+- **확장성**: 단일 머신 학습에서 멀티-GPU/클라우드 대규모 학습으로 확장 가능하도록 설계한다.
+
+### 5대 엔지니어링 불변 원칙
+1. **엄격한 역할 분담 (Pure Physics vs. Neural Strategy)**:
+   - **`jackdaw-balatro`**: 순수 게임 엔진 & 스코어 계산기 (고정 커밋 git dependency) — **0줄 수정**.
+   - **Rust (`crates/`)**: **100% 순수 물리 계산 및 인프라 전용** — 218-subset 전수 점수·특수카드 카운트(`10-dim`), 조커·카드 순서 자동 최적화(`optimize_order`), 결정론적 `K=4` 덱 프로브, Combat Phase 0 및 1~2-ply Shop Lookahead, 리셋 시드 큐(PLR), read-only clone. **전략 휴리스틱 0줄** (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS` 필수).
+   - **신경망 (`EntityTokenTransformer + pointer_v1 + SubsetScorerHead`)**: 상점·경제·덱빌딩·타겟 선택(`pointer_v1`), 전투 전략 선택(`SubsetScorerHead`), 형세 판단(`Critic V(s)`).
+2. **Public-State-Only Contract (영구 제약)**:
+   - 학습·평가·탐색(Search) 전 구간에서 실게임 Lua 전역 상태(`G`)에서 정직하게 읽을 수 있는 **공개 정보**만 사용한다.
+   - face-down 카드/조커(House, Amber Acorn 등)와 Stone Card의 숨겨진 속성은 스냅샷·토큰·솔버·프로브 전 경로에서 마스킹하며, 셔플된 다음 드로우 순서·내부 RNG 시드·미공개 리롤/팩 결과를 엿보는 행위는 절대 금지한다(확률적 탐색은 독립 재시드 결정화만 허용).
+3. **하위 호환성 & 실시간 SLA 게이트**:
+   - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)` 차원·인코더 호환성 및 레거시 기본 경로(`max_logit_diff == 0.0`) 보존.
+   - 4L `d=256` `v8_physics` + `pointer_v1` + `subset_scorer` 체크포인트 `state_dict` 키 수 불변 (`play_score_prior_init=0.0`: **165**, `>0.0`: **166**; 상수 버퍼는 `persistent=False`).
+   - 모든 평가·승격 게이트 필수 조건: `nan_count == 0`, `inf_count == 0`, `refused_actions == 0`, `softlocks == 0`, `truncated_games == 0`, **`latency_p95_ms <= 100.0`**.
+4. **봉인 평가 데이터 격리 (Sealed Holdout Hygiene)**:
+   - `GOLD_HOLDOUT1_0..999` 및 `SEALED_HOLDOUT2`는 학습·PLR·개발 평가에 절대 사용 금지 (Stage D 최종 1회 평가 전용).
+   - 모든 개발·진단·비교 평가는 `DIAG_PROBE_W_0..99` (White 100), `STAKE_DIAG_0..99` (Stakes 4–8 각 100), `GOLD_BENCH_0..499` (Gold 500)만 사용한다.
+5. **안전한 증분 실험 & 레포·Worktree 운영 정책**:
+   - **상시 단일 `main` worktree 유지**: 장시간 GPU 학습 중 병렬 개발이 필요할 때만 임시 worktree 1개를 생성하고, 머지 즉시 제거한다.
+   - Rust release 빌드(`_native.abi3.so`) 교체 및 학습/평가는 실행 프로세스 0개 확인 후 순차 실행.
+   - `configs/v15*`, `configs/v16*` 및 과거 마일스톤 체크포인트 보존. 모든 리포트·코드·문서 내 개인 절대경로, 사용자명, 호스트명, IP **0건** 유지.
+
+## 2. 현행 코드베이스 아키텍처 & 완료된 인프라 마일스톤
+
+### Rust 워크스페이스 (`crates/`)
+- **`balatro-core`**:
+  - `rules.rs` (stake/boss target/interest `f64` 단일 진실 공급원), `action_map.rs` (macro/pointer 공통 해석 및 `validated_pointer_card_targets`), `encoder.rs`, `token_encoder.rs` (`v7` / `v8_physics` / `v9_all_deck`), `extract.rs` (face-down/Stone 마스킹, `BlindView.mouth_hand`/`eye_hands`), `pointer.rs`, `privileged.rs`, `schema.rs`.
+  - 통합 회귀: `tests/all_deck_core_regressions.rs` (9 tests).
+- **`balatro-solver`** (구 단일 `lib.rs` 5,415줄 분리 완료):
+  - `lib.rs` (얇은 facade, `pub use` 재수출), `types.rs`, `combat.rs` (조커·카드 순서 탐색, `solve_combat_with_subsets_opt`, 단위 테스트 28개), `discard.rs` (5-field 히스토그램 + `Five of a Kind`), `boss.rs` (Flint/Crimson Heart/Needle+Burglar 프록시), `physics_probe.rs` (`back` 포함 thread-local LRU + shared plan cache), `fallback.rs` (Eye/Mouth 필터).
+  - 통합 회귀: `tests/oracle_signoff.rs` (**5/5 PASS**), `tests/all_deck_solver_regressions.rs` (8/8 PASS).
+- **`balatro-infer`**:
+  - `lookahead.rs` (락프리 Zero-Copy Combat Phase 0 + 결정론적 1~2-ply Shop/Pack Lookahead, successor별 fresh `PhysicsProbeCache`), `eval_arena.rs`, `hybrid_env.rs` (15개 표준 덱 `deck`/`back`, `step_pointer` 미사용 `CombatCandidates` 생략), `server.rs`, `main.rs`.
+  - 통합 회귀: `tests/fixtures_parity.rs` (1 test).
+- **`balatro-py`**: PyO3 zero-copy bindings (`NativeHybridVecEnv`, `NativeEvalArena`, `write_shop_lookahead_into`, `step_batch_with_cards_followups_i64`, `deck`/`back` 옵션).
+
+### Python 모델·학습 스택 (`src/balatro_fsd/`, `scripts/`, `tests/unit/`)
+- **모델 & 학습 코어**:
+  - `token_model.py`: `4.4M (4,403,222 params)` `4L d=256 EntityTokenTransformer` + `pointer_v1` (17-way Action Type + 49-token Entity Pointer + Autoregressive Card-Target Pointer) + `SubsetScorerHead` (`10-dim` 순수 물리 + `play_score_prior`). 상수 인덱스/스케일 버퍼 `persistent=False`, `_pointer_card_target_terms` 활성 행 슬라이싱 및 zero-sync `scatter_`.
+  - `token_encoder.py` (`v7 186/666`, `v8_physics 190/825`, `v9_all_deck 211/825`: 15-deck one-hot `[190..205]` + 6개 덱 물리 규칙 스칼라 `[205..211]`), `token_online.py` (atomic save, `optimizer_state_dict`/`rng_state` 저장·복원), `segment_runner.py` (공용 수렴 드라이버·process group 종료·crash-safe partial resume), `shared_ring.py` (2-slot async ring buffer, `deck`/`back` 전달).
+- **현행 `scripts/` (레거시 42개 제거 후 12개 유지)**:
+  - 학습/드라이버: `train_token_ppo.py`, `run_v31c_converge.py`, `pbt_auto_loop.py`, `self_improve_loop.py`, `telemetry_auto_loop.py`.
+  - 평가/감사: `eval_token_transformer.py`, `eval_shop_search.py`, `audit_gold_losses.py`, `audit_resolver_ceiling_pointer.py`.
+  - 검증: `verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`.
+- **현행 주요 CLI 옵션**:
+  - `--obs-version {v7,v8_physics,v9_all_deck}`, `--deck`/`--back` (기본 `b_red`), `--allow-v8-to-v9-warmstart`, `--resume-partial`, `--milestone-interval-sec`, `--milestone-interval-cycles`, `--milestone-keep`.
+- **테스트 (`tests/unit/`, 24개 모듈)**:
+  - 핵심 신규: `test_bit_exact_hotpath_opt.py`, `test_python_p0_refactor.py`, `test_r2_shop_lookahead_and_decks.py`, `test_all_deck_regressions.py`, `test_pointer_head.py`, `test_v8_physics.py`, `test_play_score_prior.py`, `test_token_online.py` 등.
+
+### 완료된 엔지니어링 마일스톤 (DONE)
+- **R1 Solver 리팩터링** (`artifacts/r1_refactor_report.md`): 단일 `solver/lib.rs` 6개 모듈 분리, `rules.rs`/`action_map.rs`/`lookahead.rs` 분리, thread-local LRU cache, zero-copy Combat Lookahead, golden `max_abs_diff == 0.0`.
+- **R2 Shop Lookahead + 15-Deck** (`artifacts/r2_shop_lookahead_report.md`): Public-State-Only 1~2-ply Shop/Pack Lookahead(`write_shop_lookahead_into`, `step_batch_with_cards_followups_i64`) 및 15개 표준 덱 `deck`/`back` 연동 완료.
+- **All-Deck Edge-Case 수정 & Sign-Off** (`artifacts/all_deck_fix_report.md`, `artifacts/solver_signoff_report.md`): P0 3 / P1 10 / P2 8 수정, **`oracle_signoff` 5/5 PASS (`failed_jokers: 16 → 0`)**, `STATIC_GATE=PASS`, `v9_all_deck` 15-deck × 5-state (75-state) Rust↔Python parity **`max_abs_diff = 0.0`**.
+- **Python P0/P1 리팩터링** (`artifacts/python_p0_refactor_report.md`): `segment_runner.py` + `run_v31c_converge.py`, 30분/120-cycle 마일스톤 체크포인트, crash-safe partial resume, `v8 → v9` zero-init warm-start 어댑터, 단일 pass weight hash, `evaluate_buffer` 벡터화.
+- **5단계 무손실 핫패스 최적화 (`af4fbfa`~`497749c`, CPU 검증 완료 / MPS 실측 대기)**:
+  - `token_model.py` 상수 버퍼 `persistent=False` (`af4fbfa`), `_pointer_card_target_terms` 활성 행 슬라이싱 & 17회 호스트 동기화 제거 (`50881c8`).
+  - `train_token_ppo.py` `SubsetScorerHead` 활성 행 슬라이싱 & `beta==0` no-grad Teacher KL (`9e5b49a`).
+  - `combat.rs` 불필요한 `game.clone()` 및 top-16 재시뮬 생략·스택 배열 무할당 순서 탐색 (`91bbd3f`), `step_pointer` 미사용 레거시 `CombatCandidates` 생략 (`497749c`).
+
+## 3. 누적 벤치마크 기준선 & 확정된 인과 교훈 (2026-12-23 기준)
+
+### Phase 1–2 아카이브 (완료)
+- `Hybrid v3` (무학습 휴리스틱): White `2.8%`.
+- `mlp_v2` (CPU Async PBT): White `55.1%` (Fixed `52.2%` / Blind `58.0%`) → 초기 교사 역할 종료.
+- **`v4` Champion (`4L d=256 EntityTokenTransformer`)**: White Dev `87.0%`, **`SEALED_HOLDOUT2` `87.0%` (`870/1000`)** — Phase 1 종료.
+
+### Gold Stake 진화 기록 (`GOLD_BENCH_0..499`, 500판 기준)
+
+| 버전 / 구간 | 핵심 변경 | Gold 500 OFF | Gold 500 Lookahead ON | White 100 | 비고 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `v16` (100M) | 36-macro + Rust Greedy | 5.2% | — | 86.9% | 구 Gold 천장 |
+| `v24 Seg 3` (`c0b9de9`) | 10-dim `SubsetScorer` + `PureWin` | 7.2% | — | 88.0% | 구 5% 천장 돌파 |
+| `v26` (`ae1d711`) | `optimize_order=True` | 7.6% | — | 88.0% | `36-macro` 최고치 |
+| `v29 Main Seg 13` | `v8_physics + pointer_v1` Async PPO (`convex_progress_win`) | 9.8% | — | 91.0% | `7.6%` 천장 돌파 |
+| `v29c Seg 2` | Batch A 물리 패치 적응 | 11.6% (audit 12.4%) | **14.8%** (`+2.4%p`) | 84.0% | Combat Phase 0 GO |
+| `v30 c1 / c1b` | Lookahead Offline Distillation | 9.2% / 11.4% | 11.2% / 13.2% | 80.0% / 83.0% | **NO-GO 확정** |
+| `v31a Seg 5` | `pure_win` 전환 (5 Seg) | 16.2% (audit 15.4%) | **19.4%** (`+4.0%p`, `p=0.0151`) | 80.0% | `p95=60.82ms` |
+| **`v31b` (진행 중, cutoff `21:15 KST`)** | `pure_win` 연장 + White 5% (`8:0.75,7:0.15,6:0.05,1:0.05`) | **19.4% (`97/500`, Seg 10)** | Stage A 벤치 대기 | **92.0% (Seg 9)** / 85.0% (Seg 10) | NaN/softlock/refused/retry `0` |
+
+### 확정된 인과 교훈
+1. **`v30` Offline Distillation NO-GO 확정**: 오프라인 증류(`c1`/`c1b`)는 교사 스케일 불일치 보정 후에도 원본 정책 대비 하락해 폐기했으며, **순수 온라인 PPO + 추론 시 Lookahead** 조합을 공식 채택했다.
+2. **`v8_physics + pointer_v1 + pure_win` 돌파구**: 구 `36-macro` 7.2–7.6% 천장을 깨고 `pure_win` 단독(Lookahead OFF) `19.4%`까지 상승 중이며, 추론 시 Combat Lookahead가 추가 `+2.4~4.0%p` 이득을 일관되게 제공했다.
+3. **잔존 병목**: `v31a` 기준 사망 시 `xMult0` 비중(`73.05%`)·패배 시 보유 골드(`$17.4`)·리롤(`4.27회/런`) 등 상점/가치판단 병목이 남아 있으며, **Stage A 2-ply Shop Lookahead**와 **Stage C Distributional Critic(HL-Gauss)**이 핵심 해소 수단이다.
+4. **순수 물리 오프로딩 효과**: 조커·카드 순서 최적화(`optimize_order`)는 학습 없이 핸드 점수를 개선하며, `oracle_signoff` 5/5로 150개 조커·15개 덱의 물리 정합성을 확보했다.
+
+## 4. 확정 4단계 실행 로드맵 (Stage A → Stage B → Stage C → Stage D)
+
+### Stage A — 통합·릴리스 빌드·기준 벤치마크 (`v31b` 종료 `21:15 KST` 직후)
+1. 실행 중인 학습 프로세스 0개 확인 후 단일 `main` 브랜치로 통합 및 여분 worktree 제거(필요 시 직후 커밋 메타데이터 정리).
+2. `_native.abi3.so` release 빌드.
+3. MPS 커널/빈 슬라이스 + 전체 Rust/Python 통합 게이트 재검증 (`max_logit_diff == 0.0`, `SLA PASS`).
+4. `v31b BEST` **500판 3-way 벤치마크 (`--obs-version v8_physics`, `OFF` / `Combat ON` / `Combat + 2-ply Shop ON`)** 및 `af4fbfa`~`497749c` 최적화 10-cycle `s/cycle` A/B 실측.
+
+### Stage B — `v31c` 수렴 학습 (`scripts/run_v31c_converge.py`)
+- **설정**: Lookahead OFF, `pure_win` PPO, **`v9_all_deck (211/825)`** (Seg 1만 `v31b BEST`에서 `--obs-version v9_all_deck --allow-v8-to-v9-warmstart` 0-손실 전환 로드, `+5,376 params / +0.12%`; Seg 2부터 `v9_all_deck` 네이티브 로드), `stake_mix=8:0.75,7:0.15,6:0.05,1:0.05`, `4L` (`state_dict` 구조 불변), 30분/120-cycle 마일스톤 & crash-safe partial resume.
+- **수렴 상태 머신**: `2.5e-5 → 1.25e-5 → 6.25e-6` (각 단계 Gold-500 3연속 미개선 시 감쇠, 마지막 단계 3연속 미개선 시 `CONVERGED_STOP`).
+- **안전 가드**: White-100 `< 82.0%` 시 BEST 승격 차단 및 경고/복구 플래그 기록.
+
+### Stage C — All-Deck × All-Stake 브레이킹 업그레이드 & 클라우드 스케일업
+- **전환 조건 (택 1)**:
+  1. Stage B 정식 `CONVERGED_STOP`.
+  2. 조기 목표 달성 (`Gold OFF >= 40%` 또는 `Lookahead ON >= 50%`).
+  3. `1.25e-5` 감쇠 이후 승률·`pre_ev` 정체 및 4.4M 용량/스칼라 Critic 한계 확인.
+- **5대 핵심 작업**:
+  1. **`v9_all_deck (211/825)` 15개 덱 통합**: Stage B에서 이미 `v9_all_deck` 네이티브 체크포인트 확보 → 별도 `v8→v9` 마이그레이션 없이 15개 덱 × 8개 스테이크 단일 모델 학습 진입.
+  2. **입출력 스키마 단일 브레이킹 업그레이드**: `P1-1`(Black 6번째+ 조커 판매 / Magic 3번째+ 소모품 `macro_head` 확장), `hand > 16` pointer, `ConsumableView.debuffed`·`JokerView.pinned` 일괄 반영.
+  3. **Distributional Critic (HL-Gauss / Categorical) + 데이터 기반 용량 선택**: 스칼라 MSE Critic 한계 해소; `4L` 유지 vs `6L/wide`는 Stage B 수렴 결과와 `100ms` SLA를 기준으로 결정.
+  4. **조건부 후반부 집중 커리큘럼**: Stage B 사망 분포에서 Ante 6–8 비중이 높으면 Rust `HybridVecEnv`에 Ante 5–7 Snapshot Ring-Buffer Reset (`20–30%`, RNG 재시딩) 투입.
+  5. **대규모 스케일업**: 로컬 3세그먼트 안정성 검증 → 멀티-GPU/클라우드 환경(`n_envs=2048`)에서 500M–1B 스텝 학습 및 체크포인트 동기화. **목표**: Gold `40–50%+ OFF` / `50–65%+ ON`, All-Deck × All-Stake.
+- *(운영)* Stage B가 `main`에서 구동 중인 동안에는 Stage B와 무관한 확정 항목(② 스키마 확장, ③ opt-in HL-Gauss, ⑤ CUDA `n_envs=2048` 프로필)만 임시 worktree에서 CPU-only 선행 개발 가능.
+
+### Stage D — 최종 배포 & 봉인 평가 (Final Delivery)
+- Windows 11 Steam Balatro + Steamodded Lua 브릿지 연동 (`Combat + 2-ply Shop Lookahead`, **`p95 <= 100ms`**, `refused_actions == 0`, `softlocks == 0`, `truncated_games == 0`, Public-State-Only, 전략 휴리스틱 0건).
+- 실게임 JSON 덤프↔시뮬레이터 1:1 패리티 확인 및 **Sealed Holdout 최종 1회 평가**.
+
+## 5. 표준 실험 기록 및 리포트 규격
+
+모든 실험 완료 시 아래 산출물을 atomic 저장한다(개인 경로·사용자명·호스트명·IP **0건** 스크럽 필수).
+- **진행/최종 리포트**: `artifacts/<exp_id>_progress.json`, `artifacts/<exp_id>_report.json`, `artifacts/<exp_id>_report.md`.
+- **필수 포함 지표**:
+  - `GOLD_BENCH 500`, `DIAG_PROBE_W 100`, `STAKE_DIAG 100` (Stakes 4–8) 승률 및 평균 Ante.
+  - 사망 Ante 분포(`A1–A8`), `A7 도달 → 승리 전환율`, Lookahead 3-way 비교(`OFF` / `Combat ON` / `Combat + 2-ply Shop ON`).
+  - 경제·전투 감사: `xMult0`, `mean_dollars_at_death`, `mean_rerolls_per_run`, `clear_miss`, `Steel NP`, `Blue Seal NP`.
+  - 안전성·SLA: `nan_count`, `inf_count`, `refused_actions`, `softlocks`, `truncated_games`, `max_logit_diff`, `latency_p50_ms`, `latency_p95_ms`.

@@ -1,0 +1,1119 @@
+"""Masked/pointer/subset policy sampling, KL, entropy, and GAE math helpers."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import random
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from balatro_fsd.training.encoder import ENTITY_DIM, GLOBAL_DIM, MAX_ENTITIES
+from balatro_fsd.training.token_encoder import (
+    ENTITY_SLOTS,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_OFFSETS_V8,
+    GROUP_MAX_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    encode_entity_tokens,
+    group_dims_for_version,
+    normalize_obs_version,
+)
+from balatro_fsd.training.token_model import (
+    POINTER_CARD_ENTITY_SLOTS,
+    POINTER_CARD_MAX_STEPS,
+    POINTER_CARD_STOP_INDEX,
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    PRIV_DIM,
+    SUBSET_FEAT_DIM,
+    BalatroEntityTokenTransformer,
+    model_kwargs_from_config,
+)
+
+SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
+NUM_MACRO_ACTIONS = 36
+# Flattened group offsets in the native Rust token buffer (`[hand, jokers, consumables, shop, pack]`).
+GROUP_FLAT_OFFSETS: tuple[int, ...] = tuple(
+    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
+    for i in range(len(TOKEN_GROUPS) + 1)
+)
+GROUP_FLAT_DIM = GROUP_FLAT_OFFSETS[-1]
+
+
+def group_flat_offsets_for_version(version: str = "v7") -> tuple[int, ...]:
+    normalized = normalize_obs_version(version)
+    return GROUP_FLAT_OFFSETS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_OFFSETS
+
+
+def group_flat_dim_for_version(version: str = "v7") -> int:
+    normalized = normalize_obs_version(version)
+    return GROUP_FLAT_DIM_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_DIM
+
+
+def global_token_dim_for_version(version: str = "v7") -> int:
+    normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V9:
+        return GLOBAL_TOKEN_DIM_V9
+    if normalized == OBS_VERSION_V8:
+        return GLOBAL_TOKEN_DIM_V8
+    return GLOBAL_TOKEN_DIM
+
+# Canonical phase one-hot order (matches encoder.py / Rust encoder):
+# 0=blind_select, 1=selecting_hand, 2=round_eval, 3=shop, 4=pack_opening, 5=game_over.
+PHASE_NAMES: tuple[str, ...] = (
+    "blind_select",
+    "selecting_hand",
+    "round_eval",
+    "shop",
+    "pack_opening",
+    "game_over",
+)
+# Teacher-head routing used by both the MLP teacher and the token policy heads:
+# blind/round_eval -> blind_head, selecting_hand -> combat_head, shop -> shop_head,
+# pack_opening -> pack_head, game_over/other -> action_net fallback.
+PHASE_HEAD: tuple[str, ...] = (
+    "blind",
+    "combat",
+    "blind",
+    "shop",
+    "pack",
+    "other",
+)
+CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
+    "value_head.",
+    "p_win_head.",
+    "ante_head.",
+    "critic_mlp.",
+)
+
+
+POLICY_HEAD_MODES: tuple[str, ...] = ("single", "phase_multi", "pointer_v1")
+POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
+
+def pointer_action_uses_entity(action_type: int) -> bool:
+    return int(action_type) in POINTER_ENTITY_ACTION_TYPES
+
+
+def _macro_to_pointer_map() -> tuple[int, ...]:
+    m = [-1] * NUM_MACRO_ACTIONS
+    m[0] = 0  # SelectBlind
+    m[1] = 1  # SkipBlind
+    m[2] = 2  # CashOut
+    m[3] = 3  # PlayHand
+    m[4] = 4  # Discard
+    m[5] = -1  # SwapJokersRight (not in pointer action space)
+    for i in range(6, 10):
+        m[i] = 5  # BuyCard
+    for i in range(10, 14):
+        m[i] = 6  # BuyAndUse
+    for i in range(14, 16):
+        m[i] = 7  # RedeemVoucher
+    for i in range(16, 18):
+        m[i] = 8  # OpenBooster
+    m[18] = 9  # Reroll
+    m[19] = 10  # NextRound
+    for i in range(20, 25):
+        m[i] = 11  # PickPackCard
+    m[25] = 12  # SkipPack
+    for i in range(26, 31):
+        m[i] = 13  # SellCard jokers
+    for i in range(31, 33):
+        m[i] = 15  # UseConsumable
+    m[33] = 16  # RerollBoss
+    for i in range(34, 36):
+        m[i] = 14  # SellCard consumables
+    return tuple(m)
+
+
+MACRO_TO_POINTER_MAP: tuple[int, ...] = _macro_to_pointer_map()
+
+
+def macro_teacher_to_pointer_log_probs(
+    teacher_logits: torch.Tensor,
+    macro_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Aggregate 36-macro teacher probabilities onto the 17 pointer action types."""
+    device = teacher_logits.device
+    t_logits = teacher_logits.float()
+    mask = macro_mask.to(device=device, dtype=torch.bool)
+    macro_log_probs = F.log_softmax(t_logits.masked_fill(~mask, -1e9), dim=-1)
+    macro_probs = macro_log_probs.exp()
+    mapping = torch.tensor(MACRO_TO_POINTER_MAP, dtype=torch.long, device=device)
+    valid = mapping >= 0
+    buckets = torch.zeros(
+        (teacher_logits.shape[0], POINTER_NUM_ACTION_TYPES),
+        dtype=torch.float32,
+        device=device,
+    )
+    src_idx = torch.nonzero(valid, as_tuple=False).squeeze(1)
+    dst_idx = mapping[src_idx]
+    buckets.index_add_(1, dst_idx, macro_probs.index_select(1, src_idx))
+    safe = buckets.clamp_min(1e-12)
+    return torch.where(
+        buckets > 0,
+        torch.log(safe),
+        torch.full_like(buckets, -1e9),
+    )
+
+
+def masked_type_teacher_kl(
+    student_logits: torch.Tensor,
+    teacher_log_probs: torch.Tensor,
+    type_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Per-sample KL(teacher || student) over the 17 pointer action types."""
+    device = student_logits.device
+    mask = type_mask.to(device=device, dtype=torch.bool)
+    t = teacher_log_probs.to(device=device, dtype=torch.float32)
+    t = t.masked_fill(~mask, -1e9)
+    s = student_logits.float().masked_fill(~mask, -1e9)
+    inv_t = 1.0 / float(temperature)
+    t_scaled = F.log_softmax(t * inv_t, dim=-1)
+    s_scaled = F.log_softmax(s * inv_t, dim=-1)
+    kl = (t_scaled.exp() * (t_scaled - s_scaled)).sum(dim=-1)
+    return kl * (float(temperature) ** 2)
+
+
+def sample_pointer_policy(
+    model: Any,
+    out: dict[str, Any],
+    *,
+    action_type_mask: torch.Tensor,
+    entity_mask: torch.Tensor,
+    pad_mask: torch.Tensor,
+    card_active: torch.Tensor,
+    card_min: torch.Tensor,
+    card_max: torch.Tensor,
+    card_allowed: torch.Tensor,
+    card_forced: torch.Tensor,
+    action_mode: str = "sample",
+    generator: torch.Generator | None = None,
+    need_entropy: bool = True,
+) -> dict[str, torch.Tensor]:
+    """Sample (or argmax) action type, entity slot, and card-target mask."""
+    device = out["policy_logits"].device
+    type_logits = out["policy_logits"].float()
+    at_mask = action_type_mask.to(device=device, dtype=torch.bool)
+    logp_type, probs_type = masked_distribution(type_logits, at_mask)
+    if action_mode == "argmax":
+        action_types = logp_type.argmax(dim=-1)
+    else:
+        sampled = torch.multinomial(
+            probs_type.detach().cpu(), num_samples=1, generator=generator
+        ).squeeze(1)
+        action_types = sampled.to(device=device, dtype=torch.long)
+    type_logp = logp_type.gather(1, action_types.unsqueeze(1)).squeeze(1)
+    type_entropy = (
+        -(probs_type * logp_type).sum(dim=-1)
+        if need_entropy
+        else type_logits.new_zeros(type_logits.shape[0])
+    )
+
+    bsz = type_logits.shape[0]
+    row_idx = torch.arange(bsz, device=device)
+    em = entity_mask.to(device=device, dtype=torch.bool)
+    ent_logits_all = out["pointer_entity_logits"].float()[row_idx, action_types]
+    ent_mask_sel = em[row_idx, action_types]
+    ent_logp_dist, ent_probs = masked_distribution(ent_logits_all, ent_mask_sel)
+    if action_mode == "argmax":
+        sampled_slots = ent_logits_all.masked_fill(~ent_mask_sel, -1e9).argmax(dim=-1)
+    else:
+        sampled_slots = torch.multinomial(
+            ent_probs.detach().cpu(), num_samples=1, generator=generator
+        ).squeeze(1).to(device=device, dtype=torch.long)
+    use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
+    for t in POINTER_ENTITY_ACTION_TYPES:
+        use_entity = use_entity | (action_types == t)
+    entity_slots = torch.where(
+        use_entity, sampled_slots, torch.zeros_like(sampled_slots)
+    )
+    entity_logp = ent_logp_dist.gather(1, sampled_slots.unsqueeze(1)).squeeze(1)
+    entity_logp = entity_logp * use_entity.float()
+    entity_entropy = (
+        -(ent_probs * ent_logp_dist).sum(dim=-1) * use_entity.float()
+        if need_entropy
+        else type_logits.new_zeros(bsz)
+    )
+
+    card_targets, card_logp, card_entropy = model.sample_pointer_card_targets(
+        out["pointer_encoded"],
+        out["pointer_hand_out"],
+        pad_mask,
+        action_types,
+        entity_slots,
+        card_active.to(device=device),
+        card_min.to(device=device),
+        card_max.to(device=device),
+        card_allowed.to(device=device),
+        card_forced.to(device=device),
+        action_mode=action_mode,
+        generator=generator,
+    )
+    return {
+        "action_types": action_types,
+        "entity_slots": entity_slots,
+        "card_targets": card_targets.long(),
+        "type_logp": type_logp.detach().float(),
+        "entity_logp": entity_logp.detach().float(),
+        "card_logp": card_logp.detach().float(),
+        "type_entropy": type_entropy.detach().float(),
+        "entity_entropy": entity_entropy.detach().float(),
+        "card_entropy": card_entropy.detach().float(),
+    }
+
+
+def pointer_entity_log_prob_and_entropy(
+    pointer_entity_logits: torch.Tensor,
+    entity_mask: torch.Tensor,
+    action_types: torch.Tensor,
+    entity_slots: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Per-row entity-pointer log-prob/entropy (0 on non-entity action types)."""
+    device = pointer_entity_logits.device
+    bsz = pointer_entity_logits.shape[0]
+    at = action_types.to(device=device, dtype=torch.long).reshape(-1)
+    slot = entity_slots.to(device=device, dtype=torch.long).reshape(-1)
+    em = entity_mask.to(device=device, dtype=torch.bool)
+    row_idx = torch.arange(bsz, device=device)
+    selected_logits = (
+        pointer_entity_logits.float()
+        if pointer_entity_logits.ndim == 2
+        else pointer_entity_logits.float()[row_idx, at]
+    )  # [B, 49]
+    selected_mask = em[row_idx, at]  # [B, 49]
+    use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
+    for t in POINTER_ENTITY_ACTION_TYPES:
+        use_entity = use_entity | (at == t)
+    log_probs = F.log_softmax(
+        selected_logits.masked_fill(~selected_mask, -1e9), dim=-1
+    )
+    probs = log_probs.exp()
+    slot_safe = slot.clamp(0, POINTER_ENTITY_SEQ_LEN - 1)
+    lp = log_probs.gather(1, slot_safe.unsqueeze(1)).squeeze(1)
+    ent = -(probs * log_probs).sum(dim=-1)
+    active = use_entity.to(dtype=torch.float32)
+    return lp * active, ent * active, use_entity
+
+def teacher_logits_and_value(
+    policy: Any,
+    obs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute phase-routed teacher logits and critic value from obs_v4.
+
+    Asymmetric Actor/Critic teachers (`entity_2l_mlp_critic` PBT champion) keep a
+    separate `vf_features_extractor` and `mlp_extractor.value_net`; route the critic
+    explicitly through that path instead of assuming shared actor features.
+    """
+    features = policy.extract_features(obs)
+    if isinstance(features, tuple):
+        pi_features, vf_features = features
+    else:
+        pi_features = vf_features = features
+    if hasattr(policy, "vf_features_extractor"):
+        vf_features = policy.vf_features_extractor(obs)
+    mlp_extractor = policy.mlp_extractor
+    if hasattr(mlp_extractor, "forward_actor") and hasattr(mlp_extractor, "forward_critic"):
+        latent_pi = mlp_extractor.forward_actor(pi_features)
+        latent_vf = mlp_extractor.forward_critic(vf_features)
+    else:
+        latent_pi, latent_vf = mlp_extractor(pi_features)
+    if hasattr(policy, "blind_head"):
+        phase_oh = obs[:, :6]
+        w_blind = (phase_oh[:, 0:1] + phase_oh[:, 2:3]).clamp(0.0, 1.0)
+        w_combat = phase_oh[:, 1:2]
+        w_shop = phase_oh[:, 3:4]
+        w_pack = phase_oh[:, 4:5]
+        w_other = (1.0 - (w_blind + w_combat + w_shop + w_pack)).clamp(0.0, 1.0)
+        logits = (
+            w_blind * policy.blind_head(latent_pi)
+            + w_combat * policy.combat_head(latent_pi)
+            + w_shop * policy.shop_head(latent_pi)
+            + w_pack * policy.pack_head(latent_pi)
+            + w_other * policy.action_net(latent_pi)
+        )
+    else:
+        logits = policy.action_net(latent_pi)
+    values = policy.value_net(latent_vf).squeeze(-1)
+    return logits, values
+
+
+def encode_step(
+    snap: dict[str, Any],
+    obs_vec: np.ndarray | list[float],
+    amask: np.ndarray | list[bool],
+    combat: dict[str, Any] | None = None,
+    boss_impact: dict[str, Any] | None = None,
+    obs_version: str = "v7",
+    physics: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], np.ndarray]:
+    """Encode one canonical snapshot into entity-token arrays plus action mask."""
+    obs_arr = np.asarray(obs_vec, dtype=np.float32)
+    payload = encode_entity_tokens(
+        snap,
+        global_feats=obs_arr[:GLOBAL_DIM],
+        solver_feats=obs_arr[SOLVER_START : SOLVER_START + 4],
+        combat=combat,
+        boss_impact=boss_impact,
+        obs_version=obs_version,
+        physics=physics,
+    )
+    arrays = {
+        "global": np.asarray(payload["global"], dtype=np.float32),
+        "groups": {
+            name: np.asarray(payload["groups"][name], dtype=np.float32)
+            for name in TOKEN_GROUPS
+        },
+        "cat_ids": np.asarray(payload["cat_ids"], dtype=np.int64),
+        "pad_mask": np.asarray(payload["pad_mask"], dtype=bool),
+    }
+    mask = np.asarray(amask, dtype=bool)
+    return arrays, mask
+
+
+def single_token_tensors(
+    tokens: dict[str, Any],
+    device: torch.device,
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor]:
+    g = torch.from_numpy(tokens["global"]).unsqueeze(0).to(device)
+    groups = [
+        torch.from_numpy(tokens["groups"][name]).unsqueeze(0).to(device)
+        for name in TOKEN_GROUPS
+    ]
+    cats = torch.from_numpy(tokens["cat_ids"]).unsqueeze(0).to(device)
+    pad = torch.from_numpy(tokens["pad_mask"]).unsqueeze(0).to(device)
+    return g, groups, cats, pad
+
+
+def flat_group_arrays(group_flat: np.ndarray, obs_version: str = "v7") -> list[np.ndarray]:
+    """Split a native `[B, group_flat_dim]` float32 buffer into per-group `[B, slots, dim]` arrays."""
+    arr = np.asarray(group_flat, dtype=np.float32)
+    version = normalize_obs_version(obs_version)
+    offsets = group_flat_offsets_for_version(version)
+    flat_dim = offsets[-1]
+    dims = group_dims_for_version(version)
+    if arr.ndim != 2 or arr.shape[1] != flat_dim:
+        raise ValueError(f"expected [B, {flat_dim}] group buffer, got {arr.shape}")
+    out: list[np.ndarray] = []
+    for i, name in enumerate(TOKEN_GROUPS):
+        start, end = offsets[i], offsets[i + 1]
+        slots, dim = GROUP_MAX_SLOTS[name], dims[name]
+        block = arr[:, start:end].reshape(arr.shape[0], slots, dim)
+        out.append(np.ascontiguousarray(block))
+    return out
+
+
+def slice_token_inputs_for_model(
+    model: BalatroEntityTokenTransformer,
+    global_feats: torch.Tensor,
+    groups: list[torch.Tensor] | tuple[torch.Tensor, ...],
+    cat_ids: torch.Tensor,
+    pad_mask: torch.Tensor,
+) -> tuple[torch.Tensor, list[torch.Tensor], torch.Tensor, torch.Tensor]:
+    """Adapt current rollout token tensors to a legacy token model layout.
+
+    Older checkpoints may have fewer token groups/slots, a narrower global token
+    (legacy 181 vs v7 186) and/or narrower per-group input dims (e.g. `deck_summary`
+    48 vs 64, `jokers` 10 vs 11, `shop` 8 vs 12, `pack` 7 vs 11). Appended groups/slots
+    are sliced away and widened inputs take their legacy feature prefix, which preserves
+    the legacy function.
+    """
+    want_global = int(getattr(model, "global_token_dim", int(global_feats.shape[-1])))
+    have_global = int(global_feats.shape[-1])
+    if have_global == want_global:
+        sliced_global = global_feats
+    elif have_global > want_global:
+        sliced_global = global_feats[..., :want_global]
+    else:
+        raise ValueError(
+            f"model global token needs dim {want_global} but rollout tensor has {have_global}"
+        )
+    current_groups = tuple(TOKEN_GROUPS)
+    model_groups = tuple(model.token_groups)
+    missing = [name for name in model_groups if name not in current_groups]
+    if missing:
+        raise ValueError(
+            f"model groups {missing} are not present in rollout schema {current_groups}"
+        )
+    sliced_groups: list[torch.Tensor] = []
+    for name in model_groups:
+        cur = groups[current_groups.index(name)]
+        want = int(model.group_dims[name])
+        have = int(cur.shape[-1])
+        if have == want:
+            sliced_groups.append(cur)
+        elif have > want:
+            sliced_groups.append(cur[..., :want])
+        else:
+            raise ValueError(
+                f"model group {name!r} needs dim {want} but rollout tensor has {have}"
+            )
+    slots = int(model.token_seq_len) - 1
+    if int(cat_ids.shape[1]) != slots:
+        cat_ids = cat_ids[:, :slots]
+    if int(pad_mask.shape[1]) != int(model.token_seq_len):
+        pad_mask = pad_mask[:, : int(model.token_seq_len)]
+    return sliced_global, sliced_groups, cat_ids, pad_mask
+
+
+def native_token_tensors(
+    global_buf: np.ndarray,
+    group_buf: np.ndarray,
+    cat_buf: np.ndarray,
+    pad_buf: np.ndarray,
+    *,
+    device: torch.device,
+    obs_version: str = "v7",
+):
+    """Convert native Rust token batch buffers (views/slices) into model input tensors."""
+    g = torch.from_numpy(np.ascontiguousarray(global_buf, dtype=np.float32)).to(device)
+    groups = [
+        torch.from_numpy(arr).to(device)
+        for arr in flat_group_arrays(
+            np.ascontiguousarray(group_buf, dtype=np.float32), obs_version=obs_version
+        )
+    ]
+    cats = torch.from_numpy(
+        np.ascontiguousarray(cat_buf, dtype=np.int64).reshape(
+            cat_buf.shape[0], ENTITY_SLOTS, NUM_CAT_FIELDS
+        )
+    ).to(device)
+    pad_u8 = np.ascontiguousarray(pad_buf, dtype=np.uint8)
+    pad = torch.from_numpy(pad_u8.view(np.bool_)).to(device)
+    return g, groups, cats, pad
+
+
+def phase_index_from_global(global_feats: np.ndarray | torch.Tensor) -> int:
+    if isinstance(global_feats, torch.Tensor):
+        return int(global_feats[:6].argmax().item())
+    return int(np.asarray(global_feats)[:6].argmax())
+
+
+def masked_distribution(
+    logits: torch.Tensor,
+    action_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return ``(log_probs, probs)`` for a masked action distribution."""
+    masked = logits.masked_fill(~action_mask, -1e9)
+    log_probs = F.log_softmax(masked / float(temperature), dim=-1)
+    return log_probs, log_probs.exp()
+
+
+def masked_teacher_kl(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    action_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Per-sample ``KL(teacher || student)`` with action masking and temperature scaling."""
+    s_masked = student_logits.masked_fill(~action_mask, -1e9)
+    t_masked = teacher_logits.masked_fill(~action_mask, -1e9)
+    log_s = F.log_softmax(s_masked / float(temperature), dim=-1)
+    log_t = F.log_softmax(t_masked / float(temperature), dim=-1)
+    kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1)
+    return kl * (float(temperature) ** 2)
+
+
+def masked_entropy(logits: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
+    log_p = F.log_softmax(logits.masked_fill(~action_mask, -1e9), dim=-1)
+    return -(log_p.exp() * log_p).sum(dim=-1)
+
+
+# Keep the module importable without a hard dependency on the model constants.
+SUBSET_MAX = 256
+
+
+def subset_entropy(logits: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """Per-row Categorical entropy over valid subset slots (0 when ``counts == 0``)."""
+    logits_t = logits.float()
+    m = logits_t.shape[1]
+    valid = torch.arange(m, device=logits_t.device).unsqueeze(0) < counts.to(
+        device=logits_t.device, dtype=torch.long
+    ).reshape(-1, 1)
+    masked = logits_t.masked_fill(~valid, -1.0e9)
+    log_probs = F.log_softmax(masked, dim=-1)
+    probs = log_probs.exp()
+    ent = -(probs * log_probs).sum(dim=-1)
+    return torch.where(valid.any(dim=1), ent, torch.zeros_like(ent))
+
+
+def sample_subset_selection(
+    *,
+    play_logits: torch.Tensor,
+    disc_logits: torch.Tensor,
+    macro_actions: torch.Tensor,
+    play_counts: np.ndarray | torch.Tensor,
+    disc_counts: np.ndarray | torch.Tensor,
+    generator: torch.Generator | None = None,
+) -> tuple[np.ndarray, torch.Tensor]:
+    """Sample a subset slot for macro 3 (PlayHand) / 4 (Discard) rows.
+
+    Returns ``(subset_idx int64 [B], subset_logp float32 [B])``. Non-combat rows and
+    rows with ``count == 0`` receive ``idx=0, logp=0`` so the env falls back to its
+    legacy solver action for that step.
+    """
+    play_cpu = play_logits.detach().float().cpu()
+    disc_cpu = disc_logits.detach().float().cpu()
+    if play_cpu.dim() != 2 or disc_cpu.dim() != 2:
+        raise ValueError("subset logits must be [B, M]")
+    b = play_cpu.shape[0]
+    if disc_cpu.shape[0] != b:
+        raise ValueError("play/discard subset logits batch mismatch")
+    actions_np = macro_actions.detach().cpu().numpy().astype(np.int64, copy=False)
+    if actions_np.shape[0] != b:
+        raise ValueError("macro_actions batch mismatch")
+    play_counts_np = np.asarray(
+        play_counts.detach().cpu() if isinstance(play_counts, torch.Tensor) else play_counts
+    ).reshape(-1)
+    disc_counts_np = np.asarray(
+        disc_counts.detach().cpu() if isinstance(disc_counts, torch.Tensor) else disc_counts
+    ).reshape(-1)
+    if play_counts_np.shape[0] != b or disc_counts_np.shape[0] != b:
+        raise ValueError("subset counts batch mismatch")
+    idx = np.zeros(b, dtype=np.int64)
+    logp = torch.zeros(b, dtype=torch.float32)
+
+    def _sample_rows(
+        rows: np.ndarray,
+        logits: torch.Tensor,
+        counts_np: np.ndarray,
+    ) -> None:
+        if rows.size == 0:
+            return
+        m = logits.shape[1]
+        c = torch.as_tensor(counts_np[rows], dtype=torch.long)
+        valid = torch.arange(m).unsqueeze(0) < c.unsqueeze(1)
+        row_logits = logits[rows].masked_fill(~valid, -1.0e9)
+        dist = torch.distributions.Categorical(logits=row_logits)
+        sampled = torch.multinomial(dist.probs, num_samples=1, generator=generator).squeeze(1)
+        idx[rows] = sampled.numpy().astype(np.int64, copy=False)
+        logp[rows] = dist.log_prob(sampled).detach().float().cpu()
+
+    rows_play = np.nonzero((actions_np == 3) & (play_counts_np > 0))[0]
+    _sample_rows(rows_play, play_cpu, play_counts_np)
+    rows_disc = np.nonzero((actions_np == 4) & (disc_counts_np > 0))[0]
+    _sample_rows(rows_disc, disc_cpu, disc_counts_np)
+    return idx, logp
+
+
+def subset_select_log_prob(
+    play_logits: torch.Tensor,
+    disc_logits: torch.Tensor,
+    macro_actions: torch.Tensor,
+    subset_idx: torch.Tensor,
+    play_counts: torch.Tensor,
+    disc_counts: torch.Tensor,
+) -> torch.Tensor:
+    """Factored subset log-prob for macro 3 (play) / 4 (discard) rows.
+
+    Inactive rows (non-combat macro or ``count == 0`` or invalid selected slot)
+    contribute exactly 0.
+    """
+    device = play_logits.device
+    macro = macro_actions.to(device=device, dtype=torch.long).reshape(-1)
+    idx = subset_idx.to(device=device, dtype=torch.long).reshape(-1)
+    play_counts_l = play_counts.to(device=device, dtype=torch.long).reshape(-1)
+    disc_counts_l = disc_counts.to(device=device, dtype=torch.long).reshape(-1)
+    m = play_logits.shape[1]
+    slot_idx = torch.arange(m, device=device).unsqueeze(0)
+    play_valid = slot_idx < play_counts_l.unsqueeze(1)
+    disc_valid = (
+        torch.arange(disc_logits.shape[1], device=device).unsqueeze(0)
+        < disc_counts_l.unsqueeze(1)
+    )
+    is_play = macro == 3
+    is_disc = macro == 4
+    idx_p = idx.clamp(min=0, max=max(0, play_logits.shape[1] - 1))
+    idx_d = idx.clamp(min=0, max=max(0, disc_logits.shape[1] - 1))
+    play_ok = play_valid.gather(1, idx_p.unsqueeze(1)).squeeze(1)
+    disc_ok = disc_valid.gather(1, idx_d.unsqueeze(1)).squeeze(1)
+    play_logp = F.log_softmax(
+        play_logits.float().masked_fill(~play_valid, -1.0e9), dim=-1
+    ).gather(1, idx_p.unsqueeze(1)).squeeze(1)
+    disc_logp = F.log_softmax(
+        disc_logits.float().masked_fill(~disc_valid, -1.0e9), dim=-1
+    ).gather(1, idx_d.unsqueeze(1)).squeeze(1)
+    active = (is_play & play_ok) | (is_disc & disc_ok)
+    lp = torch.where(
+        is_play,
+        play_logp,
+        torch.where(is_disc, disc_logp, torch.zeros_like(play_logp)),
+    )
+    return torch.where(active, lp, torch.zeros_like(lp))
+
+
+def clipped_value_loss(
+    values: torch.Tensor,
+    old_values: torch.Tensor,
+    returns: torch.Tensor,
+    clip_range: float,
+) -> torch.Tensor:
+    """PPO-style clipped value MSE (disabled when ``clip_range <= 0``)."""
+    if clip_range <= 0.0:
+        return F.mse_loss(values, returns)
+    clipped = old_values + (values - old_values).clamp(-clip_range, clip_range)
+    return torch.maximum(
+        (values - returns).pow(2),
+        (clipped - returns).pow(2),
+    ).mean()
+
+
+def linear_lr_factor(progress: float, min_frac: float) -> float:
+    """Linear LR multiplier from 1.0 at progress=0 down to ``min_frac`` at progress=1."""
+    p = min(1.0, max(0.0, float(progress)))
+    return float(min_frac) + (1.0 - float(min_frac)) * (1.0 - p)
+
+
+def phase_macro_mean(values: torch.Tensor, phase_idx: torch.Tensor) -> torch.Tensor:
+    """Average per-sample values with equal weight per phase present in the batch.
+
+    Uses fixed 6-phase vectorized scatter_add to avoid device->host sync from
+    ``torch.unique`` / ``.tolist()``.
+    """
+    phases = phase_idx.reshape(-1).to(dtype=torch.long)
+    vals = values.reshape(-1)
+    if phases.numel() == 0:
+        raise ValueError("phase_macro_mean requires at least one phase index")
+    num_phases = 6
+    sums = vals.new_zeros(num_phases)
+    counts = vals.new_zeros(num_phases)
+    ones = torch.ones_like(vals)
+    sums.scatter_add_(0, phases, vals)
+    counts.scatter_add_(0, phases, ones)
+    present = counts > 0
+    means = torch.where(present, sums / counts.clamp_min(1.0), torch.zeros_like(sums))
+    return means.sum() / present.to(dtype=vals.dtype).sum().clamp_min(1.0)
+
+
+def entropy_phase_weights(
+    global_feats: torch.Tensor,
+    *,
+    shop_ent_mult: float = 1.5,
+    combat_ent_mult: float = 1.0,
+) -> torch.Tensor:
+    """Match the MLP teacher's phase-weighted entropy bonus."""
+    phase_oh = global_feats[:, :6].to(dtype=global_feats.dtype)
+    w_blind = (phase_oh[:, 0] + phase_oh[:, 2]).clamp(0.0, 1.0)
+    w_combat = phase_oh[:, 1]
+    w_shop = phase_oh[:, 3]
+    w_pack = phase_oh[:, 4]
+    w_other = (1.0 - (w_blind + w_combat + w_shop + w_pack)).clamp(0.0, 1.0)
+    return (
+        w_blind
+        + w_combat * float(combat_ent_mult)
+        + (w_shop + w_pack) * float(shop_ent_mult)
+        + w_other
+    )
+
+def update_running_std(
+    state: dict[str, Any],
+    values: np.ndarray,
+    *,
+    min_std: float = 1.0e-3,
+) -> float:
+    """Online Welford update of a scalar std; returns ``max(std, min_std)``.
+
+    Used to scale raw rewards/returns into O(1) normalized units for fresh-init
+    runs without a pre-calibrated distill ``value_std``.
+    """
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    floor = float(min_std)
+    if floor <= 0.0 or not math.isfinite(floor):
+        floor = 1.0e-3
+    if arr.size == 0:
+        std = float(state.get("std", floor) or floor)
+        return max(std, floor)
+    batch_n = int(arr.size)
+    batch_mean = float(arr.mean())
+    batch_m2 = float(np.square(arr - batch_mean).sum())
+    old_n = int(state.get("count", 0) or 0)
+    old_mean = float(state.get("mean", 0.0) or 0.0)
+    old_m2 = float(state.get("m2", 0.0) or 0.0)
+    new_n = old_n + batch_n
+    delta = batch_mean - old_mean
+    new_mean = old_mean + delta * float(batch_n) / float(new_n)
+    new_m2 = old_m2 + batch_m2 + delta * delta * float(old_n) * float(batch_n) / float(new_n)
+    var = max(0.0, new_m2 / float(new_n))
+    std = max(math.sqrt(var), floor)
+    state.update(
+        {
+            "count": float(new_n),
+            "mean": float(new_mean),
+            "m2": float(new_m2),
+            "var": float(var),
+            "std": float(std),
+        }
+    )
+    return float(std)
+
+
+def compute_gae_2d(
+    rewards: np.ndarray,
+    values: np.ndarray,
+    dones: np.ndarray,
+    next_values: np.ndarray,
+    *,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 2D ``[n_envs, steps]`` float64 GAE (0-ULP identical to scalar loop)."""
+    r2 = np.asarray(rewards, dtype=np.float64)
+    v2 = np.asarray(values, dtype=np.float64)
+    d2 = np.asarray(dones, dtype=bool)
+    nv2 = np.asarray(next_values, dtype=np.float64)
+    if r2.shape != v2.shape or r2.shape != d2.shape or r2.shape != nv2.shape:
+        raise ValueError("GAE 2D inputs must share the same shape")
+    n_envs, steps = r2.shape
+    adv2 = np.zeros((n_envs, steps), dtype=np.float32)
+    last_adv = np.zeros(n_envs, dtype=np.float64)
+    g = float(gamma)
+    gl = g * float(gae_lambda)
+    # Match exact per-step IEEE-754 float32->float64 semantics of scalar `compute_gae`.
+    r_f = np.asarray(rewards, dtype=np.float32).astype(np.float64)
+    v_f = np.asarray(values, dtype=np.float32).astype(np.float64)
+    nv_f = np.asarray(next_values, dtype=np.float32).astype(np.float64)
+    for t in range(steps - 1, -1, -1):
+        delta = r_f[:, t] + g * nv_f[:, t] - v_f[:, t]
+        last_adv = np.where(d2[:, t], delta, delta + gl * last_adv)
+        adv2[:, t] = last_adv.astype(np.float32)
+    returns2 = adv2 + np.asarray(values, dtype=np.float32)
+    return adv2, returns2
+
+
+def compute_gae(
+    rewards: np.ndarray,
+    values: np.ndarray,
+    dones: np.ndarray,
+    next_values: np.ndarray,
+    *,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute GAE advantages and returns for a single rollout trajectory."""
+    n = len(rewards)
+    if not (len(values) == len(dones) == len(next_values) == n):
+        raise ValueError("GAE inputs must have the same length")
+    advantages = np.zeros(n, dtype=np.float32)
+    last_adv = 0.0
+    for t in range(n - 1, -1, -1):
+        delta = (
+            float(rewards[t])
+            + float(gamma) * float(next_values[t])
+            - float(values[t])
+        )
+        if bool(dones[t]):
+            last_adv = delta
+        else:
+            last_adv = delta + float(gamma) * float(gae_lambda) * last_adv
+        advantages[t] = last_adv
+    returns = advantages + np.asarray(values, dtype=np.float32)
+    return advantages, returns
+
+
+@dataclass
+class TeacherKlSchedule:
+    """Stability-gated cosine decay for the online teacher KL penalty.
+
+    Starts decaying only after the PPO rollout looks stable, then reaches zero
+    no later than ``hard_cutoff`` progress regardless of stability.
+    """
+
+    beta0: float = 0.05
+    decay_fraction: float = 0.25
+    hard_cutoff: float = 0.60
+    stable_approx_kl: float = 0.02
+    stable_ev: float = 0.60
+    decay_started: bool = False
+    decay_start_progress: float | None = None
+    min_beta: float = 0.0
+
+    def beta(
+        self,
+        progress: float,
+        *,
+        approx_kl: float | None = None,
+        explained_variance: float | None = None,
+    ) -> float:
+        if self.beta0 <= 0.0:
+            return 0.0
+        if progress >= self.hard_cutoff:
+            decayed = 0.0
+        elif (
+            not self.decay_started
+            and approx_kl is not None
+            and explained_variance is not None
+            and math.isfinite(float(approx_kl))
+            and math.isfinite(float(explained_variance))
+            and float(approx_kl) < self.stable_approx_kl
+            and float(explained_variance) >= self.stable_ev
+        ):
+            self.decay_started = True
+            self.decay_start_progress = float(progress)
+            decayed = float(self.beta0)
+        elif not self.decay_started or self.decay_start_progress is None:
+            decayed = float(self.beta0)
+        else:
+            frac = (float(progress) - self.decay_start_progress) / max(
+                1e-9, self.decay_fraction
+            )
+            frac = min(1.0, max(0.0, frac))
+            decayed = float(self.beta0) * 0.5 * (1.0 + math.cos(math.pi * frac))
+        if self.min_beta > 0.0:
+            decayed = max(decayed, float(self.min_beta))
+        return min(float(self.beta0), decayed)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "beta0": self.beta0,
+            "decay_fraction": self.decay_fraction,
+            "hard_cutoff": self.hard_cutoff,
+            "stable_approx_kl": self.stable_approx_kl,
+            "stable_ev": self.stable_ev,
+            "decay_started": self.decay_started,
+            "decay_start_progress": self.decay_start_progress,
+            "min_beta": self.min_beta,
+        }
+
+    @classmethod
+    def from_state_dict(cls, state: dict[str, Any] | None) -> "TeacherKlSchedule":
+        state = state or {}
+        return cls(
+            beta0=float(state.get("beta0", 0.05)),
+            decay_fraction=float(state.get("decay_fraction", 0.25)),
+            hard_cutoff=float(state.get("hard_cutoff", 0.60)),
+            stable_approx_kl=float(state.get("stable_approx_kl", 0.02)),
+            stable_ev=float(state.get("stable_ev", 0.60)),
+            decay_started=bool(state.get("decay_started", False)),
+            decay_start_progress=(
+                float(state["decay_start_progress"])
+                if state.get("decay_start_progress") is not None
+                else None
+            ),
+            min_beta=float(state.get("min_beta", 0.0)),
+        )
+
+
+
+def _score_and_select_active_subsets(
+    *,
+    model: Any,
+    cls_out: torch.Tensor,
+    hand_out: torch.Tensor,
+    hand_pad_mask: torch.Tensor,
+    actions_cpu: torch.Tensor,
+    play_masks_np: np.ndarray,
+    play_feats_np: np.ndarray,
+    play_counts_np: np.ndarray,
+    disc_masks_np: np.ndarray,
+    disc_feats_np: np.ndarray,
+    disc_counts_np: np.ndarray,
+    action_mode: str,
+    generator: torch.Generator | None,
+    device: torch.device,
+) -> tuple[np.ndarray, torch.Tensor]:
+    """Run play/disc SubsetScorerHead only on active rows, preserving RNG draw order."""
+    n = int(actions_cpu.shape[0])
+    subset_idx_np = np.zeros(n, dtype=np.int64)
+    subset_logp = torch.zeros(n, dtype=torch.float32)
+    actions_np = actions_cpu.detach().cpu().numpy().astype(np.int64, copy=False)
+    play_c_np = np.asarray(play_counts_np).reshape(-1)
+    disc_c_np = np.asarray(disc_counts_np).reshape(-1)
+    rows_play = np.nonzero((actions_np == 3) & (play_c_np > 0))[0]
+    rows_disc = np.nonzero((actions_np == 4) & (disc_c_np > 0))[0]
+    if rows_play.size == 0 and rows_disc.size == 0:
+        return subset_idx_np, subset_logp
+
+    hand_valid = (~hand_pad_mask).to(device=device)
+
+    def _run_branch(
+        rows: np.ndarray,
+        scorer: Any,
+        masks_np: np.ndarray,
+        feats_np: np.ndarray,
+        counts_np: np.ndarray,
+    ) -> None:
+        if rows.size == 0:
+            return
+        rows_t = torch.from_numpy(rows).to(device=device, dtype=torch.long)
+        masks_t = torch.from_numpy(
+            np.ascontiguousarray(masks_np[rows], dtype=np.int64)
+        ).to(device=device)
+        feats_t = torch.from_numpy(np.ascontiguousarray(feats_np[rows])).to(
+            device=device
+        )
+        counts_t = torch.from_numpy(
+            np.ascontiguousarray(counts_np[rows], dtype=np.int64)
+        ).to(device=device)
+        logits_cpu = (
+            scorer(
+                cls_out.index_select(0, rows_t),
+                hand_out.index_select(0, rows_t),
+                hand_valid.index_select(0, rows_t),
+                masks_t,
+                feats_t,
+                counts_t,
+            )
+            .detach()
+            .float()
+            .cpu()
+        )
+        if action_mode == "argmax":
+            for i, row in enumerate(rows):
+                cnt = int(counts_np[row])
+                if cnt > 0:
+                    subset_idx_np[row] = int(logits_cpu[i, :cnt].argmax())
+        else:
+            m = logits_cpu.shape[1]
+            c = torch.as_tensor(counts_np[rows], dtype=torch.long)
+            valid = torch.arange(m).unsqueeze(0) < c.unsqueeze(1)
+            row_logits = logits_cpu.masked_fill(~valid, -1.0e9)
+            dist = torch.distributions.Categorical(logits=row_logits)
+            sampled = torch.multinomial(
+                dist.probs, num_samples=1, generator=generator
+            ).squeeze(1)
+            subset_idx_np[rows] = sampled.numpy().astype(np.int64, copy=False)
+            subset_logp[rows] = dist.log_prob(sampled).detach().float().cpu()
+
+    _run_branch(rows_play, model.play_scorer, play_masks_np, play_feats_np, play_c_np)
+    _run_branch(rows_disc, model.disc_scorer, disc_masks_np, disc_feats_np, disc_c_np)
+    return subset_idx_np, subset_logp
+
+
+def _sparse_subset_log_prob_and_entropy(
+    *,
+    model: Any,
+    cls_out: torch.Tensor,
+    hand_out: torch.Tensor,
+    hand_pad_mask: torch.Tensor,
+    actions: torch.Tensor,
+    subset_masks: torch.Tensor | None = None,
+    subset_feats: torch.Tensor | None = None,
+    subset_counts: torch.Tensor | None = None,
+    subset_chosen: torch.Tensor | None = None,
+    play_idx: torch.Tensor | None = None,
+    disc_idx: torch.Tensor | None = None,
+    play_masks_act: torch.Tensor | None = None,
+    play_feats_act: torch.Tensor | None = None,
+    play_counts_act: torch.Tensor | None = None,
+    play_chosen_act: torch.Tensor | None = None,
+    disc_masks_act: torch.Tensor | None = None,
+    disc_feats_act: torch.Tensor | None = None,
+    disc_counts_act: torch.Tensor | None = None,
+    disc_chosen_act: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute subset log-prob per row and mean active subset entropy on active rows only.
+
+    Accepts optional CPU-precomputed ``play_idx``/``disc_idx`` (avoiding ``torch.nonzero``
+    syncs) and pre-sliced active ``play_*_act``/``disc_*_act`` tensors (avoiding transferring
+    inactive rows of ``subset_feats``).
+    """
+    device = cls_out.device
+    bsz = cls_out.shape[0]
+    hand_valid = (~hand_pad_mask).to(device=device)
+    if play_idx is None or disc_idx is None:
+        assert subset_counts is not None
+        counts_l = subset_counts.to(device=device, dtype=torch.long).reshape(-1)
+        play_idx = torch.nonzero((actions == 3) & (counts_l > 0), as_tuple=False).squeeze(1)
+        disc_idx = torch.nonzero((actions == 4) & (counts_l > 0), as_tuple=False).squeeze(1)
+    else:
+        counts_l = (
+            subset_counts.to(device=device, dtype=torch.long).reshape(-1)
+            if subset_counts is not None
+            else None
+        )
+    chosen_l = (
+        subset_chosen.to(device=device, dtype=torch.long).reshape(-1)
+        if subset_chosen is not None
+        else None
+    )
+
+    subset_lp = torch.zeros(bsz, dtype=torch.float32, device=device)
+    row_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
+    active_count = int(play_idx.numel() + disc_idx.numel())
+    if active_count == 0:
+        return subset_lp, torch.zeros((), dtype=torch.float32, device=device)
+
+    def _branch(
+        rows: torch.Tensor,
+        scorer: Any,
+        masks_a: torch.Tensor | None,
+        feats_a: torch.Tensor | None,
+        counts_a: torch.Tensor | None,
+        chosen_a: torch.Tensor | None,
+    ) -> None:
+        if rows.numel() == 0:
+            return
+        if masks_a is None or feats_a is None or counts_a is None or chosen_a is None:
+            assert subset_masks is not None and subset_feats is not None
+            assert counts_l is not None and chosen_l is not None
+            masks_a = subset_masks.index_select(0, rows)
+            feats_a = subset_feats.index_select(0, rows)
+            counts_a = counts_l.index_select(0, rows)
+            chosen_a = chosen_l.index_select(0, rows)
+        else:
+            if feats_a.dtype == torch.float16:
+                feats_a = feats_a.float()
+        logits_r = scorer(
+            cls_out.index_select(0, rows),
+            hand_out.index_select(0, rows),
+            hand_valid.index_select(0, rows),
+            masks_a,
+            feats_a,
+            counts_a,
+        ).float()
+        m = logits_r.shape[1]
+        valid = torch.arange(m, device=device).unsqueeze(0) < counts_a.unsqueeze(1)
+        log_probs = F.log_softmax(logits_r.masked_fill(~valid, -1.0e9), dim=-1)
+        probs = log_probs.exp()
+        idx_clamped = chosen_a.clamp(min=0, max=max(0, m - 1))
+        ok = valid.gather(1, idx_clamped.unsqueeze(1)).squeeze(1)
+        lp = log_probs.gather(1, idx_clamped.unsqueeze(1)).squeeze(1)
+        lp = torch.where(ok, lp, torch.zeros_like(lp))
+        ent = -(probs * log_probs).sum(dim=-1)
+        ent = torch.where(valid.any(dim=1), ent, torch.zeros_like(ent))
+        subset_lp.index_copy_(0, rows, lp.to(dtype=subset_lp.dtype))
+        row_ent.index_copy_(0, rows, ent.to(dtype=row_ent.dtype))
+
+    _branch(
+        play_idx,
+        model.play_scorer,
+        play_masks_act,
+        play_feats_act,
+        play_counts_act,
+        play_chosen_act,
+    )
+    _branch(
+        disc_idx,
+        model.disc_scorer,
+        disc_masks_act,
+        disc_feats_act,
+        disc_counts_act,
+        disc_chosen_act,
+    )
+    mean_ent = row_ent.sum() / float(max(1, active_count))
+    return subset_lp, mean_ent
+
+

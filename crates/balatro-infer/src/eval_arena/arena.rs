@@ -1,0 +1,1083 @@
+//! Batched `NativeEvalArenaCore` driver and JSON summary emission.
+
+use super::*;
+
+pub(super) fn percentile_u32(sorted: &[u32], p: f64) -> u32 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+pub(super) fn percentile_ms(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Multi-slot batched evaluation arena running entirely in Rust threads with batched model inference.
+pub struct NativeEvalArenaCore {
+    pub(super) slots: Vec<EvalSlot>,
+    pub(super) active_slot_indices: Vec<usize>,
+    pub(super) next_seed_idx: AtomicUsize,
+    pub(super) n_games: usize,
+    pub(super) seed_offset: usize,
+    pub(super) seed_prefix: String,
+    pub(super) stake: u8,
+    pub(super) back: CenterId,
+    pub(super) max_steps: u64,
+    pub(super) num_macro_actions: usize,
+    pub(super) stop_on_win: bool,
+    pub(super) optimize_order: bool,
+    pub(super) token_version: TokenVersion,
+    pub(super) n_threads: usize,
+    pub(super) latencies_ms: Vec<f64>,
+    pub(super) t0: Instant,
+}
+
+impl NativeEvalArenaCore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        n_games: usize,
+        seed_offset: usize,
+        seed_prefix: String,
+        stake: u8,
+        n_slots: usize,
+        n_threads: usize,
+        max_steps: u64,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_order(
+            n_games,
+            seed_offset,
+            seed_prefix,
+            stake,
+            n_slots,
+            n_threads,
+            max_steps,
+            num_macro_actions,
+            stop_on_win,
+            false,
+            TokenVersion::V7,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_order(
+        n_games: usize,
+        seed_offset: usize,
+        seed_prefix: String,
+        stake: u8,
+        n_slots: usize,
+        n_threads: usize,
+        max_steps: u64,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+    ) -> Result<Self, String> {
+        Self::new_with_order_and_back(
+            n_games,
+            seed_offset,
+            seed_prefix,
+            stake,
+            n_slots,
+            n_threads,
+            max_steps,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_order_and_back(
+        n_games: usize,
+        seed_offset: usize,
+        seed_prefix: String,
+        stake: u8,
+        n_slots: usize,
+        n_threads: usize,
+        max_steps: u64,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+    ) -> Result<Self, String> {
+        let back = back.unwrap_or(centers::B_RED);
+        let n_games = n_games.max(1);
+        let n_slots = n_slots.clamp(1, n_games);
+        let n_threads = n_threads.max(1).min(n_slots);
+        let num_macro_actions = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
+
+        let mut arena = Self {
+            slots: (0..n_slots)
+                .map(|_| {
+                    let mut slot = EvalSlot::new();
+                    slot.optimize_order = optimize_order;
+                    slot.token_version = token_version;
+                    slot.token = EntityTokens::zeroed_for(token_version);
+                    slot
+                })
+                .collect(),
+            active_slot_indices: Vec::with_capacity(n_slots),
+            next_seed_idx: AtomicUsize::new(0),
+            n_games,
+            seed_offset,
+            seed_prefix,
+            stake,
+            back,
+            max_steps,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            n_threads,
+            latencies_ms: Vec::with_capacity(2048),
+            t0: Instant::now(),
+        };
+
+        let chunk_size = arena.slots.len().div_ceil(arena.n_threads);
+        let next_idx = &arena.next_seed_idx;
+        let cfg = ArenaCfg {
+            n_games: arena.n_games,
+            seed_offset: arena.seed_offset,
+            seed_prefix: arena.seed_prefix.as_str(),
+            stake: arena.stake,
+            back: arena.back,
+            max_steps: arena.max_steps,
+            num_macro_actions: arena.num_macro_actions,
+            stop_on_win: arena.stop_on_win,
+        };
+
+        std::thread::scope(|s| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(arena.n_threads);
+            for chunk in arena.slots.chunks_mut(chunk_size) {
+                handles.push(s.spawn(move || -> Result<(), String> {
+                    for slot in chunk {
+                        slot.start_next_game(next_idx, cfg)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| "eval arena init thread panicked".to_string())??;
+            }
+            Ok(())
+        })?;
+
+        arena.refresh_active_indices();
+        Ok(arena)
+    }
+
+    pub(super) fn refresh_active_indices(&mut self) {
+        self.active_slot_indices.clear();
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.active {
+                self.active_slot_indices.push(idx);
+            }
+        }
+    }
+
+    pub fn token_version(&self) -> TokenVersion {
+        self.token_version
+    }
+
+    /// Deck/back center used for every new run in this arena.
+    pub fn deck_back(&self) -> CenterId {
+        self.back
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_slot_indices.len()
+    }
+
+    /// Read-only seed identities for active rows (aligned with `write_batch_into` rows).
+    pub fn active_slot_seeds(&self) -> Vec<String> {
+        self.active_slot_indices
+            .iter()
+            .map(|&slot_idx| self.slots[slot_idx].current_seed.clone())
+            .collect()
+    }
+
+    /// Combat lookahead Phase 0 (public-state-only, opt-in read-only).
+    ///
+    /// For each active row, evaluates up to `max_candidates` candidate Play/Discard actions on
+    /// scratch clones: shuffles only the remaining draw-pile cards with external deterministic
+    /// CRN seeds (same K shuffles shared across all candidates of a row), re-seeds the clone RNG
+    /// externally (never reads live hidden RNG or hidden deck order), and returns successor
+    /// entity tokens (or explicit terminal markers) for Python Value-Head scoring.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_combat_lookahead_into(
+        &self,
+        action_types: &[u8],
+        card_masks: &[u32],
+        counts: &[u8],
+        max_candidates: usize,
+        k_shuffles: usize,
+        budget_ms: f64,
+        debug_hidden_deck_salt: u64,
+        cand_flags_out: &mut [u8],
+        terminal_out: &mut [u8],
+        global_out: &mut [f32],
+        group_out: &mut [f32],
+        cat_out: &mut [i64],
+        pad_out: &mut [u8],
+    ) -> Result<usize, String> {
+        let rows: Vec<LookaheadRowState<'_>> = self
+            .active_slot_indices
+            .iter()
+            .map(|&slot_idx| {
+                let slot = &self.slots[slot_idx];
+                LookaheadRowState {
+                    game: slot.game.as_ref(),
+                    snap: slot.snap.as_ref(),
+                    optimize_order: slot.optimize_order,
+                }
+            })
+            .collect();
+        write_combat_lookahead_into(
+            &rows,
+            self.token_version,
+            self.n_threads,
+            action_types,
+            card_masks,
+            counts,
+            max_candidates,
+            k_shuffles,
+            budget_ms,
+            debug_hidden_deck_salt,
+            cand_flags_out,
+            terminal_out,
+            global_out,
+            group_out,
+            cat_out,
+            pad_out,
+        )
+    }
+
+    /// Deterministic Shop / Pack / Joker-order lookahead (public-state-only, opt-in read-only).
+    ///
+    /// Each candidate `(a1, a2)` is decoded and validated against the current legal actions on a
+    /// scratch clone whose hidden RNG is overwritten with a public-state-derived deterministic
+    /// seed and whose hidden deck order is canonicalized. Deterministic candidates are simulated
+    /// (up to 2 plies), then a fresh `compute_physics_hint_cached` is recomputed on the successor
+    /// before encoding entity tokens. Invalid, stochastic, or deadline-aborted candidates are
+    /// marked `valid = 0` (explicit flags available through the lookahead engine).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_shop_lookahead_into(
+        &self,
+        actions_flat: &[i64],
+        counts: &[i64],
+        max_candidates: usize,
+        budget_ms: f64,
+        valid_out: &mut [u8],
+        flags_out: Option<&mut [u8]>,
+        global_out: &mut [f32],
+        group_out: &mut [f32],
+        cat_out: &mut [i64],
+        pad_out: &mut [u8],
+    ) -> Result<usize, String> {
+        let rows: Vec<ShopLookaheadRowState<'_>> = self
+            .active_slot_indices
+            .iter()
+            .map(|&slot_idx| {
+                let slot = &self.slots[slot_idx];
+                ShopLookaheadRowState {
+                    game: slot.game.as_ref(),
+                    snap: slot.snap.as_ref(),
+                    mask: slot.mask.as_ref(),
+                    physics_cache: Some(&slot.physics_cache),
+                }
+            })
+            .collect();
+        write_shop_lookahead_into(
+            &rows,
+            self.token_version,
+            self.n_threads,
+            actions_flat,
+            counts,
+            max_candidates,
+            budget_ms,
+            valid_out,
+            flags_out,
+            global_out,
+            group_out,
+            cat_out,
+            pad_out,
+        )
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.active_slot_indices.is_empty()
+    }
+
+    pub fn num_macro_actions(&self) -> usize {
+        self.num_macro_actions
+    }
+
+    pub fn write_batch_into(
+        &self,
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        if obs_out.len() < k * HYBRID_OBS_DIM || mask_out.len() < k * self.num_macro_actions {
+            return Err("eval arena output buffer too small".to_string());
+        }
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let slot = &self.slots[slot_idx];
+            obs_out[row * HYBRID_OBS_DIM..(row + 1) * HYBRID_OBS_DIM].copy_from_slice(&slot.obs);
+            let m_dst =
+                &mut mask_out[row * self.num_macro_actions..(row + 1) * self.num_macro_actions];
+            for (d, &val) in m_dst
+                .iter_mut()
+                .zip(slot.action_mask[..self.num_macro_actions].iter())
+            {
+                *d = u8::from(val);
+            }
+        }
+        Ok(k)
+    }
+
+    pub fn write_token_batch_into(
+        &self,
+        global_out: &mut [f32],
+        group_out: &mut [f32],
+        cat_out: &mut [i64],
+        pad_out: &mut [u8],
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let version = self.token_version;
+        let g_dim = version.global_dim();
+        let grp_dim = version.group_flat_dim();
+        if global_out.len() < k * g_dim
+            || group_out.len() < k * grp_dim
+            || cat_out.len() < k * cat_stride
+            || pad_out.len() < k * TOKEN_SEQ_LEN
+        {
+            return Err("eval arena token output buffer too small".to_string());
+        }
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let slot = &self.slots[slot_idx];
+            global_out[row * g_dim..(row + 1) * g_dim].copy_from_slice(&slot.token.global[..g_dim]);
+            group_out[row * grp_dim..(row + 1) * grp_dim]
+                .copy_from_slice(&slot.token.group_feats[..grp_dim]);
+            cat_out[row * cat_stride..(row + 1) * cat_stride].copy_from_slice(&slot.token.cat_ids);
+            pad_out[row * TOKEN_SEQ_LEN..(row + 1) * TOKEN_SEQ_LEN]
+                .copy_from_slice(&slot.token.pad_mask);
+        }
+        Ok(k)
+    }
+
+    /// Read-only solver PlayHand/Discard bitmasks for active slots (BC warm-up only).
+    pub fn write_solver_card_masks_into(
+        &self,
+        play_out: &mut [u32],
+        discard_out: &mut [u32],
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        if play_out.len() < k || discard_out.len() < k {
+            return Err("eval arena card mask buffer too small".to_string());
+        }
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let (play, discard) = self.slots[slot_idx].solver_card_masks();
+            play_out[row] = play;
+            discard_out[row] = discard;
+        }
+        Ok(k)
+    }
+
+    /// Write K_PLAY play + K_DISC discard pure-physics candidates for active slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_combat_candidates_into(
+        &self,
+        play_feats_out: &mut [f32],
+        play_masks_out: &mut [u32],
+        play_valid_out: &mut [u8],
+        disc_feats_out: &mut [f32],
+        disc_masks_out: &mut [u32],
+        disc_valid_out: &mut [u8],
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        let checks = [
+            ("play_feats", play_feats_out.len(), k * PLAY_FEAT_ROW),
+            ("play_masks", play_masks_out.len(), k * K_PLAY),
+            ("play_valid", play_valid_out.len(), k * K_PLAY),
+            ("disc_feats", disc_feats_out.len(), k * DISC_FEAT_ROW),
+            ("disc_masks", disc_masks_out.len(), k * K_DISC),
+            ("disc_valid", disc_valid_out.len(), k * K_DISC),
+        ];
+        for (name, got, exp) in checks {
+            if got < exp {
+                return Err(format!(
+                    "eval arena combat candidate buffer too small: {name} {got} (need {exp})"
+                ));
+            }
+        }
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let (play_cands, disc_cands) = self.slots[slot_idx].combat_candidates();
+            write_candidates_row(
+                &play_cands,
+                &disc_cands,
+                &mut play_feats_out[row * PLAY_FEAT_ROW..(row + 1) * PLAY_FEAT_ROW],
+                &mut play_masks_out[row * K_PLAY..(row + 1) * K_PLAY],
+                &mut play_valid_out[row * K_PLAY..(row + 1) * K_PLAY],
+                &mut disc_feats_out[row * DISC_FEAT_ROW..(row + 1) * DISC_FEAT_ROW],
+                &mut disc_masks_out[row * K_DISC..(row + 1) * K_DISC],
+                &mut disc_valid_out[row * K_DISC..(row + 1) * K_DISC],
+            );
+        }
+        Ok(k)
+    }
+
+    /// Write sorted pure-physics play/discard subsets for active slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_combat_subsets_into(
+        &self,
+        play_masks_out: &mut [u16],
+        play_feats_out: &mut [f32],
+        play_count_out: &mut [i32],
+        disc_masks_out: &mut [u16],
+        disc_feats_out: &mut [f32],
+        disc_count_out: &mut [i32],
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        let checks = [
+            ("play_masks", play_masks_out.len(), k * SUBSET_MAX),
+            ("play_feats", play_feats_out.len(), k * SUBSET_FEAT_ROW),
+            ("play_count", play_count_out.len(), k),
+            ("disc_masks", disc_masks_out.len(), k * SUBSET_MAX),
+            ("disc_feats", disc_feats_out.len(), k * SUBSET_FEAT_ROW),
+            ("disc_count", disc_count_out.len(), k),
+        ];
+        for (name, got, exp) in checks {
+            if got < exp {
+                return Err(format!(
+                    "eval arena combat subset buffer too small: {name} {got} (need {exp})"
+                ));
+            }
+        }
+        let mut disc_buf: Vec<DiscardSubset> = Vec::new();
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let slot = &self.slots[slot_idx];
+            let selecting = slot.game.as_ref().map(|g| g.gs.phase) == Some(Phase::SelectingHand);
+            let play_items: &[PlaySubset] = if selecting {
+                &slot.play_subsets.items
+            } else {
+                &[]
+            };
+            disc_buf.clear();
+            if selecting && let (Some(snap), Some(mask)) = (slot.snap.as_ref(), slot.mask.as_ref())
+            {
+                extract_discard_subsets(snap, mask, &mut disc_buf);
+            }
+            write_subsets_row(
+                play_items,
+                &disc_buf,
+                &mut play_masks_out[row * SUBSET_MAX..(row + 1) * SUBSET_MAX],
+                &mut play_feats_out[row * SUBSET_FEAT_ROW..(row + 1) * SUBSET_FEAT_ROW],
+                &mut play_count_out[row],
+                &mut disc_masks_out[row * SUBSET_MAX..(row + 1) * SUBSET_MAX],
+                &mut disc_feats_out[row * SUBSET_FEAT_ROW..(row + 1) * SUBSET_FEAT_ROW],
+                &mut disc_count_out[row],
+            );
+        }
+        Ok(k)
+    }
+
+    /// Write derived pointer-policy legality metadata for active slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_pointer_mask_batch_into(
+        &self,
+        action_type_mask_out: &mut [u32],
+        entity_mask_out: &mut [u64],
+        card_active_out: &mut [u8],
+        card_min_out: &mut [u8],
+        card_max_out: &mut [u8],
+        card_allowed_out: &mut [u32],
+        card_forced_out: &mut [u32],
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        let c = POINTER_NUM_CARD_ENTITIES;
+        let checks = [
+            ("action_type_mask", action_type_mask_out.len(), k),
+            (
+                "entity_mask",
+                entity_mask_out.len(),
+                k * NUM_POINTER_ACTION_TYPES,
+            ),
+            ("card_active", card_active_out.len(), k * c),
+            ("card_min", card_min_out.len(), k * c),
+            ("card_max", card_max_out.len(), k * c),
+            ("card_allowed", card_allowed_out.len(), k * c),
+            ("card_forced", card_forced_out.len(), k * c),
+        ];
+        for (name, got, exp) in checks {
+            if got < exp {
+                return Err(format!(
+                    "eval arena pointer mask buffer too small: {name} {got} (need {exp})"
+                ));
+            }
+        }
+        let default_mask = PointerMask::default();
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let pm = self.slots[slot_idx]
+                .pointer_mask
+                .as_ref()
+                .unwrap_or(&default_mask);
+            action_type_mask_out[row] = pm.action_type_mask;
+            entity_mask_out[row * NUM_POINTER_ACTION_TYPES..(row + 1) * NUM_POINTER_ACTION_TYPES]
+                .copy_from_slice(&pm.entity_mask);
+            card_active_out[row * c..(row + 1) * c].copy_from_slice(&pm.card_active);
+            card_min_out[row * c..(row + 1) * c].copy_from_slice(&pm.card_min);
+            card_max_out[row * c..(row + 1) * c].copy_from_slice(&pm.card_max);
+            card_allowed_out[row * c..(row + 1) * c].copy_from_slice(&pm.card_allowed_mask);
+            card_forced_out[row * c..(row + 1) * c].copy_from_slice(&pm.card_forced_mask);
+        }
+        Ok(k)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_pointer(
+        &mut self,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        batch_latency_ms: f64,
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        if action_types.len() != k
+            || entity_slots.len() != k
+            || card_masks.len() != k
+            || target_masks.len() != k
+        {
+            return Err(format!(
+                "expected {k} pointer actions/slots/card masks/target masks"
+            ));
+        }
+        if k == 0 {
+            return Ok(0);
+        }
+        if batch_latency_ms >= 0.0 && batch_latency_ms.is_finite() {
+            self.latencies_ms.push(batch_latency_ms);
+        }
+        let mut slot_actions: Vec<Option<(usize, usize, u32, u32)>> = vec![None; self.slots.len()];
+        for (i, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            slot_actions[slot_idx] = Some((
+                action_types[i] as usize,
+                entity_slots[i] as usize,
+                card_masks[i],
+                target_masks[i],
+            ));
+        }
+
+        let chunk_size = self.slots.len().div_ceil(self.n_threads);
+        let next_idx = &self.next_seed_idx;
+        let cfg = ArenaCfg {
+            n_games: self.n_games,
+            seed_offset: self.seed_offset,
+            seed_prefix: self.seed_prefix.as_str(),
+            stake: self.stake,
+            back: self.back,
+            max_steps: self.max_steps,
+            num_macro_actions: self.num_macro_actions,
+            stop_on_win: self.stop_on_win,
+        };
+
+        std::thread::scope(|s| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(self.n_threads);
+            for (slot_chunk, act_chunk) in self
+                .slots
+                .chunks_mut(chunk_size)
+                .zip(slot_actions.chunks(chunk_size))
+            {
+                handles.push(s.spawn(move || -> Result<(), String> {
+                    for (slot, maybe_act) in slot_chunk.iter_mut().zip(act_chunk.iter()) {
+                        if let Some((at, slot_idx, cm, tm)) = maybe_act {
+                            slot.step_pointer_action_internal(
+                                *at, *slot_idx, *cm, *tm, next_idx, cfg,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| "eval arena step thread panicked".to_string())??;
+            }
+            Ok(())
+        })?;
+        self.refresh_active_indices();
+        Ok(self.active_slot_indices.len())
+    }
+
+    pub fn step_batch(
+        &mut self,
+        actions: &[usize],
+        batch_latency_ms: f64,
+    ) -> Result<usize, String> {
+        self.step_batch_internal(actions, None, None, batch_latency_ms)
+    }
+
+    pub fn step_batch_with_cards(
+        &mut self,
+        actions: &[usize],
+        card_masks: &[u32],
+        batch_latency_ms: f64,
+    ) -> Result<usize, String> {
+        self.step_batch_internal(actions, Some(card_masks), None, batch_latency_ms)
+    }
+
+    /// Execute main macro action plus an optional immediate follow-up macro (2-ply shop combo).
+    pub fn step_batch_with_cards_followups(
+        &mut self,
+        actions: &[usize],
+        card_masks: &[u32],
+        followups: &[i64],
+        batch_latency_ms: f64,
+    ) -> Result<usize, String> {
+        self.step_batch_internal(actions, Some(card_masks), Some(followups), batch_latency_ms)
+    }
+
+    pub(super) fn step_batch_internal(
+        &mut self,
+        actions: &[usize],
+        card_masks: Option<&[u32]>,
+        followups: Option<&[i64]>,
+        batch_latency_ms: f64,
+    ) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        if actions.len() != k {
+            return Err(format!("expected {k} actions, got {}", actions.len()));
+        }
+        if let Some(cm) = card_masks
+            && cm.len() != k
+        {
+            return Err(format!("expected {k} card masks, got {}", cm.len()));
+        }
+        if let Some(fu) = followups
+            && fu.len() != k
+        {
+            return Err(format!("expected {k} followups, got {}", fu.len()));
+        }
+        if let Some(fu) = followups
+            && fu.iter().any(|&f| f > 35)
+        {
+            return Err("followup macro id out of range".to_string());
+        }
+        if k == 0 {
+            return Ok(0);
+        }
+        if batch_latency_ms >= 0.0 && batch_latency_ms.is_finite() {
+            self.latencies_ms.push(batch_latency_ms);
+        }
+
+        let mut slot_actions: Vec<Option<usize>> = vec![None; self.slots.len()];
+        for (&slot_idx, &act) in self.active_slot_indices.iter().zip(actions.iter()) {
+            slot_actions[slot_idx] = Some(act);
+        }
+        let mut slot_cards: Vec<Option<u32>> = vec![None; self.slots.len()];
+        if let Some(cms) = card_masks {
+            for (&slot_idx, &cm) in self.active_slot_indices.iter().zip(cms.iter()) {
+                slot_cards[slot_idx] = Some(cm);
+            }
+        }
+        let mut slot_followups: Vec<Option<i64>> = vec![None; self.slots.len()];
+        if let Some(fus) = followups {
+            for (&slot_idx, &f) in self.active_slot_indices.iter().zip(fus.iter()) {
+                slot_followups[slot_idx] = Some(f);
+            }
+        }
+
+        let chunk_size = self.slots.len().div_ceil(self.n_threads);
+        let next_idx = &self.next_seed_idx;
+        let cfg = ArenaCfg {
+            n_games: self.n_games,
+            seed_offset: self.seed_offset,
+            seed_prefix: self.seed_prefix.as_str(),
+            stake: self.stake,
+            back: self.back,
+            max_steps: self.max_steps,
+            num_macro_actions: self.num_macro_actions,
+            stop_on_win: self.stop_on_win,
+        };
+
+        std::thread::scope(|s| -> Result<(), String> {
+            let mut handles = Vec::with_capacity(self.n_threads);
+            for (((slot_chunk, act_chunk), card_chunk), follow_chunk) in self
+                .slots
+                .chunks_mut(chunk_size)
+                .zip(slot_actions.chunks(chunk_size))
+                .zip(slot_cards.chunks(chunk_size))
+                .zip(slot_followups.chunks(chunk_size))
+            {
+                handles.push(s.spawn(move || -> Result<(), String> {
+                    for (((slot, maybe_act), maybe_card), maybe_follow) in slot_chunk
+                        .iter_mut()
+                        .zip(act_chunk.iter())
+                        .zip(card_chunk.iter())
+                        .zip(follow_chunk.iter())
+                    {
+                        if let Some(act) = maybe_act {
+                            let follow = match maybe_follow {
+                                Some(f) if *f >= 0 => Some(*f as usize),
+                                _ => None,
+                            };
+                            slot.step_action_internal(*act, *maybe_card, follow, next_idx, cfg)?;
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join()
+                    .map_err(|_| "eval arena step thread panicked".to_string())??;
+            }
+            Ok(())
+        })?;
+
+        self.refresh_active_indices();
+        Ok(self.active_slot_indices.len())
+    }
+
+    pub fn summary_json(&mut self) -> String {
+        let mut agg = ArenaMetrics::default();
+        for slot in &mut self.slots {
+            agg.merge_from(std::mem::take(&mut slot.metrics));
+        }
+        let mut sorted_lat = self.latencies_ms.clone();
+        sorted_lat.sort_by(|a, b| a.total_cmp(b));
+        let latency_p50_ms = percentile_ms(&sorted_lat, 0.50);
+        let latency_p95_ms = percentile_ms(&sorted_lat, 0.95);
+        let latency_p99_ms = percentile_ms(&sorted_lat, 0.99);
+        let latency_mean_ms = if sorted_lat.is_empty() {
+            0.0
+        } else {
+            sorted_lat.iter().sum::<f64>() / (sorted_lat.len() as f64)
+        };
+
+        let boss_deaths_by_name: BTreeMap<String, usize> =
+            agg.boss_deaths.clone().into_iter().collect();
+        let mut killer_vec: Vec<(String, usize)> = agg
+            .boss_deaths
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        killer_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_killers: Vec<Value> = killer_vec
+            .into_iter()
+            .take(5)
+            .map(|(boss, deaths)| json!({ "boss": boss, "deaths": deaths }))
+            .collect();
+
+        let mut expanded_antes: Vec<u32> = Vec::with_capacity(self.n_games);
+        for (&a, &cnt) in &agg.ante_dist {
+            expanded_antes.extend(std::iter::repeat_n(a, cnt));
+        }
+        expanded_antes.sort_unstable();
+        let ante_p50 = percentile_u32(&expanded_antes, 0.50);
+        let ante_p90 = percentile_u32(&expanded_antes, 0.90);
+        let ante_p99 = percentile_u32(&expanded_antes, 0.99);
+
+        let hand_total = (agg.hand_play_count + agg.hand_discard_count).max(1) as f64;
+        let shop_total =
+            (agg.shop_buy_count + agg.shop_reroll_count + agg.shop_next_round_count).max(1) as f64;
+        let elapsed = self.t0.elapsed().as_secs_f64();
+        let n_games_f = self.n_games.max(1) as f64;
+
+        let milestone_pcts = [
+            (agg.runs_reached_ante4 as f64 / n_games_f) * 100.0,
+            (agg.runs_reached_ante6 as f64 / n_games_f) * 100.0,
+            (agg.runs_hit_interest_cap as f64 / n_games_f) * 100.0,
+            (agg.runs_bought_voucher as f64 / n_games_f) * 100.0,
+            (agg.runs_leveled_planet as f64 / n_games_f) * 100.0,
+            (agg.runs_filled_jokers as f64 / n_games_f) * 100.0,
+            (agg.runs_did_reroll as f64 / n_games_f) * 100.0,
+        ];
+        let crafter_prod: f64 = milestone_pcts.iter().map(|p| 1.0 + p).product();
+        let crafter_score_pct = crafter_prod.powf(1.0 / (milestone_pcts.len() as f64)) - 1.0;
+        let mut outcomes_sorted = agg.outcomes.clone();
+        outcomes_sorted.sort_by(|a, b| a.seed.cmp(&b.seed));
+        let hands_left_at_death: BTreeMap<String, usize> = agg
+            .death_hands_left_dist
+            .iter()
+            .map(|(&k, &v)| (k.to_string(), v))
+            .collect();
+        let death_ante_buckets = json!({
+            "ante_1_3": agg.death_by_ante[0] + agg.death_by_ante[1] + agg.death_by_ante[2],
+            "ante_4_5": agg.death_by_ante[3] + agg.death_by_ante[4],
+            "ante_6_7": agg.death_by_ante[5] + agg.death_by_ante[6],
+            "ante_8plus": agg.death_by_ante[7],
+        });
+        let near_loss_count = agg.death_ratio_bucket_0_8_to_1_0 + agg.death_ratio_bucket_ge_1_0;
+        let dead_f = agg.dead_runs.max(1) as f64;
+        let won_f = agg.wins.max(1) as f64;
+        let lost_f = dead_f;
+        let economy_split = json!({
+            "won": {
+                "runs": agg.wins,
+                "mean_dollars_at_shop_exit": agg.won_shop_exit_dollars_sum / (agg.won_shop_exit_count.max(1) as f64),
+                "pct_rounds_at_interest_cap_25": (agg.won_shop_exit_at_cap_count as f64 / (agg.won_shop_exit_count.max(1) as f64)) * 100.0,
+                "mean_rerolls_per_run": agg.won_rerolls_sum as f64 / won_f,
+                "mean_buy_and_use_per_run": agg.won_buy_and_use_count as f64 / won_f,
+                "buy_and_use_share_of_shop_actions_pct": (agg.won_buy_and_use_count as f64 / (agg.won_shop_action_count.max(1) as f64)) * 100.0,
+                "mean_jokers_at_ante4": agg.won_ante4_jokers_sum / (agg.won_ante4_jokers_samples.max(1) as f64),
+                "mean_jokers_at_end": agg.won_end_jokers_sum / (agg.won_end_jokers_samples.max(1) as f64),
+                "shop_exit_samples": agg.won_shop_exit_count,
+                "ante4_joker_samples": agg.won_ante4_jokers_samples,
+            },
+            "lost": {
+                "runs": agg.dead_runs,
+                "mean_dollars_at_shop_exit": agg.lost_shop_exit_dollars_sum / (agg.lost_shop_exit_count.max(1) as f64),
+                "pct_rounds_at_interest_cap_25": (agg.lost_shop_exit_at_cap_count as f64 / (agg.lost_shop_exit_count.max(1) as f64)) * 100.0,
+                "mean_rerolls_per_run": agg.lost_rerolls_sum as f64 / lost_f,
+                "mean_buy_and_use_per_run": agg.lost_buy_and_use_count as f64 / lost_f,
+                "buy_and_use_share_of_shop_actions_pct": (agg.lost_buy_and_use_count as f64 / (agg.lost_shop_action_count.max(1) as f64)) * 100.0,
+                "mean_jokers_at_ante4": agg.lost_ante4_jokers_sum / (agg.lost_ante4_jokers_samples.max(1) as f64),
+                "mean_jokers_at_end": agg.lost_end_jokers_sum / (agg.lost_end_jokers_samples.max(1) as f64),
+                "shop_exit_samples": agg.lost_shop_exit_count,
+                "ante4_joker_samples": agg.lost_ante4_jokers_samples,
+            },
+        });
+
+        let mut token_trunc = [0u64; TOKEN_GROUPS];
+        for slot in &self.slots {
+            for (dst, &src) in token_trunc
+                .iter_mut()
+                .zip(slot.token_truncation_total.iter())
+            {
+                *dst += src;
+            }
+        }
+        let token_trunc_total: u64 = token_trunc.iter().sum();
+        let token_trunc_counts: BTreeMap<&str, u64> = GROUP_NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name, token_trunc.get(i).copied().unwrap_or(0)))
+            .collect();
+        let death_breakdown = json!({
+            "death_ante_buckets": death_ante_buckets,
+            "score_ratio_buckets": {
+                "lt_0.5": agg.death_ratio_bucket_lt_0_5,
+                "0.5_to_0.8": agg.death_ratio_bucket_0_5_to_0_8,
+                "0.8_to_1.0": agg.death_ratio_bucket_0_8_to_1_0,
+                "ge_1.0": agg.death_ratio_bucket_ge_1_0,
+            },
+            "near_loss_count": near_loss_count,
+            "near_loss_rate_pct": (near_loss_count as f64 / dead_f) * 100.0,
+            "hands_left_at_death": hands_left_at_death,
+            "reroll_boss_available_decisions": agg.reroll_boss_available_decisions,
+            "reroll_boss_used_decisions": agg.reroll_boss_used_decisions,
+            "reroll_boss_used_when_available_rate_pct": (agg.reroll_boss_used_decisions as f64 / (agg.reroll_boss_available_decisions.max(1) as f64)) * 100.0,
+            "reroll_boss_available_runs": agg.reroll_boss_available_runs,
+            "reroll_boss_used_runs": agg.reroll_boss_used_runs,
+            "reroll_boss_available_lost_runs": agg.reroll_boss_available_lost_runs,
+            "reroll_boss_used_lost_runs": agg.reroll_boss_used_lost_runs,
+            "reroll_boss_available_unused_lost_runs": agg.reroll_boss_available_unused_lost_runs,
+            "reroll_boss_available_unused_lost_rate_pct": (agg.reroll_boss_available_unused_lost_runs as f64 / (agg.reroll_boss_available_lost_runs.max(1) as f64)) * 100.0,
+            "reroll_boss_boss_deaths_available": agg.reroll_boss_boss_deaths_available,
+            "reroll_boss_boss_deaths_available_unused": agg.reroll_boss_boss_deaths_available_unused,
+            "reroll_boss_boss_deaths_available_unused_rate_pct": (agg.reroll_boss_boss_deaths_available_unused as f64 / (agg.reroll_boss_boss_deaths_available.max(1) as f64)) * 100.0,
+        });
+        let economy_health = json!({
+            "mean_dollars_at_shop_exit": agg.shop_exit_dollars_sum / (agg.shop_exit_count.max(1) as f64),
+            "pct_rounds_at_interest_cap_25": (agg.shop_exit_at_cap_count as f64 / (agg.shop_exit_count.max(1) as f64)) * 100.0,
+            "mean_rerolls_per_run": agg.total_rerolls as f64 / n_games_f,
+            "mean_jokers_held_ante4": agg.ante4_jokers_sum / (agg.ante4_jokers_samples.max(1) as f64),
+        });
+        let tactical_errors = json!({
+            "missed_oneshot_clear_rate_pct": (agg.missed_oneshot_clears as f64 / (agg.oneshot_opportunities.max(1) as f64)) * 100.0,
+            "missed_oneshot_clear_rate_hands_left_1_pct": (agg.missed_oneshot_clears_hands1 as f64 / (agg.oneshot_opportunities_hands1.max(1) as f64)) * 100.0,
+            "missed_oneshot_clear_rate_lost_runs_pct": (agg.missed_oneshot_clears_lost_runs as f64 / (agg.oneshot_opportunities_lost_runs.max(1) as f64)) * 100.0,
+            "oneshot_opportunities_hands_left_1": agg.oneshot_opportunities_hands1,
+            "missed_oneshot_clears_hands_left_1": agg.missed_oneshot_clears_hands1,
+            "oneshot_opportunities_lost_runs": agg.oneshot_opportunities_lost_runs,
+            "missed_oneshot_clears_lost_runs": agg.missed_oneshot_clears_lost_runs,
+            "zero_score_discard_waste_rate_pct": (agg.discard_zero_gain as f64 / (agg.discard_eval_total.max(1) as f64)) * 100.0,
+            "unused_consumables_at_death_avg": agg.unused_consumables_at_death_sum / (agg.dead_runs.max(1) as f64),
+        });
+        let phase_action_distribution = json!({
+            "selecting_hand_play_pct": (agg.hand_play_count as f64 / hand_total) * 100.0,
+            "selecting_hand_discard_pct": (agg.hand_discard_count as f64 / hand_total) * 100.0,
+            "shop_buy_pct": (agg.shop_buy_count as f64 / shop_total) * 100.0,
+            "shop_buy_and_use_pct": (agg.shop_buy_and_use_count as f64 / shop_total) * 100.0,
+            "shop_buy_and_use_count": agg.shop_buy_and_use_count,
+            "shop_reroll_pct": (agg.shop_reroll_count as f64 / shop_total) * 100.0,
+            "shop_next_round_pct": (agg.shop_next_round_count as f64 / shop_total) * 100.0,
+        });
+        let milestones = json!({
+            "reach_ante4_pct": milestone_pcts[0],
+            "reach_ante6_pct": milestone_pcts[1],
+            "interest_cap_run_pct": milestone_pcts[2],
+            "voucher_run_pct": milestone_pcts[3],
+            "planet_levelup_run_pct": milestone_pcts[4],
+            "full_jokers_run_pct": milestone_pcts[5],
+            "reroll_run_pct": milestone_pcts[6],
+            "crafter_score_pct": crafter_score_pct,
+            "mean_vouchers_per_run": agg.total_vouchers_bought as f64 / n_games_f,
+            "mean_planet_levels_per_run": agg.total_planet_levels_gained as f64 / n_games_f,
+        });
+        let failure_telemetry = json!({
+            "death_by_ante": {
+                "ante_1": agg.death_by_ante[0],
+                "ante_2": agg.death_by_ante[1],
+                "ante_3": agg.death_by_ante[2],
+                "ante_4": agg.death_by_ante[3],
+                "ante_5": agg.death_by_ante[4],
+                "ante_6": agg.death_by_ante[5],
+                "ante_7": agg.death_by_ante[6],
+                "ante_8": agg.death_by_ante[7],
+            },
+            "top_killer_bosses": top_killers,
+            "boss_deaths_by_name": boss_deaths_by_name,
+            "death_breakdown": death_breakdown,
+            "economy_split": economy_split,
+            "economy_health": economy_health,
+            "tactical_errors": tactical_errors,
+            "phase_action_distribution": phase_action_distribution,
+            "ante_quantiles": {
+                "p50": ante_p50,
+                "p90": ante_p90,
+                "p99": ante_p99,
+                "max": agg.max_ante,
+            },
+            "milestones": milestones,
+        });
+        let outcomes_json: Vec<serde_json::Value> = outcomes_sorted
+            .iter()
+            .map(|o| {
+                let mut v = json!({
+                    "seed": o.seed,
+                    "won": o.won,
+                    "ante": o.ante,
+                });
+                if !o.won {
+                    v["death"] = json!({
+                        "boss_key": o.boss_key,
+                        "boss_name": o.boss_name,
+                        "final_score": o.final_score,
+                        "blind_chips": o.blind_chips,
+                        "score_ratio": o.score_ratio,
+                        "hands_left": o.hands_left,
+                        "reroll_boss_available": o.reroll_boss_available,
+                        "reroll_boss_used": o.reroll_boss_used,
+                    });
+                }
+                v
+            })
+            .collect();
+        let mut telemetry_keys: BTreeSet<String> = BTreeSet::new();
+        telemetry_keys.extend(agg.card_offers.keys().cloned());
+        telemetry_keys.extend(agg.card_picks.keys().cloned());
+        telemetry_keys.extend(agg.card_seen_runs.keys().cloned());
+        telemetry_keys.extend(agg.card_used.keys().cloned());
+        let mut joker_entries = serde_json::Map::new();
+        let mut consumable_entries = serde_json::Map::new();
+        let round2 = |v: f64| (v * 100.0).round() / 100.0;
+        for key in telemetry_keys {
+            let offers = agg.card_offers.get(&key).copied().unwrap_or(0);
+            let picks = agg.card_picks.get(&key).copied().unwrap_or(0);
+            let seen = agg.card_seen_runs.get(&key).copied().unwrap_or(0);
+            let wins = agg.card_win_runs.get(&key).copied().unwrap_or(0);
+            let used = agg.card_used.get(&key).copied().unwrap_or(0);
+            let scaling_runs = agg.card_scaling_runs.get(&key).copied().unwrap_or(0);
+            let scaling_sum = agg.card_scaling_sum.get(&key).copied().unwrap_or(0.0);
+            let entry = json!({
+                "name": agg.card_names.get(&key).cloned().unwrap_or_default(),
+                "offers": offers,
+                "picks": picks,
+                "offer_pick_rate_pct": round2(if offers > 0 {
+                    picks as f64 / offers as f64 * 100.0
+                } else {
+                    0.0
+                }),
+                "seen_runs": seen,
+                "win_runs": wins,
+                "win_rate_when_held_pct": round2(if seen > 0 {
+                    wins as f64 / seen as f64 * 100.0
+                } else {
+                    0.0
+                }),
+                "final_scaling_mean": round2(if scaling_runs > 0 {
+                    scaling_sum / scaling_runs as f64
+                } else {
+                    0.0
+                }),
+                "final_scaling_runs": scaling_runs,
+                "used": used,
+            });
+            if key.starts_with("j_") {
+                joker_entries.insert(key, entry);
+            } else {
+                consumable_entries.insert(key, entry);
+            }
+        }
+        let card_telemetry = json!({
+            "jokers": joker_entries,
+            "consumables": consumable_entries,
+        });
+        let order_played = agg.order_played_hands.max(1) as f64;
+        let order_improved = agg.order_improved_hands.max(1) as f64;
+        let order_optimization = json!({
+            "enabled": self.optimize_order,
+            "played_hands": agg.order_played_hands,
+            "improved_hands": agg.order_improved_hands,
+            "pct_hands_improved": (agg.order_improved_hands as f64 / order_played) * 100.0,
+            "joker_rearrangement_hands": agg.order_joker_rearranged_hands,
+            "joker_rearrangement_rate_pct": (agg.order_joker_rearranged_hands as f64 / order_played) * 100.0,
+            "card_rearrangement_hands": agg.order_card_rearranged_hands,
+            "card_rearrangement_rate_pct": (agg.order_card_rearranged_hands as f64 / order_played) * 100.0,
+            "mean_score_gain_ratio": agg.order_score_gain_ratio_sum / order_improved,
+        });
+        let summary = json!({
+            "order_optimization": order_optimization,
+            "token_truncation": {
+                "total": token_trunc_total,
+                "counts": token_trunc_counts,
+            },
+            "card_telemetry": card_telemetry,
+            "games": self.n_games,
+            "stake": self.stake,
+            "seed_prefix": self.seed_prefix,
+            "completed": agg.completed,
+            "softlocks": agg.softlocks,
+            "refused_actions": agg.refused_actions,
+            "card_mask_attempts": agg.card_mask_attempts,
+            "card_mask_fallbacks": agg.card_mask_fallbacks,
+            "guard_overrides": agg.guard_overrides,
+            "wins": agg.wins,
+            "win_rate": agg.wins as f64 / n_games_f,
+            "mean_ante": agg.total_ante as f64 / n_games_f,
+            "max_ante": agg.max_ante,
+            "mean_blinds_beaten": agg.total_blinds as f64 / n_games_f,
+            "mean_episode_len": agg.total_steps as f64 / n_games_f,
+            "ante_distribution": agg.ante_dist,
+            "total_steps": agg.total_steps,
+            "http_calls": agg.decisions,
+            "outcomes": outcomes_json,
+            "mean_decision_latency_ms": latency_mean_ms,
+            "latency_p50_ms": latency_p50_ms,
+            "latency_p95_ms": latency_p95_ms,
+            "latency_p99_ms": latency_p99_ms,
+            "failure_telemetry": failure_telemetry,
+            "elapsed_s": elapsed,
+        });
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    }
+}

@@ -1,0 +1,1436 @@
+//! Single-environment `HybridEnvCore` state machine and auto-step advancement.
+
+use super::*;
+
+#[inline]
+pub(super) fn to_combat_hint(sol: Option<&CombatSolution>) -> Option<CombatHint> {
+    sol.map(|s| CombatHint {
+        expected_score: s.expected_score,
+        clears_blind: s.clears_blind,
+        hand_type: s.hand_type.clone(),
+        best_discard_ev: s.best_discard_ev,
+        discard_upgrade_prob: s.discard_upgrade_prob,
+        best_chips: s.best_chips,
+        best_mult: s.best_mult,
+    })
+}
+
+pub(super) fn encode_env_obs_and_mask(
+    token_version: TokenVersion,
+    snapshot: &StateSnapshot,
+    mask: &ActionMask,
+    combat: Option<&CombatHint>,
+    num_macro_actions: usize,
+) -> ([f32; HYBRID_OBS_DIM], [bool; NUM_MACRO_ACTIONS]) {
+    if token_version.uses_v8_layout() {
+        // v8_physics/v9_all_deck policies consume entity tokens only; macro mask comes from the
+        // shared core helper without building the legacy obs_v4 entity/observation tensor.
+        (
+            [0.0f32; HYBRID_OBS_DIM],
+            encode_macro_mask(snapshot, mask, combat, num_macro_actions),
+        )
+    } else {
+        encode_hybrid_obs_and_mask(snapshot, mask, combat, num_macro_actions)
+    }
+}
+
+/// Auto-step `RoundEval` (`CashOut`) and `SelectingHand` strictly-improving joker swaps,
+/// returning the latest `CombatSolution` so callers avoid solving combat twice.
+pub fn advance_env_auto_steps(
+    game: &mut Game,
+    swaps_this_hand: &mut usize,
+    scratch: &mut SolverScratch,
+) -> Option<CombatSolution> {
+    let mut candidates = CombatCandidates::default();
+    advance_env_auto_steps_with_candidates(game, swaps_this_hand, scratch, &mut candidates)
+}
+
+/// Same as [`advance_env_auto_steps`] while also filling PlayHand candidates for the final
+/// `SelectingHand` decision (zeros when the returned decision is not `SelectingHand`).
+pub fn advance_env_auto_steps_with_candidates(
+    game: &mut Game,
+    swaps_this_hand: &mut usize,
+    scratch: &mut SolverScratch,
+    candidates_out: &mut CombatCandidates,
+) -> Option<CombatSolution> {
+    *candidates_out = CombatCandidates::default();
+    while game.gs.phase != Phase::GameOver {
+        if game.gs.phase == Phase::RoundEval {
+            // `step` itself validates legality; avoid extracting a full ActionMask just for this.
+            if game.step(&Action::CashOut).is_ok() {
+                *swaps_this_hand = 0;
+                continue;
+            }
+            return None;
+        }
+        if game.gs.phase == Phase::SelectingHand {
+            let check_swaps = *swaps_this_hand < 4;
+            let (combat, candidates) = solve_combat_with_candidates(game, check_swaps, scratch);
+            if check_swaps
+                && let Some(ref sol) = combat
+                && let Some(&swap_idx) = sol.joker_swaps.first()
+                && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+            {
+                *swaps_this_hand += 1;
+                continue;
+            }
+            *candidates_out = candidates;
+            return combat;
+        }
+        return None;
+    }
+    None
+}
+
+/// Same as [`advance_env_auto_steps_with_candidates`] while also capturing the sorted
+/// pure-physics PlayHand subset list for the final `SelectingHand` decision.
+pub fn advance_env_auto_steps_with_subsets_and_candidates(
+    game: &mut Game,
+    swaps_this_hand: &mut usize,
+    scratch: &mut SolverScratch,
+    subsets_out: &mut PlaySubsets,
+    candidates_out: &mut CombatCandidates,
+) -> Option<CombatSolution> {
+    advance_env_auto_steps_with_subsets_and_candidates_opt(
+        game,
+        swaps_this_hand,
+        scratch,
+        subsets_out,
+        candidates_out,
+        false,
+    )
+}
+
+/// Pure-physics order-optimization variant of
+/// [`advance_env_auto_steps_with_subsets_and_candidates`]. `optimize_order=false`
+/// preserves the exact legacy behavior (including the auto `SwapJokersRight` loop);
+/// `optimize_order=true` defers ordering to `optimize_hand_order_with_scratch` at
+/// execution time in the caller.
+pub fn advance_env_auto_steps_with_subsets_and_candidates_opt(
+    game: &mut Game,
+    swaps_this_hand: &mut usize,
+    scratch: &mut SolverScratch,
+    subsets_out: &mut PlaySubsets,
+    candidates_out: &mut CombatCandidates,
+    optimize_order: bool,
+) -> Option<CombatSolution> {
+    subsets_out.clear();
+    *candidates_out = CombatCandidates::default();
+    while game.gs.phase != Phase::GameOver {
+        if game.gs.phase == Phase::RoundEval {
+            if game.step(&Action::CashOut).is_ok() {
+                *swaps_this_hand = 0;
+                continue;
+            }
+            return None;
+        }
+        if game.gs.phase == Phase::SelectingHand {
+            let check_swaps = *swaps_this_hand < 4;
+            let (combat, candidates) = if optimize_order {
+                solve_combat_with_subsets_and_candidates_opt(
+                    game,
+                    check_swaps,
+                    true,
+                    scratch,
+                    subsets_out,
+                )
+            } else {
+                solve_combat_with_subsets_and_candidates(game, check_swaps, scratch, subsets_out)
+            };
+            if !optimize_order
+                && check_swaps
+                && let Some(ref sol) = combat
+                && let Some(&swap_idx) = sol.joker_swaps.first()
+                && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+            {
+                *swaps_this_hand += 1;
+                continue;
+            }
+            *candidates_out = candidates;
+            return combat;
+        }
+        return None;
+    }
+    None
+}
+
+/// Variant of [`advance_env_auto_steps_with_subsets_and_candidates_opt`] that skips
+/// constructing unused legacy K_PLAY `CombatCandidates` (used by `step_pointer`).
+pub fn advance_env_auto_steps_with_subsets_opt(
+    game: &mut Game,
+    swaps_this_hand: &mut usize,
+    scratch: &mut SolverScratch,
+    subsets_out: &mut PlaySubsets,
+    optimize_order: bool,
+) -> Option<CombatSolution> {
+    subsets_out.clear();
+    while game.gs.phase != Phase::GameOver {
+        if game.gs.phase == Phase::RoundEval {
+            if game.step(&Action::CashOut).is_ok() {
+                *swaps_this_hand = 0;
+                continue;
+            }
+            return None;
+        }
+        if game.gs.phase == Phase::SelectingHand {
+            let check_swaps = *swaps_this_hand < 4;
+            let combat = solve_combat_with_subsets_opt(
+                game,
+                check_swaps,
+                optimize_order,
+                scratch,
+                subsets_out,
+            );
+            if !optimize_order
+                && check_swaps
+                && let Some(ref sol) = combat
+                && let Some(&swap_idx) = sol.joker_swaps.first()
+                && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
+            {
+                *swaps_this_hand += 1;
+                continue;
+            }
+            return combat;
+        }
+        return None;
+    }
+    None
+}
+
+pub type StepBatchVecs = (Vec<f32>, Vec<u8>, Vec<StepOutcome>);
+
+pub const TOKEN_CAT_STRIDE: usize = ENTITY_SLOTS * NUM_CAT_FIELDS;
+
+/// Output of a single `HybridEnvCore::step` (with SB3 auto-reset when `done || truncated`).
+#[derive(Clone, Debug, Default)]
+pub struct StepOutcome {
+    pub reward: f32,
+    pub done: bool,
+    pub truncated: bool,
+    pub ante: u32,
+    pub dollars: i64,
+    pub blinds_beaten: u64,
+    pub won: bool,
+    pub refused: bool,
+    pub refused_error: Option<String>,
+    pub steps: usize,
+    pub terminal_obs: Option<Box<[f32; HYBRID_OBS_DIM]>>,
+    pub token_truncation: [u32; TOKEN_GROUPS],
+    pub steering: Option<SteeringEpisode>,
+    pub card_mask_attempt: bool,
+    pub card_mask_fallback: bool,
+    /// Exact run seed of the episode that just ended (training infra telemetry only).
+    pub episode_seed: Option<String>,
+    /// Exact stake of the episode that just ended (training infra telemetry only).
+    pub episode_stake: u8,
+}
+
+/// Single-instance stateful Rust environment mirroring Python `BalatroHybridEnv` + `balatro-infer --env-stdio`.
+/// Deterministic 64-bit FNV-1a + SplitMix64 finalizer for stake sampling from run seeds.
+pub(super) fn stable_seed_u64(seed: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in seed.as_bytes() {
+        h ^= u64::from(*byte);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut z = h.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Parse a deck/back center key (`b_red`, ..., `b_erratic`) into its `CenterId`.
+/// Only the 15 standard deck backs are accepted; invalid keys return an error.
+pub fn parse_deck_back(key: &str) -> Result<CenterId, String> {
+    let norm = key.trim().to_ascii_lowercase();
+    let id = jackdaw_data::center_by_key(&norm)
+        .ok_or_else(|| format!("unknown deck/back key: {key}"))?;
+    if id.get().set != CenterSet::Back || id == centers::B_CHALLENGE {
+        return Err(format!("unsupported deck/back key: {key}"));
+    }
+    Ok(id)
+}
+
+pub struct HybridEnvCore {
+    pub(super) stake: u8,
+    /// `(stake, weight)` mixture; empty = always use fixed `stake`.
+    pub(super) stake_mixture: Vec<(u8, f64)>,
+    pub(super) current_stake: u8,
+    pub(super) back: CenterId,
+    pub(super) seed_prefix: String,
+    pub(super) max_steps: usize,
+    pub(super) stop_on_win: bool,
+    /// Pure-physics execution-time joker/card order optimization for selected PlayHands.
+    /// Default `false` preserves bit-for-bit legacy behavior.
+    pub(super) optimize_order: bool,
+    pub(super) reward_mode_v2: bool,
+    pub(super) reward_mode_pure_win: bool,
+    pub(super) reward_mode_pure_progress_win: bool,
+    pub(super) reward_mode_convex_progress_win: bool,
+    pub(super) reward_config: RewardConfig,
+    pub(super) hard_seeds: Vec<String>,
+    pub(super) hard_seed_offset: usize,
+    /// Pure training-infrastructure FIFO of explicit `(run_seed, stake)` reset requests.
+    pub(super) reset_queue: Arc<Mutex<VecDeque<(String, u8)>>>,
+    pub(super) current_run_seed: String,
+    pub(super) num_macro_actions: usize,
+
+    pub(super) game: Option<Game>,
+    pub(super) episode_counter: usize,
+    pub(super) steps: usize,
+    pub(super) blinds_beaten: u64,
+    pub(super) prev_blinds: u64,
+    pub(super) prev_ante: u32,
+    pub(super) prev_planet_levels: u64,
+    pub(super) prev_chip_ratio: f64,
+    pub(super) prev_won: bool,
+    pub(super) swaps_this_hand: usize,
+    pub(super) rerolls_this_shop: usize,
+    pub(super) sells_this_shop: usize,
+    pub(super) last_sold_joker_score: Option<f64>,
+    pub(super) last_phase: Option<PhaseKind>,
+    // Telemetry-only per-run accumulators (never read by observation/reward/policy paths).
+    pub(super) run_shop_exit_dollars_sum: f64,
+    pub(super) run_shop_exit_count: u64,
+    pub(super) run_shop_exit_at_cap_count: u64,
+    pub(super) run_shop_action_count: u64,
+    pub(super) run_buy_and_use_count: u64,
+    pub(super) run_rerolls: u64,
+    pub(super) run_ante4_jokers: Option<u32>,
+    pub(super) run_reroll_boss_available_decisions: u64,
+    pub(super) run_reroll_boss_used_decisions: u64,
+    pub(super) run_oneshot_opportunities: u64,
+    pub(super) run_missed_oneshot_clears: u64,
+
+    pub obs: [f32; HYBRID_OBS_DIM],
+    pub action_mask: [bool; NUM_MACRO_ACTIONS],
+    pub token: EntityTokens,
+    pub(super) token_version: TokenVersion,
+    pub(super) physics_cache: PhysicsProbeCache,
+    /// Training-only privileged critic features (never part of public observation/tokens).
+    pub(super) privileged: [f32; PRIV_DIM],
+    pub(super) snapshot: StateSnapshot,
+    pub(super) mask: ActionMask,
+    pub(super) pointer_mask: PointerMask,
+    pub(super) combat: Option<CombatSolution>,
+    pub(super) play_candidates: CombatCandidates,
+    pub(super) play_subsets: PlaySubsets,
+    pub(super) solver_scratch: SolverScratch,
+}
+
+impl HybridEnvCore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+    ) -> Result<Self, String> {
+        Self::new_with_back(
+            stake,
+            stake_mixture,
+            seed_prefix,
+            max_steps,
+            reward_mode,
+            reward_config,
+            hard_seeds,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_back(
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+    ) -> Result<Self, String> {
+        let back = back.unwrap_or(centers::B_RED);
+        let stake_mixture: Vec<(u8, f64)> = stake_mixture
+            .into_iter()
+            .filter(|&(_, weight)| weight.is_finite() && weight > 0.0)
+            .map(|(stake, weight)| (stake.clamp(1, 8), weight))
+            .collect();
+        let mut dummy_game = Game::new_run(&RunSpec {
+            back,
+            stake,
+            seed: format!("{seed_prefix}INIT"),
+            challenge: None,
+        })?;
+        let mut swaps = 0usize;
+        let mut solver_scratch = SolverScratch::default();
+        let mut play_candidates = CombatCandidates::default();
+        let mut play_subsets = PlaySubsets::default();
+        let combat = advance_env_auto_steps_with_subsets_and_candidates_opt(
+            &mut dummy_game,
+            &mut swaps,
+            &mut solver_scratch,
+            &mut play_subsets,
+            &mut play_candidates,
+            optimize_order,
+        );
+        let snap = extract_snapshot(&dummy_game);
+        let (mask, pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(&dummy_game);
+        let hint = to_combat_hint(combat.as_ref());
+        let (obs, amask) = encode_env_obs_and_mask(
+            token_version,
+            &snap,
+            &mask,
+            hint.as_ref(),
+            num_macro_actions,
+        );
+        let init_planet_levels = total_planet_levels_gained(&dummy_game);
+        let mut env = Self {
+            stake,
+            stake_mixture,
+            current_stake: stake,
+            back,
+            seed_prefix,
+            max_steps,
+            stop_on_win,
+            optimize_order,
+            reward_mode_v2: reward_mode == "v2",
+            reward_mode_pure_win: reward_mode == "pure_win",
+            reward_mode_pure_progress_win: reward_mode == "pure_progress_win",
+            reward_mode_convex_progress_win: reward_mode == "convex_progress_win",
+            reward_config,
+            hard_seeds: hard_seeds
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            hard_seed_offset: 0,
+            reset_queue: Arc::new(Mutex::new(VecDeque::new())),
+            current_run_seed: String::new(),
+            num_macro_actions,
+            game: Some(dummy_game),
+            episode_counter: 0,
+            steps: 0,
+            blinds_beaten: 0,
+            prev_blinds: 0,
+            prev_ante: 1,
+            prev_planet_levels: init_planet_levels,
+            prev_chip_ratio: 0.0,
+            prev_won: false,
+            swaps_this_hand: 0,
+            rerolls_this_shop: 0,
+            sells_this_shop: 0,
+            last_sold_joker_score: None,
+            last_phase: None,
+            run_shop_exit_dollars_sum: 0.0,
+            run_shop_exit_count: 0,
+            run_shop_exit_at_cap_count: 0,
+            run_shop_action_count: 0,
+            run_buy_and_use_count: 0,
+            run_rerolls: 0,
+            run_ante4_jokers: None,
+            run_reroll_boss_available_decisions: 0,
+            run_reroll_boss_used_decisions: 0,
+            run_oneshot_opportunities: 0,
+            run_missed_oneshot_clears: 0,
+            obs,
+            action_mask: amask,
+            token: EntityTokens::zeroed_for(token_version),
+            token_version,
+            physics_cache: PhysicsProbeCache::default(),
+            privileged: [0.0; PRIV_DIM],
+            snapshot: snap,
+            mask,
+            pointer_mask,
+            combat,
+            play_candidates,
+            play_subsets,
+            solver_scratch,
+        };
+        env.reset(None)?;
+        // Keep `episode_counter == 0` until the caller's first explicit `reset` / `reset_all`.
+        env.episode_counter = 0;
+        Ok(env)
+    }
+
+    /// Seed selected for the current `episode_counter` slot.
+    ///
+    /// Vector envs assign each rank a distinct `hard_seed_offset` (rank) so only 1/4 of
+    /// envs replay a hard seed at any given episode and the chosen hard-seed index is
+    /// offset per rank (avoiding all envs duplicating `hard_seeds[0]` at cycle start).
+    pub(super) fn next_run_seed(&self, seed: Option<u64>) -> String {
+        if let Some(s) = seed {
+            return format!("{}{}", self.seed_prefix, s);
+        }
+        let hard_pos = self.episode_counter + self.hard_seed_offset;
+        if !self.hard_seeds.is_empty() && hard_pos.is_multiple_of(4) {
+            let idx = ((hard_pos / 4) + self.hard_seed_offset) % self.hard_seeds.len();
+            return self.hard_seeds[idx].clone();
+        }
+        format!("{}{}", self.seed_prefix, self.episode_counter)
+    }
+
+    /// Sample the episode stake from the configured mixture using a deterministic hash of
+    /// the episode's run seed (so `reset(seed)` reproduces the same stake on replay).
+    pub(super) fn sample_stake(&self, run_seed: &str) -> u8 {
+        if self.stake_mixture.is_empty() {
+            return self.stake;
+        }
+        let total: f64 = self.stake_mixture.iter().map(|&(_, weight)| weight).sum();
+        if total <= 0.0 {
+            return self.stake;
+        }
+        let unit = (stable_seed_u64(run_seed) as f64) / (u64::MAX as f64 + 1.0);
+        let target = unit * total;
+        let mut acc = 0.0;
+        for &(stake, weight) in &self.stake_mixture {
+            acc += weight;
+            if target < acc {
+                return stake;
+            }
+        }
+        self.stake_mixture
+            .last()
+            .map_or(self.stake, |&(stake, _)| stake)
+    }
+
+    pub(super) fn reset_run_telemetry(&mut self) {
+        self.run_shop_exit_dollars_sum = 0.0;
+        self.run_shop_exit_count = 0;
+        self.run_shop_exit_at_cap_count = 0;
+        self.run_shop_action_count = 0;
+        self.run_buy_and_use_count = 0;
+        self.run_rerolls = 0;
+        self.run_ante4_jokers = None;
+        self.run_reroll_boss_available_decisions = 0;
+        self.run_reroll_boss_used_decisions = 0;
+        self.run_oneshot_opportunities = 0;
+        self.run_missed_oneshot_clears = 0;
+    }
+
+    pub fn reset(&mut self, seed: Option<u64>) -> Result<(), String> {
+        let queued = if seed.is_none() {
+            self.reset_queue.lock().unwrap().pop_front()
+        } else {
+            None
+        };
+        let (run_seed, stake) = match queued {
+            Some((queued_seed, queued_stake)) => (queued_seed, queued_stake),
+            None => {
+                let run_seed = self.next_run_seed(seed);
+                let stake = self.sample_stake(&run_seed);
+                (run_seed, stake)
+            }
+        };
+        self.current_run_seed = run_seed.clone();
+        self.current_stake = stake;
+        self.episode_counter += 1;
+        self.steps = 0;
+        self.blinds_beaten = 0;
+        self.swaps_this_hand = 0;
+        self.rerolls_this_shop = 0;
+        self.sells_this_shop = 0;
+        self.last_sold_joker_score = None;
+        self.reset_run_telemetry();
+
+        let mut g = Game::new_run(&RunSpec {
+            back: self.back,
+            stake,
+            seed: run_seed,
+            challenge: None,
+        })?;
+        let mut play_candidates = CombatCandidates::default();
+        let mut play_subsets = PlaySubsets::default();
+        let mut combat = advance_env_auto_steps_with_subsets_and_candidates_opt(
+            &mut g,
+            &mut self.swaps_this_hand,
+            &mut self.solver_scratch,
+            &mut play_subsets,
+            &mut play_candidates,
+            self.optimize_order,
+        );
+        repair_deadlocked_pack(&mut g);
+
+        let snap = extract_snapshot(&g);
+        let (mask, pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(&g);
+        if let Some(sol) = combat.as_mut() {
+            enrich_combat_features(&snap, &mask, sol);
+        }
+        let hint = to_combat_hint(combat.as_ref());
+        let (obs, amask) = encode_env_obs_and_mask(
+            self.token_version,
+            &snap,
+            &mask,
+            hint.as_ref(),
+            self.num_macro_actions,
+        );
+        let boss_impact = estimate_boss_impact(&snap);
+        let physics_hint = if self.token_version.uses_v8_layout() {
+            Some(compute_physics_hint_cached(&g, &mut self.physics_cache))
+        } else {
+            None
+        };
+        let token = encode_entity_tokens_for(
+            self.token_version,
+            &snap,
+            hint.as_ref(),
+            Some(&boss_impact),
+            physics_hint.as_ref(),
+        );
+        let privileged = privileged_vec(&g);
+
+        let blind_chips = snap.blind_chips.max(1.0);
+        self.prev_blinds = 0;
+        self.prev_ante = (g.gs.round_resets.ante.max(1.0)) as u32;
+        self.prev_planet_levels = total_planet_levels_gained(&g);
+        self.prev_chip_ratio = (snap.chips / blind_chips).min(1.0);
+        self.prev_won = g.gs.won;
+        self.last_phase = Some(snap.phase);
+
+        self.obs = obs;
+        self.action_mask = amask;
+        self.token = token;
+        self.privileged = privileged;
+        self.snapshot = snap;
+        self.mask = mask;
+        self.pointer_mask = pointer_mask;
+        self.combat = combat;
+        self.play_candidates = play_candidates;
+        self.play_subsets = play_subsets;
+        self.game = Some(g);
+        Ok(())
+    }
+
+    pub(super) fn resolve_direct_action(&mut self, macro_id: usize, phase: Phase) -> Action {
+        let canonical_op = canonical_op_for_macro(macro_id);
+        let mut rerolls = self.rerolls_this_shop;
+        let action = {
+            let policy = crate::env_common::DefaultActionPolicy {
+                combat: self.combat.as_ref(),
+            };
+            resolve_macro_action(
+                macro_id,
+                phase,
+                &self.snapshot,
+                &self.mask,
+                &policy,
+                &mut rerolls,
+            )
+        };
+        self.rerolls_this_shop = rerolls;
+        if canonical_op == MacroOp::UseConsumable {
+            let idx = macro_id - 31;
+            if self
+                .mask
+                .usable_consumable_choices
+                .iter()
+                .any(|c| c.index == idx)
+            {
+                self.swaps_this_hand = 0;
+            }
+        }
+        if phase == Phase::SelectingHand
+            && matches!(
+                canonical_op,
+                MacroOp::PlayHand | MacroOp::SwapJokersRight | MacroOp::Discard | MacroOp::SellCard
+            )
+        {
+            self.swaps_this_hand = 0;
+        }
+        action
+    }
+
+    pub fn step(&mut self, macro_id: usize, auto_reset: bool) -> Result<StepOutcome, String> {
+        self.step_internal(macro_id, None, auto_reset)
+    }
+
+    pub fn step_with_card_mask(
+        &mut self,
+        macro_id: usize,
+        card_mask: u32,
+        auto_reset: bool,
+    ) -> Result<StepOutcome, String> {
+        self.step_internal(macro_id, Some(card_mask), auto_reset)
+    }
+
+    pub fn pointer_mask(&self) -> &PointerMask {
+        &self.pointer_mask
+    }
+
+    pub(super) fn step_internal(
+        &mut self,
+        macro_id: usize,
+        card_mask: Option<u32>,
+        auto_reset: bool,
+    ) -> Result<StepOutcome, String> {
+        let canonical_op = canonical_op_for_macro(macro_id);
+        let cur_phase = self
+            .game
+            .as_ref()
+            .ok_or_else(|| "HybridEnvCore game missing".to_string())?
+            .gs
+            .phase;
+
+        if cur_phase != Phase::SelectingHand {
+            self.swaps_this_hand = 0;
+        }
+        if cur_phase != Phase::Shop {
+            self.rerolls_this_shop = 0;
+        }
+
+        let legacy_action = self.resolve_direct_action(macro_id, cur_phase);
+        let mut card_mask_attempt = false;
+        let mut card_mask_fallback = false;
+        let mut direct_action: Option<Action> = None;
+        if let Some(mask) = card_mask
+            && mask != 0
+            && matches!(macro_id, 3 | 4)
+            && cur_phase == Phase::SelectingHand
+        {
+            card_mask_attempt = true;
+            match decode_card_mask(mask, self.snapshot.hand.len()) {
+                Some(indices) => {
+                    self.swaps_this_hand = 0;
+                    direct_action = Some(if macro_id == 3 {
+                        Action::PlayHand(indices)
+                    } else {
+                        Action::Discard(indices)
+                    });
+                }
+                None => {
+                    card_mask_fallback = true;
+                }
+            }
+        }
+        let used_direct = direct_action.is_some();
+        let action = direct_action.unwrap_or_else(|| legacy_action.clone());
+        let context = canonical_action_context(macro_id, canonical_op);
+        let fallback = used_direct.then_some(legacy_action);
+        self.step_action_tail(
+            action,
+            fallback,
+            context,
+            card_mask_attempt,
+            card_mask_fallback,
+            auto_reset,
+            true,
+        )
+    }
+
+    /// Pointer-policy step: action type + absolute entity token slot + subset card mask +
+    /// card-target hand-slot mask. Mirrors legacy guard overrides and reward/telemetry.
+    pub fn step_pointer(
+        &mut self,
+        action_type: usize,
+        entity_slot: usize,
+        card_mask: u32,
+        target_mask: u32,
+        auto_reset: bool,
+    ) -> Result<StepOutcome, String> {
+        if pointer_action_macro_op(action_type).is_none() {
+            return Err(format!("unknown pointer action type: {action_type}"));
+        }
+        let cur_phase = self
+            .game
+            .as_ref()
+            .ok_or_else(|| "HybridEnvCore game missing".to_string())?
+            .gs
+            .phase;
+
+        if cur_phase != Phase::SelectingHand {
+            self.swaps_this_hand = 0;
+        }
+        if cur_phase != Phase::Shop {
+            self.rerolls_this_shop = 0;
+        }
+
+        let mut rerolls = self.rerolls_this_shop;
+        let resolution = {
+            let policy = crate::env_common::DefaultActionPolicy {
+                combat: self.combat.as_ref(),
+            };
+            resolve_pointer_action(
+                action_type,
+                entity_slot,
+                card_mask,
+                target_mask,
+                cur_phase,
+                &self.snapshot,
+                &self.mask,
+                &self.pointer_mask,
+                &policy,
+                &mut rerolls,
+            )?
+        };
+        self.rerolls_this_shop = rerolls;
+        let context = ActionContext {
+            op: resolution.op,
+            sell_joker_index: resolution.sell_joker_index,
+            buy_card_index: if resolution.op == MacroOp::BuyCard {
+                resolution.buy_index
+            } else {
+                None
+            },
+            voucher_index: resolution.voucher_index,
+        };
+        if resolution.use_consumable_legal {
+            self.swaps_this_hand = 0;
+        }
+        if cur_phase == Phase::SelectingHand
+            && matches!(
+                action_type,
+                POINTER_ACT_PLAY_SUBSET
+                    | POINTER_ACT_DISCARD_SUBSET
+                    | POINTER_ACT_SELL_JOKER
+                    | POINTER_ACT_SELL_CONSUMABLE
+            )
+        {
+            self.swaps_this_hand = 0;
+        }
+
+        self.step_action_tail(
+            resolution.action,
+            resolution.fallback_action,
+            context,
+            resolution.card_mask_attempt,
+            resolution.card_mask_fallback,
+            auto_reset,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_action_tail(
+        &mut self,
+        mut action: Action,
+        fallback_action: Option<Action>,
+        context: ActionContext,
+        card_mask_attempt: bool,
+        mut card_mask_fallback: bool,
+        auto_reset: bool,
+        include_candidates: bool,
+    ) -> Result<StepOutcome, String> {
+        let prev_phase = self.snapshot.phase;
+        if Some(prev_phase) != self.last_phase {
+            if prev_phase != PhaseKind::Shop {
+                self.sells_this_shop = 0;
+                self.last_sold_joker_score = None;
+            }
+            self.last_phase = Some(prev_phase);
+        }
+        let canonical_op = context.op;
+        let prev_combat_score = self.combat.as_ref().map_or(0.0, |c| c.expected_score);
+        let prev_clears_blind = self.combat.as_ref().is_some_and(|c| c.clears_blind);
+
+        let optimize_order = self.optimize_order;
+        let g = self
+            .game
+            .as_mut()
+            .ok_or_else(|| "HybridEnvCore game missing".to_string())?;
+
+        let was_selecting = g.gs.phase == Phase::SelectingHand;
+
+        // Pure-physics execution-time order optimization: apply legal joker/hand swaps
+        // for the selected PlayHand before executing it. Off by default (legacy path).
+        if optimize_order && was_selecting && matches!(&action, Action::PlayHand(_)) {
+            let selected: Vec<usize> = match &action {
+                Action::PlayHand(v) => v.clone(),
+                _ => Vec::new(),
+            };
+            if !selected.is_empty() {
+                let mut indices = selected;
+                indices.sort_unstable();
+                indices.dedup();
+                if let Some(opt) =
+                    optimize_hand_order_with_scratch(g, &indices, &mut self.solver_scratch)
+                {
+                    for &idx in &opt.joker_swaps {
+                        if g.step(&Action::SwapJokersRight(idx)).is_ok() {
+                            self.steps += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    for &idx in &opt.hand_swaps {
+                        if g.step(&Action::SwapHandRight(idx)).is_ok() {
+                            self.steps += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Action::PlayHand(v) = &mut action {
+                        v.sort_unstable();
+                        v.dedup();
+                    }
+                }
+            }
+        }
+
+        let mut refused = false;
+        let mut refused_error: Option<String> = None;
+
+        let mut step_result = g.step(&action);
+        if step_result.is_err()
+            && let Some(fallback) = fallback_action
+        {
+            // Illegal selection (e.g. boss constraint): fall back to the legacy solver action.
+            card_mask_fallback = true;
+            step_result = g.step(&fallback);
+        }
+
+        let mut next_candidates = CombatCandidates::default();
+        let mut next_subsets = std::mem::take(&mut self.play_subsets);
+        next_subsets.clear();
+        let mut next_combat = match step_result {
+            Ok(()) => {
+                if was_selecting && g.gs.phase == Phase::RoundEval {
+                    self.blinds_beaten += 1;
+                }
+                if self.stop_on_win && g.gs.won && !self.prev_won {
+                    // Stop the episode at the Ante-8 win transition; do not let
+                    // `advance_env_auto_steps` / Endless carry the game further.
+                    None
+                } else if include_candidates {
+                    advance_env_auto_steps_with_subsets_and_candidates_opt(
+                        g,
+                        &mut self.swaps_this_hand,
+                        &mut self.solver_scratch,
+                        &mut next_subsets,
+                        &mut next_candidates,
+                        self.optimize_order,
+                    )
+                } else {
+                    advance_env_auto_steps_with_subsets_opt(
+                        g,
+                        &mut self.swaps_this_hand,
+                        &mut self.solver_scratch,
+                        &mut next_subsets,
+                        self.optimize_order,
+                    )
+                }
+            }
+            Err(err) => {
+                refused = true;
+                refused_error = Some(err.to_string());
+                if include_candidates {
+                    let (sol, cands) = solve_combat_with_subsets_and_candidates_opt(
+                        g,
+                        false,
+                        self.optimize_order,
+                        &mut self.solver_scratch,
+                        &mut next_subsets,
+                    );
+                    next_candidates = cands;
+                    sol
+                } else {
+                    solve_combat_with_subsets_opt(
+                        g,
+                        false,
+                        self.optimize_order,
+                        &mut self.solver_scratch,
+                        &mut next_subsets,
+                    )
+                }
+            }
+        };
+        if next_combat.is_none() || g.gs.phase != Phase::SelectingHand {
+            next_candidates = CombatCandidates::default();
+            next_subsets.clear();
+        }
+
+        repair_deadlocked_pack(g);
+        self.steps += 1;
+
+        let next_snap = extract_snapshot(g);
+        let (next_mask, next_pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(g);
+        if let Some(sol) = next_combat.as_mut() {
+            enrich_combat_features(&next_snap, &next_mask, sol);
+        }
+        let next_hint = to_combat_hint(next_combat.as_ref());
+        let (next_obs, next_amask) = encode_env_obs_and_mask(
+            self.token_version,
+            &next_snap,
+            &next_mask,
+            next_hint.as_ref(),
+            self.num_macro_actions,
+        );
+        let next_boss_impact = estimate_boss_impact(&next_snap);
+        let next_physics_hint = if self.token_version.uses_v8_layout() {
+            Some(compute_physics_hint_cached(g, &mut self.physics_cache))
+        } else {
+            None
+        };
+        let next_token = encode_entity_tokens_for(
+            self.token_version,
+            &next_snap,
+            next_hint.as_ref(),
+            Some(&next_boss_impact),
+            next_physics_hint.as_ref(),
+        );
+        let next_privileged = privileged_vec(g);
+        let token_truncation = next_token.truncation;
+
+        let new_blinds = self.blinds_beaten;
+        let new_ante = (g.gs.round_resets.ante.max(1.0)) as u32;
+        let new_planet_levels = total_planet_levels_gained(g);
+        let won = g.gs.won;
+        let won_transition = won && !self.prev_won;
+        let done = g.gs.phase == Phase::GameOver || (self.stop_on_win && won_transition);
+        let truncated = !done && self.steps >= self.max_steps;
+
+        let blind_chips = next_snap.blind_chips.max(1.0);
+        let chip_ratio = if blind_chips > 1.0 {
+            (next_snap.chips / blind_chips).min(1.0)
+        } else {
+            0.0
+        };
+
+        // Exact reward_v3.1 computation matching `hybrid_env.py`
+        let prev_snap = &self.snapshot;
+        let mut reward = 0.0f64;
+        let cfg = &self.reward_config;
+        if refused {
+            reward -= 1.0;
+        } else if self.reward_mode_pure_progress_win {
+            // Pure-progress objective: only blind clears (+0.03 each) and the Ante-8
+            // win (+1.0) shape reward; every other config/hardcoded shaping term is 0.
+            if new_blinds > self.prev_blinds {
+                reward += 0.03 * ((new_blinds - self.prev_blinds) as f64);
+            }
+            if won_transition {
+                reward += 1.0;
+            }
+        } else if self.reward_mode_convex_progress_win {
+            // Pure-physics late-convex progress objective: blind clear credit
+            // c*(b/24)^2 grows quadratically with blind index b (1..=24), Ante-8
+            // win adds +1.0, and a loss terminates with at most 95% of the final
+            // blind's clear credit proportional to log chips progress. No economy
+            // or joker/strategy heuristics.
+            if new_blinds > self.prev_blinds {
+                let prev_blind = prev_snap.blind.as_ref();
+                let r_clear = convex_progress_clear_reward(
+                    prev_snap.ante,
+                    prev_blind.and_then(|b| b.slot.as_deref()),
+                    prev_blind.is_some_and(|b| b.is_boss),
+                );
+                reward += r_clear * ((new_blinds - self.prev_blinds) as f64);
+            }
+            if won_transition {
+                reward += 1.0;
+            }
+            if done && !won {
+                let loss_snap = if next_snap.blind_chips > 0.0 {
+                    &next_snap
+                } else {
+                    prev_snap
+                };
+                let loss_blind = loss_snap.blind.as_ref();
+                reward += convex_progress_partial_reward(
+                    loss_snap.ante,
+                    loss_blind.and_then(|b| b.slot.as_deref()),
+                    loss_blind.is_some_and(|b| b.is_boss),
+                    loss_snap.blind_chips,
+                    next_snap.chips,
+                );
+            }
+        } else if self.reward_mode_pure_win {
+            if won_transition {
+                reward += 1.0;
+            }
+        } else {
+            if new_blinds > self.prev_blinds {
+                reward += 1.5 * ((new_blinds - self.prev_blinds) as f64);
+                if self.reward_mode_v2 && prev_snap.blind.as_ref().is_some_and(|b| b.is_boss) {
+                    reward += cfg.boss_clear_bonus;
+                }
+            }
+            if new_ante > self.prev_ante {
+                let ante_mult = if self.reward_mode_v2 {
+                    2.5 * (new_ante as f64)
+                } else {
+                    3.0
+                };
+                reward += ante_mult * ((new_ante - self.prev_ante) as f64);
+            }
+            if won && !self.prev_won {
+                reward += cfg.win_bonus;
+            }
+            if chip_ratio > self.prev_chip_ratio {
+                reward += 0.25 * (chip_ratio - self.prev_chip_ratio);
+            }
+            if prev_phase == PhaseKind::Shop && canonical_op == MacroOp::NextRound {
+                if self.reward_mode_v2 {
+                    let cap = prev_snap.interest_cap.max(25);
+                    let brackets = prev_snap.dollars.clamp(0, cap) / 5;
+                    if brackets > 0 {
+                        reward += ((brackets as f64) / 5.0).min(1.5) * cfg.interest_cap_bonus;
+                    }
+                } else if prev_snap.dollars >= 25 {
+                    reward += 0.10;
+                }
+            }
+
+            if self.reward_mode_v2 {
+                match canonical_op {
+                    MacroOp::UseConsumable => {
+                        reward += cfg.consumable_use_bonus;
+                    }
+                    MacroOp::BuyAndUse => {
+                        reward += 0.10;
+                    }
+                    MacroOp::PickPackCard => {
+                        reward += 0.08;
+                    }
+                    MacroOp::RedeemVoucher if prev_phase == PhaseKind::Shop => {
+                        let v_idx = context.voucher_index.unwrap_or(0);
+                        let cost = prev_snap.shop_vouchers.get(v_idx).map_or(10, |v| v.cost);
+                        if prev_snap.dollars - cost >= 15 {
+                            reward += cfg.voucher_buy_bonus;
+                        }
+                    }
+                    MacroOp::SkipBlind => {
+                        let slot_name = prev_snap
+                            .blind
+                            .as_ref()
+                            .and_then(|b| b.slot.as_deref())
+                            .unwrap_or("");
+                        let tag_idx = match slot_name {
+                            "Small" => Some(0),
+                            "Big" => Some(1),
+                            _ => None,
+                        };
+                        if let Some(ti) = tag_idx
+                            && let Some(Some(tag)) = prev_snap.blind_tags.get(ti)
+                            && is_high_value_tag(tag)
+                        {
+                            reward += cfg.skip_good_tag_bonus;
+                        }
+                    }
+                    MacroOp::SellCard => {
+                        let is_joker_sell = context.sell_joker_index.is_some();
+                        if is_joker_sell {
+                            self.sells_this_shop += 1;
+                            let verdant_active = prev_phase == PhaseKind::SelectingHand
+                                && prev_snap
+                                    .blind
+                                    .as_ref()
+                                    .is_some_and(|b| b.name == "Verdant Leaf" && !b.disabled);
+                            let sell_idx = context.sell_joker_index.unwrap_or(0);
+                            if let Some(j) = prev_snap.jokers.get(sell_idx) {
+                                self.last_sold_joker_score = Some(held_joker_power_score(j));
+                            }
+                            if verdant_active {
+                                reward += cfg.sell_upgrade_bonus;
+                            } else if prev_phase == PhaseKind::Shop {
+                                if self.sells_this_shop == 1
+                                    && prev_snap.jokers.len() >= prev_snap.joker_limit
+                                {
+                                    reward += cfg.sell_upgrade_bonus;
+                                } else if self.sells_this_shop > 2 {
+                                    reward -= 0.10;
+                                }
+                            }
+                        }
+                    }
+                    MacroOp::BuyCard if prev_phase == PhaseKind::Shop => {
+                        let item_idx = context.buy_card_index.unwrap_or(0);
+                        if let Some(bought_item) = prev_snap.shop_items.get(item_idx)
+                            && bought_item.set == "Joker"
+                        {
+                            if let Some(sold_score) = self.last_sold_joker_score {
+                                if shop_item_power_score(bought_item) > sold_score + 10.0 {
+                                    reward += cfg.joker_upgrade_bonus;
+                                }
+                                self.last_sold_joker_score = None;
+                            }
+                            if prev_snap.ante <= 3 && prev_snap.jokers.len() < prev_snap.joker_limit
+                            {
+                                reward += cfg.early_joker_bonus;
+                            }
+                        }
+                    }
+                    MacroOp::Reroll
+                        if prev_phase == PhaseKind::Shop
+                            && (prev_snap.dollars - prev_snap.reroll_cost) >= 20 =>
+                    {
+                        reward += cfg.reroll_rich_bonus;
+                    }
+                    MacroOp::Discard
+                        if prev_phase == PhaseKind::SelectingHand && prev_clears_blind =>
+                    {
+                        reward -= 0.10;
+                    }
+                    _ => {}
+                }
+
+                if prev_phase == PhaseKind::SelectingHand
+                    && canonical_op == MacroOp::Discard
+                    && next_snap.phase == PhaseKind::SelectingHand
+                {
+                    let post_score = next_combat.as_ref().map_or(0.0, |c| c.expected_score);
+                    if post_score <= prev_combat_score {
+                        reward -= cfg.zero_discard_penalty;
+                    }
+                }
+                if new_planet_levels > self.prev_planet_levels {
+                    reward += cfg.planet_levelup_bonus
+                        * ((new_planet_levels - self.prev_planet_levels) as f64);
+                }
+                if done && !won {
+                    reward -= cfg.unused_consumable_penalty * (next_snap.consumables.len() as f64);
+                }
+            }
+        }
+
+        // Telemetry-only counters (observation/reward/policy paths above are unchanged).
+        if self.mask.can_reroll_boss {
+            self.run_reroll_boss_available_decisions += 1;
+        }
+        if canonical_op == MacroOp::RerollBoss {
+            self.run_reroll_boss_used_decisions += 1;
+        }
+        if prev_phase == PhaseKind::SelectingHand && prev_clears_blind {
+            self.run_oneshot_opportunities += 1;
+            if canonical_op == MacroOp::Discard {
+                self.run_missed_oneshot_clears += 1;
+            }
+        }
+        if !refused && prev_phase == PhaseKind::Shop {
+            let is_shop_action = matches!(
+                canonical_op,
+                MacroOp::BuyCard
+                    | MacroOp::BuyAndUse
+                    | MacroOp::RedeemVoucher
+                    | MacroOp::OpenBooster
+                    | MacroOp::Reroll
+                    | MacroOp::NextRound
+            );
+            if is_shop_action {
+                self.run_shop_action_count += 1;
+            }
+            if canonical_op == MacroOp::BuyAndUse {
+                self.run_buy_and_use_count += 1;
+            }
+            if canonical_op == MacroOp::Reroll {
+                self.run_rerolls += 1;
+            }
+            if canonical_op == MacroOp::NextRound {
+                self.run_shop_exit_dollars_sum += prev_snap.dollars as f64;
+                self.run_shop_exit_count += 1;
+                if prev_snap.dollars >= prev_snap.interest_cap {
+                    self.run_shop_exit_at_cap_count += 1;
+                }
+            }
+        }
+        if self.run_ante4_jokers.is_none() && new_ante >= 4 {
+            self.run_ante4_jokers = Some(next_snap.jokers.len() as u32);
+        }
+        let ended = done || truncated;
+        let steering = if ended {
+            let blind = next_snap.blind.as_ref();
+            let boss_key = blind.and_then(|b| b.key.clone());
+            let boss_name = blind.map(|b| b.name.clone());
+            let is_boss = blind.is_some_and(|b| b.is_boss);
+            let final_score = next_snap.chips;
+            let blind_chips = next_snap.blind_chips;
+            let score_ratio = if blind_chips > 0.0 {
+                final_score / blind_chips
+            } else {
+                0.0
+            };
+            let ep = SteeringEpisode {
+                stake: self.current_stake,
+                won,
+                truncated,
+                ante: new_ante,
+                boss_key,
+                boss_name,
+                is_boss,
+                score_ratio,
+                hands_left: next_snap.hands_left,
+                shop_exit_dollars_sum: self.run_shop_exit_dollars_sum,
+                shop_exit_count: self.run_shop_exit_count,
+                shop_exit_at_cap_count: self.run_shop_exit_at_cap_count,
+                shop_action_count: self.run_shop_action_count,
+                buy_and_use_count: self.run_buy_and_use_count,
+                rerolls: self.run_rerolls,
+                ante4_jokers: self.run_ante4_jokers,
+                end_jokers: next_snap.jokers.len() as u32,
+                reroll_boss_available_decisions: self.run_reroll_boss_available_decisions,
+                reroll_boss_used_decisions: self.run_reroll_boss_used_decisions,
+                oneshot_opportunities: self.run_oneshot_opportunities,
+                missed_oneshot_clears: self.run_missed_oneshot_clears,
+            };
+            self.reset_run_telemetry();
+            Some(ep)
+        } else {
+            None
+        };
+
+        let prev_blinds_before_update = self.prev_blinds;
+        self.prev_blinds = new_blinds;
+        self.prev_ante = new_ante;
+        self.prev_planet_levels = new_planet_levels;
+        self.prev_chip_ratio = if new_blinds == prev_blinds_before_update {
+            chip_ratio
+        } else {
+            0.0
+        };
+        self.prev_won = won;
+
+        let next_phase = next_snap.phase;
+        if next_phase != PhaseKind::Shop {
+            self.sells_this_shop = 0;
+            self.last_sold_joker_score = None;
+        }
+        self.last_phase = Some(next_phase);
+
+        let steps_taken = self.steps;
+        let next_dollars = next_snap.dollars;
+        self.obs = next_obs;
+        self.action_mask = next_amask;
+        self.token = next_token;
+        self.privileged = next_privileged;
+        self.snapshot = next_snap;
+        self.mask = next_mask;
+        self.pointer_mask = next_pointer_mask;
+        self.combat = next_combat;
+        self.play_candidates = next_candidates;
+        self.play_subsets = next_subsets;
+
+        let ended_episode_seed = if done || truncated {
+            Some(self.current_run_seed.clone())
+        } else {
+            None
+        };
+        let ended_episode_stake = self.current_stake;
+
+        let terminal_obs = if (done || truncated) && auto_reset {
+            let term = Box::new(self.obs);
+            self.reset(None)?;
+            Some(term)
+        } else {
+            None
+        };
+
+        Ok(StepOutcome {
+            reward: reward as f32,
+            done,
+            truncated,
+            ante: new_ante,
+            dollars: next_dollars,
+            blinds_beaten: new_blinds,
+            won,
+            refused,
+            refused_error,
+            steps: steps_taken,
+            terminal_obs,
+            token_truncation,
+            steering,
+            card_mask_attempt,
+            card_mask_fallback,
+            episode_seed: ended_episode_seed,
+            episode_stake: ended_episode_stake,
+        })
+    }
+
+    /// Read-only solver PlayHand/Discard bitmasks for the current state (BC warm-up only).
+    #[inline]
+    pub fn solver_card_masks(&self) -> (u32, u32) {
+        if self.snapshot.phase != PhaseKind::SelectingHand {
+            return (0, 0);
+        }
+        let play_indices: Vec<usize> = if let Some(ref sol) = self.combat {
+            sol.play_indices.clone()
+        } else if !self.mask.forced_hand_indices.is_empty() {
+            self.mask
+                .forced_hand_indices
+                .iter()
+                .take(5)
+                .copied()
+                .collect()
+        } else if !self.snapshot.hand.is_empty() {
+            vec![0]
+        } else {
+            Vec::new()
+        };
+        let discard_indices =
+            smart_discard_indices(&self.snapshot, &self.mask, self.combat.as_ref());
+        (
+            card_mask_from_indices(&play_indices),
+            card_mask_from_indices(&discard_indices),
+        )
+    }
+
+    /// Pure-physics play/discard candidates for the current decision (zeros outside SelectingHand).
+    pub fn combat_candidates(&self) -> (CombatCandidates, DiscardCandidates) {
+        if self.snapshot.phase != PhaseKind::SelectingHand {
+            return (CombatCandidates::default(), DiscardCandidates::default());
+        }
+        (
+            self.play_candidates,
+            extract_discard_candidates(&self.snapshot, &self.mask, self.combat.as_ref()),
+        )
+    }
+
+    /// Sorted pure-physics PlayHand subsets for the current decision (empty outside SelectingHand).
+    #[inline]
+    pub fn play_subsets(&self) -> &[PlaySubset] {
+        if self.snapshot.phase != PhaseKind::SelectingHand {
+            return &[];
+        }
+        &self.play_subsets.items
+    }
+
+    /// Fill `out` with pure-physics Discard subsets for the current decision (empty outside SelectingHand).
+    #[inline]
+    pub fn discard_subsets_into(&self, out: &mut Vec<DiscardSubset>) {
+        if self.snapshot.phase != PhaseKind::SelectingHand {
+            out.clear();
+            return;
+        }
+        extract_discard_subsets(&self.snapshot, &self.mask, out);
+    }
+
+    #[inline]
+    pub fn write_into(&self, obs_dst: &mut [f32], mask_dst: &mut [u8], num_macro_actions: usize) {
+        obs_dst.copy_from_slice(&self.obs);
+        for (dst, &val) in mask_dst
+            .iter_mut()
+            .zip(self.action_mask[..num_macro_actions].iter())
+        {
+            *dst = u8::from(val);
+        }
+    }
+
+    #[inline]
+    pub fn write_token_into(
+        &self,
+        global_dst: &mut [f32],
+        group_dst: &mut [f32],
+        cat_dst: &mut [i64],
+        pad_dst: &mut [u8],
+    ) {
+        self.token
+            .write_into(global_dst, group_dst, cat_dst, pad_dst);
+    }
+
+    #[inline]
+    pub fn write_priv_into(&self, priv_dst: &mut [f32]) {
+        priv_dst.copy_from_slice(&self.privileged);
+    }
+}
