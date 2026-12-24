@@ -1670,7 +1670,12 @@ def run_critic(
     for name, p in model.named_parameters():
         p.requires_grad_(name.startswith(("value_head.", "critic_mlp.")))
     trainable = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=float(args.critic_lr), weight_decay=0.0)
+    optimizer = torch.optim.AdamW(
+        trainable,
+        lr=float(args.critic_lr),
+        weight_decay=0.0,
+        fused=(device.type in ("mps", "cuda")),
+    )
     resume_cycle_base = 0
     if bool(getattr(args, "resume_partial", False)) and Path(args.checkpoint).exists():
         resume_meta = load_training_resume_state(args.checkpoint)
@@ -2301,7 +2306,12 @@ def run_ppo(
         raise ValueError(f"--critic-burnin-cycles must be >= 0, got {burnin_cycles}")
     for p in model.parameters():
         p.requires_grad_(True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=0.0)
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(args.lr),
+        weight_decay=0.0,
+        fused=(device.type in ("mps", "cuda")),
+    )
     resume_cycle_base = 0
     if bool(getattr(args, "resume_partial", False)) and input_checkpoint is not None and input_checkpoint.exists():
         resume_meta = load_training_resume_state(input_checkpoint)
@@ -3427,6 +3437,36 @@ def run_ppo(
                 ),
                 flush=True,
             )
+            if os.environ.get("BFSD_LOG_MEM_STATS") == "1":
+                def _rss_mb(pid: int) -> float:
+                    try:
+                        out_s = subprocess.check_output(
+                            ["ps", "-o", "rss=", "-p", str(pid)], text=True
+                        ).strip()
+                        return float(out_s) / 1024.0 if out_s else 0.0
+                    except Exception:
+                        return 0.0
+
+                l_rss = _rss_mb(os.getpid())
+                p_rss = rollout_info.get("producer_rss_mb", -1.0)
+                p_drv = rollout_info.get("producer_mps_drv_mb", -1.0)
+                mps_cur = (
+                    torch.mps.current_allocated_memory() / (1024.0 * 1024.0)
+                    if device.type == "mps"
+                    else 0.0
+                )
+                mps_drv = (
+                    torch.mps.driver_allocated_memory() / (1024.0 * 1024.0)
+                    if device.type == "mps"
+                    else 0.0
+                )
+                print(
+                    f"[mem-stats] cycle={cycle_global + 1} "
+                    f"learner_rss_mb={l_rss:.1f} producer_rss_mb={float(p_rss):.1f} "
+                    f"mps_cur_mb={mps_cur:.1f} mps_drv_mb={mps_drv:.1f} "
+                    f"producer_mps_drv_mb={float(p_drv):.1f}",
+                    flush=True,
+                )
             steering_line = {
                 "cycle": cycle_global + 1,
                 "progress": round(progress, 6),

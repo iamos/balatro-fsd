@@ -645,6 +645,21 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 raise RuntimeError("producer collector did not write into the shared slot")
             steering = json.loads(env_state.env.steering_metrics_json())
             info["steering"] = steering
+            if os.environ.get("BFSD_LOG_MEM_STATS") == "1":
+                import subprocess as _sp
+
+                try:
+                    _rss_out = _sp.check_output(
+                        ["ps", "-o", "rss=", "-p", str(os.getpid())], text=True
+                    ).strip()
+                    info["producer_rss_mb"] = float(_rss_out) / 1024.0 if _rss_out else 0.0
+                except Exception:
+                    info["producer_rss_mb"] = -1.0
+                info["producer_mps_drv_mb"] = (
+                    torch.mps.driver_allocated_memory() / (1024.0 * 1024.0)
+                    if device.type == "mps"
+                    else 0.0
+                )
             conn.send(
                 (
                     "collected",
