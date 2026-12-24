@@ -417,6 +417,54 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--critic-mode",
+        choices=["scalar", "hl_gauss"],
+        default="scalar",
+        help="Critic value head parameterization: legacy scalar MSE or 51-bin HL-Gauss CE on [0,1].",
+    )
+    parser.add_argument(
+        "--critic-num-bins",
+        type=int,
+        default=51,
+        help="Number of HL-Gauss categorical bins when --critic-mode hl_gauss (default 51).",
+    )
+    parser.add_argument(
+        "--critic-sigma-ratio",
+        type=float,
+        default=0.75,
+        help="HL-Gauss Gaussian smoothing sigma as a multiple of bin width (default 0.75).",
+    )
+    parser.add_argument(
+        "--kl-kickstart-steps",
+        type=int,
+        default=0,
+        help=(
+            "If > 0, linearly decay anchor KL beta from --kl-beta0 to 0.0 over this many "
+            "environment steps (persisted across segments) and skip anchor forward once beta==0."
+        ),
+    )
+    parser.add_argument(
+        "--shop-ent-target",
+        type=float,
+        default=0.0,
+        help=(
+            "If > 0, adaptively increase shop-phase entropy multiplier to keep Shop-phase "
+            "macro entropy at/above this floor (default 0.0 = disabled)."
+        ),
+    )
+    parser.add_argument(
+        "--shop-ent-lr",
+        type=float,
+        default=0.25,
+        help="Multiplicative update rate for --shop-ent-target (default 0.25).",
+    )
+    parser.add_argument(
+        "--shop-ent-mult-max",
+        type=float,
+        default=6.0,
+        help="Upper clamp for adaptive shop entropy multiplier (default 6.0).",
+    )
+    parser.add_argument(
         "--shop-ent-mult",
         type=float,
         default=2.0,

@@ -90,6 +90,8 @@ from balatro_fsd.training.token_online import (
     entropy_phase_weights,
     evaluate_buffer,
     fill_anchor_logits,
+    hl_gauss_cross_entropy_loss,
+    kl_kickstart_beta,
     linear_lr_factor,
     load_token_checkpoint,
     load_training_resume_state,
@@ -113,6 +115,7 @@ from balatro_fsd.training.token_online import (
     subset_entropy,
     subset_select_log_prob,
     teacher_logits_and_value,
+    update_adaptive_shop_ent_mult,
     update_running_std,
     weights_hash,
 )
@@ -176,7 +179,10 @@ def reset_critic_head(model: Any) -> None:
     with torch.no_grad():
         if hasattr(model, "value_head") and isinstance(model.value_head, torch.nn.Linear):
             nn.init.normal_(model.value_head.weight, mean=0.0, std=0.01)
-            nn.init.constant_(model.value_head.bias, 0.15)
+            if model.value_head.out_features > 1:
+                nn.init.zeros_(model.value_head.bias)
+            else:
+                nn.init.constant_(model.value_head.bias, 0.15)
         critic = getattr(model, "critic_mlp", None)
         if critic is not None:
             base = getattr(critic, "base", None)
@@ -298,6 +304,7 @@ def ppo_update(
     critic_only: bool = False,
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
+    shop_ent_mult_override: float | None = None,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -361,6 +368,8 @@ def ppo_update(
     value_losses: list[float] = []
     entropy_losses: list[float] = []
     macro_entropies: list[float] = []
+    shop_ent_weighted_sum = 0.0
+    shop_ent_weighted_cnt = 0.0
     pointer_entropies: list[float] = []
     card_target_entropies: list[float] = []
     subset_entropies: list[float] = []
@@ -554,21 +563,39 @@ def ppo_update(
                 ).mean()
 
                 values = out["value"].float().reshape(-1)
-                value_loss = clipped_value_loss(
-                    values,
-                    old_values_t[sub_idx],
-                    returns_t[sub_idx],
-                    float(getattr(args, "value_clip", 0.0)),
-                )
+                if getattr(model, "critic_mode", "scalar") == "hl_gauss":
+                    value_loss = hl_gauss_cross_entropy_loss(
+                        out["value_logits"],
+                        returns_t[sub_idx],
+                        num_bins=int(getattr(model, "critic_num_bins", 51)),
+                        vmin=float(getattr(model, "critic_vmin", 0.0)),
+                        vmax=float(getattr(model, "critic_vmax", 1.0)),
+                        sigma_ratio=float(getattr(model, "critic_sigma_ratio", 0.75)),
+                    )
+                else:
+                    value_loss = clipped_value_loss(
+                        values,
+                        old_values_t[sub_idx],
+                        returns_t[sub_idx],
+                        float(getattr(args, "value_clip", 0.0)),
+                    )
 
                 type_entropy = -(probs * log_probs).sum(dim=-1)
                 if pointer_mode:
                     entropy_rows = type_entropy + pointer_ent_rows + card_ent_rows
                 else:
                     entropy_rows = type_entropy
+                shop_mask_mb = (batch["global"][:, 3] > 0.5).to(dtype=type_entropy.dtype)
+                shop_ent_sum_mb = (type_entropy.detach() * shop_mask_mb).sum()
+                shop_ent_cnt_mb = shop_mask_mb.sum()
+                eff_shop_mult = (
+                    float(shop_ent_mult_override)
+                    if shop_ent_mult_override is not None
+                    else float(args.shop_ent_mult)
+                )
                 ent_weights = entropy_phase_weights(
                     batch["global"],
-                    shop_ent_mult=args.shop_ent_mult,
+                    shop_ent_mult=eff_shop_mult,
                     combat_ent_mult=args.combat_ent_mult,
                 )
                 entropy_loss = -(ent_weights * entropy_rows).mean()
@@ -664,6 +691,8 @@ def ppo_update(
                     "kl_t1": kl_t1.detach(),
                     "kl_temp": kl_temp_samples.mean().detach(),
                     "macro_entropy": type_entropy.mean().detach(),
+                    "shop_ent_sum": shop_ent_sum_mb.detach(),
+                    "shop_ent_cnt": shop_ent_cnt_mb.detach(),
                 }
                 if use_subset:
                     micro_stats["subset"] = subset_ent.detach()
@@ -709,6 +738,8 @@ def ppo_update(
                     kl_temp_macro_all.float(),
                     approx_kl.float(),
                     clip_frac.float(),
+                    stat_sums.get("shop_ent_sum", zero_s).float(),
+                    stat_sums.get("shop_ent_cnt", zero_s).float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
@@ -738,6 +769,9 @@ def ppo_update(
                 teacher_kls_macro.append(float(r[9]))
                 approx_kls.append(float(r[10]))
                 clip_fractions.append(float(r[11]))
+                if float(r[13]) > 0.0:
+                    shop_ent_weighted_sum += float(r[12])
+                    shop_ent_weighted_cnt += float(r[13])
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -758,6 +792,11 @@ def ppo_update(
         "value_loss": _mean(value_losses),
         "entropy_loss": _mean(entropy_losses),
         "macro_entropy": _mean(macro_entropies),
+        "shop_entropy": (
+            round(shop_ent_weighted_sum / shop_ent_weighted_cnt, 6)
+            if shop_ent_weighted_cnt > 0.0
+            else None
+        ),
         "teacher_kl_t1": _mean(teacher_kls_t1),
         "teacher_kl_temp": _mean(teacher_kls_temp),
         "teacher_kl_macro": _mean(teacher_kls_macro),
@@ -1829,6 +1868,9 @@ def fresh_token_config(
     obs_version: str = "v7",
     policy_head_mode: str = "phase_multi",
     play_score_prior_init: float = 0.0,
+    critic_mode: str = "scalar",
+    critic_num_bins: int = 51,
+    critic_sigma_ratio: float = 0.75,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     version = normalize_obs_version(obs_version)
@@ -1872,6 +1914,11 @@ def fresh_token_config(
         "critic_hidden_dim": 256,
         "enable_subset_scorer": bool(enable_subset_scorer),
         "play_score_prior_init": float(play_score_prior_init),
+        "critic_mode": str(critic_mode or "scalar"),
+        "critic_num_bins": int(critic_num_bins),
+        "critic_vmin": 0.0,
+        "critic_vmax": 1.0,
+        "critic_sigma_ratio": float(critic_sigma_ratio),
     }
 
 
@@ -1884,6 +1931,9 @@ def init_fresh_token_model(
     obs_version: str = "v7",
     policy_head_mode: str = "phase_multi",
     play_score_prior_init: float = 0.0,
+    critic_mode: str = "scalar",
+    critic_num_bins: int = 51,
+    critic_sigma_ratio: float = 0.75,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -1895,6 +1945,9 @@ def init_fresh_token_model(
         obs_version=obs_version,
         policy_head_mode=policy_head_mode,
         play_score_prior_init=play_score_prior_init,
+        critic_mode=critic_mode,
+        critic_num_bins=critic_num_bins,
+        critic_sigma_ratio=critic_sigma_ratio,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -2018,11 +2071,15 @@ def run_ppo(
             obs_version=requested_version,
             policy_head_mode=requested_head_mode,
             play_score_prior_init=play_score_prior_init,
+            critic_mode=str(getattr(args, "critic_mode", "scalar") or "scalar"),
+            critic_num_bins=int(getattr(args, "critic_num_bins", 51) or 51),
+            critic_sigma_ratio=float(getattr(args, "critic_sigma_ratio", 0.75) or 0.75),
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
             f"num_layers={cfg.get('num_layers')} d_model={cfg.get('d_model')} "
             f"policy_head_mode={cfg.get('policy_head_mode')} "
+            f"critic_mode={cfg.get('critic_mode')} "
             f"enable_subset_scorer={cfg.get('enable_subset_scorer')} "
             f"play_score_prior_init={cfg.get('play_score_prior_init')}",
             flush=True,
@@ -2108,7 +2165,19 @@ def run_ppo(
                     and float(saved_std) >= 1.0e-3
                 ):
                     value_std = float(saved_std)
-    if value_std_dynamic:
+    if getattr(model, "critic_mode", "scalar") == "hl_gauss":
+        # HL-Gauss predicts win probability directly in [0, 1]; never standardize targets.
+        value_std_dynamic = False
+        value_std_state = None
+        value_mean = 0.0
+        value_std = 1.0
+        print(
+            f"[value-scale] critic_mode=hl_gauss bins={model.critic_num_bins} "
+            f"support=[{model.critic_vmin},{model.critic_vmax}] "
+            f"sigma_ratio={model.critic_sigma_ratio} value_mean=0 value_std=1",
+            flush=True,
+        )
+    elif value_std_dynamic:
         print(
             f"[value-scale] dynamic_return_std=True value_std={value_std:.6g} "
             f"value_mean={value_mean:.6g} min_std=0.001",
@@ -2329,6 +2398,25 @@ def run_ppo(
         old = TeacherKlSchedule.from_state_dict(online_state["schedule"])
         schedule.decay_started = old.decay_started
         schedule.decay_start_progress = old.decay_start_progress
+    kl_kickstart_steps = int(getattr(args, "kl_kickstart_steps", 0) or 0)
+    kl_kickstart_steps_done = int(online_state.get("kl_kickstart_steps_done", 0) or 0)
+    shop_ent_target = float(getattr(args, "shop_ent_target", 0.0) or 0.0)
+    shop_ent_lr = float(getattr(args, "shop_ent_lr", 0.25) or 0.25)
+    base_shop_ent_mult = float(getattr(args, "shop_ent_mult", 1.0))
+    shop_ent_mult_max = max(
+        base_shop_ent_mult, float(getattr(args, "shop_ent_mult_max", 6.0) or 6.0)
+    )
+    effective_shop_ent_mult = (
+        min(
+            shop_ent_mult_max,
+            max(
+                base_shop_ent_mult,
+                float(online_state.get("effective_shop_ent_mult", base_shop_ent_mult)),
+            ),
+        )
+        if shop_ent_target > 0.0
+        else base_shop_ent_mult
+    )
     ppo_last_metrics = online_state.get("ppo_last_metrics")
     hashes_prev = model_weight_hashes(model)
     actor_before_all = hashes_prev["actor"]
@@ -2359,8 +2447,6 @@ def run_ppo(
             async_fallback_reason = "plr_enabled"
         elif teacher_policy is not None:
             async_fallback_reason = "teacher_policy_enabled"
-        elif anchor_model is not None:
-            async_fallback_reason = "kl_anchor_enabled"
     async_active = bool(async_requested and async_fallback_reason is None)
     pipeline_requested = bool(getattr(args, "pipelined_rollout", False))
     pipeline_fallback_reason: str | None = None
@@ -2749,7 +2835,14 @@ def run_ppo(
                 if ppo_last_metrics and ppo_last_metrics.get("value_ev") is not None
                 else None
             )
-            beta = schedule.beta(progress, approx_kl=prev_approx, explained_variance=prev_ev)
+            if kl_kickstart_steps > 0:
+                beta = kl_kickstart_beta(
+                    kl_kickstart_steps_done,
+                    beta0=float(args.kl_beta0),
+                    kickstart_steps=kl_kickstart_steps,
+                )
+            else:
+                beta = schedule.beta(progress, approx_kl=prev_approx, explained_variance=prev_ev)
             critic_only_cycle = local_cycle < burnin_cycles
             if critic_only_cycle:
                 set_cycle_trainable(
@@ -2922,7 +3015,7 @@ def run_ppo(
             curr_stake_totals = _stake_bucket_totals(steering_now)
             stake_telemetry = _stake_cycle_telemetry(prev_stake_totals, curr_stake_totals)
             prev_stake_totals = curr_stake_totals
-            if anchor_model is not None:
+            if anchor_model is not None and float(beta) > 0.0:
                 fill_anchor_logits(
                     anchor_model,
                     buffer,
@@ -2991,7 +3084,21 @@ def run_ppo(
                 critic_only=critic_only_cycle,
                 amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
                 staged=staged_cycle,
+                shop_ent_mult_override=(
+                    effective_shop_ent_mult if shop_ent_target > 0.0 else None
+                ),
             )
+            if kl_kickstart_steps > 0:
+                kl_kickstart_steps_done += int(buffer.size)
+            if shop_ent_target > 0.0:
+                effective_shop_ent_mult = update_adaptive_shop_ent_mult(
+                    effective_shop_ent_mult,
+                    ppo_stats.get("shop_entropy"),
+                    target_entropy=shop_ent_target,
+                    base_mult=base_shop_ent_mult,
+                    max_mult=shop_ent_mult_max,
+                    ent_lr=shop_ent_lr,
+                )
             post_eval_interval = max(1, int(getattr(args, "post_eval_interval", 1)))
             run_post_eval = (
                 post_eval_interval == 1
@@ -3082,7 +3189,9 @@ def run_ppo(
                 "freeze_macro_trunk": bool(freeze_macro_trunk),
                 "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
                 "reward_mode": reward_mode,
-                "shop_ent_mult": shop_ent_mult,
+                "shop_ent_mult": round(float(effective_shop_ent_mult), 6),
+                "shop_entropy": ppo_stats.get("shop_entropy"),
+                "kl_kickstart_steps_done": int(kl_kickstart_steps_done),
                 "macro_entropy": float(ppo_stats.get("macro_entropy", 0.0)),
                 "subset_entropy": float(ppo_stats.get("subset_entropy", 0.0)),
                 "policy_head_mode": requested_head_mode,
@@ -3275,6 +3384,10 @@ def run_ppo(
                 online_state["plr"] = plr_manager.state_dict()
             if warm_start_meta:
                 online_state["warm_start"] = warm_start_meta
+            if kl_kickstart_steps > 0:
+                online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
+            if shop_ent_target > 0.0:
+                online_state["effective_shop_ent_mult"] = float(effective_shop_ent_mult)
             _save_cycle_checkpoint(
                 args,
                 model,

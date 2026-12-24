@@ -916,6 +916,118 @@ class TeacherKlSchedule:
         )
 
 
+def hl_gauss_bin_edges_and_centers(
+    num_bins: int = 51,
+    vmin: float = 0.0,
+    vmax: float = 1.0,
+    *,
+    device: torch.device | None = None,
+    dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return `(edges [B+1], centers [B])` uniformly spanning `[vmin, vmax]`."""
+    n = int(num_bins)
+    if n < 2:
+        raise ValueError(f"HL-Gauss num_bins must be >= 2, got {num_bins}")
+    lo = float(vmin)
+    hi = float(vmax)
+    if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+        raise ValueError(f"Invalid HL-Gauss support [{vmin}, {vmax}]")
+    edges = torch.linspace(lo, hi, n + 1, device=device, dtype=dtype)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    return edges, centers
+
+
+def hl_gauss_target_probs(
+    targets: torch.Tensor,
+    *,
+    num_bins: int = 51,
+    vmin: float = 0.0,
+    vmax: float = 1.0,
+    sigma_ratio: float = 0.75,
+) -> torch.Tensor:
+    """Project scalar targets onto HL-Gauss categorical probabilities over `[vmin, vmax]`."""
+    if not (math.isfinite(float(sigma_ratio)) and float(sigma_ratio) > 0.0):
+        raise ValueError(f"HL-Gauss sigma_ratio must be > 0, got {sigma_ratio}")
+    edges, _ = hl_gauss_bin_edges_and_centers(
+        num_bins=num_bins,
+        vmin=vmin,
+        vmax=vmax,
+        device=targets.device,
+        dtype=torch.float32,
+    )
+    bin_width = (float(vmax) - float(vmin)) / float(int(num_bins))
+    sigma = float(sigma_ratio) * bin_width
+    denom = math.sqrt(2.0) * sigma
+    y = targets.float().reshape(-1, 1).clamp(min=float(vmin), max=float(vmax))
+    cdf = 0.5 * (1.0 + torch.erf((edges.unsqueeze(0) - y) / denom))
+    probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+    row_sum = probs.sum(dim=-1, keepdim=True)
+    fallback = torch.full_like(probs, 1.0 / float(int(num_bins)))
+    return torch.where(row_sum > 1e-12, probs / row_sum.clamp_min(1e-12), fallback)
+
+
+def hl_gauss_cross_entropy_loss(
+    value_logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    num_bins: int = 51,
+    vmin: float = 0.0,
+    vmax: float = 1.0,
+    sigma_ratio: float = 0.75,
+) -> torch.Tensor:
+    """Mean HL-Gauss cross-entropy loss in fp32 (device-neutral)."""
+    q = hl_gauss_target_probs(
+        targets,
+        num_bins=num_bins,
+        vmin=vmin,
+        vmax=vmax,
+        sigma_ratio=sigma_ratio,
+    )
+    log_p = F.log_softmax(value_logits.float(), dim=-1)
+    return -(q * log_p).sum(dim=-1).mean()
+
+
+def kl_kickstart_beta(
+    steps_done: int | float,
+    *,
+    beta0: float,
+    kickstart_steps: int | float,
+) -> float:
+    """Linear step-based KL decay `beta0 -> 0.0`, permanently `0.0` after `kickstart_steps`."""
+    b0 = max(0.0, float(beta0))
+    total = float(kickstart_steps)
+    if b0 <= 0.0 or total <= 0.0:
+        return 0.0
+    done = max(0.0, float(steps_done))
+    if done >= total:
+        return 0.0
+    return b0 * (1.0 - done / total)
+
+
+def update_adaptive_shop_ent_mult(
+    current_mult: float,
+    shop_entropy: float | None,
+    *,
+    target_entropy: float,
+    base_mult: float,
+    max_mult: float,
+    ent_lr: float = 0.25,
+) -> float:
+    """Dual-style multiplicative update keeping Shop-phase entropy >= `target_entropy`."""
+    base = max(0.0, float(base_mult))
+    upper = max(base, float(max_mult))
+    cur = min(upper, max(base, float(current_mult)))
+    if float(target_entropy) <= 0.0 or shop_entropy is None:
+        return cur
+    ent_val = float(shop_entropy)
+    if not math.isfinite(ent_val):
+        return cur
+    delta = float(ent_lr) * (float(target_entropy) - ent_val)
+    delta = min(2.0, max(-2.0, delta))
+    nxt = cur * math.exp(delta)
+    return min(upper, max(base, nxt))
+
+
 
 def _score_and_select_active_subsets(
     *,

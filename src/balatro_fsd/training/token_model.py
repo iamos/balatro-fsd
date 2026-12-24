@@ -280,6 +280,11 @@ class BalatroEntityTokenTransformer(nn.Module):
         obs_version: str = "v7",
         context_key_visible: bool | None = None,
         play_score_prior_init: float = 0.0,
+        critic_mode: str = "scalar",
+        critic_num_bins: int = 51,
+        critic_vmin: float = 0.0,
+        critic_vmax: float = 1.0,
+        critic_sigma_ratio: float = 0.75,
     ) -> None:
         super().__init__()
         normalized_version = normalize_obs_version(obs_version)
@@ -489,7 +494,28 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.policy_head = nn.Linear(d_model, num_actions)
             nn.init.orthogonal_(self.policy_head.weight, gain=0.01)
             nn.init.constant_(self.policy_head.bias, 0.0)
-        self.value_head = nn.Linear(d_model, 1)
+        self.critic_mode = str(critic_mode or "scalar")
+        if self.critic_mode not in ("scalar", "hl_gauss"):
+            raise ValueError(
+                f"critic_mode must be 'scalar' or 'hl_gauss', got {self.critic_mode!r}"
+            )
+        self.critic_num_bins = int(critic_num_bins)
+        self.critic_vmin = float(critic_vmin)
+        self.critic_vmax = float(critic_vmax)
+        self.critic_sigma_ratio = float(critic_sigma_ratio)
+        if self.critic_mode == "hl_gauss":
+            if self.critic_num_bins < 2:
+                raise ValueError(f"critic_num_bins must be >= 2, got {self.critic_num_bins}")
+            edges = torch.linspace(
+                self.critic_vmin, self.critic_vmax, self.critic_num_bins + 1, dtype=torch.float32
+            )
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            self.value_head = nn.Linear(d_model, self.critic_num_bins)
+            nn.init.normal_(self.value_head.weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.value_head.bias)
+            self.register_buffer("_hl_bin_centers", centers, persistent=False)
+        else:
+            self.value_head = nn.Linear(d_model, 1)
         self.p_win_head = nn.Linear(d_model, 1)
         self.ante_head = nn.Linear(d_model, 1)
         # Training-only asymmetric critic reading `[cls_out.detach(), privileged_vec]`.
@@ -498,6 +524,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.priv_dim = int(priv_dim)
         self.critic_hidden_dim = int(critic_hidden_dim)
         if self.use_privileged_critic:
+            if self.critic_mode == "hl_gauss":
+                raise ValueError("critic_mode='hl_gauss' cannot be combined with use_privileged_critic=True")
             self.critic_mlp: PrivilegedCriticMLP | None = PrivilegedCriticMLP(
                 d_model, self.priv_dim, self.critic_hidden_dim
             )
@@ -1313,6 +1341,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                     ent_logits = ent_logits.masked_fill(~em, -1e9)
             # `action_type_mask` is applied by callers after casting logits to fp32.
             del action_type_mask
+        value_logits_out: torch.Tensor | None = None
         if self.use_privileged_critic:
             critic_in = cls_out.detach()
             aux_in = cls_out.detach()
@@ -1329,7 +1358,14 @@ class BalatroEntityTokenTransformer(nn.Module):
         else:
             value_in = cls_out.detach() if self.detach_value_trunk else cls_out
             aux_in = cls_out
-            value = self.value_head(value_in).squeeze(-1)
+            if self.critic_mode == "hl_gauss":
+                value_logits_out = self.value_head(value_in)
+                centers = self._hl_bin_centers.to(
+                    device=value_logits_out.device, dtype=torch.float32
+                )
+                value = (F.softmax(value_logits_out.float(), dim=-1) * centers).sum(dim=-1)
+            else:
+                value = self.value_head(value_in).squeeze(-1)
         out = {
             "policy_logits": policy_logits,
             "value": value,
@@ -1337,6 +1373,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             "ante_pred": self.ante_head(aux_in).squeeze(-1),
             "features": cls_out,
         }
+        if value_logits_out is not None:
+            out["value_logits"] = value_logits_out
         if self.policy_head_mode == "pointer_v1":
             if ent_logits is not None:
                 out["pointer_entity_logits"] = ent_logits
@@ -1449,6 +1487,11 @@ def model_kwargs_from_config(
         "context_key_visible": bool(cfg.get("context_key_visible", is_v8)),
         "global_token_dim": global_token_dim,
         "play_score_prior_init": float(cfg.get("play_score_prior_init", 0.0)),
+        "critic_mode": str(cfg.get("critic_mode", "scalar")),
+        "critic_num_bins": int(cfg.get("critic_num_bins", 51)),
+        "critic_vmin": float(cfg.get("critic_vmin", 0.0)),
+        "critic_vmax": float(cfg.get("critic_vmax", 1.0)),
+        "critic_sigma_ratio": float(cfg.get("critic_sigma_ratio", 0.75)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))

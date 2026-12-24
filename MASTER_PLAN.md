@@ -8,7 +8,7 @@
 ### 북극성 (North Star)
 - **White Stake (Phase 1 — CLOSED)**: `v4` 4L Entity Token Transformer로 **Sealed Holdout `87.0%` (`870/1000`, `SEALED_HOLDOUT2`)** 달성. 이후 `v31b Seg 9`에서 `92.0%` (`DIAG_PROBE_W_0..99`) 확인.
 - **Gold Stake & All-Deck × All-Stake (활성 목표)**: **15개 표준 덱 × 8개 스테이크 단일 체크포인트**로 Gold Stake `50%+` → `70–80%+` → `90%+` (상위 인간 수준) 달성.
-- **Windows 라이브 게임 연동 (Stage D — 최종)**: Steam Balatro + Steamodded 얇은 Lua 브릿지 ↔ 로컬 실시간 추론 서버(`Combat + 2-ply Shop Lookahead`, `p95 <= 100ms`).
+- **Windows 라이브 게임 연동 (Stage D — 최종)**: Steam Balatro + Steamodded 얇은 Lua 브릿지 ↔ 로컬 실시간 추론 서버(`Combat + 2-ply/3-ply Shop Lookahead`, **3-Tier 추론 데드라인: Tier 1 `p95 <= 100ms` / Tier 2 `p95 <= 300~500ms` / Tier 3 `<= 1,000ms`**).
 
 ### 실행 환경 및 디바이스 중립 원칙
 - **디바이스 중립(Device-Neutral) 설계**: 특정 하드웨어 전용 하드코딩(예: 전체 롤아웃 버퍼 VRAM 상주)을 금지하고 CPU/MPS/CUDA 공용 최적화를 유지한다.
@@ -25,7 +25,12 @@
 3. **하위 호환성 & 실시간 SLA 게이트**:
    - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)` 차원·인코더 호환성 및 레거시 기본 경로(`max_logit_diff == 0.0`) 보존.
    - 4L `d=256` `v8_physics` + `pointer_v1` + `subset_scorer` 체크포인트 `state_dict` 키 수 불변 (`play_score_prior_init=0.0`: **165**, `>0.0`: **166**; 상수 버퍼는 `persistent=False`).
-   - 모든 평가·승격 게이트 필수 조건: `nan_count == 0`, `inf_count == 0`, `refused_actions == 0`, `softlocks == 0`, `truncated_games == 0`, **`latency_p95_ms <= 100.0`**.
+   - **학습/추론 분리 원칙 (Fast Training, Tiered Test-Time Compute)**: 학습 파이프라인은 탐색을 배제한 초고속 경량 처리량(`~10s/cycle`)을 유지하고, 추론 시점에만 학습된 Policy + HL-Gauss Critic 위에 Tier 2/3 탐색을 얹어 승률을 확장한다.
+   - **3-Tier 추론 데드라인 정책**:
+     - **Tier 1 (Fast — 고빈도 루틴)**: 전투 핸드/디스카드, 블라인드 선택, 캐시아웃 → **`p95 <= 100ms`** (권장 `<= 80ms`).
+     - **Tier 2 (Strategic — 핵심 경제/빌드 분기)**: 상점(구매/판매/리롤), 부스터 팩 선택, 타로/스펙트럴 사용 → **`p95 <= 300~500ms` (Hard Cap `1,000ms`)**. 실제 Steam Balatro 애니메이션(`300~1,500ms`)에 자연스럽게 흡수되며 판당 총 추가 시간은 `10~15초` 수준, 2-ply/3-ply Lookahead의 타임아웃 fallback을 근본적으로 제거.
+     - **Tier 3 (Critical — 고위험 의사결정, 선택/토너먼트 모드)**: 보스 리롤 판단, Ante 4~8 핵심 피벗 → **`<= 1,000ms`** (옵션 Think 모드 최대 `2,000ms`).
+   - 모든 평가·승격 게이트 공통 불변식: `nan_count == 0`, `inf_count == 0`, `refused_actions == 0`, `softlocks == 0`, `truncated_games == 0`, Public-State-Only 엄수, Rust `crates/` 전략 휴리스틱 0줄.
 4. **봉인 평가 데이터 격리 (Sealed Holdout Hygiene)**:
    - `GOLD_HOLDOUT1_0..999` 및 `SEALED_HOLDOUT2`는 학습·PLR·개발 평가에 절대 사용 금지 (Stage D 최종 1회 평가 전용).
    - 모든 개발·진단·비교 평가는 `DIAG_PROBE_W_0..99` (White 100), `STAKE_DIAG_0..99` (Stakes 4–8 각 100), `GOLD_BENCH_0..499` (Gold 500)만 사용한다.
@@ -118,13 +123,13 @@
 - **5대 핵심 작업**:
   1. **`v9_all_deck (211/825)` 15개 덱 통합**: Stage B에서 이미 `v9_all_deck` 네이티브 체크포인트 확보 → 별도 `v8→v9` 마이그레이션 없이 15개 덱 × 8개 스테이크 단일 모델 학습 진입.
   2. **입출력 스키마 단일 브레이킹 업그레이드**: `P1-1`(Black 6번째+ 조커 판매 / Magic 3번째+ 소모품 `macro_head` 확장), `hand > 16` pointer, `ConsumableView.debuffed`·`JokerView.pinned` 일괄 반영.
-  3. **Distributional Critic (HL-Gauss / Categorical) + 데이터 기반 용량 선택**: 스칼라 MSE Critic 한계 해소; `4L` 유지 vs `6L/wide`는 Stage B 수렴 결과와 `100ms` SLA를 기준으로 결정.
+  3. **Distributional Critic (HL-Gauss / Categorical) + 데이터 기반 용량 선택**: 스칼라 MSE Critic 한계 해소; `4L` 유지 vs `6L/wide`는 Stage B 수렴 결과와 **3-Tier 추론 데드라인(Tier 1 `<= 100ms`, Tier 2 `<= 300~500ms`)**을 기준으로 결정.
   4. **조건부 후반부 집중 커리큘럼**: Stage B 사망 분포에서 Ante 6–8 비중이 높으면 Rust `HybridVecEnv`에 Ante 5–7 Snapshot Ring-Buffer Reset (`20–30%`, RNG 재시딩) 투입.
   5. **대규모 스케일업**: 로컬 3세그먼트 안정성 검증 → 멀티-GPU/클라우드 환경(`n_envs=2048`)에서 500M–1B 스텝 학습 및 체크포인트 동기화. **목표**: Gold `40–50%+ OFF` / `50–65%+ ON`, All-Deck × All-Stake.
 - *(운영)* Stage B가 `main`에서 구동 중인 동안에는 Stage B와 무관한 확정 항목(② 스키마 확장, ③ opt-in HL-Gauss, ⑤ CUDA `n_envs=2048` 프로필)만 임시 worktree에서 CPU-only 선행 개발 가능.
 
 ### Stage D — 최종 배포 & 봉인 평가 (Final Delivery)
-- Windows 11 Steam Balatro + Steamodded Lua 브릿지 연동 (`Combat + 2-ply Shop Lookahead`, **`p95 <= 100ms`**, `refused_actions == 0`, `softlocks == 0`, `truncated_games == 0`, Public-State-Only, 전략 휴리스틱 0건).
+- Windows 11 Steam Balatro + Steamodded Lua 브릿지 연동 (`Combat + 2-ply/3-ply Shop Lookahead`, **3-Tier 추론 데드라인: Tier 1 `p95 <= 100ms` / Tier 2 `p95 <= 300~500ms` (Hard Cap `1,000ms`) / Tier 3 `<= 1,000ms` (Think `<= 2,000ms`)**, `refused_actions == 0`, `softlocks == 0`, `truncated_games == 0`, Public-State-Only, 전략 휴리스틱 0건).
 - 실게임 JSON 덤프↔시뮬레이터 1:1 패리티 확인 및 **Sealed Holdout 최종 1회 평가**.
 
 ## 5. 표준 실험 기록 및 리포트 규격
