@@ -241,7 +241,7 @@ fn beneficial_consumable_choice<'a>(
         if let Some(c) = snapshot.consumables.get(choice.index)
             && is_beneficial_consumable(&c.name, &c.set, snapshot)
         {
-            return Some((choice, c.name.as_str()));
+            return Some((choice, c.name.as_ref()));
         }
     }
     None
@@ -1841,7 +1841,7 @@ impl StrategyPolicy for HeuristicStrategy {
                     let item_name = snapshot
                         .pack_cards
                         .get(choice.index)
-                        .map_or("card", |c| c.name.as_str());
+                        .map_or("card", |c| c.name.as_ref());
                     proposals.push(ActionProposal {
                         action: act.clone(),
                         score: 1.0,

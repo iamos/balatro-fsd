@@ -182,18 +182,18 @@ pub(super) fn observe_card_telemetry(
         if is_card_telemetry_key(&joker.key) {
             metrics
                 .card_names
-                .entry(joker.key.clone())
-                .or_insert_with(|| joker.name.clone());
-            run_held_jokers.insert(joker.key.clone());
+                .entry(joker.key.to_string())
+                .or_insert_with(|| joker.name.to_string());
+            run_held_jokers.insert(joker.key.to_string());
         }
     }
     for consumable in &snap.consumables {
         if is_card_telemetry_key(&consumable.key) {
             metrics
                 .card_names
-                .entry(consumable.key.clone())
-                .or_insert_with(|| consumable.name.clone());
-            run_held_consumables.insert(consumable.key.clone());
+                .entry(consumable.key.to_string())
+                .or_insert_with(|| consumable.name.to_string());
+            run_held_consumables.insert(consumable.key.to_string());
         }
     }
     let phase_changed = *last_obs_phase != Some(snap.phase);

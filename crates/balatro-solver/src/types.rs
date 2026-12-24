@@ -64,6 +64,9 @@ pub struct SolverScratch {
     pub(crate) subsets: Vec<SmallSub>,
     pub(crate) scored: Vec<ScoredSub>,
     pub(crate) play_buf: Vec<usize>,
+    /// Reusable play-subset entry buffer (avoids 12 KB alloc/step in `build_play_subsets`).
+    pub(crate) subset_entries: Vec<crate::combat::PlaySubsetEntry>,
+    pub(crate) subset_required: Vec<bool>,
     /// Played-card swap sequence produced by the last `optimize_order` pass.
     pub(crate) last_hand_swaps: Vec<usize>,
     /// Optional per-call override for `ORDER_OPT_TOP_K` (used by the v8 physics probe).
@@ -226,19 +229,38 @@ pub(crate) struct ProbePlanHand {
     pub(crate) fallback_mult: f64,
 }
 
+/// Order-independent fast lookup key checked before allocating/sorting the full deck.
+/// Uses an additive 128-bit multiset signature (no XOR, so duplicate cards never cancel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FastProbeKey {
+    pub(crate) ante: u32,
+    pub(crate) round: u32,
+    pub(crate) deck_sum1: u64,
+    pub(crate) deck_sum2: u64,
+    pub(crate) deck_len: usize,
+    pub(crate) owned_jokers_hash: u64,
+    pub(crate) hand_levels_hash: u64,
+    pub(crate) aux_hash: u64,
+    pub(crate) shop_items_hash: u64,
+    pub(crate) pack_items_hash: u64,
+}
+
 /// Cache for [`compute_physics_hint_cached`]. The expensive deterministic 4-hand solve is
 /// cached separately from the visible shop/pack offers and auxiliary public state so shop
 /// actions only recompute the cheap offer deltas; the full hint is additionally memoized by
-/// [`PhysicsProbeKey`].
+/// [`PhysicsProbeKey`] and [`FastProbeKey`].
 #[derive(Clone, Debug, Default)]
 pub struct PhysicsProbeCache {
     pub key: Option<PhysicsProbeKey>,
     pub hint: PhysicsHint,
+    pub(crate) fast_key: Option<FastProbeKey>,
     pub(crate) owned_jokers_hash: Option<u64>,
     pub(crate) plan_key: Option<PhysicsPlanKey>,
     pub(crate) aux_key: Option<u64>,
     pub(crate) plans: Arc<Vec<ProbePlanHand>>,
     pub(crate) hands: Arc<Vec<ProbeHand>>,
+    pub(crate) work: Option<Game>,
+    pub(crate) play_buf: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]

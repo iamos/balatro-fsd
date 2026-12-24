@@ -12,7 +12,7 @@ pub mod vocab;
 
 pub use extract::{
     extract_action_mask, extract_action_mask_and_pointer_mask, extract_action_mask_from_legal_ref,
-    extract_snapshot, repair_deadlocked_pack,
+    extract_snapshot, extract_snapshot_into, repair_deadlocked_pack,
 };
 pub use schema::{
     ActionDecision, ActionMask, ActionProposal, BlindView, CardView, ConsumableView, JokerView,

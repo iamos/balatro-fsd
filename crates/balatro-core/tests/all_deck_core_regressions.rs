@@ -415,7 +415,7 @@ fn p1_10_mouth_and_eye_snapshot_expose_exact_locked_history() {
 #[test]
 fn p2_14_v9_rule_scalars_are_clamped_finite() {
     let (mut snap, _mask) = fixture_snapshot_and_mask();
-    snap.back = "b_plasma".to_string();
+    snap.back = "b_plasma".to_string().into();
     snap.ante_scaling = 1e308;
     snap.money_per_hand = 100;
     snap.money_per_discard = 100;

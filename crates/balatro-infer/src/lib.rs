@@ -230,15 +230,15 @@ mod tests {
             card.seal = None;
             card.debuffed = false;
         }
-        snap.hand[0].enhancement = Some("m_steel".to_string());
-        snap.hand[1].seal = Some("Blue".to_string());
-        snap.hand[2].enhancement = Some("m_gold".to_string());
-        snap.hand[3].seal = Some("Purple".to_string());
-        snap.hand[4].enhancement = Some("m_steel".to_string());
+        snap.hand[0].enhancement = Some("m_steel".to_string().into());
+        snap.hand[1].seal = Some("Blue".to_string().into());
+        snap.hand[2].enhancement = Some("m_gold".to_string().into());
+        snap.hand[3].seal = Some("Purple".to_string().into());
+        snap.hand[4].enhancement = Some("m_steel".to_string().into());
         snap.hand[4].debuffed = true;
-        snap.hand[5].seal = Some("Purple".to_string());
+        snap.hand[5].seal = Some("Purple".to_string().into());
         snap.hand[5].debuffed = true;
-        snap.hand[6].seal = Some("Blue".to_string());
+        snap.hand[6].seal = Some("Blue".to_string().into());
         snap.hand[6].debuffed = true;
         let hand_len = snap.hand.len();
         let mut discarded = vec![false; hand_len];
@@ -534,8 +534,8 @@ mod tests {
         balatro_core::CardView {
             index,
             sort_id: index as u32,
-            rank: Some(rank.to_string()),
-            suit: Some(suit.to_string()),
+            rank: Some(rank.to_string().into()),
+            suit: Some(suit.to_string().into()),
             enhancement: None,
             edition: None,
             seal: None,
@@ -566,7 +566,7 @@ mod tests {
         let mut hands = Vec::new();
         if let Some((chips, mult)) = pair {
             hands.push(balatro_core::schema::PokerHandView {
-                name: "Pair".to_string(),
+                name: "Pair".to_string().into(),
                 level: 10,
                 chips,
                 mult,
@@ -575,7 +575,7 @@ mod tests {
         }
         if let Some((chips, mult)) = flush {
             hands.push(balatro_core::schema::PokerHandView {
-                name: "Flush".to_string(),
+                name: "Flush".to_string().into(),
                 level: 3,
                 chips,
                 mult,
@@ -720,9 +720,9 @@ mod tests {
         ];
         let mut snap = discard_test_snapshot(hand, Some((145.0, 11.0)), Some((65.0, 8.0)));
         snap.blind = Some(balatro_core::BlindView {
-            key: Some("bl_mouth".to_string()),
-            name: "The Mouth".to_string(),
-            slot: Some("Boss".to_string()),
+            key: Some("bl_mouth".to_string().into()),
+            name: "The Mouth".to_string().into(),
+            slot: Some("Boss".to_string().into()),
             chips_required: 20_000.0,
             is_boss: true,
             disabled: false,

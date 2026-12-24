@@ -63,7 +63,7 @@ fn standard_poker_hands() -> Vec<PokerHandView> {
     ]
     .into_iter()
     .map(|(name, chips, mult)| PokerHandView {
-        name: name.to_string(),
+        name: name.to_string().into(),
         level: 1,
         chips,
         mult,
@@ -76,8 +76,8 @@ fn card(index: usize, rank: &str, suit: &str, chips: f64) -> CardView {
     CardView {
         index,
         sort_id: index as u32 + 1,
-        rank: Some(rank.to_string()),
-        suit: Some(suit.to_string()),
+        rank: Some(rank.to_string().into()),
+        suit: Some(suit.to_string().into()),
         enhancement: None,
         edition: None,
         seal: None,
@@ -91,8 +91,8 @@ fn joker(index: usize, key: &str) -> JokerView {
     JokerView {
         index,
         sort_id: index as u32 + 1,
-        key: key.to_string(),
-        name: key.to_string(),
+        key: key.to_string().into(),
+        name: key.to_string().into(),
         edition: None,
         sell_cost: 2,
         eternal: false,
@@ -294,7 +294,7 @@ fn p1_5_available_hands_reflects_snapshot_and_burglar_copies() {
     base.blind_chips = 0.0;
     base.jokers.clear();
     base.hands_left = 4;
-    base.upcoming_boss_key = Some("bl_needle".to_string());
+    base.upcoming_boss_key = Some("bl_needle".to_string().into());
     let needle_base = estimate_boss_impact(&base);
 
     let mut with_burglar = base.clone();
@@ -328,7 +328,7 @@ fn p1_5_available_hands_reflects_snapshot_and_burglar_copies() {
 
     // Black Deck upcoming non-Needle boss: use snapshot hands_left=3 (not max(4)).
     let mut black3 = base.clone();
-    black3.upcoming_boss_key = Some("bl_wall".to_string());
+    black3.upcoming_boss_key = Some("bl_wall".to_string().into());
     black3.hands_left = 3;
     let black4 = StateSnapshot {
         hands_left: 4,
@@ -361,8 +361,8 @@ fn p1_6_discard_ev_handles_more_than_four_rank_copies_and_five_of_a_kind() {
     ];
     snap.poker_hands = standard_poker_hands();
     snap.blind = Some(BlindView {
-        key: Some("bl_small".to_string()),
-        name: "Small Blind".to_string(),
+        key: Some("bl_small".to_string().into()),
+        name: "Small Blind".to_string().into(),
         slot: None,
         chips_required: 10_000.0,
         is_boss: false,
@@ -412,13 +412,13 @@ fn p2_13_fallback_respects_eye_and_mouth_restrictions() {
 
     let mut eye = base.clone();
     eye.blind = Some(BlindView {
-        key: Some("bl_eye".to_string()),
-        name: "The Eye".to_string(),
-        slot: Some("Boss".to_string()),
+        key: Some("bl_eye".to_string().into()),
+        name: "The Eye".to_string().into(),
+        slot: Some("Boss".to_string().into()),
         chips_required: 1000.0,
         is_boss: true,
         disabled: false,
-        eye_hands: vec![forbidden.clone()],
+        eye_hands: vec![forbidden.clone().into()],
         ..Default::default()
     });
     eye.round_played_hands = vec![false; 12];
@@ -437,13 +437,13 @@ fn p2_13_fallback_respects_eye_and_mouth_restrictions() {
 
     let mut mouth = base.clone();
     mouth.blind = Some(BlindView {
-        key: Some("bl_mouth".to_string()),
-        name: "The Mouth".to_string(),
-        slot: Some("Boss".to_string()),
+        key: Some("bl_mouth".to_string().into()),
+        name: "The Mouth".to_string().into(),
+        slot: Some("Boss".to_string().into()),
         chips_required: 1000.0,
         is_boss: true,
         disabled: false,
-        mouth_hand: Some("Flush Five".to_string()),
+        mouth_hand: Some("Flush Five".to_string().into()),
         ..Default::default()
     });
     mouth.round_played_hands = vec![false; 12];
@@ -496,9 +496,9 @@ trait TestSnapshotExt {
 impl TestSnapshotExt for StateSnapshot {
     fn only_blind_unlocked(&mut self) {
         self.blind = Some(BlindView {
-            key: Some("bl_mouth".to_string()),
-            name: "The Mouth".to_string(),
-            slot: Some("Boss".to_string()),
+            key: Some("bl_mouth".to_string().into()),
+            name: "The Mouth".to_string().into(),
+            slot: Some("Boss".to_string().into()),
             chips_required: 1000.0,
             is_boss: true,
             disabled: false,

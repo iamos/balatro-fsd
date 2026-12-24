@@ -276,6 +276,17 @@ impl HandDiscardMeta {
     }
 }
 
+/// Reusable scratch buffers for `extract_discard_subsets_with_scratch` (0 steady-state allocs).
+#[derive(Default)]
+pub struct DiscardScratch {
+    forced: Vec<usize>,
+    entries: Vec<DiscardSubsetEntry>,
+    discarded: Vec<bool>,
+    picked: Vec<usize>,
+    optional: Vec<usize>,
+    required: Vec<bool>,
+}
+
 /// Enumerate pure-physics Discard subsets for the current `SelectingHand` state.
 ///
 /// `out` receives at most `SUBSET_MAX` subsets sorted by
@@ -284,6 +295,17 @@ impl HandDiscardMeta {
 pub fn extract_discard_subsets(
     snapshot: &StateSnapshot,
     mask: &ActionMask,
+    out: &mut Vec<DiscardSubset>,
+) {
+    let mut scratch = DiscardScratch::default();
+    extract_discard_subsets_with_scratch(snapshot, mask, &mut scratch, out);
+}
+
+/// Reusable-scratch variant of [`extract_discard_subsets`].
+pub fn extract_discard_subsets_with_scratch(
+    snapshot: &StateSnapshot,
+    mask: &ActionMask,
+    scratch: &mut DiscardScratch,
     out: &mut Vec<DiscardSubset>,
 ) {
     out.clear();
@@ -295,7 +317,8 @@ pub fn extract_discard_subsets(
     if n == 0 {
         return;
     }
-    let mut forced: Vec<usize> = Vec::new();
+    let forced = &mut scratch.forced;
+    forced.clear();
     for &i in &mask.forced_hand_indices {
         if i < n && !forced.contains(&i) {
             forced.push(i);
@@ -318,24 +341,27 @@ pub fn extract_discard_subsets(
     };
     let mut forced_mask = 0u16;
     if n <= 16 {
-        for &f in &forced {
+        for &f in forced.iter() {
             forced_mask |= 1u16 << f;
         }
     }
 
     // Enumerate all legal subsets of size 1..=5 that include every forced card.
-    let mut entries: Vec<DiscardSubsetEntry> = Vec::with_capacity(256);
-    let mut discarded = if fast_meta.is_none() {
-        vec![false; n]
-    } else {
-        Vec::new()
-    };
-    let mut picked: Vec<usize> = if fast_meta.is_none() {
-        Vec::with_capacity(5)
-    } else {
-        Vec::new()
-    };
-    let optional: Vec<usize> = (0..n).filter(|i| !forced.contains(i)).collect();
+    let entries = &mut scratch.entries;
+    entries.clear();
+    if entries.capacity() < 256 {
+        entries.reserve(256 - entries.capacity());
+    }
+    let discarded = &mut scratch.discarded;
+    let picked = &mut scratch.picked;
+    if fast_meta.is_none() {
+        discarded.clear();
+        discarded.resize(n, false);
+        picked.clear();
+    }
+    let optional = &mut scratch.optional;
+    optional.clear();
+    optional.extend((0..n).filter(|i| !forced.contains(i)));
     let max_extra = 5usize.saturating_sub(forced.len());
     let min_extra = usize::from(forced.is_empty());
     let mut comb = [0usize; 5];
@@ -352,15 +378,15 @@ pub fn extract_discard_subsets(
                     });
                 }
             } else {
-                for &f in &forced {
+                for &f in forced.iter() {
                     discarded[f] = true;
                 }
                 picked.clear();
-                picked.extend_from_slice(&forced);
-                let smask = discard_subset_mask(&picked);
+                picked.extend_from_slice(forced);
+                let smask = discard_subset_mask(picked);
                 if smask != 0 {
                     let (feats, kept_key) =
-                        discard_subset_features(snapshot, &discarded, picked.len());
+                        discard_subset_features(snapshot, discarded, picked.len());
                     entries.push(DiscardSubsetEntry {
                         mask: smask,
                         key: kept_key,
@@ -368,7 +394,7 @@ pub fn extract_discard_subsets(
                         feats,
                     });
                 }
-                for &f in &forced {
+                for &f in forced.iter() {
                     discarded[f] = false;
                 }
             }
@@ -394,19 +420,19 @@ pub fn extract_discard_subsets(
                     });
                 }
             } else {
-                for &f in &forced {
+                for &f in forced.iter() {
                     discarded[f] = true;
                 }
                 picked.clear();
-                picked.extend_from_slice(&forced);
+                picked.extend_from_slice(forced);
                 for &c in &comb[..extra] {
                     discarded[optional[c]] = true;
                     picked.push(optional[c]);
                 }
-                let smask = discard_subset_mask(&picked);
+                let smask = discard_subset_mask(picked);
                 if smask != 0 {
                     let (feats, kept_key) =
-                        discard_subset_features(snapshot, &discarded, picked.len());
+                        discard_subset_features(snapshot, discarded, picked.len());
                     entries.push(DiscardSubsetEntry {
                         mask: smask,
                         key: kept_key,
@@ -414,7 +440,7 @@ pub fn extract_discard_subsets(
                         feats,
                     });
                 }
-                for &f in &forced {
+                for &f in forced.iter() {
                     discarded[f] = false;
                 }
                 for &c in &comb[..extra] {
@@ -444,7 +470,9 @@ pub fn extract_discard_subsets(
             .then_with(|| a.mask.cmp(&b.mask))
     });
     if n > 8 && entries.len() > SUBSET_MAX {
-        let mut required = vec![false; entries.len()];
+        let required = &mut scratch.required;
+        required.clear();
+        required.resize(entries.len(), false);
         let mut mandatory = 0usize;
         for (i, e) in entries.iter().enumerate() {
             if e.len == 1 || e.len == 5 {

@@ -8,26 +8,39 @@ use jackdaw_core::state::Phase;
 use crate::combat::{OrderEvalTuple, sanitized_public_game};
 use crate::types::{HandOrderOptimization, SolverScratch};
 
-type CardOrderKey = (Option<u8>, Option<u8>, u16, u8, u8, bool);
+/// Bit-packed public card order key (30 bits total; 0 heap allocs, compact seen_buf):
+///   bit 0:      debuff
+///   bits 1..4:  seal (0..=4)
+///   bits 4..7:  edition (0..=4)
+///   bits 7..23: center.0 (u16)
+///   bits 23..26: suit (0..=3, 4 = None)
+///   bits 26..31: rank (0..=15, 16 = None)
+type CardOrderKey = u64;
 
+#[inline]
 pub(crate) fn card_order_key(card: &Card) -> CardOrderKey {
     let (rank, suit) = match card.base {
-        Some(b) => (Some(b.value as u8), Some(b.suit as u8)),
-        None => (None, None),
+        Some(b) => (u64::from(b.value as u8), u64::from(b.suit as u8)),
+        None => (16u64, 4u64),
     };
-    let edition = card.edition.map_or(0, |e| match e.kind {
+    let edition = card.edition.map_or(0u64, |e| match e.kind {
         EditionKind::Foil => 1,
         EditionKind::Holo => 2,
         EditionKind::Polychrome => 3,
         EditionKind::Negative => 4,
     });
-    let seal = card.seal.map_or(0, |s| match s {
+    let seal = card.seal.map_or(0u64, |s| match s {
         Seal::Gold => 1,
         Seal::Red => 2,
         Seal::Blue => 3,
         Seal::Purple => 4,
     });
-    (rank, suit, card.center.0, edition, seal, card.debuff)
+    u64::from(card.debuff)
+        | (seal << 1)
+        | (edition << 4)
+        | (u64::from(card.center.0) << 7)
+        | (suit << 23)
+        | (rank << 26)
 }
 
 pub(crate) fn next_permutation(a: &mut [usize]) -> bool {
@@ -211,8 +224,18 @@ pub(crate) fn search_joker_order(
             base_mult,
         );
     }
-    let pinned: Vec<bool> = jokers.iter().map(|c| c.pinned).collect();
-    let blocks = unpinned_blocks(&pinned);
+    let mut pinned_buf = [false; 16];
+    let pinned_vec: Vec<bool>;
+    let pinned: &[bool] = if n <= 16 {
+        for (i, c) in jokers.iter().enumerate() {
+            pinned_buf[i] = c.pinned;
+        }
+        &pinned_buf[..n]
+    } else {
+        pinned_vec = jokers.iter().map(|c| c.pinned).collect();
+        &pinned_vec
+    };
+    let blocks = unpinned_blocks(pinned);
     if blocks.iter().all(|&(s, e)| e - s < 2) {
         return (
             Vec::new(),
@@ -222,7 +245,6 @@ pub(crate) fn search_joker_order(
             base_mult,
         );
     }
-    let identity: Vec<usize> = (0..n).collect();
     let mut best_swaps = Vec::new();
     let mut best_score = base_score;
     let mut best_hand_type = base_hand_type;
@@ -296,7 +318,7 @@ pub(crate) fn search_joker_order(
         visit_blocks(&blocks, 0, n, &mut target, &mut eval_target);
     } else {
         // Hill-climbing with adjacent and pair swaps until convergence.
-        let mut current = identity;
+        let mut current: Vec<usize> = (0..n).collect();
         let mut current_score = base_score;
         let mut current_ht = base_hand_type;
         let mut current_swaps = Vec::new();
@@ -435,11 +457,11 @@ pub(crate) fn search_card_order(
             base_mult,
         );
     }
-    let mut keys: [CardOrderKey; 5] = [(None, None, 0, 0, 0, false); 5];
+    let mut keys: [CardOrderKey; 5] = [0u64; 5];
     for (k, &i) in indices_sorted.iter().enumerate() {
         keys[k] = card_order_key(&hand[i]);
     }
-    let mut seen_buf: [[CardOrderKey; 5]; 128] = [[(None, None, 0, 0, 0, false); 5]; 128];
+    let mut seen_buf: [[CardOrderKey; 5]; 128] = [[0u64; 5]; 128];
     let mut seen_len: usize = 0;
     let mut seen_insert = |seq: [CardOrderKey; 5]| -> bool {
         if seen_buf[..seen_len].contains(&seq) {
@@ -458,7 +480,7 @@ pub(crate) fn search_card_order(
     let mut best_chips = base_chips;
     let mut best_mult = base_mult;
     let fill_key_seq = |perm: &[usize], keys: &[CardOrderKey; 5]| -> [CardOrderKey; 5] {
-        let mut seq: [CardOrderKey; 5] = [(None, None, 0, 0, 0, false); 5];
+        let mut seq: [CardOrderKey; 5] = [0u64; 5];
         for (k, &p) in perm.iter().enumerate() {
             seq[k] = keys[p];
         }

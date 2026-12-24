@@ -359,8 +359,8 @@ mod tests {
         CardView {
             index: idx,
             sort_id: idx as u32,
-            rank: Some(rank.to_string()),
-            suit: Some(suit.to_string()),
+            rank: Some(rank.to_string().into()),
+            suit: Some(suit.to_string().into()),
             enhancement: None,
             edition: None,
             seal: None,
@@ -374,8 +374,8 @@ mod tests {
         JokerView {
             index: 0,
             sort_id: 0,
-            key: key.to_string(),
-            name: key.to_string(),
+            key: key.to_string().into(),
+            name: key.to_string().into(),
             edition: None,
             sell_cost: 2,
             eternal: false,
@@ -399,8 +399,8 @@ mod tests {
         snap.deck_total = 52;
         snap.blind_chips = 300.0;
         snap.blind = Some(balatro_core::BlindView {
-            key: Some("bl_small".to_string()),
-            name: "Small Blind".to_string(),
+            key: Some("bl_small".to_string().into()),
+            name: "Small Blind".to_string().into(),
             slot: None,
             chips_required: 300.0,
             is_boss: false,
@@ -423,7 +423,7 @@ mod tests {
         snap.deck_remaining = 20;
         snap.poker_hands = tests_poker_hands();
         snap.round_played_hands = vec![false; 12];
-        snap.most_played_hand = Some("Pair".to_string());
+        snap.most_played_hand = Some("Pair".to_string().into());
         snap
     }
 
@@ -594,8 +594,8 @@ mod tests {
         let mut snap = feature_snapshot();
         let picks = [2usize, 3];
         snap.blind = Some(balatro_core::BlindView {
-            key: Some("bl_eye".to_string()),
-            name: "The Eye".to_string(),
+            key: Some("bl_eye".to_string().into()),
+            name: "The Eye".to_string().into(),
             slot: None,
             chips_required: 300.0,
             is_boss: true,
@@ -626,8 +626,8 @@ mod tests {
 
         let mut mouth = feature_snapshot();
         mouth.blind = Some(balatro_core::BlindView {
-            key: Some("bl_mouth".to_string()),
-            name: "The Mouth".to_string(),
+            key: Some("bl_mouth".to_string().into()),
+            name: "The Mouth".to_string().into(),
             slot: None,
             chips_required: 300.0,
             is_boss: true,
@@ -680,7 +680,7 @@ mod tests {
         snap.phase = PhaseKind::Shop;
         snap.blind = None;
         snap.blind_chips = 0.0;
-        snap.upcoming_boss_key = Some("bl_ox".to_string());
+        snap.upcoming_boss_key = Some("bl_ox".to_string().into());
         snap.ante = 2;
         snap.stake = 1;
         snap.hands_left = 4;
@@ -696,7 +696,7 @@ mod tests {
         snap.poker_hands = HAND_NAMES
             .iter()
             .map(|name| balatro_core::schema::PokerHandView {
-                name: (*name).to_string(),
+                name: (*name).to_string().into(),
                 level: 1,
                 chips: 1000.0,
                 mult: 10.0,
@@ -712,9 +712,9 @@ mod tests {
         disabled: bool,
     ) -> balatro_core::BlindView {
         balatro_core::BlindView {
-            key: Some(key.to_string()),
-            name: key.to_string(),
-            slot: Some("Boss".to_string()),
+            key: Some(key.to_string().into()),
+            name: key.to_string().into(),
+            slot: Some("Boss".to_string().into()),
             chips_required,
             is_boss: true,
             disabled,
@@ -734,7 +734,7 @@ mod tests {
         assert!((ox.boss_expected_hands_ratio - expected_ox).abs() < 1e-12);
 
         let mut wall_snap = base.clone();
-        wall_snap.upcoming_boss_key = Some("bl_wall".to_string());
+        wall_snap.upcoming_boss_key = Some("bl_wall".to_string().into());
         let wall = estimate_boss_impact(&wall_snap);
         assert_eq!(wall.boss_score_ratio, 1.0);
         let expected_wall = (amount_ante2 * 4.0 / base_score / 4.0).clamp(0.0, 4.0);
@@ -744,7 +744,7 @@ mod tests {
         );
 
         let mut needle_snap = base.clone();
-        needle_snap.upcoming_boss_key = Some("bl_needle".to_string());
+        needle_snap.upcoming_boss_key = Some("bl_needle".to_string().into());
         let needle = estimate_boss_impact(&needle_snap);
         assert_eq!(needle.boss_score_ratio, 1.0);
         let expected_needle = (amount_ante2 / base_score / 1.0).clamp(0.0, 4.0);
@@ -759,7 +759,7 @@ mod tests {
 
         // A neutral boss (The Fish) leaves the score ratio at 1.0.
         let mut fish_snap = base.clone();
-        fish_snap.upcoming_boss_key = Some("bl_fish".to_string());
+        fish_snap.upcoming_boss_key = Some("bl_fish".to_string().into());
         assert_eq!(estimate_boss_impact(&fish_snap).boss_score_ratio, 1.0);
     }
 
@@ -771,7 +771,7 @@ mod tests {
 
         let mut flint_snap = base.clone();
         flint_snap.blind = Some(boss_impact_blind("bl_flint", 1600.0, false));
-        flint_snap.upcoming_boss_key = Some("bl_flint".to_string());
+        flint_snap.upcoming_boss_key = Some("bl_flint".to_string().into());
         let flint = estimate_boss_impact(&flint_snap);
         assert!(
             (flint.boss_score_ratio - 0.25).abs() < 0.01,
@@ -796,7 +796,7 @@ mod tests {
         // Active boss chips_required takes precedence over the upcoming Wall estimate.
         let mut active = base.clone();
         active.blind = Some(boss_impact_blind("bl_water", 777.0, false));
-        active.upcoming_boss_key = Some("bl_wall".to_string());
+        active.upcoming_boss_key = Some("bl_wall".to_string().into());
         active.hands_left = 2;
         let active_impact = estimate_boss_impact(&active);
         assert_eq!(active_impact.boss_score_ratio, 1.0);
@@ -818,7 +818,7 @@ mod tests {
             ph.mult = 2.0;
         }
         arm_snap.poker_hands[10] = balatro_core::schema::PokerHandView {
-            name: "Pair".to_string(),
+            name: "Pair".to_string().into(),
             level: 2,
             chips: 1025.0,
             mult: 11.0,
@@ -843,7 +843,7 @@ mod tests {
         let mut mouth_snap = base.clone();
         mouth_snap.blind = Some(boss_impact_blind("bl_mouth", 1000.0, false));
         mouth_snap.poker_hands[10] = balatro_core::schema::PokerHandView {
-            name: "Pair".to_string(),
+            name: "Pair".to_string().into(),
             level: 1,
             chips: 2000.0,
             mult: 20.0,
@@ -899,7 +899,7 @@ mod tests {
 
         // Plasma Deck balances chips and mult with floor average before scoring.
         let mut plasma = base.clone();
-        plasma.back = "b_plasma".to_string();
+        plasma.back = "b_plasma".to_string().into();
         let plasma_score = {
             let avg = ((1000.0 + card_chips + 10.0) / 2.0).floor();
             avg * avg
@@ -920,7 +920,7 @@ mod tests {
         joker.perishable = true;
         joker.perish_tally = 2.0;
         perish_snap.jokers = vec![joker];
-        perish_snap.blind_on_deck = Some("Small".to_string()); // 2 rounds until boss
+        perish_snap.blind_on_deck = Some("Small".to_string().into()); // 2 rounds until boss
         let expired = estimate_boss_impact(&perish_snap);
         let expected_expired = (amount * 2.0 / normal_score / 4.0).clamp(0.0, 4.0);
         assert!((expired.boss_expected_hands_ratio - expected_expired).abs() < 1e-12);
@@ -928,14 +928,14 @@ mod tests {
         assert!((expired.boss_score_ratio - normal_score / with_joker_score).abs() < 1e-12);
 
         let mut big = perish_snap.clone();
-        big.blind_on_deck = Some("Big".to_string()); // 1 round until boss: tally 2 survives
+        big.blind_on_deck = Some("Big".to_string().into()); // 1 round until boss: tally 2 survives
         let alive = estimate_boss_impact(&big);
         let expected_alive = (amount * 2.0 / with_joker_score / 4.0).clamp(0.0, 4.0);
         assert!((alive.boss_expected_hands_ratio - expected_alive).abs() < 1e-12);
         assert_eq!(alive.boss_score_ratio, 1.0);
 
         let mut boss = perish_snap.clone();
-        boss.blind_on_deck = Some("Boss".to_string()); // 0 rounds: tally 2 survives
+        boss.blind_on_deck = Some("Boss".to_string().into()); // 0 rounds: tally 2 survives
         let boss_impact = estimate_boss_impact(&boss);
         assert!((boss_impact.boss_expected_hands_ratio - expected_alive).abs() < 1e-12);
         boss.jokers[0].perish_tally = 0.0; // spent already at boss (0 <= 0)
@@ -1336,7 +1336,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(name, chips, mult)| balatro_core::schema::PokerHandView {
-            name: name.to_string(),
+            name: name.to_string().into(),
             level: 1,
             chips,
             mult,

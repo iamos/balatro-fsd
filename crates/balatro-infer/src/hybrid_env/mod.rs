@@ -58,8 +58,7 @@ use serde_json::{Value, json};
 
 use crate::{
     DISC_CAND_FEAT_DIM, DiscardCandidates, DiscardSubset, K_DISC, enrich_combat_features,
-    extract_discard_candidates, extract_discard_subsets, smart_discard_indices,
-    total_planet_levels_gained,
+    extract_discard_candidates, smart_discard_indices, total_planet_levels_gained,
 };
 
 mod reward;

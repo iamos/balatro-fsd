@@ -511,7 +511,7 @@ fn encode_consumable(cons: &ConsumableView) -> ([f64; 1], [i64; NUM_CAT_FIELDS])
     let feats = [(cons.sell_cost as f64 / 10.0).clamp(0.0, 1.0)];
     let cats = [
         item_id(&cons.key),
-        subtype_for_item(Some(cons.set.as_str()), &cons.key, SUBTYPE_TAROT),
+        subtype_for_item(Some(cons.set.as_ref()), &cons.key, SUBTYPE_TAROT),
         0,
         0,
         0,
@@ -528,7 +528,7 @@ fn encode_shop_item(
     interest_loss: f64,
 ) -> ([f64; 16], [i64; NUM_CAT_FIELDS]) {
     let subtype = subtype_override
-        .unwrap_or_else(|| subtype_for_item(Some(item.set.as_str()), &item.key, SUBTYPE_NONE));
+        .unwrap_or_else(|| subtype_for_item(Some(item.set.as_ref()), &item.key, SUBTYPE_NONE));
     let is_joker = subtype == SUBTYPE_JOKER;
     let xm = item.x_mult_val.max(1.0);
     let feats = [
@@ -591,7 +591,7 @@ fn encode_pack_card(item: &ShopItemView, deltas: [f64; 3]) -> ([f64; 15], [i64; 
     let subtype = if item.is_playing_card {
         SUBTYPE_PLAYING_CARD
     } else {
-        subtype_for_item(Some(item.set.as_str()), &item.key, SUBTYPE_PLAYING_CARD)
+        subtype_for_item(Some(item.set.as_ref()), &item.key, SUBTYPE_PLAYING_CARD)
     };
     let is_playing_card = subtype == SUBTYPE_PLAYING_CARD;
     let is_joker = subtype == SUBTYPE_JOKER;
@@ -959,7 +959,7 @@ fn encode_vouchers_context(snapshot: &StateSnapshot) -> ([f64; VOUCHER_FEAT_DIM]
         }
         has_any = true;
         count += 1;
-        if let Some(v_idx) = voucher_key_index(v_key.as_str()) {
+        if let Some(v_idx) = voucher_key_index(v_key.as_ref()) {
             feats[v_idx] = 1.0;
         }
     }
@@ -976,7 +976,7 @@ fn encode_tags_context(snapshot: &StateSnapshot) -> ([f64; TAG_FEAT_DIM], bool) 
             continue;
         }
         has_any = true;
-        if let Some(t_idx) = tag_key_index(t_key.as_str()) {
+        if let Some(t_idx) = tag_key_index(t_key.as_ref()) {
             feats[t_idx] = 1.0;
         }
     }
@@ -985,7 +985,7 @@ fn encode_tags_context(snapshot: &StateSnapshot) -> ([f64; TAG_FEAT_DIM], bool) 
             continue;
         }
         has_any = true;
-        if let Some(t_idx) = tag_key_index(t_key.as_str()) {
+        if let Some(t_idx) = tag_key_index(t_key.as_ref()) {
             feats[tag_offset + t_idx] = 1.0;
         }
     }
@@ -1347,7 +1347,7 @@ mod tests {
 
         for (idx, key) in V9_DECK_KEYS.iter().enumerate() {
             let mut snap = base_snap.clone();
-            snap.back = (*key).to_string();
+            snap.back = (*key).to_string().into();
             let v8 = encode_entity_tokens_for(TokenVersion::V8Physics, &snap, None, None, None);
             let v9 = encode_entity_tokens_for(TokenVersion::V9AllDeck, &snap, None, None, None);
             assert_eq!(v8.global_active().len(), 190);
@@ -1427,7 +1427,7 @@ mod tests {
         ];
         for (back, no_interest, ante_scaling, mph, mpd, spectral, expected) in rule_cases {
             let mut snap = base_snap.clone();
-            snap.back = back.to_string();
+            snap.back = back.to_string().into();
             snap.no_interest = no_interest;
             snap.ante_scaling = ante_scaling;
             snap.money_per_hand = mph;
@@ -1524,9 +1524,12 @@ mod tests {
         assert_eq!(tokens.pad_mask[47], 1);
         assert_eq!(tokens.pad_mask[48], 1);
 
-        snap.used_vouchers = vec!["v_telescope".to_string(), "v_grabber".to_string()];
-        snap.held_tags = vec!["tag_double".to_string()];
-        snap.blind_tags = vec![Some("tag_skip".to_string()), None];
+        snap.used_vouchers = vec![
+            "v_telescope".to_string().into(),
+            "v_grabber".to_string().into(),
+        ];
+        snap.held_tags = vec!["tag_double".to_string().into()];
+        snap.blind_tags = vec![Some("tag_skip".to_string().into()), None];
         let tokens = encode_entity_tokens(&snap, None, None);
         assert_eq!(tokens.pad_mask[47], 0);
         assert_eq!(tokens.pad_mask[48], 0);
@@ -1588,25 +1591,25 @@ mod tests {
         snap.rental_rate = 3;
 
         let mut normal = snap.shop_items[0].clone();
-        normal.key = "j_joker".to_string();
-        normal.set = "Joker".to_string();
+        normal.key = "j_joker".to_string().into();
+        normal.set = "Joker".to_string().into();
         normal.cost = 5;
         normal.rental = false;
         let mut rental = normal.clone();
         rental.rental = true;
         let mut ghost_spectral = normal.clone();
-        ghost_spectral.key = "c_familiar".to_string();
-        ghost_spectral.set = String::new();
+        ghost_spectral.key = "c_familiar".to_string().into();
+        ghost_spectral.set = String::new().into();
         let mut tarot = normal.clone();
-        tarot.key = "c_fool".to_string();
-        tarot.set = "   ".to_string();
+        tarot.key = "c_fool".to_string().into();
+        tarot.set = "   ".to_string().into();
         snap.shop_items = vec![normal, rental, ghost_spectral, tarot];
         snap.pack_cards = vec![{
             let mut c = snap.shop_items[0].clone();
-            c.key = "S_A".to_string();
-            c.set = "Default".to_string();
-            c.rank = Some("Ace".to_string());
-            c.suit = Some("Spades".to_string());
+            c.key = "S_A".to_string().into();
+            c.set = "Default".to_string().into();
+            c.rank = Some("Ace".to_string().into());
+            c.suit = Some("Spades".to_string().into());
             c.base_chips = 11.0;
             c.is_playing_card = true;
             c

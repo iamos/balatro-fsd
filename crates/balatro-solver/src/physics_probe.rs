@@ -204,12 +204,14 @@ fn probe_plan_cache_get_or_build(
 impl PhysicsProbeCache {
     pub fn clear(&mut self) {
         self.key = None;
+        self.fast_key = None;
         self.hint = PhysicsHint::default();
         self.owned_jokers_hash = None;
         self.plan_key = None;
         self.aux_key = None;
         self.plans = Arc::new(Vec::new());
         self.hands = Arc::new(Vec::new());
+        self.play_buf.clear();
     }
 }
 
@@ -352,7 +354,11 @@ pub(crate) fn probe_card_sort_key(c: &Card) -> ProbeCardSortKey {
 /// Collect the publicly visible full deck sorted deterministically. Returns `None` when any
 /// card is face-down (hidden identity) or the deck is empty.
 pub(crate) fn probe_sorted_public_deck(game: &Game) -> Option<Vec<Card>> {
-    let mut keyed: Vec<(ProbeCardSortKey, Card)> = Vec::new();
+    probe_sorted_public_deck_with_cap(game, 52)
+}
+
+pub(crate) fn probe_sorted_public_deck_with_cap(game: &Game, cap: usize) -> Option<Vec<Card>> {
+    let mut keyed: Vec<(ProbeCardSortKey, Card)> = Vec::with_capacity(cap);
     for c in game.playing_cards() {
         // Deck/discard cards are normally face-down (`Facing::Back`) while their identities are
         // public; only a card explicitly dealt face-down in hand (`wheel_flipped`) hides identity.
@@ -366,6 +372,30 @@ pub(crate) fn probe_sorted_public_deck(game: &Game) -> Option<Vec<Card>> {
     }
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     Some(keyed.into_iter().map(|(_, c)| c).collect())
+}
+
+/// Zero-alloc order-independent additive 128-bit multiset signature of the public deck.
+/// Uses wrapping addition (NOT XOR) so duplicate cards (e.g. Death/DNA) never cancel.
+pub(crate) fn probe_deck_multiset_sig(game: &Game) -> Option<(u64, u64, usize)> {
+    const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut sum1 = 0u64;
+    let mut sum2 = 0u64;
+    let mut count = 0usize;
+    for c in game.playing_cards() {
+        if c.wheel_flipped {
+            return None;
+        }
+        let mut h = ProbeHasher::new();
+        mix_card_without_sort_id(&mut h, c);
+        let hv = h.0;
+        sum1 = sum1.wrapping_add(hv);
+        sum2 = sum2.wrapping_add(hv.wrapping_mul(MUL).rotate_left(27));
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((sum1, sum2, count))
 }
 
 pub(crate) fn mix_card_without_sort_id(h: &mut ProbeHasher, c: &Card) {
@@ -841,6 +871,7 @@ fn eval_saved_play_with_edit(
     base: &Game,
     indices: &[usize],
     work: &mut Option<Game>,
+    play_buf: &mut Vec<usize>,
     edit: impl FnOnce(&mut Game) -> bool,
 ) -> Option<(f64, f64, f64)> {
     let w = work.get_or_insert_with(|| base.clone());
@@ -848,7 +879,16 @@ fn eval_saved_play_with_edit(
     if !edit(w) {
         return None;
     }
-    w.step_in_place(&Action::PlayHand(indices.to_vec())).ok()?;
+    play_buf.clear();
+    play_buf.extend_from_slice(indices);
+    let action_vec = std::mem::take(play_buf);
+    let action = Action::PlayHand(action_vec);
+    let res = w.step_in_place(&action);
+    if let Action::PlayHand(mut returned) = action {
+        returned.clear();
+        *play_buf = returned;
+    }
+    res.ok()?;
     let last = w.gs.sim.last_score?;
     if last.debuffed {
         Some((0.0, 0.0, 0.0))
@@ -866,6 +906,7 @@ pub(crate) fn finite_delta(after: f64, base: f64) -> Option<f64> {
 pub(crate) fn probe_delta_for_joker_offer(
     hands: &[ProbeHand],
     work: &mut Option<Game>,
+    play_buf: &mut Vec<usize>,
     offer: &Card,
     slot: usize,
 ) -> (f64, f64, f64) {
@@ -881,8 +922,12 @@ pub(crate) fn probe_delta_for_joker_offer(
         let mut sum_mult = 0.0f64;
         let mut count = 0usize;
         for hand in hands {
-            let Some((after_score, after_chips, after_mult)) =
-                eval_saved_play_with_edit(&hand.base_probe, &hand.play_indices, work, |probe| {
+            let Some((after_score, after_chips, after_mult)) = eval_saved_play_with_edit(
+                &hand.base_probe,
+                &hand.play_indices,
+                work,
+                play_buf,
+                |probe| {
                     let joker_count = probe.gs.areas.jokers().len();
                     let has_room = (joker_count as f64) < probe.gs.joker_slots;
                     if !has_room && !is_negative_card(offer) {
@@ -892,8 +937,8 @@ pub(crate) fn probe_delta_for_joker_offer(
                     card.sort_id = probe.gs.next_sort_id();
                     probe.gs.areas.emplace(AreaId::Jokers, card, false, false);
                     true
-                })
-            else {
+                },
+            ) else {
                 continue;
             };
             let (Some(ds), Some(dc), Some(dm)) = (
@@ -931,8 +976,12 @@ pub(crate) fn probe_delta_for_joker_offer(
         let mut sum_mult = 0.0f64;
         let mut count = 0usize;
         for hand in hands {
-            let Some((after_score, after_chips, after_mult)) =
-                eval_saved_play_with_edit(&hand.base_probe, &hand.play_indices, work, |probe| {
+            let Some((after_score, after_chips, after_mult)) = eval_saved_play_with_edit(
+                &hand.base_probe,
+                &hand.play_indices,
+                work,
+                play_buf,
+                |probe| {
                     let Some(removed) = probe.gs.areas.card(replace_sort_id) else {
                         return false;
                     };
@@ -954,8 +1003,8 @@ pub(crate) fn probe_delta_for_joker_offer(
                     card.sort_id = probe.gs.next_sort_id();
                     probe.gs.areas.emplace(AreaId::Jokers, card, false, false);
                     true
-                })
-            else {
+                },
+            ) else {
                 continue;
             };
             let (Some(ds), Some(dc), Some(dm)) = (
@@ -988,6 +1037,7 @@ pub(crate) fn probe_delta_for_joker_offer(
 pub(crate) fn probe_delta_for_joker_drop(
     hands: &[ProbeHand],
     work: &mut Option<Game>,
+    play_buf: &mut Vec<usize>,
     drop_sort_id: u32,
 ) -> (f64, f64, f64) {
     let mut sum_score = 0.0f64;
@@ -995,8 +1045,12 @@ pub(crate) fn probe_delta_for_joker_drop(
     let mut sum_mult = 0.0f64;
     let mut count = 0usize;
     for hand in hands {
-        let Some((after_score, after_chips, after_mult)) =
-            eval_saved_play_with_edit(&hand.base_probe, &hand.play_indices, work, |probe| {
+        let Some((after_score, after_chips, after_mult)) = eval_saved_play_with_edit(
+            &hand.base_probe,
+            &hand.play_indices,
+            work,
+            play_buf,
+            |probe| {
                 let Some(card) = probe.gs.areas.card(drop_sort_id) else {
                     return false;
                 };
@@ -1008,8 +1062,8 @@ pub(crate) fn probe_delta_for_joker_drop(
                     .areas
                     .remove_card(AreaId::Jokers, Some(drop_sort_id))
                     .is_some()
-            })
-        else {
+            },
+        ) else {
             continue;
         };
         let (Some(ds), Some(dc), Some(dm)) = (
@@ -1098,12 +1152,13 @@ pub(crate) fn probe_hint_from_hands(
     hands: &[ProbeHand],
     prev_hint: Option<&PhysicsHint>,
     reuse: ProbeDeltaReuse,
+    work: &mut Option<Game>,
+    play_buf: &mut Vec<usize>,
 ) -> PhysicsHint {
     if hands.is_empty() {
         return PhysicsHint::default();
     }
     let mut hint = PhysicsHint::default();
-    let mut work: Option<Game> = None;
 
     if let (Some(prev), true) = (prev_hint, reuse.joker_drop) {
         hint.joker_drop_delta_score = prev.joker_drop_delta_score;
@@ -1112,7 +1167,7 @@ pub(crate) fn probe_hint_from_hands(
     } else {
         // Held joker drop deltas.
         for (j_idx, joker) in game.gs.areas.jokers().iter().enumerate().take(10) {
-            let (ds, dc, dm) = probe_delta_for_joker_drop(hands, &mut work, joker.sort_id);
+            let (ds, dc, dm) = probe_delta_for_joker_drop(hands, work, play_buf, joker.sort_id);
             hint.joker_drop_delta_score[j_idx] = ds;
             hint.joker_drop_delta_chips[j_idx] = dc;
             hint.joker_drop_delta_mult[j_idx] = dm;
@@ -1130,7 +1185,7 @@ pub(crate) fn probe_hint_from_hands(
             if !offer.is_joker() {
                 continue;
             }
-            let (ds, dc, dm) = probe_delta_for_joker_offer(hands, &mut work, &offer, i);
+            let (ds, dc, dm) = probe_delta_for_joker_offer(hands, work, play_buf, &offer, i);
             hint.shop_delta_score[i] = ds;
             hint.shop_delta_chips[i] = dc;
             hint.shop_delta_mult[i] = dm;
@@ -1148,7 +1203,7 @@ pub(crate) fn probe_hint_from_hands(
             if !offer.is_joker() {
                 continue;
             }
-            let (ds, dc, dm) = probe_delta_for_joker_offer(hands, &mut work, &offer, i);
+            let (ds, dc, dm) = probe_delta_for_joker_offer(hands, work, play_buf, &offer, i);
             hint.pack_delta_score[i] = ds;
             hint.pack_delta_chips[i] = dc;
             hint.pack_delta_mult[i] = dm;
@@ -1170,29 +1225,75 @@ pub fn compute_physics_hint(game: &Game) -> PhysicsHint {
         return PhysicsHint::default();
     };
     let hands = build_probe_baseline(game, &sorted_deck, &key);
-    probe_hint_from_hands(game, &hands, None, ProbeDeltaReuse::default())
+    let mut work: Option<Game> = None;
+    let mut play_buf: Vec<usize> = Vec::new();
+    probe_hint_from_hands(
+        game,
+        &hands,
+        None,
+        ProbeDeltaReuse::default(),
+        &mut work,
+        &mut play_buf,
+    )
 }
 
 /// Cached variant of [`compute_physics_hint`].
 ///
-/// During combat/settlement/game-over phases the probe is not recomputed as long as the
-/// visible shop/pack areas are empty and the owned joker roster/order is unchanged: the
-/// previously cached `joker_drop_delta` values are reused as public-state physics inputs (the
-/// combat hand score is already carried by `CombatHint`). Probe updates happen in `Shop`,
-/// `PackOpening` and `BlindSelect`, or immediately when owned jokers change.
-/// The expensive 4-hand solve is memoized by [`PhysicsPlanKey`] (deck/jokers/hand levels/slot
-/// geometry); on any auxiliary-public-state change the cached saved plays are re-scored
-/// against the current game state instead of re-running the solver.
+/// Fast-checks an order-independent additive 128-bit deck multiset signature + public state
+/// hashes before copying/sorting the full deck. On cache hits returns immediately with 0
+/// heap allocations for deck sorting.
 pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -> PhysicsHint {
-    let cur_jokers_hash = probe_jokers_hash(game);
-    // Always derive the current public-state key (full deck, jokers, hand levels, auxiliary
-    // public state, visible shop/pack offers). This invalidates on dollars/consumable/board
-    // changes from e.g. The Hermit or a Planet even when jokers and shop areas are unchanged.
-    let Some((sorted_deck, key)) = probe_public_inputs(game) else {
+    let Some(owned_jokers_hash) = probe_jokers_hash(game) else {
         cache.clear();
         return PhysicsHint::default();
     };
+    let Some((deck_sum1, deck_sum2, deck_len)) = probe_deck_multiset_sig(game) else {
+        cache.clear();
+        return PhysicsHint::default();
+    };
+    let ante = game.gs.round_resets.ante.max(0.0) as u32;
+    let round = game.gs.round.max(0.0) as u32;
+    let hand_levels_hash = probe_hand_levels_hash(game);
+    let aux_hash = probe_aux_hash(game);
+    let shop_items_hash = {
+        let mut h = ProbeHasher::new();
+        h.mix_u64(probe_area_hash(game.gs.areas.shop_jokers()));
+        h.mix_u64(probe_area_hash(game.gs.areas.shop_vouchers()));
+        h.mix_u64(probe_area_hash(game.gs.areas.shop_booster()));
+        h.0
+    };
+    let pack_items_hash = probe_area_hash(game.gs.areas.pack_cards());
+    let fast_key = crate::types::FastProbeKey {
+        ante,
+        round,
+        deck_sum1,
+        deck_sum2,
+        deck_len,
+        owned_jokers_hash,
+        hand_levels_hash,
+        aux_hash,
+        shop_items_hash,
+        pack_items_hash,
+    };
+    if cache.fast_key == Some(fast_key) {
+        return cache.hint.clone();
+    }
+    let Some(sorted_deck) = probe_sorted_public_deck_with_cap(game, deck_len) else {
+        cache.clear();
+        return PhysicsHint::default();
+    };
+    let key = PhysicsProbeKey {
+        ante,
+        round,
+        full_deck_hash: probe_full_deck_hash(&sorted_deck),
+        owned_jokers_hash,
+        hand_levels_hash,
+        aux_hash,
+        shop_items_hash,
+        pack_items_hash,
+    };
     if cache.key == Some(key) {
+        cache.fast_key = Some(fast_key);
         return cache.hint.clone();
     }
     let prev_key = cache.key;
@@ -1223,9 +1324,17 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
         },
         _ => ProbeDeltaReuse::default(),
     };
-    let hint = probe_hint_from_hands(game, cache.hands.as_slice(), Some(&cache.hint), reuse);
+    let hint = probe_hint_from_hands(
+        game,
+        cache.hands.as_slice(),
+        Some(&cache.hint),
+        reuse,
+        &mut cache.work,
+        &mut cache.play_buf,
+    );
     cache.key = Some(key);
-    cache.owned_jokers_hash = cur_jokers_hash;
+    cache.fast_key = Some(fast_key);
+    cache.owned_jokers_hash = Some(owned_jokers_hash);
     cache.hint = hint.clone();
     hint
 }

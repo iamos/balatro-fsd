@@ -205,17 +205,19 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
             + card.ability.perma_bonus
     };
     let enhancement = if card.set() == CenterSet::Enhanced {
-        Some(card.center.key().to_string())
+        Some(std::borrow::Cow::Borrowed(card.center.key()))
     } else {
         None
     };
     ShopItemView {
         index,
-        key: card.center.key().to_string(),
-        name: card.name().to_string(),
-        set: card.set().name().to_string(),
+        key: std::borrow::Cow::Borrowed(card.center.key()),
+        name: std::borrow::Cow::Borrowed(card.name()),
+        set: std::borrow::Cow::Borrowed(card.set().name()),
         cost: card.cost.round() as i64,
-        edition: card.edition.map(|e| e.kind.name().to_string()),
+        edition: card
+            .edition
+            .map(|e| std::borrow::Cow::Borrowed(e.kind.name())),
         chips_val,
         mult_val,
         x_mult_val,
@@ -228,194 +230,256 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
         rank: if is_stone {
             None
         } else {
-            card.base.as_ref().map(|b| b.value.name().to_string())
+            card.base
+                .as_ref()
+                .map(|b| std::borrow::Cow::Borrowed(b.value.name()))
         },
         suit: if is_stone {
             None
         } else {
-            card.base.as_ref().map(|b| b.suit.name().to_string())
+            card.base
+                .as_ref()
+                .map(|b| std::borrow::Cow::Borrowed(b.suit.name()))
         },
         base_chips,
         is_playing_card,
         enhancement,
-        seal: card.seal.map(|s| s.name().to_string()),
+        seal: card.seal.map(|s| std::borrow::Cow::Borrowed(s.name())),
     }
 }
 
 /// Build a canonical observable `StateSnapshot` from `jackdaw_core::Game`.
 pub fn extract_snapshot(game: &Game) -> StateSnapshot {
+    let mut snap = StateSnapshot {
+        schema_version: std::borrow::Cow::Borrowed(SCHEMA_VERSION),
+        phase: PhaseKind::BlindSelect,
+        ante: 1,
+        round: 0,
+        stake: 1,
+        won: false,
+        dollars: 0,
+        interest_cap: 0,
+        reroll_cost: 0,
+        hands_left: 0,
+        discards_left: 0,
+        chips: 0.0,
+        blind_chips: 0.0,
+        blind: None,
+        hand: Vec::new(),
+        jokers: Vec::new(),
+        joker_limit: 0,
+        consumables: Vec::new(),
+        consumable_limit: 0,
+        shop_items: Vec::new(),
+        shop_vouchers: Vec::new(),
+        shop_boosters: Vec::new(),
+        pack_cards: Vec::new(),
+        deck_remaining: 0,
+        deck_total: 0,
+        poker_hands: Vec::new(),
+        deck_summary: DeckSummaryView::default(),
+        upcoming_boss_key: None,
+        blind_tags: Vec::new(),
+        used_vouchers: Vec::new(),
+        free_rerolls: 0,
+        held_tags: Vec::new(),
+        blind_on_deck: None,
+        pack_choices_left: 0,
+        last_tarot_planet: None,
+        round_played_hands: Vec::new(),
+        most_played_hand: None,
+        round_idol_suit: None,
+        round_idol_rank: None,
+        round_mail_rank: None,
+        round_ancient_suit: None,
+        round_castle_suit: None,
+        skips: 0,
+        hands_played: 0,
+        unused_discards: 0,
+        hand_size: 8,
+        bankrupt_at: 0,
+        shop_free: false,
+        back: std::borrow::Cow::Borrowed(""),
+        no_blind_reward_small: false,
+        stake_scaling: 0.0,
+        enable_eternals_in_shop: false,
+        enable_perishables_in_shop: false,
+        enable_rentals_in_shop: false,
+        no_interest: false,
+        interest_amount: 1,
+        rental_rate: 3,
+        ante_scaling: 1.0,
+        money_per_hand: 1,
+        money_per_discard: 0,
+        spectral_rate: 0.0,
+    };
+    extract_snapshot_into(game, &mut snap);
+    snap
+}
+
+/// Fill `dst` with the canonical observable `StateSnapshot`, reusing all `Vec` capacities
+/// and borrowing `&'static str` metadata via `Cow::Borrowed` (0 steady-state heap allocs).
+pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
+    use std::borrow::Cow;
     let gs = &game.gs;
     let phase = to_phase_kind(gs.phase);
 
-    let blind = gs.blind.as_ref().and_then(|b| {
-        b.key.map(|key| BlindView {
-            key: Some(key.key().to_string()),
-            name: key.get().name.to_string(),
-            slot: gs.blind_on_deck.map(|s| s.name().to_string()),
-            chips_required: b.chips,
-            is_boss: b.boss,
-            disabled: b.disabled,
-            mouth_hand: b.mouth_hand.map(|h| h.name().to_string()),
-            eye_hands: b.eye_hands.iter().map(|h| h.name().to_string()).collect(),
-        })
-    });
+    dst.blind = match gs.blind.as_ref().and_then(|b| b.key.map(|k| (b, k))) {
+        Some((b, key)) => {
+            let mut eye_hands = dst
+                .blind
+                .take()
+                .map(|old| old.eye_hands)
+                .unwrap_or_default();
+            eye_hands.clear();
+            eye_hands.extend(b.eye_hands.iter().map(|h| Cow::Borrowed(h.name())));
+            Some(BlindView {
+                key: Some(Cow::Borrowed(key.key())),
+                name: Cow::Borrowed(key.get().name),
+                slot: gs.blind_on_deck.map(|s| Cow::Borrowed(s.name())),
+                chips_required: b.chips,
+                is_boss: b.boss,
+                disabled: b.disabled,
+                mouth_hand: b.mouth_hand.map(|h| Cow::Borrowed(h.name())),
+                eye_hands,
+            })
+        }
+        None => None,
+    };
 
     let blind_chips = gs.blind.as_ref().map_or(0.0, |b| b.chips);
 
-    let hand = gs
-        .areas
-        .hand()
-        .iter()
-        .enumerate()
-        .map(|(index, card)| {
-            // Public-State-Only: face-down hand cards (The House/Fish/Wheel/Mark) must not
-            // reveal rank/suit/enhancement/seal/edition or hidden identity metadata.
-            let hidden = !jackdaw_core::player_view::shows_face(card, AreaId::Hand);
-            if hidden {
-                return CardView {
-                    index,
-                    sort_id: 0,
-                    rank: None,
-                    suit: None,
-                    enhancement: None,
-                    edition: None,
-                    seal: None,
-                    debuffed: false,
-                    forced_selection: card.ability.forced_selection,
-                    base_chips: 0.0,
-                };
-            }
-            let enhancement = if card.set() == CenterSet::Enhanced {
-                Some(card.center.key().to_string())
-            } else {
-                None
-            };
-            // Stone cards have no rank/suit and their chip value is bonus + perma_bonus only.
-            let is_stone = card.is_stone();
-            let base_chips = if is_stone {
-                card.ability.bonus + card.ability.perma_bonus
-            } else {
-                card.base.as_ref().map_or(0.0, |b| b.nominal())
-                    + card.ability.bonus
-                    + card.ability.perma_bonus
-            };
-
-            CardView {
+    dst.hand.clear();
+    for (index, card) in gs.areas.hand().iter().enumerate() {
+        // Public-State-Only: face-down hand cards (The House/Fish/Wheel/Mark) must not
+        // reveal rank/suit/enhancement/seal/edition or hidden identity metadata.
+        let hidden = !jackdaw_core::player_view::shows_face(card, AreaId::Hand);
+        if hidden {
+            dst.hand.push(CardView {
                 index,
-                sort_id: card.sort_id,
-                rank: if is_stone {
-                    None
-                } else {
-                    card.base.as_ref().map(|b| b.value.name().to_string())
-                },
-                suit: if is_stone {
-                    None
-                } else {
-                    card.base.as_ref().map(|b| b.suit.name().to_string())
-                },
-                enhancement,
-                edition: card.edition.map(|e| e.kind.name().to_string()),
-                seal: card.seal.map(|s| s.name().to_string()),
-                debuffed: card.debuff,
+                sort_id: 0,
+                rank: None,
+                suit: None,
+                enhancement: None,
+                edition: None,
+                seal: None,
+                debuffed: false,
                 forced_selection: card.ability.forced_selection,
-                base_chips,
-            }
-        })
-        .collect();
+                base_chips: 0.0,
+            });
+            continue;
+        }
+        let enhancement = if card.set() == CenterSet::Enhanced {
+            Some(Cow::Borrowed(card.center.key()))
+        } else {
+            None
+        };
+        // Stone cards have no rank/suit and their chip value is bonus + perma_bonus only.
+        let is_stone = card.is_stone();
+        let base_chips = if is_stone {
+            card.ability.bonus + card.ability.perma_bonus
+        } else {
+            card.base.as_ref().map_or(0.0, |b| b.nominal())
+                + card.ability.bonus
+                + card.ability.perma_bonus
+        };
 
-    let jokers = gs
-        .areas
-        .jokers()
-        .iter()
-        .enumerate()
-        .map(|(index, card)| {
-            // Public-State-Only: face-down jokers (Amber Acorn) reveal no key/stats/stickers.
-            if card.facing != jackdaw_core::card::Facing::Front {
-                return JokerView {
-                    index,
-                    sort_id: 0,
-                    key: "hidden".to_string(),
-                    name: "Hidden Joker".to_string(),
-                    edition: None,
-                    sell_cost: 0,
-                    eternal: false,
-                    perishable: false,
-                    rental: false,
-                    debuffed: false,
-                    chips_val: 0.0,
-                    mult_val: 0.0,
-                    x_mult_val: 1.0,
-                    is_scaling: false,
-                    scaling_counter: 0.0,
-                    perish_tally: 0.0,
-                };
-            }
-            let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
-                extract_joker_functional_stats(card);
-            JokerView {
-                index,
-                sort_id: card.sort_id,
-                key: card.center.key().to_string(),
-                name: card.name().to_string(),
-                edition: card.edition.map(|e| e.kind.name().to_string()),
-                sell_cost: card.sell_cost.round() as i64,
-                eternal: card.ability.eternal,
-                perishable: card.ability.perishable,
-                rental: card.ability.rental,
-                debuffed: card.debuff,
-                chips_val,
-                mult_val,
-                x_mult_val,
-                is_scaling,
-                scaling_counter,
-                perish_tally: card.ability.perish_tally.get().unwrap_or(0.0),
-            }
-        })
-        .collect();
-
-    let consumables = gs
-        .areas
-        .consumables()
-        .iter()
-        .enumerate()
-        .map(|(index, card)| ConsumableView {
+        dst.hand.push(CardView {
             index,
             sort_id: card.sort_id,
-            key: card.center.key().to_string(),
-            name: card.name().to_string(),
-            set: card.set().name().to_string(),
-            sell_cost: card.sell_cost.round() as i64,
-        })
-        .collect();
+            rank: if is_stone {
+                None
+            } else {
+                card.base.as_ref().map(|b| Cow::Borrowed(b.value.name()))
+            },
+            suit: if is_stone {
+                None
+            } else {
+                card.base.as_ref().map(|b| Cow::Borrowed(b.suit.name()))
+            },
+            enhancement,
+            edition: card.edition.map(|e| Cow::Borrowed(e.kind.name())),
+            seal: card.seal.map(|s| Cow::Borrowed(s.name())),
+            debuffed: card.debuff,
+            forced_selection: card.ability.forced_selection,
+            base_chips,
+        });
+    }
 
-    let shop_items = gs
-        .areas
-        .shop_jokers()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| card_shop_view(i, c))
-        .collect();
-    let shop_vouchers = gs
-        .areas
-        .shop_vouchers()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| card_shop_view(i, c))
-        .collect();
-    let shop_boosters = gs
-        .areas
-        .shop_booster()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| card_shop_view(i, c))
-        .collect();
-    let pack_cards = gs
-        .areas
-        .pack_cards()
-        .iter()
-        .enumerate()
-        .map(|(i, c)| card_shop_view(i, c))
-        .collect();
+    dst.jokers.clear();
+    for (index, card) in gs.areas.jokers().iter().enumerate() {
+        // Public-State-Only: face-down jokers (Amber Acorn) reveal no key/stats/stickers.
+        if card.facing != jackdaw_core::card::Facing::Front {
+            dst.jokers.push(JokerView {
+                index,
+                sort_id: 0,
+                key: Cow::Borrowed("hidden"),
+                name: Cow::Borrowed("Hidden Joker"),
+                edition: None,
+                sell_cost: 0,
+                eternal: false,
+                perishable: false,
+                rental: false,
+                debuffed: false,
+                chips_val: 0.0,
+                mult_val: 0.0,
+                x_mult_val: 1.0,
+                is_scaling: false,
+                scaling_counter: 0.0,
+                perish_tally: 0.0,
+            });
+            continue;
+        }
+        let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
+            extract_joker_functional_stats(card);
+        dst.jokers.push(JokerView {
+            index,
+            sort_id: card.sort_id,
+            key: Cow::Borrowed(card.center.key()),
+            name: Cow::Borrowed(card.name()),
+            edition: card.edition.map(|e| Cow::Borrowed(e.kind.name())),
+            sell_cost: card.sell_cost.round() as i64,
+            eternal: card.ability.eternal,
+            perishable: card.ability.perishable,
+            rental: card.ability.rental,
+            debuffed: card.debuff,
+            chips_val,
+            mult_val,
+            x_mult_val,
+            is_scaling,
+            scaling_counter,
+            perish_tally: card.ability.perish_tally.get().unwrap_or(0.0),
+        });
+    }
+
+    dst.consumables.clear();
+    for (index, card) in gs.areas.consumables().iter().enumerate() {
+        dst.consumables.push(ConsumableView {
+            index,
+            sort_id: card.sort_id,
+            key: Cow::Borrowed(card.center.key()),
+            name: Cow::Borrowed(card.name()),
+            set: Cow::Borrowed(card.set().name()),
+            sell_cost: card.sell_cost.round() as i64,
+        });
+    }
+
+    dst.shop_items.clear();
+    for (i, c) in gs.areas.shop_jokers().iter().enumerate() {
+        dst.shop_items.push(card_shop_view(i, c));
+    }
+    dst.shop_vouchers.clear();
+    for (i, c) in gs.areas.shop_vouchers().iter().enumerate() {
+        dst.shop_vouchers.push(card_shop_view(i, c));
+    }
+    dst.shop_boosters.clear();
+    for (i, c) in gs.areas.shop_booster().iter().enumerate() {
+        dst.shop_boosters.push(card_shop_view(i, c));
+    }
+    dst.pack_cards.clear();
+    for (i, c) in gs.areas.pack_cards().iter().enumerate() {
+        dst.pack_cards.push(card_shop_view(i, c));
+    }
 
     let deck_remaining = gs.areas.deck().len();
     let mut deck_total: usize = 0;
@@ -479,43 +543,41 @@ pub fn extract_snapshot(game: &Game) -> StateSnapshot {
         }
     }
 
-    let poker_hands: Vec<PokerHandView> = HandType::ALL
-        .into_iter()
-        .map(|h| {
-            let st = &gs.hands[h.index()];
-            PokerHandView {
-                name: h.name().to_string(),
-                level: st.level.max(1.0) as u32,
-                chips: st.chips,
-                mult: st.mult,
-                played: st.played.max(0.0) as u32,
-            }
-        })
-        .collect();
+    dst.poker_hands.clear();
+    for h in HandType::ALL {
+        let st = &gs.hands[h.index()];
+        dst.poker_hands.push(PokerHandView {
+            name: Cow::Borrowed(h.name()),
+            level: st.level.max(1.0) as u32,
+            chips: st.chips,
+            mult: st.mult,
+            played: st.played.max(0.0) as u32,
+        });
+    }
 
-    let upcoming_boss_key = gs.round_resets.blind_choices[2].map(|b| b.key().to_string());
-    let blind_tags: Vec<Option<String>> = match gs.round_resets.blind_tags {
-        Some([t0, t1]) => vec![
-            t0.map(|t| t.key().to_string()),
-            t1.map(|t| t.key().to_string()),
-        ],
-        None => vec![None, None],
-    };
-    let used_vouchers: Vec<String> = gs
-        .sets
-        .used_vouchers
-        .sorted_keys()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let free_rerolls = gs.current_round.free_rerolls.max(0.0) as u32;
-    let held_tags: Vec<String> = gs.tags.iter().map(|t| t.id.key().to_string()).collect();
-    let blind_on_deck = gs.blind_on_deck.map(|s| s.name().to_string());
-    let pack_choices_left = gs
-        .pack
-        .as_ref()
-        .map_or(0, |p| p.choices_remaining.max(0.0) as u32);
-    let last_tarot_planet = gs.last_tarot_planet.map(|c| c.key().to_string());
+    dst.upcoming_boss_key = gs.round_resets.blind_choices[2].map(|b| Cow::Borrowed(b.key()));
+    dst.blind_tags.clear();
+    match gs.round_resets.blind_tags {
+        Some([t0, t1]) => {
+            dst.blind_tags.push(t0.map(|t| Cow::Borrowed(t.key())));
+            dst.blind_tags.push(t1.map(|t| Cow::Borrowed(t.key())));
+        }
+        None => {
+            dst.blind_tags.push(None);
+            dst.blind_tags.push(None);
+        }
+    }
+    dst.used_vouchers.clear();
+    dst.used_vouchers.extend(
+        gs.sets
+            .used_vouchers
+            .sorted_keys()
+            .into_iter()
+            .map(Cow::Borrowed),
+    );
+    dst.held_tags.clear();
+    dst.held_tags
+        .extend(gs.tags.iter().map(|t| Cow::Borrowed(t.id.key())));
     let active_eye = gs
         .blind
         .as_ref()
@@ -524,103 +586,87 @@ pub fn extract_snapshot(game: &Game) -> StateSnapshot {
         .blind
         .as_ref()
         .is_some_and(|b| !b.disabled && b.key.is_some_and(|k| k.get().name == "The Mouth"));
-    let round_played_hands: Vec<bool> = HandType::ALL
-        .into_iter()
-        .map(|h| {
-            if active_eye {
-                gs.blind.as_ref().is_some_and(|b| b.eye_hands.contains(&h))
-            } else if active_mouth {
-                gs.blind.as_ref().is_some_and(|b| b.mouth_hand == Some(h))
-            } else {
-                gs.hands[h.index()].played_this_round > 0.0
-            }
-        })
-        .collect();
-    let most_played_hand = Some(gs.current_round.most_played_poker_hand.name().to_string());
-    let round_idol_suit = Some(gs.current_round.idol_card.0.name().to_string());
-    let round_idol_rank = Some(gs.current_round.idol_card.1.name().to_string());
-    let round_mail_rank = Some(gs.current_round.mail_card.name().to_string());
-    let round_ancient_suit = gs.current_round.ancient_card.map(|s| s.name().to_string());
-    let round_castle_suit = Some(gs.current_round.castle_card.name().to_string());
-
-    StateSnapshot {
-        schema_version: SCHEMA_VERSION.to_string(),
-        phase,
-        ante: gs.round_resets.ante.max(1.0) as u32,
-        round: gs.round.max(0.0) as u32,
-        stake: gs.stake.max(1.0) as u8,
-        won: gs.won,
-        dollars: gs.dollars.round() as i64,
-        interest_cap: gs.interest_cap.round() as i64,
-        reroll_cost: gs.current_round.reroll_cost.round() as i64,
-        hands_left: gs.current_round.hands_left.max(0.0) as u32,
-        discards_left: gs.current_round.discards_left.max(0.0) as u32,
-        chips: gs.chips,
-        blind_chips,
-        blind,
-        hand,
-        jokers,
-        joker_limit: gs.joker_slots.max(0.0) as usize,
-        consumables,
-        consumable_limit: gs.consumable_slots.max(0.0) as usize,
-        shop_items,
-        shop_vouchers,
-        shop_boosters,
-        pack_cards,
-        deck_remaining,
-        deck_total,
-        poker_hands,
-        deck_summary,
-        upcoming_boss_key,
-        blind_tags,
-        used_vouchers,
-        free_rerolls,
-        held_tags,
-        blind_on_deck,
-        pack_choices_left,
-        last_tarot_planet,
-        round_played_hands,
-        most_played_hand,
-        round_idol_suit,
-        round_idol_rank,
-        round_mail_rank,
-        round_ancient_suit,
-        round_castle_suit,
-        skips: gs.skips.max(0.0) as u32,
-        hands_played: gs.hands_played.max(0.0) as u32,
-        unused_discards: gs.unused_discards.max(0.0) as u32,
-        hand_size: gs.hand_size.max(0.0) as u32,
-        bankrupt_at: gs.bankrupt_at.round() as i64,
-        shop_free: gs.sim.shop_free,
-        back: gs.back.key().to_string(),
-        no_blind_reward_small: match gs.modifier("no_blind_reward") {
-            Some(LuaValue::Table(t)) => t.get("Small").is_some_and(|v| v.truthy()),
-            _ => false,
-        },
-        stake_scaling: gs
-            .modifiers
-            .get("scaling")
-            .and_then(LuaValue::as_num)
-            .unwrap_or(0.0),
-        enable_eternals_in_shop: gs.modifier("enable_eternals_in_shop").is_some(),
-        enable_perishables_in_shop: gs.modifier("enable_perishables_in_shop").is_some(),
-        enable_rentals_in_shop: gs.modifier("enable_rentals_in_shop").is_some(),
-        no_interest: gs.modifier("no_interest").is_some(),
-        interest_amount: gs.interest_amount.round() as i32,
-        rental_rate: gs.rental_rate.round() as i32,
-        ante_scaling: gs.starting_params.ante_scaling,
-        money_per_hand: gs
-            .modifiers
-            .get("money_per_hand")
-            .and_then(LuaValue::as_num)
-            .map_or(1, |v| v.round() as i32),
-        money_per_discard: gs
-            .modifiers
-            .get("money_per_discard")
-            .and_then(LuaValue::as_num)
-            .map_or(0, |v| v.round() as i32),
-        spectral_rate: gs.spectral_rate,
+    dst.round_played_hands.clear();
+    for h in HandType::ALL {
+        dst.round_played_hands.push(if active_eye {
+            gs.blind.as_ref().is_some_and(|b| b.eye_hands.contains(&h))
+        } else if active_mouth {
+            gs.blind.as_ref().is_some_and(|b| b.mouth_hand == Some(h))
+        } else {
+            gs.hands[h.index()].played_this_round > 0.0
+        });
     }
+
+    dst.schema_version = Cow::Borrowed(SCHEMA_VERSION);
+    dst.phase = phase;
+    dst.ante = gs.round_resets.ante.max(1.0) as u32;
+    dst.round = gs.round.max(0.0) as u32;
+    dst.stake = gs.stake.max(1.0) as u8;
+    dst.won = gs.won;
+    dst.dollars = gs.dollars.round() as i64;
+    dst.interest_cap = gs.interest_cap.round() as i64;
+    dst.reroll_cost = gs.current_round.reroll_cost.round() as i64;
+    dst.hands_left = gs.current_round.hands_left.max(0.0) as u32;
+    dst.discards_left = gs.current_round.discards_left.max(0.0) as u32;
+    dst.chips = gs.chips;
+    dst.blind_chips = blind_chips;
+    dst.joker_limit = gs.joker_slots.max(0.0) as usize;
+    dst.consumable_limit = gs.consumable_slots.max(0.0) as usize;
+    dst.deck_remaining = deck_remaining;
+    dst.deck_total = deck_total;
+    dst.deck_summary = deck_summary;
+    dst.free_rerolls = gs.current_round.free_rerolls.max(0.0) as u32;
+    dst.blind_on_deck = gs.blind_on_deck.map(|s| Cow::Borrowed(s.name()));
+    dst.pack_choices_left = gs
+        .pack
+        .as_ref()
+        .map_or(0, |p| p.choices_remaining.max(0.0) as u32);
+    dst.last_tarot_planet = gs.last_tarot_planet.map(|c| Cow::Borrowed(c.key()));
+    dst.most_played_hand = Some(Cow::Borrowed(
+        gs.current_round.most_played_poker_hand.name(),
+    ));
+    dst.round_idol_suit = Some(Cow::Borrowed(gs.current_round.idol_card.0.name()));
+    dst.round_idol_rank = Some(Cow::Borrowed(gs.current_round.idol_card.1.name()));
+    dst.round_mail_rank = Some(Cow::Borrowed(gs.current_round.mail_card.name()));
+    dst.round_ancient_suit = gs
+        .current_round
+        .ancient_card
+        .map(|s| Cow::Borrowed(s.name()));
+    dst.round_castle_suit = Some(Cow::Borrowed(gs.current_round.castle_card.name()));
+    dst.skips = gs.skips.max(0.0) as u32;
+    dst.hands_played = gs.hands_played.max(0.0) as u32;
+    dst.unused_discards = gs.unused_discards.max(0.0) as u32;
+    dst.hand_size = gs.hand_size.max(0.0) as u32;
+    dst.bankrupt_at = gs.bankrupt_at.round() as i64;
+    dst.shop_free = gs.sim.shop_free;
+    dst.back = Cow::Borrowed(gs.back.key());
+    dst.no_blind_reward_small = match gs.modifier("no_blind_reward") {
+        Some(LuaValue::Table(t)) => t.get("Small").is_some_and(|v| v.truthy()),
+        _ => false,
+    };
+    dst.stake_scaling = gs
+        .modifiers
+        .get("scaling")
+        .and_then(LuaValue::as_num)
+        .unwrap_or(0.0);
+    dst.enable_eternals_in_shop = gs.modifier("enable_eternals_in_shop").is_some();
+    dst.enable_perishables_in_shop = gs.modifier("enable_perishables_in_shop").is_some();
+    dst.enable_rentals_in_shop = gs.modifier("enable_rentals_in_shop").is_some();
+    dst.no_interest = gs.modifier("no_interest").is_some();
+    dst.interest_amount = gs.interest_amount.round() as i32;
+    dst.rental_rate = gs.rental_rate.round() as i32;
+    dst.ante_scaling = gs.starting_params.ante_scaling;
+    dst.money_per_hand = gs
+        .modifiers
+        .get("money_per_hand")
+        .and_then(LuaValue::as_num)
+        .map_or(1, |v| v.round() as i32);
+    dst.money_per_discard = gs
+        .modifiers
+        .get("money_per_discard")
+        .and_then(LuaValue::as_num)
+        .map_or(0, |v| v.round() as i32);
+    dst.spectral_rate = gs.spectral_rate;
 }
 
 /// Extract legal action flags and valid indices directly from `game.legal_actions()`.
@@ -1003,7 +1049,7 @@ mod tests {
 
         game.gs.sets.used_vouchers.insert(centers::V_GRABBER);
         let snap3 = extract_snapshot(&game);
-        assert!(snap3.used_vouchers.contains(&"v_grabber".to_string()));
+        assert!(snap3.used_vouchers.iter().any(|v| v == "v_grabber"));
     }
 
     #[test]
@@ -1026,7 +1072,7 @@ mod tests {
                 .sum::<usize>(),
             52
         );
-        assert_eq!(snap1.blind_on_deck, Some("Small".to_string()));
+        assert_eq!(snap1.blind_on_deck.as_deref(), Some("Small"));
         assert_eq!(snap1.back, "b_red");
         assert_eq!(snap1.round_played_hands.len(), 12);
         assert!(snap1.most_played_hand.is_some());

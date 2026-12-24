@@ -310,12 +310,18 @@ pub struct HybridEnvCore {
     /// Training-only privileged critic features (never part of public observation/tokens).
     pub(super) privileged: [f32; PRIV_DIM],
     pub(super) snapshot: StateSnapshot,
+    pub(super) snapshot_prev: StateSnapshot,
     pub(super) mask: ActionMask,
     pub(super) pointer_mask: PointerMask,
     pub(super) combat: Option<CombatSolution>,
     pub(super) play_candidates: CombatCandidates,
     pub(super) play_subsets: PlaySubsets,
     pub(super) solver_scratch: SolverScratch,
+    pub(super) prev_subset_ptrs: (usize, usize),
+    pub(super) prev_play_count: usize,
+    pub(super) prev_disc_count: usize,
+    pub(super) boss_impact_cache_key: Option<u64>,
+    pub(super) boss_impact_cache_val: balatro_core::encoder::BossImpactHint,
 }
 
 impl HybridEnvCore {
@@ -453,6 +459,7 @@ impl HybridEnvCore {
             token_version,
             physics_cache: PhysicsProbeCache::default(),
             privileged: [0.0; PRIV_DIM],
+            snapshot_prev: snap.clone(),
             snapshot: snap,
             mask,
             pointer_mask,
@@ -460,6 +467,11 @@ impl HybridEnvCore {
             play_candidates,
             play_subsets,
             solver_scratch,
+            prev_subset_ptrs: (0, 0),
+            prev_play_count: crate::hybrid_env::SUBSET_MAX,
+            prev_disc_count: crate::hybrid_env::SUBSET_MAX,
+            boss_impact_cache_key: None,
+            boss_impact_cache_val: balatro_core::encoder::BossImpactHint::default(),
         };
         env.reset(None)?;
         // Keep `episode_counter == 0` until the caller's first explicit `reset` / `reset_all`.
@@ -590,7 +602,10 @@ impl HybridEnvCore {
         } else {
             (self.obs, self.action_mask)
         };
+        let boss_key = boss_impact_cache_key(&snap);
         let boss_impact = estimate_boss_impact(&snap);
+        self.boss_impact_cache_key = Some(boss_key);
+        self.boss_impact_cache_val = boss_impact;
         let physics_hint = if self.token_version.uses_v8_layout() {
             Some(compute_physics_hint_cached(&g, &mut self.physics_cache))
         } else {
@@ -741,6 +756,7 @@ impl HybridEnvCore {
             auto_reset,
             true,
             true,
+            true,
         )
     }
 
@@ -772,6 +788,28 @@ impl HybridEnvCore {
         target_mask: u32,
         auto_reset: bool,
         compute_obs_v4: bool,
+    ) -> Result<StepOutcome, String> {
+        self.step_pointer_with_obs_and_priv(
+            action_type,
+            entity_slot,
+            card_mask,
+            target_mask,
+            auto_reset,
+            compute_obs_v4,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn step_pointer_with_obs_and_priv(
+        &mut self,
+        action_type: usize,
+        entity_slot: usize,
+        card_mask: u32,
+        target_mask: u32,
+        auto_reset: bool,
+        compute_obs_v4: bool,
+        compute_privileged: bool,
     ) -> Result<StepOutcome, String> {
         if pointer_action_macro_op(action_type).is_none() {
             return Err(format!("unknown pointer action type: {action_type}"));
@@ -843,6 +881,7 @@ impl HybridEnvCore {
             auto_reset,
             false,
             compute_obs_v4,
+            compute_privileged,
         )
     }
 
@@ -857,6 +896,7 @@ impl HybridEnvCore {
         auto_reset: bool,
         include_candidates: bool,
         compute_obs_v4: bool,
+        compute_privileged: bool,
     ) -> Result<StepOutcome, String> {
         let prev_phase = self.snapshot.phase;
         if Some(prev_phase) != self.last_phase {
@@ -989,24 +1029,33 @@ impl HybridEnvCore {
         repair_deadlocked_pack(g);
         self.steps += 1;
 
-        let next_snap = extract_snapshot(g);
+        balatro_core::extract_snapshot_into(g, &mut self.snapshot_prev);
+        let next_snap = &self.snapshot_prev;
         let (next_mask, next_pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(g);
         if let Some(sol) = next_combat.as_mut() {
-            enrich_combat_features(&next_snap, &next_mask, sol);
+            enrich_combat_features(next_snap, &next_mask, sol);
         }
         let next_hint = to_combat_hint(next_combat.as_ref());
-        let (next_obs, next_amask) = if compute_obs_v4 {
-            encode_env_obs_and_mask(
+        let next_obs_amask = if compute_obs_v4 {
+            Some(encode_env_obs_and_mask(
                 self.token_version,
-                &next_snap,
+                next_snap,
                 &next_mask,
                 next_hint.as_ref(),
                 self.num_macro_actions,
-            )
+            ))
         } else {
-            (self.obs, self.action_mask)
+            None
         };
-        let next_boss_impact = estimate_boss_impact(&next_snap);
+        let boss_key = boss_impact_cache_key(next_snap);
+        let next_boss_impact = if self.boss_impact_cache_key == Some(boss_key) {
+            self.boss_impact_cache_val
+        } else {
+            let val = estimate_boss_impact(next_snap);
+            self.boss_impact_cache_key = Some(boss_key);
+            self.boss_impact_cache_val = val;
+            val
+        };
         let next_physics_hint = if self.token_version.uses_v8_layout() {
             Some(compute_physics_hint_cached(g, &mut self.physics_cache))
         } else {
@@ -1014,12 +1063,16 @@ impl HybridEnvCore {
         };
         let next_token = encode_entity_tokens_for(
             self.token_version,
-            &next_snap,
+            next_snap,
             next_hint.as_ref(),
             Some(&next_boss_impact),
             next_physics_hint.as_ref(),
         );
-        let next_privileged = privileged_vec(g);
+        let next_privileged = if compute_privileged {
+            Some(privileged_vec(g))
+        } else {
+            None
+        };
         let token_truncation = next_token.truncation;
 
         let new_blinds = self.blinds_beaten;
@@ -1072,7 +1125,7 @@ impl HybridEnvCore {
             }
             if done && !won {
                 let loss_snap = if next_snap.blind_chips > 0.0 {
-                    &next_snap
+                    next_snap
                 } else {
                     prev_snap
                 };
@@ -1278,10 +1331,12 @@ impl HybridEnvCore {
             self.run_ante4_jokers = Some(next_snap.jokers.len() as u32);
         }
         let ended = done || truncated;
+        let next_phase = next_snap.phase;
+        let next_dollars = next_snap.dollars;
         let steering = if ended {
             let blind = next_snap.blind.as_ref();
-            let boss_key = blind.and_then(|b| b.key.clone());
-            let boss_name = blind.map(|b| b.name.clone());
+            let boss_key = blind.and_then(|b| b.key.as_ref().map(|k| k.to_string()));
+            let boss_name = blind.map(|b| b.name.to_string());
             let is_boss = blind.is_some_and(|b| b.is_boss);
             let final_score = next_snap.chips;
             let blind_chips = next_snap.blind_chips;
@@ -1330,7 +1385,6 @@ impl HybridEnvCore {
         };
         self.prev_won = won;
 
-        let next_phase = next_snap.phase;
         if next_phase != PhaseKind::Shop {
             self.sells_this_shop = 0;
             self.last_sold_joker_score = None;
@@ -1338,12 +1392,15 @@ impl HybridEnvCore {
         self.last_phase = Some(next_phase);
 
         let steps_taken = self.steps;
-        let next_dollars = next_snap.dollars;
-        self.obs = next_obs;
-        self.action_mask = next_amask;
+        if let Some((next_obs, next_amask)) = next_obs_amask {
+            self.obs = next_obs;
+            self.action_mask = next_amask;
+        }
         self.token = next_token;
-        self.privileged = next_privileged;
-        self.snapshot = next_snap;
+        if let Some(priv_vec) = next_privileged {
+            self.privileged = priv_vec;
+        }
+        std::mem::swap(&mut self.snapshot, &mut self.snapshot_prev);
         self.mask = next_mask;
         self.pointer_mask = next_pointer_mask;
         self.combat = next_combat;
@@ -1438,14 +1495,23 @@ impl HybridEnvCore {
         &self.play_subsets.items
     }
 
-    /// Fill `out` with pure-physics Discard subsets for the current decision (empty outside SelectingHand).
+    /// Fill `out` with pure-physics Discard subsets using caller-owned scratch (0 steady-state allocs).
     #[inline]
-    pub fn discard_subsets_into(&self, out: &mut Vec<DiscardSubset>) {
+    pub fn discard_subsets_into_scratch(
+        &self,
+        scratch: &mut crate::discard_subsets::DiscardScratch,
+        out: &mut Vec<DiscardSubset>,
+    ) {
         if self.snapshot.phase != PhaseKind::SelectingHand {
             out.clear();
             return;
         }
-        extract_discard_subsets(&self.snapshot, &self.mask, out);
+        crate::discard_subsets::extract_discard_subsets_with_scratch(
+            &self.snapshot,
+            &self.mask,
+            scratch,
+            out,
+        );
     }
 
     #[inline]
@@ -1475,4 +1541,99 @@ impl HybridEnvCore {
     pub fn write_priv_into(&self, priv_dst: &mut [f32]) {
         priv_dst.copy_from_slice(&self.privileged);
     }
+}
+
+/// Exact public-state cache key for `estimate_boss_impact`.
+/// Hashes every snapshot field `estimate_boss_impact` reads, including `hand` cards when the
+/// active/upcoming boss is The Flint (`bl_flint`).
+fn boss_impact_cache_key(s: &StateSnapshot) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x1000_0000_01b3;
+    let mut h = FNV_OFFSET;
+    let mix_u64 = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(FNV_PRIME);
+    };
+    let mix_str = |h: &mut u64, st: &str| {
+        mix_u64(h, st.len() as u64);
+        for &b in st.as_bytes() {
+            mix_u64(h, u64::from(b));
+        }
+    };
+    let mix_f64 = |h: &mut u64, v: f64| {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        mix_u64(h, norm.to_bits());
+    };
+
+    mix_u64(&mut h, u64::from(s.ante));
+    mix_u64(&mut h, u64::from(s.stake));
+    mix_u64(&mut h, u64::from(s.round));
+    mix_u64(&mut h, u64::from(s.hands_left));
+    mix_u64(&mut h, s.deck_total as u64);
+    mix_u64(&mut h, s.deck_summary.face_cards as u64);
+    for &c in &s.deck_summary.suit_counts {
+        mix_u64(&mut h, c as u64);
+    }
+    mix_f64(&mut h, s.blind_chips);
+    mix_str(&mut h, &s.back);
+    mix_str(&mut h, s.upcoming_boss_key.as_deref().unwrap_or(""));
+    let mut is_flint = s.upcoming_boss_key.as_deref() == Some("bl_flint");
+    if let Some(b) = s.blind.as_ref() {
+        mix_u64(&mut h, 1);
+        mix_u64(&mut h, u64::from(b.is_boss));
+        mix_u64(&mut h, u64::from(b.disabled));
+        mix_f64(&mut h, b.chips_required);
+        mix_str(&mut h, b.key.as_deref().unwrap_or(""));
+        mix_str(&mut h, &b.name);
+        mix_str(&mut h, b.mouth_hand.as_deref().unwrap_or(""));
+        mix_u64(&mut h, b.eye_hands.len() as u64);
+        for eh in &b.eye_hands {
+            mix_str(&mut h, eh);
+        }
+        if b.is_boss && b.key.as_deref() == Some("bl_flint") {
+            is_flint = true;
+        }
+    } else {
+        mix_u64(&mut h, 0);
+    }
+    mix_u64(&mut h, s.round_played_hands.len() as u64);
+    for &p in &s.round_played_hands {
+        mix_u64(&mut h, u64::from(p));
+    }
+    mix_u64(&mut h, s.poker_hands.len() as u64);
+    for ph in &s.poker_hands {
+        mix_str(&mut h, &ph.name);
+        mix_u64(&mut h, u64::from(ph.level));
+        mix_f64(&mut h, ph.chips);
+        mix_f64(&mut h, ph.mult);
+    }
+    mix_u64(&mut h, s.jokers.len() as u64);
+    for j in &s.jokers {
+        mix_str(&mut h, &j.key);
+        mix_str(&mut h, j.edition.as_deref().unwrap_or(""));
+        mix_u64(&mut h, u64::from(j.debuffed));
+        mix_u64(&mut h, u64::from(j.perishable));
+        mix_f64(&mut h, j.perish_tally);
+        mix_f64(&mut h, j.chips_val);
+        mix_f64(&mut h, j.mult_val);
+        mix_f64(&mut h, j.x_mult_val);
+        mix_f64(&mut h, j.scaling_counter);
+    }
+    mix_u64(&mut h, s.used_vouchers.len() as u64);
+    for v in &s.used_vouchers {
+        mix_str(&mut h, v);
+    }
+    // `actual_hand_index` reads `snapshot.hand` only when `key == "bl_flint"`.
+    if is_flint {
+        mix_u64(&mut h, s.hand.len() as u64);
+        for c in &s.hand {
+            mix_str(&mut h, c.rank.as_deref().unwrap_or(""));
+            mix_str(&mut h, c.suit.as_deref().unwrap_or(""));
+            mix_str(&mut h, c.enhancement.as_deref().unwrap_or(""));
+            mix_u64(&mut h, u64::from(c.debuffed));
+            mix_u64(&mut h, u64::from(c.forced_selection));
+            mix_f64(&mut h, c.base_chips);
+        }
+    }
+    h
 }

@@ -1,5 +1,7 @@
 //! Canonical JSON input/output schema shared by jackdaw-balatro, balatro-infer, and Lua bridge.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -32,29 +34,29 @@ pub enum PhaseKind {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BlindView {
     #[serde(default)]
-    pub key: Option<String>,
-    pub name: String,
-    pub slot: Option<String>,
+    pub key: Option<Cow<'static, str>>,
+    pub name: Cow<'static, str>,
+    pub slot: Option<Cow<'static, str>>,
     pub chips_required: f64,
     pub is_boss: bool,
     pub disabled: bool,
     /// The Mouth: exact hand type locked by the first played hand, when known.
     #[serde(default)]
-    pub mouth_hand: Option<String>,
+    pub mouth_hand: Option<Cow<'static, str>>,
     /// The Eye: exact hand types already played/recorded this round.
     #[serde(default)]
-    pub eye_hands: Vec<String>,
+    pub eye_hands: Vec<Cow<'static, str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CardView {
     pub index: usize,
     pub sort_id: u32,
-    pub rank: Option<String>,
-    pub suit: Option<String>,
-    pub enhancement: Option<String>,
-    pub edition: Option<String>,
-    pub seal: Option<String>,
+    pub rank: Option<Cow<'static, str>>,
+    pub suit: Option<Cow<'static, str>>,
+    pub enhancement: Option<Cow<'static, str>>,
+    pub edition: Option<Cow<'static, str>>,
+    pub seal: Option<Cow<'static, str>>,
     pub debuffed: bool,
     pub forced_selection: bool,
     pub base_chips: f64,
@@ -64,9 +66,9 @@ pub struct CardView {
 pub struct JokerView {
     pub index: usize,
     pub sort_id: u32,
-    pub key: String,
-    pub name: String,
-    pub edition: Option<String>,
+    pub key: Cow<'static, str>,
+    pub name: Cow<'static, str>,
+    pub edition: Option<Cow<'static, str>>,
     pub sell_cost: i64,
     pub eternal: bool,
     pub perishable: bool,
@@ -91,20 +93,20 @@ pub struct JokerView {
 pub struct ConsumableView {
     pub index: usize,
     pub sort_id: u32,
-    pub key: String,
-    pub name: String,
-    pub set: String,
+    pub key: Cow<'static, str>,
+    pub name: Cow<'static, str>,
+    pub set: Cow<'static, str>,
     pub sell_cost: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShopItemView {
     pub index: usize,
-    pub key: String,
-    pub name: String,
-    pub set: String,
+    pub key: Cow<'static, str>,
+    pub name: Cow<'static, str>,
+    pub set: Cow<'static, str>,
     pub cost: i64,
-    pub edition: Option<String>,
+    pub edition: Option<Cow<'static, str>>,
     #[serde(default)]
     pub chips_val: f64,
     #[serde(default)]
@@ -126,10 +128,10 @@ pub struct ShopItemView {
     pub perish_tally: f64,
     /// Playing-card rank name (`"Ace"`, `"10"`, ...) for Standard/Enhanced pack cards.
     #[serde(default)]
-    pub rank: Option<String>,
+    pub rank: Option<Cow<'static, str>>,
     /// Playing-card suit name (`"Hearts"`, ...) for Standard/Enhanced pack cards.
     #[serde(default)]
-    pub suit: Option<String>,
+    pub suit: Option<Cow<'static, str>>,
     /// Playing-card base chips (rank nominal + bonus/perma_bonus).
     #[serde(default)]
     pub base_chips: f64,
@@ -138,15 +140,15 @@ pub struct ShopItemView {
     pub is_playing_card: bool,
     /// Playing-card enhancement key (`m_bonus`, ...) for Standard/Enhanced pack cards.
     #[serde(default)]
-    pub enhancement: Option<String>,
+    pub enhancement: Option<Cow<'static, str>>,
     /// Playing-card seal name for Standard/Enhanced pack cards.
     #[serde(default)]
-    pub seal: Option<String>,
+    pub seal: Option<Cow<'static, str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct PokerHandView {
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub level: u32,
     pub chips: f64,
     pub mult: f64,
@@ -195,7 +197,7 @@ pub struct DeckSummaryView {
 /// Canonical observable game state shared between simulator and live Steamodded client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StateSnapshot {
-    pub schema_version: String,
+    pub schema_version: Cow<'static, str>,
     pub phase: PhaseKind,
     pub ante: u32,
     pub round: u32,
@@ -225,35 +227,35 @@ pub struct StateSnapshot {
     #[serde(default)]
     pub deck_summary: DeckSummaryView,
     #[serde(default)]
-    pub upcoming_boss_key: Option<String>,
+    pub upcoming_boss_key: Option<Cow<'static, str>>,
     #[serde(default)]
-    pub blind_tags: Vec<Option<String>>,
+    pub blind_tags: Vec<Option<Cow<'static, str>>>,
     #[serde(default)]
-    pub used_vouchers: Vec<String>,
+    pub used_vouchers: Vec<Cow<'static, str>>,
     #[serde(default)]
     pub free_rerolls: u32,
     #[serde(default)]
-    pub held_tags: Vec<String>,
+    pub held_tags: Vec<Cow<'static, str>>,
     #[serde(default)]
-    pub blind_on_deck: Option<String>,
+    pub blind_on_deck: Option<Cow<'static, str>>,
     #[serde(default)]
     pub pack_choices_left: u32,
     #[serde(default)]
-    pub last_tarot_planet: Option<String>,
+    pub last_tarot_planet: Option<Cow<'static, str>>,
     #[serde(default)]
     pub round_played_hands: Vec<bool>,
     #[serde(default)]
-    pub most_played_hand: Option<String>,
+    pub most_played_hand: Option<Cow<'static, str>>,
     #[serde(default)]
-    pub round_idol_suit: Option<String>,
+    pub round_idol_suit: Option<Cow<'static, str>>,
     #[serde(default)]
-    pub round_idol_rank: Option<String>,
+    pub round_idol_rank: Option<Cow<'static, str>>,
     #[serde(default)]
-    pub round_mail_rank: Option<String>,
+    pub round_mail_rank: Option<Cow<'static, str>>,
     #[serde(default)]
-    pub round_ancient_suit: Option<String>,
+    pub round_ancient_suit: Option<Cow<'static, str>>,
     #[serde(default)]
-    pub round_castle_suit: Option<String>,
+    pub round_castle_suit: Option<Cow<'static, str>>,
     #[serde(default)]
     pub skips: u32,
     #[serde(default)]
@@ -267,7 +269,7 @@ pub struct StateSnapshot {
     #[serde(default)]
     pub shop_free: bool,
     #[serde(default)]
-    pub back: String,
+    pub back: Cow<'static, str>,
     /// Stake modifier flags (`G.GAME.modifiers`, populated by `apply_stake`).
     #[serde(default)]
     pub no_blind_reward_small: bool,

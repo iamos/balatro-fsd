@@ -262,7 +262,7 @@ impl EvalSlot {
 
             self.last_consumables_len = snap.consumables.len();
             if let Some(ref b) = snap.blind {
-                self.last_blind_name = Some(b.name.clone());
+                self.last_blind_name = Some(b.name.to_string());
                 self.last_blind_is_boss = b.is_boss;
             }
             if snap.joker_limit > 0 && snap.jokers.len() >= snap.joker_limit {
@@ -592,24 +592,24 @@ impl EvalSlot {
                 .shop_items
                 .iter()
                 .find(|c| c.index == macro_id - 6)
-                .map(|c| (c.key.clone(), c.name.clone())),
+                .map(|c| (c.key.to_string(), c.name.to_string())),
             "BuyAndUse" => snap
                 .shop_items
                 .iter()
                 .find(|c| c.index == macro_id - 10)
-                .map(|c| (c.key.clone(), c.name.clone())),
+                .map(|c| (c.key.to_string(), c.name.to_string())),
             "PickPackCard" => snap
                 .pack_cards
                 .iter()
                 .find(|c| c.index == macro_id - 20)
-                .map(|c| (c.key.clone(), c.name.clone())),
+                .map(|c| (c.key.to_string(), c.name.to_string())),
             _ => None,
         };
         let used_card: Option<(String, String)> = if chosen_op_str == "UseConsumable" {
             snap.consumables
                 .iter()
                 .find(|c| c.index == macro_id - 31)
-                .map(|c| (c.key.clone(), c.name.clone()))
+                .map(|c| (c.key.to_string(), c.name.to_string()))
         } else {
             None
         };
@@ -860,13 +860,13 @@ impl EvalSlot {
                     snap.shop_items
                         .iter()
                         .find(|c| c.index == idx)
-                        .map(|c| (c.key.clone(), c.name.clone()))
+                        .map(|c| (c.key.to_string(), c.name.to_string()))
                 }),
                 "PickPackCard" => pack_index.and_then(|idx| {
                     snap.pack_cards
                         .iter()
                         .find(|c| c.index == idx)
-                        .map(|c| (c.key.clone(), c.name.clone()))
+                        .map(|c| (c.key.to_string(), c.name.to_string()))
                 }),
                 _ => None,
             };
@@ -875,7 +875,7 @@ impl EvalSlot {
                     snap.consumables
                         .iter()
                         .find(|c| c.index == idx)
-                        .map(|c| (c.key.clone(), c.name.clone()))
+                        .map(|c| (c.key.to_string(), c.name.to_string()))
                 })
             } else {
                 None
@@ -1203,12 +1203,12 @@ impl EvalSlot {
                     *self
                         .metrics
                         .card_scaling_sum
-                        .entry(joker.key.clone())
+                        .entry(joker.key.to_string())
                         .or_insert(0.0) += joker.scaling_counter;
                     *self
                         .metrics
                         .card_scaling_runs
-                        .entry(joker.key.clone())
+                        .entry(joker.key.to_string())
                         .or_insert(0) += 1;
                 }
             }

@@ -298,13 +298,13 @@ pub fn encode_global_feats(snapshot: &StateSnapshot) -> [f64; GLOBAL_DIM] {
 
     // obs_v3 (50..79): Active & upcoming Boss Blind identity + boss/disabled flags
     if let Some(ref ub_key) = snapshot.upcoming_boss_key
-        && let Some(ub_idx) = boss_key_index(ub_key.as_str())
+        && let Some(ub_idx) = boss_key_index(ub_key.as_ref())
     {
         g[50 + ub_idx] = 0.5;
     }
     if let Some(ref blind) = snapshot.blind {
         if let Some(ref ab_key) = blind.key
-            && let Some(ab_idx) = boss_key_index(ab_key.as_str())
+            && let Some(ab_idx) = boss_key_index(ab_key.as_ref())
         {
             g[50 + ab_idx] = 1.0;
         }
@@ -318,7 +318,7 @@ pub fn encode_global_feats(snapshot: &StateSnapshot) -> [f64; GLOBAL_DIM] {
 
     // obs_v3 (80..111): Owned permanent vouchers multi-hot
     for v_key in &snapshot.used_vouchers {
-        if let Some(v_idx) = voucher_key_index(v_key.as_str()) {
+        if let Some(v_idx) = voucher_key_index(v_key.as_ref()) {
             g[80 + v_idx] = 1.0;
         }
     }
@@ -327,7 +327,7 @@ pub fn encode_global_feats(snapshot: &StateSnapshot) -> [f64; GLOBAL_DIM] {
     let tag_denom = TAG_KEYS.len() as f64;
     for t_slot in 0..2 {
         if let Some(Some(t_key)) = snapshot.blind_tags.get(t_slot)
-            && let Some(t_idx) = tag_key_index(t_key.as_str())
+            && let Some(t_idx) = tag_key_index(t_key.as_ref())
         {
             g[112 + t_slot] = (t_idx + 1) as f64 / tag_denom;
         }
@@ -380,7 +380,7 @@ pub fn encode_global_feats(snapshot: &StateSnapshot) -> [f64; GLOBAL_DIM] {
     };
     g[172] = if held.iter().any(|t| {
         matches!(
-            t.as_str(),
+            t.as_ref(),
             "tag_investment" | "tag_economy" | "tag_handy" | "tag_garbage" | "tag_skip"
         )
     }) {
@@ -390,7 +390,7 @@ pub fn encode_global_feats(snapshot: &StateSnapshot) -> [f64; GLOBAL_DIM] {
     };
     g[173] = if held
         .iter()
-        .any(|t| matches!(t.as_str(), "tag_coupon" | "tag_d_six"))
+        .any(|t| matches!(t.as_ref(), "tag_coupon" | "tag_d_six"))
     {
         1.0
     } else {
@@ -398,7 +398,7 @@ pub fn encode_global_feats(snapshot: &StateSnapshot) -> [f64; GLOBAL_DIM] {
     };
     g[174] = if held.iter().any(|t| {
         matches!(
-            t.as_str(),
+            t.as_ref(),
             "tag_negative"
                 | "tag_polychrome"
                 | "tag_holo"
@@ -643,7 +643,7 @@ pub fn encode_hybrid_obs_and_mask(
         tok[17] = if joker.eternal { 1.0 } else { 0.0 };
         tok[18] = if joker.perishable { 1.0 } else { 0.0 };
         tok[19] = if joker.rental { 1.0 } else { 0.0 };
-        jids[ent_len] = item_key_id(joker.key.as_str());
+        jids[ent_len] = item_key_id(joker.key.as_ref());
         ent_len += 1;
     }
 
@@ -656,7 +656,7 @@ pub fn encode_hybrid_obs_and_mask(
         tok[5] = idx as f64 / 4.0;
         tok[6] = stable_hash_bucket(&cons.key);
         tok[11] = (cons.sell_cost as f64 / 10.0).min(1.0);
-        jids[ent_len] = item_key_id(cons.key.as_str());
+        jids[ent_len] = item_key_id(cons.key.as_ref());
         ent_len += 1;
     }
 
@@ -685,7 +685,7 @@ pub fn encode_hybrid_obs_and_mask(
         tok[17] = if item.set == "Joker" { 1.0 } else { 0.0 };
         tok[18] = if item.set == "Planet" { 1.0 } else { 0.0 };
         tok[19] = if item.set == "Tarot" { 1.0 } else { 0.0 };
-        jids[ent_len] = item_key_id(item.key.as_str());
+        jids[ent_len] = item_key_id(item.key.as_ref());
         ent_len += 1;
     }
 
@@ -699,7 +699,7 @@ pub fn encode_hybrid_obs_and_mask(
         tok[6] = stable_hash_bucket(&v.key);
         tok[11] = (v.cost as f64 / 15.0).min(1.0);
         tok[16] = 1.0;
-        jids[ent_len] = item_key_id(v.key.as_str());
+        jids[ent_len] = item_key_id(v.key.as_ref());
         ent_len += 1;
     }
 
@@ -713,7 +713,7 @@ pub fn encode_hybrid_obs_and_mask(
         tok[6] = stable_hash_bucket(&b.key);
         tok[11] = (b.cost as f64 / 15.0).min(1.0);
         tok[12] = 1.0;
-        jids[ent_len] = item_key_id(b.key.as_str());
+        jids[ent_len] = item_key_id(b.key.as_ref());
         ent_len += 1;
     }
 
@@ -739,12 +739,12 @@ pub fn encode_hybrid_obs_and_mask(
         }
         tok[17] = if item.set == "Joker" { 1.0 } else { 0.0 };
         tok[18] = if item.set == "Planet" { 1.0 } else { 0.0 };
-        tok[19] = if matches!(item.set.as_str(), "Tarot" | "Spectral") {
+        tok[19] = if matches!(item.set.as_ref(), "Tarot" | "Spectral") {
             1.0
         } else {
             0.0
         };
-        jids[ent_len] = item_key_id(item.key.as_str());
+        jids[ent_len] = item_key_id(item.key.as_ref());
         ent_len += 1;
     }
 

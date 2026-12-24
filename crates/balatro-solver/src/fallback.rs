@@ -80,17 +80,15 @@ pub fn solve_from_snapshot(snapshot: &StateSnapshot) -> Option<CombatSolution> {
             .unwrap_or(false)
             || blind.is_some_and(|b| b.eye_hands.iter().any(|h| h == name))
     };
-    let mouth_locked: Option<String> = blind.and_then(|b| {
-        b.mouth_hand.clone().or_else(|| {
+    let mouth_locked: Option<&str> = blind.and_then(|b| {
+        b.mouth_hand.as_deref().or_else(|| {
             snapshot
                 .round_played_hands
                 .iter()
                 .enumerate()
                 .find_map(|(idx, &played)| {
                     if played {
-                        crate::discard::HAND_NAMES
-                            .get(idx)
-                            .map(|n| (*n).to_string())
+                        crate::discard::HAND_NAMES.get(idx).copied()
                     } else {
                         None
                     }
@@ -113,7 +111,7 @@ pub fn solve_from_snapshot(snapshot: &StateSnapshot) -> Option<CombatSolution> {
             if is_eye && eye_forbidden(name) {
                 return None;
             }
-            if let Some(locked) = mouth_locked.as_deref()
+            if let Some(locked) = mouth_locked
                 && name != locked
             {
                 return None;

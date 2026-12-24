@@ -879,7 +879,7 @@ fn run_arena(
 
             last_consumables_len = snap.consumables.len();
             if let Some(ref b) = snap.blind {
-                last_blind_name = Some(b.name.clone());
+                last_blind_name = Some(b.name.to_string());
                 last_blind_is_boss = b.is_boss;
             }
             if !recorded_ante4_jokers && snap.ante == 4 && game.gs.phase == Phase::SelectingHand {

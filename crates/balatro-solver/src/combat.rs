@@ -547,15 +547,20 @@ pub(crate) fn evaluate_subset(
 pub(crate) use crate::order_opt::*;
 pub use crate::order_opt::{optimize_hand_order, optimize_hand_order_with_scratch};
 
-fn play_scoring_card_count_cards(game: &Game, cards: &[&Card]) -> usize {
+fn play_scoring_card_count_cards_with_flags(
+    game: &Game,
+    cards: &[&Card],
+    has_splash: bool,
+    eval_flags: jackdaw_core::hand_eval::EvalFlags,
+) -> usize {
     if cards.is_empty() {
         return 0;
     }
-    if game.has_joker_center(jackdaw_data::centers::J_SPLASH) {
+    if has_splash {
         return cards.len();
     }
     let eval_cards = game.eval_cards(cards.iter().copied());
-    let info = get_poker_hand_info(&eval_cards, game.eval_flags());
+    let info = get_poker_hand_info(&eval_cards, eval_flags);
     let mut count = info.scoring.len();
     for (i, card) in cards.iter().enumerate() {
         let already = info.scoring.as_slice().contains(&(i as u8));
@@ -566,11 +571,26 @@ fn play_scoring_card_count_cards(game: &Game, cards: &[&Card]) -> usize {
     count
 }
 
+#[allow(dead_code)]
 pub(crate) fn play_scoring_card_count(game: &Game, indices: &[usize]) -> usize {
+    let has_splash = game.has_joker_center(jackdaw_data::centers::J_SPLASH);
+    let eval_flags = game.eval_flags();
+    play_scoring_card_count_with_flags(game, indices, has_splash, eval_flags)
+}
+
+pub(crate) fn play_scoring_card_count_with_flags(
+    game: &Game,
+    indices: &[usize],
+    has_splash: bool,
+    eval_flags: jackdaw_core::hand_eval::EvalFlags,
+) -> usize {
     let hand = game.gs.areas.hand();
+    if has_splash {
+        return indices.iter().filter(|&&i| i < hand.len()).count();
+    }
     if indices.len() > 5 {
         let cards: Vec<&Card> = indices.iter().filter_map(|&i| hand.get(i)).collect();
-        return play_scoring_card_count_cards(game, &cards);
+        return play_scoring_card_count_cards_with_flags(game, &cards, has_splash, eval_flags);
     }
     let Some(first_idx) = indices.iter().copied().find(|&i| i < hand.len()) else {
         return 0;
@@ -584,7 +604,7 @@ pub(crate) fn play_scoring_card_count(game: &Game, indices: &[usize]) -> usize {
             len += 1;
         }
     }
-    play_scoring_card_count_cards(game, &cards_arr[..len])
+    play_scoring_card_count_cards_with_flags(game, &cards_arr[..len], has_splash, eval_flags)
 }
 
 #[inline]
@@ -671,8 +691,23 @@ pub(crate) fn play_subset_cmp(a: &PlaySubsetEntry, b: &PlaySubsetEntry) -> std::
         .then_with(|| a.mask.cmp(&b.mask))
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_play_subsets(game: &Game, scored: &[ScoredSub], out: &mut PlaySubsets) {
+    let mut entries = Vec::with_capacity(scored.len());
+    let mut required = Vec::new();
+    build_play_subsets_into(game, scored, out, &mut entries, &mut required, false);
+}
+
+pub(crate) fn build_play_subsets_into(
+    game: &Game,
+    scored: &[ScoredSub],
+    out: &mut PlaySubsets,
+    entries: &mut Vec<PlaySubsetEntry>,
+    required: &mut Vec<bool>,
+    already_sorted: bool,
+) {
     out.items.clear();
+    entries.clear();
     if game.gs.phase != Phase::SelectingHand
         || game.gs.areas.hand().is_empty()
         || game.gs.current_round.hands_left <= 0.0
@@ -711,7 +746,7 @@ pub(crate) fn build_play_subsets(game: &Game, scored: &[ScoredSub], out: &mut Pl
     let blind_chips = game.gs.blind.as_ref().map_or(0.0, |b| b.chips);
     let remaining_chips = blind_chips - chips;
     let remaining_denom = remaining_chips.max(1.0);
-    let mut entries: Vec<PlaySubsetEntry> = Vec::with_capacity(scored.len());
+    entries.reserve(scored.len());
     for (sub, raw_score, hand_type, scoring_count, _chips, _mult) in scored {
         let mask = subset_mask_u16(sub.as_slice());
         if mask == 0 {
@@ -759,7 +794,9 @@ pub(crate) fn build_play_subsets(game: &Game, scored: &[ScoredSub], out: &mut Pl
     if entries.is_empty() {
         return;
     }
-    entries.sort_by(play_subset_cmp);
+    if !already_sorted {
+        entries.sort_by(play_subset_cmp);
+    }
     if hand_len <= 8 || entries.len() <= SUBSET_MAX {
         out.items.extend(entries.iter().map(|e| PlaySubset {
             mask: e.mask,
@@ -770,7 +807,8 @@ pub(crate) fn build_play_subsets(game: &Game, scored: &[ScoredSub], out: &mut Pl
 
     // N > 8: keep the top 256 by sort order, while guaranteeing the best subset for
     // each possible hand type and the lowest-scoring 1-card subset are included.
-    let mut required = vec![false; entries.len()];
+    required.clear();
+    required.resize(entries.len(), false);
     let mut seen_type = [false; 12];
     for (i, e) in entries.iter().enumerate() {
         let t = usize::from(e.ht_id).min(11);
@@ -1036,7 +1074,16 @@ pub fn solve_combat_with_scratch(
     check_joker_swaps: bool,
     buf: &mut SolverScratch,
 ) -> Option<CombatSolution> {
-    solve_combat_internal(game, check_joker_swaps, false, false, buf, None, None)
+    solve_combat_internal(
+        game,
+        check_joker_swaps,
+        false,
+        false,
+        false,
+        buf,
+        None,
+        None,
+    )
 }
 
 /// Combat solver that also fills K_PLAY pure-physics play candidates.
@@ -1049,6 +1096,7 @@ pub fn solve_combat_with_candidates(
     let solution = solve_combat_internal(
         game,
         check_joker_swaps,
+        false,
         false,
         false,
         buf,
@@ -1083,6 +1131,7 @@ pub fn solve_combat_with_subsets_and_candidates_opt(
         check_joker_swaps,
         optimize_order,
         false,
+        false,
         buf,
         Some(&mut candidates),
         Some(subsets_out),
@@ -1104,6 +1153,7 @@ pub fn solve_combat_with_subsets_opt(
         check_joker_swaps,
         optimize_order,
         false,
+        true,
         buf,
         None,
         Some(subsets_out),
@@ -1118,14 +1168,16 @@ pub fn solve_combat_probe_play(
     optimize_order: bool,
     buf: &mut SolverScratch,
 ) -> Option<CombatSolution> {
-    solve_combat_internal(game, false, optimize_order, true, buf, None, None)
+    solve_combat_internal(game, false, optimize_order, true, true, buf, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_combat_internal(
     game: &Game,
     check_joker_swaps: bool,
     optimize_order: bool,
     fast_probe: bool,
+    skip_top_hands: bool,
     buf: &mut SolverScratch,
     mut candidates_out: Option<&mut CombatCandidates>,
     mut subsets_out: Option<&mut PlaySubsets>,
@@ -1180,6 +1232,8 @@ fn solve_combat_internal(
 
     buf.scored.clear();
     {
+        let has_splash = game.has_joker_center(jackdaw_data::centers::J_SPLASH);
+        let eval_flags = game.eval_flags();
         let scratch = buf.scratch.get_or_insert_with(|| game.clone());
         for &sub in &buf.subsets {
             if let Some((score, hand_type, chips, mult)) =
@@ -1188,7 +1242,7 @@ fn solve_combat_internal(
                 let scoring_count = if fast_probe {
                     0
                 } else {
-                    play_scoring_card_count(game, sub.as_slice())
+                    play_scoring_card_count_with_flags(game, sub.as_slice(), has_splash, eval_flags)
                 };
                 buf.scored
                     .push((sub, score, hand_type, scoring_count as u8, chips, mult));
@@ -1202,7 +1256,14 @@ fn solve_combat_internal(
 
     // Capture the sorted pure-physics PlayHand subset list before any preference reorder.
     if !optimize_order && let Some(subsets) = subsets_out.as_deref_mut() {
-        build_play_subsets(game, &buf.scored, subsets);
+        build_play_subsets_into(
+            game,
+            &buf.scored,
+            subsets,
+            &mut buf.subset_entries,
+            &mut buf.subset_required,
+            false,
+        );
     }
 
     // Prefer higher score, and for ties prefer fewer cards (or higher hand order) for cleanliness.
@@ -1431,7 +1492,7 @@ fn solve_combat_internal(
         );
     }
 
-    let top_hands = if fast_probe {
+    let top_hands = if fast_probe || skip_top_hands {
         Vec::new()
     } else {
         buf.scored

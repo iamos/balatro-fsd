@@ -204,14 +204,14 @@ pub(crate) fn plasma_balanced_score(chips: f64, mult: f64) -> f64 {
     }
 }
 
-pub(crate) fn hand_score_proxy(
+pub(crate) fn hand_score_proxy_with_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
     chips: f64,
     mult: f64,
     card_loss: f64,
+    avg: f64,
 ) -> f64 {
-    let avg = average_card_chips(snapshot);
     let card_chips = 5.0 * avg * (1.0 - card_loss.clamp(0.0, 1.0));
     let total_chips = (chips + card_chips + jokers.chips).max(0.0);
     let total_mult = (mult + jokers.mult).max(0.0);
@@ -228,23 +228,45 @@ pub(crate) fn hand_score_proxy(
     }
 }
 
-pub(crate) fn best_unrestricted_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_unrestricted_score_with_hand(snapshot, jokers, None)
+#[allow(dead_code)]
+pub(crate) fn hand_score_proxy(
+    snapshot: &StateSnapshot,
+    jokers: &JokerAggregate,
+    chips: f64,
+    mult: f64,
+    card_loss: f64,
+) -> f64 {
+    hand_score_proxy_with_avg(
+        snapshot,
+        jokers,
+        chips,
+        mult,
+        card_loss,
+        average_card_chips(snapshot),
+    )
 }
 
-fn best_unrestricted_score_with_hand(
+#[allow(dead_code)]
+pub(crate) fn best_unrestricted_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
+    best_unrestricted_score_with_hand_avg(snapshot, jokers, None, average_card_chips(snapshot))
+}
+
+fn best_unrestricted_score_with_hand_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
     hand_idx: Option<usize>,
+    avg: f64,
 ) -> f64 {
     if let Some(h) = hand_idx {
         let (chips, mult, _level) = hand_stats(snapshot, h);
-        return hand_score_proxy(snapshot, jokers, chips, mult, 0.0);
+        return hand_score_proxy_with_avg(snapshot, jokers, chips, mult, 0.0, avg);
     }
     let mut best = 0.0f64;
     for h in 0..12 {
         let (chips, mult, _level) = hand_stats(snapshot, h);
-        best = best.max(hand_score_proxy(snapshot, jokers, chips, mult, 0.0));
+        best = best.max(hand_score_proxy_with_avg(
+            snapshot, jokers, chips, mult, 0.0, avg,
+        ));
     }
     best
 }
@@ -255,19 +277,39 @@ fn actual_hand_index(snapshot: &StateSnapshot) -> Option<usize> {
     if snapshot.hand.is_empty() {
         return None;
     }
-    let forced: Vec<usize> = snapshot
-        .hand
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.forced_selection.then_some(i))
-        .collect();
-    let pool: Vec<usize> = (0..snapshot.hand.len()).collect();
-    let subsets = crate::combat::candidate_subsets(&pool, &forced, 5);
+    let mut forced = Vec::new();
+    for (i, c) in snapshot.hand.iter().enumerate() {
+        if c.forced_selection {
+            forced.push(i);
+        }
+    }
+    let mut pool = [0usize; 16];
+    let pool_vec: Vec<usize>;
+    let pool_slice: &[usize] = if snapshot.hand.len() <= 16 {
+        for (i, slot) in pool[..snapshot.hand.len()].iter_mut().enumerate() {
+            *slot = i;
+        }
+        &pool[..snapshot.hand.len()]
+    } else {
+        pool_vec = (0..snapshot.hand.len()).collect();
+        &pool_vec
+    };
+    let mut optional = Vec::new();
+    let mut subsets = Vec::new();
+    crate::combat::candidate_subsets_into(pool_slice, &forced, 5, &mut optional, &mut subsets);
     let mut best: Option<(f64, usize)> = None;
+    let first_card = &snapshot.hand[0];
+    let mut cards_arr = [first_card; 5];
     for sub in subsets {
-        let cards: Vec<&balatro_core::CardView> =
-            sub.as_slice().iter().map(|&i| &snapshot.hand[i]).collect();
-        let (_vanilla_score, name) = crate::fallback::eval_snapshot_subset(&cards);
+        let sl = sub.as_slice();
+        if sl.len() > 5 {
+            continue;
+        }
+        for (k, &i) in sl.iter().enumerate() {
+            cards_arr[k] = &snapshot.hand[i];
+        }
+        let cards = &cards_arr[..sl.len()];
+        let (_vanilla_score, name) = crate::fallback::eval_snapshot_subset(cards);
         let Some(idx) = HAND_NAMES.iter().position(|n| *n == name) else {
             continue;
         };
@@ -328,77 +370,109 @@ pub(crate) fn played_card_loss_fraction(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn best_score_with_card_debuff(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
     debuff: CardDebuff,
 ) -> f64 {
+    best_score_with_card_debuff_avg(snapshot, jokers, debuff, average_card_chips(snapshot))
+}
+
+fn best_score_with_card_debuff_avg(
+    snapshot: &StateSnapshot,
+    jokers: &JokerAggregate,
+    debuff: CardDebuff,
+    avg: f64,
+) -> f64 {
     let mut best = 0.0f64;
     for h in 0..12 {
         let (chips, mult, _level) = hand_stats(snapshot, h);
         let loss = played_card_loss_fraction(snapshot, h, debuff);
-        best = best.max(hand_score_proxy(snapshot, jokers, chips, mult, loss));
+        best = best.max(hand_score_proxy_with_avg(
+            snapshot, jokers, chips, mult, loss, avg,
+        ));
     }
     best
 }
 
+#[allow(dead_code)]
 pub(crate) fn best_flint_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_flint_score_with_hand(snapshot, jokers, None)
+    best_flint_score_with_hand_avg(snapshot, jokers, None, average_card_chips(snapshot))
 }
 
-fn best_flint_score_with_hand(
+fn best_flint_score_with_hand_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
     hand_idx: Option<usize>,
+    avg: f64,
 ) -> f64 {
-    let mut best = 0.0f64;
-    let hands: Vec<usize> = match hand_idx {
-        Some(h) => vec![h],
-        None => (0..12).collect(),
+    let (start, end) = match hand_idx {
+        Some(h) => (h, h + 1),
+        None => (0, 12),
     };
-    for h in hands {
+    let mut best = 0.0f64;
+    for h in start..end {
         let (chips, mult, _level) = hand_stats(snapshot, h);
         // Engine order (`scoring.rs` evaluate_play -> `blind_modify_hand`): The Flint halves
         // the base hand chips/mult first; played-card chips, held/joker effects and editions
         // are applied afterwards, with Plasma balancing at the final scoring step.
         let flint_chips = (chips * 0.5 + 0.5).floor().max(0.0);
         let flint_mult = (mult * 0.5 + 0.5).floor().max(1.0);
-        best = best.max(hand_score_proxy(
+        best = best.max(hand_score_proxy_with_avg(
             snapshot,
             jokers,
             flint_chips,
             flint_mult,
             0.0,
+            avg,
         ));
     }
     best
 }
 
+#[allow(dead_code)]
 pub(crate) fn best_arm_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
+    best_arm_score_avg(snapshot, jokers, average_card_chips(snapshot))
+}
+
+fn best_arm_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f64) -> f64 {
     let mut best = 0.0f64;
     for h in 0..12 {
         let (chips, mult, level) = hand_stats(snapshot, h);
         let (prev_chips, prev_mult) = hand_prev_level_stats(h, level, chips, mult);
-        best = best.max(hand_score_proxy(
-            snapshot, jokers, prev_chips, prev_mult, 0.0,
+        best = best.max(hand_score_proxy_with_avg(
+            snapshot, jokers, prev_chips, prev_mult, 0.0, avg,
         ));
     }
     best
 }
 
+#[allow(dead_code)]
 pub(crate) fn best_eye_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
+    best_eye_score_avg(snapshot, jokers, average_card_chips(snapshot))
+}
+
+fn best_eye_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f64) -> f64 {
     let mut best = 0.0f64;
     for h in 0..12 {
         if snapshot.round_played_hands.get(h).copied().unwrap_or(false) {
             continue;
         }
         let (chips, mult, _level) = hand_stats(snapshot, h);
-        best = best.max(hand_score_proxy(snapshot, jokers, chips, mult, 0.0));
+        best = best.max(hand_score_proxy_with_avg(
+            snapshot, jokers, chips, mult, 0.0, avg,
+        ));
     }
     best
 }
 
+#[allow(dead_code)]
 pub(crate) fn best_mouth_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
+    best_mouth_score_avg(snapshot, jokers, average_card_chips(snapshot))
+}
+
+fn best_mouth_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f64) -> f64 {
     let locked_from_blind = snapshot
         .blind
         .as_ref()
@@ -416,22 +490,26 @@ pub(crate) fn best_mouth_score(snapshot: &StateSnapshot, jokers: &JokerAggregate
             continue;
         }
         let (chips, mult, _level) = hand_stats(snapshot, h);
-        best = best.max(hand_score_proxy(snapshot, jokers, chips, mult, 0.0));
+        best = best.max(hand_score_proxy_with_avg(
+            snapshot, jokers, chips, mult, 0.0, avg,
+        ));
     }
     best
 }
 
+#[allow(dead_code)]
 pub(crate) fn best_crimson_heart_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_crimson_heart_score_with_hand(snapshot, jokers, None)
+    best_crimson_heart_score_with_hand_avg(snapshot, jokers, None, average_card_chips(snapshot))
 }
 
-fn best_crimson_heart_score_with_hand(
+fn best_crimson_heart_score_with_hand_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
     hand_idx: Option<usize>,
+    avg: f64,
 ) -> f64 {
     if jokers.count == 0 {
-        return best_unrestricted_score_with_hand(snapshot, jokers, hand_idx);
+        return best_unrestricted_score_with_hand_avg(snapshot, jokers, hand_idx, avg);
     }
     let keep = (jokers.count - 1) as f64 / jokers.count as f64;
     let reduced = JokerAggregate {
@@ -444,27 +522,39 @@ fn best_crimson_heart_score_with_hand(
         },
         count: jokers.count,
     };
-    best_unrestricted_score_with_hand(snapshot, &reduced, hand_idx)
+    best_unrestricted_score_with_hand_avg(snapshot, &reduced, hand_idx, avg)
 }
 
+#[allow(dead_code)]
 pub(crate) fn boss_restricted_score(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
     key: &str,
 ) -> f64 {
+    boss_restricted_score_avg(snapshot, jokers, key, average_card_chips(snapshot))
+}
+
+fn boss_restricted_score_avg(
+    snapshot: &StateSnapshot,
+    jokers: &JokerAggregate,
+    key: &str,
+    avg: f64,
+) -> f64 {
     match key {
-        "bl_flint" => best_flint_score(snapshot, jokers),
-        "bl_arm" => best_arm_score(snapshot, jokers),
-        "bl_eye" => best_eye_score(snapshot, jokers),
-        "bl_mouth" => best_mouth_score(snapshot, jokers),
-        "bl_club" => best_score_with_card_debuff(snapshot, jokers, CardDebuff::Suit(2)),
-        "bl_goad" => best_score_with_card_debuff(snapshot, jokers, CardDebuff::Suit(3)),
-        "bl_window" => best_score_with_card_debuff(snapshot, jokers, CardDebuff::Suit(1)),
-        "bl_head" => best_score_with_card_debuff(snapshot, jokers, CardDebuff::Suit(0)),
-        "bl_plant" => best_score_with_card_debuff(snapshot, jokers, CardDebuff::Face),
-        "bl_final_leaf" => best_score_with_card_debuff(snapshot, jokers, CardDebuff::AllCards),
-        "bl_final_heart" => best_crimson_heart_score(snapshot, jokers),
-        _ => best_unrestricted_score(snapshot, jokers),
+        "bl_flint" => best_flint_score_with_hand_avg(snapshot, jokers, None, avg),
+        "bl_arm" => best_arm_score_avg(snapshot, jokers, avg),
+        "bl_eye" => best_eye_score_avg(snapshot, jokers, avg),
+        "bl_mouth" => best_mouth_score_avg(snapshot, jokers, avg),
+        "bl_club" => best_score_with_card_debuff_avg(snapshot, jokers, CardDebuff::Suit(2), avg),
+        "bl_goad" => best_score_with_card_debuff_avg(snapshot, jokers, CardDebuff::Suit(3), avg),
+        "bl_window" => best_score_with_card_debuff_avg(snapshot, jokers, CardDebuff::Suit(1), avg),
+        "bl_head" => best_score_with_card_debuff_avg(snapshot, jokers, CardDebuff::Suit(0), avg),
+        "bl_plant" => best_score_with_card_debuff_avg(snapshot, jokers, CardDebuff::Face, avg),
+        "bl_final_leaf" => {
+            best_score_with_card_debuff_avg(snapshot, jokers, CardDebuff::AllCards, avg)
+        }
+        "bl_final_heart" => best_crimson_heart_score_with_hand_avg(snapshot, jokers, None, avg),
+        _ => best_unrestricted_score_with_hand_avg(snapshot, jokers, None, avg),
     }
 }
 
@@ -512,22 +602,23 @@ pub fn estimate_boss_impact(snapshot: &StateSnapshot) -> BossImpactHint {
     } else {
         None
     };
-    let unrestricted = best_unrestricted_score_with_hand(snapshot, &jokers, hand_idx);
+    let avg = average_card_chips(snapshot);
+    let unrestricted = best_unrestricted_score_with_hand_avg(snapshot, &jokers, hand_idx, avg);
     let under_boss = if disabled {
-        best_unrestricted_score_with_hand(snapshot, &boss_jokers, hand_idx)
+        best_unrestricted_score_with_hand_avg(snapshot, &boss_jokers, hand_idx, avg)
     } else if key == "bl_flint" {
-        best_flint_score_with_hand(snapshot, &boss_jokers, hand_idx)
+        best_flint_score_with_hand_avg(snapshot, &boss_jokers, hand_idx, avg)
     } else if key == "bl_final_heart" {
         if active && snapshot.jokers.iter().any(|j| j.debuffed) {
             // Active Crimson Heart at decision time: one joker is already visibly debuffed.
             // Score the current known state once; do not apply the random 1/n expectation twice.
-            best_unrestricted_score_with_hand(snapshot, &boss_jokers, hand_idx)
+            best_unrestricted_score_with_hand_avg(snapshot, &boss_jokers, hand_idx, avg)
         } else {
             // Upcoming/first-hand expectation: exactly one random joker will be debuffed.
-            best_crimson_heart_score_with_hand(snapshot, &boss_jokers, hand_idx)
+            best_crimson_heart_score_with_hand_avg(snapshot, &boss_jokers, hand_idx, avg)
         }
     } else {
-        boss_restricted_score(snapshot, &boss_jokers, key)
+        boss_restricted_score_avg(snapshot, &boss_jokers, key, avg)
     };
     let score_ratio = if disabled || unrestricted <= 0.0 {
         1.0

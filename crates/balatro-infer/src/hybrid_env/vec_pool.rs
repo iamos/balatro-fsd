@@ -101,7 +101,7 @@ pub(super) enum WorkerCommand {
     Shutdown,
 }
 
-#[repr(align(64))]
+#[repr(align(128))]
 pub(super) struct CachePaddedAtomicUsize(AtomicUsize);
 
 /// Fixed-size env storage supporting disjoint concurrent mutable access across workers.
@@ -170,6 +170,7 @@ pub struct HybridVecEnvCore {
     pub(super) token_version: TokenVersion,
     pub(super) back: CenterId,
     pub(super) disc_buf: Vec<DiscardSubset>,
+    pub(super) disc_scratch: crate::discard_subsets::DiscardScratch,
 }
 
 impl HybridVecEnvCore {
@@ -303,6 +304,7 @@ impl HybridVecEnvCore {
             token_version,
             back,
             disc_buf: Vec::new(),
+            disc_scratch: crate::discard_subsets::DiscardScratch::default(),
         })
     }
 
@@ -324,7 +326,12 @@ impl HybridVecEnvCore {
                 *guard = cmd;
             }
             self.shared.cmd_cv.notify_all();
-            let local_res = steal_loop(&self.shared, cmd, &mut self.disc_buf);
+            let local_res = steal_loop(
+                &self.shared,
+                cmd,
+                &mut self.disc_buf,
+                &mut self.disc_scratch,
+            );
             wait_pool_barrier(&self.shared, n_bg)?;
             local_res
         } else {
@@ -335,6 +342,7 @@ impl HybridVecEnvCore {
                 self.num_macro_actions,
                 cmd,
                 &mut self.disc_buf,
+                &mut self.disc_scratch,
             )
         }
     }
@@ -1043,6 +1051,47 @@ pub(crate) fn write_candidates_row(
 }
 
 /// Write one env's play/discard subset slots into fixed-size row slices.
+/// Uses `prev_pc` / `prev_dc` (initialized to `SUBSET_MAX` on first use or buffer change)
+/// so reused buffers skip zeroing slots that are already zero.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_subsets_row_tail(
+    play_items: &[PlaySubset],
+    disc_items: &[DiscardSubset],
+    play_masks: &mut [u16],
+    play_feats: &mut [f32],
+    play_count: &mut i32,
+    disc_masks: &mut [u16],
+    disc_feats: &mut [f32],
+    disc_count: &mut i32,
+    prev_pc: usize,
+    prev_dc: usize,
+) -> (usize, usize) {
+    let pc = play_items.len().min(SUBSET_MAX);
+    for (k, item) in play_items.iter().take(pc).enumerate() {
+        play_masks[k] = item.mask;
+        play_feats[k * SUBSET_FEAT_DIM..(k + 1) * SUBSET_FEAT_DIM].copy_from_slice(&item.feats);
+    }
+    if pc < prev_pc {
+        let end_m = prev_pc.min(SUBSET_MAX);
+        play_masks[pc..end_m].fill(0);
+        play_feats[pc * SUBSET_FEAT_DIM..end_m * SUBSET_FEAT_DIM].fill(0.0);
+    }
+    *play_count = pc as i32;
+    let dc = disc_items.len().min(SUBSET_MAX);
+    for (k, item) in disc_items.iter().take(dc).enumerate() {
+        disc_masks[k] = item.mask;
+        disc_feats[k * SUBSET_FEAT_DIM..(k + 1) * SUBSET_FEAT_DIM].copy_from_slice(&item.feats);
+    }
+    if dc < prev_dc {
+        let end_m = prev_dc.min(SUBSET_MAX);
+        disc_masks[dc..end_m].fill(0);
+        disc_feats[dc * SUBSET_FEAT_DIM..end_m * SUBSET_FEAT_DIM].fill(0.0);
+    }
+    *disc_count = dc as i32;
+    (pc, dc)
+}
+
+/// Write one env's play/discard subset slots into fixed-size row slices (full tail zeroing).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_subsets_row(
     play_items: &[PlaySubset],
@@ -1054,22 +1103,10 @@ pub(crate) fn write_subsets_row(
     disc_feats: &mut [f32],
     disc_count: &mut i32,
 ) {
-    play_masks.fill(0);
-    play_feats.fill(0.0);
-    disc_masks.fill(0);
-    disc_feats.fill(0.0);
-    let pc = play_items.len().min(SUBSET_MAX);
-    for (k, item) in play_items.iter().take(pc).enumerate() {
-        play_masks[k] = item.mask;
-        play_feats[k * SUBSET_FEAT_DIM..(k + 1) * SUBSET_FEAT_DIM].copy_from_slice(&item.feats);
-    }
-    *play_count = pc as i32;
-    let dc = disc_items.len().min(SUBSET_MAX);
-    for (k, item) in disc_items.iter().take(dc).enumerate() {
-        disc_masks[k] = item.mask;
-        disc_feats[k * SUBSET_FEAT_DIM..(k + 1) * SUBSET_FEAT_DIM].copy_from_slice(&item.feats);
-    }
-    *disc_count = dc as i32;
+    let _ = write_subsets_row_tail(
+        play_items, disc_items, play_masks, play_feats, play_count, disc_masks, disc_feats,
+        disc_count, SUBSET_MAX, SUBSET_MAX,
+    );
 }
 
 #[inline]
@@ -1152,6 +1189,7 @@ fn execute_range(
     num_macro_actions: usize,
     cmd: WorkerCommand,
     disc_buf: &mut Vec<DiscardSubset>,
+    disc_scratch: &mut crate::discard_subsets::DiscardScratch,
 ) -> Result<(), String> {
     let end = end.min(arena.len());
     // SAFETY: Caller guarantees exclusive claim to indices `start..end` in the current epoch,
@@ -1244,7 +1282,7 @@ fn execute_range(
             } => {
                 for i in start..end {
                     let env = arena.env_ref(i);
-                    env.discard_subsets_into(disc_buf);
+                    env.discard_subsets_into_scratch(disc_scratch, disc_buf);
                     write_subsets_row(
                         env.play_subsets(),
                         disc_buf,
@@ -1387,15 +1425,17 @@ fn execute_range(
                 ..
             } => {
                 let compute_obs_v4 = obs_ptr != 0 && mask_ptr != 0;
+                let compute_privileged = privileged.enabled();
                 for i in start..end {
                     let env = arena.env_mut(i);
-                    let out = env.step_pointer_with_obs(
+                    let out = env.step_pointer_with_obs_and_priv(
                         *(action_types_ptr as *const u8).add(i) as usize,
                         *(entity_slots_ptr as *const u8).add(i) as usize,
                         *(card_masks_ptr as *const u32).add(i),
                         *(target_masks_ptr as *const u32).add(i),
                         true,
                         compute_obs_v4,
+                        compute_privileged,
                     )?;
                     *(outcomes_ptr as *mut StepOutcome).add(i) = out;
                     if compute_obs_v4 {
@@ -1411,8 +1451,14 @@ fn execute_range(
                     }
                     write_token_row(env, token, i);
                     write_priv_row(env, privileged, i);
-                    env.discard_subsets_into(disc_buf);
-                    write_subsets_row(
+                    env.discard_subsets_into_scratch(disc_scratch, disc_buf);
+                    let (prev_pc, prev_dc) =
+                        if env.prev_subset_ptrs == (play_masks_ptr, disc_masks_ptr) {
+                            (env.prev_play_count, env.prev_disc_count)
+                        } else {
+                            (SUBSET_MAX, SUBSET_MAX)
+                        };
+                    let (new_pc, new_dc) = write_subsets_row_tail(
                         env.play_subsets(),
                         disc_buf,
                         std::slice::from_raw_parts_mut(
@@ -1433,7 +1479,12 @@ fn execute_range(
                             SUBSET_FEAT_ROW,
                         ),
                         &mut *(disc_count_ptr as *mut i32).add(i),
+                        prev_pc,
+                        prev_dc,
                     );
+                    env.prev_subset_ptrs = (play_masks_ptr, disc_masks_ptr);
+                    env.prev_play_count = new_pc;
+                    env.prev_disc_count = new_dc;
                     write_pointer_mask_row(
                         env,
                         i,
@@ -1458,6 +1509,7 @@ fn steal_loop(
     shared: &PoolShared,
     cmd: WorkerCommand,
     disc_buf: &mut Vec<DiscardSubset>,
+    disc_scratch: &mut crate::discard_subsets::DiscardScratch,
 ) -> Result<(), String> {
     let n = shared.n_envs;
     let chunk = shared.steal_chunk;
@@ -1474,6 +1526,7 @@ fn steal_loop(
             shared.num_macro_actions,
             cmd,
             disc_buf,
+            disc_scratch,
         )?;
     }
     Ok(())
@@ -1482,6 +1535,7 @@ fn steal_loop(
 fn worker_loop(shared: Arc<PoolShared>) {
     let mut last_epoch = 0u64;
     let mut disc_buf: Vec<DiscardSubset> = Vec::new();
+    let mut disc_scratch = crate::discard_subsets::DiscardScratch::default();
 
     loop {
         let cmd = {
@@ -1510,7 +1564,7 @@ fn worker_loop(shared: Arc<PoolShared>) {
             }
         };
 
-        let res = steal_loop(&shared, cmd, &mut disc_buf);
+        let res = steal_loop(&shared, cmd, &mut disc_buf, &mut disc_scratch);
         if let Err(err) = res {
             let mut err_guard = shared.done_err.lock().unwrap();
             if err_guard.is_none() {

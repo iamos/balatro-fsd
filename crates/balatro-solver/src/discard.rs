@@ -264,10 +264,13 @@ pub(crate) fn rank_category_distribution(
                     continue;
                 }
                 let max_x = rem.min(draws - used);
+                let mut draw_weights = [0.0f64; 6];
+                for (x, dw) in draw_weights.iter_mut().enumerate().take(max_x + 1) {
+                    *dw = comb(rem, x);
+                }
                 for &(key, weight) in &layers[used] {
                     let (c1, c2, c3, c4, c5) = unpack_histogram(key);
-                    for x in 0..=max_x {
-                        let draw_weight = comb(rem, x);
+                    for (x, &draw_weight) in draw_weights.iter().enumerate().take(max_x + 1) {
                         if draw_weight <= 0.0 {
                             continue;
                         }
