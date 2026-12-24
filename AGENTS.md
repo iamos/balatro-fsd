@@ -68,3 +68,22 @@ PYTHONPATH=src "$TORCH_PY" -m unittest discover -s tests/unit -p "test_*.py" -v
 PYTHONPATH=src "$TORCH_PY" scripts/verify_r1_r2_audit.py
 PYTHONPATH=src "$TORCH_PY" scripts/verify_solver_signoff.py
 ```
+
+## 7. Performance Optimization & Audit Standard (Mandatory)
+Every performance analysis, profiling, or optimization task MUST execute these 7 steps in order and report command-backed evidence. No estimates, skipped gates, or unverified changes.
+
+1. **Hardware & Toolchain Measurement**: Measure directly via commands (`sysctl`, `uname`, `rustc --version`, `cargo --version`, `TORCH_PY` torch build, `llvm-profdata`, etc.): CPU P/E core topology, L1/L2/SLC cache, cache line size (e.g. 128B), GPU, RAM, OS version. Never assume.
+2. **Latest Library & Changelog Gap Analysis**: Compare installed core stack (PyTorch, Rust/Cargo, PyO3, NumPy, mimalloc, key crates) against latest stable releases; review official changelogs for new native kernels, compiler optimizations, regressions, and breaking changes that affect current bottlenecks.
+3. **Code + Training Log Correlation**: Read-only parse `artifacts/*_steering_report.txt` and latest `artifacts/entity_token_*.log`; correlate `s/cyc`, `collect_s`, `pre_ev`, `staleness_kl`, `sub_ent`, `shM`, rollout `gold_8`/`white_1` Ante, and death zones (`D1-3`/`D4-5`/`D6-7`/`A7->W`) with code hot paths before ranking priorities.
+4. **Mechanical Static Analysis First**: Before manual code reading, run:
+   ```bash
+   uvx vulture src scripts tests --min-confidence 80
+   uvx ruff check --select F,B,PERF,SIM,PIE src scripts tests
+   CARGO_BUILD_JOBS=8 cargo clippy --workspace --all-targets -j 8 -- -W dead_code -W unreachable_code -W unused_imports -W clippy::perf -W clippy::redundant_clone
+   ```
+   Classify real bugs/dead code/perf anti-patterns separately from false positives. All Python static analysis MUST use `uvx` isolated only; never install into system/global/project `.venv`.
+5. **Latest Official Docs & Benchmark Verification**: Cross-check every proposed optimization against current Apple Silicon / PyTorch MPS / CUDA / Rust official docs, issues, and benchmarks. Pre-block hardware traps: MPSGraph shape leaks, bf16 softmax NaN, 128B cache lines, Speed Bias, non-device-neutral paths, fp32 violations (`softmax`/KL/HL-Gauss MUST stay fp32).
+6. **Pre/Post Bitwise (0-ULP) Verification Gate**:
+   - **Rust changes**: 256 envs × 128 steps, 20 output buffers SHA-256 exact match (`hash_mismatches=[]`, `steering_exact=True`) + `verify_solver_signoff.py` (`STATIC_GATE=PASS`, `max_abs_diff=0.0`) + `cargo test --workspace` + `otool -L` clean (no dynamic `libpython3.*`/`Python.framework`) + clippy `-D warnings`.
+   - **Python/model changes**: pre/post path-equivalence unit tests (exact transforms 0-ULP; algebraic fusion `allclose <= 1e-6`; non-equivalent, bf16, or RL-math changes require separate quality A/B) + 5-cycle MPS/CUDA A/B (`NaN/Inf/Error = 0`, flat RSS, normal `pre_ev`/`staleness_kl`/`sub_ent`).
+7. **Live Training Non-Interference**: While any training process is alive, ONLY a separate git worktree + `CARGO_BUILD_JOBS=8` + CPU-only validation is allowed. Main merge, `_native.abi3.so` replacement, and GPU/MPS benchmarks MUST wait until the training segment ends. Never `git push`.
