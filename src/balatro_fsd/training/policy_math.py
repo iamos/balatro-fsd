@@ -255,11 +255,11 @@ def sample_pointer_policy(
     action_type_mask: torch.Tensor,
     entity_mask: torch.Tensor,
     pad_mask: torch.Tensor,
-    card_active: torch.Tensor | None,
-    card_min: torch.Tensor | None,
-    card_max: torch.Tensor | None,
-    card_allowed: torch.Tensor | None,
-    card_forced: torch.Tensor | None,
+    card_active: torch.Tensor | np.ndarray | None,
+    card_min: torch.Tensor | np.ndarray | None,
+    card_max: torch.Tensor | np.ndarray | None,
+    card_allowed: torch.Tensor | np.ndarray | None,
+    card_forced: torch.Tensor | np.ndarray | None,
     action_mode: str = "sample",
     generator: torch.Generator | None = None,
     device_generator: torch.Generator | None = None,
@@ -284,12 +284,15 @@ def sample_pointer_policy(
         if need_entropy:
             at_mask = action_type_mask.to(device=device, dtype=torch.bool)
             logp_type, probs_type = masked_distribution(type_logits, at_mask)
+            assert probs_type is not None
             type_entropy = -(probs_type * logp_type).sum(dim=-1)
         else:
             type_entropy = type_logits.new_zeros(type_logits.shape[0])
     else:
         at_mask = action_type_mask.to(device=device, dtype=torch.bool)
-        logp_type, probs_type = masked_distribution(type_logits, at_mask)
+        logp_type, probs_type = masked_distribution(
+            type_logits, at_mask, need_probs=need_entropy
+        )
         action_types = _sample_categorical_from_log_probs(
             logp_type,
             at_mask,
@@ -298,24 +301,27 @@ def sample_pointer_policy(
             device_generator=device_generator,
         ).to(device=device, dtype=torch.long)
         type_logp = logp_type.gather(1, action_types.unsqueeze(1)).squeeze(1)
-        type_entropy = (
-            -(probs_type * logp_type).sum(dim=-1)
-            if need_entropy
-            else type_logits.new_zeros(type_logits.shape[0])
-        )
+        if need_entropy:
+            assert probs_type is not None
+            type_entropy = -(probs_type * logp_type).sum(dim=-1)
+        else:
+            type_entropy = type_logits.new_zeros(type_logits.shape[0])
 
     bsz = type_logits.shape[0]
     row_idx = torch.arange(bsz, device=device)
     em = entity_mask.to(device=device, dtype=torch.bool)
     actions_cpu_cached: torch.Tensor | None = None
-    use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
-    for t in POINTER_ENTITY_ACTION_TYPES:
-        use_entity = use_entity | (action_types == t)
+    act_np_cached: np.ndarray | None = None
 
     if "pointer_entity_logits" in out:
+        use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
+        for t in POINTER_ENTITY_ACTION_TYPES:
+            use_entity = use_entity | (action_types == t)
         ent_logits_all = out["pointer_entity_logits"].float()[row_idx, action_types]
         ent_mask_sel = em[row_idx, action_types]
-        ent_logp_dist, ent_probs = masked_distribution(ent_logits_all, ent_mask_sel)
+        ent_logp_dist, ent_probs = masked_distribution(
+            ent_logits_all, ent_mask_sel, need_probs=need_entropy
+        )
         sampled_slots = _sample_categorical_from_log_probs(
             ent_logp_dist,
             ent_mask_sel,
@@ -328,23 +334,21 @@ def sample_pointer_policy(
         )
         entity_logp = ent_logp_dist.gather(1, sampled_slots.unsqueeze(1)).squeeze(1)
         entity_logp = entity_logp * use_entity.float()
-        entity_entropy = (
-            -(ent_probs * ent_logp_dist).sum(dim=-1) * use_entity.float()
-            if need_entropy
-            else type_logits.new_zeros(bsz)
-        )
+        if need_entropy:
+            assert ent_probs is not None
+            entity_entropy = -(ent_probs * ent_logp_dist).sum(dim=-1) * use_entity.float()
+        else:
+            entity_entropy = type_logits.new_zeros(bsz)
     else:
         entity_slots = torch.zeros(bsz, dtype=torch.long, device=device)
         entity_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
         entity_entropy = torch.zeros(bsz, dtype=torch.float32, device=device)
         if device.type != "cpu":
-            # Avoid dynamic-shape torch.nonzero sync on MPS/CUDA by doing a single
-            # action_types D2H transfer and computing active rows in NumPy.
+            # Avoid dynamic-shape torch.nonzero sync and dead 17-op GPU use_entity loop
+            # by doing a single action_types D2H transfer and computing active rows in NumPy.
             actions_cpu_cached = action_types.detach().cpu()
-            act_np = actions_cpu_cached.numpy()
-            use_ent_np = np.zeros(bsz, dtype=bool)
-            for t in POINTER_ENTITY_ACTION_TYPES:
-                use_ent_np |= act_np == t
+            act_np_cached = actions_cpu_cached.numpy()
+            use_ent_np = np.isin(act_np_cached, POINTER_ENTITY_ACTION_TYPES)
             act_rows_np = np.nonzero(use_ent_np)[0]
             act_rows = (
                 torch.from_numpy(act_rows_np).to(device=device, dtype=torch.long)
@@ -352,28 +356,41 @@ def sample_pointer_policy(
                 else None
             )
         else:
+            use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
+            for t in POINTER_ENTITY_ACTION_TYPES:
+                use_entity = use_entity | (action_types == t)
             act_rows = torch.nonzero(use_entity, as_tuple=False).squeeze(1)
             if act_rows.numel() == 0:
                 act_rows = None
         if act_rows is not None and act_rows.numel() > 0:
+            k_ent = int(act_rows.numel())
+            ent_bucket = next_fixed_bucket(k_ent) if device.type != "cpu" else k_ent
             cls_a = out["features"].index_select(0, act_rows)
             at_a = action_types.index_select(0, act_rows)
-            type_a = model.pointer_type_embed(at_a).to(dtype=cls_a.dtype)
-            q_a = model.pointer_entity_query(torch.cat([cls_a, type_a], dim=-1))
             enc_a = out["pointer_encoded"].index_select(0, act_rows)[
                 :, :POINTER_ENTITY_SEQ_LEN, :
             ]
-            k_a = model.pointer_entity_key(enc_a)
+            if ent_bucket != k_ent:
+                cls_in = pad_first_dim(cls_a, ent_bucket, 0.0)
+                at_in = pad_first_dim(at_a, ent_bucket, 0)
+                enc_in = pad_first_dim(enc_a, ent_bucket, 0.0)
+            else:
+                cls_in, at_in, enc_in = cls_a, at_a, enc_a
+            type_a = model.pointer_type_embed(at_in).to(dtype=cls_in.dtype)
+            q_a = model.pointer_entity_query(torch.cat([cls_in, type_a], dim=-1))
+            k_a = model.pointer_entity_key(enc_in)
             sel_a = (
-                torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1).float()
+                torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1)[:k_ent].float()
                 * (model.d_model ** -0.5)
             )
             em_a = em.index_select(0, act_rows)[
-                torch.arange(act_rows.numel(), device=device),
+                torch.arange(k_ent, device=device),
                 at_a,
                 :POINTER_ENTITY_SEQ_LEN,
             ]
-            ent_lp_a, ent_probs_a = masked_distribution(sel_a, em_a)
+            ent_lp_a, ent_probs_a = masked_distribution(
+                sel_a, em_a, need_probs=need_entropy
+            )
             slots_a = _sample_categorical_from_log_probs(
                 ent_lp_a,
                 em_a,
@@ -385,6 +402,7 @@ def sample_pointer_policy(
             entity_slots.index_copy_(0, act_rows, slots_a)
             entity_logp.index_copy_(0, act_rows, lp_a.to(dtype=entity_logp.dtype))
             if need_entropy:
+                assert ent_probs_a is not None
                 ent_a = -(ent_probs_a * ent_lp_a).sum(dim=-1)
                 entity_entropy.index_copy_(
                     0, act_rows, ent_a.to(dtype=entity_entropy.dtype)
@@ -396,28 +414,53 @@ def sample_pointer_policy(
         elif device.type == "cuda":
             torch.cuda.synchronize()
         _t_card0 = time.perf_counter()
-    if has_any_card_active is False or card_active is None:
+    # CPU-side card-target gating: skip 5x H2D copies and GPU nonzero sync when no env
+    # sampled PickPackItem (11) or UseConsumable (15) with an active card-target entry.
+    card_gate_active = has_any_card_active
+    if card_gate_active is not False and card_active is not None:
+        if act_np_cached is None and device.type != "cpu" and isinstance(card_active, np.ndarray):
+            actions_cpu_cached = action_types.detach().cpu()
+            act_np_cached = actions_cpu_cached.numpy()
+        if act_np_cached is not None:
+            card_type_cand = (act_np_cached == 11) | (act_np_cached == 15)
+            if not card_type_cand.any():
+                card_gate_active = False
+            elif isinstance(card_active, np.ndarray):
+                ca_row = (
+                    (card_active > 0).any(axis=1)
+                    if card_active.ndim == 2
+                    else (card_active.reshape(-1) > 0)
+                )
+                if not (card_type_cand & ca_row).any():
+                    card_gate_active = False
+    if card_gate_active is False or card_active is None:
         card_targets = torch.zeros(bsz, dtype=torch.long, device=device)
         card_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
         card_entropy = torch.zeros(bsz, dtype=torch.float32, device=device)
     else:
         assert card_min is not None and card_max is not None
         assert card_allowed is not None and card_forced is not None
+
+        def _card_to_dev(x: torch.Tensor | np.ndarray) -> torch.Tensor:
+            if isinstance(x, np.ndarray):
+                return torch.from_numpy(x.astype(np.int64, copy=False)).to(device=device)
+            return x.to(device=device)
+
         card_targets, card_logp, card_entropy = model.sample_pointer_card_targets(
             out["pointer_encoded"],
             out["pointer_hand_out"],
             pad_mask,
             action_types,
             entity_slots,
-            card_active.to(device=device),
-            card_min.to(device=device),
-            card_max.to(device=device),
-            card_allowed.to(device=device),
-            card_forced.to(device=device),
+            _card_to_dev(card_active),
+            _card_to_dev(card_min),
+            _card_to_dev(card_max),
+            _card_to_dev(card_allowed),
+            _card_to_dev(card_forced),
             action_mode=action_mode,
             generator=generator,
             device_generator=device_generator,
-            has_any_card_active=has_any_card_active,
+            has_any_card_active=card_gate_active,
         )
     if card_timer_out is not None:
         if device.type == "mps":
@@ -645,11 +688,20 @@ def native_token_tensors(
 ):
     """Convert native Rust token batch buffers (views/slices) into model input tensors."""
     g = torch.from_numpy(np.ascontiguousarray(global_buf, dtype=np.float32)).to(device)
+    grp_arr = np.ascontiguousarray(group_buf, dtype=np.float32)
+    version = normalize_obs_version(obs_version)
+    offsets = group_flat_offsets_for_version(version)
+    flat_dim = offsets[-1]
+    dims = group_dims_for_version(version)
+    if grp_arr.ndim != 2 or grp_arr.shape[1] != flat_dim:
+        raise ValueError(f"expected [B, {flat_dim}] group buffer, got {grp_arr.shape}")
+    grp_dev = torch.from_numpy(grp_arr).to(device)
+    bsz = grp_dev.shape[0]
+    split_sizes = [offsets[i + 1] - offsets[i] for i in range(len(TOKEN_GROUPS))]
+    chunks = torch.split(grp_dev, split_sizes, dim=1)
     groups = [
-        torch.from_numpy(arr).to(device)
-        for arr in flat_group_arrays(
-            np.ascontiguousarray(group_buf, dtype=np.float32), obs_version=obs_version
-        )
+        chunks[i].reshape(bsz, GROUP_MAX_SLOTS[name], dims[name])
+        for i, name in enumerate(TOKEN_GROUPS)
     ]
     cats = torch.from_numpy(
         np.ascontiguousarray(cat_buf, dtype=np.int64).reshape(
@@ -672,10 +724,13 @@ def masked_distribution(
     action_mask: torch.Tensor,
     *,
     temperature: float = 1.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    need_probs: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Return ``(log_probs, probs)`` for a masked action distribution."""
     masked = logits.masked_fill(~action_mask, -1e9)
     log_probs = F.log_softmax(masked / float(temperature), dim=-1)
+    if not need_probs:
+        return log_probs, None
     return log_probs, log_probs.exp()
 
 

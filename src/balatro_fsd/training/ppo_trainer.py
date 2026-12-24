@@ -77,6 +77,7 @@ from balatro_fsd.training.token_online import (
     GROUP_FLAT_DIM,
     PHASE_NAMES,
     SOLVER_START,
+    AsyncCheckpointSaver,
     PhaseMetrics,
     TeacherKlSchedule,
     TokenRolloutBuffer,
@@ -91,6 +92,7 @@ from balatro_fsd.training.token_online import (
     evaluate_buffer,
     fill_anchor_logits,
     hl_gauss_cross_entropy_loss,
+    hl_gauss_target_probs,
     kl_kickstart_beta,
     linear_lr_factor,
     load_token_checkpoint,
@@ -293,6 +295,43 @@ def _cpu_active_pointer_indices(
     )
 
 
+def _precompute_pointer_active_masks(
+    actions_np: np.ndarray,
+    card_active_np: np.ndarray | None,
+    entity_slots_np: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute boolean entity/card active masks over the full rollout once per cycle."""
+    from balatro_fsd.training.token_model import (
+        POINTER_ACT_PICK_PACK_ITEM,
+        POINTER_ACT_USE_CONSUMABLE,
+        POINTER_NUM_CARD_ENTITIES,
+    )
+
+    atype = np.asarray(actions_np, dtype=np.int64).reshape(-1)
+    ent_mask = np.isin(atype, POINTER_ENTITY_ACTION_TYPES)
+    if card_active_np is not None and entity_slots_np is not None:
+        slot = np.asarray(entity_slots_np, dtype=np.int64).reshape(-1)
+        meta = np.full_like(slot, -1)
+        c_mask = (slot >= 27) & (slot <= 30)
+        p_mask = (slot >= 39) & (slot <= 43)
+        meta[c_mask] = slot[c_mask] - 27
+        meta[p_mask] = (slot[p_mask] - 39) + 4
+        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (
+            atype == POINTER_ACT_USE_CONSUMABLE
+        )
+        row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
+        meta_s = np.clip(meta, 0, POINTER_NUM_CARD_ENTITIES - 1)
+        ca = np.asarray(card_active_np)
+        if ca.ndim == 2:
+            active_flag = ca[np.arange(slot.shape[0]), meta_s] != 0
+        else:
+            active_flag = ca.reshape(-1) != 0
+        card_mask = row_ok & active_flag
+    else:
+        card_mask = np.zeros(atype.shape[0], dtype=bool)
+    return ent_mask, card_mask
+
+
 def ppo_update(
     *,
     model: Any,
@@ -308,6 +347,7 @@ def ppo_update(
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
     shop_ent_mult_override: float | None = None,
+    has_teacher: bool = True,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -331,19 +371,38 @@ def ppo_update(
     adv_t = torch.from_numpy(advantages.astype(np.float32)).to(device)
     old_log_probs_t = torch.from_numpy(buffer.log_probs[:n].astype(np.float32)).to(device)
     old_values_t = torch.from_numpy(buffer.values[:n].astype(np.float32)).to(device)
+    compute_kl = bool(has_teacher) or (float(beta) != 0.0)
     teacher_logits_all = (
-        staged["teacher_logits"]
-        if staged is not None and "teacher_logits" in staged
-        else torch.from_numpy(buffer.teacher_logits[:n].astype(np.float32)).to(device)
+        (
+            staged["teacher_logits"]
+            if staged is not None and "teacher_logits" in staged
+            else torch.from_numpy(buffer.teacher_logits[:n].astype(np.float32)).to(device)
+        )
+        if compute_kl and not bool(getattr(buffer, "pointer_mode", False))
+        else None
     )
     teacher_type_log_probs_all = (
-        staged["teacher_type_log_probs"]
-        if staged is not None and "teacher_type_log_probs" in staged
-        else (
-            torch.from_numpy(buffer.teacher_type_log_probs[:n].astype(np.float32)).to(device)
-            if bool(getattr(buffer, "pointer_mode", False))
-            else None
+        (
+            staged["teacher_type_log_probs"]
+            if staged is not None and "teacher_type_log_probs" in staged
+            else torch.from_numpy(buffer.teacher_type_log_probs[:n].astype(np.float32)).to(
+                device
+            )
         )
+        if compute_kl and bool(getattr(buffer, "pointer_mode", False))
+        else None
+    )
+    use_hl_gauss = getattr(model, "critic_mode", "scalar") == "hl_gauss"
+    hl_targets_all = (
+        hl_gauss_target_probs(
+            returns_t,
+            num_bins=int(getattr(model, "critic_num_bins", 51)),
+            vmin=float(getattr(model, "critic_vmin", 0.0)),
+            vmax=float(getattr(model, "critic_vmax", 1.0)),
+            sigma_ratio=float(getattr(model, "critic_sigma_ratio", 0.75)),
+        )
+        if use_hl_gauss
+        else None
     )
     use_priv = bool(getattr(model, "use_privileged_critic", False))
 
@@ -362,6 +421,14 @@ def ppo_update(
             )
         if not getattr(buffer, "pointer_mode", False):
             raise RuntimeError("pointer_v1 PPO update requires a pointer-enabled rollout buffer")
+    ent_active_mask_all: np.ndarray | None = None
+    card_active_mask_all: np.ndarray | None = None
+    if pointer_mode:
+        ent_active_mask_all, card_active_mask_all = _precompute_pointer_active_masks(
+            buffer.actions[:n],
+            buffer.card_active[:n],
+            buffer.pointer_entity_slots[:n],
+        )
     freeze_macro_trunk = bool(getattr(args, "freeze_macro_trunk", False))
     if freeze_macro_trunk and not use_subset:
         raise RuntimeError(
@@ -479,14 +546,15 @@ def ppo_update(
                 # Omit subset tensors from model(...) so SubsetScorerHead runs only on
                 # active Play (3) / Discard (4) rows below.
                 ent_active_idx: torch.Tensor | None = None
-                model_forward_kwargs: dict[str, Any] = {}
+                model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
                 if pointer_mode:
-                    ent_active_idx, card_active_idx = _cpu_active_pointer_indices(
-                        buffer.actions[idx_np],
-                        buffer.card_active[idx_np],
-                        buffer.pointer_entity_slots[idx_np],
-                        device,
-                    )
+                    assert ent_active_mask_all is not None and card_active_mask_all is not None
+                    ent_active_idx = torch.from_numpy(
+                        np.nonzero(ent_active_mask_all[idx_np])[0].astype(np.int64, copy=False)
+                    ).to(device=device, dtype=torch.long)
+                    card_active_idx = torch.from_numpy(
+                        np.nonzero(card_active_mask_all[idx_np])[0].astype(np.int64, copy=False)
+                    ).to(device=device, dtype=torch.long)
                     model_forward_kwargs.update(
                         {
                             "entity_mask": batch["entity_mask"],
@@ -623,15 +691,9 @@ def ppo_update(
                 ).mean()
 
                 values = out["value"].float().reshape(-1)
-                if getattr(model, "critic_mode", "scalar") == "hl_gauss":
-                    value_loss = hl_gauss_cross_entropy_loss(
-                        out["value_logits"],
-                        returns_t[sub_idx],
-                        num_bins=int(getattr(model, "critic_num_bins", 51)),
-                        vmin=float(getattr(model, "critic_vmin", 0.0)),
-                        vmax=float(getattr(model, "critic_vmax", 1.0)),
-                        sigma_ratio=float(getattr(model, "critic_sigma_ratio", 0.75)),
-                    )
+                if hl_targets_all is not None:
+                    log_probs_v = F.log_softmax(out["value_logits"].float(), dim=-1)
+                    value_loss = -(hl_targets_all[sub_idx] * log_probs_v).sum(dim=-1).mean()
                 else:
                     value_loss = clipped_value_loss(
                         values,
@@ -665,85 +727,97 @@ def ppo_update(
                     and (not freeze_macro_trunk)
                     and (float(beta) != 0.0)
                 )
-                kl_ctx = (
-                    torch.enable_grad() if kl_needs_grad else torch.no_grad()
-                )
-                with kl_ctx:
-                    if pointer_mode:
-                        assert teacher_type_log_probs_all is not None
-                        t_type_log_probs = teacher_type_log_probs_all[sub_idx]
-                        kl_temp_samples = masked_type_teacher_kl(
-                            logits, t_type_log_probs, mask, temperature=args.kl_temp
-                        )
-                        kl_t1_samples = (
-                            kl_temp_samples
-                            if float(args.kl_temp) == 1.0
-                            else masked_type_teacher_kl(
-                                logits, t_type_log_probs, mask, temperature=1.0
+                if compute_kl:
+                    kl_ctx = (
+                        torch.enable_grad() if kl_needs_grad else torch.no_grad()
+                    )
+                    with kl_ctx:
+                        if pointer_mode:
+                            assert teacher_type_log_probs_all is not None
+                            t_type_log_probs = teacher_type_log_probs_all[sub_idx]
+                            kl_temp_samples = masked_type_teacher_kl(
+                                logits, t_type_log_probs, mask, temperature=args.kl_temp
                             )
+                            kl_t1_samples = (
+                                kl_temp_samples
+                                if float(args.kl_temp) == 1.0
+                                else masked_type_teacher_kl(
+                                    logits, t_type_log_probs, mask, temperature=1.0
+                                )
+                            )
+                        else:
+                            assert teacher_logits_all is not None
+                            t_logits = teacher_logits_all[sub_idx]
+                            kl_temp_samples = masked_teacher_kl(
+                                logits, t_logits, mask, temperature=args.kl_temp
+                            )
+                            kl_t1_samples = (
+                                kl_temp_samples
+                                if float(args.kl_temp) == 1.0
+                                else masked_teacher_kl(
+                                    logits, t_logits, mask, temperature=1.0
+                                )
+                            )
+                        if use_subset_kl and subset_kl_samples is not None:
+                            kl_temp_samples = kl_temp_samples + subset_kl_samples
+                            if float(args.kl_temp) == 1.0:
+                                kl_t1_samples = kl_t1_samples + subset_kl_samples
+                        if (
+                            use_pointer_entity_kl
+                            and teacher_pointer_entity_log_probs_all is not None
+                        ):
+                            row_idx_mb = torch.arange(logits.shape[0], device=device)
+                            if ent_logits_in.dim() == 3:
+                                ent_logits_sel = ent_logits_in[
+                                    row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
+                                ]
+                            else:
+                                ent_logits_sel = ent_logits_in[:, :POINTER_ENTITY_SEQ_LEN]
+                            row_ent_mask = batch["entity_mask"][
+                                row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
+                            ].to(dtype=torch.bool)
+                            ent_active_mask = torch.zeros(
+                                logits.shape[0], dtype=torch.bool, device=device
+                            )
+                            if ent_active_idx is not None and ent_active_idx.numel() > 0:
+                                ent_active_mask.index_fill_(0, ent_active_idx, True)
+                            effective_ent_mask = row_ent_mask & ent_active_mask.unsqueeze(-1)
+                            ent_kl_samples = masked_row_teacher_kl(
+                                ent_logits_sel,
+                                teacher_pointer_entity_log_probs_all[sub_idx],
+                                effective_ent_mask,
+                                temperature=float(args.kl_temp),
+                            )
+                            kl_temp_samples = kl_temp_samples + ent_kl_samples
+                            if float(args.kl_temp) == 1.0:
+                                kl_t1_samples = kl_t1_samples + ent_kl_samples
+                    kl_temp_macro = (
+                        phase_macro_mean(kl_temp_samples, phase_idx_mb)
+                        if phase_kl_mode == "macro"
+                        else logits.new_zeros(())
+                    )
+                    if shop_kl_mult != 1.0:
+                        w_shop = batch["global"][:, 3].to(kl_temp_samples.dtype)
+                        kl_samples_weighted = kl_temp_samples * (
+                            1.0 + (shop_kl_mult - 1.0) * w_shop
+                        )
+                        kl_temp_for_loss = (
+                            phase_macro_mean(kl_samples_weighted, phase_idx_mb)
+                            if phase_kl_mode == "macro"
+                            else kl_samples_weighted.mean()
                         )
                     else:
-                        t_logits = teacher_logits_all[sub_idx]
-                        kl_temp_samples = masked_teacher_kl(
-                            logits, t_logits, mask, temperature=args.kl_temp
+                        kl_temp_for_loss = (
+                            kl_temp_macro if phase_kl_mode == "macro" else kl_temp_samples.mean()
                         )
-                        kl_t1_samples = (
-                            kl_temp_samples
-                            if float(args.kl_temp) == 1.0
-                            else masked_teacher_kl(
-                                logits, t_logits, mask, temperature=1.0
-                            )
-                        )
-                    if use_subset_kl and subset_kl_samples is not None:
-                        kl_temp_samples = kl_temp_samples + subset_kl_samples
-                        if float(args.kl_temp) == 1.0:
-                            kl_t1_samples = kl_t1_samples + subset_kl_samples
-                    if (
-                        use_pointer_entity_kl
-                        and teacher_pointer_entity_log_probs_all is not None
-                    ):
-                        row_idx_mb = torch.arange(logits.shape[0], device=device)
-                        if ent_logits_in.dim() == 3:
-                            ent_logits_sel = ent_logits_in[
-                                row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
-                            ]
-                        else:
-                            ent_logits_sel = ent_logits_in[:, :POINTER_ENTITY_SEQ_LEN]
-                        row_ent_mask = batch["entity_mask"][
-                            row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
-                        ].to(dtype=torch.bool)
-                        ent_active_mask = torch.zeros(
-                            logits.shape[0], dtype=torch.bool, device=device
-                        )
-                        if ent_active_idx is not None and ent_active_idx.numel() > 0:
-                            ent_active_mask.index_fill_(0, ent_active_idx, True)
-                        effective_ent_mask = row_ent_mask & ent_active_mask.unsqueeze(-1)
-                        ent_kl_samples = masked_row_teacher_kl(
-                            ent_logits_sel,
-                            teacher_pointer_entity_log_probs_all[sub_idx],
-                            effective_ent_mask,
-                            temperature=float(args.kl_temp),
-                        )
-                        kl_temp_samples = kl_temp_samples + ent_kl_samples
-                        if float(args.kl_temp) == 1.0:
-                            kl_t1_samples = kl_t1_samples + ent_kl_samples
-                kl_temp_macro = phase_macro_mean(kl_temp_samples, phase_idx_mb)
-                if shop_kl_mult != 1.0:
-                    w_shop = batch["global"][:, 3].to(kl_temp_samples.dtype)
-                    kl_samples_weighted = kl_temp_samples * (
-                        1.0 + (shop_kl_mult - 1.0) * w_shop
-                    )
-                    kl_temp_for_loss = (
-                        phase_macro_mean(kl_samples_weighted, phase_idx_mb)
-                        if phase_kl_mode == "macro"
-                        else kl_samples_weighted.mean()
-                    )
+                    kl_temp = kl_temp_for_loss
+                    kl_t1 = kl_t1_samples.mean()
                 else:
-                    kl_temp_for_loss = (
-                        kl_temp_macro if phase_kl_mode == "macro" else kl_temp_samples.mean()
-                    )
-                kl_temp = kl_temp_for_loss
-                kl_t1 = kl_t1_samples.mean()
+                    kl_temp_samples = logits.new_zeros(logits.shape[0])
+                    kl_t1_samples = kl_temp_samples
+                    kl_temp_macro = logits.new_zeros(())
+                    kl_temp = kl_temp_macro
+                    kl_t1 = kl_temp_macro
 
                 if critic_only:
                     # Actor/encoder/subset are frozen during burn-in and only the
@@ -809,7 +883,11 @@ def ppo_update(
 
             kl_temp_all = torch.cat(kl_temp_parts)
             phase_all = torch.cat(phase_parts)
-            kl_temp_macro_all = phase_macro_mean(kl_temp_all, phase_all)
+            kl_temp_macro_all = (
+                phase_macro_mean(kl_temp_all, phase_all)
+                if compute_kl
+                else torch.zeros((), dtype=torch.float32, device=device)
+            )
             logp_all = torch.cat(logp_parts)
             old_lp_all = torch.cat(old_lp_parts)
             with torch.no_grad():
@@ -922,8 +1000,9 @@ def eval_pre_and_staleness(
     eval_temp: float = 1.5,
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
+    has_teacher: bool = True,
 ) -> tuple[dict[str, Any], dict[str, float]]:
-    """Fused single-pass FP32 pre-eval (`metrics_pre`) + sparse staleness KL."""
+    """Fused single-pass pre-eval (`metrics_pre`) + sparse staleness KL."""
     n = int(buffer.size)
     if n <= 0:
         empty_metrics = PhaseMetrics().metrics(value_std=value_std)
@@ -945,10 +1024,19 @@ def eval_pre_and_staleness(
         getattr(buffer, "pointer_mode", False)
         or getattr(model, "policy_head_mode", "") == "pointer_v1"
     )
+    ent_active_mask_all: np.ndarray | None = None
+    card_active_mask_all: np.ndarray | None = None
+    if pointer_mode:
+        ent_active_mask_all, card_active_mask_all = _precompute_pointer_active_masks(
+            buffer.actions[:n],
+            buffer.card_active[:n],
+            buffer.pointer_entity_slots[:n],
+        )
     metrics = PhaseMetrics()
     buckets = ValueBucketMetrics()
     logp_parts: list[torch.Tensor] = []
     old_parts: list[torch.Tensor] = []
+    stacked_parts: list[torch.Tensor] = []
     was_training = bool(model.training)
     model.eval()
     bs = max(1, int(batch_size))
@@ -968,17 +1056,19 @@ def eval_pre_and_staleness(
                         include_subsets=False,
                         include_pointer=pointer_mode,
                         include_privileged=use_priv,
+                        include_action_mask=not pointer_mode,
                     )
                     actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
                 priv = batch["privileged"] if use_priv else None
-                model_forward_kwargs: dict[str, Any] = {}
+                model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
                 if pointer_mode:
-                    ent_active_idx, card_active_idx = _cpu_active_pointer_indices(
-                        buffer.actions[idx],
-                        buffer.card_active[idx],
-                        buffer.pointer_entity_slots[idx],
-                        device,
-                    )
+                    assert ent_active_mask_all is not None and card_active_mask_all is not None
+                    ent_active_idx = torch.from_numpy(
+                        np.nonzero(ent_active_mask_all[idx])[0].astype(np.int64, copy=False)
+                    ).to(device=device, dtype=torch.long)
+                    card_active_idx = torch.from_numpy(
+                        np.nonzero(card_active_mask_all[idx])[0].astype(np.int64, copy=False)
+                    ).to(device=device, dtype=torch.long)
                     model_forward_kwargs.update(
                         {
                             "entity_mask": batch["entity_mask"],
@@ -1046,7 +1136,8 @@ def eval_pre_and_staleness(
                 logits_f = student_logits.float()
                 if pointer_mode:
                     action_mask = batch["action_type_mask"]
-                    log_probs, _probs = masked_distribution(logits_f, action_mask)
+                    log_probs, probs = masked_distribution(logits_f, action_mask)
+                    assert probs is not None
                     type_logp = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
                     ent_logits_in = out.get("pointer_entity_selected_logits")
                     if ent_logits_in is None:
@@ -1063,62 +1154,80 @@ def eval_pre_and_staleness(
                             "pointer_v1 forward did not return card-target terms"
                         )
                     logp_macro = type_logp + ent_lp + card_lp.float()
-                    teacher_log_probs = (
-                        batch["teacher_type_log_probs"]
-                        if staged is not None and "teacher_type_log_probs" in batch
-                        else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(
-                            device
+                    s_ent = -(probs * log_probs).sum(dim=-1)
+                    if has_teacher:
+                        teacher_log_probs = (
+                            batch["teacher_type_log_probs"]
+                            if staged is not None and "teacher_type_log_probs" in batch
+                            else torch.from_numpy(buffer.teacher_type_log_probs[idx]).to(
+                                device
+                            )
                         )
-                    )
-                    kl1 = masked_type_teacher_kl(
-                        student_logits, teacher_log_probs, action_mask, temperature=1.0
-                    )
-                    kl15 = masked_type_teacher_kl(
-                        student_logits,
-                        teacher_log_probs,
-                        action_mask,
-                        temperature=eval_temp,
-                    )
-                    s_ent = masked_entropy(student_logits, action_mask)
-                    t_logp = F.log_softmax(
-                        teacher_log_probs.float().masked_fill(~action_mask, -1e9),
-                        dim=-1,
-                    )
-                    t_ent = -(t_logp.exp() * t_logp).sum(dim=-1)
-                    s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(
-                        dim=-1
-                    )
-                    t_argmax = teacher_log_probs.masked_fill(~action_mask, -1e9).argmax(
-                        dim=-1
-                    )
-                    top1 = (s_argmax == t_argmax).float()
+                        kl1 = masked_type_teacher_kl(
+                            student_logits,
+                            teacher_log_probs,
+                            action_mask,
+                            temperature=1.0,
+                        )
+                        kl15 = masked_type_teacher_kl(
+                            student_logits,
+                            teacher_log_probs,
+                            action_mask,
+                            temperature=eval_temp,
+                        )
+                        t_logp = F.log_softmax(
+                            teacher_log_probs.float().masked_fill(~action_mask, -1e9),
+                            dim=-1,
+                        )
+                        t_ent = -(t_logp.exp() * t_logp).sum(dim=-1)
+                        s_argmax = logits_f.masked_fill(~action_mask, -1e9).argmax(
+                            dim=-1
+                        )
+                        t_argmax = teacher_log_probs.masked_fill(
+                            ~action_mask, -1e9
+                        ).argmax(dim=-1)
+                        top1 = (s_argmax == t_argmax).float()
+                    else:
+                        z = logits_f.new_zeros(logits_f.shape[0])
+                        kl1 = z
+                        kl15 = z
+                        t_ent = z
+                        top1 = z
                 else:
                     action_mask = batch["action_mask"]
-                    log_probs, _probs = masked_distribution(logits_f, action_mask)
+                    log_probs, probs = masked_distribution(logits_f, action_mask)
+                    assert probs is not None
                     logp_macro = log_probs.gather(1, actions.unsqueeze(1)).squeeze(1)
-                    teacher_logits = (
-                        batch["teacher_logits"]
-                        if staged is not None and "teacher_logits" in batch
-                        else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
-                    )
-                    kl1 = masked_teacher_kl(
-                        student_logits, teacher_logits, action_mask, temperature=1.0
-                    )
-                    kl15 = masked_teacher_kl(
-                        student_logits,
-                        teacher_logits,
-                        action_mask,
-                        temperature=eval_temp,
-                    )
-                    s_ent = masked_entropy(student_logits, action_mask)
-                    t_ent = masked_entropy(teacher_logits, action_mask)
-                    s_argmax = student_logits.masked_fill(~action_mask, -1e9).argmax(
-                        dim=-1
-                    )
-                    t_argmax = teacher_logits.masked_fill(~action_mask, -1e9).argmax(
-                        dim=-1
-                    )
-                    top1 = (s_argmax == t_argmax).float()
+                    s_ent = -(probs * log_probs).sum(dim=-1)
+                    if has_teacher:
+                        teacher_logits = (
+                            batch["teacher_logits"]
+                            if staged is not None and "teacher_logits" in batch
+                            else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
+                        )
+                        kl1 = masked_teacher_kl(
+                            student_logits, teacher_logits, action_mask, temperature=1.0
+                        )
+                        kl15 = masked_teacher_kl(
+                            student_logits,
+                            teacher_logits,
+                            action_mask,
+                            temperature=eval_temp,
+                        )
+                        t_ent = masked_entropy(teacher_logits, action_mask)
+                        s_argmax = logits_f.masked_fill(~action_mask, -1e9).argmax(
+                            dim=-1
+                        )
+                        t_argmax = teacher_logits.masked_fill(
+                            ~action_mask, -1e9
+                        ).argmax(dim=-1)
+                        top1 = (s_argmax == t_argmax).float()
+                    else:
+                        z = logits_f.new_zeros(logits_f.shape[0])
+                        kl1 = z
+                        kl15 = z
+                        t_ent = z
+                        top1 = z
                 logp_act = logp_macro + subset_lp if use_subset else logp_macro
                 old = torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
                     device
@@ -1130,7 +1239,7 @@ def eval_pre_and_staleness(
                 target_t = torch.from_numpy(
                     np.asarray(targets_norm[idx], dtype=np.float32)
                 ).to(device)
-                stacked = (
+                stacked_parts.append(
                     torch.stack(
                         [
                             kl1.float(),
@@ -1142,31 +1251,29 @@ def eval_pre_and_staleness(
                             target_t.float(),
                         ],
                         dim=1,
-                    )
-                    .detach()
-                    .cpu()
-                    .numpy()
-                )
-                metrics.update_batch(
-                    buffer.phase_idx[idx],
-                    kl1=stacked[:, 0],
-                    kl15=stacked[:, 1],
-                    top1=stacked[:, 2],
-                    teacher_ent=stacked[:, 4],
-                    student_ent=stacked[:, 3],
-                    target_value=stacked[:, 6],
-                    pred_value=stacked[:, 5],
-                    actions=buffer.actions[idx],
-                )
-                buckets.update_batch(
-                    buffer.ante[idx],
-                    buffer.dollars[idx],
-                    target_value=stacked[:, 6],
-                    pred_value=stacked[:, 5],
+                    ).detach()
                 )
     finally:
         if was_training:
             model.train()
+    stacked_all = torch.cat(stacked_parts, dim=0).cpu().numpy()
+    metrics.update_batch(
+        buffer.phase_idx[:n],
+        kl1=stacked_all[:, 0],
+        kl15=stacked_all[:, 1],
+        top1=stacked_all[:, 2],
+        teacher_ent=stacked_all[:, 4],
+        student_ent=stacked_all[:, 3],
+        target_value=stacked_all[:, 6],
+        pred_value=stacked_all[:, 5],
+        actions=buffer.actions[:n],
+    )
+    buckets.update_batch(
+        buffer.ante[:n],
+        buffer.dollars[:n],
+        target_value=stacked_all[:, 6],
+        pred_value=stacked_all[:, 5],
+    )
     logp_all = torch.cat(logp_parts)
     old_all = torch.cat(old_parts)
     log_ratio = logp_all - old_all
@@ -1532,6 +1639,7 @@ def _save_cycle_checkpoint(
     global_cycle: int,
     obs_version: str,
     milestone_state: dict[str, Any],
+    ckpt_saver: AsyncCheckpointSaver | None = None,
 ) -> Path | None:
     """Atomic latest checkpoint + optional time/cycle milestone save/prune."""
     save_kwargs = {
@@ -1541,14 +1649,24 @@ def _save_cycle_checkpoint(
         "global_cycle": int(global_cycle),
         "obs_version": obs_version,
     }
-    save_token_checkpoint(
-        args.out,
-        model,
-        cfg,
-        stats,
-        online_state,
-        **save_kwargs,
-    )
+    if ckpt_saver is not None:
+        ckpt_saver.submit(
+            args.out,
+            model,
+            cfg,
+            stats,
+            online_state,
+            **save_kwargs,
+        )
+    else:
+        save_token_checkpoint(
+            args.out,
+            model,
+            cfg,
+            stats,
+            online_state,
+            **save_kwargs,
+        )
     keep = int(getattr(args, "milestone_keep", 3) or 0)
     if keep <= 0:
         return None
@@ -1564,6 +1682,8 @@ def _save_cycle_checkpoint(
     )
     if not due:
         return None
+    if ckpt_saver is not None:
+        ckpt_saver.wait()
     mpath = milestone_checkpoint_path(args.out, int(global_cycle))
     save_token_checkpoint(
         mpath,
@@ -2948,6 +3068,7 @@ def run_ppo(
             flush=True,
         )
 
+    ckpt_saver = AsyncCheckpointSaver()
     try:
         for local_cycle in range(effective_cycles):
             cycle_t0 = time.monotonic()
@@ -3168,10 +3289,15 @@ def run_ppo(
             else:
                 buffer.teacher_has_subset_kl = False
                 buffer.teacher_has_pointer_entity_kl = False
+            has_teacher_cycle = bool(
+                teacher_policy is not None
+                or (anchor_model is not None and float(beta) > 0.0)
+            )
             staged_cycle = buffer.stage_compact_tensors(
                 device=device,
                 non_blocking=bool(runtime_cfg["non_blocking_staging"]),
                 include_privileged=bool(getattr(model, "use_privileged_critic", False)),
+                include_teacher=has_teacher_cycle,
             )
             actor_before = hashes_prev["actor"]
             critic_before = hashes_prev["critic"]
@@ -3187,10 +3313,11 @@ def run_ppo(
                     device=device,
                     args=args,
                     batch_size=int(getattr(args, "eval_batch_size", 4096)),
-                    # Producer behavior log-probs are recorded in fp32; measure
-                    # weight staleness in the same precision (no bf16 noise floor).
-                    amp_bf16=False,
+                    # Match producer autocast precision to avoid fp32/bf16 drift and overhead.
+                    amp_bf16=bool(runtime_cfg.get("bf16_autocast", False))
+                    and bool(getattr(args, "producer_bf16", True)),
                     staged=staged_cycle,
+                    has_teacher=has_teacher_cycle,
                 )
                 rollout_info["staleness_kl"] = staleness_stats["staleness_kl"]
                 rollout_info["staleness_max_abs_logp_diff"] = staleness_stats[
@@ -3233,6 +3360,7 @@ def run_ppo(
                 shop_ent_mult_override=(
                     effective_shop_ent_mult if shop_ent_target > 0.0 else None
                 ),
+                has_teacher=has_teacher_cycle,
             )
             if kl_kickstart_steps > 0:
                 kl_kickstart_steps_done += int(buffer.size)
@@ -3575,10 +3703,12 @@ def run_ppo(
                 global_cycle=cycle_global + 1,
                 obs_version=requested_version,
                 milestone_state=milestone_state,
+                ckpt_saver=ckpt_saver,
             )
             hashes_prev = hashes_after_cycle
         completed_all_cycles = True
     finally:
+        ckpt_saver.close()
         if pipeline_executor is not None:
             if pending_future is not None:
                 try:

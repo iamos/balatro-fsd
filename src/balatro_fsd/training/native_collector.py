@@ -975,31 +975,13 @@ def collect_rollout_native(
             pointer_tensors = {
                 "action_type_mask": torch.from_numpy(at_bool).to(device),
                 "entity_mask": torch.from_numpy(ent_bool).to(device),
-                "card_active": (
-                    torch.from_numpy(state.card_active_buf.astype(np.int64)).to(device)
-                    if any_card_active
-                    else None
-                ),
-                "card_min": (
-                    torch.from_numpy(state.card_min_buf.astype(np.int64)).to(device)
-                    if any_card_active
-                    else None
-                ),
-                "card_max": (
-                    torch.from_numpy(state.card_max_buf.astype(np.int64)).to(device)
-                    if any_card_active
-                    else None
-                ),
-                "card_allowed": (
-                    torch.from_numpy(state.card_allowed_buf.astype(np.int64)).to(device)
-                    if any_card_active
-                    else None
-                ),
-                "card_forced": (
-                    torch.from_numpy(state.card_forced_buf.astype(np.int64)).to(device)
-                    if any_card_active
-                    else None
-                ),
+                # Keep card buffers on CPU until sample_pointer_policy checks whether
+                # any env actually sampled PickPackItem (11) or UseConsumable (15).
+                "card_active": state.card_active_buf if any_card_active else None,
+                "card_min": state.card_min_buf if any_card_active else None,
+                "card_max": state.card_max_buf if any_card_active else None,
+                "card_allowed": state.card_allowed_buf if any_card_active else None,
+                "card_forced": state.card_forced_buf if any_card_active else None,
             }
         if prof_on:
             _prof_sync()
@@ -1007,7 +989,7 @@ def collect_rollout_native(
         t_dec = time.perf_counter()
         card_timer_step: list[float] | None = [] if prof_on else None
         with torch.inference_mode():
-            forward_kwargs: dict[str, Any] = {}
+            forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
             if use_pointer:
                 forward_kwargs["entity_mask"] = pointer_tensors["entity_mask"]
                 forward_kwargs["compute_pointer_entity"] = False
@@ -2181,6 +2163,7 @@ def collect_rollout_native_pingpong(
                 privileged=dbuf.priv if use_priv else None,
                 entity_mask=dbuf.ent_mask,
                 compute_pointer_entity=False,
+                compute_aux_heads=False,
             )
             type_logits = out["policy_logits"].float()
             logp_type, _ = masked_distribution(type_logits, dbuf.at_mask)

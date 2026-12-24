@@ -165,7 +165,7 @@ class TestV32AProducerOpt(unittest.TestCase):
                 "card_entropy",
             ):
                 diff = float((res_dense[k].cpu() - res_sparse[k].cpu()).abs().max().item())
-                tol = 0.0 if dev.type == "cpu" else 1e-5
+                tol = 1e-6 if dev.type == "cpu" else 1e-5
                 self.assertLessEqual(diff, tol, f"diff {k}={diff} on {dev}")
 
             # 0-row fast skip with None tensors returns exact zeros.

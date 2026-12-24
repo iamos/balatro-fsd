@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import atexit
+import copy
 import hashlib
 import math
 import os
 import random
+import threading
 import uuid
+import weakref
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -485,6 +490,170 @@ def load_training_resume_state(path: Path | str) -> dict[str, Any]:
     return out
 
 
+def _atomic_save_payload(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _atomic_tmp_path(path)
+    try:
+        with tmp.open("wb") as fh:
+            torch.save(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        _fsync_directory(path.parent)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+
+
+def _snapshot_to_cpu(obj: Any) -> Any:
+    """Recursively detach/copy tensors to CPU and copy metadata containers."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().to("cpu").clone()
+    if isinstance(obj, dict):
+        return {k: _snapshot_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_snapshot_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_snapshot_to_cpu(v) for v in obj)
+    return copy.deepcopy(obj)
+
+
+class AsyncCheckpointSaver:
+    """Serialized 1-worker async atomic checkpoint writer.
+
+    Snapshots tensors to detached CPU memory on the calling thread, waits for any
+    previous disk write to finish before queueing the next, writes to a temporary
+    file with ``fsync`` + ``os.replace`` + parent dir ``fsync``, and guarantees
+    drain/join on ``wait()``, ``close()``, and process exit via ``atexit``.
+    """
+
+    def __init__(self) -> None:
+        self._executor: ThreadPoolExecutor | None = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ckpt-writer"
+        )
+        self._lock = threading.Lock()
+        self._pending: Future[None] | None = None
+        self._closed = False
+        self._error: BaseException | None = None
+        self_ref = weakref.ref(self)
+
+        def _atexit_close() -> None:
+            inst = self_ref()
+            if inst is not None:
+                try:
+                    inst.close()
+                except Exception:
+                    pass
+
+        self._atexit_cb = _atexit_close
+        atexit.register(self._atexit_cb)
+
+    def _build_payload(
+        self,
+        model: BalatroEntityTokenTransformer,
+        cfg: dict[str, Any],
+        stats: dict[str, Any],
+        online_state: dict[str, Any],
+        *,
+        optimizer_state_dict: dict[str, Any] | None = None,
+        rng_state: dict[str, Any] | None = None,
+        cycle: int | None = None,
+        global_cycle: int | None = None,
+        obs_version: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "config": copy.deepcopy(dict(cfg)),
+            "state_dict": _snapshot_to_cpu(model.state_dict()),
+            "stats": copy.deepcopy(dict(stats)),
+            "online_state": copy.deepcopy(dict(online_state)),
+        }
+        if optimizer_state_dict is not None:
+            payload["optimizer_state_dict"] = _snapshot_to_cpu(optimizer_state_dict)
+        if rng_state is not None:
+            payload["rng_state"] = _snapshot_to_cpu(rng_state)
+        if cycle is not None:
+            payload["cycle"] = int(cycle)
+        if global_cycle is not None:
+            payload["global_cycle"] = int(global_cycle)
+        if obs_version is not None:
+            payload["obs_version"] = normalize_obs_version(obs_version)
+        elif "obs_version" in cfg:
+            payload["obs_version"] = normalize_obs_version(cfg["obs_version"])
+        return payload
+
+    def submit_payload(self, path: Path | str, payload: dict[str, Any]) -> None:
+        """Queue a pre-snapshotted CPU payload for serialized atomic write."""
+        self.wait()
+        target = Path(path)
+        with self._lock:
+            if self._closed or self._executor is None:
+                _atomic_save_payload(target, payload)
+                return
+            self._pending = self._executor.submit(_atomic_save_payload, target, payload)
+
+    def submit(
+        self,
+        path: Path | str,
+        model: BalatroEntityTokenTransformer,
+        cfg: dict[str, Any],
+        stats: dict[str, Any],
+        online_state: dict[str, Any],
+        *,
+        optimizer_state_dict: dict[str, Any] | None = None,
+        rng_state: dict[str, Any] | None = None,
+        cycle: int | None = None,
+        global_cycle: int | None = None,
+        obs_version: str | None = None,
+    ) -> None:
+        payload = self._build_payload(
+            model,
+            cfg,
+            stats,
+            online_state,
+            optimizer_state_dict=optimizer_state_dict,
+            rng_state=rng_state,
+            cycle=cycle,
+            global_cycle=global_cycle,
+            obs_version=obs_version,
+        )
+        self.submit_payload(path, payload)
+
+    def wait(self) -> None:
+        with self._lock:
+            fut = self._pending
+            self._pending = None
+        if fut is not None:
+            try:
+                fut.result()
+            except BaseException as exc:
+                self._error = exc
+                raise
+        if self._error is not None:
+            err = self._error
+            self._error = None
+            raise err
+
+    def close(self) -> None:
+        try:
+            self.wait()
+        finally:
+            ex: ThreadPoolExecutor | None = None
+            with self._lock:
+                if not self._closed:
+                    self._closed = True
+                    ex = self._executor
+                    self._executor = None
+            if ex is not None:
+                try:
+                    atexit.unregister(self._atexit_cb)
+                except Exception:
+                    pass
+                ex.shutdown(wait=True)
+
+
 def save_token_checkpoint(
     path: Path | str,
     model: BalatroEntityTokenTransformer,
@@ -499,7 +668,6 @@ def save_token_checkpoint(
     obs_version: str | None = None,
 ) -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "config": dict(cfg),
         "state_dict": model.state_dict(),
@@ -518,20 +686,7 @@ def save_token_checkpoint(
         payload["obs_version"] = normalize_obs_version(obs_version)
     elif "obs_version" in cfg:
         payload["obs_version"] = normalize_obs_version(cfg["obs_version"])
-    tmp = _atomic_tmp_path(path)
-    try:
-        with tmp.open("wb") as fh:
-            torch.save(payload, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-        _fsync_directory(path.parent)
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except Exception:
-                pass
+    _atomic_save_payload(path, payload)
 
 
 def milestone_checkpoint_path(out_path: Path | str, cycle: int) -> Path:

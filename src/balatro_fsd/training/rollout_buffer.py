@@ -564,13 +564,12 @@ class TokenRolloutBuffer:
             self.subset_feats[dst] = disc_feats[disc_rows].astype(np.float16, copy=False)
             self.subset_counts[dst] = cnt.astype(np.int16)
             self.subset_chosen[dst] = chosen[disc_rows].astype(np.int16)
-        # Rows that are not Play/Discard must carry zeroed subset metadata so a reused
-        # shared-memory slot is bit-identical to a fresh zero-initialized buffer.
+        # Rows that are not Play/Discard only need zeroed count/chosen metadata so
+        # SubsetScorerHead/active_subset_batch ignores them without wasting ~101 MB/cycle
+        # zeroing unread masks/feats.
         other_rows = np.nonzero((act != 3) & (act != 4))[0]
         if other_rows.size:
             dst = idx[other_rows]
-            self.subset_masks[dst] = 0
-            self.subset_feats[dst] = 0
             self.subset_counts[dst] = 0
             self.subset_chosen[dst] = 0
 
@@ -627,18 +626,21 @@ class TokenRolloutBuffer:
 
     def batch_tensors(
         self,
-        indices: np.ndarray | torch.Tensor | None = None,
+        indices: np.ndarray | torch.Tensor | slice | None = None,
         *,
         device: torch.device,
         non_blocking: bool = False,
         include_subsets: bool = True,
         include_pointer: bool = True,
         include_privileged: bool = True,
+        include_action_mask: bool = True,
     ) -> dict[str, Any]:
         if self.size == 0:
             raise ValueError("Empty rollout buffer")
         if indices is None:
-            idx = np.arange(self.size)
+            idx: np.ndarray | slice = slice(0, self.size)
+        elif isinstance(indices, slice):
+            idx = indices
         elif isinstance(indices, torch.Tensor):
             idx = indices.detach().cpu().numpy()
         else:
@@ -666,15 +668,15 @@ class TokenRolloutBuffer:
             if include_privileged
             else None
         )
-        mask = _to_device(self.action_mask[idx])
         out: dict[str, Any] = {
             "global": g,
             "groups": groups,
             "cat_ids": cats,
             "pad_mask": pad,
             "privileged": priv,
-            "action_mask": mask,
         }
+        if include_action_mask:
+            out["action_mask"] = _to_device(self.action_mask[idx])
         if include_subsets and self.enable_subset_scorer:
             out["subset_masks"] = _to_device(
                 np.ascontiguousarray(self.subset_masks[idx], dtype=np.int64),
@@ -809,6 +811,7 @@ class TokenRolloutBuffer:
         max_bytes: int = 1_500_000_000,
         non_blocking: bool = False,
         include_privileged: bool = True,
+        include_teacher: bool = True,
     ) -> dict[str, Any] | None:
         """Stage compact non-subset tensors on device once per cycle (device-neutral)."""
         if self.size <= 0:
@@ -821,30 +824,32 @@ class TokenRolloutBuffer:
             return None
         n = int(self.size)
         base = self.batch_tensors(
-            np.arange(n, dtype=np.int64),
+            slice(0, n),
             device=device,
             non_blocking=non_blocking,
             include_subsets=False,
             include_pointer=self.pointer_mode,
             include_privileged=include_privileged,
+            include_action_mask=not self.pointer_mode,
         )
         base["actions"] = torch.from_numpy(np.ascontiguousarray(self.actions[:n])).long().to(device)
         base["phase_idx"] = torch.from_numpy(np.ascontiguousarray(self.phase_idx[:n])).long().to(device)
-        if self.pointer_mode:
-            base["teacher_type_log_probs"] = torch.from_numpy(
-                np.ascontiguousarray(self.teacher_type_log_probs[:n])
-            ).to(device)
-            if (
-                getattr(self, "teacher_has_pointer_entity_kl", False)
-                and getattr(self, "teacher_pointer_entity_log_probs", None) is not None
-            ):
-                base["teacher_pointer_entity_log_probs"] = torch.from_numpy(
-                    np.ascontiguousarray(self.teacher_pointer_entity_log_probs[:n])
+        if include_teacher:
+            if self.pointer_mode:
+                base["teacher_type_log_probs"] = torch.from_numpy(
+                    np.ascontiguousarray(self.teacher_type_log_probs[:n])
                 ).to(device)
-        else:
-            base["teacher_logits"] = torch.from_numpy(
-                np.ascontiguousarray(self.teacher_logits[:n])
-            ).to(device)
+                if (
+                    getattr(self, "teacher_has_pointer_entity_kl", False)
+                    and getattr(self, "teacher_pointer_entity_log_probs", None) is not None
+                ):
+                    base["teacher_pointer_entity_log_probs"] = torch.from_numpy(
+                        np.ascontiguousarray(self.teacher_pointer_entity_log_probs[:n])
+                    ).to(device)
+            else:
+                base["teacher_logits"] = torch.from_numpy(
+                    np.ascontiguousarray(self.teacher_logits[:n])
+                ).to(device)
         return base
 
 
