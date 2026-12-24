@@ -515,8 +515,12 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
         device = torch.device(str(config["producer_device"]))
         model_cfg = dict(config["model_cfg"])
         flags = dict(config["model_flags"])
+        producer_bf16 = bool(config.get("producer_bf16", True)) and (
+            device.type == "mps"
+            or (device.type == "cuda" and torch.cuda.is_bf16_supported())
+        )
         kwargs = mod.model_kwargs_from_config(
-            model_cfg, dropout=0.0, use_bf16_autocast=False
+            model_cfg, dropout=0.0, use_bf16_autocast=producer_bf16
         )
         kwargs["enable_subset_scorer"] = bool(flags["enable_subset_scorer"])
         kwargs["use_privileged_critic"] = bool(flags["use_privileged_critic"])
@@ -527,7 +531,7 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
         kwargs["detach_value_trunk"] = bool(flags["detach_value_trunk"])
         model = mod.BalatroEntityTokenTransformer(**kwargs)
         if hasattr(model, "use_bf16_autocast"):
-            model.use_bf16_autocast = False
+            model.use_bf16_autocast = producer_bf16
         if hasattr(model, "detach_value_trunk"):
             model.detach_value_trunk = bool(flags["detach_value_trunk"])
         model.to(device)
@@ -635,6 +639,7 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 value_std_state=None,
                 buffer_override=buf,
                 defer_gae=True,
+                profile_collector=bool(config.get("profile_collector", False)),
             )
             if buffer is not buf:
                 raise RuntimeError("producer collector did not write into the shared slot")

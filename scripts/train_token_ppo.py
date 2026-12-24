@@ -285,6 +285,17 @@ def main() -> None:
             "Use cpu to isolate producer inference from the learner's MPS GPU context."
         ),
     )
+    parser.add_argument(
+        "--profile-collector",
+        action="store_true",
+        help="Enable per-stage rollout collector timing breakdown (default off = 0 overhead).",
+    )
+    parser.add_argument(
+        "--producer-bf16",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable bf16 autocast in the async rollout producer on MPS/CUDA (default True).",
+    )
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument(
         "--value-clip",

@@ -761,6 +761,7 @@ def collect_rollout_native(
     value_std_min: float = 1.0e-3,
     buffer_override: TokenRolloutBuffer | None = None,
     defer_gae: bool = False,
+    profile_collector: bool = False,
 ) -> tuple[TokenRolloutBuffer, np.ndarray, np.ndarray, dict[str, Any]]:
     """Parallel token rollout collector backed by `NativeHybridVecEnv` zero-copy buffers.
 
@@ -889,11 +890,33 @@ def collect_rollout_native(
     need_full_infos = bool(
         reward_mode == "v2" and reward_cfg.get("ante_advance") is not None
     )
+    prof_on = bool(profile_collector)
+    prof_rust = 0.0
+    prof_h2d = 0.0
+    prof_fwd = 0.0
+    prof_card = 0.0
+    prof_d2h = 0.0
+    device_generator: torch.Generator | None = None
+    if device.type != "cpu":
+        try:
+            dev_seed = int(torch.randint(0, 2**31 - 1, (1,), generator=generator).item())
+            device_generator = torch.Generator(device=device).manual_seed(dev_seed)
+        except Exception:
+            device_generator = None
+
+    def _prof_sync() -> None:
+        if device.type == "mps":
+            torch.mps.synchronize()
+        elif device.type == "cuda":
+            torch.cuda.synchronize()
+
     t0 = time.perf_counter()
     for step in range(steps_per_env):
         idx = idx_grid[:, step]
         if use_plr:
             row_task_ids[idx] = plr_active_ids
+        if prof_on:
+            _t_h2d0 = time.perf_counter()
         g, groups, cats, pad = native_token_tensors(
             global_buf,
             group_buf,
@@ -907,14 +930,25 @@ def collect_rollout_native(
             if use_priv
             else None
         )
-        mask_t = torch.from_numpy(masks.view(np.bool_)).to(device)
+        mask_t = (
+            None
+            if (use_pointer and teacher_policy is None)
+            else torch.from_numpy(masks.view(np.bool_)).to(device)
+        )
         if use_subset and (not use_fused_pointer or step == 0):
+            if prof_on:
+                _t_init0 = time.perf_counter()
             env.write_combat_subsets_into(
                 play_m, play_f, play_c, disc_m, disc_f, disc_c
             )
-        pointer_tensors: dict[str, torch.Tensor] = {}
+            if prof_on:
+                prof_rust += time.perf_counter() - _t_init0
+        pointer_tensors: dict[str, Any] = {}
+        any_card_active = False
         if use_pointer:
             if not use_fused_pointer or step == 0:
+                if prof_on:
+                    _t_init1 = time.perf_counter()
                 env.write_pointer_masks_into(
                     state.action_type_mask_buf,
                     state.entity_mask_buf,
@@ -924,6 +958,8 @@ def collect_rollout_native(
                     state.card_allowed_buf,
                     state.card_forced_buf,
                 )
+                if prof_on:
+                    prof_rust += time.perf_counter() - _t_init1
             assert at_bits is not None and ent_shifts is not None
             at_u32 = state.action_type_mask_buf
             ent_u64 = state.entity_mask_buf
@@ -931,30 +967,46 @@ def collect_rollout_native(
             ent_bool = (
                 (ent_u64[:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
             ).astype(bool)
+            any_card_active = bool(state.card_active_buf.any())
             pointer_tensors = {
                 "action_type_mask": torch.from_numpy(at_bool).to(device),
                 "entity_mask": torch.from_numpy(ent_bool).to(device),
-                "card_active": torch.from_numpy(
-                    state.card_active_buf.astype(np.int64)
-                ).to(device),
-                "card_min": torch.from_numpy(
-                    state.card_min_buf.astype(np.int64)
-                ).to(device),
-                "card_max": torch.from_numpy(
-                    state.card_max_buf.astype(np.int64)
-                ).to(device),
-                "card_allowed": torch.from_numpy(
-                    state.card_allowed_buf.astype(np.int64)
-                ).to(device),
-                "card_forced": torch.from_numpy(
-                    state.card_forced_buf.astype(np.int64)
-                ).to(device),
+                "card_active": (
+                    torch.from_numpy(state.card_active_buf.astype(np.int64)).to(device)
+                    if any_card_active
+                    else None
+                ),
+                "card_min": (
+                    torch.from_numpy(state.card_min_buf.astype(np.int64)).to(device)
+                    if any_card_active
+                    else None
+                ),
+                "card_max": (
+                    torch.from_numpy(state.card_max_buf.astype(np.int64)).to(device)
+                    if any_card_active
+                    else None
+                ),
+                "card_allowed": (
+                    torch.from_numpy(state.card_allowed_buf.astype(np.int64)).to(device)
+                    if any_card_active
+                    else None
+                ),
+                "card_forced": (
+                    torch.from_numpy(state.card_forced_buf.astype(np.int64)).to(device)
+                    if any_card_active
+                    else None
+                ),
             }
+        if prof_on:
+            _prof_sync()
+            prof_h2d += time.perf_counter() - _t_h2d0
         t_dec = time.perf_counter()
-        with torch.no_grad():
+        card_timer_step: list[float] | None = [] if prof_on else None
+        with torch.inference_mode():
             forward_kwargs: dict[str, Any] = {}
             if use_pointer:
                 forward_kwargs["entity_mask"] = pointer_tensors["entity_mask"]
+                forward_kwargs["compute_pointer_entity"] = False
             out = model(g, groups, cats, pad, privileged=priv_t, **forward_kwargs)
             pointer_sample: dict[str, torch.Tensor] | None = None
             if use_pointer:
@@ -971,12 +1023,15 @@ def collect_rollout_native(
                     card_forced=pointer_tensors["card_forced"],
                     action_mode=action_mode,
                     generator=generator,
+                    device_generator=device_generator,
                     need_entropy=False,
+                    card_timer_out=card_timer_step,
+                    has_any_card_active=any_card_active,
                 )
                 actions_cpu = pointer_sample["action_types"].detach().cpu()
-                log_probs = None
-                probs = None
+                logp_act = None
             else:
+                assert mask_t is not None
                 log_probs, probs = masked_distribution(out["policy_logits"], mask_t)
                 if action_mode == "argmax":
                     actions_cpu = log_probs.detach().cpu().argmax(dim=-1)
@@ -984,15 +1039,11 @@ def collect_rollout_native(
                     actions_cpu = torch.multinomial(
                         probs.detach().cpu(), num_samples=1, generator=generator
                     ).squeeze(1)
-            actions_dev = actions_cpu.to(device)
-            logp_act = (
-                None
-                if pointer_sample is not None
-                else log_probs.gather(1, actions_dev.unsqueeze(1)).squeeze(1)
-            )
-            values_t = out["value"].reshape(-1)
+                actions_dev = actions_cpu.to(device)
+                logp_act = log_probs.gather(1, actions_dev.unsqueeze(1)).squeeze(1)
+            values_t = out["value"].reshape(-1).float()
             if use_subset:
-                subset_idx_np, subset_logp = _score_and_select_active_subsets(
+                subset_idx_dev, subset_logp_dev = _score_and_select_active_subsets(
                     model=model,
                     cls_out=out["features"],
                     hand_out=out["hand_out"],
@@ -1007,35 +1058,89 @@ def collect_rollout_native(
                     action_mode=action_mode,
                     generator=generator,
                     device=device,
+                    device_generator=device_generator,
+                    return_device_tensors=(device.type != "cpu"),
                 )
             else:
-                subset_idx_np = np.zeros(n_envs, dtype=np.int64)
-                subset_logp = torch.zeros(n_envs, dtype=torch.float32)
+                subset_idx_dev = None
+                subset_logp_dev = None
+        if prof_on:
+            _prof_sync()
+            _card_s = sum(card_timer_step) if card_timer_step else 0.0
+            prof_card += _card_s
+            prof_fwd += max(0.0, (time.perf_counter() - t_dec) - _card_s)
+            _t_d2h0 = time.perf_counter()
         batch_ms = (time.perf_counter() - t_dec) * 1000.0
         latencies_ms.append(batch_ms / max(1, n_envs))
         actions_np = actions_cpu.numpy().astype(np.int64, copy=False)
-        if pointer_sample is not None:
-            entity_slots_np = (
-                pointer_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
-            )
-            card_targets_np = (
-                pointer_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
-            )
-            logp_np = (
+        if pointer_sample is not None and device.type != "cpu":
+            # Fused D2H: 1 int64 transfer + 1 float32 transfer instead of 6 separate syncs.
+            base_lp_dev = (
                 pointer_sample["type_logp"]
                 + pointer_sample["entity_logp"]
                 + pointer_sample["card_logp"]
-            ).detach().cpu().float().numpy().astype(np.float32, copy=True)
+            ).float()
+            if use_subset and isinstance(subset_idx_dev, torch.Tensor) and isinstance(subset_logp_dev, torch.Tensor):
+                int_pack = torch.stack(
+                    [
+                        pointer_sample["entity_slots"].long(),
+                        pointer_sample["card_targets"].long(),
+                        subset_idx_dev.long(),
+                    ],
+                    dim=0,
+                ).detach().cpu().numpy()
+                entity_slots_np = int_pack[0]
+                card_targets_np = int_pack[1]
+                subset_idx_np = int_pack[2]
+                total_lp_dev = base_lp_dev + subset_logp_dev.float()
+            else:
+                int_pack = torch.stack(
+                    [
+                        pointer_sample["entity_slots"].long(),
+                        pointer_sample["card_targets"].long(),
+                    ],
+                    dim=0,
+                ).detach().cpu().numpy()
+                entity_slots_np = int_pack[0]
+                card_targets_np = int_pack[1]
+                subset_idx_np = np.zeros(n_envs, dtype=np.int64)
+                total_lp_dev = base_lp_dev
+            flt_pack = torch.stack([total_lp_dev, values_t], dim=0).detach().cpu().numpy()
+            logp_np = flt_pack[0].astype(np.float32, copy=True)
+            values_np = flt_pack[1].astype(np.float32, copy=False)
         else:
-            entity_slots_np = np.zeros(n_envs, dtype=np.int64)
-            card_targets_np = np.zeros(n_envs, dtype=np.int64)
-            logp_np = (
-                logp_act.detach().cpu().float().numpy().astype(np.float32, copy=True)
-            )
-        if use_subset:
-            logp_np = logp_np + subset_logp.detach().float().cpu().numpy().astype(
-                np.float32, copy=False
-            )
+            if pointer_sample is not None:
+                entity_slots_np = (
+                    pointer_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
+                )
+                card_targets_np = (
+                    pointer_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
+                )
+                logp_np = (
+                    pointer_sample["type_logp"]
+                    + pointer_sample["entity_logp"]
+                    + pointer_sample["card_logp"]
+                ).detach().cpu().float().numpy().astype(np.float32, copy=True)
+            else:
+                entity_slots_np = np.zeros(n_envs, dtype=np.int64)
+                card_targets_np = np.zeros(n_envs, dtype=np.int64)
+                assert logp_act is not None
+                logp_np = (
+                    logp_act.detach().cpu().float().numpy().astype(np.float32, copy=True)
+                )
+            if use_subset:
+                assert subset_idx_dev is not None and subset_logp_dev is not None
+                subset_idx_np = (
+                    subset_idx_dev.detach().cpu().numpy().astype(np.int64, copy=False)
+                    if isinstance(subset_idx_dev, torch.Tensor)
+                    else subset_idx_dev
+                )
+                logp_np = logp_np + subset_logp_dev.detach().float().cpu().numpy().astype(
+                    np.float32, copy=False
+                )
+            else:
+                subset_idx_np = np.zeros(n_envs, dtype=np.int64)
+            values_np = values_t.detach().cpu().numpy().astype(np.float32, copy=False)
         if use_pointer:
             bc = np.bincount(actions_np, minlength=POINTER_NUM_ACTION_TYPES)
             for at_val in range(POINTER_NUM_ACTION_TYPES):
@@ -1053,7 +1158,6 @@ def collect_rollout_native(
                 pointer_card_max_selected = max(
                     pointer_card_max_selected, int(counts.max())
                 )
-        values_np = values_t.detach().cpu().numpy().astype(np.float32, copy=False)
         card_masks_np = np.zeros(n_envs, dtype=np.uint32)
         if use_subset:
             play_rows = np.nonzero(actions_np == 3)[0]
@@ -1145,6 +1249,9 @@ def collect_rollout_native(
                 )
 
         if use_fused_pointer:
+            if prof_on:
+                prof_d2h += time.perf_counter() - _t_d2h0
+                _t_rust0 = time.perf_counter()
             infos = env.step_batch_pointer_full_zero_copy(
                 actions_np.astype(np.uint8),
                 entity_slots_np.astype(np.uint8),
@@ -1172,7 +1279,12 @@ def collect_rollout_native(
                 state.card_forced_buf,
                 full_infos=need_full_infos,
             )
+            if prof_on:
+                prof_rust += time.perf_counter() - _t_rust0
         elif use_pointer:
+            if prof_on:
+                prof_d2h += time.perf_counter() - _t_d2h0
+                _t_rust0 = time.perf_counter()
             infos = env.step_batch_pointer_zero_copy_tokens_priv(
                 actions_np.astype(np.uint8),
                 entity_slots_np.astype(np.uint8),
@@ -1189,6 +1301,8 @@ def collect_rollout_native(
                 priv_buf,
                 full_infos=True,
             )
+            if prof_on:
+                prof_rust += time.perf_counter() - _t_rust0
         elif (
             use_subset
             and use_priv
@@ -1344,10 +1458,18 @@ def collect_rollout_native(
         if use_priv
         else None
     )
-    with torch.no_grad():
+    with torch.inference_mode():
         bootstrap = (
-            model(g, groups, cats, pad, privileged=priv_bootstrap)["value"]
+            model(
+                g,
+                groups,
+                cats,
+                pad,
+                privileged=priv_bootstrap,
+                compute_pointer_entity=False,
+            )["value"]
             .reshape(-1)
+            .float()
             .detach()
             .cpu()
             .numpy()
@@ -1429,6 +1551,15 @@ def collect_rollout_native(
             "card_selected_total": int(pointer_card_selected_total),
             "card_max_selected": int(pointer_card_max_selected),
             "card_max_steps": int(POINTER_CARD_MAX_STEPS),
+        }
+    if prof_on:
+        info["collector_profile"] = {
+            "t_rust_step": round(float(prof_rust), 4),
+            "t_h2d_pack": round(float(prof_h2d), 4),
+            "t_gpu_fwd": round(float(prof_fwd), 4),
+            "t_card_targets": round(float(prof_card), 4),
+            "t_d2h_shm": round(float(prof_d2h), 4),
+            "total": round(float(elapsed), 4),
         }
     return buffer, advantages, returns, info
 

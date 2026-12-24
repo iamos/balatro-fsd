@@ -2816,6 +2816,8 @@ def run_ppo(
             async_child_config = {
                 "collector_script": str(Path(__file__).resolve()),
                 "producer_device": str(async_producer_device),
+                "producer_bf16": bool(getattr(args, "producer_bf16", True)),
+                "profile_collector": bool(getattr(args, "profile_collector", False)),
                 "torch_threads": int(args.torch_threads),
                 "model_cfg": dict(cfg),
                 "model_flags": model_flags,
@@ -3124,6 +3126,18 @@ def run_ppo(
             rollout_info = current_rollout["info"]
             rollout_info["pipeline_slot"] = pipeline_slot
             rollout_info["pipeline_policy_lag"] = pipeline_policy_lag
+            col_prof = rollout_info.get("collector_profile")
+            if isinstance(col_prof, dict):
+                print(
+                    f"[collector-profile] cycle={cycle_global + 1} "
+                    f"t_rust_step={col_prof['t_rust_step']:.4f} "
+                    f"t_h2d_pack={col_prof['t_h2d_pack']:.4f} "
+                    f"t_gpu_fwd={col_prof['t_gpu_fwd']:.4f} "
+                    f"t_card_targets={col_prof['t_card_targets']:.4f} "
+                    f"t_d2h_shm={col_prof['t_d2h_shm']:.4f} "
+                    f"total={col_prof['total']:.4f}",
+                    flush=True,
+                )
             steering_now = current_rollout["steering"]
             last_steering_final = steering_now
             next_seed += 1
