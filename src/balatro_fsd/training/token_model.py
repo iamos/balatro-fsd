@@ -53,6 +53,30 @@ POINTER_CARD_STOP_INDEX = 16
 POINTER_ACT_PICK_PACK_ITEM = 11
 POINTER_ACT_USE_CONSUMABLE = 15
 
+# Fixed batch-size buckets for dynamic active-row subgraphs (mitigates MPSGraph
+# variable-shape cache growth / recompilation, #181213; device-neutral).
+FIXED_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 512, 1024, 2048, 4096)
+
+
+def next_fixed_bucket(k: int, buckets: tuple[int, ...] = FIXED_BUCKETS) -> int:
+    """Return smallest bucket ``b >= k`` from ``buckets`` (or ``k`` if larger)."""
+    ki = int(k)
+    for b in buckets:
+        if ki <= b:
+            return b
+    return ki
+
+
+def pad_first_dim(
+    t: torch.Tensor, target: int, value: float | int | bool = 0
+) -> torch.Tensor:
+    """Pad ``t`` along dim 0 to ``target`` with a non-grad constant fill value."""
+    n = int(t.shape[0])
+    if n >= target:
+        return t
+    pad = t.new_full((target - n, *t.shape[1:]), value)
+    return torch.cat([t, pad], dim=0)
+
 
 class PrivilegedCriticMLP(nn.Module):
     """Asymmetric critic MLP: ``value = base(cls) + residual([cls, privileged])``.
@@ -1020,16 +1044,17 @@ class BalatroEntityTokenTransformer(nn.Module):
             return out_logp, out_ent
 
         a_bsz = int(active_idx.numel())
-        allowed_a = allowed.index_select(0, active_idx)
-        forced_a = forced.index_select(0, active_idx)
-        min_k_a = min_k.index_select(0, active_idx)
-        max_k_a = max_k.index_select(0, active_idx)
-        atype_a = atype.index_select(0, active_idx)
-        slot_c_a = slot_c.index_select(0, active_idx)
-        encoded_a = encoded.index_select(0, active_idx)
-        hand_out_a = hand_out.index_select(0, active_idx)
-        pad_mask_a = pad_mask.index_select(0, active_idx)
-        row_index = torch.arange(a_bsz, device=device)
+        bucket = next_fixed_bucket(a_bsz)
+        allowed_a = pad_first_dim(allowed.index_select(0, active_idx), bucket, 0)
+        forced_a = pad_first_dim(forced.index_select(0, active_idx), bucket, 0)
+        min_k_a = pad_first_dim(min_k.index_select(0, active_idx), bucket, 0)
+        max_k_a = pad_first_dim(max_k.index_select(0, active_idx), bucket, 0)
+        atype_a = pad_first_dim(atype.index_select(0, active_idx), bucket, 0)
+        slot_c_a = pad_first_dim(slot_c.index_select(0, active_idx), bucket, 0)
+        encoded_a = pad_first_dim(encoded.index_select(0, active_idx), bucket, 0.0)
+        hand_out_a = pad_first_dim(hand_out.index_select(0, active_idx), bucket, 0.0)
+        pad_mask_a = pad_first_dim(pad_mask.index_select(0, active_idx), bucket, True)
+        row_index = torch.arange(bucket, device=device)
 
         type_e = self.pointer_type_embed(atype_a)
         entity_out = encoded_a[row_index, slot_c_a]
@@ -1037,11 +1062,15 @@ class BalatroEntityTokenTransformer(nn.Module):
         hand_key = self.pointer_card_key(hand_out_a)
         hand_val = self.pointer_card_val(hand_out_a)
         hand_valid_bits = self._hand_valid_bits(pad_mask_a, self._hand_start, 16)
-        target_bits = (
-            target_hand_mask.to(device=device, dtype=torch.long)
-            .reshape(-1)
-            .index_select(0, active_idx)
-            & 0xFFFF
+        target_bits = pad_first_dim(
+            (
+                target_hand_mask.to(device=device, dtype=torch.long)
+                .reshape(-1)
+                .index_select(0, active_idx)
+                & 0xFFFF
+            ),
+            bucket,
+            0,
         )
 
         bit_pos = self._card_bit_pos
@@ -1059,10 +1088,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             )
             != 0
         )
-        # Zero-sync scatter into [a_bsz, POINTER_CARD_MAX_STEPS + 1]; invalid entries
+        # Zero-sync scatter into [bucket, POINTER_CARD_MAX_STEPS + 1]; invalid entries
         # land in the trailing dummy column and are sliced away.
         slots_ext = torch.full(
-            (a_bsz, POINTER_CARD_MAX_STEPS + 1),
+            (bucket, POINTER_CARD_MAX_STEPS + 1),
             POINTER_CARD_STOP_INDEX,
             dtype=torch.long,
             device=device,
@@ -1081,20 +1110,20 @@ class BalatroEntityTokenTransformer(nn.Module):
         )
         src_val = torch.where(
             rank_valid,
-            bit_pos.unsqueeze(0).expand(a_bsz, 16),
+            bit_pos.unsqueeze(0).expand(bucket, 16),
             torch.full_like(rank, POINTER_CARD_STOP_INDEX),
         )
         slots_ext.scatter_(1, dst_col, src_val)
         slots = slots_ext[:, :POINTER_CARD_MAX_STEPS]
 
-        active_all = torch.ones(a_bsz, dtype=torch.bool, device=device)
-        selected_bits = torch.zeros(a_bsz, dtype=torch.long, device=device)
-        chosen_count = torch.zeros(a_bsz, dtype=torch.long, device=device)
+        active_all = torch.ones(bucket, dtype=torch.bool, device=device)
+        selected_bits = torch.zeros(bucket, dtype=torch.long, device=device)
+        chosen_count = torch.zeros(bucket, dtype=torch.long, device=device)
         prev_sum = torch.zeros(
-            (a_bsz, self.d_model), dtype=q_base.dtype, device=device
+            (bucket, self.d_model), dtype=q_base.dtype, device=device
         )
-        total_logp = torch.zeros(a_bsz, dtype=torch.float32, device=device)
-        total_ent = torch.zeros(a_bsz, dtype=torch.float32, device=device)
+        total_logp = torch.zeros(bucket, dtype=torch.float32, device=device)
+        total_ent = torch.zeros(bucket, dtype=torch.float32, device=device)
         for t in range(POINTER_CARD_MAX_STEPS):
             step_active = active_all & (t < max_k_a) & (
                 (t < count_raw) | ((t == count_raw) & (count_raw < max_k_a))
@@ -1131,8 +1160,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             prev_sum = prev_sum + torch.where(
                 take_slot.unsqueeze(1), gathered.to(dtype=prev_sum.dtype), 0.0
             )
-        out_logp.index_copy_(0, active_idx, total_logp)
-        out_ent.index_copy_(0, active_idx, total_ent)
+        out_logp.index_copy_(0, active_idx, total_logp[:a_bsz])
+        out_ent.index_copy_(0, active_idx, total_ent[:a_bsz])
         return out_logp, out_ent
 
     def sample_pointer_card_targets(
@@ -1326,23 +1355,30 @@ class BalatroEntityTokenTransformer(nn.Module):
                     device=cls_out.device,
                 )
                 if act_rows.numel() > 0:
+                    k_ent = int(act_rows.numel())
+                    ent_bucket = next_fixed_bucket(k_ent)
                     at_a = at_all.index_select(0, act_rows)
-                    cls_a = cls_out.index_select(0, act_rows)
-                    type_a = self.pointer_type_embed(at_a).to(dtype=cls_out.dtype)
-                    q_a = self.pointer_entity_query(torch.cat([cls_a, type_a], dim=-1))
-                    k_a = self.pointer_entity_key(
-                        encoded.index_select(0, act_rows)[:, :POINTER_ENTITY_SEQ_LEN, :]
+                    at_pad = pad_first_dim(at_a, ent_bucket, 0)
+                    cls_pad = pad_first_dim(cls_out.index_select(0, act_rows), ent_bucket, 0.0)
+                    enc_pad = pad_first_dim(
+                        encoded.index_select(0, act_rows)[:, :POINTER_ENTITY_SEQ_LEN, :],
+                        ent_bucket,
+                        0.0,
                     )
-                    sel_a = torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1) * (
+                    type_a = self.pointer_type_embed(at_pad).to(dtype=cls_out.dtype)
+                    q_a = self.pointer_entity_query(torch.cat([cls_pad, type_a], dim=-1))
+                    k_a = self.pointer_entity_key(enc_pad)
+                    sel_pad = torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1) * (
                         self.d_model ** -0.5
                     )
+                    sel_a = sel_pad[:k_ent]
                     if entity_mask_in is not None:
                         em_a = (
                             entity_mask_in.to(device=sel_a.device, dtype=torch.bool)
                             .index_select(0, act_rows)
                         )
                         em_sel = em_a[
-                            torch.arange(act_rows.numel(), device=sel_a.device),
+                            torch.arange(k_ent, device=sel_a.device),
                             at_a,
                             :POINTER_ENTITY_SEQ_LEN,
                         ]

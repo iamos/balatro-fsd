@@ -46,6 +46,8 @@ from balatro_fsd.training.token_model import (
     SUBSET_FEAT_DIM,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
+    next_fixed_bucket,
+    pad_first_dim,
 )
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
@@ -1009,14 +1011,16 @@ def fill_anchor_logits(
                     if rows_t.numel() == 0:
                         continue
                     counts_a = sub_act[f"{prefix}_counts_act"]
+                    k_rows = int(rows_t.numel())
+                    bucket = next_fixed_bucket(k_rows)
                     sub_logits = scorer(
-                        cls_out.index_select(0, rows_t),
-                        hand_out.index_select(0, rows_t),
-                        hand_valid.index_select(0, rows_t),
-                        sub_act[f"{prefix}_masks_act"],
-                        sub_act[f"{prefix}_feats_act"],
-                        counts_a,
-                    ).float()
+                        pad_first_dim(cls_out.index_select(0, rows_t), bucket, 0.0),
+                        pad_first_dim(hand_out.index_select(0, rows_t), bucket, 0.0),
+                        pad_first_dim(hand_valid.index_select(0, rows_t), bucket, False),
+                        pad_first_dim(sub_act[f"{prefix}_masks_act"], bucket, 0),
+                        pad_first_dim(sub_act[f"{prefix}_feats_act"], bucket, 0.0),
+                        pad_first_dim(counts_a, bucket, 1),
+                    )[:k_rows].float()
                     m = sub_logits.shape[1]
                     valid = torch.arange(m, device=device).unsqueeze(
                         0

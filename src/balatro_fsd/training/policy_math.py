@@ -47,6 +47,8 @@ from balatro_fsd.training.token_model import (
     SUBSET_FEAT_DIM,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
+    next_fixed_bucket,
+    pad_first_dim,
 )
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
@@ -1380,14 +1382,17 @@ def _sparse_subset_log_prob_and_entropy(
         else:
             if feats_a.dtype == torch.float16:
                 feats_a = feats_a.float()
-        logits_r = scorer(
-            cls_out.index_select(0, rows),
-            hand_out.index_select(0, rows),
-            hand_valid.index_select(0, rows),
-            masks_a,
-            feats_a,
-            counts_a,
-        ).float()
+        k_rows = int(rows.numel())
+        bucket = next_fixed_bucket(k_rows)
+        logits_pad = scorer(
+            pad_first_dim(cls_out.index_select(0, rows), bucket, 0.0),
+            pad_first_dim(hand_out.index_select(0, rows), bucket, 0.0),
+            pad_first_dim(hand_valid.index_select(0, rows), bucket, False),
+            pad_first_dim(masks_a, bucket, 0),
+            pad_first_dim(feats_a, bucket, 0.0),
+            pad_first_dim(counts_a, bucket, 1),
+        )
+        logits_r = logits_pad[:k_rows].float()
         m = logits_r.shape[1]
         valid = torch.arange(m, device=device).unsqueeze(0) < counts_a.unsqueeze(1)
         log_probs = F.log_softmax(logits_r.masked_fill(~valid, -1.0e9), dim=-1)
