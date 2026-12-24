@@ -509,16 +509,61 @@ def _atomic_save_payload(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _snapshot_to_cpu(obj: Any) -> Any:
-    """Recursively detach/copy tensors to CPU and copy metadata containers."""
-    if isinstance(obj, torch.Tensor):
-        return obj.detach().to("cpu").clone()
-    if isinstance(obj, dict):
-        return {k: _snapshot_to_cpu(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_snapshot_to_cpu(v) for v in obj]
-    if isinstance(obj, tuple):
-        return tuple(_snapshot_to_cpu(v) for v in obj)
-    return copy.deepcopy(obj)
+    """Recursively detach/copy tensors to CPU using 1 batched D2H transfer per dtype."""
+    by_dtype: dict[torch.dtype, list[torch.Tensor]] = {}
+    by_dtype_meta: dict[torch.dtype, list[tuple[torch.Size, int, int]]] = {}
+    offset_by_dtype: dict[torch.dtype, int] = {}
+    token_map: dict[int, tuple[torch.dtype, int]] = {}
+
+    def _collect(x: Any) -> None:
+        if isinstance(x, torch.Tensor):
+            if x.device.type != "cpu" and id(x) not in token_map:
+                dt = x.dtype
+                flat = x.detach().reshape(-1)
+                lst = by_dtype.setdefault(dt, [])
+                meta = by_dtype_meta.setdefault(dt, [])
+                start = offset_by_dtype.get(dt, 0)
+                n_el = int(flat.numel())
+                idx = len(lst)
+                lst.append(flat)
+                meta.append((x.shape, start, n_el))
+                offset_by_dtype[dt] = start + n_el
+                token_map[id(x)] = (dt, idx)
+        elif isinstance(x, dict):
+            for v in x.values():
+                _collect(v)
+        elif isinstance(x, (list, tuple)):
+            for v in x:
+                _collect(v)
+
+    _collect(obj)
+    transferred: dict[torch.dtype, list[torch.Tensor]] = {}
+    for dt, flats in by_dtype.items():
+        if not flats:
+            continue
+        flat_cpu = torch.cat(flats, dim=0).to("cpu")
+        meta = by_dtype_meta[dt]
+        # Pure CPU memcpy clones so each saved tensor owns independent storage.
+        transferred[dt] = [
+            flat_cpu[s : s + length].reshape(shape).clone()
+            for shape, s, length in meta
+        ]
+
+    def _rebuild(x: Any) -> Any:
+        if isinstance(x, torch.Tensor):
+            if x.device.type == "cpu":
+                return x.detach().clone()
+            dt, idx = token_map[id(x)]
+            return transferred[dt][idx]
+        if isinstance(x, dict):
+            return {k: _rebuild(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [_rebuild(v) for v in x]
+        if isinstance(x, tuple):
+            return tuple(_rebuild(v) for v in x)
+        return copy.deepcopy(x)
+
+    return _rebuild(obj)
 
 
 class AsyncCheckpointSaver:
@@ -563,10 +608,24 @@ class AsyncCheckpointSaver:
         cycle: int | None = None,
         global_cycle: int | None = None,
         obs_version: str | None = None,
+        model_state_dict_cpu: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if model_state_dict_cpu is not None:
+            sd_cpu = {
+                k: (
+                    torch.from_numpy(np.array(v, copy=True))
+                    if isinstance(v, np.ndarray)
+                    else v.detach().to("cpu").clone()
+                    if isinstance(v, torch.Tensor)
+                    else copy.deepcopy(v)
+                )
+                for k, v in model_state_dict_cpu.items()
+            }
+        else:
+            sd_cpu = _snapshot_to_cpu(model.state_dict())
         payload: dict[str, Any] = {
             "config": copy.deepcopy(dict(cfg)),
-            "state_dict": _snapshot_to_cpu(model.state_dict()),
+            "state_dict": sd_cpu,
             "stats": copy.deepcopy(dict(stats)),
             "online_state": copy.deepcopy(dict(online_state)),
         }
@@ -607,6 +666,7 @@ class AsyncCheckpointSaver:
         cycle: int | None = None,
         global_cycle: int | None = None,
         obs_version: str | None = None,
+        model_state_dict_cpu: dict[str, Any] | None = None,
     ) -> None:
         payload = self._build_payload(
             model,
@@ -618,6 +678,7 @@ class AsyncCheckpointSaver:
             cycle=cycle,
             global_cycle=global_cycle,
             obs_version=obs_version,
+            model_state_dict_cpu=model_state_dict_cpu,
         )
         self.submit_payload(path, payload)
 

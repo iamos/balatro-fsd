@@ -1360,7 +1360,7 @@ fn run_env_stdio() -> Result<(), String> {
                         let snap = extract_snapshot(g);
                         let mut picks = smart_discard_indices(&snap, &mask, combat);
                         if picks.is_empty() {
-                            picks = mask.forced_hand_indices.clone();
+                            picks = mask.forced_hand_indices;
                             for i in 0..snap.hand.len() {
                                 if picks.len() >= 5 {
                                     break;

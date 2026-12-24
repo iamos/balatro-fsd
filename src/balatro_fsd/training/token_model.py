@@ -162,11 +162,11 @@ class SubsetScorerHead(nn.Module):
             self.play_score_prior = None
         # Non-persistent index/scale buffers to avoid per-forward allocations and H2D copies.
         self.register_buffer(
-            "_bit_pos", torch.arange(16, dtype=torch.long), persistent=False
+            "_bit_pos", torch.arange(16, dtype=torch.int32), persistent=False
         )
         self.register_buffer(
             "_slot_idx",
-            torch.arange(SUBSET_MAX, dtype=torch.long).unsqueeze(0),
+            torch.arange(SUBSET_MAX, dtype=torch.int32).unsqueeze(0),
             persistent=False,
         )
         if self.is_play:
@@ -176,52 +176,31 @@ class SubsetScorerHead(nn.Module):
         else:
             self._play_scale = None
 
-
-    def forward(
+    @torch.no_grad()
+    def precompute_static_phys(
         self,
-        cls_out: torch.Tensor,
-        hand_out: torch.Tensor,
-        hand_valid: torch.Tensor,
-        masks: torch.Tensor,
         feats: torch.Tensor,
         counts: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return ``[B, M]`` subset logits; slots ``>= counts`` are masked to ``-1e9``."""
-        b, m, _ = feats.shape
-        h_slots = hand_out.shape[1]
-        dtype = hand_out.dtype
-        device = hand_out.device
-        masks_l = masks.to(device=device, dtype=torch.long)
-        bit_pos = (
-            self._bit_pos[:h_slots]
-            if h_slots <= self._bit_pos.numel()
-            else torch.arange(h_slots, device=device, dtype=torch.long)
-        )
-        m_bin = ((masks_l.unsqueeze(-1) >> bit_pos) & 1).to(dtype=dtype)
-        valid_hand = hand_valid.to(device=device, dtype=dtype).unsqueeze(-1)
-        hand_h = hand_out.to(dtype=dtype)
-        # Algebraically fused sel_sum + keep_sum (2 bmm -> 1 bmm, zero state_dict change):
-        #   m_bin @ sel(h) + (valid * (1 - m_bin)) @ keep(h)
-        #   = m_bin @ (sel(h) - kh) + sum_i kh_i, where kh = keep(h) * valid.
-        kh = self.keep_proj(hand_h) * valid_hand
-        net_proj = self.sel_proj(hand_h) - kh
-        pool_sum = torch.bmm(m_bin, net_proj) + kh.sum(dim=1, keepdim=True)
-        ctx = self.cls_proj(cls_out.to(dtype=dtype)).unsqueeze(1)
-        # Keep col_max / diff / rel_max / is_col_max in fp32 so 1e-6 never underflows bf16.
+        *,
+        out_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Precompute static fp32-derived physics features and optional play score_ratio."""
+        _b, m, _ = feats.shape
+        device = feats.device
         feats_f = feats.to(device=device, dtype=torch.float32)
         slot_idx = (
-            self._slot_idx[:, :m]
+            self._slot_idx[:, :m].to(device=device)
             if m <= self._slot_idx.shape[1]
-            else torch.arange(m, device=device).unsqueeze(0)
+            else torch.arange(m, device=device, dtype=torch.int32).unsqueeze(0)
         )
-        counts_l = counts.to(device=device, dtype=torch.long).reshape(-1, 1)
-        valid_mask = slot_idx < counts_l
+        counts_i = counts.to(device=device, dtype=torch.int32).reshape(-1, 1)
+        valid_mask = slot_idx < counts_i
         neg_fill = -1.0e9
         col_max = feats_f.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(
             dim=1, keepdim=True
         )
         col_max = torch.where(
-            (counts_l > 0).unsqueeze(-1),
+            (counts_i > 0).unsqueeze(-1),
             col_max,
             torch.zeros_like(col_max),
         )
@@ -233,7 +212,88 @@ class SubsetScorerHead(nn.Module):
         is_col_max = (
             (feats_f >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)
         ).to(dtype=torch.float32)
-        phys_in = torch.cat([feats_f, rel_max, is_col_max], dim=-1).to(dtype=dtype)
+        phys_in = torch.cat([feats_f, rel_max, is_col_max], dim=-1)
+        if out_dtype is not None and phys_in.dtype != out_dtype:
+            phys_in = phys_in.to(dtype=out_dtype)
+        score_ratio: torch.Tensor | None = None
+        if self.is_play:
+            f0 = feats_f[..., 0]
+            row_max = f0.masked_fill(~valid_mask, -1.0e9).amax(dim=1, keepdim=True)
+            row_max = torch.where(
+                (counts_i > 0).reshape(-1, 1),
+                row_max,
+                torch.zeros_like(row_max),
+            )
+            score_ratio = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
+            score_ratio = torch.where(
+                valid_mask, score_ratio, torch.zeros_like(score_ratio)
+            )
+        return phys_in, score_ratio
+
+    def forward(
+        self,
+        cls_out: torch.Tensor,
+        hand_out: torch.Tensor,
+        hand_valid: torch.Tensor,
+        masks: torch.Tensor,
+        feats: torch.Tensor,
+        counts: torch.Tensor,
+        *,
+        precomputed_phys_in: torch.Tensor | None = None,
+        precomputed_score_ratio: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return ``[B, M]`` subset logits; slots ``>= counts`` are masked to ``-1e9``."""
+        b, m, _ = feats.shape
+        h_slots = hand_out.shape[1]
+        dtype = hand_out.dtype
+        device = hand_out.device
+        masks_i = masks.to(device=device, dtype=torch.int32)
+        bit_pos = (
+            self._bit_pos[:h_slots]
+            if h_slots <= self._bit_pos.numel()
+            else torch.arange(h_slots, device=device, dtype=torch.int32)
+        )
+        m_bin = ((masks_i.unsqueeze(-1) >> bit_pos) & 1).to(dtype=dtype)
+        valid_hand = hand_valid.to(device=device, dtype=dtype).unsqueeze(-1)
+        hand_h = hand_out.to(dtype=dtype)
+        # Algebraically fused sel_sum + keep_sum (2 bmm -> 1 bmm, zero state_dict change):
+        #   m_bin @ sel(h) + (valid * (1 - m_bin)) @ keep(h)
+        #   = m_bin @ (sel(h) - kh) + sum_i kh_i, where kh = keep(h) * valid.
+        kh = self.keep_proj(hand_h) * valid_hand
+        net_proj = self.sel_proj(hand_h) - kh
+        pool_sum = torch.bmm(m_bin, net_proj) + kh.sum(dim=1, keepdim=True)
+        ctx = self.cls_proj(cls_out.to(dtype=dtype)).unsqueeze(1)
+        slot_idx = (
+            self._slot_idx[:, :m]
+            if m <= self._slot_idx.shape[1]
+            else torch.arange(m, device=device, dtype=torch.int32).unsqueeze(0)
+        )
+        counts_i = counts.to(device=device, dtype=torch.int32).reshape(-1, 1)
+        valid_mask = slot_idx < counts_i
+        if precomputed_phys_in is not None:
+            phys_in = precomputed_phys_in.to(device=device, dtype=dtype)
+            feats_f = None
+        else:
+            # Keep col_max / diff / rel_max / is_col_max in fp32 so 1e-6 never underflows bf16.
+            feats_f = feats.to(device=device, dtype=torch.float32)
+            neg_fill = -1.0e9
+            col_max = feats_f.masked_fill(~valid_mask.unsqueeze(-1), neg_fill).amax(
+                dim=1, keepdim=True
+            )
+            col_max = torch.where(
+                (counts_i > 0).unsqueeze(-1),
+                col_max,
+                torch.zeros_like(col_max),
+            )
+            diff = feats_f - col_max
+            if self.is_play:
+                assert self._play_scale is not None
+                diff = diff * self._play_scale.to(device=device, dtype=torch.float32)
+            rel_max = diff.clamp(-5.0, 0.0)
+            is_col_max = (
+                (feats_f >= col_max - 1.0e-6) & valid_mask.unsqueeze(-1)
+            ).to(dtype=torch.float32)
+            phys_in = torch.cat([feats_f, rel_max, is_col_max], dim=-1).to(dtype=dtype)
         phys = self.phys_proj(phys_in)
         h = self.norm(pool_sum + ctx + phys)
         logits = self.out(torch.nn.functional.gelu(self.ff(h))).squeeze(-1)
@@ -242,20 +302,27 @@ class SubsetScorerHead(nn.Module):
                 f"subset scorer expected logits shape {(b, m)}, got {tuple(logits.shape)}"
             )
         if self.is_play and self.play_score_prior is not None:
-            # Pure-physics score ratio in [0, 1]: feats[..., 0] is
-            # ln(1 + exact_score) / 16, so exp(16 * (f0 - f0_max)) is
-            # (1 + score) / (1 + max_score) over the valid subset slots.
-            f0 = feats_f[..., 0]
-            row_max = f0.masked_fill(~valid_mask, -1.0e9).amax(dim=1, keepdim=True)
-            row_max = torch.where(
-                (counts_l > 0).reshape(-1, 1),
-                row_max,
-                torch.zeros_like(row_max),
-            )
-            score_ratio = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
-            score_ratio = torch.where(
-                valid_mask, score_ratio, torch.zeros_like(score_ratio)
-            )
+            if precomputed_score_ratio is not None:
+                score_ratio = precomputed_score_ratio.to(
+                    device=device, dtype=torch.float32
+                )
+            else:
+                if feats_f is None:
+                    feats_f = feats.to(device=device, dtype=torch.float32)
+                # Pure-physics score ratio in [0, 1]: feats[..., 0] is
+                # ln(1 + exact_score) / 16, so exp(16 * (f0 - f0_max)) is
+                # (1 + score) / (1 + max_score) over the valid subset slots.
+                f0 = feats_f[..., 0]
+                row_max = f0.masked_fill(~valid_mask, -1.0e9).amax(dim=1, keepdim=True)
+                row_max = torch.where(
+                    (counts_i > 0).reshape(-1, 1),
+                    row_max,
+                    torch.zeros_like(row_max),
+                )
+                score_ratio = torch.exp((16.0 * (f0 - row_max)).clamp(min=-20.0, max=0.0))
+                score_ratio = torch.where(
+                    valid_mask, score_ratio, torch.zeros_like(score_ratio)
+                )
             logits = logits + (
                 self.play_score_prior.float() * score_ratio
             ).to(device=logits.device, dtype=logits.dtype)
@@ -729,9 +796,13 @@ class BalatroEntityTokenTransformer(nn.Module):
         dtype = self.global_proj[0].weight.dtype
         global_tok = self.global_proj(global_feats.to(dtype=dtype))
         global_tok = global_tok + self.type_embedding.weight[0]
-        tokens = [global_tok.unsqueeze(1)]
 
-        attr = self._attribute_sum(cat_ids.long()) if self.cat_embeddings is not None else None
+        cat_in = (
+            cat_ids
+            if cat_ids.dtype in (torch.int32, torch.int64)
+            else cat_ids.long()
+        )
+        attr = self._attribute_sum(cat_in) if self.cat_embeddings is not None else None
         group_projs_out = [
             self.group_projs[gi](group_feats[gi].to(dtype=dtype)).to(dtype)
             for gi in range(len(self.token_groups))
@@ -1032,35 +1103,57 @@ class BalatroEntityTokenTransformer(nn.Module):
         """
         device = encoded.device
         bsz = encoded.shape[0]
-        active, allowed, forced, min_k, max_k, atype, slot_c = (
-            self._pointer_card_meta_only(
-                device,
-                chosen_action_type,
-                chosen_entity_slot,
-                card_active,
-                card_min,
-                card_max,
-                card_allowed,
-                card_forced,
-            )
-        )
         out_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
         out_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
         if card_active_idx is not None:
             active_idx = card_active_idx.to(device=device, dtype=torch.long).reshape(-1)
+            if active_idx.numel() == 0:
+                return out_logp, out_ent
+            # Slice inputs to active rows BEFORE _pointer_card_meta_only (avoids 4096-row gather/where).
+            a_bsz = int(active_idx.numel())
+            bucket = next_fixed_bucket(a_bsz)
+            _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
+                self._pointer_card_meta_only(
+                    device,
+                    chosen_action_type.index_select(0, active_idx),
+                    chosen_entity_slot.index_select(0, active_idx),
+                    card_active.index_select(0, active_idx),
+                    card_min.index_select(0, active_idx),
+                    card_max.index_select(0, active_idx),
+                    card_allowed.index_select(0, active_idx),
+                    card_forced.index_select(0, active_idx),
+                )
+            )
+            allowed_a = pad_first_dim(allowed, bucket, 0)
+            forced_a = pad_first_dim(forced, bucket, 0)
+            min_k_a = pad_first_dim(min_k, bucket, 0)
+            max_k_a = pad_first_dim(max_k, bucket, 0)
+            atype_a = pad_first_dim(atype, bucket, 0)
+            slot_c_a = pad_first_dim(slot_c, bucket, 0)
         else:
+            active, allowed, forced, min_k, max_k, atype, slot_c = (
+                self._pointer_card_meta_only(
+                    device,
+                    chosen_action_type,
+                    chosen_entity_slot,
+                    card_active,
+                    card_min,
+                    card_max,
+                    card_allowed,
+                    card_forced,
+                )
+            )
             active_idx = torch.nonzero(active, as_tuple=False).squeeze(1)
-        if active_idx.numel() == 0:
-            return out_logp, out_ent
-
-        a_bsz = int(active_idx.numel())
-        bucket = next_fixed_bucket(a_bsz)
-        allowed_a = pad_first_dim(allowed.index_select(0, active_idx), bucket, 0)
-        forced_a = pad_first_dim(forced.index_select(0, active_idx), bucket, 0)
-        min_k_a = pad_first_dim(min_k.index_select(0, active_idx), bucket, 0)
-        max_k_a = pad_first_dim(max_k.index_select(0, active_idx), bucket, 0)
-        atype_a = pad_first_dim(atype.index_select(0, active_idx), bucket, 0)
-        slot_c_a = pad_first_dim(slot_c.index_select(0, active_idx), bucket, 0)
+            if active_idx.numel() == 0:
+                return out_logp, out_ent
+            a_bsz = int(active_idx.numel())
+            bucket = next_fixed_bucket(a_bsz)
+            allowed_a = pad_first_dim(allowed.index_select(0, active_idx), bucket, 0)
+            forced_a = pad_first_dim(forced.index_select(0, active_idx), bucket, 0)
+            min_k_a = pad_first_dim(min_k.index_select(0, active_idx), bucket, 0)
+            max_k_a = pad_first_dim(max_k.index_select(0, active_idx), bucket, 0)
+            atype_a = pad_first_dim(atype.index_select(0, active_idx), bucket, 0)
+            slot_c_a = pad_first_dim(slot_c.index_select(0, active_idx), bucket, 0)
         encoded_a = pad_first_dim(encoded.index_select(0, active_idx), bucket, 0.0)
         hand_out_a = pad_first_dim(hand_out.index_select(0, active_idx), bucket, 0.0)
         pad_mask_a = pad_first_dim(pad_mask.index_select(0, active_idx), bucket, True)
@@ -1191,8 +1284,13 @@ class BalatroEntityTokenTransformer(nn.Module):
         generator: torch.Generator | None = None,
         device_generator: torch.Generator | None = None,
         has_any_card_active: bool | None = None,
+        card_active_idx: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Autoregressively select hand cards (or stop) for active card-target rows only."""
+        """Autoregressively select hand cards (or stop) for active card-target rows only.
+
+        When ``card_active_idx`` ([K]) is provided, ``card_*`` may be pre-sliced to
+        shape ``[K, 9]`` (or full ``[B, 9]``) and ``torch.nonzero`` is skipped.
+        """
         device = encoded.device
         bsz = encoded.shape[0]
         out_target_bits = torch.zeros(bsz, dtype=torch.long, device=device)
@@ -1203,30 +1301,61 @@ class BalatroEntityTokenTransformer(nn.Module):
         assert card_min is not None and card_max is not None
         assert card_allowed is not None and card_forced is not None
 
-        active, allowed, forced, min_k, max_k, atype, slot_c = (
-            self._pointer_card_meta_only(
-                device,
-                chosen_action_type,
-                chosen_entity_slot,
-                card_active,
-                card_min,
-                card_max,
-                card_allowed,
-                card_forced,
+        if card_active_idx is not None:
+            active_idx = card_active_idx.to(device=device, dtype=torch.long).reshape(-1)
+            if active_idx.numel() == 0:
+                return out_target_bits, out_logp, out_ent
+            a_bsz = int(active_idx.numel())
+            presliced = int(card_active.shape[0]) == a_bsz and a_bsz != bsz
+            ca_in = card_active if presliced else card_active.index_select(0, active_idx)
+            cmin_in = card_min if presliced else card_min.index_select(0, active_idx)
+            cmax_in = card_max if presliced else card_max.index_select(0, active_idx)
+            call_in = card_allowed if presliced else card_allowed.index_select(0, active_idx)
+            cfor_in = card_forced if presliced else card_forced.index_select(0, active_idx)
+            _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
+                self._pointer_card_meta_only(
+                    device,
+                    chosen_action_type.index_select(0, active_idx),
+                    chosen_entity_slot.index_select(0, active_idx),
+                    ca_in,
+                    cmin_in,
+                    cmax_in,
+                    call_in,
+                    cfor_in,
+                )
             )
-        )
-        active_idx = torch.nonzero(active, as_tuple=False).squeeze(1)
-        if active_idx.numel() == 0:
-            return out_target_bits, out_logp, out_ent
+            bucket = next_fixed_bucket(a_bsz) if device.type != "cpu" else a_bsz
+            allowed_a = pad_first_dim(allowed, bucket, 0)
+            forced_a = pad_first_dim(forced, bucket, 0)
+            min_k_a = pad_first_dim(min_k, bucket, 0)
+            max_k_a = pad_first_dim(max_k, bucket, 0)
+            atype_a = pad_first_dim(atype, bucket, 0)
+            slot_c_a = pad_first_dim(slot_c, bucket, 0)
+        else:
+            active, allowed, forced, min_k, max_k, atype, slot_c = (
+                self._pointer_card_meta_only(
+                    device,
+                    chosen_action_type,
+                    chosen_entity_slot,
+                    card_active,
+                    card_min,
+                    card_max,
+                    card_allowed,
+                    card_forced,
+                )
+            )
+            active_idx = torch.nonzero(active, as_tuple=False).squeeze(1)
+            if active_idx.numel() == 0:
+                return out_target_bits, out_logp, out_ent
 
-        a_bsz = int(active_idx.numel())
-        bucket = next_fixed_bucket(a_bsz) if device.type != "cpu" else a_bsz
-        allowed_a = pad_first_dim(allowed.index_select(0, active_idx), bucket, 0)
-        forced_a = pad_first_dim(forced.index_select(0, active_idx), bucket, 0)
-        min_k_a = pad_first_dim(min_k.index_select(0, active_idx), bucket, 0)
-        max_k_a = pad_first_dim(max_k.index_select(0, active_idx), bucket, 0)
-        atype_a = pad_first_dim(atype.index_select(0, active_idx), bucket, 0)
-        slot_c_a = pad_first_dim(slot_c.index_select(0, active_idx), bucket, 0)
+            a_bsz = int(active_idx.numel())
+            bucket = next_fixed_bucket(a_bsz) if device.type != "cpu" else a_bsz
+            allowed_a = pad_first_dim(allowed.index_select(0, active_idx), bucket, 0)
+            forced_a = pad_first_dim(forced.index_select(0, active_idx), bucket, 0)
+            min_k_a = pad_first_dim(min_k.index_select(0, active_idx), bucket, 0)
+            max_k_a = pad_first_dim(max_k.index_select(0, active_idx), bucket, 0)
+            atype_a = pad_first_dim(atype.index_select(0, active_idx), bucket, 0)
+            slot_c_a = pad_first_dim(slot_c.index_select(0, active_idx), bucket, 0)
         encoded_a = pad_first_dim(encoded.index_select(0, active_idx), bucket, 0.0)
         hand_out_a = pad_first_dim(hand_out.index_select(0, active_idx), bucket, 0.0)
         pad_mask_a = pad_first_dim(pad_mask.index_select(0, active_idx), bucket, True)
@@ -1391,11 +1520,14 @@ class BalatroEntityTokenTransformer(nn.Module):
                             entity_mask_in.to(device=sel_a.device, dtype=torch.bool)
                             .index_select(0, act_rows)
                         )
-                        em_sel = em_a[
-                            torch.arange(k_ent, device=sel_a.device),
-                            at_a,
-                            :POINTER_ENTITY_SEQ_LEN,
-                        ]
+                        if em_a.ndim == 2:
+                            em_sel = em_a[:, :POINTER_ENTITY_SEQ_LEN]
+                        else:
+                            em_sel = em_a[
+                                torch.arange(k_ent, device=sel_a.device),
+                                at_a,
+                                :POINTER_ENTITY_SEQ_LEN,
+                            ]
                         sel_a = sel_a.masked_fill(~em_sel, -1.0e9)
                     ent_selected_logits.index_copy_(
                         0, act_rows, sel_a.to(dtype=ent_selected_logits.dtype)

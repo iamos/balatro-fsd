@@ -414,9 +414,10 @@ def sample_pointer_policy(
         elif device.type == "cuda":
             torch.cuda.synchronize()
         _t_card0 = time.perf_counter()
-    # CPU-side card-target gating: skip 5x H2D copies and GPU nonzero sync when no env
-    # sampled PickPackItem (11) or UseConsumable (15) with an active card-target entry.
+    # Exact CPU-side card-target gating: inspect (action_type, entity_slot) vs card_active
+    # so we transfer only active [K, 9] rows and skip torch.nonzero sync on device.
     card_gate_active = has_any_card_active
+    card_active_idx_np: np.ndarray | None = None
     if card_gate_active is not False and card_active is not None:
         if act_np_cached is None and device.type != "cpu" and isinstance(card_active, np.ndarray):
             actions_cpu_cached = action_types.detach().cpu()
@@ -433,6 +434,24 @@ def sample_pointer_policy(
                 )
                 if not (card_type_cand & ca_row).any():
                     card_gate_active = False
+                else:
+                    slot_np = entity_slots.detach().cpu().numpy().reshape(-1)
+                    meta = np.full(slot_np.shape[0], -1, dtype=np.int64)
+                    c_m = (slot_np >= 27) & (slot_np <= 30)
+                    p_m = (slot_np >= 39) & (slot_np <= 43)
+                    meta[c_m] = slot_np[c_m] - 27
+                    meta[p_m] = (slot_np[p_m] - 39) + 4
+                    row_ok = card_type_cand & (meta >= 0) & (slot_np < POINTER_ENTITY_SEQ_LEN)
+                    meta_s = np.clip(meta, 0, card_active.shape[1] - 1) if card_active.ndim == 2 else meta
+                    if card_active.ndim == 2:
+                        active_flag = card_active[np.arange(slot_np.shape[0]), meta_s] != 0
+                    else:
+                        active_flag = card_active.reshape(-1) != 0
+                    card_active_idx_np = np.nonzero(row_ok & active_flag)[0].astype(
+                        np.int64, copy=False
+                    )
+                    if card_active_idx_np.size == 0:
+                        card_gate_active = False
     if card_gate_active is False or card_active is None:
         card_targets = torch.zeros(bsz, dtype=torch.long, device=device)
         card_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
@@ -441,10 +460,34 @@ def sample_pointer_policy(
         assert card_min is not None and card_max is not None
         assert card_allowed is not None and card_forced is not None
 
-        def _card_to_dev(x: torch.Tensor | np.ndarray) -> torch.Tensor:
+        def _card_to_dev(
+            x: torch.Tensor | np.ndarray, *, rows: np.ndarray | None = None
+        ) -> torch.Tensor:
             if isinstance(x, np.ndarray):
-                return torch.from_numpy(x.astype(np.int64, copy=False)).to(device=device)
+                arr = x[rows] if rows is not None else x
+                if arr.dtype == np.uint32:
+                    arr = np.ascontiguousarray(arr, dtype=np.int32)
+                else:
+                    arr = np.ascontiguousarray(arr)
+                return torch.from_numpy(arr).to(device=device)
             return x.to(device=device)
+
+        if card_active_idx_np is not None:
+            active_idx_dev = torch.from_numpy(card_active_idx_np).to(
+                device=device, dtype=torch.long
+            )
+            ca_t = _card_to_dev(card_active, rows=card_active_idx_np)
+            cmin_t = _card_to_dev(card_min, rows=card_active_idx_np)
+            cmax_t = _card_to_dev(card_max, rows=card_active_idx_np)
+            call_t = _card_to_dev(card_allowed, rows=card_active_idx_np)
+            cfor_t = _card_to_dev(card_forced, rows=card_active_idx_np)
+        else:
+            active_idx_dev = None
+            ca_t = _card_to_dev(card_active)
+            cmin_t = _card_to_dev(card_min)
+            cmax_t = _card_to_dev(card_max)
+            call_t = _card_to_dev(card_allowed)
+            cfor_t = _card_to_dev(card_forced)
 
         card_targets, card_logp, card_entropy = model.sample_pointer_card_targets(
             out["pointer_encoded"],
@@ -452,15 +495,16 @@ def sample_pointer_policy(
             pad_mask,
             action_types,
             entity_slots,
-            _card_to_dev(card_active),
-            _card_to_dev(card_min),
-            _card_to_dev(card_max),
-            _card_to_dev(card_allowed),
-            _card_to_dev(card_forced),
+            ca_t,
+            cmin_t,
+            cmax_t,
+            call_t,
+            cfor_t,
             action_mode=action_mode,
             generator=generator,
             device_generator=device_generator,
             has_any_card_active=card_gate_active,
+            card_active_idx=active_idx_dev,
         )
     if card_timer_out is not None:
         if device.type == "mps":
@@ -489,20 +533,70 @@ def pointer_entity_log_prob_and_entropy(
     entity_mask: torch.Tensor,
     action_types: torch.Tensor,
     entity_slots: torch.Tensor,
+    *,
+    active_idx: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Per-row entity-pointer log-prob/entropy (0 on non-entity action types)."""
+    """Per-row entity-pointer log-prob/entropy (0 on non-entity action types).
+
+    Accepts either 3D ``entity_mask`` ``[B, 17, 49]`` or pre-selected 2D ``[B, 49]``.
+    When ``active_idx`` is provided, computes ``log_softmax``/entropy/backward only
+    on the active entity rows.
+    """
     device = pointer_entity_logits.device
     bsz = pointer_entity_logits.shape[0]
+    em = entity_mask.to(device=device, dtype=torch.bool)
+    if active_idx is not None:
+        act_rows = active_idx.to(device=device, dtype=torch.long).reshape(-1)
+        out_lp = torch.zeros(bsz, dtype=torch.float32, device=device)
+        out_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
+        use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
+        if act_rows.numel() == 0:
+            return out_lp, out_ent, use_entity
+        use_entity.index_fill_(0, act_rows, True)
+        slot_a = (
+            entity_slots.to(device=device, dtype=torch.long)
+            .reshape(-1)
+            .index_select(0, act_rows)
+        )
+        at_a = (
+            action_types.to(device=device, dtype=torch.long)
+            .reshape(-1)
+            .index_select(0, act_rows)
+        )
+        if pointer_entity_logits.ndim == 2:
+            sel_logits = pointer_entity_logits.index_select(0, act_rows).float()
+        else:
+            row_a = torch.arange(act_rows.numel(), device=device)
+            sel_logits = pointer_entity_logits.index_select(0, act_rows).float()[
+                row_a, at_a
+            ]
+        if em.ndim == 2:
+            sel_mask = em.index_select(0, act_rows)[:, :POINTER_ENTITY_SEQ_LEN]
+        else:
+            row_a = torch.arange(act_rows.numel(), device=device)
+            sel_mask = em.index_select(0, act_rows)[
+                row_a, at_a, :POINTER_ENTITY_SEQ_LEN
+            ]
+        log_probs = F.log_softmax(sel_logits.masked_fill(~sel_mask, -1e9), dim=-1)
+        probs = log_probs.exp()
+        slot_safe = slot_a.clamp(0, POINTER_ENTITY_SEQ_LEN - 1)
+        lp_a = log_probs.gather(1, slot_safe.unsqueeze(1)).squeeze(1)
+        ent_a = -(probs * log_probs).sum(dim=-1)
+        out_lp = out_lp.index_copy(0, act_rows, lp_a)
+        out_ent = out_ent.index_copy(0, act_rows, ent_a)
+        return out_lp, out_ent, use_entity
+
     at = action_types.to(device=device, dtype=torch.long).reshape(-1)
     slot = entity_slots.to(device=device, dtype=torch.long).reshape(-1)
-    em = entity_mask.to(device=device, dtype=torch.bool)
     row_idx = torch.arange(bsz, device=device)
     selected_logits = (
         pointer_entity_logits.float()
         if pointer_entity_logits.ndim == 2
         else pointer_entity_logits.float()[row_idx, at]
     )  # [B, 49]
-    selected_mask = em[row_idx, at]  # [B, 49]
+    selected_mask = (
+        em[:, :POINTER_ENTITY_SEQ_LEN] if em.ndim == 2 else em[row_idx, at]
+    )  # [B, 49]
     use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
     for t in POINTER_ENTITY_ACTION_TYPES:
         use_entity = use_entity | (at == t)
@@ -1426,6 +1520,9 @@ def _sparse_subset_log_prob_and_entropy(
     disc_chosen_act: torch.Tensor | None = None,
     play_teacher_lp_act: torch.Tensor | None = None,
     disc_teacher_lp_act: torch.Tensor | None = None,
+    play_phys_in_act: torch.Tensor | None = None,
+    play_score_ratio_act: torch.Tensor | None = None,
+    disc_phys_in_act: torch.Tensor | None = None,
     kl_temperature: float = 1.0,
     return_kl: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1474,6 +1571,8 @@ def _sparse_subset_log_prob_and_entropy(
         counts_a: torch.Tensor | None,
         chosen_a: torch.Tensor | None,
         teacher_lp_a: torch.Tensor | None = None,
+        phys_in_a: torch.Tensor | None = None,
+        score_ratio_a: torch.Tensor | None = None,
     ) -> None:
         if rows.numel() == 0:
             return
@@ -1485,10 +1584,17 @@ def _sparse_subset_log_prob_and_entropy(
             counts_a = counts_l.index_select(0, rows)
             chosen_a = chosen_l.index_select(0, rows)
         else:
-            if feats_a.dtype == torch.float16:
+            if phys_in_a is None and feats_a.dtype == torch.float16:
                 feats_a = feats_a.float()
         k_rows = int(rows.numel())
         bucket = next_fixed_bucket(k_rows)
+        scorer_kwargs: dict[str, torch.Tensor] = {}
+        if phys_in_a is not None:
+            scorer_kwargs["precomputed_phys_in"] = pad_first_dim(phys_in_a, bucket, 0.0)
+        if score_ratio_a is not None:
+            scorer_kwargs["precomputed_score_ratio"] = pad_first_dim(
+                score_ratio_a, bucket, 0.0
+            )
         logits_pad = scorer(
             pad_first_dim(cls_out.index_select(0, rows), bucket, 0.0),
             pad_first_dim(hand_out.index_select(0, rows), bucket, 0.0),
@@ -1496,6 +1602,7 @@ def _sparse_subset_log_prob_and_entropy(
             pad_first_dim(masks_a, bucket, 0),
             pad_first_dim(feats_a, bucket, 0.0),
             pad_first_dim(counts_a, bucket, 1),
+            **scorer_kwargs,
         )
         logits_r = logits_pad[:k_rows].float()
         m = logits_r.shape[1]
@@ -1527,6 +1634,8 @@ def _sparse_subset_log_prob_and_entropy(
         play_counts_act,
         play_chosen_act,
         play_teacher_lp_act,
+        play_phys_in_act,
+        play_score_ratio_act,
     )
     _branch(
         disc_idx,
@@ -1536,6 +1645,8 @@ def _sparse_subset_log_prob_and_entropy(
         disc_counts_act,
         disc_chosen_act,
         disc_teacher_lp_act,
+        disc_phys_in_act,
+        None,
     )
     mean_ent = row_ent.sum() / float(max(1, active_count))
     if return_kl:

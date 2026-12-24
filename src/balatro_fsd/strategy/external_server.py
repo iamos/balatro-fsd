@@ -31,7 +31,7 @@ def main() -> None:
     infer_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *msg_args: Any) -> None:
+        def log_message(self, format: str, *_msg_args: Any) -> None:
             return
 
         def _write_json(self, code: int, payload: dict[str, Any]) -> None:

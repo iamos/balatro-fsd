@@ -91,7 +91,6 @@ from balatro_fsd.training.token_online import (
     entropy_phase_weights,
     evaluate_buffer,
     fill_anchor_logits,
-    hl_gauss_cross_entropy_loss,
     hl_gauss_target_probs,
     kl_kickstart_beta,
     linear_lr_factor,
@@ -142,7 +141,6 @@ from balatro_fsd.training.native_collector import (
     _stake_bucket_totals,
     _stake_cycle_telemetry,
     _teacher_step,
-    collect_rollout,
     collect_rollout_native,
     collect_rollout_native_pingpong,
     finalize_rollout_gae,
@@ -245,7 +243,11 @@ from balatro_fsd.training.policy_math import (
     _sparse_subset_log_prob_and_entropy,
     masked_row_teacher_kl,
 )
-from balatro_fsd.training.rollout_buffer import slice_staged_batch
+from balatro_fsd.training.rollout_buffer import (
+    slice_staged_batch,
+    slice_staged_batch_contiguous,
+    slice_staged_subsets,
+)
 from balatro_fsd.training.metrics import ValueBucketMetrics
 from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared
 
@@ -263,7 +265,6 @@ def _cpu_active_pointer_indices(
     from balatro_fsd.training.token_model import (
         POINTER_ACT_PICK_PACK_ITEM,
         POINTER_ACT_USE_CONSUMABLE,
-        POINTER_NUM_CARD_ENTITIES,
     )
 
     ent_mask_np = np.isin(actions_np, POINTER_ENTITY_ACTION_TYPES)
@@ -304,7 +305,6 @@ def _precompute_pointer_active_masks(
     from balatro_fsd.training.token_model import (
         POINTER_ACT_PICK_PACK_ITEM,
         POINTER_ACT_USE_CONSUMABLE,
-        POINTER_NUM_CARD_ENTITIES,
     )
 
     atype = np.asarray(actions_np, dtype=np.int64).reshape(-1)
@@ -332,6 +332,31 @@ def _precompute_pointer_active_masks(
     return ent_mask, card_mask
 
 
+def _fast_clip_grad_norm_(
+    parameters: Any,
+    max_norm: float,
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    """Device-neutral L2 gradient clipping avoiding MPS sequential 166-kernel loop."""
+    if device.type == "mps":
+        grads = [p.grad for p in parameters if p.grad is not None]
+        if not grads:
+            return torch.zeros((), dtype=torch.float32, device=device)
+        flat = torch.cat([g.detach().float().reshape(-1) for g in grads], dim=0)
+        total_norm = torch.linalg.vector_norm(flat, ord=2.0)
+        clip_coef = (float(max_norm) / (total_norm + 1e-6)).clamp(max=1.0)
+        coef_by_dtype: dict[torch.dtype, torch.Tensor] = {}
+        for g in grads:
+            c = coef_by_dtype.get(g.dtype)
+            if c is None:
+                c = clip_coef.to(dtype=g.dtype)
+                coef_by_dtype[g.dtype] = c
+            g.mul_(c)
+        return total_norm
+    return torch.nn.utils.clip_grad_norm_(parameters, float(max_norm), foreach=True)
+
+
 def ppo_update(
     *,
     model: Any,
@@ -348,6 +373,8 @@ def ppo_update(
     staged: dict[str, Any] | None = None,
     shop_ent_mult_override: float | None = None,
     has_teacher: bool = True,
+    returns_t: torch.Tensor | None = None,
+    old_log_probs_t: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -367,9 +394,11 @@ def ppo_update(
         raise ValueError(
             "--microbatch-size gradient accumulation requires --phase-kl-mode sample"
         )
-    returns_t = torch.from_numpy(returns.astype(np.float32)).to(device)
+    if returns_t is None:
+        returns_t = torch.from_numpy(returns.astype(np.float32)).to(device)
     adv_t = torch.from_numpy(advantages.astype(np.float32)).to(device)
-    old_log_probs_t = torch.from_numpy(buffer.log_probs[:n].astype(np.float32)).to(device)
+    if old_log_probs_t is None:
+        old_log_probs_t = torch.from_numpy(buffer.log_probs[:n].astype(np.float32)).to(device)
     old_values_t = torch.from_numpy(buffer.values[:n].astype(np.float32)).to(device)
     compute_kl = bool(has_teacher) or (float(beta) != 0.0)
     teacher_logits_all = (
@@ -477,11 +506,13 @@ def ppo_update(
     epoch_approx_kls: list[float] = []
     epochs_run = 0
     last_grad_norm = 0.0
+    zero_s = torch.zeros((), dtype=torch.float32, device=device)
 
     for _epoch in range(args.n_epochs):
-        perm = torch.randperm(n, device=device)
-        # Single host transfer per epoch instead of per microbatch.
-        perm_np = perm.detach().cpu().numpy()
+        # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
+        perm_cpu = torch.randperm(n)
+        perm_np = perm_cpu.numpy()
+        perm = perm_cpu.to(device=device)
         epoch_stat_rows: list[torch.Tensor] = []
         epoch_grad_norms: list[torch.Tensor] = []
         epoch_finite_flags: list[torch.Tensor] = []
@@ -533,16 +564,23 @@ def ppo_update(
                         device
                     )
                 priv = batch["privileged"] if use_priv else None
-                sub_act = (
-                    buffer.active_subset_batch(
-                        idx_np,
-                        device=device,
-                        non_blocking=bool(non_blocking_staging),
-                        include_teacher_subset=use_subset_kl,
-                    )
-                    if use_subset
-                    else None
-                )
+                if use_subset:
+                    if staged is not None and "_subset_meta" in staged:
+                        sub_act = slice_staged_subsets(
+                            staged,
+                            idx_np,
+                            device=device,
+                            include_teacher_subset=use_subset_kl,
+                        )
+                    else:
+                        sub_act = buffer.active_subset_batch(
+                            idx_np,
+                            device=device,
+                            non_blocking=bool(non_blocking_staging),
+                            include_teacher_subset=use_subset_kl,
+                        )
+                else:
+                    sub_act = None
                 # Omit subset tensors from model(...) so SubsetScorerHead runs only on
                 # active Play (3) / Discard (4) rows below.
                 ent_active_idx: torch.Tensor | None = None
@@ -656,6 +694,7 @@ def ppo_update(
                         batch["entity_mask"],
                         actions,
                         batch["pointer_entity_slots"],
+                        active_idx=ent_active_idx,
                     )
                     card_lp = out.get("card_target_log_prob")
                     card_ent = out.get("card_target_entropy")
@@ -773,9 +812,15 @@ def ppo_update(
                                 ]
                             else:
                                 ent_logits_sel = ent_logits_in[:, :POINTER_ENTITY_SEQ_LEN]
-                            row_ent_mask = batch["entity_mask"][
-                                row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
-                            ].to(dtype=torch.bool)
+                            em_mb = batch["entity_mask"]
+                            if em_mb.ndim == 2:
+                                row_ent_mask = em_mb[:, :POINTER_ENTITY_SEQ_LEN].to(
+                                    dtype=torch.bool
+                                )
+                            else:
+                                row_ent_mask = em_mb[
+                                    row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
+                                ].to(dtype=torch.bool)
                             ent_active_mask = torch.zeros(
                                 logits.shape[0], dtype=torch.bool, device=device
                             )
@@ -876,25 +921,27 @@ def ppo_update(
                 logp_parts.append(logp_act.detach())
                 old_lp_parts.append(old_lp.detach())
 
-            grad_norm_t = torch.nn.utils.clip_grad_norm_(
-                model.parameters(), args.max_grad_norm
+            grad_norm_t = _fast_clip_grad_norm_(
+                model.parameters(), args.max_grad_norm, device=device
             ).detach()
             optimizer.step()
 
-            kl_temp_all = torch.cat(kl_temp_parts)
-            phase_all = torch.cat(phase_parts)
+            kl_temp_all = (
+                kl_temp_parts[0] if len(kl_temp_parts) == 1 else torch.cat(kl_temp_parts)
+            )
+            phase_all = phase_parts[0] if len(phase_parts) == 1 else torch.cat(phase_parts)
             kl_temp_macro_all = (
                 phase_macro_mean(kl_temp_all, phase_all)
                 if compute_kl
-                else torch.zeros((), dtype=torch.float32, device=device)
+                else zero_s
             )
-            logp_all = torch.cat(logp_parts)
-            old_lp_all = torch.cat(old_lp_parts)
+            logp_all = logp_parts[0] if len(logp_parts) == 1 else torch.cat(logp_parts)
+            old_lp_all = old_lp_parts[0] if len(old_lp_parts) == 1 else torch.cat(old_lp_parts)
             with torch.no_grad():
                 log_ratio = logp_all - old_lp_all
-                approx_kl = ((torch.exp(log_ratio) - 1.0) - log_ratio).mean()
-                clip_frac = (torch.abs(torch.exp(log_ratio) - 1.0) > args.clip_range).float().mean()
-            zero_s = torch.zeros((), dtype=torch.float32, device=device)
+                ratio_m1 = torch.exp(log_ratio) - 1.0
+                approx_kl = (ratio_m1 - log_ratio).mean()
+                clip_frac = (ratio_m1.abs() > args.clip_range).float().mean()
             row_t = torch.stack(
                 [
                     stat_sums.get("policy", zero_s).float(),
@@ -917,11 +964,19 @@ def ppo_update(
             epoch_grad_norms.append(grad_norm_t.float())
             epoch_finite_flags.append(mb_finite)
 
-        # Single device->host sync per epoch (instead of ~14 syncs per minibatch).
+        # Single device->host sync per epoch (stats + grad norms + finite flag together).
         if epoch_stat_rows:
-            stats_np = torch.stack(epoch_stat_rows, dim=0).cpu().numpy()
-            gnorms_np = torch.stack(epoch_grad_norms, dim=0).cpu().numpy()
-            finite_ok = bool(torch.stack(epoch_finite_flags, dim=0).all().item())
+            epoch_stats_t = torch.stack(epoch_stat_rows, dim=0)
+            epoch_gnorms_t = torch.stack(epoch_grad_norms, dim=0).unsqueeze(1)
+            epoch_fin_t = torch.stack(epoch_finite_flags, dim=0).float().unsqueeze(1)
+            packed_np = (
+                torch.cat([epoch_stats_t, epoch_gnorms_t, epoch_fin_t], dim=1)
+                .cpu()
+                .numpy()
+            )
+            stats_np = packed_np[:, :-2]
+            gnorms_np = packed_np[:, -2]
+            finite_ok = bool((packed_np[:, -1] > 0.5).all())
             if not finite_ok:
                 raise RuntimeError("Non-finite PPO loss detected in epoch")
             last_grad_norm = float(gnorms_np[-1])
@@ -996,11 +1051,13 @@ def eval_pre_and_staleness(
     value_std: float,
     device: torch.device,
     args: argparse.Namespace,
-    batch_size: int = 4096,
+    batch_size: int = 8192,
     eval_temp: float = 1.5,
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
     has_teacher: bool = True,
+    returns_t: torch.Tensor | None = None,
+    old_log_probs_t: torch.Tensor | None = None,
 ) -> tuple[dict[str, Any], dict[str, float]]:
     """Fused single-pass pre-eval (`metrics_pre`) + sparse staleness KL."""
     n = int(buffer.size)
@@ -1041,13 +1098,12 @@ def eval_pre_and_staleness(
     model.eval()
     bs = max(1, int(batch_size))
     try:
-        with torch.no_grad():
+        with torch.inference_mode():
             for start in range(0, n, bs):
                 end = min(n, start + bs)
                 idx = np.arange(start, end, dtype=np.int64)
                 if staged is not None:
-                    sub_t = torch.arange(start, end, dtype=torch.long, device=device)
-                    batch = slice_staged_batch(staged, sub_t)
+                    batch = slice_staged_batch_contiguous(staged, start, end)
                     actions = batch["actions"]
                 else:
                     batch = buffer.batch_tensors(
@@ -1085,11 +1141,15 @@ def eval_pre_and_staleness(
                             "card_active_idx": card_active_idx,
                         }
                     )
-                sub_act = (
-                    buffer.active_subset_batch(idx, device=device)
-                    if use_subset
-                    else None
-                )
+                if use_subset:
+                    if staged is not None and "_subset_meta" in staged:
+                        sub_act = slice_staged_subsets(
+                            staged, idx, device=device
+                        )
+                    else:
+                        sub_act = buffer.active_subset_batch(idx, device=device)
+                else:
+                    sub_act = None
                 use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
                 if use_amp:
                     with torch.amp.autocast(
@@ -1147,6 +1207,7 @@ def eval_pre_and_staleness(
                         batch["entity_mask"],
                         actions,
                         batch["pointer_entity_slots"],
+                        active_idx=ent_active_idx,
                     )
                     card_lp = out.get("card_target_log_prob")
                     if card_lp is None:
@@ -1229,16 +1290,24 @@ def eval_pre_and_staleness(
                         t_ent = z
                         top1 = z
                 logp_act = logp_macro + subset_lp if use_subset else logp_macro
-                old = torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
-                    device
+                old = (
+                    old_log_probs_t[start:end]
+                    if old_log_probs_t is not None
+                    else torch.from_numpy(buffer.log_probs[idx].astype(np.float32)).to(
+                        device
+                    )
                 )
                 logp_parts.append(logp_act.detach().float())
                 old_parts.append(old.detach().float())
 
                 values = out["value"].reshape(-1)
-                target_t = torch.from_numpy(
-                    np.asarray(targets_norm[idx], dtype=np.float32)
-                ).to(device)
+                target_t = (
+                    returns_t[start:end]
+                    if returns_t is not None
+                    else torch.from_numpy(
+                        np.asarray(targets_norm[idx], dtype=np.float32)
+                    ).to(device)
+                )
                 stacked_parts.append(
                     torch.stack(
                         [
@@ -1640,8 +1709,28 @@ def _save_cycle_checkpoint(
     obs_version: str,
     milestone_state: dict[str, Any],
     ckpt_saver: AsyncCheckpointSaver | None = None,
+    model_state_dict_cpu: dict[str, Any] | None = None,
+    force: bool = False,
 ) -> Path | None:
     """Atomic latest checkpoint + optional time/cycle milestone save/prune."""
+    save_interval = max(1, int(getattr(args, "checkpoint_save_interval", 1) or 1))
+    keep = int(getattr(args, "milestone_keep", 3) or 0)
+    interval_sec = float(getattr(args, "milestone_interval_sec", 1800) or 0)
+    interval_cycles = int(getattr(args, "milestone_interval_cycles", 120) or 0)
+    now = time.monotonic()
+    due = keep > 0 and (
+        (
+            interval_cycles > 0
+            and int(global_cycle) - int(milestone_state.get("last_cycle", 0)) >= interval_cycles
+        )
+        or (
+            interval_sec > 0
+            and now - float(milestone_state.get("last_time", now)) >= interval_sec
+        )
+    )
+    should_save_latest = bool(force) or due or (int(global_cycle) % save_interval == 0)
+    if not should_save_latest:
+        return None
     save_kwargs = {
         "optimizer_state_dict": optimizer.state_dict(),
         "rng_state": capture_rng_state(),
@@ -1656,6 +1745,7 @@ def _save_cycle_checkpoint(
             cfg,
             stats,
             online_state,
+            model_state_dict_cpu=model_state_dict_cpu,
             **save_kwargs,
         )
     else:
@@ -1667,19 +1757,6 @@ def _save_cycle_checkpoint(
             online_state,
             **save_kwargs,
         )
-    keep = int(getattr(args, "milestone_keep", 3) or 0)
-    if keep <= 0:
-        return None
-    interval_sec = float(getattr(args, "milestone_interval_sec", 1800) or 0)
-    interval_cycles = int(getattr(args, "milestone_interval_cycles", 120) or 0)
-    now = time.monotonic()
-    due = (
-        interval_cycles > 0
-        and int(global_cycle) - int(milestone_state.get("last_cycle", 0)) >= interval_cycles
-    ) or (
-        interval_sec > 0
-        and now - float(milestone_state.get("last_time", now)) >= interval_sec
-    )
     if not due:
         return None
     if ckpt_saver is not None:
@@ -1756,7 +1833,7 @@ def run_critic(
     )
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
-    value_scale_before = (float(value_mean), float(value_std))
+    warm_start_meta = online_state.get("warm_start")
     if getattr(args, "value_mean_override", None) is not None:
         value_mean = float(args.value_mean_override)
     if getattr(args, "value_std_override", None) is not None:
@@ -3298,7 +3375,23 @@ def run_ppo(
                 non_blocking=bool(runtime_cfg["non_blocking_staging"]),
                 include_privileged=bool(getattr(model, "use_privileged_critic", False)),
                 include_teacher=has_teacher_cycle,
+                include_subsets=bool(
+                    getattr(args, "enable_subset_scorer", False)
+                    and getattr(model, "enable_subset_scorer", False)
+                ),
+                play_scorer=getattr(model, "play_scorer", None),
+                disc_scorer=getattr(model, "disc_scorer", None),
+                precompute_phys_dtype=(
+                    torch.float16
+                    if bool(runtime_cfg.get("bf16_autocast", False))
+                    and device.type in ("mps", "cuda")
+                    else torch.float32
+                ),
             )
+            returns_t_cycle = torch.from_numpy(returns.astype(np.float32)).to(device)
+            old_lp_t_cycle = torch.from_numpy(
+                buffer.log_probs[: buffer.size].astype(np.float32)
+            ).to(device)
             actor_before = hashes_prev["actor"]
             critic_before = hashes_prev["critic"]
             macro_trunk_before_cycle = hashes_prev["macro_trunk"]
@@ -3312,12 +3405,14 @@ def run_ppo(
                     value_std=value_std,
                     device=device,
                     args=args,
-                    batch_size=int(getattr(args, "eval_batch_size", 4096)),
+                    batch_size=int(getattr(args, "eval_batch_size", 8192)),
                     # Match producer autocast precision to avoid fp32/bf16 drift and overhead.
                     amp_bf16=bool(runtime_cfg.get("bf16_autocast", False))
                     and bool(getattr(args, "producer_bf16", True)),
                     staged=staged_cycle,
                     has_teacher=has_teacher_cycle,
+                    returns_t=returns_t_cycle,
+                    old_log_probs_t=old_lp_t_cycle,
                 )
                 rollout_info["staleness_kl"] = staleness_stats["staleness_kl"]
                 rollout_info["staleness_max_abs_logp_diff"] = staleness_stats[
@@ -3361,6 +3456,8 @@ def run_ppo(
                     effective_shop_ent_mult if shop_ent_target > 0.0 else None
                 ),
                 has_teacher=has_teacher_cycle,
+                returns_t=returns_t_cycle,
+                old_log_probs_t=old_lp_t_cycle,
             )
             if kl_kickstart_steps > 0:
                 kl_kickstart_steps_done += int(buffer.size)
@@ -3409,16 +3506,18 @@ def run_ppo(
                 )
             if not all(math.isfinite(float(ppo_stats[k])) for k in finite_keys):
                 raise RuntimeError(f"Non-finite PPO stats: {ppo_stats}")
+            cpu_sd_cycle: dict[str, Any] | None = None
             if async_active:
                 if async_storage is None or async_weight_layout is None:
                     raise RuntimeError("async ring weight block is not initialized")
                 async_latest_generation += 1
                 sd_now = dict(model.state_dict())
-                write_state_dict_to_shared(
+                cpu_sd_cycle = write_state_dict_to_shared(
                     async_storage.weights,
                     async_weight_layout,
                     sd_now,
                     generation=int(async_latest_generation),
+                    return_cpu_dict=True,
                 )
                 hashes_after_cycle = model_weight_hashes_from_shared(
                     async_storage.weights,
@@ -3704,6 +3803,8 @@ def run_ppo(
                 obs_version=requested_version,
                 milestone_state=milestone_state,
                 ckpt_saver=ckpt_saver,
+                model_state_dict_cpu=cpu_sd_cycle,
+                force=(local_cycle == int(effective_cycles) - 1),
             )
             hashes_prev = hashes_after_cycle
         completed_all_cycles = True

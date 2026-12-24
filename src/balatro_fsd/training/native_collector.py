@@ -1616,21 +1616,11 @@ class _FixedDeviceStepBuffers:
         self.priv = torch.empty(
             (self.batch_size, PRIV_DIM), dtype=torch.float32, device=device
         )
-        self.card_active_dev = torch.empty(
-            (self.batch_size, POINTER_NUM_CARD_ENTITIES), dtype=torch.int64, device=device
-        )
-        self.card_min_dev = torch.empty(
-            (self.batch_size, POINTER_NUM_CARD_ENTITIES), dtype=torch.int64, device=device
-        )
-        self.card_max_dev = torch.empty(
-            (self.batch_size, POINTER_NUM_CARD_ENTITIES), dtype=torch.int64, device=device
-        )
-        self.card_allowed_dev = torch.empty(
-            (self.batch_size, POINTER_NUM_CARD_ENTITIES), dtype=torch.int64, device=device
-        )
-        self.card_forced_dev = torch.empty(
-            (self.batch_size, POINTER_NUM_CARD_ENTITIES), dtype=torch.int64, device=device
-        )
+        self.card_active_dev = None
+        self.card_min_dev = None
+        self.card_max_dev = None
+        self.card_allowed_dev = None
+        self.card_forced_dev = None
 
     def copy_from_state(self, state: NativeTokenRolloutState, *, use_priv: bool) -> bool:
         """Copy host Rust obs/masks into this buffer's disjoint device storage."""
@@ -1670,22 +1660,6 @@ class _FixedDeviceStepBuffers:
         self.at_mask.copy_(torch.from_numpy(self.at_bool_np))
         self.ent_mask.copy_(torch.from_numpy(self.ent_bool_np))
         any_card = bool(state.card_active_buf.any())
-        if any_card:
-            self.card_active_dev.copy_(
-                torch.from_numpy(state.card_active_buf.astype(np.int64))
-            )
-            self.card_min_dev.copy_(
-                torch.from_numpy(state.card_min_buf.astype(np.int64))
-            )
-            self.card_max_dev.copy_(
-                torch.from_numpy(state.card_max_buf.astype(np.int64))
-            )
-            self.card_allowed_dev.copy_(
-                torch.from_numpy(state.card_allowed_buf.astype(np.int64))
-            )
-            self.card_forced_dev.copy_(
-                torch.from_numpy(state.card_forced_buf.astype(np.int64))
-            )
         return any_card
 
     def storage_ptrs(self) -> set[int]:
@@ -2209,11 +2183,11 @@ def collect_rollout_native_pingpong(
                 action_type_mask=dbuf.at_mask,
                 entity_mask=dbuf.ent_mask,
                 pad_mask=dbuf.pad,
-                card_active=dbuf.card_active_dev if any_card else None,
-                card_min=dbuf.card_min_dev if any_card else None,
-                card_max=dbuf.card_max_dev if any_card else None,
-                card_allowed=dbuf.card_allowed_dev if any_card else None,
-                card_forced=dbuf.card_forced_dev if any_card else None,
+                card_active=st.card_active_buf if any_card else None,
+                card_min=st.card_min_buf if any_card else None,
+                card_max=st.card_max_buf if any_card else None,
+                card_allowed=st.card_allowed_buf if any_card else None,
+                card_forced=st.card_forced_buf if any_card else None,
                 action_mode=action_mode,
                 generator=generator,
                 device_generator=device_generator,
@@ -2223,7 +2197,9 @@ def collect_rollout_native_pingpong(
                 precomputed_action_types=pending["action_types"],
                 precomputed_type_logp=pending["type_logp"],
             )
-            actions_cpu = pointer_sample["action_types"].detach().cpu()
+            actions_cpu = pointer_sample.get("action_types_cpu")
+            if actions_cpu is None:
+                actions_cpu = pointer_sample["action_types"].detach().cpu()
             subset_idx_dev, subset_logp_dev = _score_and_select_active_subsets(
                 model=model,
                 cls_out=out["features"],

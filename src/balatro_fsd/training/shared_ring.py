@@ -96,11 +96,37 @@ def write_state_dict_to_shared(
             f"state_dict/weight-layout mismatch: missing={missing[:4]} extra={extra[:4]}"
         )
     cpu_out: dict[str, np.ndarray] | None = {} if return_cpu_dict else None
+    # Batch non-CPU tensor D2H transfers by dtype (166 MPS syncs -> 1-2 syncs).
+    by_dtype: dict[Any, list[Any]] = {}
+    by_dtype_keys: dict[Any, list[tuple[str, int, int, tuple[int, ...]]]] = {}
+    offset_by_dtype: dict[Any, int] = {}
+    cpu_arrays: dict[str, np.ndarray] = {}
     for key, spec in fields.items():
         src = state_dict[key]
-        if hasattr(src, "detach"):
-            src = src.detach().to("cpu").numpy()
-        src_arr = np.ascontiguousarray(np.asarray(src))
+        if hasattr(src, "detach") and hasattr(src, "device") and src.device.type != "cpu":
+            dt = src.dtype
+            flat = src.detach().reshape(-1)
+            lst = by_dtype.setdefault(dt, [])
+            meta = by_dtype_keys.setdefault(dt, [])
+            start = offset_by_dtype.get(dt, 0)
+            n_el = int(flat.numel())
+            lst.append(flat)
+            meta.append((key, start, n_el, tuple(int(x) for x in spec["shape"])))
+            offset_by_dtype[dt] = start + n_el
+        else:
+            if hasattr(src, "detach"):
+                src = src.detach().numpy()
+            cpu_arrays[key] = np.ascontiguousarray(np.asarray(src))
+    for dt, flats in by_dtype.items():
+        if not flats:
+            continue
+        import torch
+
+        flat_np = torch.cat(flats, dim=0).to("cpu").numpy()
+        for key, start, n_el, shp in by_dtype_keys[dt]:
+            cpu_arrays[key] = flat_np[start : start + n_el].reshape(shp)
+    for key, spec in fields.items():
+        src_arr = cpu_arrays[key]
         dst = np.ndarray(
             tuple(int(x) for x in spec["shape"]),
             dtype=np.dtype(spec["dtype"]),

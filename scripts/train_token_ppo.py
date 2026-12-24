@@ -391,6 +391,15 @@ def main() -> None:
         help="Rolling milestone checkpoints to keep (default 3; 0 disables milestones).",
     )
     parser.add_argument(
+        "--checkpoint-save-interval",
+        type=int,
+        default=1,
+        help=(
+            "Save latest checkpoint every N global cycles (default 1 = every cycle; "
+            "always saves on final cycle and when a milestone is due)."
+        ),
+    )
+    parser.add_argument(
         "--reset-critic-head",
         action="store_true",
         help=(

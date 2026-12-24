@@ -1354,13 +1354,7 @@ fn solve_combat_internal(
                     fast_probe,
                 );
                 if p == 0 {
-                    rep_card = Some((
-                        card_swaps.clone(),
-                        cand_score,
-                        cand_ht,
-                        cand_chips,
-                        cand_mult,
-                    ));
+                    rep_card = Some((card_swaps, cand_score, cand_ht, cand_chips, cand_mult));
                 }
                 buf.scored[p].1 = cand_score;
                 buf.scored[p].2 = cand_ht;
@@ -1370,7 +1364,7 @@ fn solve_combat_internal(
             if let Some((card_swaps, cand_score, cand_ht, cand_chips, cand_mult)) = rep_card {
                 rep_order = Some((
                     rep_sub,
-                    rep_joker_swaps.clone(),
+                    rep_joker_swaps,
                     card_swaps,
                     cand_score,
                     cand_ht,

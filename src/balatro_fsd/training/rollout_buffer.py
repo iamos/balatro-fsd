@@ -794,14 +794,16 @@ class TokenRolloutBuffer:
         if n <= 0:
             return 0
         total = self.global_feats[:n].nbytes + self.pad_mask[:n].nbytes + self.action_mask[:n].nbytes
-        total += self.cat_ids[:n].size * 8
+        total += self.cat_ids[:n].size * 4  # int32 staged
         total += sum(self.groups[name][:n].nbytes for name in TOKEN_GROUPS)
         total += n * 8 * 2  # actions + phase_idx as int64
         if include_privileged:
             total += self.privileged[:n].nbytes
         if include_pointer and self.pointer_mode:
-            total += self.action_type_mask[:n].nbytes + self.entity_mask[:n].nbytes
-            total += n * 8 * 7  # 5 card_* + 2 pointer_* as int64
+            total += self.action_type_mask[:n].nbytes
+            total += n * POINTER_ENTITY_SEQ_LEN  # entity_mask_sel [N, 49] bool
+            total += n * POINTER_NUM_CARD_ENTITIES * (1 + 1 + 1 + 4 + 4)  # native uint8/int32
+            total += n * 8 * 2  # pointer_entity_slots + pointer_card_targets as int64
         return int(total)
 
     def stage_compact_tensors(
@@ -812,8 +814,12 @@ class TokenRolloutBuffer:
         non_blocking: bool = False,
         include_privileged: bool = True,
         include_teacher: bool = True,
+        include_subsets: bool = False,
+        play_scorer: Any | None = None,
+        disc_scorer: Any | None = None,
+        precompute_phys_dtype: torch.dtype | None = None,
     ) -> dict[str, Any] | None:
-        """Stage compact non-subset tensors on device once per cycle (device-neutral)."""
+        """Stage compact tensors (and optional packed active subsets) on device once per cycle."""
         if self.size <= 0:
             return None
         est = self.compact_byte_size(
@@ -823,34 +829,213 @@ class TokenRolloutBuffer:
         if est > int(max_bytes):
             return None
         n = int(self.size)
-        base = self.batch_tensors(
-            slice(0, n),
-            device=device,
-            non_blocking=non_blocking,
-            include_subsets=False,
-            include_pointer=self.pointer_mode,
-            include_privileged=include_privileged,
-            include_action_mask=not self.pointer_mode,
-        )
-        base["actions"] = torch.from_numpy(np.ascontiguousarray(self.actions[:n])).long().to(device)
-        base["phase_idx"] = torch.from_numpy(np.ascontiguousarray(self.phase_idx[:n])).long().to(device)
+        use_pinned = bool(non_blocking) and device.type == "cuda"
+
+        def _to_device(
+            arr: np.ndarray, *, dtype: torch.dtype | None = None
+        ) -> torch.Tensor:
+            c = np.ascontiguousarray(arr)
+            if c.dtype == np.uint32:
+                c = np.ascontiguousarray(c, dtype=np.int32)
+            elif c.dtype == np.uint16:
+                c = np.ascontiguousarray(c, dtype=np.int32)
+            t = torch.from_numpy(c)
+            if dtype is not None:
+                t = t.to(dtype=dtype)
+            if use_pinned:
+                t = t.pin_memory()
+                return t.to(device, non_blocking=True)
+            return t.to(device)
+
+        actions_np = self.actions[:n]
+        base: dict[str, Any] = {
+            "global": _to_device(self.global_feats[:n]),
+            "groups": [_to_device(self.groups[name][:n]) for name in TOKEN_GROUPS],
+            "cat_ids": _to_device(self.cat_ids[:n].astype(np.int32, copy=False), dtype=torch.int32),
+            "pad_mask": _to_device(self.pad_mask[:n]),
+            "privileged": _to_device(self.privileged[:n]) if include_privileged else None,
+            "actions": _to_device(actions_np, dtype=torch.long),
+            "phase_idx": _to_device(self.phase_idx[:n], dtype=torch.long),
+        }
+        if not self.pointer_mode:
+            base["action_mask"] = _to_device(self.action_mask[:n])
+        else:
+            base["action_type_mask"] = _to_device(self.action_type_mask[:n])
+            # Pre-gather only the chosen action's entity mask row: [N, 49] (17x smaller than [N, 17, 49]).
+            act_safe = np.clip(actions_np.astype(np.int64, copy=False), 0, POINTER_NUM_ACTION_TYPES - 1)
+            ent_sel_np = self.entity_mask[np.arange(n), act_safe, :POINTER_ENTITY_SEQ_LEN]
+            base["entity_mask"] = _to_device(ent_sel_np)
+            # Keep native compact dtypes (uint8 / int32) instead of 4x-8x int64 bloat.
+            base["card_active"] = _to_device(self.card_active[:n])
+            base["card_min"] = _to_device(self.card_min[:n])
+            base["card_max"] = _to_device(self.card_max[:n])
+            base["card_allowed"] = _to_device(self.card_allowed[:n])
+            base["card_forced"] = _to_device(self.card_forced[:n])
+            base["pointer_entity_slots"] = _to_device(self.pointer_entity_slots[:n], dtype=torch.long)
+            base["pointer_card_targets"] = _to_device(self.pointer_card_targets[:n], dtype=torch.long)
         if include_teacher:
             if self.pointer_mode:
-                base["teacher_type_log_probs"] = torch.from_numpy(
-                    np.ascontiguousarray(self.teacher_type_log_probs[:n])
-                ).to(device)
+                base["teacher_type_log_probs"] = _to_device(self.teacher_type_log_probs[:n])
                 if (
                     getattr(self, "teacher_has_pointer_entity_kl", False)
                     and getattr(self, "teacher_pointer_entity_log_probs", None) is not None
                 ):
-                    base["teacher_pointer_entity_log_probs"] = torch.from_numpy(
-                        np.ascontiguousarray(self.teacher_pointer_entity_log_probs[:n])
-                    ).to(device)
+                    base["teacher_pointer_entity_log_probs"] = _to_device(
+                        self.teacher_pointer_entity_log_probs[:n]
+                    )
             else:
-                base["teacher_logits"] = torch.from_numpy(
-                    np.ascontiguousarray(self.teacher_logits[:n])
-                ).to(device)
+                base["teacher_logits"] = _to_device(self.teacher_logits[:n])
+        if include_subsets and self.enable_subset_scorer:
+            rem_bytes = int(max_bytes) - est
+            self._attach_active_subsets(
+                base,
+                device=device,
+                max_bytes=rem_bytes,
+                non_blocking=non_blocking,
+                include_teacher_subset=bool(
+                    include_teacher
+                    and getattr(self, "teacher_has_subset_kl", False)
+                    and getattr(self, "teacher_subset_log_probs", None) is not None
+                ),
+                play_scorer=play_scorer,
+                disc_scorer=disc_scorer,
+                precompute_phys_dtype=precompute_phys_dtype,
+            )
         return base
+
+    def _attach_active_subsets(
+        self,
+        staged: dict[str, Any],
+        *,
+        device: torch.device,
+        max_bytes: int,
+        non_blocking: bool = False,
+        include_teacher_subset: bool = False,
+        play_scorer: Any | None = None,
+        disc_scorer: Any | None = None,
+        precompute_phys_dtype: torch.dtype | None = None,
+    ) -> bool:
+        """Stage active Play/Discard subset rows once per cycle into ``staged``."""
+        n = int(self.size)
+        acts = self.actions[:n]
+        cnts = self.subset_counts[:n].reshape(-1)
+        play_mask_all = (acts == 3) & (cnts > 0)
+        disc_mask_all = (acts == 4) & (cnts > 0)
+        active_rows = np.nonzero(play_mask_all | disc_mask_all)[0].astype(np.int64, copy=False)
+        k_total = int(active_rows.size)
+        row_to_packed = np.full(n, -1, dtype=np.int32)
+        if k_total > 0:
+            row_to_packed[active_rows] = np.arange(k_total, dtype=np.int32)
+
+        feat_dim_shape = self.subset_feats.shape[1:]
+        bytes_per_row = (
+            int(feat_dim_shape[0]) * 4  # masks int32
+            + int(np.prod(feat_dim_shape)) * 2  # feats fp16
+            + 4  # counts int32
+            + 8  # chosen int64
+        )
+        if include_teacher_subset and self.teacher_subset_log_probs is not None:
+            bytes_per_row += int(self.teacher_subset_log_probs.shape[1]) * 2
+        est_sub = k_total * bytes_per_row
+        if est_sub > int(max_bytes):
+            return False
+
+        meta: dict[str, Any] = {
+            "row_to_packed": row_to_packed,
+            "play_mask_all": play_mask_all,
+            "disc_mask_all": disc_mask_all,
+            "has_teacher": bool(
+                include_teacher_subset and self.teacher_subset_log_probs is not None
+            ),
+            "k_total": k_total,
+        }
+        if k_total > 0:
+            use_pinned = bool(non_blocking) and device.type == "cuda"
+
+            def _to_dev(
+                arr: np.ndarray, *, dtype: torch.dtype | None = None
+            ) -> torch.Tensor:
+                c = np.ascontiguousarray(arr)
+                t = torch.from_numpy(c)
+                if dtype is not None:
+                    t = t.to(dtype=dtype)
+                if use_pinned:
+                    t = t.pin_memory()
+                    return t.to(device, non_blocking=True)
+                return t.to(device)
+
+            masks_p = _to_dev(
+                self.subset_masks[active_rows].astype(np.int32, copy=False),
+                dtype=torch.int32,
+            )
+            feats_p = _to_dev(self.subset_feats[active_rows])
+            counts_p = _to_dev(
+                self.subset_counts[active_rows].reshape(-1).astype(np.int32, copy=False),
+                dtype=torch.int32,
+            )
+            chosen_p = _to_dev(
+                self.subset_chosen[active_rows].reshape(-1).astype(np.int64, copy=False),
+                dtype=torch.long,
+            )
+            meta["masks"] = masks_p
+            meta["feats"] = feats_p
+            meta["counts"] = counts_p
+            meta["chosen"] = chosen_p
+            if meta["has_teacher"]:
+                assert self.teacher_subset_log_probs is not None
+                meta["teacher_lp"] = _to_dev(self.teacher_subset_log_probs[active_rows])
+            # Optional #6: precompute static fp32-derived phys_in & play score_ratio once per cycle.
+            if (
+                play_scorer is not None
+                and disc_scorer is not None
+                and hasattr(play_scorer, "precompute_static_phys")
+                and hasattr(disc_scorer, "precompute_static_phys")
+            ):
+                phys_dt = (
+                    precompute_phys_dtype
+                    if precompute_phys_dtype is not None
+                    else torch.float32
+                )
+                m = int(feats_p.shape[1])
+                fdim = int(feats_p.shape[2])
+                extra_bytes = k_total * m * (fdim * 3) * (2 if phys_dt == torch.float16 else 4)
+                extra_bytes += k_total * m * 4
+                if est_sub + extra_bytes <= int(max_bytes):
+                    is_play_p = play_mask_all[active_rows]
+                    play_p_idx_np = np.nonzero(is_play_p)[0].astype(np.int64, copy=False)
+                    disc_p_idx_np = np.nonzero(~is_play_p)[0].astype(np.int64, copy=False)
+                    phys_in_p = torch.empty(
+                        (k_total, m, fdim * 3), dtype=phys_dt, device=device
+                    )
+                    score_ratio_p = torch.zeros(
+                        (k_total, m), dtype=torch.float32, device=device
+                    )
+                    if play_p_idx_np.size > 0:
+                        pi_t = torch.from_numpy(play_p_idx_np).to(
+                            device=device, dtype=torch.long
+                        )
+                        p_phys, p_sr = play_scorer.precompute_static_phys(
+                            feats_p.index_select(0, pi_t),
+                            counts_p.index_select(0, pi_t),
+                            out_dtype=phys_dt,
+                        )
+                        phys_in_p.index_copy_(0, pi_t, p_phys)
+                        if p_sr is not None:
+                            score_ratio_p.index_copy_(0, pi_t, p_sr)
+                    if disc_p_idx_np.size > 0:
+                        di_t = torch.from_numpy(disc_p_idx_np).to(
+                            device=device, dtype=torch.long
+                        )
+                        d_phys, _d_sr = disc_scorer.precompute_static_phys(
+                            feats_p.index_select(0, di_t),
+                            counts_p.index_select(0, di_t),
+                            out_dtype=phys_dt,
+                        )
+                        phys_in_p.index_copy_(0, di_t, d_phys)
+                    meta["phys_in"] = phys_in_p
+                    meta["score_ratio"] = score_ratio_p
+        staged["_subset_meta"] = meta
+        return True
 
 
 def fill_anchor_logits(
@@ -988,6 +1173,10 @@ def fill_anchor_logits(
                         logits.masked_fill(~at_mask, -1e9), dim=-1
                     )
                 else:
+                    from balatro_fsd.training.policy_math import (
+                        macro_teacher_to_pointer_log_probs,
+                    )
+
                     macro_mask = torch.from_numpy(buffer.action_mask[start:end]).to(
                         device=logits.device
                     )
@@ -1062,12 +1251,69 @@ def slice_staged_batch(
     """Slice a staged compact tensor dict on-device via ``index_select``."""
     out: dict[str, Any] = {}
     for k, v in staged.items():
+        if k.startswith("_"):
+            continue
         if v is None:
             out[k] = None
         elif k == "groups":
             out[k] = [g.index_select(0, sub_idx) for g in v]
         else:
             out[k] = v.index_select(0, sub_idx)
+    return out
+
+
+def slice_staged_batch_contiguous(
+    staged: dict[str, Any],
+    start: int,
+    end: int,
+) -> dict[str, Any]:
+    """Zero-copy contiguous view slice over a staged compact tensor dict."""
+    out: dict[str, Any] = {}
+    for k, v in staged.items():
+        if k.startswith("_"):
+            continue
+        if v is None:
+            out[k] = None
+        elif k == "groups":
+            out[k] = [g[start:end] for g in v]
+        else:
+            out[k] = v[start:end]
+    return out
+
+
+def slice_staged_subsets(
+    staged: dict[str, Any],
+    idx_np: np.ndarray,
+    *,
+    device: torch.device,
+    include_teacher_subset: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Slice pre-staged compact Play/Discard active subset tensors for a minibatch."""
+    meta = staged["_subset_meta"]
+    row_to_packed = meta["row_to_packed"]
+    play_rel = np.nonzero(meta["play_mask_all"][idx_np])[0]
+    disc_rel = np.nonzero(meta["disc_mask_all"][idx_np])[0]
+    out: dict[str, torch.Tensor] = {
+        "play_idx": torch.from_numpy(play_rel.astype(np.int64, copy=False)).to(device),
+        "disc_idx": torch.from_numpy(disc_rel.astype(np.int64, copy=False)).to(device),
+    }
+    want_teacher = bool(include_teacher_subset and meta.get("has_teacher", False))
+    has_phys = "phys_in" in meta
+    for prefix, rel in (("play", play_rel), ("disc", disc_rel)):
+        if rel.size == 0:
+            continue
+        p_idx_np = row_to_packed[idx_np[rel]].astype(np.int64, copy=False)
+        p_idx_t = torch.from_numpy(p_idx_np).to(device=device, dtype=torch.long)
+        out[f"{prefix}_masks_act"] = meta["masks"].index_select(0, p_idx_t)
+        out[f"{prefix}_feats_act"] = meta["feats"].index_select(0, p_idx_t)
+        out[f"{prefix}_counts_act"] = meta["counts"].index_select(0, p_idx_t)
+        out[f"{prefix}_chosen_act"] = meta["chosen"].index_select(0, p_idx_t)
+        if want_teacher:
+            out[f"{prefix}_teacher_lp_act"] = meta["teacher_lp"].index_select(0, p_idx_t)
+        if has_phys:
+            out[f"{prefix}_phys_in_act"] = meta["phys_in"].index_select(0, p_idx_t)
+            if prefix == "play":
+                out["play_score_ratio_act"] = meta["score_ratio"].index_select(0, p_idx_t)
     return out
 
 
@@ -1097,8 +1343,7 @@ def evaluate_buffer(
             end = min(buffer.size, start + batch_size)
             idx = np.arange(start, end)
             if staged is not None:
-                sub_t = torch.arange(start, end, dtype=torch.long, device=device)
-                batch = slice_staged_batch(staged, sub_t)
+                batch = slice_staged_batch_contiguous(staged, start, end)
             else:
                 batch = buffer.batch_tensors(
                     idx,

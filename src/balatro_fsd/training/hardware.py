@@ -16,6 +16,7 @@ from balatro_fsd.training.resource_budget import (
     detect_total_cores,
     resolve_thread_budget,
 )
+from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS
 from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
 
 def _read_sysctl_int(key: str) -> int | None:
