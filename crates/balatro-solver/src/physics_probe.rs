@@ -73,11 +73,11 @@ use jackdaw_core::area::{AreaId, Cards};
 use jackdaw_core::card::{Card, EditionKind, Extra, ExtraVal, Facing, Seal, Suit};
 use jackdaw_core::game::Game;
 use jackdaw_core::rng::Rng;
-use jackdaw_core::state::BlindState;
+use jackdaw_core::state::{BlindState, GameState};
 use jackdaw_core::state::{LuaValue, Phase};
 use jackdaw_data::CenterSet;
 
-use crate::combat::{eval_saved_play, solve_combat_probe_play};
+use crate::combat::{eval_saved_play, has_order_sensitive_joker, solve_combat_probe_play};
 use crate::types::*;
 
 const PROBE_PLAN_CACHE_MAX: usize = 8192;
@@ -211,7 +211,26 @@ impl PhysicsProbeCache {
         self.aux_key = None;
         self.plans = Arc::new(Vec::new());
         self.hands = Arc::new(Vec::new());
+        self.sorted_deck_key = None;
+        self.full_deck_hash = None;
+        self.sorted_deck = None;
         self.play_buf.clear();
+    }
+
+    /// Reset cached per-state metadata from a shared base cache while keeping this cache's
+    /// reusable `work` Game and `play_buf` allocations alive (no deep `Game` clone).
+    pub fn reset_from_base(&mut self, base: &PhysicsProbeCache) {
+        self.key = base.key;
+        self.hint = base.hint.clone();
+        self.fast_key = base.fast_key;
+        self.owned_jokers_hash = base.owned_jokers_hash;
+        self.plan_key = base.plan_key;
+        self.aux_key = base.aux_key;
+        self.plans = Arc::clone(&base.plans);
+        self.hands = Arc::clone(&base.hands);
+        self.sorted_deck_key = base.sorted_deck_key;
+        self.full_deck_hash = base.full_deck_hash;
+        self.sorted_deck = base.sorted_deck.as_ref().map(Arc::clone);
     }
 }
 
@@ -661,65 +680,76 @@ pub(crate) fn neutral_probe_blind() -> BlindState {
     }
 }
 
-pub(crate) fn make_probe_game(
-    game: &Game,
-    sorted_deck: &[Card],
-    hand_indices: &[usize],
-    probe_seed: u64,
-) -> Option<Game> {
-    let mut gs = game.gs.clone();
-    // Replace hidden run RNG with a deterministic stream seeded solely from public probe state,
-    // so probabilistic card/joker effects during probe scoring never depend on hidden RNG state.
-    gs.rng = Rng::new(&format!("FSD_PHYSICS_PROBE_{probe_seed:016x}"));
-    gs.phase = Phase::SelectingHand;
-    gs.chips = 0.0;
-    gs.blind = Some(neutral_probe_blind());
-    gs.pack = None;
-    gs.sim.last_score = None;
-    gs.current_round.hands_left = 2.0;
-    gs.current_round.discards_left = 0.0;
-    gs.current_round.hands_played = 0.0;
-    let mut in_hand = vec![false; sorted_deck.len()];
-    for &i in hand_indices {
-        if i < in_hand.len() {
-            in_hand[i] = true;
+struct ProbeGameTemplate {
+    gs: GameState,
+    in_hand: Vec<bool>,
+}
+
+impl ProbeGameTemplate {
+    fn new(game: &Game, probe_seed: u64) -> Self {
+        let mut gs = game.gs.clone();
+        // Replace hidden run RNG with a deterministic stream seeded solely from public probe
+        // state, so probabilistic card/joker effects never depend on hidden RNG state.
+        gs.rng = Rng::new(&format!("FSD_PHYSICS_PROBE_{probe_seed:016x}"));
+        gs.phase = Phase::SelectingHand;
+        gs.chips = 0.0;
+        gs.blind = Some(neutral_probe_blind());
+        gs.pack = None;
+        gs.sim.last_score = None;
+        gs.current_round.hands_left = 2.0;
+        gs.current_round.discards_left = 0.0;
+        gs.current_round.hands_played = 0.0;
+        for area in [AreaId::Deck, AreaId::Hand, AreaId::Discard, AreaId::Play] {
+            gs.areas.clear(area);
+        }
+        Self {
+            gs,
+            in_hand: Vec::new(),
         }
     }
-    let normalize = |c: &Card, in_hand_area: bool| {
-        let mut c = *c;
-        c.debuff = false;
-        c.ability.perma_debuff = false;
-        c.ability.forced_selection = false;
-        c.shattered = false;
-        c.destroyed = false;
-        c.wheel_flipped = false;
-        c.facing = if in_hand_area {
-            Facing::Front
-        } else {
-            Facing::Back
+
+    fn make_game(&mut self, sorted_deck: &[Card], hand_indices: &[usize]) -> Option<Game> {
+        let mut gs = self.gs.clone();
+        self.in_hand.clear();
+        self.in_hand.resize(sorted_deck.len(), false);
+        for &i in hand_indices {
+            if i < self.in_hand.len() {
+                self.in_hand[i] = true;
+            }
+        }
+        let normalize = |c: &Card, in_hand_area: bool| {
+            let mut c = *c;
+            c.debuff = false;
+            c.ability.perma_debuff = false;
+            c.ability.forced_selection = false;
+            c.shattered = false;
+            c.destroyed = false;
+            c.wheel_flipped = false;
+            c.facing = if in_hand_area {
+                Facing::Front
+            } else {
+                Facing::Back
+            };
+            c
         };
-        c
-    };
-    let chosen: Vec<Card> = hand_indices
-        .iter()
-        .filter_map(|&i| sorted_deck.get(i))
-        .map(|c| normalize(c, true))
-        .collect();
-    let remaining: Vec<Card> = sorted_deck
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !in_hand[*i])
-        .map(|(_, c)| normalize(c, false))
-        .collect();
-    if chosen.is_empty() {
-        return None;
+        let chosen: Vec<Card> = hand_indices
+            .iter()
+            .filter_map(|&i| sorted_deck.get(i))
+            .map(|c| normalize(c, true))
+            .collect();
+        let remaining: Vec<Card> = sorted_deck
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !self.in_hand[*i])
+            .map(|(_, c)| normalize(c, false))
+            .collect();
+        if chosen.is_empty() {
+            return None;
+        }
+        gs.areas.set(AreaId::Hand, chosen);
+        gs.areas.set(AreaId::Deck, remaining);
+        Some(Game::from_state(gs))
     }
-    for area in [AreaId::Deck, AreaId::Hand, AreaId::Discard, AreaId::Play] {
-        gs.areas.clear(area);
-    }
-    gs.areas.set(AreaId::Hand, chosen);
-    gs.areas.set(AreaId::Deck, remaining);
-    Some(Game::from_state(gs))
 }
 
 pub(crate) fn solve_probe_plans(
@@ -734,14 +764,15 @@ pub(crate) fn solve_probe_plans(
         return Vec::new();
     }
     let mut scratch = SolverScratch::default();
+    let mut template = ProbeGameTemplate::new(game, seed);
     let mut plans: Vec<ProbePlanHand> = Vec::with_capacity(hands_idx.len());
     for idxs in &hands_idx {
-        let Some(template) = make_probe_game(game, sorted_deck, idxs, seed) else {
+        let Some(game_for_hand) = template.make_game(sorted_deck, idxs) else {
             continue;
         };
         let prev_top_k = scratch.order_top_k;
         scratch.order_top_k = Some(1);
-        let sol = solve_combat_probe_play(&template, true, &mut scratch);
+        let sol = solve_combat_probe_play(&game_for_hand, true, &mut scratch);
         scratch.order_top_k = prev_top_k;
         let Some(sol) = sol else {
             continue;
@@ -762,37 +793,6 @@ pub(crate) fn solve_probe_plans(
     plans
 }
 
-pub(crate) fn materialize_probe_hand(
-    game: &Game,
-    sorted_deck: &[Card],
-    plan: &ProbePlanHand,
-    probe_seed: u64,
-    work: &mut Option<Game>,
-) -> Option<ProbeHand> {
-    let template = make_probe_game(game, sorted_deck, &plan.hand_indices, probe_seed)?;
-    let mut base_probe = template;
-    for &idx in &plan.joker_swaps {
-        base_probe
-            .step_in_place(&Action::SwapJokersRight(idx))
-            .ok()?;
-    }
-    for &idx in &plan.hand_swaps {
-        base_probe.step_in_place(&Action::SwapHandRight(idx)).ok()?;
-    }
-    let scored = eval_saved_play(&base_probe, &plan.play_indices, work);
-    let (base_score, base_chips, base_mult) = match scored {
-        Some(v) => v,
-        None => (plan.fallback_score, plan.fallback_chips, plan.fallback_mult),
-    };
-    Some(ProbeHand {
-        play_indices: plan.play_indices.clone(),
-        base_probe,
-        base_score,
-        base_chips,
-        base_mult,
-    })
-}
-
 pub(crate) fn materialize_probe_hands(
     game: &Game,
     sorted_deck: &[Card],
@@ -800,11 +800,49 @@ pub(crate) fn materialize_probe_hands(
     probe_seed: u64,
 ) -> Vec<ProbeHand> {
     let mut work: Option<Game> = None;
+    let mut template = ProbeGameTemplate::new(game, probe_seed);
     let mut hands: Vec<ProbeHand> = Vec::with_capacity(plans.len());
     for plan in plans {
-        if let Some(hand) = materialize_probe_hand(game, sorted_deck, plan, probe_seed, &mut work) {
-            hands.push(hand);
+        let Some(mut base_probe) = template.make_game(sorted_deck, &plan.hand_indices) else {
+            continue;
+        };
+        let mut ok = true;
+        for &idx in &plan.joker_swaps {
+            if base_probe
+                .step_in_place(&Action::SwapJokersRight(idx))
+                .is_err()
+            {
+                ok = false;
+                break;
+            }
         }
+        if !ok {
+            continue;
+        }
+        for &idx in &plan.hand_swaps {
+            if base_probe
+                .step_in_place(&Action::SwapHandRight(idx))
+                .is_err()
+            {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let scored = eval_saved_play(&base_probe, &plan.play_indices, &mut work);
+        let (base_score, base_chips, base_mult) = match scored {
+            Some(v) => v,
+            None => (plan.fallback_score, plan.fallback_chips, plan.fallback_mult),
+        };
+        hands.push(ProbeHand {
+            play_indices: plan.play_indices.clone(),
+            base_probe,
+            base_score,
+            base_chips,
+            base_mult,
+        });
     }
     hands
 }
@@ -903,6 +941,18 @@ pub(crate) fn finite_delta(after: f64, base: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
+fn same_public_joker(a: &Card, b: &Card) -> bool {
+    let mut ca = *a;
+    let mut cb = *b;
+    ca.sort_id = 0;
+    cb.sort_id = 0;
+    ca.view_epoch = 0;
+    cb.view_epoch = 0;
+    ca.juice = false;
+    cb.juice = false;
+    ca == cb
+}
+
 pub(crate) fn probe_delta_for_joker_offer(
     hands: &[ProbeHand],
     work: &mut Option<Game>,
@@ -963,14 +1013,41 @@ pub(crate) fn probe_delta_for_joker_offer(
 
     // Full Joker slots and non-Negative offer: buying requires selling a non-Eternal held
     // Joker. Evaluate each replaceable Joker deterministically and return the best delta.
-    let mut candidates: Vec<u32> = Vec::new();
-    for held in hands[0].base_probe.gs.areas.jokers().iter() {
-        if !held.ability.eternal && !candidates.contains(&held.sort_id) {
-            candidates.push(held.sort_id);
+    // Keep candidates inline; dedupe held Jokers whose complete public state is identical
+    // (safe when order is insensitive, or when they are adjacent identical cards).
+    let jokers = hands[0].base_probe.gs.areas.jokers();
+    let order_sensitive = has_order_sensitive_joker(jokers.iter());
+    let mut candidate_stack: [(u32, usize); 32] = [(0, 0); 32];
+    let mut candidate_count = 0usize;
+    let mut candidate_overflow: Vec<(u32, usize)> = Vec::new();
+    for (pos, held) in jokers.iter().enumerate() {
+        if held.ability.eternal {
+            continue;
+        }
+        let duplicate = candidate_stack[..candidate_count]
+            .iter()
+            .chain(candidate_overflow.iter())
+            .any(|&(_, prev_pos)| {
+                let prev = jokers.at(prev_pos);
+                same_public_joker(held, prev) && (!order_sensitive || pos == prev_pos + 1)
+            });
+        if duplicate {
+            continue;
+        }
+        let entry = (held.sort_id, pos);
+        if candidate_count < candidate_stack.len() {
+            candidate_stack[candidate_count] = entry;
+            candidate_count += 1;
+        } else {
+            candidate_overflow.push(entry);
         }
     }
     let mut best: Option<(f64, f64, f64)> = None;
-    for replace_sort_id in candidates {
+    for (replace_sort_id, _) in candidate_stack[..candidate_count]
+        .iter()
+        .copied()
+        .chain(candidate_overflow.iter().copied())
+    {
         let mut sum_score = 0.0f64;
         let mut sum_chips = 0.0f64;
         let mut sum_mult = 0.0f64;
@@ -1278,14 +1355,32 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
     if cache.fast_key == Some(fast_key) {
         return cache.hint.clone();
     }
-    let Some(sorted_deck) = probe_sorted_public_deck_with_cap(game, deck_len) else {
-        cache.clear();
-        return PhysicsHint::default();
-    };
+    let deck_key = (deck_sum1, deck_sum2, deck_len);
+    if cache.sorted_deck_key != Some(deck_key)
+        || cache.full_deck_hash.is_none()
+        || cache.sorted_deck.is_none()
+    {
+        let Some(sorted_deck_vec) = probe_sorted_public_deck_with_cap(game, deck_len) else {
+            cache.clear();
+            return PhysicsHint::default();
+        };
+        cache.full_deck_hash = Some(probe_full_deck_hash(&sorted_deck_vec));
+        cache.sorted_deck_key = Some(deck_key);
+        cache.sorted_deck = Some(Arc::new(sorted_deck_vec));
+    }
+    let full_deck_hash = cache
+        .full_deck_hash
+        .expect("sorted deck cache always sets full_deck_hash");
+    let sorted_deck = Arc::clone(
+        cache
+            .sorted_deck
+            .as_ref()
+            .expect("sorted deck cache always sets sorted_deck"),
+    );
     let key = PhysicsProbeKey {
         ante,
         round,
-        full_deck_hash: probe_full_deck_hash(&sorted_deck),
+        full_deck_hash,
         owned_jokers_hash,
         hand_levels_hash,
         aux_hash,
@@ -1301,7 +1396,7 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
     let plan_changed = cache.plan_key != Some(plan_key);
     if plan_changed {
         cache.plans = probe_plan_cache_get_or_build(plan_key, || {
-            Arc::new(solve_probe_plans(game, &sorted_deck, &key))
+            Arc::new(solve_probe_plans(game, sorted_deck.as_slice(), &key))
         });
         cache.plan_key = Some(plan_key);
     }
@@ -1310,7 +1405,7 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
         let seed = probe_prng_seed(&key);
         cache.hands = Arc::new(materialize_probe_hands(
             game,
-            &sorted_deck,
+            sorted_deck.as_slice(),
             cache.plans.as_slice(),
             seed,
         ));

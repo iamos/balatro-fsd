@@ -709,6 +709,49 @@ class BalatroEntityTokenTransformer(nn.Module):
             torch.bitwise_left_shift(torch.ones(16, dtype=torch.long), _card_bit_pos),
             persistent=False,
         )
+        _card_bit_masks = torch.bitwise_left_shift(
+            torch.ones(16, dtype=torch.long), _card_bit_pos
+        )
+        self.register_buffer("_card_bit_masks", _card_bit_masks, persistent=False)
+        self.register_buffer(
+            "_card_neg_one",
+            torch.full((1, 16), -1, dtype=torch.long),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_card_suffix_masks",
+            torch.tensor(
+                [0xFFFF ^ ((1 << i) - 1) for i in range(16)],
+                dtype=torch.long,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_card_above_masks",
+            torch.tensor(
+                [(0xFFFF ^ ((1 << i) - 1)) & ~(1 << i) for i in range(16)],
+                dtype=torch.long,
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_card_popcount",
+            torch.tensor([bin(i).count("1") for i in range(65536)], dtype=torch.int32),
+            persistent=False,
+        )
+        _stop_only_row = torch.zeros(
+            POINTER_CARD_STOP_INDEX + 1, dtype=torch.bool
+        )
+        _stop_only_row[POINTER_CARD_STOP_INDEX] = True
+        self.register_buffer(
+            "_card_stop_only_row", _stop_only_row, persistent=False
+        )
+        self.register_buffer(
+            "_card_one_long", torch.ones((), dtype=torch.long), persistent=False
+        )
+        self.register_buffer(
+            "_card_zero_long", torch.zeros((), dtype=torch.long), persistent=False
+        )
 
     def _attribute_sum(self, cat_ids: torch.Tensor) -> torch.Tensor:
         # cat_ids: [B, entity_slots, NUM_CAT_FIELDS]
@@ -1000,7 +1043,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         step_emb = self.pointer_card_step_embed.weight[step_idx].to(dtype=dtype)
         q = q_base + step_emb + self.pointer_card_prev(prev_sum)
         scale = self.d_model ** -0.5
-        hand_logits = torch.einsum("bd,bnd->bn", q, hand_key) * scale
+        hand_logits = torch.bmm(hand_key, q.unsqueeze(-1)).squeeze(-1) * scale
         stop_logit = (
             (q * self.pointer_card_stop_key.to(dtype=dtype)).sum(dim=-1, keepdim=True)
             * scale
@@ -1029,33 +1072,29 @@ class BalatroEntityTokenTransformer(nn.Module):
         hand_valid_bits: torch.Tensor,
         step_active: torch.Tensor,
     ) -> torch.Tensor:
-        bit_pos = self._card_bit_pos
+        bit_masks = self._card_bit_masks.unsqueeze(0)
         remaining = allowed & (~selected_bits) & hand_valid_bits
         forced_pending = (forced != 0) & ((selected_bits & forced) == 0)
         # Canonical ordering: forced card first (if any), then ascending hand slot.
         nonforced_selected = selected_bits & (~forced)
-        selected_bool = (
-            (nonforced_selected.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1
-        ) == 1
         suffix_selected = (
-            selected_bool.flip(1).long().cumsum(dim=1).flip(1) > 0
-        )
-        cand_bool = ((remaining.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
+            nonforced_selected.unsqueeze(1) & self._card_suffix_masks.unsqueeze(0)
+        ) != 0
+        cand_bool = (remaining.unsqueeze(1) & bit_masks) != 0
         cand_bool = cand_bool & (~suffix_selected)
-        forced_bool = ((forced.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
+        forced_bool = (forced.unsqueeze(1) & bit_masks) != 0
         # Ascending non-forced order means a candidate at slot ``i`` leaves only
         # remaining slots with index ``> i``. Disallow a choice that makes reaching
         # ``min_k`` impossible (otherwise sampling could strand itself below min_k).
-        remaining_bool = ((remaining.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) == 1
-        remaining_higher = (
-            remaining_bool.flip(1).long().cumsum(dim=1).flip(1)
-            - remaining_bool.long()
-        )
+        remaining_higher = self._card_popcount[
+            remaining.unsqueeze(1) & self._card_above_masks.unsqueeze(0)
+        ]
         enough_after = (
             chosen_count.unsqueeze(1) + 1 + remaining_higher
         ) >= min_k.unsqueeze(1)
+        remaining_count = self._card_popcount[remaining]
         enough_forced = (
-            chosen_count.unsqueeze(1) + remaining_bool.long().sum(dim=1, keepdim=True)
+            chosen_count.unsqueeze(1) + remaining_count.unsqueeze(1)
         ) >= min_k.unsqueeze(1)
         nonforced_cand = cand_bool & enough_after
         forced_cand = cand_bool & forced_bool & enough_forced
@@ -1069,8 +1108,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         )
         choice_mask = torch.cat([cand_bool, stop_allowed.unsqueeze(1)], dim=1)
         # Keep log_softmax finite for inactive rows and pathological metadata.
-        stop_only = torch.zeros_like(choice_mask)
-        stop_only[:, POINTER_CARD_STOP_INDEX] = True
+        stop_only = self._card_stop_only_row.unsqueeze(0).expand(
+            choice_mask.shape[0], -1
+        )
         no_choice = step_active & ~choice_mask.any(dim=1)
         choice_mask = torch.where(
             (~step_active).unsqueeze(1) | no_choice.unsqueeze(1),
@@ -1181,13 +1221,13 @@ class BalatroEntityTokenTransformer(nn.Module):
         count_raw = selected_mat.long().sum(dim=1)
         # Preserve exact highest-set-bit semantics of the original 16-step loop.
         forced_bits = ((forced_a.unsqueeze(1) >> bit_pos.unsqueeze(0)) & 1) != 0
-        neg_one = torch.full((1, 16), -1, dtype=torch.long, device=device)
+        neg_one = self._card_neg_one
         forced_slot = torch.where(forced_bits, bit_pos.unsqueeze(0), neg_one).amax(dim=1)
         forced_safe = forced_slot.clamp(0, 15)
         has_forced = (forced_slot >= 0) & (
             (
                 target_bits
-                & torch.bitwise_left_shift(torch.ones_like(target_bits), forced_safe)
+                & torch.bitwise_left_shift(self._card_one_long, forced_safe)
             )
             != 0
         )
@@ -1253,10 +1293,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             total_ent = total_ent + ent_t * active_f
             take_slot = step_active & (tgt < 16)
             bit = torch.bitwise_left_shift(
-                torch.ones_like(tgt), tgt.clamp(0, 15)
+                self._card_one_long, tgt.clamp(0, 15)
             )
             selected_bits = selected_bits | torch.where(
-                take_slot, bit, torch.zeros_like(bit)
+                take_slot, bit, self._card_zero_long
             )
             chosen_count = chosen_count + take_slot.long()
             gathered = hand_val[row_index, tgt.clamp(0, 15)]
@@ -1285,6 +1325,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         device_generator: torch.Generator | None = None,
         has_any_card_active: bool | None = None,
         card_active_idx: torch.Tensor | None = None,
+        need_entropy: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Autoregressively select hand cards (or stop) for active card-target rows only.
 
@@ -1378,8 +1419,21 @@ class BalatroEntityTokenTransformer(nn.Module):
             (bucket, self.d_model), dtype=q_base.dtype, device=device
         )
         total_logp = torch.zeros(bucket, dtype=torch.float32, device=device)
-        total_ent = torch.zeros(bucket, dtype=torch.float32, device=device)
+        total_ent = (
+            torch.zeros(bucket, dtype=torch.float32, device=device)
+            if need_entropy
+            else None
+        )
         step_active_all = torch.ones(bucket, dtype=torch.bool, device=device)
+        gumbel_all: torch.Tensor | None = None
+        if action_mode != "argmax" and device.type != "cpu":
+            u_all = torch.empty(
+                (POINTER_CARD_MAX_STEPS, bucket, POINTER_CARD_STOP_INDEX + 1),
+                dtype=torch.float32,
+                device=device,
+            ).uniform_(1e-6, 1.0 - 1e-6, generator=device_generator)
+            gumbel_all = -torch.log(-torch.log(u_all))
+        need_probs = need_entropy or (device.type == "cpu" and action_mode != "argmax")
         for t in range(POINTER_CARD_MAX_STEPS):
             step_active = step_active_all & ~done
             choice_mask = self._pointer_card_choice_mask(
@@ -1395,36 +1449,36 @@ class BalatroEntityTokenTransformer(nn.Module):
             logits = self._pointer_card_step_logits(q_base, prev_sum, hand_key, t)
             logits_f = logits.float().masked_fill(~choice_mask, -1e9)
             log_probs = F.log_softmax(logits_f, dim=-1)
-            probs = log_probs.exp()
+            probs = log_probs.exp() if need_probs else None
             if action_mode == "argmax":
                 choice = logits_f.argmax(dim=-1)
             elif device.type == "cpu":
+                assert probs is not None
                 choice = torch.multinomial(
                     probs.detach(), num_samples=1, generator=generator
                 ).squeeze(1)
             else:
-                u = torch.empty_like(log_probs, dtype=torch.float32).uniform_(
-                    1e-6, 1.0 - 1e-6, generator=device_generator
-                )
-                gumbel = -torch.log(-torch.log(u))
-                choice = (log_probs + gumbel).masked_fill(~choice_mask, -1e9).argmax(
-                    dim=-1
-                )
+                assert gumbel_all is not None
+                choice = (
+                    log_probs + gumbel_all[t]
+                ).masked_fill(~choice_mask, -1e9).argmax(dim=-1)
             lp_t = log_probs.gather(1, choice.unsqueeze(1)).squeeze(1)
-            ent_t = -(probs * log_probs).sum(dim=-1)
             active_f = step_active.to(dtype=torch.float32)
             total_logp = total_logp + lp_t * active_f
-            total_ent = total_ent + ent_t * active_f
+            if need_entropy:
+                assert probs is not None and total_ent is not None
+                ent_t = -(probs * log_probs).sum(dim=-1)
+                total_ent = total_ent + ent_t * active_f
             is_stop = choice == POINTER_CARD_STOP_INDEX
             take_slot = step_active & ~is_stop
             bit = torch.bitwise_left_shift(
-                torch.ones_like(choice), choice.clamp(0, 15)
+                self._card_one_long, choice.clamp(0, 15)
             )
             target_bits = target_bits | torch.where(
-                take_slot, bit, torch.zeros_like(bit)
+                take_slot, bit, self._card_zero_long
             )
             selected_bits = selected_bits | torch.where(
-                take_slot, bit, torch.zeros_like(bit)
+                take_slot, bit, self._card_zero_long
             )
             chosen_count = chosen_count + take_slot.long()
             gathered = hand_val[row_index, choice.clamp(0, 15)]
@@ -1434,7 +1488,9 @@ class BalatroEntityTokenTransformer(nn.Module):
             done = done | (step_active & is_stop) | (chosen_count >= max_k_a)
         out_target_bits.index_copy_(0, active_idx, target_bits[:a_bsz])
         out_logp.index_copy_(0, active_idx, total_logp[:a_bsz])
-        out_ent.index_copy_(0, active_idx, total_ent[:a_bsz])
+        if need_entropy:
+            assert total_ent is not None
+            out_ent.index_copy_(0, active_idx, total_ent[:a_bsz])
         return out_target_bits, out_logp, out_ent
 
     def forward(
@@ -1547,7 +1603,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 q_ent = self.pointer_entity_query(
                     torch.cat([cls_exp, type_exp], dim=-1)
                 )
-                ent_logits = torch.einsum("bad,bld->bal", q_ent, entity_keys) * (
+                ent_logits = torch.bmm(q_ent, entity_keys.transpose(1, 2)) * (
                     self.d_model ** -0.5
                 )
                 if entity_mask_in is not None:

@@ -966,15 +966,10 @@ def collect_rollout_native(
                     prof_rust += time.perf_counter() - _t_init1
             assert at_bits is not None and ent_shifts is not None
             at_u32 = state.action_type_mask_buf
-            ent_u64 = state.entity_mask_buf
             at_bool = ((at_u32[:, None] >> at_bits[None, :]) & np.uint32(1)).astype(bool)
-            ent_bool = (
-                (ent_u64[:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
-            ).astype(bool)
             any_card_active = bool(state.card_active_buf.any())
             pointer_tensors = {
                 "action_type_mask": torch.from_numpy(at_bool).to(device),
-                "entity_mask": torch.from_numpy(ent_bool).to(device),
                 # Keep card buffers on CPU until sample_pointer_policy checks whether
                 # any env actually sampled PickPackItem (11) or UseConsumable (15).
                 "card_active": state.card_active_buf if any_card_active else None,
@@ -991,7 +986,6 @@ def collect_rollout_native(
         with torch.inference_mode():
             forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
             if use_pointer:
-                forward_kwargs["entity_mask"] = pointer_tensors["entity_mask"]
                 forward_kwargs["compute_pointer_entity"] = False
             out = (forward_fn or model)(
                 g, groups, cats, pad, privileged=priv_t, **forward_kwargs
@@ -1002,7 +996,8 @@ def collect_rollout_native(
                     model,
                     out,
                     action_type_mask=pointer_tensors["action_type_mask"],
-                    entity_mask=pointer_tensors["entity_mask"],
+                    entity_mask=None,
+                    entity_mask_packed=state.entity_mask_buf,
                     pad_mask=pad,
                     card_active=pointer_tensors["card_active"],
                     card_min=pointer_tensors["card_min"],
@@ -1212,6 +1207,10 @@ def collect_rollout_native(
                 chosen_idx=subset_idx_np,
             )
         if use_pointer:
+            ent_u64 = state.entity_mask_buf
+            ent_bool = (
+                (ent_u64[:, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)
+            ).astype(bool)
             buffer.write_native_pointer_at(
                 idx,
                 action_type_mask_bool=at_bool,
@@ -1382,7 +1381,12 @@ def collect_rollout_native(
                 ).astype(np.float32)
         buffer.rewards[idx] = rewards
         buffer.dones[idx] = dones.astype(bool, copy=False)
-        for i, info in enumerate(infos):
+        info_rows = (
+            ((int(info["_env_index"]), info) for info in infos)
+            if (use_fused_pointer and not need_full_infos)
+            else enumerate(infos)
+        )
+        for i, info in info_rows:
             refused += 1 if info.get("refused") else 0
             if dones[i]:
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
@@ -2135,7 +2139,6 @@ def collect_rollout_native_pingpong(
                 dbuf.cats,
                 dbuf.pad,
                 privileged=dbuf.priv if use_priv else None,
-                entity_mask=dbuf.ent_mask,
                 compute_pointer_entity=False,
                 compute_aux_heads=False,
             )
@@ -2395,7 +2398,12 @@ def collect_rollout_native_pingpong(
             prof_rust += time.perf_counter() - _t0
         buffer.rewards[idx] = st.rewards
         buffer.dones[idx] = st.dones.astype(bool, copy=False)
-        for i, info in enumerate(infos):
+        info_rows = (
+            enumerate(infos)
+            if need_full_infos
+            else ((int(info["_env_index"]), info) for info in infos)
+        )
+        for i, info in info_rows:
             refused += 1 if info.get("refused") else 0
             if st.dones[i]:
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
