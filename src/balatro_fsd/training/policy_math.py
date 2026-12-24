@@ -194,6 +194,35 @@ def masked_type_teacher_kl(
     return kl * (float(temperature) ** 2)
 
 
+def masked_row_teacher_kl(
+    student_logits: torch.Tensor,
+    teacher_log_probs: torch.Tensor,
+    valid_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+) -> torch.Tensor:
+    """Safe per-row ``KL(teacher || student)`` with fp32 math and all-False mask guard."""
+    if student_logits.shape[0] == 0:
+        return student_logits.new_zeros((0,), dtype=torch.float32)
+    device = student_logits.device
+    mask = valid_mask.to(device=device, dtype=torch.bool)
+    has_valid = mask.any(dim=-1)
+    row_fallback = torch.zeros_like(mask)
+    row_fallback[:, 0] = True
+    safe_mask = torch.where(has_valid.unsqueeze(-1), mask, row_fallback)
+    t = teacher_log_probs.to(device=device, dtype=torch.float32).masked_fill(
+        ~safe_mask, -1.0e9
+    )
+    s = student_logits.to(device=device, dtype=torch.float32).masked_fill(
+        ~safe_mask, -1.0e9
+    )
+    inv_t = 1.0 / float(temperature)
+    log_t = F.log_softmax(t * inv_t, dim=-1)
+    log_s = F.log_softmax(s * inv_t, dim=-1)
+    kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1) * (float(temperature) ** 2)
+    return torch.where(has_valid, kl, torch.zeros_like(kl))
+
+
 def sample_pointer_policy(
     model: Any,
     out: dict[str, Any],
@@ -1135,12 +1164,17 @@ def _sparse_subset_log_prob_and_entropy(
     disc_feats_act: torch.Tensor | None = None,
     disc_counts_act: torch.Tensor | None = None,
     disc_chosen_act: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    play_teacher_lp_act: torch.Tensor | None = None,
+    disc_teacher_lp_act: torch.Tensor | None = None,
+    kl_temperature: float = 1.0,
+    return_kl: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute subset log-prob per row and mean active subset entropy on active rows only.
 
     Accepts optional CPU-precomputed ``play_idx``/``disc_idx`` (avoiding ``torch.nonzero``
     syncs) and pre-sliced active ``play_*_act``/``disc_*_act`` tensors (avoiding transferring
-    inactive rows of ``subset_feats``).
+    inactive rows of ``subset_feats``). When ``return_kl=True``, also returns per-row
+    ``KL(teacher || student)`` over valid subsets (0 on inactive rows).
     """
     device = cls_out.device
     bsz = cls_out.shape[0]
@@ -1164,9 +1198,13 @@ def _sparse_subset_log_prob_and_entropy(
 
     subset_lp = torch.zeros(bsz, dtype=torch.float32, device=device)
     row_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
+    row_subset_kl = torch.zeros(bsz, dtype=torch.float32, device=device)
     active_count = int(play_idx.numel() + disc_idx.numel())
     if active_count == 0:
-        return subset_lp, torch.zeros((), dtype=torch.float32, device=device)
+        zero_ent = torch.zeros((), dtype=torch.float32, device=device)
+        if return_kl:
+            return subset_lp, zero_ent, row_subset_kl
+        return subset_lp, zero_ent
 
     def _branch(
         rows: torch.Tensor,
@@ -1175,6 +1213,7 @@ def _sparse_subset_log_prob_and_entropy(
         feats_a: torch.Tensor | None,
         counts_a: torch.Tensor | None,
         chosen_a: torch.Tensor | None,
+        teacher_lp_a: torch.Tensor | None = None,
     ) -> None:
         if rows.numel() == 0:
             return
@@ -1208,6 +1247,14 @@ def _sparse_subset_log_prob_and_entropy(
         ent = torch.where(valid.any(dim=1), ent, torch.zeros_like(ent))
         subset_lp.index_copy_(0, rows, lp.to(dtype=subset_lp.dtype))
         row_ent.index_copy_(0, rows, ent.to(dtype=row_ent.dtype))
+        if return_kl and teacher_lp_a is not None:
+            kl_r = masked_row_teacher_kl(
+                logits_r,
+                teacher_lp_a[:, :m],
+                valid,
+                temperature=kl_temperature,
+            )
+            row_subset_kl.index_copy_(0, rows, kl_r.to(dtype=row_subset_kl.dtype))
 
     _branch(
         play_idx,
@@ -1216,6 +1263,7 @@ def _sparse_subset_log_prob_and_entropy(
         play_feats_act,
         play_counts_act,
         play_chosen_act,
+        play_teacher_lp_act,
     )
     _branch(
         disc_idx,
@@ -1224,8 +1272,11 @@ def _sparse_subset_log_prob_and_entropy(
         disc_feats_act,
         disc_counts_act,
         disc_chosen_act,
+        disc_teacher_lp_act,
     )
     mean_ent = row_ent.sum() / float(max(1, active_count))
+    if return_kl:
+        return subset_lp, mean_ent, row_subset_kl
     return subset_lp, mean_ent
 
 

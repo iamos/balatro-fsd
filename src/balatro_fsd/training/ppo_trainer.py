@@ -239,6 +239,7 @@ from balatro_fsd.training.policy_math import (
     POINTER_ENTITY_ACTION_TYPES,
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
+    masked_row_teacher_kl,
 )
 from balatro_fsd.training.rollout_buffer import slice_staged_batch
 from balatro_fsd.training.metrics import ValueBucketMetrics
@@ -364,6 +365,32 @@ def ppo_update(
         raise RuntimeError(
             "--freeze-macro-trunk requires --enable-subset-scorer (subset heads are the only actor parameters unfrozen after burn-in)"
         )
+    kl_active = (
+        (not critic_only) and (not freeze_macro_trunk) and (float(beta) > 0.0)
+    )
+    use_subset_kl = bool(
+        kl_active
+        and use_subset
+        and getattr(buffer, "teacher_has_subset_kl", False)
+        and getattr(buffer, "teacher_subset_log_probs", None) is not None
+    )
+    use_pointer_entity_kl = bool(
+        kl_active
+        and pointer_mode
+        and getattr(buffer, "teacher_has_pointer_entity_kl", False)
+        and getattr(buffer, "teacher_pointer_entity_log_probs", None) is not None
+    )
+    teacher_pointer_entity_log_probs_all = (
+        (
+            staged["teacher_pointer_entity_log_probs"]
+            if staged is not None and "teacher_pointer_entity_log_probs" in staged
+            else torch.from_numpy(
+                np.ascontiguousarray(buffer.teacher_pointer_entity_log_probs[:n])
+            ).to(device)
+        )
+        if use_pointer_entity_kl
+        else None
+    )
     policy_losses: list[float] = []
     value_losses: list[float] = []
     entropy_losses: list[float] = []
@@ -442,12 +469,14 @@ def ppo_update(
                         idx_np,
                         device=device,
                         non_blocking=bool(non_blocking_staging),
+                        include_teacher_subset=use_subset_kl,
                     )
                     if use_subset
                     else None
                 )
                 # Omit subset tensors from model(...) so SubsetScorerHead runs only on
                 # active Play (3) / Discard (4) rows below.
+                ent_active_idx: torch.Tensor | None = None
                 model_forward_kwargs: dict[str, Any] = {}
                 if pointer_mode:
                     ent_active_idx, card_active_idx = _cpu_active_pointer_indices(
@@ -472,6 +501,7 @@ def ppo_update(
                             "card_active_idx": card_active_idx,
                         }
                     )
+                subset_kl_samples: torch.Tensor | None = None
                 use_amp = bool(amp_bf16) and device.type in ("mps", "cuda")
                 if use_amp:
                     with torch.amp.autocast(
@@ -487,14 +517,28 @@ def ppo_update(
                         )
                         if use_subset:
                             assert sub_act is not None
-                            subset_lp, subset_ent = _sparse_subset_log_prob_and_entropy(
-                                model=model,
-                                cls_out=out["features"],
-                                hand_out=out["hand_out"],
-                                hand_pad_mask=out["hand_pad_mask"],
-                                actions=actions,
-                                **sub_act,
-                            )
+                            if use_subset_kl:
+                                subset_lp, subset_ent, subset_kl_samples = (
+                                    _sparse_subset_log_prob_and_entropy(
+                                        model=model,
+                                        cls_out=out["features"],
+                                        hand_out=out["hand_out"],
+                                        hand_pad_mask=out["hand_pad_mask"],
+                                        actions=actions,
+                                        kl_temperature=float(args.kl_temp),
+                                        return_kl=True,
+                                        **sub_act,
+                                    )
+                                )
+                            else:
+                                subset_lp, subset_ent = _sparse_subset_log_prob_and_entropy(
+                                    model=model,
+                                    cls_out=out["features"],
+                                    hand_out=out["hand_out"],
+                                    hand_pad_mask=out["hand_pad_mask"],
+                                    actions=actions,
+                                    **sub_act,
+                                )
                 else:
                     out = model(
                         batch["global"],
@@ -506,14 +550,28 @@ def ppo_update(
                     )
                     if use_subset:
                         assert sub_act is not None
-                        subset_lp, subset_ent = _sparse_subset_log_prob_and_entropy(
-                            model=model,
-                            cls_out=out["features"],
-                            hand_out=out["hand_out"],
-                            hand_pad_mask=out["hand_pad_mask"],
-                            actions=actions,
-                            **sub_act,
-                        )
+                        if use_subset_kl:
+                            subset_lp, subset_ent, subset_kl_samples = (
+                                _sparse_subset_log_prob_and_entropy(
+                                    model=model,
+                                    cls_out=out["features"],
+                                    hand_out=out["hand_out"],
+                                    hand_pad_mask=out["hand_pad_mask"],
+                                    actions=actions,
+                                    kl_temperature=float(args.kl_temp),
+                                    return_kl=True,
+                                    **sub_act,
+                                )
+                            )
+                        else:
+                            subset_lp, subset_ent = _sparse_subset_log_prob_and_entropy(
+                                model=model,
+                                cls_out=out["features"],
+                                hand_out=out["hand_out"],
+                                hand_pad_mask=out["hand_pad_mask"],
+                                actions=actions,
+                                **sub_act,
+                            )
                 # Keep every downstream loss/KL/advantage computation in fp32.
                 logits = out["policy_logits"].float()
                 if pointer_mode:
@@ -634,6 +692,39 @@ def ppo_update(
                                 logits, t_logits, mask, temperature=1.0
                             )
                         )
+                    if use_subset_kl and subset_kl_samples is not None:
+                        kl_temp_samples = kl_temp_samples + subset_kl_samples
+                        if float(args.kl_temp) == 1.0:
+                            kl_t1_samples = kl_t1_samples + subset_kl_samples
+                    if (
+                        use_pointer_entity_kl
+                        and teacher_pointer_entity_log_probs_all is not None
+                    ):
+                        row_idx_mb = torch.arange(logits.shape[0], device=device)
+                        if ent_logits_in.dim() == 3:
+                            ent_logits_sel = ent_logits_in[
+                                row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
+                            ]
+                        else:
+                            ent_logits_sel = ent_logits_in[:, :POINTER_ENTITY_SEQ_LEN]
+                        row_ent_mask = batch["entity_mask"][
+                            row_idx_mb, actions, :POINTER_ENTITY_SEQ_LEN
+                        ].to(dtype=torch.bool)
+                        ent_active_mask = torch.zeros(
+                            logits.shape[0], dtype=torch.bool, device=device
+                        )
+                        if ent_active_idx is not None and ent_active_idx.numel() > 0:
+                            ent_active_mask.index_fill_(0, ent_active_idx, True)
+                        effective_ent_mask = row_ent_mask & ent_active_mask.unsqueeze(-1)
+                        ent_kl_samples = masked_row_teacher_kl(
+                            ent_logits_sel,
+                            teacher_pointer_entity_log_probs_all[sub_idx],
+                            effective_ent_mask,
+                            temperature=float(args.kl_temp),
+                        )
+                        kl_temp_samples = kl_temp_samples + ent_kl_samples
+                        if float(args.kl_temp) == 1.0:
+                            kl_t1_samples = kl_t1_samples + ent_kl_samples
                 kl_temp_macro = phase_macro_mean(kl_temp_samples, phase_idx_mb)
                 if shop_kl_mult != 1.0:
                     w_shop = batch["global"][:, 3].to(kl_temp_samples.dtype)
@@ -2275,10 +2366,28 @@ def run_ppo(
         for p in anchor_model.parameters():
             p.requires_grad_(False)
         teacher_policy = None
+        full_head_kl = bool(
+            getattr(anchor_model, "enable_subset_scorer", False)
+            and getattr(model, "enable_subset_scorer", False)
+        )
+        kl_target_desc = (
+            "macro+play_subset+disc_subset+pointer_entity"
+            if (
+                full_head_kl
+                and getattr(anchor_model, "policy_head_mode", "") == "pointer_v1"
+                and getattr(model, "policy_head_mode", "") == "pointer_v1"
+            )
+            else (
+                "macro+play_subset+disc_subset"
+                if full_head_kl
+                else "36-macro policy_logits only"
+            )
+        )
         print(
-            "[kl-anchor] asymmetric_macro_kl_only=True "
+            f"[kl-anchor] asymmetric_macro_kl_only={not full_head_kl} "
+            f"full_head_kl={full_head_kl} "
             f"anchor={Path(kl_anchor_checkpoint)} kl_beta0={float(args.kl_beta0):.6g} "
-            "kl_target=36-macro policy_logits only; subset_scorer_kl=False "
+            f"kl_target={kl_target_desc} subset_scorer_kl={full_head_kl} "
             "mlp_teacher_loaded=False",
             flush=True,
         )
@@ -2289,7 +2398,13 @@ def run_ppo(
             if float(getattr(args, "kl_beta0", 0.0)) <= 0.0
             else make_teacher(args, teacher_device)
         )
-    asymmetric_macro_kl_only = bool(anchor_model is not None)
+    asymmetric_macro_kl_only = bool(
+        anchor_model is not None
+        and not (
+            getattr(anchor_model, "enable_subset_scorer", False)
+            and getattr(model, "enable_subset_scorer", False)
+        )
+    )
     mlp_teacher_loaded = bool(teacher_policy is not None)
     hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
     stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
@@ -3022,6 +3137,9 @@ def run_ppo(
                     device=device,
                     batch_size=int(args.eval_batch_size),
                 )
+            else:
+                buffer.teacher_has_subset_kl = False
+                buffer.teacher_has_pointer_entity_kl = False
             staged_cycle = buffer.stage_compact_tensors(
                 device=device,
                 non_blocking=bool(runtime_cfg["non_blocking_staging"]),

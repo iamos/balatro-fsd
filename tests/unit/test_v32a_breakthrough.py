@@ -189,6 +189,264 @@ class TestV32ABreakthrough(unittest.TestCase):
         shop_mask = g[:, 3] > 0.5
         self.assertEqual(shop_mask.tolist(), [False, True, False, True])
 
+    def test_masked_row_teacher_kl_edge_cases(self) -> None:
+        from balatro_fsd.training.policy_math import masked_row_teacher_kl
+
+        # Empty batch returns empty float32 tensor without error.
+        empty_s = torch.zeros((0, 8), dtype=torch.float32)
+        empty_t = torch.zeros((0, 8), dtype=torch.float16)
+        empty_m = torch.zeros((0, 8), dtype=torch.bool)
+        empty_kl = masked_row_teacher_kl(empty_s, empty_t, empty_m)
+        self.assertEqual(tuple(empty_kl.shape), (0,))
+        self.assertEqual(empty_kl.dtype, torch.float32)
+
+        # Mix of valid rows, single-valid row, and all-False mask row (no 0/0 NaN).
+        valid_mask = torch.tensor(
+            [
+                [True, True, True, False],
+                [True, False, False, False],
+                [False, False, False, False],
+            ],
+            dtype=torch.bool,
+        )
+        t_logits = torch.tensor(
+            [
+                [1.5, -0.5, 0.2, 100.0],
+                [2.0, -5.0, -5.0, -5.0],
+                [0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float32,
+        )
+        t_lp = torch.nn.functional.log_softmax(
+            t_logits.masked_fill(~valid_mask, -1e9), dim=-1
+        )
+        t_lp = torch.where(valid_mask, t_lp, torch.full_like(t_lp, -10000.0)).to(
+            torch.float16
+        )
+        s_logits = torch.tensor(
+            [
+                [0.3, 0.9, -0.4, -100.0],
+                [-1.0, 3.0, 3.0, 3.0],
+                [1.0, 2.0, 3.0, 4.0],
+            ],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        kl = masked_row_teacher_kl(s_logits, t_lp, valid_mask, temperature=1.0)
+        self.assertTrue(torch.all(torch.isfinite(kl)))
+        # Row 0: exact KL(p_t || p_s) over first 3 entries.
+        p_t0 = torch.softmax(t_logits[0, :3], dim=-1)
+        log_pt0 = torch.log_softmax(t_logits[0, :3], dim=-1)
+        log_ps0 = torch.log_softmax(s_logits.detach()[0, :3], dim=-1)
+        exp_kl0 = (p_t0 * (log_pt0 - log_ps0)).sum()
+        self.assertAlmostEqual(float(kl[0].item()), float(exp_kl0.item()), places=3)
+        # Row 1 (single valid action) and Row 2 (all-False mask) must be 0.0.
+        self.assertAlmostEqual(float(kl[1].item()), 0.0, places=6)
+        self.assertEqual(float(kl[2].item()), 0.0)
+
+        kl.sum().backward()
+        assert s_logits.grad is not None
+        self.assertTrue(torch.all(torch.isfinite(s_logits.grad)))
+        self.assertTrue(torch.all(s_logits.grad[2] == 0.0))
+
+    def test_full_head_teacher_kl_fill_update_and_beta_zero_skip(self) -> None:
+        import argparse
+        import numpy as np
+
+        from balatro_fsd.training.ppo_trainer import ppo_update
+        from balatro_fsd.training.rollout_buffer import (
+            TokenRolloutBuffer,
+            fill_anchor_logits,
+        )
+        from balatro_fsd.training.token_encoder import (
+            GLOBAL_TOKEN_DIM_V9,
+            OBS_VERSION_V9,
+            TOKEN_GROUPS,
+        )
+        from balatro_fsd.training.token_model import (
+            BalatroEntityTokenTransformer,
+            POINTER_ENTITY_SEQ_LEN,
+            POINTER_NUM_ACTION_TYPES,
+        )
+
+        torch.manual_seed(7)
+        common = dict(
+            d_model=64,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=128,
+            obs_version=OBS_VERSION_V9,
+            policy_head_mode="pointer_v1",
+            enable_subset_scorer=True,
+            global_token_dim=GLOBAL_TOKEN_DIM_V9,
+            critic_mode="hl_gauss",
+            critic_num_bins=51,
+            critic_vmin=0.0,
+            critic_vmax=1.0,
+            critic_sigma_ratio=0.75,
+        )
+        anchor = BalatroEntityTokenTransformer(**common)
+        student = BalatroEntityTokenTransformer(**common, play_score_prior_init=10.0)
+        # Ensure anchor and student differ so KL gradients are strictly non-zero.
+        with torch.no_grad():
+            for p in anchor.parameters():
+                p.add_(0.05 * torch.randn_like(p))
+        anchor.eval()
+
+        n = 5
+        buf = TokenRolloutBuffer(
+            capacity=n,
+            enable_subset_scorer=True,
+            pointer_mode=True,
+            obs_version=OBS_VERSION_V9,
+        )
+        buf.size = n
+        rng = np.random.default_rng(11)
+        buf.global_feats[:] = rng.normal(0.0, 0.2, size=(n, GLOBAL_TOKEN_DIM_V9)).astype(
+            np.float32
+        )
+        buf.global_feats[:, :6] = 0.0
+        buf.global_feats[0, 1] = 1.0  # play
+        buf.global_feats[1, 1] = 1.0  # discard
+        buf.global_feats[2, 3] = 1.0  # shop pointer entity
+        buf.global_feats[3, 0] = 1.0  # macro-only
+        buf.global_feats[4, 3] = 1.0  # pointer edge case (all-False entity mask)
+        for name in TOKEN_GROUPS:
+            buf.groups[name][:] = rng.normal(
+                0.0, 0.2, size=buf.groups[name].shape
+            ).astype(np.float32)
+        buf.pad_mask[:, :8] = False
+        buf.pad_mask[:, 8:] = True
+        buf.action_type_mask[:, :] = False
+        buf.action_type_mask[0, 3] = True
+        buf.action_type_mask[0, 4] = True
+        buf.action_type_mask[1, 3] = True
+        buf.action_type_mask[1, 4] = True
+        buf.action_type_mask[2, 5] = True
+        buf.action_type_mask[2, 10] = True
+        buf.action_type_mask[3, 0] = True
+        buf.action_type_mask[3, 1] = True
+        buf.action_type_mask[4, 5] = True
+        buf.action_type_mask[4, 10] = True
+        buf.actions[:] = np.array([3, 4, 5, 0, 5], dtype=np.int64)
+        buf.entity_mask[:] = False
+        buf.entity_mask[2, 5, 0:4] = True  # valid pointer slots
+        # Row 4 intentionally keeps all-False entity_mask for action 5.
+        buf.pointer_entity_slots[:] = np.array([0, 0, 1, 0, 0], dtype=np.int64)
+        buf.subset_counts[:] = np.array([4, 3, 0, 0, 0], dtype=np.int16)
+        buf.subset_masks[0, :4] = np.array([1, 3, 7, 15], dtype=np.uint16)
+        buf.subset_masks[1, :3] = np.array([1, 2, 6], dtype=np.uint16)
+        buf.subset_feats[:] = rng.normal(0.0, 0.3, size=buf.subset_feats.shape).astype(
+            np.float16
+        )
+        buf.subset_chosen[:] = np.array([1, 2, 0, 0, 0], dtype=np.int16)
+
+        # Verify fp16 fill_anchor_logits has no NaN/Inf.
+        fill_anchor_logits(anchor, buf, device=torch.device("cpu"), batch_size=3)
+        self.assertTrue(buf.teacher_has_subset_kl)
+        self.assertTrue(buf.teacher_has_pointer_entity_kl)
+        assert buf.teacher_subset_log_probs is not None
+        assert buf.teacher_pointer_entity_log_probs is not None
+        self.assertEqual(buf.teacher_subset_log_probs.dtype, np.float16)
+        self.assertEqual(buf.teacher_pointer_entity_log_probs.dtype, np.float16)
+        self.assertEqual(
+            buf.teacher_pointer_entity_log_probs.shape, (n, POINTER_ENTITY_SEQ_LEN)
+        )
+        self.assertTrue(np.isfinite(buf.teacher_subset_log_probs).all())
+        self.assertTrue(np.isfinite(buf.teacher_pointer_entity_log_probs).all())
+        self.assertEqual(buf.teacher_type_log_probs.shape, (n, POINTER_NUM_ACTION_TYPES))
+
+        args = argparse.Namespace(
+            minibatch_size=n,
+            microbatch_size=n,
+            n_epochs=1,
+            clip_range=0.2,
+            vf_coef=0.5,
+            ent_coef=0.0,
+            subset_ent_coef=0.0,
+            shop_ent_mult=1.0,
+            combat_ent_mult=1.0,
+            shop_kl_mult=1.0,
+            phase_kl_mode="sample",
+            kl_temp=1.0,
+            max_grad_norm=10.0,
+            target_kl=10.0,
+            enable_subset_scorer=True,
+            freeze_macro_trunk=False,
+            value_clip=0.0,
+        )
+        returns = np.zeros(n, dtype=np.float32)
+        advantages = np.zeros(n, dtype=np.float32)
+
+        # With zero advantages, zero entropy, and zero vf_coef, ONLY Full-Head KL
+        # drives gradients into play_scorer, disc_scorer, and pointer_entity_query.
+        args_kl = argparse.Namespace(**vars(args))
+        args_kl.vf_coef = 0.0
+        opt = torch.optim.SGD(student.parameters(), lr=1e-2)
+        play_w_before = student.play_scorer.out.weight.detach().clone()
+        disc_w_before = student.disc_scorer.out.weight.detach().clone()
+        ptr_w_before = student.pointer_entity_query.weight.detach().clone()
+        stats_kl = ppo_update(
+            model=student,
+            optimizer=opt,
+            buffer=buf,
+            returns=returns,
+            advantages=advantages,
+            beta=0.05,
+            args=args_kl,
+            device=torch.device("cpu"),
+        )
+        self.assertTrue(np.isfinite(stats_kl["teacher_kl_t1"]))
+        self.assertGreater(float(stats_kl["teacher_kl_t1"]), 0.0)
+        self.assertGreater(
+            float((student.play_scorer.out.weight - play_w_before).abs().max()),
+            0.0,
+        )
+        self.assertGreater(
+            float((student.disc_scorer.out.weight - disc_w_before).abs().max()),
+            0.0,
+        )
+        self.assertGreater(
+            float((student.pointer_entity_query.weight - ptr_w_before).abs().max()),
+            0.0,
+        )
+
+        # With beta=0.0 and flags disabled, active_subset_batch omits teacher keys
+        # and ppo_update runs cleanly with zero subset/pointer KL updates.
+        buf.teacher_has_subset_kl = False
+        buf.teacher_has_pointer_entity_kl = False
+        sub_b = buf.active_subset_batch(
+            np.arange(n, dtype=np.int64),
+            device=torch.device("cpu"),
+            include_teacher_subset=True,
+        )
+        self.assertNotIn("play_teacher_lp_act", sub_b)
+        self.assertNotIn("disc_teacher_lp_act", sub_b)
+
+        play_w_z = student.play_scorer.out.weight.detach().clone()
+        disc_w_z = student.disc_scorer.out.weight.detach().clone()
+        ptr_w_z = student.pointer_entity_query.weight.detach().clone()
+        stats_z = ppo_update(
+            model=student,
+            optimizer=opt,
+            buffer=buf,
+            returns=returns,
+            advantages=advantages,
+            beta=0.0,
+            args=args_kl,
+            device=torch.device("cpu"),
+        )
+        self.assertTrue(np.isfinite(stats_z["policy_loss"]))
+        self.assertEqual(
+            float((student.play_scorer.out.weight - play_w_z).abs().max()), 0.0
+        )
+        self.assertEqual(
+            float((student.disc_scorer.out.weight - disc_w_z).abs().max()), 0.0
+        )
+        self.assertEqual(
+            float((student.pointer_entity_query.weight - ptr_w_z).abs().max()), 0.0
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

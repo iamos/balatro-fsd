@@ -107,6 +107,7 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
 
 from balatro_fsd.training.metrics import PhaseMetrics, ValueBucketMetrics
 from balatro_fsd.training.policy_math import (
+    POINTER_ENTITY_ACTION_TYPES,
     SUBSET_MAX,
     encode_step,
     masked_entropy,
@@ -349,9 +350,17 @@ class TokenRolloutBuffer:
             self.pointer_entity_slots = arrays["pointer_entity_slots"]
             self.pointer_card_targets = arrays["pointer_card_targets"]
             self.teacher_type_log_probs = arrays["teacher_type_log_probs"]
+        # Learner-side optional fp16 buffers for Full-Head Teacher KL Kickstart.
+        # Kept outside `rollout_buffer_field_specs` so the shared-memory ring layout stays unchanged.
+        self.teacher_subset_log_probs: np.ndarray | None = None
+        self.teacher_pointer_entity_log_probs: np.ndarray | None = None
+        self.teacher_has_subset_kl: bool = False
+        self.teacher_has_pointer_entity_kl: bool = False
 
     def zero_in_place(self) -> None:
         """Zero every field view (used once for fresh shared-memory slots)."""
+        self.teacher_has_subset_kl = False
+        self.teacher_has_pointer_entity_kl = False
         arrays: list[np.ndarray] = [self.global_feats]
         arrays.extend(self.groups[name] for name in TOKEN_GROUPS)
         arrays.extend(
@@ -719,6 +728,7 @@ class TokenRolloutBuffer:
         *,
         device: torch.device,
         non_blocking: bool = False,
+        include_teacher_subset: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Transfer only active Play/Discard subset rows (fp16 H2D -> fp32 on device)."""
         use_pinned = bool(non_blocking) and device.type == "cuda"
@@ -740,6 +750,11 @@ class TokenRolloutBuffer:
             "play_idx": _to_dev(play_rel.astype(np.int64, copy=False)),
             "disc_idx": _to_dev(disc_rel.astype(np.int64, copy=False)),
         }
+        want_teacher_sub = bool(
+            include_teacher_subset
+            and getattr(self, "teacher_has_subset_kl", False)
+            and getattr(self, "teacher_subset_log_probs", None) is not None
+        )
         for prefix, rel in (("play", play_rel), ("disc", disc_rel)):
             if rel.size == 0:
                 continue
@@ -758,6 +773,11 @@ class TokenRolloutBuffer:
             out[f"{prefix}_chosen_act"] = _to_dev(
                 self.subset_chosen[gidx].astype(np.int64, copy=False), dtype=torch.long
             )
+            if want_teacher_sub:
+                assert self.teacher_subset_log_probs is not None
+                out[f"{prefix}_teacher_lp_act"] = _to_dev(
+                    self.teacher_subset_log_probs[gidx]
+                )
         return out
 
     def compact_byte_size(
@@ -812,6 +832,13 @@ class TokenRolloutBuffer:
             base["teacher_type_log_probs"] = torch.from_numpy(
                 np.ascontiguousarray(self.teacher_type_log_probs[:n])
             ).to(device)
+            if (
+                getattr(self, "teacher_has_pointer_entity_kl", False)
+                and getattr(self, "teacher_pointer_entity_log_probs", None) is not None
+            ):
+                base["teacher_pointer_entity_log_probs"] = torch.from_numpy(
+                    np.ascontiguousarray(self.teacher_pointer_entity_log_probs[:n])
+                ).to(device)
         else:
             base["teacher_logits"] = torch.from_numpy(
                 np.ascontiguousarray(self.teacher_logits[:n])
@@ -826,18 +853,55 @@ def fill_anchor_logits(
     device: torch.device,
     batch_size: int = 4096,
 ) -> None:
-    """Overwrite `buffer.teacher_logits` with a frozen token-model KL anchor.
+    """Populate teacher log-prob targets from a frozen token-model KL anchor.
 
-    This enables Moving KL Anchor / Iterative Self-KL: the anchor can be any previously
-    promoted token checkpoint instead of the original obs_v4 MLP teacher. The anchor is
-    evaluated in eval mode and does not accumulate gradients.
+    When both anchor and buffer enable ``pointer_v1`` and ``enable_subset_scorer``,
+    also populates learner-side fp16 buffers for ``play_subset``, ``disc_subset``,
+    and ``pointer_entity`` KL kickstart. Uses ``-10000.0`` (fp16-safe sentinel) for
+    masked entries and clamps valid log-probs to ``>= -60000.0`` to avoid fp16 ``-inf``.
     """
+    _FP16_MASK_SENTINEL = -10000.0
+    _FP16_LOGP_MIN = -60000.0
+
+    anchor_has_subset = bool(
+        getattr(anchor_model, "enable_subset_scorer", False)
+        and getattr(buffer, "enable_subset_scorer", False)
+    )
+    anchor_has_pointer = bool(
+        getattr(anchor_model, "policy_head_mode", "") == "pointer_v1"
+        and getattr(buffer, "pointer_mode", False)
+    )
+    if anchor_has_subset:
+        want_sub_shape = (buffer.capacity, SUBSET_MAX)
+        if (
+            buffer.teacher_subset_log_probs is None
+            or buffer.teacher_subset_log_probs.shape != want_sub_shape
+        ):
+            buffer.teacher_subset_log_probs = np.full(
+                want_sub_shape, _FP16_MASK_SENTINEL, dtype=np.float16
+            )
+        else:
+            buffer.teacher_subset_log_probs[: buffer.size].fill(_FP16_MASK_SENTINEL)
+    if anchor_has_pointer:
+        want_ent_shape = (buffer.capacity, POINTER_ENTITY_SEQ_LEN)
+        if (
+            buffer.teacher_pointer_entity_log_probs is None
+            or buffer.teacher_pointer_entity_log_probs.shape != want_ent_shape
+        ):
+            buffer.teacher_pointer_entity_log_probs = np.full(
+                want_ent_shape, _FP16_MASK_SENTINEL, dtype=np.float16
+            )
+        else:
+            buffer.teacher_pointer_entity_log_probs[: buffer.size].fill(
+                _FP16_MASK_SENTINEL
+            )
+
     was_training = anchor_model.training
     anchor_model.eval()
     with torch.no_grad():
         for start in range(0, buffer.size, batch_size):
             end = min(buffer.size, start + batch_size)
-            idx = np.arange(start, end)
+            idx = np.arange(start, end, dtype=np.int64)
             batch = buffer.batch_tensors(
                 idx,
                 device=device,
@@ -852,9 +916,61 @@ def fill_anchor_logits(
                 batch["cat_ids"],
                 batch["pad_mask"],
             )
-            out = anchor_model(
-                g, groups, cats, pad, compute_pointer_entity=False
-            )
+            if anchor_has_pointer:
+                actions_np = buffer.actions[start:end]
+                ent_active_np = np.nonzero(
+                    np.isin(actions_np, POINTER_ENTITY_ACTION_TYPES)
+                )[0].astype(np.int64, copy=False)
+                actions_t = torch.from_numpy(
+                    np.ascontiguousarray(actions_np, dtype=np.int64)
+                ).to(device=device)
+                ent_active_t = torch.from_numpy(ent_active_np).to(
+                    device=device, dtype=torch.long
+                )
+                out = anchor_model(
+                    g,
+                    groups,
+                    cats,
+                    pad,
+                    compute_pointer_entity=True,
+                    entity_mask=batch["entity_mask"],
+                    chosen_action_type=actions_t,
+                    sparse_pointer_entity=True,
+                    pointer_entity_active_idx=ent_active_t,
+                )
+                if ent_active_np.size > 0:
+                    ent_logits_sel = out["pointer_entity_selected_logits"].float()
+                    ent_logits_a = ent_logits_sel.index_select(0, ent_active_t)
+                    at_a = actions_t.index_select(0, ent_active_t)
+                    em_a = batch["entity_mask"].index_select(0, ent_active_t)
+                    row_em_a = em_a[
+                        torch.arange(ent_active_np.size, device=device),
+                        at_a,
+                        :POINTER_ENTITY_SEQ_LEN,
+                    ].to(dtype=torch.bool)
+                    has_valid = row_em_a.any(dim=-1)
+                    row_fallback = torch.zeros_like(row_em_a)
+                    row_fallback[:, 0] = True
+                    safe_em = torch.where(
+                        has_valid.unsqueeze(-1), row_em_a, row_fallback
+                    )
+                    ent_lp_a = F.log_softmax(
+                        ent_logits_a.masked_fill(~safe_em, -1.0e9), dim=-1
+                    )
+                    ent_lp_a = ent_lp_a.clamp(min=_FP16_LOGP_MIN)
+                    ent_lp_a = torch.where(
+                        row_em_a & has_valid.unsqueeze(-1),
+                        ent_lp_a,
+                        torch.full_like(ent_lp_a, _FP16_MASK_SENTINEL),
+                    )
+                    assert buffer.teacher_pointer_entity_log_probs is not None
+                    buffer.teacher_pointer_entity_log_probs[
+                        start + ent_active_np
+                    ] = ent_lp_a.to(dtype=torch.float16).detach().cpu().numpy()
+            else:
+                out = anchor_model(
+                    g, groups, cats, pad, compute_pointer_entity=False
+                )
             logits = out["policy_logits"].float()
             if buffer.pointer_mode:
                 if getattr(anchor_model, "policy_head_mode", "") == "pointer_v1":
@@ -877,6 +993,55 @@ def fill_anchor_logits(
                 buffer.teacher_logits[start:end] = logits_np.astype(
                     np.float32, copy=False
                 )
+            if anchor_has_subset:
+                assert buffer.teacher_subset_log_probs is not None
+                sub_act = buffer.active_subset_batch(
+                    idx, device=device, include_teacher_subset=False
+                )
+                cls_out = out["features"]
+                hand_out = out["hand_out"]
+                hand_valid = (~out["hand_pad_mask"]).to(device=device)
+                for prefix, scorer in (
+                    ("play", anchor_model.play_scorer),
+                    ("disc", anchor_model.disc_scorer),
+                ):
+                    rows_t = sub_act[f"{prefix}_idx"]
+                    if rows_t.numel() == 0:
+                        continue
+                    counts_a = sub_act[f"{prefix}_counts_act"]
+                    sub_logits = scorer(
+                        cls_out.index_select(0, rows_t),
+                        hand_out.index_select(0, rows_t),
+                        hand_valid.index_select(0, rows_t),
+                        sub_act[f"{prefix}_masks_act"],
+                        sub_act[f"{prefix}_feats_act"],
+                        counts_a,
+                    ).float()
+                    m = sub_logits.shape[1]
+                    valid = torch.arange(m, device=device).unsqueeze(
+                        0
+                    ) < counts_a.unsqueeze(1)
+                    has_valid = valid.any(dim=-1)
+                    row_fallback = torch.zeros_like(valid)
+                    row_fallback[:, 0] = True
+                    safe_valid = torch.where(
+                        has_valid.unsqueeze(-1), valid, row_fallback
+                    )
+                    sub_lp = F.log_softmax(
+                        sub_logits.masked_fill(~safe_valid, -1.0e9), dim=-1
+                    )
+                    sub_lp = sub_lp.clamp(min=_FP16_LOGP_MIN)
+                    sub_lp = torch.where(
+                        valid & has_valid.unsqueeze(-1),
+                        sub_lp,
+                        torch.full_like(sub_lp, _FP16_MASK_SENTINEL),
+                    )
+                    rows_cpu = rows_t.detach().cpu().numpy()
+                    buffer.teacher_subset_log_probs[start + rows_cpu, :m] = (
+                        sub_lp.to(dtype=torch.float16).detach().cpu().numpy()
+                    )
+    buffer.teacher_has_subset_kl = anchor_has_subset
+    buffer.teacher_has_pointer_entity_kl = anchor_has_pointer
     if was_training:
         anchor_model.train()
 
