@@ -1,6 +1,70 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+/// Fast non-cryptographic hasher for internal trusted `PhysicsPlanKey` caches.
+#[derive(Default)]
+struct FxHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FxHasher {
+    #[inline]
+    fn add_to_hash(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            self.add_to_hash(chunk);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
+            self.add_to_hash(u64::from(chunk));
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            let chunk = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
+            self.add_to_hash(u64::from(chunk));
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_to_hash(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_to_hash(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add_to_hash(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_to_hash(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_to_hash(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_to_hash(i as u64);
+    }
+}
+
+type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use balatro_core::encoder::PhysicsHint;
 use balatro_core::token_encoder::log_ratio_norm;
@@ -21,7 +85,7 @@ const GLOBAL_PROBE_PLAN_CACHE_MAX: usize = 32768;
 
 #[derive(Default)]
 struct ThreadLocalProbePlanCache {
-    entries: HashMap<PhysicsPlanKey, (Arc<Vec<ProbePlanHand>>, u64)>,
+    entries: FastHashMap<PhysicsPlanKey, (Arc<Vec<ProbePlanHand>>, u64)>,
     tick: u64,
 }
 
@@ -30,17 +94,18 @@ thread_local! {
         RefCell::new(ThreadLocalProbePlanCache::default());
 }
 
-fn global_probe_plan_cache() -> &'static RwLock<HashMap<PhysicsPlanKey, Arc<Vec<ProbePlanHand>>>> {
-    static CACHE: OnceLock<RwLock<HashMap<PhysicsPlanKey, Arc<Vec<ProbePlanHand>>>>> =
+fn global_probe_plan_cache() -> &'static RwLock<FastHashMap<PhysicsPlanKey, Arc<Vec<ProbePlanHand>>>>
+{
+    static CACHE: OnceLock<RwLock<FastHashMap<PhysicsPlanKey, Arc<Vec<ProbePlanHand>>>>> =
         OnceLock::new();
-    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+    CACHE.get_or_init(|| RwLock::new(FastHashMap::default()))
 }
 
 type PlanOnce = Arc<OnceLock<Arc<Vec<ProbePlanHand>>>>;
 
-fn global_probe_plan_inflight() -> &'static Mutex<HashMap<PhysicsPlanKey, PlanOnce>> {
-    static INFLIGHT: OnceLock<Mutex<HashMap<PhysicsPlanKey, PlanOnce>>> = OnceLock::new();
-    INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+fn global_probe_plan_inflight() -> &'static Mutex<FastHashMap<PhysicsPlanKey, PlanOnce>> {
+    static INFLIGHT: OnceLock<Mutex<FastHashMap<PhysicsPlanKey, PlanOnce>>> = OnceLock::new();
+    INFLIGHT.get_or_init(|| Mutex::new(FastHashMap::default()))
 }
 
 fn probe_plan_cache_get(key: PhysicsPlanKey) -> Option<Arc<Vec<ProbePlanHand>>> {

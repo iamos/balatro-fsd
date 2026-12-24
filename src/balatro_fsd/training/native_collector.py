@@ -1034,7 +1034,12 @@ def collect_rollout_native(
                     card_timer_out=card_timer_step,
                     has_any_card_active=any_card_active,
                 )
-                actions_cpu = pointer_sample["action_types"].detach().cpu()
+                cached_cpu = pointer_sample.get("action_types_cpu")
+                actions_cpu = (
+                    cached_cpu
+                    if cached_cpu is not None
+                    else pointer_sample["action_types"].detach().cpu()
+                )
                 logp_act = None
             else:
                 assert mask_t is not None
@@ -1066,7 +1071,7 @@ def collect_rollout_native(
                     device=device,
                     device_generator=device_generator,
                     return_device_tensors=(device.type != "cpu"),
-                    fixed_buckets=fixed_buckets,
+                    fixed_buckets=(fixed_buckets or device.type != "cpu"),
                 )
             else:
                 subset_idx_dev = None

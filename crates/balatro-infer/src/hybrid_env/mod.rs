@@ -1,6 +1,7 @@
 //! Pure-Rust Hybrid-Env (`obs_v4` + `macro_v3` + `balatro-solver` + `reward_v3.1`) and
 //! persistent multi-threaded `HybridVecEnvCore` eliminating JSON/IPC/thread-spawn overhead.
 
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -134,14 +135,6 @@ impl TokenPtrs {
     }
 }
 
-pub(super) struct TokenChunk<'a> {
-    pub(super) global: &'a mut [f32],
-    pub(super) group_feats: &'a mut [f32],
-    pub(super) cat_ids: &'a mut [i64],
-    pub(super) pad_mask: &'a mut [u8],
-    pub(super) version: TokenVersion,
-}
-
 /// Optional zero-copy privileged critic output buffer for a batch of `n_envs` environments.
 ///
 /// Training-only: never exposed through `StateSnapshot`, token encoder, Lua bridge, or
@@ -182,8 +175,4 @@ impl PrivilegedPtrs {
     pub(super) fn enabled(&self) -> bool {
         self.privileged_ptr != 0
     }
-}
-
-pub(super) struct PrivilegedChunk<'a> {
-    pub(super) privileged: &'a mut [f32],
 }

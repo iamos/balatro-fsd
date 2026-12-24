@@ -523,6 +523,14 @@ impl HybridEnvCore {
     }
 
     pub fn reset(&mut self, seed: Option<u64>) -> Result<(), String> {
+        self.reset_inner(seed, true)
+    }
+
+    pub(super) fn reset_inner(
+        &mut self,
+        seed: Option<u64>,
+        compute_obs_v4: bool,
+    ) -> Result<(), String> {
         let queued = if seed.is_none() {
             self.reset_queue.lock().unwrap().pop_front()
         } else {
@@ -571,13 +579,17 @@ impl HybridEnvCore {
             enrich_combat_features(&snap, &mask, sol);
         }
         let hint = to_combat_hint(combat.as_ref());
-        let (obs, amask) = encode_env_obs_and_mask(
-            self.token_version,
-            &snap,
-            &mask,
-            hint.as_ref(),
-            self.num_macro_actions,
-        );
+        let (obs, amask) = if compute_obs_v4 {
+            encode_env_obs_and_mask(
+                self.token_version,
+                &snap,
+                &mask,
+                hint.as_ref(),
+                self.num_macro_actions,
+            )
+        } else {
+            (self.obs, self.action_mask)
+        };
         let boss_impact = estimate_boss_impact(&snap);
         let physics_hint = if self.token_version.uses_v8_layout() {
             Some(compute_physics_hint_cached(&g, &mut self.physics_cache))
@@ -728,6 +740,7 @@ impl HybridEnvCore {
             card_mask_fallback,
             auto_reset,
             true,
+            true,
         )
     }
 
@@ -740,6 +753,25 @@ impl HybridEnvCore {
         card_mask: u32,
         target_mask: u32,
         auto_reset: bool,
+    ) -> Result<StepOutcome, String> {
+        self.step_pointer_with_obs(
+            action_type,
+            entity_slot,
+            card_mask,
+            target_mask,
+            auto_reset,
+            true,
+        )
+    }
+
+    pub(super) fn step_pointer_with_obs(
+        &mut self,
+        action_type: usize,
+        entity_slot: usize,
+        card_mask: u32,
+        target_mask: u32,
+        auto_reset: bool,
+        compute_obs_v4: bool,
     ) -> Result<StepOutcome, String> {
         if pointer_action_macro_op(action_type).is_none() {
             return Err(format!("unknown pointer action type: {action_type}"));
@@ -810,6 +842,7 @@ impl HybridEnvCore {
             resolution.card_mask_fallback,
             auto_reset,
             false,
+            compute_obs_v4,
         )
     }
 
@@ -823,6 +856,7 @@ impl HybridEnvCore {
         mut card_mask_fallback: bool,
         auto_reset: bool,
         include_candidates: bool,
+        compute_obs_v4: bool,
     ) -> Result<StepOutcome, String> {
         let prev_phase = self.snapshot.phase;
         if Some(prev_phase) != self.last_phase {
@@ -961,13 +995,17 @@ impl HybridEnvCore {
             enrich_combat_features(&next_snap, &next_mask, sol);
         }
         let next_hint = to_combat_hint(next_combat.as_ref());
-        let (next_obs, next_amask) = encode_env_obs_and_mask(
-            self.token_version,
-            &next_snap,
-            &next_mask,
-            next_hint.as_ref(),
-            self.num_macro_actions,
-        );
+        let (next_obs, next_amask) = if compute_obs_v4 {
+            encode_env_obs_and_mask(
+                self.token_version,
+                &next_snap,
+                &next_mask,
+                next_hint.as_ref(),
+                self.num_macro_actions,
+            )
+        } else {
+            (self.obs, self.action_mask)
+        };
         let next_boss_impact = estimate_boss_impact(&next_snap);
         let next_physics_hint = if self.token_version.uses_v8_layout() {
             Some(compute_physics_hint_cached(g, &mut self.physics_cache))
@@ -1320,9 +1358,13 @@ impl HybridEnvCore {
         let ended_episode_stake = self.current_stake;
 
         let terminal_obs = if (done || truncated) && auto_reset {
-            let term = Box::new(self.obs);
-            self.reset(None)?;
-            Some(term)
+            let term = if compute_obs_v4 {
+                Some(Box::new(self.obs))
+            } else {
+                None
+            };
+            self.reset_inner(None, compute_obs_v4)?;
+            term
         } else {
             None
         };

@@ -307,6 +307,7 @@ def sample_pointer_policy(
     bsz = type_logits.shape[0]
     row_idx = torch.arange(bsz, device=device)
     em = entity_mask.to(device=device, dtype=torch.bool)
+    actions_cpu_cached: torch.Tensor | None = None
     use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
     for t in POINTER_ENTITY_ACTION_TYPES:
         use_entity = use_entity | (action_types == t)
@@ -336,8 +337,25 @@ def sample_pointer_policy(
         entity_slots = torch.zeros(bsz, dtype=torch.long, device=device)
         entity_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
         entity_entropy = torch.zeros(bsz, dtype=torch.float32, device=device)
-        act_rows = torch.nonzero(use_entity, as_tuple=False).squeeze(1)
-        if act_rows.numel() > 0:
+        if device.type != "cpu":
+            # Avoid dynamic-shape torch.nonzero sync on MPS/CUDA by doing a single
+            # action_types D2H transfer and computing active rows in NumPy.
+            actions_cpu_cached = action_types.detach().cpu()
+            act_np = actions_cpu_cached.numpy()
+            use_ent_np = np.zeros(bsz, dtype=bool)
+            for t in POINTER_ENTITY_ACTION_TYPES:
+                use_ent_np |= act_np == t
+            act_rows_np = np.nonzero(use_ent_np)[0]
+            act_rows = (
+                torch.from_numpy(act_rows_np).to(device=device, dtype=torch.long)
+                if act_rows_np.size > 0
+                else None
+            )
+        else:
+            act_rows = torch.nonzero(use_entity, as_tuple=False).squeeze(1)
+            if act_rows.numel() == 0:
+                act_rows = None
+        if act_rows is not None and act_rows.numel() > 0:
             cls_a = out["features"].index_select(0, act_rows)
             at_a = action_types.index_select(0, act_rows)
             type_a = model.pointer_type_embed(at_a).to(dtype=cls_a.dtype)
@@ -407,7 +425,7 @@ def sample_pointer_policy(
         elif device.type == "cuda":
             torch.cuda.synchronize()
         card_timer_out.append(time.perf_counter() - _t_card0)
-    return {
+    res: dict[str, torch.Tensor] = {
         "action_types": action_types,
         "entity_slots": entity_slots,
         "card_targets": card_targets.long(),
@@ -418,6 +436,9 @@ def sample_pointer_policy(
         "entity_entropy": entity_entropy.detach().float(),
         "card_entropy": card_entropy.detach().float(),
     }
+    if actions_cpu_cached is not None:
+        res["action_types_cpu"] = actions_cpu_cached
+    return res
 
 
 def pointer_entity_log_prob_and_entropy(

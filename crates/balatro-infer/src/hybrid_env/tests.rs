@@ -141,22 +141,22 @@ fn vector_env_offsets_hard_seed_mix_per_rank() {
     )
     .expect("vec env init");
     // Rank 0 replays a hard seed on episode 0, others fall through to normal seeds.
-    assert_eq!(core.local_envs[0].next_run_seed(None), "A");
-    assert_eq!(core.local_envs[1].next_run_seed(None), "P_W1_0");
-    assert_eq!(core.local_envs[2].next_run_seed(None), "P_W2_0");
-    assert_eq!(core.local_envs[3].next_run_seed(None), "P_W3_0");
+    assert_eq!(core.env_mut(0).next_run_seed(None), "A");
+    assert_eq!(core.env_mut(1).next_run_seed(None), "P_W1_0");
+    assert_eq!(core.env_mut(2).next_run_seed(None), "P_W2_0");
+    assert_eq!(core.env_mut(3).next_run_seed(None), "P_W3_0");
     // Every rank has a distinct first hard-seed slot/seed.
-    core.local_envs[0].episode_counter = 4;
-    core.local_envs[1].episode_counter = 3;
-    core.local_envs[2].episode_counter = 2;
-    core.local_envs[3].episode_counter = 1;
-    assert_eq!(core.local_envs[0].next_run_seed(None), "B");
-    assert_eq!(core.local_envs[1].next_run_seed(None), "C");
-    assert_eq!(core.local_envs[2].next_run_seed(None), "D");
-    assert_eq!(core.local_envs[3].next_run_seed(None), "A");
+    core.env_mut(0).episode_counter = 4;
+    core.env_mut(1).episode_counter = 3;
+    core.env_mut(2).episode_counter = 2;
+    core.env_mut(3).episode_counter = 1;
+    assert_eq!(core.env_mut(0).next_run_seed(None), "B");
+    assert_eq!(core.env_mut(1).next_run_seed(None), "C");
+    assert_eq!(core.env_mut(2).next_run_seed(None), "D");
+    assert_eq!(core.env_mut(3).next_run_seed(None), "A");
     // Explicit seeds still bypass the hard-seed slot.
-    core.local_envs[0].episode_counter = 4;
-    assert_eq!(core.local_envs[0].next_run_seed(Some(7)), "P_W0_7");
+    core.env_mut(0).episode_counter = 4;
+    assert_eq!(core.env_mut(0).next_run_seed(Some(7)), "P_W0_7");
 }
 
 #[test]
