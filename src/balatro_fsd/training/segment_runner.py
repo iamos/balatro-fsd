@@ -505,6 +505,7 @@ class SegmentSpec:
     cycles: int
     ppo_total_cycles: int
     lr: float
+    lr_min_frac: float = 1.0
     reward_mode: str = "pure_win"
     stake_mix: str = "8:0.75,7:0.15,6:0.05,1:0.05"
     obs_version: str = "v8_physics"
@@ -584,7 +585,7 @@ def build_train_cmd(
             "--lr",
             repr(float(spec.lr)),
             "--lr-min-frac",
-            "1.0",
+            repr(float(spec.lr_min_frac)),
             "--kl-beta0",
             repr(float(spec.kl_beta0)),
             "--gamma",

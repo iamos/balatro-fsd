@@ -1,0 +1,1070 @@
+#!/usr/bin/env python3
+"""Stage v32a 10-hour local auto-convergence driver with steering diagnostics.
+
+Chains Seg 2..10 (382 cycles = ~12.5M steps per segment) starting from
+`artifacts/entity_token_v32a_seg1.pt` while preserving `online_state`
+(`kl_kickstart_steps_done`, `effective_shop_ent_mult`, `ppo_cycle`).
+
+Features:
+  - Identical core flags to v32a Seg 1 (HL-Gauss 51-bin, 4-head KL kickstart,
+    play_score_prior_init=10.0, Adaptive Shop Entropy Floor, pure_win, async ring).
+  - LR schedule: continues 1e-4 -> 3e-5 across Seg 2..10; on Seg 3+, 3 consecutive
+    non-improving segments halve LR (floor 1.5e-5).
+  - Warmup protection: Seg <= 2 skips White <82% guard, BEST promotion, and
+    converged_stop counting while KL kickstart finishes.
+  - Convergence stop: no_improve_streak >= 4 (Seg 3+) or end_segment (Seg 10).
+  - Per-segment steering diagnostics written atomically to:
+      * artifacts/v32a_converge_progress.json
+      * artifacts/v32a_steering_report.txt
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import statistics
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from balatro_fsd.training.segment_runner import (  # noqa: E402
+    CommandTimeoutError,
+    SegmentSpec,
+    atomic_write_json,
+    build_eval_cmd,
+    build_train_cmd,
+    ensure_eval,
+    rel_path,
+    run_train_segment,
+    summary_from_eval_json,
+)
+
+DEFAULT_START_SEGMENT = 2
+DEFAULT_END_SEGMENT = 10
+DEFAULT_START_CHECKPOINT = "artifacts/entity_token_v32a_seg1.pt"
+DEFAULT_ARTIFACT_PREFIX = "entity_token_v32a"
+DEFAULT_SEGMENTS_DIR = "artifacts"
+DEFAULT_PROGRESS_OUT = "artifacts/v32a_converge_progress.json"
+DEFAULT_STEERING_REPORT_OUT = "artifacts/v32a_steering_report.txt"
+
+DEFAULT_OBS_VERSION = "v9_all_deck"
+DEFAULT_DECK = "b_red"
+DEFAULT_POLICY_HEAD_MODE = "pointer_v1"
+DEFAULT_REWARD_MODE = "pure_win"
+DEFAULT_REWARD_CONFIG = "configs/v15_transformer.json"
+DEFAULT_STAKE_MIX = "8:0.75,7:0.15,6:0.05,1:0.05"
+DEFAULT_SEED_PREFIX = "TOKEN_TRAIN_V32A_"
+
+DEFAULT_CRITIC_MODE = "hl_gauss"
+DEFAULT_CRITIC_NUM_BINS = 51
+DEFAULT_CRITIC_SIGMA_RATIO = 0.75
+DEFAULT_KL_ANCHOR_CHECKPOINT = "artifacts/entity_token_v31c_seg2.pt"
+DEFAULT_KL_BETA0 = 0.05
+DEFAULT_KL_KICKSTART_STEPS = 25_000_000
+DEFAULT_PLAY_SCORE_PRIOR_INIT = 10.0
+DEFAULT_SHOP_ENT_TARGET = 0.50
+DEFAULT_SHOP_ENT_MULT = 1.0
+DEFAULT_SHOP_ENT_LR = 0.25
+DEFAULT_SHOP_ENT_MULT_MAX = 6.0
+
+DEFAULT_N_ENVS = 256
+DEFAULT_ROLLOUT_STEPS = 32768
+DEFAULT_MINIBATCH_SIZE = 4096
+DEFAULT_N_EPOCHS = 4
+DEFAULT_GAMMA = 0.996
+DEFAULT_GAE_LAMBDA = 0.96
+DEFAULT_TARGET_KL = 0.03
+DEFAULT_CYCLES_PER_SEGMENT = 382
+DEFAULT_PPO_TOTAL_CYCLES = 3056
+
+DEFAULT_BASE_LR = 1e-4
+DEFAULT_LR_MIN_FRAC = 0.30
+DEFAULT_LR_FLOOR = 1.5e-5
+DEFAULT_LR_DECAY_PATIENCE = 3
+DEFAULT_STOP_PATIENCE = 4
+DEFAULT_WARMUP_SEGMENTS = 2
+DEFAULT_WHITE_GUARD_PCT = 82.0
+
+_PPO_LINE_RE = re.compile(
+    r"\[ppo\]\s+cycle=(\d+)\s+beta=([-\deE.+]+)\s+pre_ev=([-\deE.+]+)"
+    r".*?val_mean=([-\deE.+]+)\s+approx_kl=([-\deE.+]+)"
+    r".*?vf=([-\deE.+]+)\s+kl_t1=([-\deE.+]+)\s+kl_t15=([-\deE.+]+)"
+    r".*?macro_ent=([-\deE.+]+)\s+ptr_ent=([-\deE.+]+)"
+    r".*?sub_ent=([-\deE.+]+)"
+)
+_NONFINITE_RE = re.compile(
+    r"\b(nan|inf|non-finite|nonfinite)\b", re.IGNORECASE
+)
+_ERROR_RE = re.compile(
+    r"\b(Traceback|RuntimeError|ValueError|AssertionError|ERROR)\b"
+)
+
+
+def parse_cutoff_time(value: str | None, *, now: float | None = None) -> float | None:
+    """Parse `--cutoff-time` (ISO datetime, HH:MM, unix epoch, or seconds from now)."""
+    if not value:
+        return None
+    text = str(value).strip()
+    current = time.time() if now is None else float(now)
+    if re.fullmatch(r"\d{1,2}:\d{2}", text):
+        hour_s, minute_s = text.split(":")
+        hour, minute = int(hour_s), int(minute_s)
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            raise ValueError(f"invalid cutoff time: {value!r}")
+        dt_now = datetime.fromtimestamp(current)
+        candidate = dt_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if candidate.timestamp() <= current:
+            candidate = candidate + timedelta(days=1)
+        return candidate.timestamp()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        num = float(text)
+        return num if num > 1_000_000_000 else current + num
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.timestamp()
+    except ValueError as exc:
+        raise ValueError(f"invalid --cutoff-time value: {value!r}") from exc
+
+
+def compute_segment_lr_params(
+    base_lr: float,
+    lr_min_frac: float,
+    lr_floor: float,
+    lr_decay_count: int,
+) -> tuple[float, float]:
+    """Return ``(seg_lr, seg_min_frac)`` with 0.5x decay clamped at ``lr_floor``.
+
+    At decay 0 with defaults ``(1e-4, 0.30, 1.5e-5)``: returns ``(1e-4, 0.30)``,
+    so `train_token_ppo.py` continues its linear decay 1e-4 -> 3e-5 across global cycles.
+    At decay 1: returns ``(5e-5, 0.30)`` -> decays down to exact ``1.5e-5`` floor.
+    """
+    floor = float(lr_floor)
+    decays = max(0, int(lr_decay_count))
+    seg_lr = max(floor, float(base_lr) * (0.5 ** decays))
+    seg_min_frac = min(1.0, max(floor / max(seg_lr, 1e-12), float(lr_min_frac)))
+    return float(seg_lr), float(seg_min_frac)
+
+
+def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
+    seg_lr, seg_min_frac = compute_segment_lr_params(
+        args.base_lr, args.lr_min_frac, args.lr_floor, 0
+    )
+    return {
+        "base_lr": float(args.base_lr),
+        "lr_min_frac": float(args.lr_min_frac),
+        "lr_floor": float(args.lr_floor),
+        "lr_decay_count": 0,
+        "lr": float(seg_lr),
+        "effective_lr_min_frac": float(seg_min_frac),
+        "lr_decay_patience": int(args.lr_decay_patience),
+        "stop_patience": int(args.stop_patience),
+        "warmup_segments": int(args.warmup_segments),
+        "white_guard_pct": float(args.white_guard_pct),
+        "best_gold_win_pct": None,
+        "best_gold_mean_ante": None,
+        "best_segment": None,
+        "best_checkpoint": None,
+        "no_improve_streak": 0,
+        "status": "running",
+        "segments_evaluated": 0,
+        "warnings": [],
+        "events": [],
+    }
+
+
+def advance_v32a_convergence(
+    conv: dict[str, Any],
+    *,
+    seg_num: int,
+    checkpoint_rel: str,
+    gold_win_pct: float,
+    gold_mean_ante: float,
+    white_win_pct: float,
+    improvement_eps: float = 0.0,
+) -> dict[str, Any]:
+    """Update v32a convergence state for one finished segment."""
+    warmup = int(conv.get("warmup_segments", DEFAULT_WARMUP_SEGMENTS))
+    white_guard = float(conv.get("white_guard_pct", DEFAULT_WHITE_GUARD_PCT))
+    decay_patience = int(conv.get("lr_decay_patience", DEFAULT_LR_DECAY_PATIENCE))
+    stop_patience = int(conv.get("stop_patience", DEFAULT_STOP_PATIENCE))
+    base_lr = float(conv.get("base_lr", DEFAULT_BASE_LR))
+    lr_min_frac = float(conv.get("lr_min_frac", DEFAULT_LR_MIN_FRAC))
+    lr_floor = float(conv.get("lr_floor", DEFAULT_LR_FLOOR))
+
+    conv["segments_evaluated"] = int(conv.get("segments_evaluated", 0)) + 1
+    events = conv.setdefault("events", [])
+    warnings = conv.setdefault("warnings", [])
+
+    if int(seg_num) <= warmup:
+        events.append(
+            {
+                "segment": int(seg_num),
+                "action": "warmup_deferred",
+                "gold_win_pct": float(gold_win_pct),
+                "white_win_pct": float(white_win_pct),
+            }
+        )
+        return {
+            "warmup_deferred": True,
+            "promoted_to_best": False,
+            "white_blocked": False,
+            "lr_decayed": False,
+            "converged_stop": False,
+        }
+
+    white_blocked = float(white_win_pct) < white_guard
+    best_win = conv.get("best_gold_win_pct")
+    best_ante = conv.get("best_gold_mean_ante")
+    improved = False
+    if not white_blocked:
+        if best_win is None or best_ante is None:
+            improved = True
+        else:
+            win_f = float(gold_win_pct)
+            ante_f = float(gold_mean_ante)
+            if win_f > float(best_win) + improvement_eps:
+                improved = True
+            elif (
+                abs(win_f - float(best_win)) <= improvement_eps
+                and ante_f > float(best_ante) + improvement_eps
+            ):
+                improved = True
+
+    lr_decayed = False
+    converged_stop = False
+    if improved:
+        conv["best_gold_win_pct"] = float(gold_win_pct)
+        conv["best_gold_mean_ante"] = float(gold_mean_ante)
+        conv["best_segment"] = int(seg_num)
+        conv["best_checkpoint"] = str(checkpoint_rel)
+        conv["no_improve_streak"] = 0
+        events.append(
+            {
+                "segment": int(seg_num),
+                "action": "new_best",
+                "gold_win_pct": float(gold_win_pct),
+                "gold_mean_ante": float(gold_mean_ante),
+                "white_win_pct": float(white_win_pct),
+            }
+        )
+    else:
+        streak = int(conv.get("no_improve_streak", 0)) + 1
+        conv["no_improve_streak"] = streak
+        if white_blocked:
+            warnings.append(
+                f"seg{seg_num}: WHITE_REGRESSION ({white_win_pct:.1f}% < {white_guard:.1f}%)"
+            )
+        if streak == decay_patience:
+            old_lr, old_min_frac = compute_segment_lr_params(
+                base_lr, lr_min_frac, lr_floor, int(conv.get("lr_decay_count", 0))
+            )
+            if old_lr > lr_floor or (old_lr * old_min_frac) > lr_floor + 1e-12:
+                conv["lr_decay_count"] = int(conv.get("lr_decay_count", 0)) + 1
+                new_lr, new_min_frac = compute_segment_lr_params(
+                    base_lr, lr_min_frac, lr_floor, int(conv["lr_decay_count"])
+                )
+                conv["lr"] = float(new_lr)
+                conv["effective_lr_min_frac"] = float(new_min_frac)
+                lr_decayed = True
+                events.append(
+                    {
+                        "segment": int(seg_num),
+                        "action": "lr_decay",
+                        "streak": streak,
+                        "old_lr": old_lr,
+                        "new_lr": new_lr,
+                        "new_lr_min_frac": new_min_frac,
+                    }
+                )
+        if streak >= stop_patience:
+            conv["status"] = "converged_stop"
+            converged_stop = True
+            events.append(
+                {
+                    "segment": int(seg_num),
+                    "action": "converged_stop",
+                    "streak": streak,
+                    "best_segment": conv.get("best_segment"),
+                    "best_gold_win_pct": conv.get("best_gold_win_pct"),
+                }
+            )
+
+    return {
+        "warmup_deferred": False,
+        "promoted_to_best": bool(improved),
+        "white_blocked": bool(white_blocked),
+        "lr_decayed": bool(lr_decayed),
+        "converged_stop": bool(converged_stop),
+    }
+
+
+def extract_gold_death_metrics(eval_gold_json: Path | str) -> dict[str, float]:
+    """Compute death-ante percentages and Ante 7 -> win conversion from Gold-500 JSON."""
+    p = Path(eval_gold_json)
+    default = {
+        "ante_1_3_death_pct": 0.0,
+        "ante_4_5_death_pct": 0.0,
+        "ante_6_7_death_pct": 0.0,
+        "ante_7_to_win_pct": 0.0,
+    }
+    if not p.exists():
+        return default
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    student = (raw.get("results") or {}).get("student") or {}
+    outcomes = student.get("outcomes") or []
+    games = int(student.get("games", len(outcomes)) or 0)
+    if games <= 0:
+        return default
+
+    a13 = 0
+    a45 = 0
+    a67 = 0
+    reached_7 = 0
+    wins_from_7 = 0
+    if isinstance(outcomes, list) and outcomes:
+        for row in outcomes:
+            won = bool(row.get("won", False))
+            ante = int(row.get("ante", 0) or 0)
+            if won or ante >= 7:
+                reached_7 += 1
+                if won:
+                    wins_from_7 += 1
+            if not won:
+                if ante <= 3:
+                    a13 += 1
+                elif ante <= 5:
+                    a45 += 1
+                else:
+                    a67 += 1
+    else:
+        buckets = (
+            ((student.get("failure_telemetry") or {}).get("death_breakdown") or {}).get(
+                "death_ante_buckets"
+            )
+            or {}
+        )
+        a13 = int(buckets.get("ante_1_3", 0) or 0)
+        a45 = int(buckets.get("ante_4_5", 0) or 0)
+        a67 = int(buckets.get("ante_6_7", 0) or 0)
+        wins_from_7 = int(student.get("wins", 0) or 0)
+        reached_7 = wins_from_7 + a67
+
+    return {
+        "ante_1_3_death_pct": round(100.0 * a13 / games, 2),
+        "ante_4_5_death_pct": round(100.0 * a45 / games, 2),
+        "ante_6_7_death_pct": round(100.0 * a67 / games, 2),
+        "ante_7_to_win_pct": round(
+            (100.0 * wins_from_7 / reached_7) if reached_7 > 0 else 0.0, 2
+        ),
+    }
+
+
+def _mean_or_none(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(float(statistics.mean(values)), 6)
+
+
+def parse_train_log_tail(
+    train_log_path: Path | str, *, tail_cycles: int = 20
+) -> dict[str, Any]:
+    """Parse rolling tail-N cycle PPO metrics and error/non-finite counts from train log."""
+    p = Path(train_log_path)
+    out: dict[str, Any] = {
+        "macro_ent": None,
+        "sub_ent": None,
+        "ptr_ent": None,
+        "kl_beta": None,
+        "kl_t1": None,
+        "kl_t15": None,
+        "approx_kl": None,
+        "vf_loss": None,
+        "pre_ev": None,
+        "val_mean": None,
+        "cycles_parsed": 0,
+        "nonfinite_count": 0,
+        "error_count": 0,
+    }
+    if not p.exists():
+        return out
+    text = p.read_text(encoding="utf-8", errors="replace")
+    parsed: list[dict[str, float]] = []
+    nonfinite = 0
+    errors = 0
+    for line in text.splitlines():
+        if _ERROR_RE.search(line):
+            errors += 1
+        m = _PPO_LINE_RE.search(line)
+        if m:
+            parsed.append(
+                {
+                    "beta": float(m.group(2)),
+                    "pre_ev": float(m.group(3)),
+                    "val_mean": float(m.group(4)),
+                    "approx_kl": float(m.group(5)),
+                    "vf_loss": float(m.group(6)),
+                    "kl_t1": float(m.group(7)),
+                    "kl_t15": float(m.group(8)),
+                    "macro_ent": float(m.group(9)),
+                    "ptr_ent": float(m.group(10)),
+                    "sub_ent": float(m.group(11)),
+                }
+            )
+            if _NONFINITE_RE.search(line):
+                nonfinite += 1
+        elif _NONFINITE_RE.search(line) and "nonfinite" in line.lower():
+            nonfinite += 1
+    out["cycles_parsed"] = len(parsed)
+    out["nonfinite_count"] = nonfinite
+    out["error_count"] = errors
+    if not parsed:
+        return out
+    tail = parsed[-max(1, int(tail_cycles)) :]
+    out["kl_beta"] = round(tail[-1]["beta"], 6)
+    for key in (
+        "macro_ent",
+        "sub_ent",
+        "ptr_ent",
+        "kl_t1",
+        "kl_t15",
+        "approx_kl",
+        "vf_loss",
+        "pre_ev",
+        "val_mean",
+    ):
+        out[key] = _mean_or_none([r[key] for r in tail])
+    return out
+
+
+def parse_steering_jsonl_metrics(
+    steering_path: Path | str, *, tail_cycles: int = 20
+) -> dict[str, float | None]:
+    """Parse s_per_cycle, collect_elapsed_s, and tail staleness_kl from steering JSONL."""
+    p = Path(steering_path)
+    out: dict[str, float | None] = {
+        "s_per_cycle": None,
+        "collect_elapsed_s": None,
+        "staleness_kl": None,
+    }
+    if not p.exists():
+        return out
+    rows: list[dict[str, Any]] = []
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    if not rows:
+        return out
+    # Isolate the latest run if the file was appended across restarts.
+    start_idx = 0
+    for i, r in enumerate(rows):
+        if r.get("cycle") == 1:
+            start_idx = i
+    cur = rows[start_idx:]
+    el = [float(r["elapsed_s"]) for r in cur if r.get("elapsed_s") is not None]
+    if len(el) >= 2:
+        diffs = [el[i] - el[i - 1] for i in range(1, len(el)) if el[i] >= el[i - 1]]
+        if diffs:
+            out["s_per_cycle"] = round(float(statistics.mean(diffs)), 3)
+    cs = [
+        float(r["collect_elapsed_s"])
+        for r in cur
+        if r.get("collect_elapsed_s") is not None
+    ]
+    if cs:
+        out["collect_elapsed_s"] = round(float(statistics.mean(cs)), 3)
+    tail = cur[-max(1, int(tail_cycles)) :]
+    sk = [float(r["staleness_kl"]) for r in tail if r.get("staleness_kl") is not None]
+    if sk:
+        out["staleness_kl"] = round(float(statistics.mean(sk)), 6)
+    return out
+
+
+def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]:
+    """Read v32a-relevant `online_state` fields from a checkpoint (CPU-only, lazy torch)."""
+    if ckpt_path is None:
+        return {}
+    p = Path(ckpt_path)
+    if not p.exists():
+        return {}
+    try:
+        import torch  # lazy so lightweight python3 tests run without torch
+
+        payload = torch.load(p, map_location="cpu", weights_only=False)
+    except Exception:
+        return {}
+    online = payload.get("online_state") or {}
+    last_metrics = online.get("ppo_last_metrics") or {}
+    ppo_cycle = online.get("ppo_cycle")
+    if ppo_cycle is None:
+        ppo_cycle = payload.get("global_cycle", payload.get("cycle"))
+    return {
+        "ppo_cycle": int(ppo_cycle) if ppo_cycle is not None else 0,
+        "kl_kickstart_steps_done": int(online.get("kl_kickstart_steps_done", 0) or 0),
+        "effective_shop_ent_mult": (
+            float(online["effective_shop_ent_mult"])
+            if online.get("effective_shop_ent_mult") is not None
+            else None
+        ),
+        "shop_entropy": (
+            float(last_metrics["shop_entropy"])
+            if last_metrics.get("shop_entropy") is not None
+            else None
+        ),
+        "kl_anchor_checkpoint": online.get("kl_anchor_checkpoint"),
+        "obs_version": payload.get("obs_version")
+        or (payload.get("config") or {}).get("obs_version"),
+    }
+
+
+def compute_steering_flags(
+    seg_num: int,
+    metrics: dict[str, Any],
+    *,
+    warmup_segments: int = DEFAULT_WARMUP_SEGMENTS,
+    white_guard_pct: float = DEFAULT_WHITE_GUARD_PCT,
+) -> list[str]:
+    """Evaluate the 6 automated v32a steering early-warning flags."""
+    flags: list[str] = []
+    macro_ent = metrics.get("macro_ent")
+    sub_ent = metrics.get("sub_ent")
+    if (macro_ent is not None and float(macro_ent) < 0.20) or (
+        sub_ent is not None and float(sub_ent) < 0.50
+    ):
+        flags.append("ENTROPY_COLLAPSE")
+    shop_mult = metrics.get("effective_shop_ent_mult")
+    if shop_mult is not None and float(shop_mult) >= 5.5:
+        flags.append("SHOP_FLOOR_SATURATED")
+    if int(seg_num) > int(warmup_segments):
+        pre_ev = metrics.get("pre_ev")
+        if pre_ev is not None and float(pre_ev) < 0.50:
+            flags.append("CRITIC_STALL")
+        kl_beta = metrics.get("kl_beta")
+        if kl_beta is not None and float(kl_beta) > 0.0:
+            flags.append("KL_LEAK_AFTER_WARMUP")
+        white_pct = metrics.get("white_win_pct")
+        if white_pct is not None and float(white_pct) < float(white_guard_pct):
+            flags.append("WHITE_REGRESSION")
+        a13_pct = metrics.get("ante_1_3_death_pct")
+        if a13_pct is not None and float(a13_pct) > 55.0:
+            flags.append("EARLY_DEATH_SPIKE")
+    return flags
+
+
+def _fmt_num(val: Any, fmt: str = ".2f", default: str = "-") -> str:
+    if val is None:
+        return default
+    try:
+        return format(float(val), fmt)
+    except Exception:
+        return default
+
+
+def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any]) -> None:
+    """Atomically write a human-readable ASCII steering diagnostics table."""
+    target = Path(report_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conv = progress.get("convergence") or {}
+    lines: list[str] = [
+        "=== v32a Convergence Steering Report ===",
+        f"Status: {progress.get('status', 'unknown')}  Updated: {progress.get('updated', '-')}",
+        (
+            f"Best: seg={conv.get('best_segment') or '-'}  "
+            f"Gold-500={_fmt_num(conv.get('best_gold_win_pct'), '.1f')}%  "
+            f"Ante={_fmt_num(conv.get('best_gold_mean_ante'), '.3f')}  "
+            f"Streak={conv.get('no_improve_streak', 0)}/{conv.get('stop_patience', 4)}  "
+            f"LR={_fmt_num(conv.get('lr'), '.2e')} (decays={conv.get('lr_decay_count', 0)})"
+        ),
+        "",
+        (
+            "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
+            "| mEnt  sEnt  pEnt  shM  | beta    kl1   preEV  vf     valM  "
+            "| s/cyc  col_s | Flags"
+        ),
+        "-" * 148,
+    ]
+    segs = progress.get("segments") or {}
+    for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
+        s = segs[seg_key]
+        best_mark = "*" if s.get("promoted_to_best") else " "
+        d = s.get("deaths") or {}
+        h = s.get("health") or {}
+        sp = s.get("speed") or {}
+        flags = ",".join(s.get("steering_flags") or []) or "OK"
+        lines.append(
+            f"{int(s.get('segment', 0)):>3d} |  {best_mark}   "
+            f"| {_fmt_num(s.get('white_win_pct'), '5.1f')}% ({_fmt_num(s.get('white_mean_ante'), '4.2f')}) "
+            f"| {_fmt_num(s.get('gold_win_pct'), '5.1f')}% ({_fmt_num(s.get('gold_mean_ante'), '4.2f')}) "
+            f"| {_fmt_num(d.get('ante_1_3_death_pct'), '5.1f')} "
+            f"{_fmt_num(d.get('ante_4_5_death_pct'), '5.1f')} "
+            f"{_fmt_num(d.get('ante_6_7_death_pct'), '5.1f')} "
+            f"{_fmt_num(d.get('ante_7_to_win_pct'), '6.1f')} "
+            f"| {_fmt_num(h.get('macro_ent'), '4.2f')}  "
+            f"{_fmt_num(h.get('sub_ent'), '4.2f')}  "
+            f"{_fmt_num(h.get('ptr_ent'), '4.3f')} "
+            f"{_fmt_num(h.get('effective_shop_ent_mult'), '4.2f')} "
+            f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "
+            f"{_fmt_num(h.get('kl_t1'), '5.3f')} "
+            f"{_fmt_num(h.get('pre_ev'), '6.3f')} "
+            f"{_fmt_num(h.get('vf_loss'), '6.3f')} "
+            f"{_fmt_num(h.get('val_mean'), '5.3f')} "
+            f"| {_fmt_num(sp.get('s_per_cycle'), '6.2f')} "
+            f"{_fmt_num(sp.get('collect_elapsed_s'), '5.2f')} "
+            f"| {flags}"
+        )
+    lines.append("")
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    with tmp.open("w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, target)
+
+
+def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
+    flags = [
+        "--critic-mode",
+        str(args.critic_mode),
+        "--critic-num-bins",
+        str(int(args.critic_num_bins)),
+        "--critic-sigma-ratio",
+        repr(float(args.critic_sigma_ratio)),
+        "--kl-anchor-checkpoint",
+        str(args.kl_anchor_checkpoint),
+        "--kl-kickstart-steps",
+        str(int(args.kl_kickstart_steps)),
+        "--shop-ent-target",
+        repr(float(args.shop_ent_target)),
+        "--shop-ent-lr",
+        repr(float(args.shop_ent_lr)),
+        "--shop-ent-mult-max",
+        repr(float(args.shop_ent_mult_max)),
+    ]
+    flags.extend(str(x) for x in (args.extra_train_flag or []))
+    return flags
+
+
+def build_v32a_segment_spec(
+    args: argparse.Namespace,
+    *,
+    seg_num: int,
+    lr: float,
+    lr_min_frac: float,
+    segments_dir: Path,
+) -> SegmentSpec:
+    prefix = str(args.artifact_prefix)
+    segments_dir.mkdir(parents=True, exist_ok=True)
+    if seg_num == int(args.start_segment):
+        ckpt_in = Path(args.start_checkpoint)
+        if not ckpt_in.is_absolute():
+            ckpt_in = ROOT / ckpt_in
+    else:
+        ckpt_in = segments_dir / f"{prefix}_seg{seg_num - 1}.pt"
+    eval_stem = f"eval_{prefix}_seg{seg_num}"
+    online = read_checkpoint_online_state(ckpt_in)
+    return SegmentSpec(
+        segment_index=int(seg_num),
+        checkpoint_in=ckpt_in,
+        checkpoint_out=segments_dir / f"{prefix}_seg{seg_num}.pt",
+        summary_out=segments_dir / f"{prefix}_seg{seg_num}.summary.json",
+        steering_out=segments_dir / f"{prefix}_seg{seg_num}.steering.jsonl",
+        train_log=segments_dir / f"{prefix}_seg{seg_num}.log",
+        eval_white_out=segments_dir / f"{eval_stem}_white100.json",
+        eval_white_log=segments_dir / f"{eval_stem}_white100.log",
+        eval_gold_out=segments_dir / f"{eval_stem}_gold500.json",
+        eval_gold_log=segments_dir / f"{eval_stem}_gold500.log",
+        cycles=int(args.cycles_per_segment),
+        ppo_total_cycles=int(args.ppo_total_cycles),
+        lr=float(lr),
+        lr_min_frac=float(lr_min_frac),
+        reward_mode=str(args.reward_mode),
+        stake_mix=str(args.stake_mix),
+        obs_version=str(args.obs_version),
+        deck=str(args.deck),
+        back=args.back,
+        policy_head_mode=str(args.policy_head_mode),
+        enable_subset_scorer=True,
+        optimize_order=False,
+        async_ring_buffer=True,
+        auto_hw=True,
+        seed_prefix=str(args.seed_prefix),
+        reward_config=str(args.reward_config),
+        n_envs=int(args.n_envs),
+        rollout_steps=int(args.rollout_steps),
+        minibatch_size=int(args.minibatch_size),
+        n_epochs=int(args.n_epochs),
+        target_kl=float(args.target_kl),
+        shop_ent_mult=float(args.shop_ent_mult),
+        kl_beta0=float(args.kl_beta0),
+        gamma=float(args.gamma),
+        gae_lambda=float(args.gae_lambda),
+        critic_burnin_cycles=0,
+        reset_online_state=False,
+        play_score_prior_init=float(args.play_score_prior_init),
+        resume_partial=False,
+        device=args.device,
+        eval_device=str(args.eval_device),
+        eval_n_slots=int(args.eval_n_slots),
+        eval_n_threads=int(args.eval_n_threads),
+        eval_torch_threads=int(args.eval_torch_threads),
+        segment_start_global_cycle=int(online.get("ppo_cycle", 0) or 0),
+        extra_train_flags=_extra_v32a_train_flags(args),
+    )
+
+
+def _new_progress(args: argparse.Namespace) -> dict[str, Any]:
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    return {
+        "schema_version": 1,
+        "experiment": "v32a_converge",
+        "status": "running",
+        "created": now,
+        "updated": now,
+        "start_segment": int(args.start_segment),
+        "end_segment": int(args.end_segment),
+        "next_segment": int(args.start_segment),
+        "segments": {},
+        "convergence": initial_v32a_convergence_state(args),
+    }
+
+
+def _load_or_init_progress(args: argparse.Namespace, progress_path: Path) -> dict[str, Any]:
+    if progress_path.exists():
+        data = json.loads(progress_path.read_text(encoding="utf-8"))
+        data.setdefault("segments", {})
+        data.setdefault("convergence", initial_v32a_convergence_state(args))
+        return data
+    data = _new_progress(args)
+    atomic_write_json(progress_path, data)
+    return data
+
+
+def _collect_segment_diagnostics(
+    seg_spec: SegmentSpec,
+    *,
+    white_summary: dict[str, Any],
+    gold_summary: dict[str, Any],
+    warmup_segments: int,
+    white_guard_pct: float,
+) -> dict[str, Any]:
+    deaths = extract_gold_death_metrics(seg_spec.eval_gold_out)
+    log_tail = parse_train_log_tail(seg_spec.train_log, tail_cycles=20)
+    steer_m = parse_steering_jsonl_metrics(seg_spec.steering_out, tail_cycles=20)
+    online = read_checkpoint_online_state(seg_spec.checkpoint_out)
+    health = {
+        "macro_ent": log_tail["macro_ent"],
+        "sub_ent": log_tail["sub_ent"],
+        "ptr_ent": log_tail["ptr_ent"],
+        "shop_ent": online.get("shop_entropy"),
+        "effective_shop_ent_mult": online.get("effective_shop_ent_mult"),
+        "kl_kickstart_steps_done": online.get("kl_kickstart_steps_done"),
+        "kl_beta": log_tail["kl_beta"],
+        "kl_t1": log_tail["kl_t1"],
+        "kl_t15": log_tail["kl_t15"],
+        "approx_kl": log_tail["approx_kl"],
+        "staleness_kl": steer_m["staleness_kl"],
+        "vf_loss": log_tail["vf_loss"],
+        "pre_ev": log_tail["pre_ev"],
+        "val_mean": log_tail["val_mean"],
+    }
+    speed = {
+        "s_per_cycle": steer_m["s_per_cycle"],
+        "collect_elapsed_s": steer_m["collect_elapsed_s"],
+        "nonfinite_count": int(log_tail["nonfinite_count"])
+        + int(white_summary.get("nan_count", 0) or 0)
+        + int(white_summary.get("inf_count", 0) or 0)
+        + int(gold_summary.get("nan_count", 0) or 0)
+        + int(gold_summary.get("inf_count", 0) or 0),
+        "error_count": int(log_tail["error_count"]),
+        "refused_actions": int(white_summary.get("refused_actions", 0) or 0)
+        + int(gold_summary.get("refused_actions", 0) or 0),
+        "softlocks": int(white_summary.get("softlocks", 0) or 0)
+        + int(gold_summary.get("softlocks", 0) or 0),
+    }
+    flag_inputs = {
+        **health,
+        "white_win_pct": white_summary.get("win_rate_pct"),
+        "ante_1_3_death_pct": deaths["ante_1_3_death_pct"],
+    }
+    flags = compute_steering_flags(
+        seg_spec.segment_index,
+        flag_inputs,
+        warmup_segments=warmup_segments,
+        white_guard_pct=white_guard_pct,
+    )
+    return {
+        "deaths": deaths,
+        "health": health,
+        "speed": speed,
+        "steering_flags": flags,
+    }
+
+
+def _log(msg: str) -> None:
+    print(f"[v32a {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def run_driver(
+    args: argparse.Namespace,
+    *,
+    progress_path: Path,
+    report_path: Path,
+    segments_dir: Path,
+    train_fn: Callable[..., dict[str, Any]] | None = None,
+    eval_fn: Callable[..., dict[str, Any]] | None = None,
+    log_fn: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    log = log_fn or _log
+    train_fn = train_fn or run_train_segment
+    eval_fn = eval_fn or ensure_eval
+    progress = _load_or_init_progress(args, progress_path)
+    deadline = parse_cutoff_time(getattr(args, "cutoff_time", None))
+
+    while True:
+        conv = progress["convergence"]
+        if conv.get("status") == "converged_stop":
+            progress["status"] = "converged_stop"
+            break
+        seg_num = int(progress.get("next_segment", args.start_segment))
+        if seg_num > int(args.end_segment):
+            progress["status"] = "completed"
+            break
+        if deadline is not None and time.time() >= deadline:
+            progress["status"] = "stopped_cutoff"
+            break
+
+        seg_lr, seg_min_frac = compute_segment_lr_params(
+            float(conv.get("base_lr", args.base_lr)),
+            float(conv.get("lr_min_frac", args.lr_min_frac)),
+            float(conv.get("lr_floor", args.lr_floor)),
+            int(conv.get("lr_decay_count", 0)),
+        )
+        conv["lr"] = seg_lr
+        conv["effective_lr_min_frac"] = seg_min_frac
+
+        seg_spec = build_v32a_segment_spec(
+            args,
+            seg_num=seg_num,
+            lr=seg_lr,
+            lr_min_frac=seg_min_frac,
+            segments_dir=segments_dir,
+        )
+        if seg_spec.checkpoint_in is not None and not seg_spec.checkpoint_in.exists():
+            raise FileNotFoundError(
+                f"missing input checkpoint for seg{seg_num}: "
+                f"{rel_path(seg_spec.checkpoint_in, ROOT)}"
+            )
+
+        log(
+            f"=== seg{seg_num}/{args.end_segment} lr={seg_lr:.2e} "
+            f"min_frac={seg_min_frac:.3f} from={rel_path(seg_spec.checkpoint_in or '', ROOT)} ==="
+        )
+        remaining = None if deadline is None else max(1.0, deadline - time.time())
+        try:
+            train_fn(seg_spec, root=ROOT, log=log, timeout=remaining)
+        except CommandTimeoutError as exc:
+            progress["status"] = "stopped_cutoff"
+            progress["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            log(f"cutoff timeout during seg{seg_num}: {exc}")
+            atomic_write_json(progress_path, progress)
+            write_steering_report_txt(report_path, progress)
+            break
+
+        white_summary = eval_fn(
+            seg_spec, which="white", root=ROOT, log=log, timeout=None
+        )
+        gold_summary = eval_fn(
+            seg_spec, which="gold", root=ROOT, log=log, timeout=None
+        )
+        if "win_rate_pct" not in white_summary and seg_spec.eval_white_out.exists():
+            white_summary = summary_from_eval_json(seg_spec.eval_white_out)
+        if "win_rate_pct" not in gold_summary and seg_spec.eval_gold_out.exists():
+            gold_summary = summary_from_eval_json(seg_spec.eval_gold_out)
+
+        white_pct = float(white_summary.get("win_rate_pct", 0.0) or 0.0)
+        white_ante = float(white_summary.get("mean_ante", 0.0) or 0.0)
+        gold_pct = float(gold_summary.get("win_rate_pct", 0.0) or 0.0)
+        gold_ante = float(gold_summary.get("mean_ante", 0.0) or 0.0)
+
+        diag = _collect_segment_diagnostics(
+            seg_spec,
+            white_summary=white_summary,
+            gold_summary=gold_summary,
+            warmup_segments=int(args.warmup_segments),
+            white_guard_pct=float(args.white_guard_pct),
+        )
+        decision = advance_v32a_convergence(
+            conv,
+            seg_num=seg_num,
+            checkpoint_rel=rel_path(seg_spec.checkpoint_out, ROOT),
+            gold_win_pct=gold_pct,
+            gold_mean_ante=gold_ante,
+            white_win_pct=white_pct,
+        )
+
+        progress.setdefault("segments", {})[f"seg{seg_num}"] = {
+            "segment": seg_num,
+            "checkpoint_in": rel_path(seg_spec.checkpoint_in or "", ROOT),
+            "checkpoint": rel_path(seg_spec.checkpoint_out, ROOT),
+            "lr": seg_lr,
+            "lr_min_frac": seg_min_frac,
+            "white_win_pct": white_pct,
+            "white_mean_ante": white_ante,
+            "gold_win_pct": gold_pct,
+            "gold_mean_ante": gold_ante,
+            "promoted_to_best": bool(decision["promoted_to_best"]),
+            "warmup_deferred": bool(decision["warmup_deferred"]),
+            "white_blocked": bool(decision["white_blocked"]),
+            **diag,
+            "complete": True,
+        }
+        progress["next_segment"] = seg_num + 1
+        progress["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        atomic_write_json(progress_path, progress)
+        write_steering_report_txt(report_path, progress)
+        log(
+            f"seg{seg_num} done: White={white_pct:.1f}% ({white_ante:.2f}) "
+            f"Gold={gold_pct:.1f}% ({gold_ante:.2f}) "
+            f"best={decision['promoted_to_best']} "
+            f"flags={diag['steering_flags'] or ['OK']}"
+        )
+
+    progress["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    atomic_write_json(progress_path, progress)
+    write_steering_report_txt(report_path, progress)
+    return progress
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="v32a local auto-convergence driver (Seg 2..10)")
+    p.add_argument("--start-segment", type=int, default=DEFAULT_START_SEGMENT)
+    p.add_argument("--end-segment", type=int, default=DEFAULT_END_SEGMENT)
+    p.add_argument("--start-checkpoint", default=DEFAULT_START_CHECKPOINT)
+    p.add_argument("--artifact-prefix", default=DEFAULT_ARTIFACT_PREFIX)
+    p.add_argument("--segments-dir", default=DEFAULT_SEGMENTS_DIR)
+    p.add_argument("--progress-out", default=DEFAULT_PROGRESS_OUT)
+    p.add_argument("--steering-report-out", default=DEFAULT_STEERING_REPORT_OUT)
+
+    p.add_argument("--obs-version", default=DEFAULT_OBS_VERSION)
+    p.add_argument("--deck", default=DEFAULT_DECK)
+    p.add_argument("--back", default=None)
+    p.add_argument("--policy-head-mode", default=DEFAULT_POLICY_HEAD_MODE)
+    p.add_argument("--reward-mode", default=DEFAULT_REWARD_MODE)
+    p.add_argument("--reward-config", default=DEFAULT_REWARD_CONFIG)
+    p.add_argument("--stake-mix", default=DEFAULT_STAKE_MIX)
+    p.add_argument("--seed-prefix", default=DEFAULT_SEED_PREFIX)
+
+    p.add_argument("--critic-mode", default=DEFAULT_CRITIC_MODE)
+    p.add_argument("--critic-num-bins", type=int, default=DEFAULT_CRITIC_NUM_BINS)
+    p.add_argument("--critic-sigma-ratio", type=float, default=DEFAULT_CRITIC_SIGMA_RATIO)
+    p.add_argument("--kl-anchor-checkpoint", default=DEFAULT_KL_ANCHOR_CHECKPOINT)
+    p.add_argument("--kl-beta0", type=float, default=DEFAULT_KL_BETA0)
+    p.add_argument("--kl-kickstart-steps", type=int, default=DEFAULT_KL_KICKSTART_STEPS)
+    p.add_argument("--play-score-prior-init", type=float, default=DEFAULT_PLAY_SCORE_PRIOR_INIT)
+    p.add_argument("--shop-ent-target", type=float, default=DEFAULT_SHOP_ENT_TARGET)
+    p.add_argument("--shop-ent-mult", type=float, default=DEFAULT_SHOP_ENT_MULT)
+    p.add_argument("--shop-ent-lr", type=float, default=DEFAULT_SHOP_ENT_LR)
+    p.add_argument("--shop-ent-mult-max", type=float, default=DEFAULT_SHOP_ENT_MULT_MAX)
+
+    p.add_argument("--n-envs", type=int, default=DEFAULT_N_ENVS)
+    p.add_argument("--rollout-steps", type=int, default=DEFAULT_ROLLOUT_STEPS)
+    p.add_argument("--minibatch-size", type=int, default=DEFAULT_MINIBATCH_SIZE)
+    p.add_argument("--n-epochs", type=int, default=DEFAULT_N_EPOCHS)
+    p.add_argument("--gamma", type=float, default=DEFAULT_GAMMA)
+    p.add_argument("--gae-lambda", type=float, default=DEFAULT_GAE_LAMBDA)
+    p.add_argument("--target-kl", type=float, default=DEFAULT_TARGET_KL)
+    p.add_argument("--cycles-per-segment", type=int, default=DEFAULT_CYCLES_PER_SEGMENT)
+    p.add_argument("--ppo-total-cycles", type=int, default=DEFAULT_PPO_TOTAL_CYCLES)
+
+    p.add_argument("--base-lr", type=float, default=DEFAULT_BASE_LR)
+    p.add_argument("--lr-min-frac", type=float, default=DEFAULT_LR_MIN_FRAC)
+    p.add_argument("--lr-floor", type=float, default=DEFAULT_LR_FLOOR)
+    p.add_argument("--lr-decay-patience", type=int, default=DEFAULT_LR_DECAY_PATIENCE)
+    p.add_argument("--stop-patience", type=int, default=DEFAULT_STOP_PATIENCE)
+    p.add_argument("--warmup-segments", type=int, default=DEFAULT_WARMUP_SEGMENTS)
+    p.add_argument("--white-guard-pct", type=float, default=DEFAULT_WHITE_GUARD_PCT)
+
+    p.add_argument("--device", default=None)
+    p.add_argument("--eval-device", default="cpu")
+    p.add_argument("--eval-n-slots", type=int, default=64)
+    p.add_argument("--eval-n-threads", type=int, default=16)
+    p.add_argument("--eval-torch-threads", type=int, default=2)
+    p.add_argument("--cutoff-time", default=None)
+    p.add_argument("--extra-train-flag", action="append", default=[])
+    p.add_argument("--dry-run", action="store_true")
+    return p
+
+
+def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
+    ckpt_in = Path(args.start_checkpoint)
+    if not ckpt_in.is_absolute():
+        ckpt_in = ROOT / ckpt_in
+    online = read_checkpoint_online_state(ckpt_in)
+    seg_lr, seg_min_frac = compute_segment_lr_params(
+        args.base_lr, args.lr_min_frac, args.lr_floor, 0
+    )
+    print(f"[dry-run] range=seg{args.start_segment}..seg{args.end_segment} "
+          f"cycles/seg={args.cycles_per_segment} ppo_total_cycles={args.ppo_total_cycles}")
+    print(f"[dry-run] start_checkpoint={rel_path(ckpt_in, ROOT)} exists={ckpt_in.exists()}")
+    print(f"[dry-run] online_state_preview={json.dumps(online, sort_keys=True)}")
+    print(
+        f"[dry-run] lr_policy: base={args.base_lr:.2e} min_frac={args.lr_min_frac} "
+        f"floor={args.lr_floor:.2e} decay_patience={args.lr_decay_patience} "
+        f"stop_patience={args.stop_patience} warmup_segments={args.warmup_segments} "
+        f"white_guard={args.white_guard_pct}%"
+    )
+    for seg_num in range(int(args.start_segment), min(int(args.end_segment), int(args.start_segment) + 1) + 1):
+        spec = build_v32a_segment_spec(
+            args,
+            seg_num=seg_num,
+            lr=seg_lr,
+            lr_min_frac=seg_min_frac,
+            segments_dir=segments_dir,
+        )
+        print(f"[dry-run] seg{seg_num} train: {' '.join(build_train_cmd(spec, root=ROOT))}")
+        print(f"[dry-run] seg{seg_num} white: {' '.join(build_eval_cmd(spec, which='white', root=ROOT))}")
+        print(f"[dry-run] seg{seg_num} gold:  {' '.join(build_eval_cmd(spec, which='gold', root=ROOT))}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.end_segment < args.start_segment:
+        raise ValueError("--end-segment must be >= --start-segment")
+    segments_dir = Path(args.segments_dir)
+    if not segments_dir.is_absolute():
+        segments_dir = ROOT / segments_dir
+    progress_path = Path(args.progress_out)
+    if not progress_path.is_absolute():
+        progress_path = ROOT / progress_path
+    report_path = Path(args.steering_report_out)
+    if not report_path.is_absolute():
+        report_path = ROOT / report_path
+
+    if args.dry_run:
+        _print_dry_run(args, segments_dir)
+        return 0
+
+    run_driver(
+        args,
+        progress_path=progress_path,
+        report_path=report_path,
+        segments_dir=segments_dir,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
