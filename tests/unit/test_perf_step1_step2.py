@@ -7,8 +7,6 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
-
 
 def _has_torch() -> bool:
     try:
@@ -124,6 +122,7 @@ class TestStep1PythonOptimizations(unittest.TestCase):
                 self.assertTrue(torch.equal(v.cpu(), loaded_model.state_dict()[k].cpu()))
 
     def test_eval_pre_and_staleness_no_teacher_and_hl_gauss_parity(self) -> None:
+        import numpy as np
         import torch
         import torch.nn.functional as F
         from balatro_fsd.training.policy_math import hl_gauss_cross_entropy_loss, hl_gauss_target_probs
@@ -191,6 +190,7 @@ class TestStep1PythonOptimizations(unittest.TestCase):
         self.assertLessEqual(float((ref_hl - got_hl).abs().item()), 1e-6)
 
     def test_native_token_tensors_single_h2d_matches_flat_group_arrays(self) -> None:
+        import numpy as np
         import torch
         from balatro_fsd.training.policy_math import flat_group_arrays, native_token_tensors
         from balatro_fsd.training.token_encoder import (

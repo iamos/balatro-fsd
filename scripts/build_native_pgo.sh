@@ -35,7 +35,7 @@ echo "[PGO 1/4] Building instrumented balatro-py extension..."
 RUSTFLAGS="$BASE_RUSTFLAGS -Cprofile-generate=$PROF_DIR" \
     cargo build --release -j "$CARGO_JOBS" -p balatro-py --features pyo3/extension-module
 
-STAGE1_DYLIB="$REPO_ROOT/target/release/libbalatro_py.dylib"
+STAGE1_DYLIB="$REPO_ROOT/target/release/lib_native.dylib"
 SO_DST="$REPO_ROOT/src/balatro_fsd/_native.abi3.so"
 rm -f "$SO_DST"
 cp "$STAGE1_DYLIB" "$SO_DST"

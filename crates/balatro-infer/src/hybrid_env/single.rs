@@ -1574,8 +1574,14 @@ fn boss_impact_cache_key(s: &StateSnapshot) -> u64 {
     for &c in &s.deck_summary.suit_counts {
         mix_u64(&mut h, c as u64);
     }
+    for &c in &s.deck_summary.full_deck_rank_counts {
+        mix_u64(&mut h, c as u64);
+    }
     mix_f64(&mut h, s.blind_chips);
+    mix_f64(&mut h, s.ante_scaling);
+    mix_f64(&mut h, s.stake_scaling);
     mix_str(&mut h, &s.back);
+    mix_str(&mut h, s.blind_on_deck.as_deref().unwrap_or(""));
     mix_str(&mut h, s.upcoming_boss_key.as_deref().unwrap_or(""));
     let mut is_flint = s.upcoming_boss_key.as_deref() == Some("bl_flint");
     if let Some(b) = s.blind.as_ref() {
@@ -1585,6 +1591,7 @@ fn boss_impact_cache_key(s: &StateSnapshot) -> u64 {
         mix_f64(&mut h, b.chips_required);
         mix_str(&mut h, b.key.as_deref().unwrap_or(""));
         mix_str(&mut h, &b.name);
+        mix_str(&mut h, b.slot.as_deref().unwrap_or(""));
         mix_str(&mut h, b.mouth_hand.as_deref().unwrap_or(""));
         mix_u64(&mut h, b.eye_hands.len() as u64);
         for eh in &b.eye_hands {
