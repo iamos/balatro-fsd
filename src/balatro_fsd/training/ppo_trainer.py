@@ -132,6 +132,7 @@ from balatro_fsd.training.hardware import (
 )
 from balatro_fsd.training.native_collector import (
     _STAKE_BUCKET_KEYS,
+    NativePingPongRolloutState,
     NativeTokenRolloutState,
     _boss_impact_for_snapshot,
     _bootstrap_value,
@@ -141,6 +142,7 @@ from balatro_fsd.training.native_collector import (
     _teacher_step,
     collect_rollout,
     collect_rollout_native,
+    collect_rollout_native_pingpong,
     finalize_rollout_gae,
     load_config_file,
     load_hard_seeds,
@@ -2827,6 +2829,8 @@ def run_ppo(
                 "collector_script": str(Path(__file__).resolve()),
                 "producer_device": str(async_producer_device),
                 "producer_bf16": bool(getattr(args, "producer_bf16", True)),
+                "producer_pingpong": bool(getattr(args, "producer_pingpong", False)),
+                "producer_compile": bool(getattr(args, "producer_compile", False)),
                 "profile_collector": bool(getattr(args, "profile_collector", False)),
                 "torch_threads": int(args.torch_threads),
                 "model_cfg": dict(cfg),

@@ -266,29 +266,43 @@ def sample_pointer_policy(
     need_entropy: bool = True,
     card_timer_out: list[float] | None = None,
     has_any_card_active: bool | None = None,
+    precomputed_action_types: torch.Tensor | None = None,
+    precomputed_type_logp: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample (or argmax) action type, entity slot, and card-target mask.
 
     When ``out`` omits ``"pointer_entity_logits"`` (rollout sparse mode), computes
     pointer entity logits only for rows whose sampled action type consumes an entity.
+    When ``precomputed_action_types`` and ``precomputed_type_logp`` are supplied,
+    skips re-sampling action types (used by async A/B ping-pong overlap).
     """
     device = out["policy_logits"].device
     type_logits = out["policy_logits"].float()
-    at_mask = action_type_mask.to(device=device, dtype=torch.bool)
-    logp_type, probs_type = masked_distribution(type_logits, at_mask)
-    action_types = _sample_categorical_from_log_probs(
-        logp_type,
-        at_mask,
-        action_mode=action_mode,
-        generator=generator,
-        device_generator=device_generator,
-    ).to(device=device, dtype=torch.long)
-    type_logp = logp_type.gather(1, action_types.unsqueeze(1)).squeeze(1)
-    type_entropy = (
-        -(probs_type * logp_type).sum(dim=-1)
-        if need_entropy
-        else type_logits.new_zeros(type_logits.shape[0])
-    )
+    if precomputed_action_types is not None and precomputed_type_logp is not None:
+        action_types = precomputed_action_types.to(device=device, dtype=torch.long)
+        type_logp = precomputed_type_logp.to(device=device, dtype=torch.float32)
+        if need_entropy:
+            at_mask = action_type_mask.to(device=device, dtype=torch.bool)
+            logp_type, probs_type = masked_distribution(type_logits, at_mask)
+            type_entropy = -(probs_type * logp_type).sum(dim=-1)
+        else:
+            type_entropy = type_logits.new_zeros(type_logits.shape[0])
+    else:
+        at_mask = action_type_mask.to(device=device, dtype=torch.bool)
+        logp_type, probs_type = masked_distribution(type_logits, at_mask)
+        action_types = _sample_categorical_from_log_probs(
+            logp_type,
+            at_mask,
+            action_mode=action_mode,
+            generator=generator,
+            device_generator=device_generator,
+        ).to(device=device, dtype=torch.long)
+        type_logp = logp_type.gather(1, action_types.unsqueeze(1)).squeeze(1)
+        type_entropy = (
+            -(probs_type * logp_type).sum(dim=-1)
+            if need_entropy
+            else type_logits.new_zeros(type_logits.shape[0])
+        )
 
     bsz = type_logits.shape[0]
     row_idx = torch.arange(bsz, device=device)
@@ -1171,6 +1185,7 @@ def _score_and_select_active_subsets(
     device: torch.device,
     device_generator: torch.Generator | None = None,
     return_device_tensors: bool = False,
+    fixed_buckets: bool = False,
 ) -> tuple[np.ndarray | torch.Tensor, torch.Tensor]:
     """Run play/disc SubsetScorerHead only on active rows, zero-sync on GPU when requested."""
     n = int(actions_cpu.shape[0])
@@ -1207,14 +1222,28 @@ def _score_and_select_active_subsets(
             counts_t = torch.from_numpy(
                 np.ascontiguousarray(counts_np[rows], dtype=np.int64)
             ).to(device=device)
-            logits_r = scorer(
-                cls_out.index_select(0, rows_t),
-                hand_out.index_select(0, rows_t),
-                hand_valid.index_select(0, rows_t),
-                masks_t,
-                feats_t,
-                counts_t,
-            ).float()
+            k_rows = int(rows.size)
+            cls_r = cls_out.index_select(0, rows_t)
+            hand_r = hand_out.index_select(0, rows_t)
+            hv_r = hand_valid.index_select(0, rows_t)
+            if fixed_buckets and device.type != "cpu":
+                b_rows = next_fixed_bucket(k_rows)
+                if b_rows > k_rows:
+                    cls_r = pad_first_dim(cls_r, b_rows, 0)
+                    hand_r = pad_first_dim(hand_r, b_rows, 0)
+                    hv_r = pad_first_dim(hv_r, b_rows, False)
+                    masks_in = pad_first_dim(masks_t, b_rows, 0)
+                    feats_in = pad_first_dim(feats_t, b_rows, 0)
+                    counts_in = pad_first_dim(counts_t, b_rows, 1)
+                else:
+                    masks_in, feats_in, counts_in = masks_t, feats_t, counts_t
+                logits_r = scorer(
+                    cls_r, hand_r, hv_r, masks_in, feats_in, counts_in
+                )[:k_rows].float()
+            else:
+                logits_r = scorer(
+                    cls_r, hand_r, hv_r, masks_t, feats_t, counts_t
+                ).float()
             m = logits_r.shape[1]
             valid = torch.arange(m, device=device).unsqueeze(0) < counts_t.unsqueeze(1)
             log_probs = F.log_softmax(logits_r.masked_fill(~valid, -1.0e9), dim=-1)

@@ -296,6 +296,20 @@ def main() -> None:
         default=True,
         help="Enable bf16 autocast in the async rollout producer on MPS/CUDA (default True).",
     )
+    parser.add_argument(
+        "--producer-pingpong",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable double-buffered A/B ping-pong (N/2 + N/2 envs) inside the async "
+            "rollout producer to overlap GPU forward with Rust step (zero Speed Bias)."
+        ),
+    )
+    parser.add_argument(
+        "--producer-compile",
+        action="store_true",
+        help="Wrap async producer inference forward with torch.compile (experimental, default off).",
+    )
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument(
         "--value-clip",
