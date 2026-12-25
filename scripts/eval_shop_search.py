@@ -51,6 +51,7 @@ from balatro_fsd._native import NativeEvalArena  # noqa: E402
 from balatro_fsd.training.token_encoder import (  # noqa: E402
     ENTITY_SLOTS,
     NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_SEQ_LEN,
     normalize_obs_version,
 )
@@ -428,13 +429,20 @@ def _load_model(
     checkpoint: Path,
     device: torch.device,
     subset_mode: bool,
+    use_physics_skip: bool = False,
+    physics_skip_dim: int | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    if subset_mode:
+    skip_override = True if use_physics_skip else None
+    dim_override = int(physics_skip_dim) if physics_skip_dim is not None else None
+    if subset_mode or skip_override is not None or dim_override is not None:
         model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
             checkpoint,
             device=device,
             dropout=0.0,
-            enable_subset_scorer=True,
+            enable_subset_scorer=True if subset_mode else None,
+            use_split_phase_heads=True if skip_override is not None else None,
+            use_physics_skip=skip_override,
+            physics_skip_dim=dim_override,
         )
         model.use_bf16_autocast = False
         model.eval()
@@ -463,19 +471,21 @@ def _forward_tokens_opt(
     pad_mask: torch.Tensor,
     *,
     compute_pointer_entity: bool,
+    physics_summary: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Forward token batch, skipping the `(B, 17, 49)` pointer entity head when unneeded."""
     g_s, grp_s, cat_s, pad_s = slice_token_inputs_for_model(
         model, global_feats, list(groups), cat_ids, pad_mask
     )
     if getattr(model, "policy_head_mode", "") == "pointer_v1":
-        return model(
-            g_s,
-            grp_s,
-            cat_s,
-            pad_s,
-            compute_pointer_entity=compute_pointer_entity,
-        )
+        fwd_kwargs: dict[str, Any] = {
+            "compute_pointer_entity": compute_pointer_entity,
+        }
+        if bool(getattr(model, "use_physics_skip", False)):
+            if physics_summary is None:
+                raise ValueError("physics_summary is required for use_physics_skip model")
+            fwd_kwargs["physics_summary"] = physics_summary
+        return model(g_s, grp_s, cat_s, pad_s, **fwd_kwargs)
     return model(g_s, grp_s, cat_s, pad_s)
 
 
@@ -525,6 +535,13 @@ def _run_combat_lookahead(
     c_grp = bufs["grp"]
     c_cat = bufs["cat"]
     c_pad = bufs["pad"]
+    c_ps = bufs.get("summary")
+    physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = int(
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
+        if physics_skip
+        else 0
+    )
 
     c_types.fill(0)
     c_masks.fill(0)
@@ -609,6 +626,7 @@ def _run_combat_lookahead(
             c_grp,
             c_cat,
             c_pad,
+            physics_summary=c_ps,
         )
     )
     if written != k:
@@ -644,9 +662,24 @@ def _run_combat_lookahead(
                 device=device,
                 obs_version=obs_version,
             )
+            leaf_ps_t = None
+            if physics_skip:
+                if c_ps is None:
+                    raise RuntimeError("combat lookahead physics_summary buffer missing")
+                leaf_ps_t = torch.from_numpy(
+                    np.ascontiguousarray(
+                        c_ps[chunk_idx, :physics_skip_dim], dtype=np.float32
+                    )
+                ).to(device)
             with torch.no_grad():
                 cout = _forward_tokens_opt(
-                    model, cg_t, cgrp_t, ccat_t, cpad_t, compute_pointer_entity=False
+                    model,
+                    cg_t,
+                    cgrp_t,
+                    ccat_t,
+                    cpad_t,
+                    compute_pointer_entity=False,
+                    physics_summary=leaf_ps_t,
                 )
                 vals[start:end] = _public_values(model, cout, critic_source)
         for flat, v in zip(eval_flat_rows, vals):
@@ -714,6 +747,12 @@ def _run_eval(
 ) -> dict[str, Any]:
     subset_mode = bool(args.subset_select_mode)
     is_pointer = getattr(model, "policy_head_mode", "") == "pointer_v1"
+    physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = int(
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
+        if physics_skip
+        else 0
+    )
     combat_la = bool(getattr(args, "combat_lookahead", False))
     if (subset_mode or is_pointer) and not bool(getattr(model, "enable_subset_scorer", False)):
         raise RuntimeError(
@@ -755,6 +794,11 @@ def _run_eval(
     disc_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
     disc_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
     disc_c = np.empty((max_slots,), dtype=np.int32)
+    physics_summary_f = (
+        np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32)
+        if physics_skip
+        else None
+    )
 
     action_type_mask_buf = entity_mask_buf = None
     card_active_buf = card_min_buf = card_max_buf = None
@@ -778,6 +822,11 @@ def _run_eval(
     la_grp = np.empty((nrows, group_flat_dim), dtype=np.float32)
     la_cat = np.empty((nrows, CAT_STRIDE), dtype=np.int64)
     la_pad = np.empty((nrows, TOKEN_SEQ_LEN), dtype=np.uint8)
+    la_ps = (
+        np.zeros((nrows, PHYSICS_SUMMARY_DIM), dtype=np.float32)
+        if physics_skip
+        else None
+    )
 
     # Combat lookahead buffers (allocated only when enabled).
     combat_bufs: dict[str, np.ndarray] | None = None
@@ -797,6 +846,11 @@ def _run_eval(
             "grp": np.empty((c_rows, group_flat_dim), dtype=np.float32),
             "cat": np.empty((c_rows, CAT_STRIDE), dtype=np.int64),
             "pad": np.empty((c_rows, TOKEN_SEQ_LEN), dtype=np.uint8),
+            "summary": (
+                np.zeros((c_rows, PHYSICS_SUMMARY_DIM), dtype=np.float32)
+                if physics_skip
+                else None
+            ),
         }
 
     tau = float(args.shop_tau)
@@ -841,6 +895,19 @@ def _run_eval(
         kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
         if kt != k:
             raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
+        ps_t = None
+        if physics_skip:
+            assert physics_summary_f is not None
+            ks_ps = int(arena.write_physics_summary_into(physics_summary_f))
+            if ks_ps != k:
+                raise RuntimeError(
+                    f"arena physics_summary batch size mismatch: {ks_ps} != {k}"
+                )
+            ps_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
+                )
+            ).to(device)
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
             global_f[:k],
             group_f[:k],
@@ -936,6 +1003,7 @@ def _run_eval(
                 pad_t,
                 **subset_kwargs,
                 entity_mask=entity_mask_t,
+                physics_summary=ps_t,
             )
             logits_t = out["policy_logits"]
             if is_pointer:
@@ -1221,6 +1289,7 @@ def _run_eval(
                         la_cat,
                         la_pad,
                         budget_ms=shop_budget_ms,
+                        physics_summary=la_ps,
                     )
                 )
                 if written != k:
@@ -1255,6 +1324,16 @@ def _run_eval(
                             device=device,
                             obs_version=obs_version,
                         )
+                        leaf_ps_t = None
+                        if physics_skip:
+                            if la_ps is None:
+                                raise RuntimeError("shop lookahead physics_summary buffer missing")
+                            leaf_ps_t = torch.from_numpy(
+                                np.ascontiguousarray(
+                                    la_ps[chunk_idx, :physics_skip_dim],
+                                    dtype=np.float32,
+                                )
+                            ).to(device)
                         with torch.no_grad():
                             cout = _forward_tokens_opt(
                                 model,
@@ -1263,6 +1342,7 @@ def _run_eval(
                                 ccat_t,
                                 cpad_t,
                                 compute_pointer_entity=need_ent,
+                                physics_summary=leaf_ps_t,
                             )
                             chunk_vals = _public_values(model, cout, args.critic_source)
                             chunk_fu_lp = (
@@ -1613,6 +1693,18 @@ def main() -> None:
     parser.add_argument("--combat-k-shuffles", type=int, default=4)
     parser.add_argument("--combat-budget-ms", type=float, default=15.0)
     parser.add_argument(
+        "--use-physics-skip",
+        action="store_true",
+        default=False,
+        help="Override/enable v34 physics_summary head skip on load (0-ULP warm-start).",
+    )
+    parser.add_argument(
+        "--physics-skip-dim",
+        type=int,
+        default=None,
+        help="Optional physics_summary width override on load.",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path("artifacts/v28_shop_search_ab_report.json"),
@@ -1625,7 +1717,13 @@ def main() -> None:
     if int(args.torch_threads) > 0:
         torch.set_num_threads(int(args.torch_threads))
     device = torch.device(args.device)
-    model, cfg = _load_model(args.checkpoint, device, bool(args.subset_select_mode))
+    model, cfg = _load_model(
+        args.checkpoint,
+        device,
+        bool(args.subset_select_mode),
+        use_physics_skip=bool(args.use_physics_skip),
+        physics_skip_dim=args.physics_skip_dim,
+    )
     max_logit_diff = check_fixture_logit_parity(model, device, obs_version=args.obs_version)
 
     results: dict[str, Any] = {}

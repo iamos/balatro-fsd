@@ -678,8 +678,11 @@ pub(crate) fn play_subset_features(
 pub(crate) struct PlaySubsetEntry {
     mask: u16,
     score: f64,
+    chips: f64,
+    mult: f64,
     len: u8,
     ht_id: u8,
+    scoring_count: u8,
     feats: [f32; SUBSET_FEAT_DIM],
 }
 
@@ -707,6 +710,7 @@ pub(crate) fn build_play_subsets_into(
     already_sorted: bool,
 ) {
     out.items.clear();
+    out.summary = PlaySubsetSummary::default();
     entries.clear();
     if game.gs.phase != Phase::SelectingHand
         || game.gs.areas.hand().is_empty()
@@ -747,7 +751,7 @@ pub(crate) fn build_play_subsets_into(
     let remaining_chips = blind_chips - chips;
     let remaining_denom = remaining_chips.max(1.0);
     entries.reserve(scored.len());
-    for (sub, raw_score, hand_type, scoring_count, _chips, _mult) in scored {
+    for (sub, raw_score, hand_type, scoring_count, chips, mult) in scored {
         let mask = subset_mask_u16(sub.as_slice());
         if mask == 0 {
             continue;
@@ -757,6 +761,12 @@ pub(crate) fn build_play_subsets_into(
         } else {
             0.0
         };
+        let chips = if chips.is_finite() {
+            chips.max(0.0)
+        } else {
+            0.0
+        };
+        let mult = if mult.is_finite() { mult.max(0.0) } else { 0.0 };
         let ht_id = hand_type_idx(hand_type).unwrap_or(11);
         let feats = if use_fast_masks {
             let held = !mask;
@@ -786,8 +796,11 @@ pub(crate) fn build_play_subsets_into(
         entries.push(PlaySubsetEntry {
             mask,
             score,
+            chips,
+            mult,
             len: sub.len,
             ht_id: ht_id as u8,
+            scoring_count: *scoring_count,
             feats,
         });
     }
@@ -797,6 +810,19 @@ pub(crate) fn build_play_subsets_into(
     if !already_sorted {
         entries.sort_by(play_subset_cmp);
     }
+    // Accumulate pure-physics subset summary over the already-sorted entries (no extra scoring).
+    let clearing_subsets = entries.iter().filter(|e| e.feats[2] >= 0.5).count() as u32;
+    let best = entries[0];
+    out.summary = PlaySubsetSummary {
+        total_subsets: entries.len() as u32,
+        clearing_subsets,
+        best_score: best.score,
+        best_chips: best.chips,
+        best_mult: best.mult,
+        best_ht_id: best.ht_id,
+        best_len: best.len,
+        best_scoring_count: best.scoring_count,
+    };
     if hand_len <= 8 || entries.len() <= SUBSET_MAX {
         out.items.extend(entries.iter().map(|e| PlaySubset {
             mask: e.mask,

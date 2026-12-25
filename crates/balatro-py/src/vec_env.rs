@@ -251,7 +251,7 @@ impl NativeHybridVecEnv {
         action_types, entity_slots, card_masks, target_masks,
         obs, masks, rewards, dones,
         global_feats, group_feats, cat_ids, pad_mask, privileged,
-        full_infos = false
+        full_infos = false, physics_summary = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_batch_pointer_zero_copy_tokens_priv<'py>(
@@ -271,6 +271,7 @@ impl NativeHybridVecEnv {
         mut pad_mask: PyBuffer<u8>,
         mut privileged: PyBuffer<f32>,
         full_infos: bool,
+        mut physics_summary: Option<PyBuffer<f32>>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
@@ -278,7 +279,10 @@ impl NativeHybridVecEnv {
         let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
-        disjoint(&[
+        if let Some(ref s) = physics_summary {
+            physics_summary_buffer_check(n, s)?;
+        }
+        let mut spans = vec![
             span(&action_types),
             span(&entity_slots),
             span(&card_masks),
@@ -292,7 +296,11 @@ impl NativeHybridVecEnv {
             span(&cat_ids),
             span(&pad_mask),
             span(&privileged),
-        ])?;
+        ];
+        if let Some(ref s) = physics_summary {
+            spans.push(span(s));
+        }
+        disjoint(&spans)?;
         let at_vec: Vec<u8> = readable(&action_types, n, "action_types")?.to_vec();
         let es_vec: Vec<u8> = readable(&entity_slots, n, "entity_slots")?.to_vec();
         let cm_vec: Vec<u32> = readable(&card_masks, n, "card_masks")?.to_vec();
@@ -306,9 +314,13 @@ impl NativeHybridVecEnv {
         let cat_slice = writable(&mut cat_ids, n * TOKEN_CAT_STRIDE, "cat_ids")?;
         let pad_slice = writable(&mut pad_mask, n * TOKEN_SEQ_LEN, "pad_mask")?;
         let priv_slice = writable(&mut privileged, n * PRIV_DIM, "privileged")?;
+        let summary_slice = match physics_summary.as_mut() {
+            Some(buf) => Some(writable(buf, n * PHYSICS_SUMMARY_DIM, "physics_summary")?),
+            None => None,
+        };
         let inner = &mut self.inner;
         py.detach(|| {
-            inner.step_batch_pointer_into_reuse(
+            inner.step_batch_pointer_into_reuse_with_summary(
                 &at_vec,
                 &es_vec,
                 &cm_vec,
@@ -324,6 +336,7 @@ impl NativeHybridVecEnv {
                 PrivilegedBatchOut {
                     privileged: priv_slice,
                 },
+                summary_slice,
             )
         })
         .map_err(value_error)?;
@@ -345,7 +358,7 @@ impl NativeHybridVecEnv {
         disc_masks, disc_feats, disc_count,
         action_type_mask, entity_mask,
         card_active, card_min, card_max, card_allowed, card_forced,
-        full_infos = false
+        full_infos = false, physics_summary = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_batch_pointer_full_zero_copy<'py>(
@@ -376,6 +389,7 @@ impl NativeHybridVecEnv {
         mut card_allowed: PyBuffer<u32>,
         mut card_forced: PyBuffer<u32>,
         full_infos: bool,
+        mut physics_summary: Option<PyBuffer<f32>>,
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let n = self.inner.len();
         let tv = self.inner.token_version();
@@ -384,7 +398,10 @@ impl NativeHybridVecEnv {
         let feat_row = SUBSET_MAX * SUBSET_FEAT_DIM;
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
-        disjoint(&[
+        if let Some(ref s) = physics_summary {
+            physics_summary_buffer_check(n, s)?;
+        }
+        let mut spans = vec![
             span(&action_types),
             span(&entity_slots),
             span(&card_masks),
@@ -409,7 +426,11 @@ impl NativeHybridVecEnv {
             span(&card_max),
             span(&card_allowed),
             span(&card_forced),
-        ])?;
+        ];
+        if let Some(ref s) = physics_summary {
+            spans.push(span(s));
+        }
+        disjoint(&spans)?;
         let at_slice = readable(&action_types, n, "action_types")?;
         let es_slice = readable(&entity_slots, n, "entity_slots")?;
         let cm_slice = readable(&card_masks, n, "card_masks")?;
@@ -438,9 +459,13 @@ impl NativeHybridVecEnv {
         let card_max_slice = writable(&mut card_max, n * c, "card_max")?;
         let card_allowed_slice = writable(&mut card_allowed, n * c, "card_allowed")?;
         let card_forced_slice = writable(&mut card_forced, n * c, "card_forced")?;
+        let summary_slice = match physics_summary.as_mut() {
+            Some(buf) => Some(writable(buf, n * PHYSICS_SUMMARY_DIM, "physics_summary")?),
+            None => None,
+        };
         let inner = &mut self.inner;
         py.detach(|| {
-            inner.step_batch_pointer_full_into_reuse(
+            inner.step_batch_pointer_full_into_reuse_with_summary(
                 at_slice,
                 es_slice,
                 cm_slice,
@@ -469,6 +494,7 @@ impl NativeHybridVecEnv {
                 card_max_slice,
                 card_allowed_slice,
                 card_forced_slice,
+                summary_slice,
             )
         })
         .map_err(value_error)?;
@@ -958,7 +984,8 @@ impl NativeHybridVecEnv {
     }
 
     #[pyo3(signature = (
-        obs, masks, global_feats, group_feats, cat_ids, pad_mask, privileged
+        obs, masks, global_feats, group_feats, cat_ids, pad_mask, privileged,
+        physics_summary = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn reset_all_priv_into(
@@ -971,13 +998,17 @@ impl NativeHybridVecEnv {
         mut cat_ids: PyBuffer<i64>,
         mut pad_mask: PyBuffer<u8>,
         mut privileged: PyBuffer<f32>,
+        mut physics_summary: Option<PyBuffer<f32>>,
     ) -> PyResult<()> {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
-        disjoint(&[
+        if let Some(ref s) = physics_summary {
+            physics_summary_buffer_check(n, s)?;
+        }
+        let mut spans = vec![
             span(&obs),
             span(&masks),
             span(&global_feats),
@@ -985,7 +1016,11 @@ impl NativeHybridVecEnv {
             span(&cat_ids),
             span(&pad_mask),
             span(&privileged),
-        ])?;
+        ];
+        if let Some(ref s) = physics_summary {
+            spans.push(span(s));
+        }
+        disjoint(&spans)?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let global_slice = writable(&mut global_feats, n * tv.global_dim(), "global_feats")?;
@@ -993,9 +1028,13 @@ impl NativeHybridVecEnv {
         let cat_slice = writable(&mut cat_ids, n * TOKEN_CAT_STRIDE, "cat_ids")?;
         let pad_slice = writable(&mut pad_mask, n * TOKEN_SEQ_LEN, "pad_mask")?;
         let priv_slice = writable(&mut privileged, n * PRIV_DIM, "privileged")?;
+        let summary_slice = match physics_summary.as_mut() {
+            Some(buf) => Some(writable(buf, n * PHYSICS_SUMMARY_DIM, "physics_summary")?),
+            None => None,
+        };
         let inner = &mut self.inner;
         py.detach(|| {
-            inner.reset_all_with_tokens_and_priv_into(
+            inner.reset_all_with_tokens_and_priv_and_summary_into(
                 obs_slice,
                 mask_slice,
                 TokenBatchOut {
@@ -1007,6 +1046,7 @@ impl NativeHybridVecEnv {
                 PrivilegedBatchOut {
                     privileged: priv_slice,
                 },
+                summary_slice,
             )
         })
         .map_err(value_error)

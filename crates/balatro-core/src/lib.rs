@@ -3,6 +3,7 @@
 pub mod action_map;
 pub mod encoder;
 pub mod extract;
+pub mod physics_summary;
 pub mod pointer;
 pub mod privileged;
 pub mod rules;

@@ -39,6 +39,7 @@ from balatro_fsd.training.token_encoder import (
     GROUP_DIMS,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     encode_entity_tokens,
@@ -106,6 +107,7 @@ def _model_out(
     disc_feats: torch.Tensor | None = None,
     disc_counts: torch.Tensor | None = None,
     entity_mask: torch.Tensor | None = None,
+    physics_summary: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Slice current token tensors (groups/slots/feature dims) for legacy checkpoints."""
     global_feats, groups, cat_ids, pad_mask = slice_token_inputs_for_model(
@@ -120,6 +122,10 @@ def _model_out(
         "disc_counts": disc_counts,
         "entity_mask": entity_mask,
     }
+    if bool(getattr(model, "use_physics_skip", False)):
+        if physics_summary is None:
+            raise ValueError("physics_summary is required for use_physics_skip model")
+        extra_kwargs["physics_summary"] = physics_summary
     if any(v is not None for v in extra_kwargs.values()):
         return model(
             global_feats,
@@ -214,11 +220,18 @@ def check_fixture_logit_parity(
         device=device,
         obs_version=obs_version,
     )
+    ps_t = (
+        torch.zeros((n, int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))), dtype=torch.float32, device=device)
+        if bool(getattr(model, "use_physics_skip", False))
+        else None
+    )
     with torch.no_grad():
-        py_logits = _model_out(model, g_t, grp_t, cat_t, pad_t)["policy_logits"]
-        rs_logits = _model_out(model, rs_g, rs_grp_t, rs_cat_t, rs_pad_t)[
-            "policy_logits"
-        ]
+        py_logits = _model_out(
+            model, g_t, grp_t, cat_t, pad_t, physics_summary=ps_t
+        )["policy_logits"]
+        rs_logits = _model_out(
+            model, rs_g, rs_grp_t, rs_cat_t, rs_pad_t, physics_summary=ps_t
+        )["policy_logits"]
         if getattr(model, "policy_head_mode", "") == "pointer_v1":
             # Pointer action-type logits are 17-way; schema fixtures carry only the
             # legacy 36-macro mask, so compare the raw type logits bit-exactly.
@@ -279,6 +292,17 @@ def _run_student_native(
     disc_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
     disc_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
     disc_c = np.empty((max_slots,), dtype=np.int32)
+    physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = int(
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
+        if physics_skip
+        else 0
+    )
+    physics_summary_f = (
+        np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32)
+        if physics_skip
+        else None
+    )
 
     t0 = time.monotonic()
     steps_done = 0
@@ -303,6 +327,18 @@ def _run_student_native(
         kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
         if kt != k:
             raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
+        ps_t = None
+        if physics_skip:
+            ks_ps = int(arena.write_physics_summary_into(physics_summary_f))
+            if ks_ps != k:
+                raise RuntimeError(
+                    f"arena physics_summary batch size mismatch: {ks_ps} != {k}"
+                )
+            ps_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
+                )
+            ).to(device)
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
             global_f[:k],
             group_f[:k],
@@ -344,10 +380,16 @@ def _run_student_native(
             }
         t_dec = time.perf_counter()
         with torch.no_grad():
-            out = _model_out(model, g_t, grp_t, cat_t, pad_t, **subset_kwargs)
+            out = _model_out(
+                model, g_t, grp_t, cat_t, pad_t,
+                physics_summary=ps_t, **subset_kwargs
+            )
             logits = out["policy_logits"]
             if parity_model is not None:
-                ref_logits = _model_out(parity_model, g_t, grp_t, cat_t, pad_t)["policy_logits"]
+                ref_logits = _model_out(
+                    parity_model, g_t, grp_t, cat_t, pad_t,
+                    physics_summary=ps_t,
+                )["policy_logits"]
                 diff = float((logits - ref_logits).abs().max().item())
                 if diff > runtime_max_logit_diff:
                     runtime_max_logit_diff = diff
@@ -551,6 +593,17 @@ def _run_student_pointer_native(
     disc_m = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
     disc_f = np.empty((max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32)
     disc_c = np.empty((max_slots,), dtype=np.int32)
+    physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = int(
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
+        if physics_skip
+        else 0
+    )
+    physics_summary_f = (
+        np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32)
+        if physics_skip
+        else None
+    )
     c_cards = POINTER_NUM_CARD_ENTITIES
     action_type_mask_buf = np.empty((max_slots,), dtype=np.uint32)
     entity_mask_buf = np.empty(
@@ -616,6 +669,18 @@ def _run_student_pointer_native(
         kt = int(arena.write_token_batch_into(global_f, group_f, cat_f, pad_f))
         if kt != k:
             raise RuntimeError(f"arena token batch size mismatch: {kt} != {k}")
+        ps_t = None
+        if physics_skip:
+            ks_ps = int(arena.write_physics_summary_into(physics_summary_f))
+            if ks_ps != k:
+                raise RuntimeError(
+                    f"arena physics_summary batch size mismatch: {ks_ps} != {k}"
+                )
+            ps_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    physics_summary_f[:k, :physics_skip_dim], dtype=np.float32
+                )
+            ).to(device)
         ks = int(
             arena.write_combat_subsets_into(
                 play_m, play_f, play_c, disc_m, disc_f, disc_c
@@ -688,6 +753,7 @@ def _run_student_pointer_native(
                 pad_t,
                 **subset_kwargs,
                 entity_mask=entity_mask_t,
+                physics_summary=ps_t,
             )
             logits = out["policy_logits"].float()
             row_nan = torch.zeros(k, dtype=torch.bool, device=device)
@@ -706,7 +772,8 @@ def _run_student_pointer_native(
             inf_count += int(row_inf.sum().item())
             if parity_model is not None:
                 ref_logits = _model_out(
-                    parity_model, g_t, grp_t, cat_t, pad_t, **subset_kwargs
+                    parity_model, g_t, grp_t, cat_t, pad_t, **subset_kwargs,
+                    physics_summary=ps_t,
                 )["policy_logits"].float()
                 diff = float((logits - ref_logits).abs().max().item())
                 if diff > runtime_max_logit_diff:
@@ -1152,6 +1219,18 @@ def main() -> None:
         default=None,
         help="Override readout fusion mode ('add' or 'concat') on load.",
     )
+    parser.add_argument(
+        "--use-physics-skip",
+        action="store_true",
+        default=False,
+        help="Override/enable v34 physics_summary head skip on load (0-ULP warm-start).",
+    )
+    parser.add_argument(
+        "--physics-skip-dim",
+        type=int,
+        default=None,
+        help="Optional physics_summary width override on load.",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1179,6 +1258,10 @@ def main() -> None:
     want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
     want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
     want_readout_fuse = getattr(args, "readout_fuse_mode", None)
+    want_physics_skip = bool(getattr(args, "use_physics_skip", False))
+    want_physics_skip_dim = getattr(args, "physics_skip_dim", None)
+    if want_physics_skip:
+        want_split_heads = True
     want_ema = bool(getattr(args, "use_ema_eval", False))
     if effective_head_mode == "pointer_v1":
         if args.subset_select_mode:
@@ -1198,6 +1281,10 @@ def main() -> None:
             readout_fuse_mode=(
                 str(want_readout_fuse) if want_readout_fuse is not None else None
             ),
+            use_physics_skip=True if want_physics_skip else None,
+            physics_skip_dim=(
+                int(want_physics_skip_dim) if want_physics_skip_dim is not None else None
+            ),
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
@@ -1214,6 +1301,10 @@ def main() -> None:
             use_split_phase_heads=True if want_split_heads else None,
             readout_fuse_mode=(
                 str(want_readout_fuse) if want_readout_fuse is not None else None
+            ),
+            use_physics_skip=True if want_physics_skip else None,
+            physics_skip_dim=(
+                int(want_physics_skip_dim) if want_physics_skip_dim is not None else None
             ),
             use_ema=want_ema,
         )

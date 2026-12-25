@@ -23,6 +23,7 @@ from balatro_fsd.training.token_encoder import (
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     normalize_obs_version,
@@ -309,9 +310,10 @@ class SubsetScorerHead(nn.Module):
             else:
                 if feats_f is None:
                     feats_f = feats.to(device=device, dtype=torch.float32)
-                # Pure-physics score ratio in [0, 1]: feats[..., 0] is
-                # ln(1 + exact_score) / 16, so exp(16 * (f0 - f0_max)) is
-                # (1 + score) / (1 + max_score) over the valid subset slots.
+                # Pure-physics score ratio in [0, 1]: Rust stores feats[..., 0] as
+                # ln(1 + exact_score) / 20 (combat.rs), so exp(16 * (f0 - f0_max)) is
+                # ((1 + score) / (1 + max_score)) ** 0.8 over the valid subset slots.
+                # v32b/v33b weights were trained with this /20 scale; do not change it.
                 f0 = feats_f[..., 0]
                 row_max = f0.masked_fill(~valid_mask, -1.0e9).amax(dim=1, keepdim=True)
                 row_max = torch.where(
@@ -384,6 +386,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         num_readout_queries: int = 4,
         use_split_phase_heads: bool = False,
         readout_fuse_mode: str = "add",
+        use_physics_skip: bool = False,
+        physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     ) -> None:
         super().__init__()
         normalized_version = normalize_obs_version(obs_version)
@@ -587,10 +591,26 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.readout_norm = None
             self.readout_proj = None
         self.use_split_phase_heads = bool(use_split_phase_heads)
+        self.use_physics_skip = bool(use_physics_skip)
+        skip_dim = int(physics_skip_dim) if self.use_physics_skip else 0
+        if self.use_physics_skip:
+            if policy_head_mode != "pointer_v1" or not self.use_split_phase_heads:
+                raise ValueError(
+                    "use_physics_skip=True requires policy_head_mode='pointer_v1' and "
+                    "use_split_phase_heads=True"
+                )
+            if skip_dim <= 0 or skip_dim > PHYSICS_SUMMARY_DIM:
+                raise ValueError(
+                    f"physics_skip_dim must be in 1..{PHYSICS_SUMMARY_DIM}, got {physics_skip_dim}"
+                )
+        self.physics_skip_dim = skip_dim
         self.head_in_dim = (
-            d_model * 2
-            if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
-            else d_model
+            (
+                d_model * 2
+                if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
+                else d_model
+            )
+            + self.physics_skip_dim
         )
         if self.use_split_phase_heads:
             if policy_head_mode != "pointer_v1":
@@ -1763,12 +1783,28 @@ class BalatroEntityTokenTransformer(nn.Module):
         pointer_entity_active_idx: torch.Tensor | None = None,
         card_active_idx: torch.Tensor | None = None,
         compute_aux_heads: bool = True,
+        physics_summary: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         cls_out, head_in, query_readout, hand_out, hand_pad_mask, encoded, full_pad_mask = (
             self._encode_sequence_with_readout(
                 global_feats, group_feats, cat_ids, pad_mask
             )
         )
+        if self.use_physics_skip:
+            if physics_summary is None:
+                raise ValueError("use_physics_skip=True requires physics_summary")
+            if physics_summary.ndim != 2 or int(physics_summary.shape[-1]) != self.physics_skip_dim:
+                raise ValueError(
+                    f"physics_summary must be [B, {self.physics_skip_dim}], "
+                    f"got {tuple(physics_summary.shape)}"
+                )
+            ps = torch.nan_to_num(
+                physics_summary.to(device=head_in.device, dtype=torch.float32),
+                nan=0.0,
+                posinf=10.0,
+                neginf=-10.0,
+            ).clamp(-10.0, 10.0)
+            head_in = torch.cat([head_in, ps.to(dtype=head_in.dtype)], dim=-1)
         # Actor/policy logits depend solely on public tokens; `privileged` is never read here.
         policy_logits = self._policy_logits(global_feats, head_in)
         ent_logits: torch.Tensor | None = None
@@ -2037,6 +2073,8 @@ def model_kwargs_from_config(
         "num_readout_queries": int(cfg.get("num_readout_queries", 4)),
         "use_split_phase_heads": bool(cfg.get("use_split_phase_heads", False)),
         "readout_fuse_mode": str(cfg.get("readout_fuse_mode", "add")),
+        "use_physics_skip": bool(cfg.get("use_physics_skip", False)),
+        "physics_skip_dim": int(cfg.get("physics_skip_dim", PHYSICS_SUMMARY_DIM)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))

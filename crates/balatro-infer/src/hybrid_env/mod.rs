@@ -17,6 +17,10 @@ use balatro_core::action_map::{
 use balatro_core::encoder::{
     CombatHint, HYBRID_OBS_DIM, NUM_MACRO_ACTIONS, encode_hybrid_obs_and_mask, encode_macro_mask,
 };
+use balatro_core::physics_summary::{
+    BossImpactDetail, PHYSICS_SUMMARY_DIM, PhysicsSummary, ProbePhysicsDetail,
+    fill_snapshot_physics, log1p_scaled, poker_hand_id, ps_idx,
+};
 use balatro_core::pointer::{
     NUM_POINTER_ACTION_TYPES, POINTER_ACT_DISCARD_SUBSET, POINTER_ACT_PLAY_SUBSET,
     POINTER_ACT_SELL_CONSUMABLE, POINTER_ACT_SELL_JOKER, POINTER_NUM_CARD_ENTITIES, PointerMask,
@@ -41,11 +45,14 @@ use balatro_core::{
 };
 use balatro_solver::{
     CombatCandidates, CombatSolution, K_PLAY, PLAY_CAND_FEAT_DIM, PhysicsProbeCache, PlaySubset,
-    PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch, compute_physics_hint_cached,
-    estimate_boss_impact, optimize_hand_order_with_scratch, solve_combat_with_candidates,
+    PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch,
+    compute_physics_hint_cached_with_detail, estimate_boss_impact_detail,
+    optimize_hand_order_with_scratch, solve_combat_with_candidates,
     solve_combat_with_subsets_and_candidates, solve_combat_with_subsets_and_candidates_opt,
     solve_combat_with_subsets_opt,
 };
+#[cfg(test)]
+use balatro_solver::{compute_physics_hint_cached, estimate_boss_impact};
 use jackdaw_core::action::Action;
 #[cfg(test)]
 use jackdaw_core::area::AreaId;
@@ -175,5 +182,27 @@ impl PrivilegedPtrs {
     #[inline]
     pub(super) fn enabled(&self) -> bool {
         self.privileged_ptr != 0
+    }
+}
+
+/// Optional zero-copy v34 `physics_summary` output buffer for a batch of `n_envs`.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PhysicsSummaryPtrs {
+    pub(super) summary_ptr: usize,
+}
+
+impl PhysicsSummaryPtrs {
+    pub(super) fn from_out(out: Option<&mut [f32]>) -> Self {
+        match out {
+            Some(o) => Self {
+                summary_ptr: o.as_mut_ptr() as usize,
+            },
+            None => Self::default(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn enabled(&self) -> bool {
+        self.summary_ptr != 0
     }
 }

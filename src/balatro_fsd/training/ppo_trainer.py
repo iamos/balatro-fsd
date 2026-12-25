@@ -44,6 +44,7 @@ from balatro_fsd.training.token_encoder import (
     OBS_VERSION,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
@@ -674,6 +675,8 @@ def ppo_update(
                 # active Play (3) / Discard (4) rows below.
                 ent_active_idx: torch.Tensor | None = None
                 model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
+                if bool(getattr(model, "use_physics_skip", False)):
+                    model_forward_kwargs["physics_summary"] = batch["physics_summary"]
                 if pointer_mode:
                     assert ent_active_mask_all is not None and card_active_mask_all is not None
                     ent_active_idx = torch.from_numpy(
@@ -1586,6 +1589,8 @@ def compute_policy_staleness_kl(
                     }
                 actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
                 model_forward_kwargs: dict[str, Any] = dict(subset_model_kwargs)
+                if bool(getattr(model, "use_physics_skip", False)):
+                    model_forward_kwargs["physics_summary"] = batch["physics_summary"]
                 if pointer_mode:
                     model_forward_kwargs.update(
                         {
@@ -1985,6 +1990,14 @@ def run_critic(
         policy_head_mode=requested_head_mode,
         allow_v8_to_v9_warmstart=allow_v8_to_v9,
         target_obs_version=requested_version,
+        use_physics_skip=(
+            True if bool(getattr(args, "use_physics_skip", False)) else None
+        ),
+        physics_skip_dim=(
+            int(getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM)
+            if bool(getattr(args, "use_physics_skip", False))
+            else None
+        ),
     )
     pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
     if pointer_mode != bool(requested_head_mode == "pointer_v1"):
@@ -2003,6 +2016,8 @@ def run_critic(
     )
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
+    cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
+    cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
     warm_start_meta = online_state.get("warm_start")
     if getattr(args, "value_mean_override", None) is not None:
         value_mean = float(args.value_mean_override)
@@ -2022,6 +2037,13 @@ def run_critic(
         anchor_model, _a_cfg, _a_stats, _am, _av, _ast = load_token_checkpoint(
             Path(kl_anchor_checkpoint), device=device, dropout=0.0
         )
+        if bool(getattr(anchor_model, "use_physics_skip", False)) and not bool(
+            getattr(model, "use_physics_skip", False)
+        ):
+            raise ValueError(
+                "--kl-anchor-checkpoint uses use_physics_skip=True but learner model does "
+                "not; rollout physics_summary layout would be missing"
+            )
         ensure_obs_version_match(
             _a_cfg, requested_version, source=str(kl_anchor_checkpoint)
         )
@@ -2115,6 +2137,10 @@ def run_critic(
         fdr_max_ante=int(getattr(args, "fdr_max_ante", 5)),
         fdr_ring_cap=int(getattr(args, "fdr_ring_cap", 512)),
         fdr_max_replays=int(getattr(args, "fdr_max_replays", 4)),
+        use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
+        physics_skip_dim=int(
+            getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
+        ),
     )
 
     for local_cycle in range(effective_cycles):
@@ -2183,12 +2209,15 @@ def run_critic(
                     if getattr(model, "use_privileged_critic", False)
                     else None
                 )
+                critic_fwd: dict[str, Any] = {"privileged": priv}
+                if bool(getattr(model, "use_physics_skip", False)):
+                    critic_fwd["physics_summary"] = batch["physics_summary"]
                 out = model(
                     batch["global"],
                     batch["groups"],
                     batch["cat_ids"],
                     batch["pad_mask"],
-                    privileged=priv,
+                    **critic_fwd,
                 )
                 values = out["value"].reshape(-1)
                 target = torch.from_numpy(returns[idx_np].astype(np.float32)).to(device)
@@ -2349,6 +2378,8 @@ def fresh_token_config(
     num_readout_queries: int = 4,
     use_split_phase_heads: bool = False,
     readout_fuse_mode: str = "add",
+    use_physics_skip: bool = False,
+    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     version = normalize_obs_version(obs_version)
@@ -2401,6 +2432,8 @@ def fresh_token_config(
         "num_readout_queries": int(num_readout_queries),
         "use_split_phase_heads": bool(use_split_phase_heads),
         "readout_fuse_mode": str(readout_fuse_mode or "add"),
+        "use_physics_skip": bool(use_physics_skip),
+        "physics_skip_dim": int(physics_skip_dim),
     }
 
 
@@ -2420,6 +2453,8 @@ def init_fresh_token_model(
     num_readout_queries: int = 4,
     use_split_phase_heads: bool = False,
     readout_fuse_mode: str = "add",
+    use_physics_skip: bool = False,
+    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -2438,6 +2473,8 @@ def init_fresh_token_model(
         num_readout_queries=num_readout_queries,
         use_split_phase_heads=use_split_phase_heads,
         readout_fuse_mode=readout_fuse_mode,
+        use_physics_skip=use_physics_skip,
+        physics_skip_dim=physics_skip_dim,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -2479,6 +2516,8 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
         getattr(model, "use_split_phase_heads", False)
     )
     kwargs["readout_fuse_mode"] = str(getattr(model, "readout_fuse_mode", "add"))
+    kwargs["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
+    kwargs["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
         infer.detach_value_trunk = bool(model.detach_value_trunk)
@@ -2566,6 +2605,12 @@ def run_ppo(
     want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
     want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
     want_readout_fuse = getattr(args, "readout_fuse_mode", None)
+    want_physics_skip = bool(getattr(args, "use_physics_skip", False))
+    want_physics_skip_dim = int(
+        getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM
+    )
+    if want_physics_skip:
+        want_split_heads = True
     if input_checkpoint is None:
         model, cfg, stats, value_mean, value_std, online_state = init_fresh_token_model(
             device=device,
@@ -2582,6 +2627,8 @@ def run_ppo(
             num_readout_queries=want_num_queries,
             use_split_phase_heads=want_split_heads,
             readout_fuse_mode=str(want_readout_fuse or "add"),
+            use_physics_skip=want_physics_skip,
+            physics_skip_dim=want_physics_skip_dim,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -2612,6 +2659,10 @@ def run_ppo(
             readout_fuse_mode=(
                 str(want_readout_fuse) if want_readout_fuse is not None else None
             ),
+            use_physics_skip=True if want_physics_skip else None,
+            physics_skip_dim=(
+                want_physics_skip_dim if want_physics_skip else None
+            ),
         )
         ensure_obs_version_match(
             cfg,
@@ -2619,6 +2670,8 @@ def run_ppo(
             source=str(input_checkpoint),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
         )
+    cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
+    cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
     pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
@@ -2787,6 +2840,13 @@ def run_ppo(
         anchor_model, _anchor_cfg, _anchor_stats, _am, _av, _ast = load_token_checkpoint(
             Path(kl_anchor_checkpoint), device=device, dropout=0.0
         )
+        if bool(getattr(anchor_model, "use_physics_skip", False)) and not bool(
+            getattr(model, "use_physics_skip", False)
+        ):
+            raise ValueError(
+                "--kl-anchor-checkpoint uses use_physics_skip=True but learner model does "
+                "not; rollout physics_summary layout would be missing"
+            )
         ensure_obs_version_match(
             _anchor_cfg, requested_version, source=str(kl_anchor_checkpoint)
         )
@@ -3099,6 +3159,10 @@ def run_ppo(
             fdr_max_ante=int(getattr(args, "fdr_max_ante", 5)),
             fdr_ring_cap=int(getattr(args, "fdr_ring_cap", 512)),
             fdr_max_replays=int(getattr(args, "fdr_max_replays", 4)),
+            use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
+            physics_skip_dim=int(
+                getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
+            ),
         )
     infer_device = torch.device("cpu")
     infer_model: Any | None = None
@@ -3272,6 +3336,10 @@ def run_ppo(
             pointer_mode=bool(pointer_mode),
             obs_version=requested_version,
             weight_layout=async_weight_layout,
+            use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
+            physics_skip_dim=int(
+                getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
+            ),
             pid=os.getpid(),
         )
         try:
@@ -3286,6 +3354,10 @@ def run_ppo(
                     pointer_mode=bool(pointer_mode),
                     obs_version=requested_version,
                     shared_memory=async_storage.slots[slot_idx],
+                    use_physics_skip=bool(getattr(model, "use_physics_skip", False)),
+                    physics_skip_dim=int(
+                        getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
+                    ),
                 )
                 main_buf.zero_in_place()
                 async_main_buffers[slot_key] = main_buf
@@ -3327,6 +3399,12 @@ def run_ppo(
                 "readout_fuse_mode": str(
                     getattr(model, "readout_fuse_mode", "add")
                 ),
+                "use_physics_skip": bool(
+                    getattr(model, "use_physics_skip", False)
+                ),
+                "physics_skip_dim": int(
+                    getattr(model, "physics_skip_dim", 0) or 0
+                ),
             }
             async_child_config = {
                 "collector_script": str(Path(__file__).resolve()),
@@ -3353,6 +3431,12 @@ def run_ppo(
                     ),
                     "pointer_mode": bool(pointer_mode),
                     "obs_version": requested_version,
+                    "use_physics_skip": bool(
+                        getattr(model, "use_physics_skip", False)
+                    ),
+                    "physics_skip_dim": int(
+                        getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
+                    ),
                 },
                 "n_envs": max(1, int(args.n_envs)),
                 "env_n_threads": int(args.n_threads),
@@ -3369,6 +3453,12 @@ def run_ppo(
                 ),
                 "pointer_mode": bool(pointer_mode),
                 "optimize_order": bool(getattr(args, "optimize_order", False)),
+                "use_physics_skip": bool(
+                    getattr(model, "use_physics_skip", False)
+                ),
+                "physics_skip_dim": int(
+                    getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM
+                ),
                 "obs_version": requested_version,
                 "deck": str(getattr(args, "deck", "b_red") or "b_red"),
                 "back": getattr(args, "back", None),

@@ -11,6 +11,7 @@ use balatro_core::encoder::{
     BossImpactHint, CombatHint, HYBRID_OBS_DIM, MACRO_ID_REROLL_BOSS, NUM_MACRO_ACTIONS,
     encode_hybrid_obs_and_mask,
 };
+use balatro_core::physics_summary::PHYSICS_SUMMARY_DIM;
 use balatro_core::pointer::{NUM_POINTER_ACTION_TYPES, POINTER_NUM_CARD_ENTITIES};
 use balatro_core::privileged::PRIV_DIM;
 use balatro_core::token_encoder::{

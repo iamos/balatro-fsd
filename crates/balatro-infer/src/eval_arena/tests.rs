@@ -6,6 +6,65 @@ use crate::lookahead::{
 };
 
 #[test]
+fn eval_arena_write_physics_summary_rows_are_finite_and_reserved_zero() {
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        2,
+        0,
+        "ARENA_PHYS_SUM_".to_string(),
+        8,
+        2,
+        1,
+        1500,
+        36,
+        true,
+        true,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    let max_slots = arena.max_slots();
+    let mut obs = vec![0.0f32; max_slots * HYBRID_OBS_DIM];
+    let mut masks = vec![0u8; max_slots * 36];
+    let k = arena.write_batch_into(&mut obs, &mut masks).expect("write");
+    assert!(k > 0);
+    let mut summary = vec![-123.0f32; k * PHYSICS_SUMMARY_DIM];
+    assert_eq!(
+        arena
+            .write_physics_summary_into(&mut summary)
+            .expect("write summary"),
+        k
+    );
+    for row in summary.as_chunks::<PHYSICS_SUMMARY_DIM>().0 {
+        assert!(row.iter().all(|v| v.is_finite()));
+        assert!(row[50..].iter().all(|&v| v == 0.0));
+    }
+    let acts: Vec<usize> = (0..k)
+        .map(|row| {
+            masks[row * 36..(row + 1) * 36]
+                .iter()
+                .position(|&b| b != 0)
+                .unwrap_or(0)
+        })
+        .collect();
+    arena.step_batch(&acts, 0.0).expect("step");
+    let k2 = arena
+        .write_batch_into(&mut obs, &mut masks)
+        .expect("write 2");
+    if k2 > 0 {
+        let mut summary2 = vec![0.0f32; k2 * PHYSICS_SUMMARY_DIM];
+        assert_eq!(
+            arena
+                .write_physics_summary_into(&mut summary2)
+                .expect("write summary 2"),
+            k2
+        );
+        for row in summary2.as_chunks::<PHYSICS_SUMMARY_DIM>().0 {
+            assert!(row.iter().all(|v| v.is_finite()));
+            assert!(row[50..].iter().all(|&v| v == 0.0));
+        }
+    }
+}
+
+#[test]
 fn percentile_u32_handles_edges_and_quantiles() {
     assert_eq!(percentile_u32(&[], 0.50), 0);
     assert_eq!(percentile_u32(&[4], 0.99), 4);
@@ -211,7 +270,7 @@ fn native_eval_arena_with_order_optimization_is_safe() {
     );
 }
 
-fn assert_lookahead_tokens_equal(a: &Option<EntityTokens>, b: &Option<EntityTokens>) {
+fn assert_lookahead_tokens_equal(a: Option<&EntityTokens>, b: Option<&EntityTokens>) {
     match (a, b) {
         (None, None) => {}
         (Some(x), Some(y)) => {
@@ -303,7 +362,10 @@ fn combat_lookahead_is_hidden_deck_order_invariant_and_public_seed_stable() {
             )
             .expect("eval b");
             assert_eq!(out_a.0, out_b.0);
-            assert_lookahead_tokens_equal(&out_a.1, &out_b.1);
+            assert_lookahead_tokens_equal(
+                out_a.1.as_ref().map(|(t, _)| t),
+                out_b.1.as_ref().map(|(t, _)| t),
+            );
         }
     }
 }
@@ -391,6 +453,7 @@ fn call_shop_la(
         &mut grp,
         &mut cat,
         &mut pad,
+        None,
     )
     .expect("shop lookahead");
     assert_eq!(written, 1);
@@ -887,6 +950,7 @@ fn call_combat_la(
         grp,
         cat,
         pad,
+        None,
     )
     .expect("combat lookahead");
 }
@@ -1066,5 +1130,8 @@ fn combat_lookahead_p1_9_recomputes_successor_physics_hint() {
         out_a.1.is_some(),
         "discard successor should be non-terminal"
     );
-    assert_lookahead_tokens_equal(&out_a.1, &out_b.1);
+    assert_lookahead_tokens_equal(
+        out_a.1.as_ref().map(|(t, _)| t),
+        out_b.1.as_ref().map(|(t, _)| t),
+    );
 }

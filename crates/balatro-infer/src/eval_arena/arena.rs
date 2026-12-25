@@ -235,6 +235,7 @@ impl NativeEvalArenaCore {
         group_out: &mut [f32],
         cat_out: &mut [i64],
         pad_out: &mut [u8],
+        summary_out: Option<&mut [f32]>,
     ) -> Result<usize, String> {
         let rows: Vec<LookaheadRowState<'_>> = self
             .active_slot_indices
@@ -265,6 +266,7 @@ impl NativeEvalArenaCore {
             group_out,
             cat_out,
             pad_out,
+            summary_out,
         )
     }
 
@@ -289,6 +291,7 @@ impl NativeEvalArenaCore {
         group_out: &mut [f32],
         cat_out: &mut [i64],
         pad_out: &mut [u8],
+        summary_out: Option<&mut [f32]>,
     ) -> Result<usize, String> {
         let rows: Vec<ShopLookaheadRowState<'_>> = self
             .active_slot_indices
@@ -317,6 +320,7 @@ impl NativeEvalArenaCore {
             group_out,
             cat_out,
             pad_out,
+            summary_out,
         )
     }
 
@@ -379,6 +383,20 @@ impl NativeEvalArenaCore {
             cat_out[row * cat_stride..(row + 1) * cat_stride].copy_from_slice(&slot.token.cat_ids);
             pad_out[row * TOKEN_SEQ_LEN..(row + 1) * TOKEN_SEQ_LEN]
                 .copy_from_slice(&slot.token.pad_mask);
+        }
+        Ok(k)
+    }
+
+    /// Write v34 `physics_summary` rows for active slots (read-only).
+    pub fn write_physics_summary_into(&self, summary_out: &mut [f32]) -> Result<usize, String> {
+        let k = self.active_slot_indices.len();
+        if summary_out.len() < k * PHYSICS_SUMMARY_DIM {
+            return Err("eval arena physics_summary buffer too small".to_string());
+        }
+        for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
+            let start = row * PHYSICS_SUMMARY_DIM;
+            summary_out[start..start + PHYSICS_SUMMARY_DIM]
+                .copy_from_slice(self.slots[slot_idx].physics_summary.as_slice());
         }
         Ok(k)
     }

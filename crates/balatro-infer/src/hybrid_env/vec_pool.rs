@@ -17,6 +17,7 @@ pub(super) enum WorkerCommand {
         mask_ptr: usize,
         token: TokenPtrs,
         privileged: PrivilegedPtrs,
+        summary: PhysicsSummaryPtrs,
     },
     SolverMasks {
         epoch: u64,
@@ -50,6 +51,7 @@ pub(super) enum WorkerCommand {
         outcomes_ptr: usize,
         token: TokenPtrs,
         privileged: PrivilegedPtrs,
+        summary: PhysicsSummaryPtrs,
     },
     StepPointer {
         epoch: u64,
@@ -62,6 +64,7 @@ pub(super) enum WorkerCommand {
         outcomes_ptr: usize,
         token: TokenPtrs,
         privileged: PrivilegedPtrs,
+        summary: PhysicsSummaryPtrs,
     },
     StepPointerFull {
         epoch: u64,
@@ -74,6 +77,7 @@ pub(super) enum WorkerCommand {
         outcomes_ptr: usize,
         token: TokenPtrs,
         privileged: PrivilegedPtrs,
+        summary: PhysicsSummaryPtrs,
         play_masks_ptr: usize,
         play_feats_ptr: usize,
         play_count_ptr: usize,
@@ -320,6 +324,7 @@ impl HybridVecEnvCore {
                 mask_ptr: 0,
                 token: TokenPtrs::default(),
                 privileged: PrivilegedPtrs::default(),
+                summary: PhysicsSummaryPtrs::default(),
             }),
             cmd_cv: Condvar::new(),
             done_count: CachePaddedAtomicUsize(AtomicUsize::new(0)),
@@ -741,6 +746,32 @@ impl HybridVecEnvCore {
         tokens: TokenBatchOut<'_>,
         privileged: PrivilegedBatchOut<'_>,
     ) -> Result<(), String> {
+        self.step_batch_pointer_into_reuse_with_summary(
+            action_types,
+            entity_slots,
+            card_masks,
+            target_masks,
+            obs_out,
+            mask_out,
+            tokens,
+            privileged,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_pointer_into_reuse_with_summary(
+        &mut self,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+        tokens: TokenBatchOut<'_>,
+        privileged: PrivilegedBatchOut<'_>,
+        physics_summary: Option<&mut [f32]>,
+    ) -> Result<(), String> {
         let n = self.n_envs;
         if action_types.len() != n
             || entity_slots.len() != n
@@ -762,8 +793,18 @@ impl HybridVecEnvCore {
         }
         tokens.validate(n, self.token_version)?;
         privileged.validate(n)?;
+        if let Some(ref s) = physics_summary
+            && s.len() != n * PHYSICS_SUMMARY_DIM
+        {
+            return Err(format!(
+                "physics_summary buffer size mismatch: {} (exp {})",
+                s.len(),
+                n * PHYSICS_SUMMARY_DIM
+            ));
+        }
         let token_ptrs = TokenPtrs::from_out(Some(&tokens), self.token_version);
         let priv_ptrs = PrivilegedPtrs::from_out(Some(&privileged));
+        let summary_ptrs = PhysicsSummaryPtrs::from_out(physics_summary);
         self.reset_outcomes_buf();
         let outcomes_ptr = self.outcomes_buf.as_mut_ptr() as usize;
         self.epoch += 1;
@@ -778,6 +819,7 @@ impl HybridVecEnvCore {
             outcomes_ptr,
             token: token_ptrs,
             privileged: priv_ptrs,
+            summary: summary_ptrs,
         };
         self.dispatch(cmd)?;
         self.aggregate_outcomes_buf();
@@ -860,6 +902,58 @@ impl HybridVecEnvCore {
         card_allowed_out: &mut [u32],
         card_forced_out: &mut [u32],
     ) -> Result<(), String> {
+        self.step_batch_pointer_full_into_reuse_with_summary(
+            action_types,
+            entity_slots,
+            card_masks,
+            target_masks,
+            obs_out,
+            mask_out,
+            tokens,
+            privileged,
+            play_masks,
+            play_feats,
+            play_count,
+            disc_masks,
+            disc_feats,
+            disc_count,
+            action_type_mask_out,
+            entity_mask_out,
+            card_active_out,
+            card_min_out,
+            card_max_out,
+            card_allowed_out,
+            card_forced_out,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_pointer_full_into_reuse_with_summary(
+        &mut self,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        obs_out: Option<&mut [f32]>,
+        mask_out: Option<&mut [u8]>,
+        tokens: TokenBatchOut<'_>,
+        privileged: PrivilegedBatchOut<'_>,
+        play_masks: &mut [u16],
+        play_feats: &mut [f32],
+        play_count: &mut [i32],
+        disc_masks: &mut [u16],
+        disc_feats: &mut [f32],
+        disc_count: &mut [i32],
+        action_type_mask_out: &mut [u32],
+        entity_mask_out: &mut [u64],
+        card_active_out: &mut [u8],
+        card_min_out: &mut [u8],
+        card_max_out: &mut [u8],
+        card_allowed_out: &mut [u32],
+        card_forced_out: &mut [u32],
+        physics_summary: Option<&mut [f32]>,
+    ) -> Result<(), String> {
         let n = self.n_envs;
         if action_types.len() != n
             || entity_slots.len() != n
@@ -910,8 +1004,18 @@ impl HybridVecEnvCore {
         }
         tokens.validate(n, self.token_version)?;
         privileged.validate(n)?;
+        if let Some(ref s) = physics_summary
+            && s.len() != n * PHYSICS_SUMMARY_DIM
+        {
+            return Err(format!(
+                "physics_summary buffer size mismatch: {} (exp {})",
+                s.len(),
+                n * PHYSICS_SUMMARY_DIM
+            ));
+        }
         let token_ptrs = TokenPtrs::from_out(Some(&tokens), self.token_version);
         let priv_ptrs = PrivilegedPtrs::from_out(Some(&privileged));
+        let summary_ptrs = PhysicsSummaryPtrs::from_out(physics_summary);
         let obs_ptr = obs_out.map_or(0, |s| s.as_mut_ptr() as usize);
         let mask_ptr = mask_out.map_or(0, |s| s.as_mut_ptr() as usize);
         self.reset_outcomes_buf();
@@ -928,6 +1032,7 @@ impl HybridVecEnvCore {
             outcomes_ptr,
             token: token_ptrs,
             privileged: priv_ptrs,
+            summary: summary_ptrs,
             play_masks_ptr: play_masks.as_mut_ptr() as usize,
             play_feats_ptr: play_feats.as_mut_ptr() as usize,
             play_count_ptr: play_count.as_mut_ptr() as usize,
@@ -952,7 +1057,7 @@ impl HybridVecEnvCore {
         obs_out: &mut [f32],
         mask_out: &mut [u8],
     ) -> Result<(), String> {
-        self.reset_all_internal(obs_out, mask_out, None, None)
+        self.reset_all_internal(obs_out, mask_out, None, None, None)
     }
 
     pub fn reset_all_with_tokens_into(
@@ -961,7 +1066,7 @@ impl HybridVecEnvCore {
         mask_out: &mut [u8],
         tokens: TokenBatchOut<'_>,
     ) -> Result<(), String> {
-        self.reset_all_internal(obs_out, mask_out, Some(tokens), None)
+        self.reset_all_internal(obs_out, mask_out, Some(tokens), None, None)
     }
 
     pub fn reset_all_with_priv_into(
@@ -970,7 +1075,7 @@ impl HybridVecEnvCore {
         mask_out: &mut [u8],
         privileged: PrivilegedBatchOut<'_>,
     ) -> Result<(), String> {
-        self.reset_all_internal(obs_out, mask_out, None, Some(privileged))
+        self.reset_all_internal(obs_out, mask_out, None, Some(privileged), None)
     }
 
     pub fn reset_all_with_tokens_and_priv_into(
@@ -980,7 +1085,25 @@ impl HybridVecEnvCore {
         tokens: TokenBatchOut<'_>,
         privileged: PrivilegedBatchOut<'_>,
     ) -> Result<(), String> {
-        self.reset_all_internal(obs_out, mask_out, Some(tokens), Some(privileged))
+        self.reset_all_internal(obs_out, mask_out, Some(tokens), Some(privileged), None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reset_all_with_tokens_and_priv_and_summary_into(
+        &mut self,
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+        tokens: TokenBatchOut<'_>,
+        privileged: PrivilegedBatchOut<'_>,
+        physics_summary: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        self.reset_all_internal(
+            obs_out,
+            mask_out,
+            Some(tokens),
+            Some(privileged),
+            physics_summary,
+        )
     }
 
     pub(super) fn reset_all_internal(
@@ -989,6 +1112,7 @@ impl HybridVecEnvCore {
         mask_out: &mut [u8],
         tokens: Option<TokenBatchOut<'_>>,
         privileged: Option<PrivilegedBatchOut<'_>>,
+        physics_summary: Option<&mut [f32]>,
     ) -> Result<(), String> {
         let expected_obs = self.n_envs * HYBRID_OBS_DIM;
         let expected_mask = self.n_envs * self.num_macro_actions;
@@ -1007,8 +1131,18 @@ impl HybridVecEnvCore {
         if let Some(ref p) = privileged {
             p.validate(self.n_envs)?;
         }
+        if let Some(ref s) = physics_summary
+            && s.len() != self.n_envs * PHYSICS_SUMMARY_DIM
+        {
+            return Err(format!(
+                "physics_summary buffer size mismatch: {} (exp {})",
+                s.len(),
+                self.n_envs * PHYSICS_SUMMARY_DIM
+            ));
+        }
         let token_ptrs = TokenPtrs::from_out(tokens.as_ref(), self.token_version);
         let priv_ptrs = PrivilegedPtrs::from_out(privileged.as_ref());
+        let summary_ptrs = PhysicsSummaryPtrs::from_out(physics_summary);
         self.epoch += 1;
         let cmd = WorkerCommand::Reset {
             epoch: self.epoch,
@@ -1016,6 +1150,7 @@ impl HybridVecEnvCore {
             mask_ptr: mask_out.as_mut_ptr() as usize,
             token: token_ptrs,
             privileged: priv_ptrs,
+            summary: summary_ptrs,
         };
         self.dispatch(cmd)
     }
@@ -1170,6 +1305,7 @@ impl HybridVecEnvCore {
             outcomes_ptr: outcomes.as_mut_ptr() as usize,
             token: token_ptrs,
             privileged: priv_ptrs,
+            summary: PhysicsSummaryPtrs::default(),
         };
         self.dispatch(cmd)?;
         self.aggregate_outcomes(&outcomes);
@@ -1351,6 +1487,20 @@ unsafe fn write_priv_row(env: &HybridEnvCore, privileged: PrivilegedPtrs, i: usi
 }
 
 #[inline]
+unsafe fn write_physics_summary_row(env: &HybridEnvCore, summary: PhysicsSummaryPtrs, i: usize) {
+    if !summary.enabled() {
+        return;
+    }
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(
+            (summary.summary_ptr as *mut f32).add(i * PHYSICS_SUMMARY_DIM),
+            PHYSICS_SUMMARY_DIM,
+        );
+        env.write_physics_summary_into(dst);
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 unsafe fn write_pointer_mask_row(
     env: &HybridEnvCore,
@@ -1435,6 +1585,7 @@ fn execute_range(
                 mask_ptr,
                 token,
                 privileged,
+                summary,
                 ..
             } => {
                 for i in start..end {
@@ -1451,6 +1602,7 @@ fn execute_range(
                     env.write_into(obs_dst, mask_dst, num_macro_actions);
                     write_token_row(env, token, i);
                     write_priv_row(env, privileged, i);
+                    write_physics_summary_row(env, summary, i);
                 }
             }
             WorkerCommand::SolverMasks {
@@ -1573,6 +1725,7 @@ fn execute_range(
                 outcomes_ptr,
                 token,
                 privileged,
+                summary,
                 ..
             } => {
                 for i in start..end {
@@ -1598,6 +1751,7 @@ fn execute_range(
                     env.write_into(obs_dst, mask_dst, num_macro_actions);
                     write_token_row(env, token, i);
                     write_priv_row(env, privileged, i);
+                    write_physics_summary_row(env, summary, i);
                 }
             }
             WorkerCommand::StepPointer {
@@ -1610,6 +1764,7 @@ fn execute_range(
                 outcomes_ptr,
                 token,
                 privileged,
+                summary,
                 ..
             } => {
                 for i in start..end {
@@ -1633,6 +1788,7 @@ fn execute_range(
                     env.write_into(obs_dst, mask_dst, num_macro_actions);
                     write_token_row(env, token, i);
                     write_priv_row(env, privileged, i);
+                    write_physics_summary_row(env, summary, i);
                 }
             }
             WorkerCommand::StepPointerFull {
@@ -1645,6 +1801,7 @@ fn execute_range(
                 outcomes_ptr,
                 token,
                 privileged,
+                summary,
                 play_masks_ptr,
                 play_feats_ptr,
                 play_count_ptr,
@@ -1693,6 +1850,7 @@ fn execute_range(
                     }
                     write_token_row(env, token, i);
                     write_priv_row(env, privileged, i);
+                    write_physics_summary_row(env, summary, i);
                     env.discard_subsets_into_scratch(disc_scratch, disc_buf);
                     let (prev_pc, prev_dc) =
                         if env.prev_subset_ptrs == (play_masks_ptr, disc_masks_ptr) {

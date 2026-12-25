@@ -224,6 +224,23 @@ impl NativeEvalArena {
         .map_err(value_error)
     }
 
+    pub(super) fn write_physics_summary_into(
+        &self,
+        mut physics_summary: PyBuffer<f32>,
+    ) -> PyResult<usize> {
+        let k = self.inner.active_count();
+        if physics_summary.item_count() < k * PHYSICS_SUMMARY_DIM {
+            return Err(value_error(
+                "physics_summary buffer too small for active batch",
+            ));
+        }
+        let len = physics_summary.item_count();
+        let slice = writable(&mut physics_summary, len, "physics_summary")?;
+        self.inner
+            .write_physics_summary_into(slice)
+            .map_err(value_error)
+    }
+
     pub(super) fn write_solver_card_masks_into(
         &self,
         mut play_masks: PyBuffer<u32>,
@@ -444,6 +461,11 @@ impl NativeEvalArena {
         self.inner.active_slot_seeds()
     }
 
+    #[pyo3(signature = (
+        action_types, card_masks, counts, max_candidates, k_shuffles, budget_ms,
+        debug_hidden_deck_salt, cand_flags, terminal, global_feats, group_feats,
+        cat_ids, pad_mask, physics_summary = None
+    ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_combat_lookahead_into(
         &self,
@@ -460,6 +482,7 @@ impl NativeEvalArena {
         mut group_feats: PyBuffer<f32>,
         mut cat_ids: PyBuffer<i64>,
         mut pad_mask: PyBuffer<u8>,
+        mut physics_summary: Option<PyBuffer<f32>>,
     ) -> PyResult<usize> {
         let k = self.inner.active_count();
         let action_types_len = action_types.item_count();
@@ -471,14 +494,24 @@ impl NativeEvalArena {
         {
             return Err(value_error("lookahead input buffers too small"));
         }
-        disjoint(&[
+        let total_rows = k * max_candidates * k_shuffles;
+        if let Some(ref s) = physics_summary
+            && s.item_count() < total_rows * PHYSICS_SUMMARY_DIM
+        {
+            return Err(value_error("lookahead physics_summary buffer too small"));
+        }
+        let mut spans = vec![
             span(&cand_flags),
             span(&terminal),
             span(&global_feats),
             span(&group_feats),
             span(&cat_ids),
             span(&pad_mask),
-        ])?;
+        ];
+        if let Some(ref s) = physics_summary {
+            spans.push(span(s));
+        }
+        disjoint(&spans)?;
         let at_vec = readable(&action_types, action_types_len, "action_types")?.to_vec();
         let cm_vec = readable(&card_masks, card_masks_len, "card_masks")?.to_vec();
         let cnt_vec = readable(&counts, counts_len, "counts")?.to_vec();
@@ -494,6 +527,13 @@ impl NativeEvalArena {
         let grp = writable(&mut group_feats, grp_len, "group_feats")?;
         let cat = writable(&mut cat_ids, cat_len, "cat_ids")?;
         let pad = writable(&mut pad_mask, pad_len, "pad_mask")?;
+        let summary_slice = match physics_summary.as_mut() {
+            Some(buf) => {
+                let sl = buf.item_count();
+                Some(writable(buf, sl, "physics_summary")?)
+            }
+            None => None,
+        };
         self.inner
             .write_combat_lookahead_into(
                 &at_vec,
@@ -509,6 +549,7 @@ impl NativeEvalArena {
                 grp,
                 cat,
                 pad,
+                summary_slice,
             )
             .map_err(value_error)
     }
@@ -523,7 +564,8 @@ impl NativeEvalArena {
         cat_ids,
         pad_mask,
         budget_ms = 25.0,
-        flags = None
+        flags = None,
+        physics_summary = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_shop_lookahead_into(
@@ -538,12 +580,21 @@ impl NativeEvalArena {
         mut pad_mask: PyBuffer<u8>,
         budget_ms: f64,
         mut flags: Option<PyBuffer<u8>>,
+        mut physics_summary: Option<PyBuffer<f32>>,
     ) -> PyResult<usize> {
         let k = self.inner.active_count();
         let actions_len = actions_flat.item_count();
         let counts_len = counts.item_count();
         if actions_len < k * max_candidates * 2 || counts_len < k {
             return Err(value_error("shop lookahead input buffers too small"));
+        }
+        let total_cands = k * max_candidates;
+        if let Some(ref s) = physics_summary
+            && s.item_count() < total_cands * PHYSICS_SUMMARY_DIM
+        {
+            return Err(value_error(
+                "shop lookahead physics_summary buffer too small",
+            ));
         }
         let mut spans = vec![
             span(&valid),
@@ -554,6 +605,9 @@ impl NativeEvalArena {
         ];
         if let Some(f) = flags.as_ref() {
             spans.push(span(f));
+        }
+        if let Some(ref s) = physics_summary {
+            spans.push(span(s));
         }
         disjoint(&spans)?;
         let actions_vec = readable(&actions_flat, actions_len, "actions_flat")?.to_vec();
@@ -575,6 +629,13 @@ impl NativeEvalArena {
             }
             None => None,
         };
+        let summary_slice = match physics_summary.as_mut() {
+            Some(buf) => {
+                let sl = buf.item_count();
+                Some(writable(buf, sl, "physics_summary")?)
+            }
+            None => None,
+        };
         self.inner
             .write_shop_lookahead_into(
                 &actions_vec,
@@ -587,6 +648,7 @@ impl NativeEvalArena {
                 grp,
                 cat,
                 pad,
+                summary_slice,
             )
             .map_err(value_error)
     }

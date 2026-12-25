@@ -48,6 +48,7 @@ pub(super) struct EvalSlot {
     pub(super) obs: [f32; HYBRID_OBS_DIM],
     pub(super) action_mask: [bool; NUM_MACRO_ACTIONS],
     pub(super) token: EntityTokens,
+    pub(super) physics_summary: PhysicsSummary,
     pub(super) token_version: TokenVersion,
     pub(super) physics_cache: PhysicsProbeCache,
     pub(super) token_truncation_total: [u64; TOKEN_GROUPS],
@@ -113,6 +114,7 @@ impl EvalSlot {
             obs: [0.0; HYBRID_OBS_DIM],
             action_mask: [false; NUM_MACRO_ACTIONS],
             token: EntityTokens::zeroed(),
+            physics_summary: PhysicsSummary::default(),
             token_version: TokenVersion::V7,
             physics_cache: PhysicsProbeCache::default(),
             token_truncation_total: [0; TOKEN_GROUPS],
@@ -304,12 +306,20 @@ impl EvalSlot {
             } else {
                 encode_hybrid_obs_and_mask(&snap, &mask, hint.as_ref(), num_macro_actions)
             };
-            let boss_impact = estimate_boss_impact(&snap);
-            let physics_hint = if self.token_version.uses_v8_layout() {
-                Some(compute_physics_hint_cached(game, &mut self.physics_cache))
+            let (boss_impact, boss_detail) = estimate_boss_impact_detail(&snap);
+            let (physics_hint, probe_detail) = if self.token_version.uses_v8_layout() {
+                let (h, d) = compute_physics_hint_cached_with_detail(game, &mut self.physics_cache);
+                (Some(h), d)
             } else {
-                None
+                (None, ProbePhysicsDetail::default())
             };
+            let physics_summary = build_physics_summary(
+                &snap,
+                combat.as_ref(),
+                &play_subsets,
+                &boss_detail,
+                &probe_detail,
+            );
             let token = encode_entity_tokens_for(
                 self.token_version,
                 &snap,
@@ -325,6 +335,7 @@ impl EvalSlot {
                 *total += u64::from(count);
             }
             self.token = token;
+            self.physics_summary = physics_summary;
             self.obs = obs;
             self.action_mask = amask;
             self.snap = Some(snap);
