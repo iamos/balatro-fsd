@@ -323,6 +323,10 @@ pub(super) fn reseed_fdr_restored_game(game: &mut Game, episode_seed: &str) {
     game.gs
         .areas
         .shuffle(AreaId::Deck, &mut game.gs.rng, "shuffle");
+    let max_sort_id = game.playing_cards().map(|c| c.sort_id).max().unwrap_or(0);
+    if game.gs.sim.next_sort_id <= max_sort_id {
+        game.gs.sim.next_sort_id = max_sort_id.saturating_add(1);
+    }
 }
 
 pub(super) fn fdr_disabled_stats_json(config: FdrConfig) -> Value {

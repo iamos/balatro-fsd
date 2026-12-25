@@ -1554,7 +1554,34 @@ where
         Err(payload) => {
             let msg = format_panic_payload(payload.as_ref());
             eprintln!("[balatro-vec-pool] caught upstream env panic (resetting env): {msg}");
-            env.reset(None)?;
+            let mut last_err: Option<String> = None;
+            let mut recovered = false;
+            for attempt in 0..4u64 {
+                let fresh_seed = (env.episode_counter as u64)
+                    .wrapping_add(0x9E37_79B9)
+                    .wrapping_add(attempt);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    env.reset(Some(fresh_seed))
+                })) {
+                    Ok(Ok(())) => {
+                        recovered = true;
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
+                    }
+                    Err(reset_payload) => {
+                        let rmsg = format_panic_payload(reset_payload.as_ref());
+                        eprintln!(
+                            "[balatro-vec-pool] caught panic during fresh reset attempt {attempt}: {rmsg}"
+                        );
+                        last_err = Some(format!("reset panic: {rmsg}"));
+                    }
+                }
+            }
+            if !recovered {
+                return Err(last_err.unwrap_or_else(|| "panic recovery reset failed".to_string()));
+            }
             Ok(StepOutcome {
                 reward: 0.0,
                 done: false,
