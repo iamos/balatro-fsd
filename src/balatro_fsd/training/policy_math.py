@@ -2,14 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
-import os
-import random
 import time
-import uuid
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -19,41 +14,34 @@ import torch.nn.functional as F
 from balatro_fsd.training.encoder import ENTITY_DIM, GLOBAL_DIM, MAX_ENTITIES
 from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
-    GROUP_DIMS,
-    GROUP_DIMS_V8,
-    GROUP_FLAT_DIM_V8,
-    GROUP_FLAT_OFFSETS_V8,
-    GROUP_MAX_SLOTS,
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
+    GROUP_DIMS,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_OFFSETS_V8,
+    GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     TOKEN_GROUPS,
-    TOKEN_SEQ_LEN,
     encode_entity_tokens,
     group_dims_for_version,
     normalize_obs_version,
 )
 from balatro_fsd.training.token_model import (
-    POINTER_CARD_ENTITY_SLOTS,
-    POINTER_CARD_MAX_STEPS,
-    POINTER_CARD_STOP_INDEX,
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
     POINTER_NUM_CARD_ENTITIES,
-    PRIV_DIM,
-    SUBSET_FEAT_DIM,
     BalatroEntityTokenTransformer,
-    model_kwargs_from_config,
     next_fixed_bucket,
     pad_first_dim,
 )
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
-# Flattened group offsets in the native Rust token buffer (`[hand, jokers, consumables, shop, pack]`).
+# Flattened group offsets in the native Rust token buffer
+# (`[hand, jokers, consumables, shop, pack]`).
 GROUP_FLAT_OFFSETS: tuple[int, ...] = tuple(
     sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
     for i in range(len(TOKEN_GROUPS) + 1)
@@ -63,7 +51,9 @@ GROUP_FLAT_DIM = GROUP_FLAT_OFFSETS[-1]
 
 def group_flat_offsets_for_version(version: str = "v7") -> tuple[int, ...]:
     normalized = normalize_obs_version(version)
-    return GROUP_FLAT_OFFSETS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_OFFSETS
+    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
+        return GROUP_FLAT_OFFSETS_V8
+    return GROUP_FLAT_OFFSETS
 
 
 def group_flat_dim_for_version(version: str = "v7") -> int:
@@ -447,6 +437,7 @@ def sample_pointer_policy(
     # so we transfer only active [K, 9] rows and skip torch.nonzero sync on device.
     card_gate_active = has_any_card_active
     card_active_idx_np: np.ndarray | None = None
+    card_meta_np: tuple[np.ndarray, ...] | None = None
     if card_gate_active is not False and card_active is not None:
         if act_np_cached is None and device.type != "cpu" and isinstance(card_active, np.ndarray):
             actions_cpu_cached = action_types.detach().cpu()
@@ -471,7 +462,8 @@ def sample_pointer_policy(
                     meta[c_m] = slot_np[c_m] - 27
                     meta[p_m] = (slot_np[p_m] - 39) + 4
                     row_ok = card_type_cand & (meta >= 0) & (slot_np < POINTER_ENTITY_SEQ_LEN)
-                    meta_s = np.clip(meta, 0, card_active.shape[1] - 1) if card_active.ndim == 2 else meta
+                    card_width = card_active.shape[1] if card_active.ndim == 2 else 0
+                    meta_s = np.clip(meta, 0, card_width - 1) if card_active.ndim == 2 else meta
                     if card_active.ndim == 2:
                         active_flag = card_active[np.arange(slot_np.shape[0]), meta_s] != 0
                     else:
@@ -481,6 +473,38 @@ def sample_pointer_policy(
                     )
                     if card_active_idx_np.size == 0:
                         card_gate_active = False
+                    elif card_active.ndim == 2 and card_width == POINTER_NUM_CARD_ENTITIES and all(
+                        isinstance(x, np.ndarray) and x.ndim == 2 and x.shape[1] == card_width
+                        for x in (card_min, card_max, card_allowed, card_forced)
+                    ):
+                        # Resolve per-active-row card metadata on CPU where the native card
+                        # buffers already live: replaces five GPU gathers/where ops and the
+                        # [K, 9] metadata H2D transfer with one tiny [6, K] H2D pack.
+                        rows = card_active_idx_np
+                        meta_rows = meta[rows]
+                        meta_clamped = np.clip(meta_rows, 0, card_width - 1)
+                        allowed_np = (
+                            np.asarray(card_allowed[rows, meta_clamped], dtype=np.int64)
+                            & 0xFFFF
+                        )
+                        forced_np = (
+                            np.asarray(card_forced[rows, meta_clamped], dtype=np.int64)
+                            & 0xFFFF
+                        )
+                        min_k_np = np.asarray(card_min[rows, meta_clamped], dtype=np.int64)
+                        max_k_np = np.asarray(card_max[rows, meta_clamped], dtype=np.int64)
+                        atype_np = np.asarray(act_np_cached, dtype=np.int64).reshape(-1)[rows]
+                        slot_c_np = np.clip(
+                            slot_np[rows], 0, model.token_seq_len - 1
+                        ).astype(np.int64, copy=False)
+                        card_meta_np = (
+                            allowed_np,
+                            forced_np,
+                            min_k_np,
+                            max_k_np,
+                            atype_np,
+                            slot_c_np,
+                        )
     if card_gate_active is False or card_active is None:
         card_targets = torch.zeros(bsz, dtype=torch.long, device=device)
         card_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
@@ -505,11 +529,18 @@ def sample_pointer_policy(
         can_pack_cards = all(
             isinstance(x, np.ndarray) and x.ndim == 2 for x in card_arrays
         )
+        precomputed_card_meta: tuple[torch.Tensor, ...] | None = None
         if card_active_idx_np is not None:
             active_idx_dev = torch.from_numpy(card_active_idx_np).to(
                 device=device, dtype=torch.long
             )
-            if can_pack_cards:
+            if card_meta_np is not None:
+                meta_t = torch.from_numpy(
+                    np.ascontiguousarray(np.stack(card_meta_np, axis=0))
+                ).to(device=device)
+                precomputed_card_meta = tuple(meta_t[i] for i in range(6))
+                ca_t = cmin_t = cmax_t = call_t = cfor_t = None
+            elif can_pack_cards:
                 packed_cards = np.stack(
                     [
                         np.asarray(x, dtype=np.int32)[card_active_idx_np]
@@ -573,6 +604,7 @@ def sample_pointer_policy(
             has_any_card_active=card_gate_active,
             card_active_idx=active_idx_dev,
             need_entropy=need_entropy,
+            precomputed_card_meta=precomputed_card_meta,
         )
     if card_timer_out is not None:
         if device.type == "mps":
@@ -769,7 +801,7 @@ def single_token_tensors(
 
 
 def flat_group_arrays(group_flat: np.ndarray, obs_version: str = "v7") -> list[np.ndarray]:
-    """Split a native `[B, group_flat_dim]` float32 buffer into per-group `[B, slots, dim]` arrays."""
+    """Split a native `[B, group_flat_dim]` float32 buffer into per-group `[B, slots, dim]`."""
     arr = np.asarray(group_flat, dtype=np.float32)
     version = normalize_obs_version(obs_version)
     offsets = group_flat_offsets_for_version(version)
@@ -1232,10 +1264,11 @@ def compute_gae(
             + float(gamma) * float(next_values[t])
             - float(values[t])
         )
-        if bool(dones[t]):
-            last_adv = delta
-        else:
-            last_adv = delta + float(gamma) * float(gae_lambda) * last_adv
+        last_adv = (
+            delta
+            if bool(dones[t])
+            else delta + float(gamma) * float(gae_lambda) * last_adv
+        )
         advantages[t] = last_adv
     returns = advantages + np.asarray(values, dtype=np.float32)
     return advantages, returns
@@ -1306,7 +1339,7 @@ class TeacherKlSchedule:
         }
 
     @classmethod
-    def from_state_dict(cls, state: dict[str, Any] | None) -> "TeacherKlSchedule":
+    def from_state_dict(cls, state: dict[str, Any] | None) -> TeacherKlSchedule:
         state = state or {}
         return cls(
             beta0=float(state.get("beta0", 0.05)),

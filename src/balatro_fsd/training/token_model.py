@@ -5,12 +5,6 @@ from __future__ import annotations
 import math
 import warnings
 
-warnings.filterwarnings(
-    "ignore",
-    message="Support for mismatched src_key_padding_mask and mask is deprecated",
-    category=UserWarning,
-)
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -32,6 +26,12 @@ from balatro_fsd.training.token_encoder import (
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     normalize_obs_version,
+)
+
+warnings.filterwarnings(
+    "ignore",
+    message="Support for mismatched src_key_padding_mask and mask is deprecated",
+    category=UserWarning,
 )
 
 # Training-only privileged critic width; must match `balatro_core::privileged::PRIV_DIM`.
@@ -700,7 +700,10 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.critic_hidden_dim = int(critic_hidden_dim)
         if self.use_privileged_critic:
             if self.critic_mode == "hl_gauss":
-                raise ValueError("critic_mode='hl_gauss' cannot be combined with use_privileged_critic=True")
+                raise ValueError(
+                    "critic_mode='hl_gauss' cannot be combined with "
+                    "use_privileged_critic=True"
+                )
             self.critic_mlp: PrivilegedCriticMLP | None = PrivilegedCriticMLP(
                 d_model, self.priv_dim, self.critic_hidden_dim
             )
@@ -737,7 +740,11 @@ class BalatroEntityTokenTransformer(nn.Module):
                 "pack": (39, 5),
             }
             for name, (start, slots) in expected.items():
-                if name not in offsets or offsets[name] != start or self.group_max_slots[name] != slots:
+                if (
+                    name not in offsets
+                    or offsets[name] != start
+                    or self.group_max_slots[name] != slots
+                ):
                     raise ValueError(
                         f"pointer_v1 requires canonical token group {name!r} at "
                         f"slots {start}..{start + slots - 1}"
@@ -1282,7 +1289,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             active_idx = card_active_idx.to(device=device, dtype=torch.long).reshape(-1)
             if active_idx.numel() == 0:
                 return out_logp, out_ent
-            # Slice inputs to active rows BEFORE _pointer_card_meta_only (avoids 4096-row gather/where).
+            # Slice inputs to active rows BEFORE _pointer_card_meta_only
+            # (avoids 4096-row gather/where).
             a_bsz = int(active_idx.numel())
             bucket = next_fixed_bucket(a_bsz)
             _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
@@ -1459,46 +1467,67 @@ class BalatroEntityTokenTransformer(nn.Module):
         has_any_card_active: bool | None = None,
         card_active_idx: torch.Tensor | None = None,
         need_entropy: bool = True,
+        precomputed_card_meta: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Autoregressively select hand cards (or stop) for active card-target rows only.
 
         When ``card_active_idx`` ([K]) is provided, ``card_*`` may be pre-sliced to
         shape ``[K, 9]`` (or full ``[B, 9]``) and ``torch.nonzero`` is skipped.
+        ``precomputed_card_meta`` optionally supplies the six exact per-active-row
+        integer metadata tensors computed on CPU, avoiding device metadata kernels.
         """
         device = encoded.device
         bsz = encoded.shape[0]
         out_target_bits = torch.zeros(bsz, dtype=torch.long, device=device)
         out_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
         out_ent = torch.zeros(bsz, dtype=torch.float32, device=device)
-        if has_any_card_active is False or card_active is None:
+        if has_any_card_active is False or (
+            card_active is None and precomputed_card_meta is None
+        ):
             return out_target_bits, out_logp, out_ent
-        assert card_min is not None and card_max is not None
-        assert card_allowed is not None and card_forced is not None
+        if precomputed_card_meta is None:
+            assert card_min is not None and card_max is not None
+            assert card_allowed is not None and card_forced is not None
 
         if card_active_idx is not None:
             active_idx = card_active_idx.to(device=device, dtype=torch.long).reshape(-1)
             if active_idx.numel() == 0:
                 return out_target_bits, out_logp, out_ent
             a_bsz = int(active_idx.numel())
-            presliced = int(card_active.shape[0]) == a_bsz and a_bsz != bsz
-            ca_in = card_active if presliced else card_active.index_select(0, active_idx)
-            cmin_in = card_min if presliced else card_min.index_select(0, active_idx)
-            cmax_in = card_max if presliced else card_max.index_select(0, active_idx)
-            call_in = card_allowed if presliced else card_allowed.index_select(0, active_idx)
-            cfor_in = card_forced if presliced else card_forced.index_select(0, active_idx)
-            _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
-                self._pointer_card_meta_only(
-                    device,
-                    chosen_action_type.index_select(0, active_idx),
-                    chosen_entity_slot.index_select(0, active_idx),
-                    ca_in,
-                    cmin_in,
-                    cmax_in,
-                    call_in,
-                    cfor_in,
-                )
-            )
             bucket = next_fixed_bucket(a_bsz) if device.type != "cpu" else a_bsz
+            if precomputed_card_meta is not None:
+                if len(precomputed_card_meta) != 6:
+                    raise ValueError("precomputed_card_meta must contain 6 tensors")
+                meta_tensors = tuple(
+                    t.to(device=device, dtype=torch.long).reshape(-1)
+                    for t in precomputed_card_meta
+                )
+                if any(int(t.shape[0]) != a_bsz for t in meta_tensors):
+                    raise ValueError("precomputed_card_meta length mismatch")
+                allowed, forced, min_k, max_k, atype, slot_c = meta_tensors
+            else:
+                assert card_min is not None and card_max is not None
+                assert card_allowed is not None and card_forced is not None
+                presliced = int(card_active.shape[0]) == a_bsz and a_bsz != bsz
+                ca_in = card_active if presliced else card_active.index_select(0, active_idx)
+                cmin_in = card_min if presliced else card_min.index_select(0, active_idx)
+                cmax_in = card_max if presliced else card_max.index_select(0, active_idx)
+                call_in = (
+                    card_allowed if presliced else card_allowed.index_select(0, active_idx)
+                )
+                cfor_in = card_forced if presliced else card_forced.index_select(0, active_idx)
+                _active_s, allowed, forced, min_k, max_k, atype, slot_c = (
+                    self._pointer_card_meta_only(
+                        device,
+                        chosen_action_type.index_select(0, active_idx),
+                        chosen_entity_slot.index_select(0, active_idx),
+                        ca_in,
+                        cmin_in,
+                        cmax_in,
+                        call_in,
+                        cfor_in,
+                    )
+                )
             allowed_a = pad_first_dim(allowed, bucket, 0)
             forced_a = pad_first_dim(forced, bucket, 0)
             min_k_a = pad_first_dim(min_k, bucket, 0)
@@ -1506,6 +1535,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             atype_a = pad_first_dim(atype, bucket, 0)
             slot_c_a = pad_first_dim(slot_c, bucket, 0)
         else:
+            assert card_min is not None and card_max is not None
+            assert card_allowed is not None and card_forced is not None
             active, allowed, forced, min_k, max_k, atype, slot_c = (
                 self._pointer_card_meta_only(
                     device,

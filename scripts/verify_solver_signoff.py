@@ -38,6 +38,7 @@ from balatro_fsd._native import (  # noqa: E402
     estimate_boss_impact_json,
     hybrid_obs_dim,
 )
+
 from balatro_fsd.training.encoder import (  # noqa: E402
     ENTITY_DIM,
     GLOBAL_DIM,
@@ -80,6 +81,8 @@ CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 HYBRID_OBS_DIM = hybrid_obs_dim()
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 KEY_RE = re.compile(r'"(j_|c_|v_|bl_)[^"]*"')
+JACKDAW_GIT = "https://github.com/TylerFlar/jackdaw-balatro"
+JACKDAW_REV = "8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975"
 
 
 def _production_lines(path: Path) -> list[tuple[int, str]]:
@@ -140,10 +143,13 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
                     depth = 0
                     for k in range(idx, len(prod)):
                         depth += prod[k][1].count("{") - prod[k][1].count("}")
-                        if "{" in prod[k][1] or depth > 0:
-                            if depth <= 0 and k > idx:
-                                body_end = k
-                                break
+                        if (
+                            ("{" in prod[k][1] or depth > 0)
+                            and depth <= 0
+                            and k > idx
+                        ):
+                            body_end = k
+                            break
                     if body_end is None:
                         body_end = len(prod) - 1
                     break
@@ -166,7 +172,7 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
                 if lit.startswith('"j_'):
                     failures.append(f"{name}:{lineno} forbidden j_ literal: {lit}")
         for lineno, lit in hits:
-            if lit.startswith('"c_') or lit.startswith('"v_'):
+            if lit.startswith(('"c_', '"v_')):
                 failures.append(f"{name}:{lineno} unexpected card/voucher literal: {lit}")
             if lit.startswith('"bl_') and name not in ("boss.rs", "discard.rs"):
                 failures.append(f"{name}:{lineno} unexpected boss literal: {lit}")
@@ -276,8 +282,9 @@ def stress_fuzz() -> tuple[bool, dict[str, Any]]:
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(_fuzz_one, d, s, i) for d, s, i in combos]
-        for fut in concurrent.futures.as_completed(futures):
-            results.append(fut.result())
+        results.extend(
+            fut.result() for fut in concurrent.futures.as_completed(futures)
+        )
     total_steps = sum(r["steps"] for r in results)
     panics = sum(r["panic"] for r in results)
     softlocks = sum(r.get("softlocks", 0) for r in results)
@@ -419,8 +426,8 @@ def _compile_and_run_parity_helper(td: Path) -> list[dict[str, Any]]:
         [dependencies]
         balatro-core = {{ path = "{REPO / 'crates' / 'balatro-core'}" }}
         balatro-solver = {{ path = "{REPO / 'crates' / 'balatro-solver'}" }}
-        jackdaw-core = {{ git = "https://github.com/TylerFlar/jackdaw-balatro", rev = "8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975" }}
-        jackdaw-data = {{ git = "https://github.com/TylerFlar/jackdaw-balatro", rev = "8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975" }}
+        jackdaw-core = {{ git = "{JACKDAW_GIT}", rev = "{JACKDAW_REV}" }}
+        jackdaw-data = {{ git = "{JACKDAW_GIT}", rev = "{JACKDAW_REV}" }}
         serde_json = "1.0"
         """
     )
@@ -556,20 +563,34 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                         float(snap.get("money_per_hand", 1)) / 2.0,
                         float(snap.get("money_per_discard", 0)),
                         min(1.0, max(0.0, float(snap.get("spectral_rate", 0.0)) / 2.0)),
-                        1.0 if str(snap.get("back", "")).strip().lower() in ("b_plasma", "plasma deck") else 0.0,
+                        (
+                            1.0
+                            if str(snap.get("back", "")).strip().lower()
+                            in ("b_plasma", "plasma deck")
+                            else 0.0
+                        ),
                     ]
-                    if np.max(np.abs(py_global[205:211] - np.asarray(expected_rules, dtype=np.float32))) != 0.0:
+                    expected_arr = np.asarray(expected_rules, dtype=np.float32)
+                    if np.max(np.abs(py_global[205:211] - expected_arr)) != 0.0:
                         stats[version]["rules_mismatches"] += 1
                 _ = rs_trunc
             if "v8_physics" in native_by_version and "v9_all_deck" in native_by_version:
                 g8, grp8 = native_by_version["v8_physics"]
                 g9, grp9 = native_by_version["v9_all_deck"]
-                if g8.shape == (190,) and g9.shape == (211,):
-                    if float(np.max(np.abs(g8 - g9[:190]))) != 0.0:
-                        stats["v9_all_deck"]["prefix_mismatches"] += 1
-                if grp8.shape == (825,) and grp9.shape == (825,):
-                    if not np.array_equal(grp8.view(np.uint32), grp9.view(np.uint32)):
-                        stats["v9_all_deck"]["group_mismatches"] += 1
+                if (
+                    g8.shape == (190,)
+                    and g9.shape == (211,)
+                    and float(np.max(np.abs(g8 - g9[:190]))) != 0.0
+                ):
+                    stats["v9_all_deck"]["prefix_mismatches"] += 1
+                if (
+                    grp8.shape == (825,)
+                    and grp9.shape == (825,)
+                    and not np.array_equal(
+                        grp8.view(np.uint32), grp9.view(np.uint32)
+                    )
+                ):
+                    stats["v9_all_deck"]["group_mismatches"] += 1
     deck_counts_ok = (
         set(per_deck) == set(DECKS) and all(per_deck[d] == 5 for d in DECKS)
     )
@@ -626,7 +647,10 @@ def main() -> int:
     for e in fz["errors"]:
         print(f"  FAIL {e}")
 
-    print("=== 15 decks x 5 real snapshots Rust-native vs Python token parity (v8_physics & v9_all_deck) ===")
+    print(
+        "=== 15 decks x 5 real snapshots Rust-native vs Python token parity "
+        "(v8_physics & v9_all_deck) ==="
+    )
     ok_parity, pa = parity_sample()
     all_ok = all_ok and ok_parity
     print(

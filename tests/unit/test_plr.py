@@ -7,17 +7,17 @@ import math
 import random
 import unittest
 
+from balatro_fsd.training.plr import (
+    DEFAULT_SEED_PREFIX,
+    V25B_SEED_PREFIX,
+    PLRBatchManager,
+    PrioritizedLevelReplayBuffer,
+    validate_training_seed,
+)
+
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 if HAS_NUMPY:
     import numpy as np
-
-from balatro_fsd.training.plr import (
-    DEFAULT_SEED_PREFIX,
-    PLRBatchManager,
-    PrioritizedLevelReplayBuffer,
-    V25B_SEED_PREFIX,
-    validate_training_seed,
-)
 
 
 class _FakeEnv:
@@ -306,7 +306,6 @@ class PLRBatchManagerTest(unittest.TestCase):
         self.assertEqual(
             restored.buffer.entries[0].as_dict(), mgr.buffer.entries[0].as_dict()
         )
-        env2 = _FakeEnv()
         new_tasks = restored.initialize_envs(1)
         self.assertEqual(
             new_tasks[0][0], f"{prefix}{mgr.next_seed_counter}"

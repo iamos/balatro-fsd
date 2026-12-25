@@ -7,6 +7,7 @@ starved by Rust rollout workers or PyTorch intra-op threads. Values adapt to the
 
 from __future__ import annotations
 
+import contextlib
 import os
 from typing import Any
 
@@ -37,7 +38,11 @@ def resolve_thread_budget(
     # Multi-worker PBT runs Rust rollout, CPU actor inference, and MPS updates concurrently;
     # keeping PyTorch intra-op at 2 avoids spinning cores away from Rust rollout threads.
     default_torch = 8 if workers == 1 else 2
-    t_threads = int(torch_threads) if int(torch_threads) > 0 else max(1, min(per_worker, default_torch))
+    t_threads = (
+        int(torch_threads)
+        if int(torch_threads) > 0
+        else max(1, min(per_worker, default_torch))
+    )
     return {
         "total_cores": total,
         "reserved_cores": reserve,
@@ -63,11 +68,9 @@ def apply_thread_budget(budget: dict[str, Any], torch_module: Any | None = None)
     torch_module.set_num_threads(int(budget["torch_threads"]))
     interop_setter = getattr(torch_module, "set_num_interop_threads", None)
     if callable(interop_setter):
-        try:
+        # Interop pool may already be initialized (e.g. when resuming in-process).
+        with contextlib.suppress(RuntimeError):
             interop_setter(1)
-        except RuntimeError:
-            # Interop pool may already be initialized (e.g. when resuming in-process).
-            pass
     return {
         "rayon_num_threads": int(os.environ["RAYON_NUM_THREADS"]),
         "torch_num_threads": int(torch_module.get_num_threads()),
