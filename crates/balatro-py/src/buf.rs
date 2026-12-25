@@ -172,25 +172,23 @@ pub(super) fn build_infos<'py>(
 
 pub(super) fn build_infos_zero_copy<'py>(
     py: Python<'py>,
-    outcomes: Vec<StepOutcome>,
+    outcomes: &[StepOutcome],
     rewards_out: &mut [f32],
     dones_out: &mut [u8],
     full_infos: bool,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
-    let mut infos = Vec::with_capacity(outcomes.len());
-    let shared_empty = if full_infos {
-        None
-    } else {
-        Some(PyDict::new(py))
-    };
+    let mut infos = Vec::with_capacity(if full_infos { outcomes.len() } else { 0 });
 
-    for (i, out) in outcomes.into_iter().enumerate() {
+    for (i, out) in outcomes.iter().enumerate() {
         rewards_out[i] = out.reward;
         let ended = out.done || out.truncated;
         dones_out[i] = u8::from(ended);
 
         if full_infos || ended || out.refused {
             let info = PyDict::new(py);
+            if !full_infos {
+                info.set_item("_env_index", i)?;
+            }
             info.set_item("ante", out.ante)?;
             info.set_item("dollars", out.dollars)?;
             info.set_item("blinds_beaten", out.blinds_beaten)?;
@@ -212,8 +210,6 @@ pub(super) fn build_infos_zero_copy<'py>(
                 }
             }
             infos.push(info);
-        } else if let Some(ref empty) = shared_empty {
-            infos.push(empty.clone());
         }
     }
 

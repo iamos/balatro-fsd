@@ -171,6 +171,7 @@ pub struct HybridVecEnvCore {
     pub(super) back: CenterId,
     pub(super) disc_buf: Vec<DiscardSubset>,
     pub(super) disc_scratch: crate::discard_subsets::DiscardScratch,
+    outcomes_buf: Vec<StepOutcome>,
 }
 
 impl HybridVecEnvCore {
@@ -257,7 +258,7 @@ impl HybridVecEnvCore {
         let arena_cells: Box<[UnsafeCell<HybridEnvCore>]> =
             all_envs.into_iter().map(UnsafeCell::new).collect();
         let n_bg = n_threads.saturating_sub(1);
-        let steal_chunk = if n_envs >= 32 { 2 } else { 1 };
+        let steal_chunk = 1;
         let shared = Arc::new(PoolShared {
             arena: EnvArena(arena_cells),
             n_envs,
@@ -305,6 +306,7 @@ impl HybridVecEnvCore {
             back,
             disc_buf: Vec::new(),
             disc_scratch: crate::discard_subsets::DiscardScratch::default(),
+            outcomes_buf: vec![StepOutcome::default(); n_envs],
         })
     }
 
@@ -344,6 +346,50 @@ impl HybridVecEnvCore {
                 &mut self.disc_buf,
                 &mut self.disc_scratch,
             )
+        }
+    }
+
+    pub fn outcomes(&self) -> &[StepOutcome] {
+        &self.outcomes_buf
+    }
+
+    fn reset_outcomes_buf(&mut self) {
+        if self.outcomes_buf.len() != self.n_envs {
+            self.outcomes_buf.clear();
+            self.outcomes_buf
+                .resize_with(self.n_envs, StepOutcome::default);
+        } else {
+            for out in &mut self.outcomes_buf {
+                *out = StepOutcome::default();
+            }
+        }
+    }
+
+    fn aggregate_outcomes_buf(&mut self) {
+        let Self {
+            outcomes_buf,
+            token_truncation_total,
+            steering,
+            card_mask_attempts,
+            card_mask_fallbacks,
+            ..
+        } = self;
+        for out in outcomes_buf.iter() {
+            for (total, &count) in token_truncation_total
+                .iter_mut()
+                .zip(out.token_truncation.iter())
+            {
+                *total += u64::from(count);
+            }
+            if let Some(ep) = out.steering.as_ref() {
+                steering.observe(ep);
+            }
+            if out.card_mask_attempt {
+                *card_mask_attempts += 1;
+            }
+            if out.card_mask_fallback {
+                *card_mask_fallbacks += 1;
+            }
         }
     }
 
@@ -591,6 +637,31 @@ impl HybridVecEnvCore {
         tokens: TokenBatchOut<'_>,
         privileged: PrivilegedBatchOut<'_>,
     ) -> Result<Vec<StepOutcome>, String> {
+        self.step_batch_pointer_into_reuse(
+            action_types,
+            entity_slots,
+            card_masks,
+            target_masks,
+            obs_out,
+            mask_out,
+            tokens,
+            privileged,
+        )?;
+        Ok(std::mem::take(&mut self.outcomes_buf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_pointer_into_reuse(
+        &mut self,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        obs_out: &mut [f32],
+        mask_out: &mut [u8],
+        tokens: TokenBatchOut<'_>,
+        privileged: PrivilegedBatchOut<'_>,
+    ) -> Result<(), String> {
         let n = self.n_envs;
         if action_types.len() != n
             || entity_slots.len() != n
@@ -614,7 +685,8 @@ impl HybridVecEnvCore {
         privileged.validate(n)?;
         let token_ptrs = TokenPtrs::from_out(Some(&tokens), self.token_version);
         let priv_ptrs = PrivilegedPtrs::from_out(Some(&privileged));
-        let mut outcomes: Vec<StepOutcome> = (0..n).map(|_| StepOutcome::default()).collect();
+        self.reset_outcomes_buf();
+        let outcomes_ptr = self.outcomes_buf.as_mut_ptr() as usize;
         self.epoch += 1;
         let cmd = WorkerCommand::StepPointer {
             epoch: self.epoch,
@@ -624,13 +696,13 @@ impl HybridVecEnvCore {
             target_masks_ptr: target_masks.as_ptr() as usize,
             obs_ptr: obs_out.as_mut_ptr() as usize,
             mask_ptr: mask_out.as_mut_ptr() as usize,
-            outcomes_ptr: outcomes.as_mut_ptr() as usize,
+            outcomes_ptr,
             token: token_ptrs,
             privileged: priv_ptrs,
         };
         self.dispatch(cmd)?;
-        self.aggregate_outcomes(&outcomes);
-        Ok(outcomes)
+        self.aggregate_outcomes_buf();
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,6 +730,57 @@ impl HybridVecEnvCore {
         card_allowed_out: &mut [u32],
         card_forced_out: &mut [u32],
     ) -> Result<Vec<StepOutcome>, String> {
+        self.step_batch_pointer_full_into_reuse(
+            action_types,
+            entity_slots,
+            card_masks,
+            target_masks,
+            obs_out,
+            mask_out,
+            tokens,
+            privileged,
+            play_masks,
+            play_feats,
+            play_count,
+            disc_masks,
+            disc_feats,
+            disc_count,
+            action_type_mask_out,
+            entity_mask_out,
+            card_active_out,
+            card_min_out,
+            card_max_out,
+            card_allowed_out,
+            card_forced_out,
+        )?;
+        Ok(std::mem::take(&mut self.outcomes_buf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_pointer_full_into_reuse(
+        &mut self,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        obs_out: Option<&mut [f32]>,
+        mask_out: Option<&mut [u8]>,
+        tokens: TokenBatchOut<'_>,
+        privileged: PrivilegedBatchOut<'_>,
+        play_masks: &mut [u16],
+        play_feats: &mut [f32],
+        play_count: &mut [i32],
+        disc_masks: &mut [u16],
+        disc_feats: &mut [f32],
+        disc_count: &mut [i32],
+        action_type_mask_out: &mut [u32],
+        entity_mask_out: &mut [u64],
+        card_active_out: &mut [u8],
+        card_min_out: &mut [u8],
+        card_max_out: &mut [u8],
+        card_allowed_out: &mut [u32],
+        card_forced_out: &mut [u32],
+    ) -> Result<(), String> {
         let n = self.n_envs;
         if action_types.len() != n
             || entity_slots.len() != n
@@ -712,7 +835,8 @@ impl HybridVecEnvCore {
         let priv_ptrs = PrivilegedPtrs::from_out(Some(&privileged));
         let obs_ptr = obs_out.map_or(0, |s| s.as_mut_ptr() as usize);
         let mask_ptr = mask_out.map_or(0, |s| s.as_mut_ptr() as usize);
-        let mut outcomes: Vec<StepOutcome> = (0..n).map(|_| StepOutcome::default()).collect();
+        self.reset_outcomes_buf();
+        let outcomes_ptr = self.outcomes_buf.as_mut_ptr() as usize;
         self.epoch += 1;
         let cmd = WorkerCommand::StepPointerFull {
             epoch: self.epoch,
@@ -722,7 +846,7 @@ impl HybridVecEnvCore {
             target_masks_ptr: target_masks.as_ptr() as usize,
             obs_ptr,
             mask_ptr,
-            outcomes_ptr: outcomes.as_mut_ptr() as usize,
+            outcomes_ptr,
             token: token_ptrs,
             privileged: priv_ptrs,
             play_masks_ptr: play_masks.as_mut_ptr() as usize,
@@ -740,8 +864,8 @@ impl HybridVecEnvCore {
             card_forced_ptr: card_forced_out.as_mut_ptr() as usize,
         };
         self.dispatch(cmd)?;
-        self.aggregate_outcomes(&outcomes);
-        Ok(outcomes)
+        self.aggregate_outcomes_buf();
+        Ok(())
     }
 
     pub fn reset_all_into(

@@ -284,28 +284,27 @@ impl NativeHybridVecEnv {
         let pad_slice = writable(&mut pad_mask, n * TOKEN_SEQ_LEN, "pad_mask")?;
         let priv_slice = writable(&mut privileged, n * PRIV_DIM, "privileged")?;
         let inner = &mut self.inner;
-        let outcomes = py
-            .detach(|| {
-                inner.step_batch_pointer_into(
-                    &at_vec,
-                    &es_vec,
-                    &cm_vec,
-                    &tm_vec,
-                    obs_slice,
-                    mask_slice,
-                    TokenBatchOut {
-                        global: global_slice,
-                        group_feats: group_slice,
-                        cat_ids: cat_slice,
-                        pad_mask: pad_slice,
-                    },
-                    PrivilegedBatchOut {
-                        privileged: priv_slice,
-                    },
-                )
-            })
-            .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        py.detach(|| {
+            inner.step_batch_pointer_into_reuse(
+                &at_vec,
+                &es_vec,
+                &cm_vec,
+                &tm_vec,
+                obs_slice,
+                mask_slice,
+                TokenBatchOut {
+                    global: global_slice,
+                    group_feats: group_slice,
+                    cat_ids: cat_slice,
+                    pad_mask: pad_slice,
+                },
+                PrivilegedBatchOut {
+                    privileged: priv_slice,
+                },
+            )
+        })
+        .map_err(value_error)?;
+        build_infos_zero_copy(py, inner.outcomes(), rewards_slice, dones_slice, full_infos)
     }
 
     #[pyo3(signature = (
@@ -409,41 +408,40 @@ impl NativeHybridVecEnv {
         let card_allowed_slice = writable(&mut card_allowed, n * c, "card_allowed")?;
         let card_forced_slice = writable(&mut card_forced, n * c, "card_forced")?;
         let inner = &mut self.inner;
-        let outcomes = py
-            .detach(|| {
-                inner.step_batch_pointer_full_into(
-                    at_slice,
-                    es_slice,
-                    cm_slice,
-                    tm_slice,
-                    None,
-                    None,
-                    TokenBatchOut {
-                        global: global_slice,
-                        group_feats: group_slice,
-                        cat_ids: cat_slice,
-                        pad_mask: pad_slice,
-                    },
-                    PrivilegedBatchOut {
-                        privileged: priv_slice,
-                    },
-                    play_m_slice,
-                    play_f_slice,
-                    play_c_slice,
-                    disc_m_slice,
-                    disc_f_slice,
-                    disc_c_slice,
-                    at_mask_slice,
-                    ent_mask_slice,
-                    card_active_slice,
-                    card_min_slice,
-                    card_max_slice,
-                    card_allowed_slice,
-                    card_forced_slice,
-                )
-            })
-            .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        py.detach(|| {
+            inner.step_batch_pointer_full_into_reuse(
+                at_slice,
+                es_slice,
+                cm_slice,
+                tm_slice,
+                None,
+                None,
+                TokenBatchOut {
+                    global: global_slice,
+                    group_feats: group_slice,
+                    cat_ids: cat_slice,
+                    pad_mask: pad_slice,
+                },
+                PrivilegedBatchOut {
+                    privileged: priv_slice,
+                },
+                play_m_slice,
+                play_f_slice,
+                play_c_slice,
+                disc_m_slice,
+                disc_f_slice,
+                disc_c_slice,
+                at_mask_slice,
+                ent_mask_slice,
+                card_active_slice,
+                card_min_slice,
+                card_max_slice,
+                card_allowed_slice,
+                card_forced_slice,
+            )
+        })
+        .map_err(value_error)?;
+        build_infos_zero_copy(py, inner.outcomes(), rewards_slice, dones_slice, full_infos)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -577,7 +575,7 @@ impl NativeHybridVecEnv {
         let outcomes = py
             .detach(|| inner.step_batch_into(&act_usize, obs_slice, mask_slice))
             .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -738,7 +736,7 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
     }
 
     #[pyo3(signature = (
@@ -806,7 +804,7 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
     }
 
     #[pyo3(signature = (
@@ -881,7 +879,7 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
     }
 
     #[pyo3(signature = (
@@ -1008,7 +1006,7 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
     }
 
     pub(super) fn token_truncation_totals(&self) -> [u64; TOKEN_GROUPS] {

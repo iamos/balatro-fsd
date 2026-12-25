@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use balatro_core::StateSnapshot;
 use balatro_core::encoder::PhysicsHint;
+use jackdaw_core::card::Card;
 use jackdaw_core::game::Game;
 use serde::{Deserialize, Serialize};
 
@@ -259,6 +260,9 @@ pub struct PhysicsProbeCache {
     pub(crate) aux_key: Option<u64>,
     pub(crate) plans: Arc<Vec<ProbePlanHand>>,
     pub(crate) hands: Arc<Vec<ProbeHand>>,
+    pub(crate) sorted_deck_key: Option<(u64, u64, usize)>,
+    pub(crate) full_deck_hash: Option<u64>,
+    pub(crate) sorted_deck: Option<Arc<Vec<Card>>>,
     pub(crate) work: Option<Game>,
     pub(crate) play_buf: Vec<usize>,
 }

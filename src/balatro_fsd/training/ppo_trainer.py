@@ -1171,6 +1171,7 @@ def eval_pre_and_staleness(
                                 hand_out=out["hand_out"],
                                 hand_pad_mask=out["hand_pad_mask"],
                                 actions=actions,
+                                need_entropy=False,
                                 **sub_act,
                             )
                 else:
@@ -1190,6 +1191,7 @@ def eval_pre_and_staleness(
                             hand_out=out["hand_out"],
                             hand_pad_mask=out["hand_pad_mask"],
                             actions=actions,
+                            need_entropy=False,
                             **sub_act,
                         )
                 student_logits = out["policy_logits"]

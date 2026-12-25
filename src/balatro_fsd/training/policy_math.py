@@ -253,7 +253,7 @@ def sample_pointer_policy(
     out: dict[str, Any],
     *,
     action_type_mask: torch.Tensor,
-    entity_mask: torch.Tensor,
+    entity_mask: torch.Tensor | None,
     pad_mask: torch.Tensor,
     card_active: torch.Tensor | np.ndarray | None,
     card_min: torch.Tensor | np.ndarray | None,
@@ -268,6 +268,7 @@ def sample_pointer_policy(
     has_any_card_active: bool | None = None,
     precomputed_action_types: torch.Tensor | None = None,
     precomputed_type_logp: torch.Tensor | None = None,
+    entity_mask_packed: np.ndarray | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample (or argmax) action type, entity slot, and card-target mask.
 
@@ -309,15 +310,37 @@ def sample_pointer_policy(
 
     bsz = type_logits.shape[0]
     row_idx = torch.arange(bsz, device=device)
-    em = entity_mask.to(device=device, dtype=torch.bool)
     actions_cpu_cached: torch.Tensor | None = None
     act_np_cached: np.ndarray | None = None
+    if entity_mask is not None:
+        em = entity_mask.to(device=device, dtype=torch.bool)
+    else:
+        if "pointer_entity_logits" in out:
+            raise ValueError("dense pointer entity sampling requires entity_mask [B,17,49]")
+        if entity_mask_packed is None:
+            raise ValueError("sparse pointer sampling requires entity_mask_packed or entity_mask")
+        if device.type != "cpu":
+            actions_cpu_cached = action_types.detach().cpu()
+            act_np_cached = actions_cpu_cached.numpy()
+        else:
+            act_np_cached = action_types.detach().cpu().numpy()
+        at_np = np.asarray(act_np_cached, dtype=np.int64).reshape(-1)
+        packed = np.asarray(entity_mask_packed)
+        at_clip = np.clip(at_np, 0, packed.shape[1] - 1)
+        sel_u64 = packed[np.arange(bsz), at_clip]
+        shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+        sel_bool = (
+            (sel_u64[:, None] >> shifts[None, :]) & np.uint64(1)
+        ).astype(bool)
+        em = torch.from_numpy(np.ascontiguousarray(sel_bool)).to(device=device)
 
     if "pointer_entity_logits" in out:
         use_entity = torch.zeros(bsz, dtype=torch.bool, device=device)
         for t in POINTER_ENTITY_ACTION_TYPES:
             use_entity = use_entity | (action_types == t)
         ent_logits_all = out["pointer_entity_logits"].float()[row_idx, action_types]
+        if em.ndim != 3:
+            raise ValueError("dense pointer entity sampling requires entity_mask [B,17,49]")
         ent_mask_sel = em[row_idx, action_types]
         ent_logp_dist, ent_probs = masked_distribution(
             ent_logits_all, ent_mask_sel, need_probs=need_entropy
@@ -346,8 +369,9 @@ def sample_pointer_policy(
         if device.type != "cpu":
             # Avoid dynamic-shape torch.nonzero sync and dead 17-op GPU use_entity loop
             # by doing a single action_types D2H transfer and computing active rows in NumPy.
-            actions_cpu_cached = action_types.detach().cpu()
-            act_np_cached = actions_cpu_cached.numpy()
+            if act_np_cached is None:
+                actions_cpu_cached = action_types.detach().cpu()
+                act_np_cached = actions_cpu_cached.numpy()
             use_ent_np = np.isin(act_np_cached, POINTER_ENTITY_ACTION_TYPES)
             act_rows_np = np.nonzero(use_ent_np)[0]
             act_rows = (
@@ -383,11 +407,14 @@ def sample_pointer_policy(
                 torch.bmm(k_a, q_a.unsqueeze(-1)).squeeze(-1)[:k_ent].float()
                 * (model.d_model ** -0.5)
             )
-            em_a = em.index_select(0, act_rows)[
-                torch.arange(k_ent, device=device),
-                at_a,
-                :POINTER_ENTITY_SEQ_LEN,
-            ]
+            if em.ndim == 2:
+                em_a = em.index_select(0, act_rows)[:, :POINTER_ENTITY_SEQ_LEN]
+            else:
+                em_a = em.index_select(0, act_rows)[
+                    torch.arange(k_ent, device=device),
+                    at_a,
+                    :POINTER_ENTITY_SEQ_LEN,
+                ]
             ent_lp_a, ent_probs_a = masked_distribution(
                 sel_a, em_a, need_probs=need_entropy
             )
@@ -472,22 +499,60 @@ def sample_pointer_policy(
                 return torch.from_numpy(arr).to(device=device)
             return x.to(device=device)
 
+        card_arrays = (card_active, card_min, card_max, card_allowed, card_forced)
+        can_pack_cards = all(
+            isinstance(x, np.ndarray) and x.ndim == 2 for x in card_arrays
+        )
         if card_active_idx_np is not None:
             active_idx_dev = torch.from_numpy(card_active_idx_np).to(
                 device=device, dtype=torch.long
             )
-            ca_t = _card_to_dev(card_active, rows=card_active_idx_np)
-            cmin_t = _card_to_dev(card_min, rows=card_active_idx_np)
-            cmax_t = _card_to_dev(card_max, rows=card_active_idx_np)
-            call_t = _card_to_dev(card_allowed, rows=card_active_idx_np)
-            cfor_t = _card_to_dev(card_forced, rows=card_active_idx_np)
+            if can_pack_cards:
+                packed_cards = np.stack(
+                    [
+                        np.asarray(x, dtype=np.int32)[card_active_idx_np]
+                        for x in card_arrays
+                    ],
+                    axis=0,
+                )
+                packed_t = torch.from_numpy(
+                    np.ascontiguousarray(packed_cards)
+                ).to(device=device)
+                ca_t, cmin_t, cmax_t, call_t, cfor_t = (
+                    packed_t[0],
+                    packed_t[1],
+                    packed_t[2],
+                    packed_t[3],
+                    packed_t[4],
+                )
+            else:
+                ca_t = _card_to_dev(card_active, rows=card_active_idx_np)
+                cmin_t = _card_to_dev(card_min, rows=card_active_idx_np)
+                cmax_t = _card_to_dev(card_max, rows=card_active_idx_np)
+                call_t = _card_to_dev(card_allowed, rows=card_active_idx_np)
+                cfor_t = _card_to_dev(card_forced, rows=card_active_idx_np)
         else:
             active_idx_dev = None
-            ca_t = _card_to_dev(card_active)
-            cmin_t = _card_to_dev(card_min)
-            cmax_t = _card_to_dev(card_max)
-            call_t = _card_to_dev(card_allowed)
-            cfor_t = _card_to_dev(card_forced)
+            if can_pack_cards:
+                packed_cards = np.stack(
+                    [np.asarray(x, dtype=np.int32) for x in card_arrays], axis=0
+                )
+                packed_t = torch.from_numpy(
+                    np.ascontiguousarray(packed_cards)
+                ).to(device=device)
+                ca_t, cmin_t, cmax_t, call_t, cfor_t = (
+                    packed_t[0],
+                    packed_t[1],
+                    packed_t[2],
+                    packed_t[3],
+                    packed_t[4],
+                )
+            else:
+                ca_t = _card_to_dev(card_active)
+                cmin_t = _card_to_dev(card_min)
+                cmax_t = _card_to_dev(card_max)
+                call_t = _card_to_dev(card_allowed)
+                cfor_t = _card_to_dev(card_forced)
 
         card_targets, card_logp, card_entropy = model.sample_pointer_card_targets(
             out["pointer_encoded"],
@@ -505,6 +570,7 @@ def sample_pointer_policy(
             device_generator=device_generator,
             has_any_card_active=card_gate_active,
             card_active_idx=active_idx_dev,
+            need_entropy=need_entropy,
         )
     if card_timer_out is not None:
         if device.type == "mps":
@@ -1525,6 +1591,7 @@ def _sparse_subset_log_prob_and_entropy(
     disc_phys_in_act: torch.Tensor | None = None,
     kl_temperature: float = 1.0,
     return_kl: bool = False,
+    need_entropy: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute subset log-prob per row and mean active subset entropy on active rows only.
 
@@ -1608,15 +1675,16 @@ def _sparse_subset_log_prob_and_entropy(
         m = logits_r.shape[1]
         valid = torch.arange(m, device=device).unsqueeze(0) < counts_a.unsqueeze(1)
         log_probs = F.log_softmax(logits_r.masked_fill(~valid, -1.0e9), dim=-1)
-        probs = log_probs.exp()
         idx_clamped = chosen_a.clamp(min=0, max=max(0, m - 1))
         ok = valid.gather(1, idx_clamped.unsqueeze(1)).squeeze(1)
         lp = log_probs.gather(1, idx_clamped.unsqueeze(1)).squeeze(1)
         lp = torch.where(ok, lp, torch.zeros_like(lp))
-        ent = -(probs * log_probs).sum(dim=-1)
-        ent = torch.where(valid.any(dim=1), ent, torch.zeros_like(ent))
         subset_lp.index_copy_(0, rows, lp.to(dtype=subset_lp.dtype))
-        row_ent.index_copy_(0, rows, ent.to(dtype=row_ent.dtype))
+        if need_entropy:
+            probs = log_probs.exp()
+            ent = -(probs * log_probs).sum(dim=-1)
+            ent = torch.where(valid.any(dim=1), ent, torch.zeros_like(ent))
+            row_ent.index_copy_(0, rows, ent.to(dtype=row_ent.dtype))
         if return_kl and teacher_lp_a is not None:
             kl_r = masked_row_teacher_kl(
                 logits_r,

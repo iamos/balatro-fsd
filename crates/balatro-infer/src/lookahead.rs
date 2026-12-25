@@ -1046,6 +1046,7 @@ fn evaluate_shop_candidate(
     scratch: &mut SolverScratch,
     game_work: &mut Option<Game>,
     seed_buf: &mut String,
+    physics_cache: &mut PhysicsProbeCache,
 ) -> (u8, Option<EntityTokens>) {
     let Some(action1) = resolve_shop_action(job.a1, row.base.gs.phase, row.snap, row.mask) else {
         return (SHOP_LA_FLAG_INVALID, None);
@@ -1086,8 +1087,8 @@ fn evaluate_shop_candidate(
     }
 
     let snap = extract_snapshot(game);
-    let mut cache = row.physics_cache.clone();
-    let physics = compute_physics_hint_cached(game, &mut cache);
+    physics_cache.reset_from_base(row.physics_cache);
+    let physics = compute_physics_hint_cached(game, physics_cache);
     let boss_impact = estimate_boss_impact(&snap);
     let combat_hint = if game.gs.phase == Phase::SelectingHand {
         let mask = extract_action_mask(game);
@@ -1256,6 +1257,7 @@ pub(crate) fn write_shop_lookahead_into(
             let mut scratch = SolverScratch::default();
             let mut game_work: Option<Game> = None;
             let mut seed_buf = String::new();
+            let mut physics_cache = PhysicsProbeCache::default();
             for job in jobs_ref {
                 if lookahead_deadline_hit(&aborted, deadline) {
                     flags[job.flat_cand].store(SHOP_LA_FLAG_ABORTED, Ordering::Relaxed);
@@ -1276,6 +1278,7 @@ pub(crate) fn write_shop_lookahead_into(
                     &mut scratch,
                     &mut game_work,
                     &mut seed_buf,
+                    &mut physics_cache,
                 );
                 if flag & SHOP_LA_FLAG_VALID == 0 {
                     flags[job.flat_cand].store(flag, Ordering::Relaxed);
@@ -1314,6 +1317,7 @@ pub(crate) fn write_shop_lookahead_into(
                         let mut scratch = SolverScratch::default();
                         let mut game_work: Option<Game> = None;
                         let mut seed_buf = String::new();
+                        let mut physics_cache = PhysicsProbeCache::default();
                         loop {
                             let job_idx = next_job_ref.fetch_add(1, Ordering::Relaxed);
                             if job_idx >= jobs_ref.len() {
@@ -1342,6 +1346,7 @@ pub(crate) fn write_shop_lookahead_into(
                                 &mut scratch,
                                 &mut game_work,
                                 &mut seed_buf,
+                                &mut physics_cache,
                             );
                             if flag & SHOP_LA_FLAG_VALID == 0 {
                                 flags_ref[job.flat_cand].store(flag, Ordering::Relaxed);
