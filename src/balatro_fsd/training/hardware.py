@@ -10,7 +10,7 @@ from typing import Any
 
 import torch
 
-from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS
+from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS, PHYSICS_SUMMARY_DIM
 
 
 def _read_sysctl_int(key: str) -> int | None:
@@ -236,7 +236,13 @@ def _probe_cuda_microbatch(
             if getattr(model, "use_privileged_critic", False)
             else None
         )
-        out = model(g, groups, cats, pad, privileged=priv)
+        fwd_kwargs: dict[str, Any] = {"privileged": priv}
+        if getattr(model, "use_physics_skip", False):
+            skip_dim = int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
+            fwd_kwargs["physics_summary"] = torch.zeros(
+                (batch_size, skip_dim), dtype=torch.float32, device=device
+            )
+        out = model(g, groups, cats, pad, **fwd_kwargs)
         loss = out["policy_logits"].float().pow(2).mean() + out["value"].float().pow(
             2
         ).mean()

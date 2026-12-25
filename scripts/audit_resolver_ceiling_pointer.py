@@ -36,16 +36,16 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_DIR))
 import audit_gold_losses as agl  # noqa: E402
-
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
+
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM  # noqa: E402
 from balatro_fsd.training.token_encoder import (  # noqa: E402
     ENTITY_SLOTS,
-    GLOBAL_TOKEN_DIM_V8,
     GROUP_DIMS_V8,
     GROUP_FLAT_DIM_V8,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
     POKER_HAND_NAMES,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
@@ -60,7 +60,6 @@ from balatro_fsd.training.token_model import (  # noqa: E402
     SUBSET_MAX,
 )
 from balatro_fsd.training.token_online import (  # noqa: E402
-    POINTER_ENTITY_ACTION_TYPES,
     ensure_obs_version_match,
     ensure_policy_head_mode_match,
     load_token_checkpoint,
@@ -73,7 +72,6 @@ NUM_MACRO_ACTIONS = 36
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 DEFAULT_CHECKPOINT = agl.DEFAULT_CHECKPOINT
 DEFAULT_OUT = "artifacts/resolver_ceiling_audit_pointer.json"
-GLOBAL_TOKEN_DIM = GLOBAL_TOKEN_DIM_V8
 GROUP_FLAT_DIM = GROUP_FLAT_DIM_V8
 GROUP_FLAT_OFFSETS_V8 = tuple(
     sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS_V8[n] for n in TOKEN_GROUPS[:i])
@@ -438,6 +436,9 @@ class EpisodeAudit:
         self.grp = np.empty((max_slots, GROUP_FLAT_DIM), dtype=np.float32)
         self.cat = np.empty((max_slots, CAT_STRIDE), dtype=np.int64)
         self.pad = np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8)
+        self.physics_summary = np.empty(
+            (max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32
+        )
         self.play_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
         self.play_feats = np.empty(
             (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
@@ -1313,6 +1314,9 @@ class AuditCollector:
                     "token_groups": cfg.get("token_groups"),
                     "policy_head_mode": cfg.get("policy_head_mode"),
                     "obs_version": cfg.get("obs_version"),
+                    "use_split_phase_heads": cfg.get("use_split_phase_heads"),
+                    "readout_fuse_mode": cfg.get("readout_fuse_mode"),
+                    "use_physics_skip": cfg.get("use_physics_skip", False),
                 },
                 "observation_contract": "public entity-token observations only via NativeEvalArena",
                 "optimize_order": bool(getattr(args, "optimize_order", False)),
@@ -1378,6 +1382,7 @@ def _choose_batch(
     np.ndarray,
     dict[str, np.ndarray],
     dict[str, np.ndarray],
+    np.ndarray,
 ]:
     eps: list[EpisodeAudit] = []
     g_rows: list[np.ndarray] = []
@@ -1385,6 +1390,7 @@ def _choose_batch(
     cat_rows: list[np.ndarray] = []
     pad_rows: list[np.ndarray] = []
     mask_rows: list[np.ndarray] = []
+    ps_rows: list[np.ndarray] = []
     pm_rows: list[np.ndarray] = []
     pf_rows: list[np.ndarray] = []
     pc_rows: list[np.ndarray] = []
@@ -1405,6 +1411,11 @@ def _choose_batch(
         kt = int(ep.arena.write_token_batch_into(ep.g, ep.grp, ep.cat, ep.pad))
         if kt != k or k != 1:
             raise RuntimeError(f"token batch mismatch k={k} kt={kt} for {ep.seed}")
+        kps = int(ep.arena.write_physics_summary_into(ep.physics_summary))
+        if kps != k:
+            raise RuntimeError(
+                f"physics_summary batch mismatch kps={kps} k={k} for {ep.seed}"
+            )
         ks = int(
             ep.arena.write_combat_subsets_into(
                 ep.play_masks,
@@ -1436,6 +1447,7 @@ def _choose_batch(
         cat_rows.append(ep.cat[:1])
         pad_rows.append(ep.pad[:1])
         mask_rows.append(ep.masks[:1])
+        ps_rows.append(ep.physics_summary[:1])
         pm_rows.append(ep.play_masks[:1])
         pf_rows.append(ep.play_feats[:1])
         pc_rows.append(ep.play_counts[:1])
@@ -1475,6 +1487,7 @@ def _choose_batch(
         np.concatenate(mask_rows, axis=0),
         subset,
         pointer,
+        np.concatenate(ps_rows, axis=0),
     )
 
 
@@ -1492,9 +1505,9 @@ def main() -> None:
     parser.add_argument("--torch-threads", type=int, default=2)
     parser.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck"],
-        default="v8_physics",
-        help="Expected checkpoint observation layout version (default v8_physics).",
+        choices=["auto", "v7", "v8_physics", "v9_all_deck"],
+        default="auto",
+        help="Checkpoint observation layout (default auto: detect from checkpoint).",
     )
     parser.add_argument(
         "--deck",
@@ -1530,12 +1543,22 @@ def main() -> None:
         policy_head_mode="pointer_v1",
         enable_subset_scorer=True,
     )
-    requested_version = ensure_obs_version_match(
-        cfg, args.obs_version, source=str(args.checkpoint)
-    )
+    if str(args.obs_version).strip().lower() == "auto":
+        requested_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+    else:
+        requested_version = ensure_obs_version_match(
+            cfg, args.obs_version, source=str(args.checkpoint)
+        )
     ensure_policy_head_mode_match(cfg, "pointer_v1", source=str(args.checkpoint))
+    args.obs_version = requested_version
     if not bool(getattr(model, "enable_subset_scorer", False)):
         raise RuntimeError("pointer_v1 audit requires a model with enable_subset_scorer=True")
+    physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = int(
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
+        if physics_skip
+        else 0
+    )
     collector = AuditCollector()
 
     pool = max(1, int(args.pool))
@@ -1561,9 +1584,17 @@ def main() -> None:
                 )
             )
             next_seed += 1
-        eps, g_buf, grp_buf, cat_buf, pad_buf, mask_buf, subset_buf, pointer_buf = (
-            _choose_batch(active)
-        )
+        (
+            eps,
+            g_buf,
+            grp_buf,
+            cat_buf,
+            pad_buf,
+            mask_buf,
+            subset_buf,
+            pointer_buf,
+            ps_buf,
+        ) = _choose_batch(active)
         if not eps:
             break
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
@@ -1573,6 +1604,13 @@ def main() -> None:
             pad_buf,
             device=device,
             obs_version=requested_version,
+        )
+        ps_t = (
+            torch.from_numpy(
+                np.ascontiguousarray(ps_buf[:, :physics_skip_dim], dtype=np.float32)
+            ).to(device)
+            if physics_skip
+            else None
         )
         subset_kwargs = {
             "play_masks": torch.from_numpy(
@@ -1619,7 +1657,10 @@ def main() -> None:
             g_s, grp_s, cat_s, pad_s = slice_token_inputs_for_model(
                 model, g_t, list(grp_t), cat_t, pad_t
             )
-            out = model(g_s, grp_s, cat_s, pad_s, **subset_kwargs, entity_mask=entity_mask_t)
+            fwd_kwargs: dict[str, Any] = {"entity_mask": entity_mask_t}
+            if ps_t is not None:
+                fwd_kwargs["physics_summary"] = ps_t
+            out = model(g_s, grp_s, cat_s, pad_s, **subset_kwargs, **fwd_kwargs)
             pointer_sample = sample_pointer_policy(
                 model,
                 out,

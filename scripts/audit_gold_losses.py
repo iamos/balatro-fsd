@@ -33,31 +33,47 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import numpy as np
 import torch
-
 from balatro_fsd._native import NativeEvalArena
+
+from balatro_fsd.training.checkpoint import (
+    ensure_obs_version_match,
+    load_token_checkpoint,
+)
 from balatro_fsd.training.encoder import (
     BOSS_BLIND_KEYS,
-    ENTITY_DIM as ENCODER_ENTITY_DIM,
-    GLOBAL_DIM as ENCODER_GLOBAL_DIM,
-    HYBRID_OBS_DIM as ENCODER_HYBRID_OBS_DIM,
     ITEM_KEY_TO_ID,
-    MAX_ENTITIES as ENCODER_MAX_ENTITIES,
 )
+from balatro_fsd.training.encoder import ENTITY_DIM as ENCODER_ENTITY_DIM
+from balatro_fsd.training.encoder import GLOBAL_DIM as ENCODER_GLOBAL_DIM
+from balatro_fsd.training.encoder import HYBRID_OBS_DIM as ENCODER_HYBRID_OBS_DIM
+from balatro_fsd.training.encoder import MAX_ENTITIES as ENCODER_MAX_ENTITIES
+from balatro_fsd.training.policy_math import group_flat_dim_for_version
 from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
-    GLOBAL_TOKEN_DIM,
     GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_OFFSETS_V8,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    normalize_obs_version,
 )
-from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
+from balatro_fsd.training.token_model import (
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+    BalatroEntityTokenTransformer,
+)
 from balatro_fsd.training.token_online import (
-    GROUP_FLAT_DIM,
-    GROUP_FLAT_OFFSETS,
     masked_distribution,
     native_token_tensors,
+    sample_pointer_policy,
     slice_token_inputs_for_model,
 )
 
@@ -71,6 +87,10 @@ assert ENCODER_GLOBAL_DIM == GLOBAL_DIM
 assert ENCODER_HYBRID_OBS_DIM == HYBRID_OBS_DIM
 SOLVER_OFFSET = GLOBAL_DIM + ENCODER_MAX_ENTITIES * ENCODER_ENTITY_DIM
 assert SOLVER_OFFSET + 4 + ENCODER_MAX_ENTITIES == HYBRID_OBS_DIM
+GROUP_FLAT_OFFSETS_V7 = tuple(
+    sum(GROUP_MAX_SLOTS[name] * GROUP_DIMS[name] for name in TOKEN_GROUPS[:i])
+    for i in range(len(TOKEN_GROUPS) + 1)
+)
 PACK_SUBTYPE_PLAYING_CARD = 7
 PLAYING_RANKS = ("", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
 PLAYING_SUITS = ("", "Hearts", "Diamonds", "Clubs", "Spades")
@@ -153,6 +173,15 @@ def _log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def _display_path(path: Path, root: Path | None = None) -> str:
+    """Display repo-relative paths in logs/reports (never leak absolute home paths)."""
+    base = (root or Path(__file__).resolve().parents[1]).resolve()
+    try:
+        return str(Path(path).resolve().relative_to(base))
+    except Exception:
+        return Path(path).name
+
+
 def _round(value: Any, digits: int = 4) -> float | None:
     try:
         f = float(value)
@@ -182,33 +211,24 @@ def _json_safe(value: Any) -> Any:
 
 
 def load_token_model(
-    path: Path, device: torch.device
-) -> tuple[BalatroEntityTokenTransformer, dict[str, Any]]:
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    cfg = dict(ckpt.get("config") or {})
-    if int(cfg.get("global_token_dim", GLOBAL_TOKEN_DIM)) != int(GLOBAL_TOKEN_DIM):
-        raise ValueError(
-            f"checkpoint global_token_dim={cfg.get('global_token_dim')} incompatible with v7 audit"
-        )
-    from balatro_fsd.training.token_model import model_kwargs_from_config
-
-    model = BalatroEntityTokenTransformer(
-        **model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
+    path: Path,
+    device: torch.device,
+    obs_version: str | None = None,
+) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], str]:
+    model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+        path, device=device, dropout=0.0
     )
-    state = ckpt["state_dict"]
-    try:
-        model.load_state_dict(state)
-    except RuntimeError:
-        if model.critic_mlp is None:
-            raise
-        missing, unexpected = model.load_state_dict(state, strict=False)
-        if unexpected or not all(k.startswith("critic_mlp.") for k in missing):
-            raise
-    model.to(device)
+    requested = "" if obs_version is None else str(obs_version).strip().lower()
+    if not requested or requested == "auto":
+        resolved_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+    else:
+        resolved_version = ensure_obs_version_match(
+            cfg, requested, source=str(path)
+        )
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
-    return model, cfg
+    return model, cfg, resolved_version
 
 
 def _model_out(
@@ -217,19 +237,95 @@ def _model_out(
     groups: list[torch.Tensor] | tuple[torch.Tensor, ...],
     cat_ids: torch.Tensor,
     pad_mask: torch.Tensor,
+    *,
+    physics_summary: torch.Tensor | None = None,
+    **extra_kwargs: Any,
 ) -> dict[str, torch.Tensor]:
     g, grp, c, p = slice_token_inputs_for_model(
         model, global_feats, list(groups), cat_ids, pad_mask
     )
-    return model(g, grp, c, p)
+    fwd_kwargs = dict(extra_kwargs)
+    if physics_summary is not None:
+        fwd_kwargs["physics_summary"] = physics_summary
+    return model(g, grp, c, p, **fwd_kwargs)
 
 
 def _group_slots(group_row: np.ndarray, name: str) -> np.ndarray:
+    row = np.asarray(group_row, dtype=np.float32)
+    v8_layout = int(row.shape[-1]) == int(GROUP_FLAT_DIM_V8)
+    offsets = GROUP_FLAT_OFFSETS_V8 if v8_layout else GROUP_FLAT_OFFSETS_V7
+    dims = GROUP_DIMS_V8 if v8_layout else GROUP_DIMS
     idx = TOKEN_GROUPS.index(name)
-    start = GROUP_FLAT_OFFSETS[idx]
+    start = offsets[idx]
     slots = int(GROUP_MAX_SLOTS[name])
-    dim = int(GROUP_DIMS[name])
-    return np.asarray(group_row, dtype=np.float32)[start : start + slots * dim].reshape(slots, dim)
+    dim = int(dims[name])
+    return row[start : start + slots * dim].reshape(slots, dim)
+
+
+_POINTER_STATIC_MACRO: dict[int, int] = {
+    0: 0,
+    1: 1,
+    2: 2,
+    3: 3,
+    4: 4,
+    9: 18,
+    10: 19,
+    12: 25,
+    16: 33,
+}
+
+
+def _pointer_to_macro_id(
+    action_type: int,
+    entity_slot: int,
+    *,
+    shop_items: list[dict[str, Any]],
+    pack_items: list[dict[str, Any]],
+    consumables: list[dict[str, Any]],
+    jokers: list[dict[str, Any]],
+) -> int:
+    """Map pointer_v1 `(action_type, entity_slot)` onto the 36-macro audit space."""
+    del pack_items, consumables, jokers
+    at = int(action_type)
+    slot = int(entity_slot)
+    if at in _POINTER_STATIC_MACRO:
+        return int(_POINTER_STATIC_MACRO[at])
+    if at in (5, 6):
+        token_shop_slot = slot - 31
+        for item in shop_items:
+            if item.get("kind") == "shop_item" and int(item.get("slot", -1)) == token_shop_slot:
+                idx = int(item.get("shop_index", 0))
+                return (6 if at == 5 else 10) + max(0, min(idx, 3))
+        return 6 if at == 5 else 10
+    if at == 7:
+        token_shop_slot = slot - 31
+        vouchers = sorted(
+            (it for it in shop_items if it.get("kind") == "voucher"),
+            key=lambda it: int(it.get("slot", 0)),
+        )
+        for idx, item in enumerate(vouchers):
+            if int(item.get("slot", -1)) == token_shop_slot:
+                return 14 + min(idx, 1)
+        return 14
+    if at == 8:
+        token_shop_slot = slot - 31
+        boosters = sorted(
+            (it for it in shop_items if it.get("kind") == "booster"),
+            key=lambda it: int(it.get("slot", 0)),
+        )
+        for idx, item in enumerate(boosters):
+            if int(item.get("slot", -1)) == token_shop_slot:
+                return 16 + min(idx, 1)
+        return 16
+    if at == 11:
+        return 20 + max(0, min(slot - 39, 4))
+    if at == 13:
+        return 26 + max(0, min(slot - 17, 4))
+    if at == 14:
+        return 34 + max(0, min(slot - 27, 1))
+    if at == 15:
+        return 31 + max(0, min(slot - 27, 1))
+    return 0
 
 
 def _cat_slots(cat_row: np.ndarray) -> np.ndarray:
@@ -663,9 +759,17 @@ class EpisodeAudit:
         seed_prefix: str,
         stake: int,
         max_steps: int,
+        obs_version: str = "v7",
+        use_pointer: bool = False,
+        use_subset: bool = False,
+        use_physics_skip: bool = False,
     ) -> None:
         self.seed_idx = int(seed_idx)
         self.seed = f"{seed_prefix}{self.seed_idx}"
+        self.obs_version = normalize_obs_version(obs_version)
+        self.use_pointer = bool(use_pointer)
+        self.use_subset = bool(use_subset)
+        self.use_physics_skip = bool(use_physics_skip)
         self.arena = NativeEvalArena(
             n_games=1,
             seed_prefix=seed_prefix,
@@ -676,16 +780,53 @@ class EpisodeAudit:
             max_steps=int(max_steps),
             num_macro_actions=NUM_MACRO_ACTIONS,
             stop_on_win=True,
+            obs_version=self.obs_version,
         )
         max_slots = int(self.arena.max_slots)
         if max_slots != 1:
             raise RuntimeError(f"expected max_slots=1, got {max_slots}")
+        global_dim = global_token_dim_for_version(self.obs_version)
+        group_flat_dim = group_flat_dim_for_version(self.obs_version)
         self.obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
         self.masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
-        self.g = np.empty((max_slots, GLOBAL_TOKEN_DIM), dtype=np.float32)
-        self.grp = np.empty((max_slots, GROUP_FLAT_DIM), dtype=np.float32)
+        self.g = np.empty((max_slots, global_dim), dtype=np.float32)
+        self.grp = np.empty((max_slots, group_flat_dim), dtype=np.float32)
         self.cat = np.empty((max_slots, CAT_STRIDE), dtype=np.int64)
         self.pad = np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8)
+        self.physics_summary = (
+            np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32)
+            if self.use_physics_skip
+            else None
+        )
+        if self.use_subset:
+            self.play_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
+            self.play_feats = np.empty(
+                (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+            )
+            self.play_counts = np.empty((max_slots,), dtype=np.int32)
+            self.disc_masks = np.empty((max_slots, SUBSET_MAX), dtype=np.uint16)
+            self.disc_feats = np.empty(
+                (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+            )
+            self.disc_counts = np.empty((max_slots,), dtype=np.int32)
+        else:
+            self.play_masks = self.play_feats = self.play_counts = None
+            self.disc_masks = self.disc_feats = self.disc_counts = None
+        if self.use_pointer:
+            c_cards = POINTER_NUM_CARD_ENTITIES
+            self.action_type_mask = np.empty((max_slots,), dtype=np.uint32)
+            self.entity_mask = np.empty(
+                (max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64
+            )
+            self.card_active = np.zeros((max_slots, c_cards), dtype=np.uint8)
+            self.card_min = np.zeros((max_slots, c_cards), dtype=np.uint8)
+            self.card_max = np.zeros((max_slots, c_cards), dtype=np.uint8)
+            self.card_allowed = np.zeros((max_slots, c_cards), dtype=np.uint32)
+            self.card_forced = np.zeros((max_slots, c_cards), dtype=np.uint32)
+        else:
+            self.action_type_mask = self.entity_mask = None
+            self.card_active = self.card_min = self.card_max = None
+            self.card_allowed = self.card_forced = None
         self.prev_phase: str | None = None
         self.last_dec_dollars: int | None = None
         self.last_state: dict[str, Any] | None = None
@@ -796,13 +937,39 @@ class EpisodeAudit:
 
 def _choose_episode_batch(
     active: list[EpisodeAudit],
-) -> tuple[list[EpisodeAudit], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[
+    list[EpisodeAudit],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[str, Any],
+]:
     eps: list[EpisodeAudit] = []
     g_rows: list[np.ndarray] = []
     grp_rows: list[np.ndarray] = []
     cat_rows: list[np.ndarray] = []
     pad_rows: list[np.ndarray] = []
     mask_rows: list[np.ndarray] = []
+    ps_rows: list[np.ndarray] = []
+    subset_rows: dict[str, list[np.ndarray]] = {
+        "play_masks": [],
+        "play_feats": [],
+        "play_counts": [],
+        "disc_masks": [],
+        "disc_feats": [],
+        "disc_counts": [],
+    }
+    pointer_rows: dict[str, list[np.ndarray]] = {
+        "action_type_mask": [],
+        "entity_mask": [],
+        "card_active": [],
+        "card_min": [],
+        "card_max": [],
+        "card_allowed": [],
+        "card_forced": [],
+    }
     for ep in active:
         k = int(ep.arena.write_batch_into(ep.obs, ep.masks))
         if k <= 0:
@@ -810,12 +977,77 @@ def _choose_episode_batch(
         kt = int(ep.arena.write_token_batch_into(ep.g, ep.grp, ep.cat, ep.pad))
         if kt != k or k != 1:
             raise RuntimeError(f"token batch mismatch k={k} kt={kt} for {ep.seed}")
+        if ep.use_physics_skip:
+            assert ep.physics_summary is not None
+            kps = int(ep.arena.write_physics_summary_into(ep.physics_summary))
+            if kps != k:
+                raise RuntimeError(
+                    f"physics_summary batch mismatch kps={kps} k={k} for {ep.seed}"
+                )
+            ps_rows.append(ep.physics_summary[:1])
+        if ep.use_subset:
+            assert ep.play_masks is not None
+            ks = int(
+                ep.arena.write_combat_subsets_into(
+                    ep.play_masks,
+                    ep.play_feats,
+                    ep.play_counts,
+                    ep.disc_masks,
+                    ep.disc_feats,
+                    ep.disc_counts,
+                )
+            )
+            if ks != k:
+                raise RuntimeError(
+                    f"subset batch mismatch ks={ks} k={k} for {ep.seed}"
+                )
+            subset_rows["play_masks"].append(ep.play_masks[:1])
+            subset_rows["play_feats"].append(ep.play_feats[:1])
+            subset_rows["play_counts"].append(ep.play_counts[:1])
+            subset_rows["disc_masks"].append(ep.disc_masks[:1])
+            subset_rows["disc_feats"].append(ep.disc_feats[:1])
+            subset_rows["disc_counts"].append(ep.disc_counts[:1])
+        if ep.use_pointer:
+            assert ep.action_type_mask is not None
+            kp = int(
+                ep.arena.write_pointer_mask_batch_into(
+                    ep.action_type_mask,
+                    ep.entity_mask,
+                    ep.card_active,
+                    ep.card_min,
+                    ep.card_max,
+                    ep.card_allowed,
+                    ep.card_forced,
+                )
+            )
+            if kp != k:
+                raise RuntimeError(
+                    f"pointer mask mismatch kp={kp} k={k} for {ep.seed}"
+                )
+            pointer_rows["action_type_mask"].append(ep.action_type_mask[:1])
+            pointer_rows["entity_mask"].append(ep.entity_mask[:1])
+            pointer_rows["card_active"].append(ep.card_active[:1])
+            pointer_rows["card_min"].append(ep.card_min[:1])
+            pointer_rows["card_max"].append(ep.card_max[:1])
+            pointer_rows["card_allowed"].append(ep.card_allowed[:1])
+            pointer_rows["card_forced"].append(ep.card_forced[:1])
         eps.append(ep)
         g_rows.append(ep.g[:1])
         grp_rows.append(ep.grp[:1])
         cat_rows.append(ep.cat[:1])
         pad_rows.append(ep.pad[:1])
         mask_rows.append(ep.masks[:1])
+    aux: dict[str, Any] = {}
+    if ps_rows:
+        aux["physics_summary"] = np.concatenate(ps_rows, axis=0)
+    if subset_rows["play_masks"]:
+        aux["subset"] = {
+            k: np.concatenate(v, axis=0) for k, v in subset_rows.items()
+        }
+    if pointer_rows["action_type_mask"]:
+        aux["pointer"] = {
+            k: np.concatenate(v, axis=0) for k, v in pointer_rows.items()
+        }
     return (
         eps,
         np.concatenate(g_rows, axis=0),
@@ -823,6 +1055,7 @@ def _choose_episode_batch(
         np.concatenate(cat_rows, axis=0),
         np.concatenate(pad_rows, axis=0),
         np.concatenate(mask_rows, axis=0),
+        aux,
     )
 
 
@@ -840,6 +1073,12 @@ def main() -> None:
     parser.add_argument("--device", default="mps")
     parser.add_argument("--torch-threads", type=int, default=2)
     parser.add_argument("--n-traces", type=int, default=10)
+    parser.add_argument(
+        "--obs-version",
+        choices=["auto", "v7", "v8_physics", "v9_all_deck"],
+        default="auto",
+        help="Checkpoint observation layout (default auto: detect from checkpoint).",
+    )
     args = parser.parse_args()
 
     if int(args.torch_threads) > 0:
@@ -850,8 +1089,24 @@ def main() -> None:
         args.checkpoint = root / args.checkpoint
     if not args.checkpoint.exists():
         raise FileNotFoundError(args.checkpoint)
-    _log(f"loading checkpoint {args.checkpoint}")
-    model, cfg = load_token_model(args.checkpoint, device)
+    _log(f"loading checkpoint {_display_path(args.checkpoint, root)}")
+    model, cfg, obs_version = load_token_model(
+        args.checkpoint, device, args.obs_version
+    )
+    is_pointer = str(getattr(model, "policy_head_mode", "")) == "pointer_v1"
+    use_subset = bool(getattr(model, "enable_subset_scorer", False))
+    use_physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = int(
+        getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM)
+        if use_physics_skip
+        else 0
+    )
+    if is_pointer and not use_subset:
+        raise RuntimeError("pointer_v1 audit requires enable_subset_scorer=True")
+    _log(
+        f"loaded obs_version={obs_version} head={getattr(model, 'policy_head_mode', '?')} "
+        f"subset={use_subset} physics_skip={use_physics_skip}"
+    )
     collector = AuditCollector()
 
     pool = max(1, int(args.pool))
@@ -870,25 +1125,167 @@ def main() -> None:
                     seed_prefix=args.seed_prefix,
                     stake=int(args.stake),
                     max_steps=int(args.max_steps),
+                    obs_version=obs_version,
+                    use_pointer=is_pointer,
+                    use_subset=use_subset,
+                    use_physics_skip=use_physics_skip,
                 )
             )
             next_seed += 1
-        eps, g_buf, grp_buf, cat_buf, pad_buf, mask_buf = _choose_episode_batch(active)
+        eps, g_buf, grp_buf, cat_buf, pad_buf, mask_buf, aux = _choose_episode_batch(
+            active
+        )
         if not eps:
             break
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
-            g_buf, grp_buf, cat_buf, pad_buf, device=device
+            g_buf,
+            grp_buf,
+            cat_buf,
+            pad_buf,
+            device=device,
+            obs_version=obs_version,
         )
         mask_t = torch.from_numpy(mask_buf.view(np.bool_)).to(device)
+        ps_t = None
+        if use_physics_skip:
+            ps_t = torch.from_numpy(
+                np.ascontiguousarray(
+                    aux["physics_summary"][:, :physics_skip_dim], dtype=np.float32
+                )
+            ).to(device)
+        subset_buf = aux.get("subset")
+        pointer_buf = aux.get("pointer")
+        fwd_extra: dict[str, Any] = {}
+        if subset_buf is not None:
+            fwd_extra.update(
+                {
+                    "play_masks": torch.from_numpy(
+                        np.ascontiguousarray(subset_buf["play_masks"], dtype=np.int64)
+                    ).to(device),
+                    "play_feats": torch.from_numpy(subset_buf["play_feats"]).to(device),
+                    "play_counts": torch.from_numpy(
+                        np.ascontiguousarray(subset_buf["play_counts"], dtype=np.int64)
+                    ).to(device),
+                    "disc_masks": torch.from_numpy(
+                        np.ascontiguousarray(subset_buf["disc_masks"], dtype=np.int64)
+                    ).to(device),
+                    "disc_feats": torch.from_numpy(subset_buf["disc_feats"]).to(device),
+                    "disc_counts": torch.from_numpy(
+                        np.ascontiguousarray(subset_buf["disc_counts"], dtype=np.int64)
+                    ).to(device),
+                }
+            )
+        action_type_mask_t = entity_mask_t = None
+        card_active_t = card_min_t = card_max_t = card_allowed_t = card_forced_t = None
+        if is_pointer:
+            assert pointer_buf is not None
+            at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
+            action_type_mask_t = torch.from_numpy(
+                (
+                    (pointer_buf["action_type_mask"][:, None] >> at_bits[None, :])
+                    & np.uint32(1)
+                ).astype(bool)
+            ).to(device)
+            ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+            entity_mask_t = torch.from_numpy(
+                (
+                    (pointer_buf["entity_mask"][:, :, None] >> ent_shifts[None, None, :])
+                    & np.uint64(1)
+                ).astype(bool)
+            ).to(device)
+            card_active_t = torch.from_numpy(
+                pointer_buf["card_active"].astype(np.int64)
+            ).to(device)
+            card_min_t = torch.from_numpy(
+                pointer_buf["card_min"].astype(np.int64)
+            ).to(device)
+            card_max_t = torch.from_numpy(
+                pointer_buf["card_max"].astype(np.int64)
+            ).to(device)
+            card_allowed_t = torch.from_numpy(
+                pointer_buf["card_allowed"].astype(np.int64)
+            ).to(device)
+            card_forced_t = torch.from_numpy(
+                pointer_buf["card_forced"].astype(np.int64)
+            ).to(device)
+            fwd_extra["entity_mask"] = entity_mask_t
         with torch.no_grad():
-            logits = _model_out(model, g_t, grp_t, cat_t, pad_t)["policy_logits"]
-            masked_logits = logits.masked_fill(~mask_t, -1e9)
-            actions_t = masked_logits.argmax(dim=-1)
-            log_probs, probs = masked_distribution(logits, mask_t)
-            top2 = torch.topk(masked_logits, k=2, dim=-1).values
-            top1_prob = masked_logits.softmax(dim=-1).max(dim=-1).values
-            top2_prob = torch.topk(probs, k=2, dim=-1).values
-            ent = -(probs * log_probs).sum(dim=-1)
+            out = _model_out(
+                model,
+                g_t,
+                grp_t,
+                cat_t,
+                pad_t,
+                physics_summary=ps_t,
+                **fwd_extra,
+            )
+            if is_pointer:
+                assert action_type_mask_t is not None and entity_mask_t is not None
+                assert (
+                    card_active_t is not None
+                    and card_min_t is not None
+                    and card_max_t is not None
+                    and card_allowed_t is not None
+                    and card_forced_t is not None
+                )
+                type_logits = out["policy_logits"].float()
+                masked_logits = type_logits.masked_fill(~action_type_mask_t, -1e9)
+                log_probs, probs = masked_distribution(
+                    type_logits, action_type_mask_t
+                )
+                top1_prob = masked_logits.softmax(dim=-1).max(dim=-1).values
+                top2_prob = torch.topk(probs, k=2, dim=-1).values
+                ent = -(probs * log_probs).sum(dim=-1)
+                pointer_sample = sample_pointer_policy(
+                    model,
+                    out,
+                    action_type_mask=action_type_mask_t,
+                    entity_mask=entity_mask_t,
+                    pad_mask=pad_t,
+                    card_active=card_active_t,
+                    card_min=card_min_t,
+                    card_max=card_max_t,
+                    card_allowed=card_allowed_t,
+                    card_forced=card_forced_t,
+                    action_mode="argmax",
+                )
+                actions_t = pointer_sample["action_types"].to(dtype=torch.int64)
+                entity_slots_np = (
+                    pointer_sample["entity_slots"]
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.int64, copy=False)
+                )
+                card_targets_np = (
+                    pointer_sample["card_targets"]
+                    .detach()
+                    .cpu()
+                    .numpy()
+                    .astype(np.int64, copy=False)
+                )
+                p_logits_np = (
+                    out["play_subset_logits"].detach().float().cpu().numpy()
+                    if "play_subset_logits" in out
+                    else None
+                )
+                d_logits_np = (
+                    out["disc_subset_logits"].detach().float().cpu().numpy()
+                    if "disc_subset_logits" in out
+                    else None
+                )
+            else:
+                logits = out["policy_logits"]
+                masked_logits = logits.masked_fill(~mask_t, -1e9)
+                actions_t = masked_logits.argmax(dim=-1)
+                log_probs, probs = masked_distribution(logits, mask_t)
+                top1_prob = masked_logits.softmax(dim=-1).max(dim=-1).values
+                top2_prob = torch.topk(probs, k=2, dim=-1).values
+                ent = -(probs * log_probs).sum(dim=-1)
+                entity_slots_np = None
+                card_targets_np = None
+                p_logits_np = None
+                d_logits_np = None
         actions_np = actions_t.detach().cpu().numpy().astype(np.int64, copy=False)
         top1_np = top1_prob.detach().float().cpu().numpy().astype(np.float64)
         top2_np = top2_prob[:, 1].detach().float().cpu().numpy().astype(np.float64)
@@ -896,7 +1293,10 @@ def main() -> None:
 
         next_active: list[EpisodeAudit] = []
         for r, ep in enumerate(eps):
-            action = int(actions_np[r])
+            pointer_at = int(actions_np[r]) if is_pointer else None
+            pointer_slot = int(entity_slots_np[r]) if is_pointer else 0
+            pointer_targets = int(card_targets_np[r]) if is_pointer else 0
+            action = int(actions_np[r]) if not is_pointer else 0
             top1 = float(top1_np[r])
             top2 = float(top2_np[r])
             gap = max(0.0, top1 - top2)
@@ -912,9 +1312,30 @@ def main() -> None:
             shop_items = _decode_shop(grp_row, cat_row, pad_row)
             pack_items = _decode_pack(grp_row, cat_row, pad_row)
             boss = _decode_boss(grp_row)
-            solver_log_score = max(0.0, float(ep.obs[0, SOLVER_OFFSET]))
+            card_mask = 0
+            if is_pointer:
+                assert pointer_at is not None and subset_buf is not None
+                if pointer_at == 3 and p_logits_np is not None:
+                    cnt = int(subset_buf["play_counts"][r])
+                    if cnt > 0:
+                        slot = int(np.argmax(p_logits_np[r, :cnt]))
+                        card_mask = int(subset_buf["play_masks"][r, slot])
+                elif pointer_at == 4 and d_logits_np is not None:
+                    cnt = int(subset_buf["disc_counts"][r])
+                    if cnt > 0:
+                        slot = int(np.argmax(d_logits_np[r, :cnt]))
+                        card_mask = int(subset_buf["disc_masks"][r, slot])
+                action = _pointer_to_macro_id(
+                    pointer_at,
+                    pointer_slot,
+                    shop_items=shop_items,
+                    pack_items=pack_items,
+                    consumables=consumables,
+                    jokers=jokers,
+                )
+            solver_log_score = max(0.0, float(g_row[GLOBAL_DIM]))
             solver_hand_score = math.expm1(min(12.0, solver_log_score) * 16.0)
-            solver_clears = bool(float(ep.obs[0, SOLVER_OFFSET + 1]) > 0.5)
+            solver_clears = bool(float(g_row[GLOBAL_DIM + 1]) > 0.5)
             ep.last_dec_dollars = dec["dollars"]
             ep.last_consumables = consumables
             ep.last_jokers = jokers
@@ -1203,9 +1624,19 @@ def main() -> None:
             }
             ep.prev_phase = dec["phase"]
 
-            ep.arena.step_batch_i64(
-                np.asarray([action], dtype=np.int64), batch_latency_ms=0.0
-            )
+            if is_pointer:
+                assert pointer_at is not None
+                ep.arena.step_batch_pointer(
+                    np.asarray([pointer_at], dtype=np.uint8),
+                    np.asarray([pointer_slot], dtype=np.uint8),
+                    np.asarray([card_mask], dtype=np.uint32),
+                    np.asarray([pointer_targets], dtype=np.uint32),
+                    batch_latency_ms=0.0,
+                )
+            else:
+                ep.arena.step_batch_i64(
+                    np.asarray([action], dtype=np.int64), batch_latency_ms=0.0
+                )
             total_decisions += 1
             if ep.arena.is_done:
                 if ep.active_shop is not None:
@@ -1273,7 +1704,7 @@ def main() -> None:
         elapsed_s=time.monotonic() - t0,
         total_decisions=total_decisions,
     )
-    traces_md = _render_traces_md(collector, args, int(args.n_traces))
+    traces_md = _render_traces_md(collector, args, int(args.n_traces), root=root)
     args.out_report.parent.mkdir(parents=True, exist_ok=True)
     args.out_traces.parent.mkdir(parents=True, exist_ok=True)
     args.out_report.write_text(
@@ -1549,7 +1980,7 @@ def _build_report(
     report: dict[str, Any] = {
         "meta": {
             "script": "scripts/audit_gold_losses.py",
-            "checkpoint": str(args.checkpoint),
+            "checkpoint": _display_path(args.checkpoint),
             "seed_prefix": args.seed_prefix,
             "seed_start": int(args.seed_start),
             "games": len(episodes),
@@ -1565,6 +1996,12 @@ def _build_report(
                 "num_layers": cfg.get("num_layers"),
                 "nhead": cfg.get("nhead"),
                 "token_groups": cfg.get("token_groups"),
+                "obs_version": cfg.get("obs_version"),
+                "global_token_dim": cfg.get("global_token_dim"),
+                "policy_head_mode": cfg.get("policy_head_mode"),
+                "use_split_phase_heads": cfg.get("use_split_phase_heads"),
+                "readout_fuse_mode": cfg.get("readout_fuse_mode"),
+                "use_physics_skip": cfg.get("use_physics_skip", False),
             },
             "opportunity_definition": (
                 "xMult joker = public JokerView x_mult_val > 1.0 (token xmult feature > 0); "
@@ -1870,14 +2307,17 @@ def _select_trace_episodes(
 
 
 def _render_traces_md(
-    collector: AuditCollector, args: argparse.Namespace, n_traces: int
+    collector: AuditCollector,
+    args: argparse.Namespace,
+    n_traces: int,
+    root: Path | None = None,
 ) -> str:
     selected = _select_trace_episodes(collector, n_traces)
     lines: list[str] = []
-    lines.append("# Gold Loss Forensic Traces (v16 100M final)")
+    lines.append("# Gold Loss Forensic Traces (Entity-Token Policy)")
     lines.append("")
     lines.append(
-        f"- Checkpoint: `{args.checkpoint}`"
+        f"- Checkpoint: `{_display_path(args.checkpoint, root)}`"
     )
     lines.append(
         f"- Seeds: `{args.seed_prefix}{args.seed_start}..{args.seed_prefix}{int(args.seed_start) + int(args.games) - 1}` "

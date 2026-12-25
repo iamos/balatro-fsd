@@ -2035,6 +2035,8 @@ def merge_steering_metrics(a: dict[str, Any], b: dict[str, Any]) -> dict[str, An
         ),
         "top_killer_bosses": top_killers,
         "truncated": int(a.get("truncated", 0) or 0) + int(b.get("truncated", 0) or 0),
+        "upstream_panic_resets": int(a.get("upstream_panic_resets", 0) or 0)
+        + int(b.get("upstream_panic_resets", 0) or 0),
         "win_rate_pct": (100.0 * wins / ep) if ep > 0 else 0.0,
         "wins": wins,
     }
@@ -2056,6 +2058,16 @@ class _MergedEnvProxy:
         ta = [int(v) for v in self._env_a.token_truncation_totals()]
         tb = [int(v) for v in self._env_b.token_truncation_totals()]
         return [a + b for a, b in zip(ta, tb)]
+
+    def card_mask_attempts(self) -> int:
+        return int(self._env_a.card_mask_attempts()) + int(
+            self._env_b.card_mask_attempts()
+        )
+
+    def card_mask_fallbacks(self) -> int:
+        return int(self._env_a.card_mask_fallbacks()) + int(
+            self._env_b.card_mask_fallbacks()
+        )
 
     def fdr_stats_json(self) -> str:
         a = json.loads(self._env_a.fdr_stats_json())
@@ -2716,6 +2728,7 @@ def collect_rollout_native_pingpong(
             fwd_extra: dict[str, Any] = {
                 "privileged": dbuf.priv if use_priv else None,
                 "compute_pointer_entity": False,
+                "compute_aux_heads": False,
             }
             if model_use_skip:
                 fwd_extra["physics_summary"] = dbuf.physics_summary

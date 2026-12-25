@@ -1990,6 +1990,9 @@ fn test_step_env_guarded_recovers_from_panic_and_counts() {
     .expect("env init");
     env.reset(Some(42)).expect("initial reset");
 
+    let ended_seed = env.current_run_seed.clone();
+    let ended_stake = env.current_stake;
+    let ended_ante = env.snapshot.ante;
     let out = vec_pool::step_env_guarded(&mut env, |_| panic!("synthetic upstream panic"))
         .expect("guarded step must recover");
     assert!(out.truncated);
@@ -1997,6 +2000,9 @@ fn test_step_env_guarded_recovers_from_panic_and_counts() {
     assert!(out.upstream_panic_reset);
     assert!(out.steering.is_none());
     assert_eq!(out.reward, 0.0);
+    assert_eq!(out.episode_seed.as_deref(), Some(ended_seed.as_str()));
+    assert_eq!(out.episode_stake, ended_stake);
+    assert_eq!(out.ante, ended_ante);
 
     // Confirm env was reset to a valid playable state and can step normally.
     let mut obs = vec![0.0f32; HYBRID_OBS_DIM];
@@ -2016,6 +2022,39 @@ fn test_step_env_guarded_recovers_from_panic_and_counts() {
     }
     let j = sm.to_json();
     assert_eq!(j["upstream_panic_resets"], 1);
+}
+
+#[test]
+fn test_step_env_guarded_consumes_pending_reset_queue_on_panic() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "HYBRID_PANIC_PLR_".to_string(),
+        200,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+    )
+    .expect("env init");
+    env.reset(Some(42)).expect("initial reset");
+    let queued_seed = "TOKEN_TRAIN_V25B_PLR_QUEUED".to_string();
+    env.reset_queue
+        .lock()
+        .unwrap()
+        .push_back((queued_seed.clone(), 6));
+
+    let out = vec_pool::step_env_guarded(&mut env, |_| panic!("synthetic upstream panic"))
+        .expect("guarded step must recover");
+    assert!(out.upstream_panic_reset);
+    assert_eq!(out.episode_seed.as_deref(), Some("HYBRID_PANIC_PLR_42"));
+    assert_eq!(out.episode_stake, 8);
+    assert_eq!(env.current_run_seed, queued_seed);
+    assert_eq!(env.current_stake, 6);
+    assert!(env.reset_queue.lock().unwrap().is_empty());
 }
 
 #[test]

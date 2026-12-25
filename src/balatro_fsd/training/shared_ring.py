@@ -629,7 +629,7 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                     entity_mask=None,
                     compute_pointer_entity=False,
                     physics_summary=None,
-                    compute_aux_heads=True,
+                    compute_aux_heads=False,
                 ):
                     fwd_kwargs = {
                         "privileged": privileged,

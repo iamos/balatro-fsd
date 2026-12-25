@@ -88,6 +88,19 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
    - **Python/model changes**: pre/post path-equivalence unit tests (exact transforms 0-ULP; algebraic fusion `allclose <= 1e-6`; non-equivalent, bf16, or RL-math changes require separate quality A/B) + 5-cycle MPS/CUDA A/B (`NaN/Inf/Error = 0`, flat RSS, normal `pre_ev`/`staleness_kl`/`sub_ent`).
 7. **Live Training Non-Interference**: While any training process is alive, ONLY a separate git worktree + `CARGO_BUILD_JOBS=8` + CPU-only validation is allowed. Main merge, `_native.abi3.so` replacement, and GPU/MPS benchmarks MUST wait until the training segment ends. Never `git push`.
 
+### 7.1 Rejected Optimizations & Closed Dead Ends (Do Not Re-Propose Unless HW or Major PyTorch/Rust Version Changes)
+1. --producer-pingpong (128+128): Measured slower on M5 Ultra PyTorch 2.16 MPS (9.06s -> 11.66s/cyc). Keep default=False.
+2. --producer-compile (torch.compile on MPS): Measured slower than eager on M5 Ultra PyTorch 2.16 MPS. Keep default=False.
+3. mimalloc 3.7.3 (libmimalloc-sys 3.7.3): Measured +2.38% slower on 256x128 24T CPU bench (2069.70ms -> 2118.89ms vs 0.1.52/v3.3.2). Keep 0.1.52.
+4. Python PLRBatchManager (plr.py): Forces async ring OFF (+1.5~3.0s/cyc regression). Replaced by Rust-native async-compatible FDR (fdr.rs, +0.003s/cyc).
+5. FIXED_BUCKETS intermediate buckets: Rejected due to MPSGraph shape-cache leak risk.
+6. Producer bf16 expansion: Rejected due to parity/numerical risk (keep softmax/KL/HL-Gauss/GAE fp32).
+7. minibatch_size=8192: Rejected (alters RL optimization math).
+8. Continuous Batching: Rejected (introduces Ante 1-2 PPO Speed Bias).
+9. &Game direct token encoder rewrite: Rejected (<0.01s/cyc gain vs large maintenance surface).
+10. Blind d_model scaling (d=256 -> 384+) while L0..L3 E90 << 160 and dorm% < 5%: Rejected; fix readout/credit assignment/search first (cf. SpireNet 4L d=224 79.7% vs 8L d=384 81.6%).
+11. 1~2-ply Shop Lookahead default ON while valECE > 0.12: Tested on v32b_seg16 (24.6% -> 23.0~24.2%) and v33b_seg6 (28.0% -> 27.4~27.8%); keep OFF by default until valECE < 0.08 or multi-turn Closed-loop Rollout is built.
+
 ## 8. RL Training Diagnostics, Telemetry & Report Standard (Mandatory)
 1. **Mandatory Per-Segment & Eval Telemetry**:
    - **Win/Survival**: White%, Gold%, Avg Ante, Death Buckets (`D1-3`, `D4-5`, `D6-7`, `A7->W`)

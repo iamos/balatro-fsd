@@ -279,18 +279,20 @@ def adapt_state_dict_for_v33a_warmstart(
     skip_extra = int(physics_skip_dim) if use_physics_skip else 0
     if skip_extra < 0 or skip_extra > PHYSICS_SUMMARY_DIM:
         raise ValueError(f"physics_skip_dim out of range: {physics_skip_dim}")
+    if d_model is None:
+        # `global_proj.0.weight` is Linear(global_token_dim, d_model) in every
+        # BalatroEntityTokenTransformer checkpoint, so its output width is an
+        # exact, layout-independent source for d_model.
+        global_w = out.get("global_proj.0.weight")
+        if global_w is None or global_w.ndim != 2 or int(global_w.shape[0]) <= 0:
+            raise ValueError(
+                "adapt_state_dict_for_v33a_warmstart requires d_model when "
+                "global_proj.0.weight is unavailable"
+            )
+        d_model = int(global_w.shape[0])
 
     def _expand_or_clone(w: torch.Tensor) -> torch.Tensor:
         cur_width = int(w.shape[1])
-        if d_model is None:
-            target_width = cur_width + (0 if not fuse_concat else 0)
-            if skip_extra and cur_width >= skip_extra:
-                target_width = cur_width + skip_extra
-            if cur_width == target_width:
-                return w.clone()
-            expanded = w.new_zeros((int(w.shape[0]), target_width))
-            expanded[:, :cur_width] = w
-            return expanded
         dm = int(d_model)
         base_width = dm * 2 if fuse_concat else dm
         target_width = base_width + skip_extra

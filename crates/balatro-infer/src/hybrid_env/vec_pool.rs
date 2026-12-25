@@ -1549,20 +1549,38 @@ pub(super) fn step_env_guarded<F>(env: &mut HybridEnvCore, f: F) -> Result<StepO
 where
     F: FnOnce(&mut HybridEnvCore) -> Result<StepOutcome, String>,
 {
+    // Capture the in-flight episode metadata before the fallible step so panic recovery
+    // reports the aborted episode (not the auto-reset successor). This keeps Python
+    // outcome labels and PLR active-task bookkeeping in sync.
+    let ended_seed = env.current_run_seed.clone();
+    let ended_stake = env.current_stake;
+    let ended_ante = env.snapshot.ante;
+    let ended_dollars = env.snapshot.dollars;
+    let ended_blinds = env.blinds_beaten;
+    let ended_steps = env.steps;
+
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(env))) {
         Ok(res) => res,
         Err(payload) => {
             let msg = format_panic_payload(payload.as_ref());
             eprintln!("[balatro-vec-pool] caught upstream env panic (resetting env): {msg}");
+            let queued_before = !env.reset_queue.lock().unwrap().is_empty();
             let mut last_err: Option<String> = None;
             let mut recovered = false;
             for attempt in 0..4u64 {
-                let fresh_seed = (env.episode_counter as u64)
-                    .wrapping_add(0x9E37_79B9)
-                    .wrapping_add(attempt);
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    env.reset(Some(fresh_seed))
-                })) {
+                let reset_result = if attempt == 0 || queued_before {
+                    // Normal auto-reset path: consumes a pending PLR/FDR reset task (or
+                    // advances the deterministic seed stream) exactly like `step()` does.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.reset(None)))
+                } else {
+                    let fresh_seed = (env.episode_counter as u64)
+                        .wrapping_add(0x9E37_79B9)
+                        .wrapping_add(attempt);
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        env.reset(Some(fresh_seed))
+                    }))
+                };
+                match reset_result {
                     Ok(Ok(())) => {
                         recovered = true;
                         break;
@@ -1578,6 +1596,11 @@ where
                         last_err = Some(format!("reset panic: {rmsg}"));
                     }
                 }
+                if queued_before {
+                    // A queued PLR task was already consumed; retrying could steal the
+                    // next task or desync active IDs. Surface the error to the caller.
+                    break;
+                }
             }
             if !recovered {
                 return Err(last_err.unwrap_or_else(|| "panic recovery reset failed".to_string()));
@@ -1586,6 +1609,12 @@ where
                 reward: 0.0,
                 done: false,
                 truncated: true,
+                ante: ended_ante,
+                dollars: ended_dollars,
+                blinds_beaten: ended_blinds,
+                steps: ended_steps,
+                episode_seed: Some(ended_seed),
+                episode_stake: ended_stake,
                 upstream_panic_reset: true,
                 ..StepOutcome::default()
             })

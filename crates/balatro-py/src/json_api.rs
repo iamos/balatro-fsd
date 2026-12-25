@@ -2,6 +2,10 @@
 
 use super::*;
 
+use balatro_core::physics_summary::ProbePhysicsDetail;
+use balatro_infer::hybrid_env::build_physics_summary;
+use balatro_solver::{CombatSolution, PlaySubsets, estimate_boss_impact_detail};
+
 pub(super) fn parse_combat_hint(combat_json: Option<&str>) -> PyResult<Option<CombatHint>> {
     Ok(match combat_json {
         Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
@@ -156,6 +160,37 @@ pub(super) fn encode_entity_tokens_json(
         tokens.pad_mask.iter().map(|&v| v != 0).collect(),
         tokens.truncation.to_vec(),
     ))
+}
+
+#[pyfunction]
+#[pyo3(signature = (snapshot_json, combat_json = None))]
+pub(super) fn physics_summary_json(
+    snapshot_json: &str,
+    combat_json: Option<&str>,
+) -> PyResult<Vec<f32>> {
+    let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
+    let combat_hint = parse_combat_hint(combat_json)?;
+    let combat = combat_hint.map(|h| CombatSolution {
+        play_indices: Vec::new(),
+        joker_swaps: Vec::new(),
+        expected_score: h.expected_score,
+        hand_type: h.hand_type,
+        clears_blind: h.clears_blind,
+        top_hands: Vec::new(),
+        best_discard_ev: h.best_discard_ev,
+        discard_upgrade_prob: h.discard_upgrade_prob,
+        best_chips: h.best_chips,
+        best_mult: h.best_mult,
+    });
+    let (_, boss_detail) = estimate_boss_impact_detail(&snap);
+    let summary = build_physics_summary(
+        &snap,
+        combat.as_ref(),
+        &PlaySubsets::default(),
+        &boss_detail,
+        &ProbePhysicsDetail::default(),
+    );
+    Ok(summary.as_slice().to_vec())
 }
 
 #[pyfunction]
