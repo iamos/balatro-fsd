@@ -641,6 +641,11 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 obs_version=str(config["obs_version"]),
                 deck=str(config.get("deck", "b_red")),
                 back=config.get("back"),
+                fdr_mix_ratio=float(config.get("fdr_mix_ratio", 0.0)),
+                fdr_min_ante=int(config.get("fdr_min_ante", 2)),
+                fdr_max_ante=int(config.get("fdr_max_ante", 5)),
+                fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
+                fdr_max_replays=int(config.get("fdr_max_replays", 4)),
             )
             print(
                 f"[async-ring] producer ping-pong enabled (half={env_state.half} x 2)",
@@ -665,6 +670,11 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 obs_version=str(config["obs_version"]),
                 deck=str(config.get("deck", "b_red")),
                 back=config.get("back"),
+                fdr_mix_ratio=float(config.get("fdr_mix_ratio", 0.0)),
+                fdr_min_ante=int(config.get("fdr_min_ante", 2)),
+                fdr_max_ante=int(config.get("fdr_max_ante", 5)),
+                fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
+                fdr_max_replays=int(config.get("fdr_max_replays", 4)),
             )
         conn.send(("ready", int(os.getpid())))
         current_generation = initial_generation

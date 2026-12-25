@@ -532,10 +532,20 @@ class NativeTokenRolloutState:
         obs_version: str = "v7",
         deck: str = "b_red",
         back: str | None = None,
+        fdr_mix_ratio: float = 0.0,
+        fdr_min_ante: int = 2,
+        fdr_max_ante: int = 5,
+        fdr_ring_cap: int = 512,
+        fdr_max_replays: int = 4,
     ) -> None:
         self.obs_version = normalize_obs_version(obs_version)
         self.deck = str(deck or "b_red")
         self.back = None if back is None else str(back)
+        self.fdr_mix_ratio = float(fdr_mix_ratio)
+        self.fdr_min_ante = int(fdr_min_ante)
+        self.fdr_max_ante = int(fdr_max_ante)
+        self.fdr_ring_cap = int(fdr_ring_cap)
+        self.fdr_max_replays = int(fdr_max_replays)
         self.global_token_dim = global_token_dim_for_version(self.obs_version)
         self.group_dims = group_dims_for_version(self.obs_version)
         self.group_flat_dim = sum(
@@ -612,6 +622,11 @@ class NativeTokenRolloutState:
             obs_version=self.obs_version,
             deck=self.deck,
             back=self.back,
+            fdr_mix_ratio=self.fdr_mix_ratio,
+            fdr_min_ante=self.fdr_min_ante,
+            fdr_max_ante=self.fdr_max_ante,
+            fdr_ring_cap=self.fdr_ring_cap,
+            fdr_max_replays=self.fdr_max_replays,
         )
         if plr_manager is not None:
             if not hasattr(self.env, "push_reset_seed"):
@@ -766,6 +781,11 @@ def collect_rollout_native(
     profile_collector: bool = False,
     forward_fn: Any | None = None,
     fixed_buckets: bool = False,
+    fdr_mix_ratio: float = 0.0,
+    fdr_min_ante: int = 2,
+    fdr_max_ante: int = 5,
+    fdr_ring_cap: int = 512,
+    fdr_max_replays: int = 4,
 ) -> tuple[TokenRolloutBuffer, np.ndarray, np.ndarray, dict[str, Any]]:
     """Parallel token rollout collector backed by `NativeHybridVecEnv` zero-copy buffers.
 
@@ -794,6 +814,11 @@ def collect_rollout_native(
             obs_version=obs_version,
             deck=deck,
             back=back,
+            fdr_mix_ratio=fdr_mix_ratio,
+            fdr_min_ante=fdr_min_ante,
+            fdr_max_ante=fdr_max_ante,
+            fdr_ring_cap=fdr_ring_cap,
+            fdr_max_replays=fdr_max_replays,
         )
     elif normalize_obs_version(state.obs_version) != normalize_obs_version(obs_version):
         raise RuntimeError(
@@ -855,6 +880,8 @@ def collect_rollout_native(
     refused = 0
     truncated = 0
     episodes_completed = 0
+    fdr_episodes_completed = 0
+    fdr_wins = 0
     subset_play_steps = 0
     subset_discard_steps = 0
     subset_play_nonzero = 0
@@ -1392,6 +1419,13 @@ def collect_rollout_native(
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
                 truncated += 1 if is_truncated else 0
                 episodes_completed += 1
+                won_episode = bool(info.get("won", False))
+                is_fdr_restart = bool(info.get("is_fdr_restart", False))
+                fdr_source_ante = int(info.get("fdr_source_ante", 0))
+                if is_fdr_restart:
+                    fdr_episodes_completed += 1
+                    if won_episode:
+                        fdr_wins += 1
                 if use_plr:
                     ended_task = plr_manager.active_tasks[i]
                     reported_seed = str(info.get("run_seed", ""))
@@ -1418,10 +1452,12 @@ def collect_rollout_native(
                             "seed": str(ended_task.seed),
                             "stake": int(ended_task.stake),
                             "replay": bool(ended_task.is_replay),
-                            "won": bool(info.get("won", False)),
+                            "won": won_episode,
                             "ante": int(info.get("ante", 1)),
                             "steps": int(info.get("steps", 0)),
                             "truncated": is_truncated,
+                            "is_fdr_restart": is_fdr_restart,
+                            "fdr_source_ante": fdr_source_ante,
                         }
                     )
                 else:
@@ -1433,10 +1469,12 @@ def collect_rollout_native(
                                 int(episode_counters[i]),
                                 run_hard_seeds,
                             ),
-                            "won": bool(info.get("won", False)),
+                            "won": won_episode,
                             "ante": int(info.get("ante", 1)),
                             "steps": int(info.get("steps", 0)),
                             "truncated": is_truncated,
+                            "is_fdr_restart": is_fdr_restart,
+                            "fdr_source_ante": fdr_source_ante,
                         }
                     )
                 episode_counters[i] += 1
@@ -1503,9 +1541,17 @@ def collect_rollout_native(
     trunc_counts = {name: trunc_raw[i] for i, name in enumerate(TOKEN_GROUPS)}
     trunc_counts["total"] = sum(trunc_raw)
     elapsed = max(1e-9, time.perf_counter() - t0)
+    fdr_win_rate = (
+        round(float(fdr_wins) / float(fdr_episodes_completed), 6)
+        if fdr_episodes_completed > 0
+        else 0.0
+    )
     info = {
         "outcomes": outcomes,
         "episodes_completed": episodes_completed,
+        "fdr_episodes_completed": int(fdr_episodes_completed),
+        "fdr_wins": int(fdr_wins),
+        "fdr_win_rate": fdr_win_rate,
         "refused_actions": refused,
         "truncated_games": truncated,
         "stop_on_win": bool(state.stop_on_win),
@@ -1559,6 +1605,8 @@ def collect_rollout_native(
             "t_d2h_shm": round(float(prof_d2h), 4),
             "total": round(float(elapsed), 4),
         }
+    if float(getattr(state, "fdr_mix_ratio", 0.0)) > 0.0 and hasattr(env, "fdr_stats_json"):
+        info["fdr"] = json.loads(env.fdr_stats_json())
     return buffer, advantages, returns, info
 
 
@@ -1893,6 +1941,24 @@ class _MergedEnvProxy:
         tb = [int(v) for v in self._env_b.token_truncation_totals()]
         return [a + b for a, b in zip(ta, tb)]
 
+    def fdr_stats_json(self) -> str:
+        a = json.loads(self._env_a.fdr_stats_json())
+        b = json.loads(self._env_b.fdr_stats_json())
+        out = dict(a)
+        for key in (
+            "ring_len",
+            "captured",
+            "sampled",
+            "expired",
+            "evicted",
+            "discarded_wins",
+            "discarded_truncated",
+        ):
+            out[key] = int(a.get(key, 0) or 0) + int(b.get(key, 0) or 0)
+        out["ring_cap"] = int(a.get("ring_cap", 0) or 0) + int(b.get("ring_cap", 0) or 0)
+        out["enabled"] = bool(a.get("enabled") or b.get("enabled"))
+        return json.dumps(out)
+
 
 class NativePingPongRolloutState:
     """Two disjoint half-sized persistent native VecEnvs for A/B ping-pong overlap."""
@@ -1916,6 +1982,11 @@ class NativePingPongRolloutState:
         obs_version: str = "v7",
         deck: str = "b_red",
         back: str | None = None,
+        fdr_mix_ratio: float = 0.0,
+        fdr_min_ante: int = 2,
+        fdr_max_ante: int = 5,
+        fdr_ring_cap: int = 512,
+        fdr_max_replays: int = 4,
     ) -> None:
         if int(n_envs) < 2 or int(n_envs) % 2 != 0:
             raise ValueError(
@@ -1929,6 +2000,11 @@ class NativePingPongRolloutState:
         self.enable_subset_scorer = bool(enable_subset_scorer)
         self.pointer_mode = bool(pointer_mode)
         self.obs_version = normalize_obs_version(obs_version)
+        self.fdr_mix_ratio = float(fdr_mix_ratio)
+        self.fdr_min_ante = int(fdr_min_ante)
+        self.fdr_max_ante = int(fdr_max_ante)
+        self.fdr_ring_cap = int(fdr_ring_cap)
+        self.fdr_max_replays = int(fdr_max_replays)
         self.state_a = NativeTokenRolloutState(
             n_envs=self.half,
             n_threads=int(n_threads),
@@ -1947,6 +2023,11 @@ class NativePingPongRolloutState:
             obs_version=self.obs_version,
             deck=deck,
             back=back,
+            fdr_mix_ratio=self.fdr_mix_ratio,
+            fdr_min_ante=self.fdr_min_ante,
+            fdr_max_ante=self.fdr_max_ante,
+            fdr_ring_cap=self.fdr_ring_cap,
+            fdr_max_replays=self.fdr_max_replays,
         )
         self.state_b = NativeTokenRolloutState(
             n_envs=self.half,
@@ -1966,6 +2047,11 @@ class NativePingPongRolloutState:
             obs_version=self.obs_version,
             deck=deck,
             back=back,
+            fdr_mix_ratio=self.fdr_mix_ratio,
+            fdr_min_ante=self.fdr_min_ante,
+            fdr_max_ante=self.fdr_max_ante,
+            fdr_ring_cap=self.fdr_ring_cap,
+            fdr_max_replays=self.fdr_max_replays,
         )
         self.env = _MergedEnvProxy(self.state_a.env, self.state_b.env)
         self._buf_cache: dict[str, tuple[_FixedDeviceStepBuffers, _FixedDeviceStepBuffers]] = {}
@@ -2072,6 +2158,8 @@ def collect_rollout_native_pingpong(
     refused = 0
     truncated = 0
     episodes_completed = 0
+    fdr_episodes_completed = 0
+    fdr_wins = 0
     subset_play_steps = 0
     subset_discard_steps = 0
     subset_play_nonzero = 0
@@ -2365,6 +2453,7 @@ def collect_rollout_native_pingpong(
         idx: np.ndarray,
     ) -> None:
         nonlocal prof_rust, refused, truncated, episodes_completed
+        nonlocal fdr_episodes_completed, fdr_wins
         if prof_on:
             _t0 = time.perf_counter()
         infos = st.env.step_batch_pointer_full_zero_copy(
@@ -2409,15 +2498,24 @@ def collect_rollout_native_pingpong(
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
                 truncated += 1 if is_truncated else 0
                 episodes_completed += 1
+                won_episode = bool(info.get("won", False))
+                is_fdr_restart = bool(info.get("is_fdr_restart", False))
+                fdr_source_ante = int(info.get("fdr_source_ante", 0))
+                if is_fdr_restart:
+                    fdr_episodes_completed += 1
+                    if won_episode:
+                        fdr_wins += 1
                 outcomes.append(
                     {
                         "seed": native_outcome_seed(
                             st.env_prefix, i, int(st.episode_counters[i]), st.hard_seeds
                         ),
-                        "won": bool(info.get("won", False)),
+                        "won": won_episode,
                         "ante": int(info.get("ante", 1)),
                         "steps": int(info.get("steps", 0)),
                         "truncated": is_truncated,
+                        "is_fdr_restart": is_fdr_restart,
+                        "fdr_source_ante": fdr_source_ante,
                     }
                 )
                 st.episode_counters[i] += 1
@@ -2495,9 +2593,17 @@ def collect_rollout_native_pingpong(
         (half - int(state_a.dones.astype(bool, copy=False).sum()))
         + (half - int(state_b.dones.astype(bool, copy=False).sum()))
     )
+    fdr_win_rate = (
+        round(float(fdr_wins) / float(fdr_episodes_completed), 6)
+        if fdr_episodes_completed > 0
+        else 0.0
+    )
     info = {
         "outcomes": outcomes,
         "episodes_completed": episodes_completed,
+        "fdr_episodes_completed": int(fdr_episodes_completed),
+        "fdr_wins": int(fdr_wins),
+        "fdr_win_rate": fdr_win_rate,
         "refused_actions": refused,
         "truncated_games": truncated,
         "stop_on_win": bool(state.stop_on_win),
@@ -2545,6 +2651,10 @@ def collect_rollout_native_pingpong(
             "t_d2h_shm": round(float(prof_d2h), 4),
             "total": round(float(elapsed), 4),
         }
+    if float(getattr(state, "fdr_mix_ratio", 0.0)) > 0.0 and hasattr(
+        state.env, "fdr_stats_json"
+    ):
+        info["fdr"] = json.loads(state.env.fdr_stats_json())
     return buffer, advantages, returns, info
 
 

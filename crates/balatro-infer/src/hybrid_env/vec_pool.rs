@@ -169,6 +169,8 @@ pub struct HybridVecEnvCore {
     pub(super) reset_queues: Vec<ResetQueue>,
     pub(super) token_version: TokenVersion,
     pub(super) back: CenterId,
+    pub(super) fdr_config: FdrConfig,
+    pub(super) fdr_ring: Option<Arc<Mutex<FdrSnapshotRing>>>,
     pub(super) disc_buf: Vec<DiscardSubset>,
     pub(super) disc_scratch: crate::discard_subsets::DiscardScratch,
     outcomes_buf: Vec<StepOutcome>,
@@ -226,14 +228,59 @@ impl HybridVecEnvCore {
         token_version: TokenVersion,
         back: Option<CenterId>,
     ) -> Result<Self, String> {
+        Self::new_with_back_fdr(
+            n_envs,
+            n_threads,
+            stake,
+            stake_mixture,
+            seed_prefix,
+            max_steps,
+            reward_mode,
+            reward_config,
+            hard_seeds,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            back,
+            FdrConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_back_fdr(
+        n_envs: usize,
+        n_threads: usize,
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+        fdr_config: FdrConfig,
+    ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
         let n_envs = n_envs.max(1);
         let n_threads = n_threads.max(1).min(n_envs);
         let num_macro_actions = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
+        let fdr_ring = if fdr_config.enabled() {
+            Some(Arc::new(Mutex::new(FdrSnapshotRing::new(
+                fdr_config.ring_cap,
+                fdr_config.max_replays,
+            ))))
+        } else {
+            None
+        };
 
         let mut all_envs = Vec::with_capacity(n_envs);
         for rank in 0..n_envs {
-            let mut env = HybridEnvCore::new_with_back(
+            let mut env = HybridEnvCore::new_with_back_fdr_shared(
                 stake,
                 stake_mixture.clone(),
                 format!("{seed_prefix}W{rank}_"),
@@ -246,6 +293,8 @@ impl HybridVecEnvCore {
                 optimize_order,
                 token_version,
                 Some(back),
+                fdr_config,
+                fdr_ring.clone(),
             )?;
             env.hard_seed_offset = rank;
             all_envs.push(env);
@@ -304,6 +353,8 @@ impl HybridVecEnvCore {
             reset_queues,
             token_version,
             back,
+            fdr_config,
+            fdr_ring,
             disc_buf: Vec::new(),
             disc_scratch: crate::discard_subsets::DiscardScratch::default(),
             outcomes_buf: vec![StepOutcome::default(); n_envs],
@@ -476,6 +527,24 @@ impl HybridVecEnvCore {
 
     pub fn card_mask_attempts(&self) -> u64 {
         self.card_mask_attempts
+    }
+
+    #[inline]
+    pub fn fdr_enabled(&self) -> bool {
+        self.fdr_config.enabled()
+    }
+
+    pub fn fdr_ring_len(&self) -> usize {
+        self.fdr_ring
+            .as_ref()
+            .map_or(0, |ring| ring.lock().unwrap().len())
+    }
+
+    pub fn fdr_stats_json(&self) -> String {
+        match self.fdr_ring.as_ref() {
+            Some(ring) => ring.lock().unwrap().stats_json(self.fdr_config).to_string(),
+            None => fdr_disabled_stats_json(self.fdr_config).to_string(),
+        }
     }
 
     pub fn write_solver_card_masks_into(

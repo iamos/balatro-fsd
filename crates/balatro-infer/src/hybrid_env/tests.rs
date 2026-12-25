@@ -1771,3 +1771,203 @@ fn deck_back_parameter_supports_all_fifteen_decks_and_defaults_to_red() {
     assert_eq!(default_env.back, centers::B_RED);
     assert_eq!(default_env.snapshot.back, "b_red");
 }
+
+fn fdr_test_env(config: FdrConfig, stop_on_win: bool) -> HybridEnvCore {
+    let mut env = HybridEnvCore::new_with_back_fdr(
+        1,
+        Vec::new(),
+        "HYBRID_FDR_".to_string(),
+        200,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        stop_on_win,
+        false,
+        TokenVersion::V7,
+        None,
+        config,
+    )
+    .expect("fdr env init");
+    env.reset(Some(0)).expect("fdr env reset");
+    let mut game = env.game.take().expect("game");
+    game.gs.round_resets.ante = 2.0;
+    let game = ptr_normalize(&game);
+    ptr_resync_env(&mut env, game);
+    env
+}
+
+#[test]
+fn fdr_captures_at_blind_start_enqueues_on_loss_restores_and_expires() {
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 8,
+        max_replays: 2,
+    };
+    let mut env = fdr_test_env(cfg, false);
+    assert_eq!(env.fdr_pending_ante(), None);
+    assert_eq!(env.fdr_ring_len(), 0);
+
+    // BlindSelect -> SelectingHand (Ante 2, hands_played == 0) captures the pending snapshot.
+    let out_select = env.step(0, false).expect("select blind");
+    assert!(!out_select.refused);
+    assert_eq!(env.fdr_pending_ante(), Some(2));
+    assert_eq!(env.fdr_ring_len(), 0);
+    assert!(!out_select.is_fdr_restart);
+    assert_eq!(out_select.fdr_source_ante, 0);
+
+    // Force a loss; the pending snapshot moves into the ring.
+    {
+        let game = env.game.as_mut().expect("game");
+        game.gs.chips = 0.0;
+        game.gs.current_round.hands_left = 1.0;
+    }
+    let out_loss = env.step_with_card_mask(3, 1, false).expect("loss step");
+    assert!(
+        out_loss.done && !out_loss.won,
+        "expected loss, got done={} won={} refused={}",
+        out_loss.done,
+        out_loss.won,
+        out_loss.refused
+    );
+    assert_eq!(env.fdr_ring_len(), 1);
+    assert_eq!(env.fdr_pending_ante(), None);
+
+    // Auto-reset style reset: FDR restores the snapshot with the new episode seed.
+    env.reset(None).expect("fdr restore 1");
+    assert!(env.episode_fdr_restart);
+    assert_eq!(env.episode_fdr_source_ante, 2);
+    assert_eq!(env.fdr_ring_len(), 1);
+    assert_eq!(env.snapshot.phase, PhaseKind::SelectingHand);
+    let restored_seed = env.current_run_seed.clone();
+    assert_eq!(
+        env.game.as_ref().expect("restored game").gs.rng.seed_str(),
+        restored_seed
+    );
+    let out_after_restore = env
+        .step_with_card_mask(4, 1, false)
+        .expect("discard after restore");
+    assert!(out_after_restore.is_fdr_restart);
+    assert_eq!(out_after_restore.fdr_source_ante, 2);
+
+    // Second restore consumes max_replays=2 and removes the ring entry.
+    env.reset(None).expect("fdr restore 2");
+    assert!(env.episode_fdr_restart);
+    assert_eq!(env.fdr_ring_len(), 0);
+
+    // Third reset has an empty ring: fresh run and cleared flags.
+    env.reset(None).expect("fresh reset");
+    assert!(!env.episode_fdr_restart);
+    assert_eq!(env.episode_fdr_source_ante, 0);
+    assert_eq!(env.snapshot.phase, PhaseKind::BlindSelect);
+    let out_fresh = env.step(0, false).expect("fresh select blind");
+    assert!(!out_fresh.is_fdr_restart);
+    assert_eq!(out_fresh.fdr_source_ante, 0);
+}
+
+#[test]
+fn fdr_discards_pending_on_win_and_default_off_has_zero_state() {
+    // Default fdr_mix_ratio=0.0: runtime None, no pending/ring, info flags stay false/0.
+    let mut off = HybridEnvCore::new(
+        1,
+        Vec::new(),
+        "HYBRID_FDR_OFF_".to_string(),
+        200,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+    )
+    .expect("off env");
+    off.reset(Some(0)).expect("off reset");
+    assert!(off.fdr.is_none());
+    assert!(!off.fdr_enabled());
+    let out_off = off.step(0, false).expect("off select blind");
+    assert!(!out_off.is_fdr_restart);
+    assert_eq!(out_off.fdr_source_ante, 0);
+    assert_eq!(off.fdr_ring_len(), 0);
+    assert_eq!(off.fdr_pending_ante(), None);
+    let off_stats: serde_json::Value =
+        serde_json::from_str(&off.fdr_stats_json()).expect("off stats json");
+    assert_eq!(off_stats["enabled"], false);
+    assert_eq!(off_stats["ring_len"], 0);
+
+    // Win discards the pending candidate without pushing it into the ring.
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 8,
+        max_replays: 2,
+    };
+    let mut env = fdr_test_env(cfg, true);
+    let _ = env.step(0, false).expect("select blind");
+    assert_eq!(env.fdr_pending_ante(), Some(2));
+    env.game.as_mut().expect("game").gs.won = true;
+    let out_win = env
+        .step_with_card_mask(4, 1, false)
+        .expect("win transition step");
+    assert!(out_win.done && out_win.won);
+    assert_eq!(env.fdr_ring_len(), 0);
+    assert_eq!(env.fdr_pending_ante(), None);
+    let stats: serde_json::Value =
+        serde_json::from_str(&env.fdr_stats_json()).expect("win stats json");
+    assert_eq!(stats["discarded_wins"], 1);
+    assert_eq!(stats["captured"], 0);
+}
+
+#[test]
+fn vec_env_fdr_shares_config_and_ring_stats() {
+    let cfg = FdrConfig {
+        mix_ratio: 0.25,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 4,
+        max_replays: 2,
+    };
+    let mut core = HybridVecEnvCore::new_with_back_fdr(
+        2,
+        1,
+        1,
+        Vec::new(),
+        "HYBRID_FDR_VEC_".to_string(),
+        200,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+        None,
+        cfg,
+    )
+    .expect("vec fdr env");
+    assert!(core.fdr_enabled());
+    let (_obs, mut masks) = core.reset_all_vecs().expect("reset vecs");
+    for _ in 0..16 {
+        let mut actions = vec![0usize; core.len()];
+        for row in 0..core.len() {
+            for macro_id in 0..core.num_macro_actions() {
+                if masks[row * core.num_macro_actions() + macro_id] != 0 {
+                    actions[row] = macro_id;
+                    break;
+                }
+            }
+        }
+        let (_obs, next_masks, _outcomes) = core.step_batch_vecs(&actions).expect("vec step");
+        masks = next_masks;
+    }
+    let stats: serde_json::Value =
+        serde_json::from_str(&core.fdr_stats_json()).expect("vec fdr stats json");
+    assert_eq!(stats["enabled"], true);
+    assert_eq!(stats["mix_ratio"], 0.25);
+    assert_eq!(stats["ring_cap"], 4);
+    assert_eq!(stats["max_replays"], 2);
+    assert!(stats["ring_len"].as_u64().unwrap() <= 4);
+}

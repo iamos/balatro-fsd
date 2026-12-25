@@ -310,6 +310,39 @@ def main() -> None:
         action="store_true",
         help="Wrap async producer inference forward with torch.compile (experimental, default off).",
     )
+    parser.add_argument(
+        "--fdr-mix-ratio",
+        type=float,
+        default=0.0,
+        help=(
+            "Rust-internal Failure-Driven Restart: probability of restoring a buffered "
+            "Ante-window snapshot on reset (0.0 = OFF, default; v33b recommended 0.20-0.30)."
+        ),
+    )
+    parser.add_argument(
+        "--fdr-min-ante",
+        type=int,
+        default=2,
+        help="Inclusive minimum ante for FDR snapshot capture (default 2).",
+    )
+    parser.add_argument(
+        "--fdr-max-ante",
+        type=int,
+        default=5,
+        help="Inclusive maximum ante for FDR snapshot capture (default 5).",
+    )
+    parser.add_argument(
+        "--fdr-ring-cap",
+        type=int,
+        default=512,
+        help="Fixed FDR snapshot ring-buffer capacity (default 512).",
+    )
+    parser.add_argument(
+        "--fdr-max-replays",
+        type=int,
+        default=4,
+        help="Maximum restores per buffered FDR snapshot before removal (default 4).",
+    )
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument(
         "--value-clip",

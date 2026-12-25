@@ -130,6 +130,7 @@ pub(super) fn build_infos<'py>(
     py: Python<'py>,
     outcomes: Vec<StepOutcome>,
     full_infos: bool,
+    include_fdr_fields: bool,
 ) -> PyResult<StepInfos<'py>> {
     let n = outcomes.len();
     let mut rewards = Vec::with_capacity(n);
@@ -149,6 +150,10 @@ pub(super) fn build_infos<'py>(
             info.set_item("won", out.won)?;
             info.set_item("refused", out.refused)?;
             info.set_item("steps", out.steps)?;
+            if include_fdr_fields || ended || out.is_fdr_restart {
+                info.set_item("is_fdr_restart", out.is_fdr_restart)?;
+                info.set_item("fdr_source_ante", out.fdr_source_ante)?;
+            }
             if let Some(ref err) = out.refused_error {
                 info.set_item("refused_error", err)?;
             }
@@ -176,6 +181,7 @@ pub(super) fn build_infos_zero_copy<'py>(
     rewards_out: &mut [f32],
     dones_out: &mut [u8],
     full_infos: bool,
+    include_fdr_fields: bool,
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     let mut infos = Vec::with_capacity(if full_infos { outcomes.len() } else { 0 });
 
@@ -195,6 +201,10 @@ pub(super) fn build_infos_zero_copy<'py>(
             info.set_item("won", out.won)?;
             info.set_item("refused", out.refused)?;
             info.set_item("steps", out.steps)?;
+            if include_fdr_fields || ended || out.is_fdr_restart {
+                info.set_item("is_fdr_restart", out.is_fdr_restart)?;
+                info.set_item("fdr_source_ante", out.fdr_source_ante)?;
+            }
             if let Some(ref err) = out.refused_error {
                 info.set_item("refused_error", err)?;
             }
