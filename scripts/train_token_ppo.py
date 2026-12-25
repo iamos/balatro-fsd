@@ -512,6 +512,72 @@ def main() -> None:
     parser.add_argument("--target-kl", type=float, default=0.03)
     parser.add_argument("--gamma", type=float, default=0.998)
     parser.add_argument("--gae-lambda", type=float, default=0.94)
+    parser.add_argument(
+        "--gae-lambda-combat",
+        type=float,
+        default=None,
+        help="Optional two-timescale GAE lambda for selecting-hand steps (default None = --gae-lambda).",
+    )
+    parser.add_argument(
+        "--gae-lambda-macro",
+        type=float,
+        default=None,
+        help="Optional two-timescale GAE lambda for Shop/Pack/Blind-select steps (default None = --gae-lambda).",
+    )
+    parser.add_argument(
+        "--use-post-readout-queries",
+        action="store_true",
+        default=False,
+        help="Enable post-encoder learned query cross-attention readout (zero-init warm-start).",
+    )
+    parser.add_argument(
+        "--num-readout-queries",
+        type=int,
+        default=4,
+        help="Number of learned readout queries when --use-post-readout-queries is set (default 4).",
+    )
+    parser.add_argument(
+        "--use-split-phase-heads",
+        action="store_true",
+        default=False,
+        help="Split pointer_type_head and value_head into Combat vs Shop/Pack heads (copy-init warm-start).",
+    )
+    parser.add_argument(
+        "--ema-decay",
+        type=float,
+        default=0.0,
+        help="If > 0, maintain eval-only shadow EMA weights updated after each optimizer step (0.0 = OFF).",
+    )
+    parser.add_argument(
+        "--sub-ent-target-floor",
+        type=float,
+        default=0.0,
+        help="If > 0, adaptively adjust subset entropy coefficient to keep sub_ent >= floor (0.0 = OFF).",
+    )
+    parser.add_argument(
+        "--sub-ent-lr",
+        type=float,
+        default=0.15,
+        help="Multiplicative update rate for --sub-ent-target-floor (default 0.15).",
+    )
+    parser.add_argument(
+        "--sub-ent-coef-max",
+        type=float,
+        default=0.02,
+        help="Upper clamp for adaptive subset entropy coefficient (default 0.02).",
+    )
+    parser.add_argument(
+        "--include-pack-in-shop-ent",
+        action="store_true",
+        default=False,
+        help="Include pack_opening (phase==4) in shop_entropy telemetry/adaptive controller.",
+    )
+    parser.add_argument(
+        "--fix-trailing-microbatch-weight",
+        action="store_true",
+        default=False,
+        help="Normalize trailing partial microbatch grad weight by minibatch_size and avoid scaling raw ent sums.",
+    )
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
 
     # Teacher KL schedule

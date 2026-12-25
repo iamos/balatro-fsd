@@ -380,6 +380,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         critic_vmin: float = 0.0,
         critic_vmax: float = 1.0,
         critic_sigma_ratio: float = 0.75,
+        use_post_readout_queries: bool = False,
+        num_readout_queries: int = 4,
+        use_split_phase_heads: bool = False,
     ) -> None:
         super().__init__()
         normalized_version = normalize_obs_version(obs_version)
@@ -537,6 +540,45 @@ class BalatroEntityTokenTransformer(nn.Module):
             enable_nested_tensor=False,
         )
         self.norm = nn.LayerNorm(d_model)
+        self.use_post_readout_queries = bool(use_post_readout_queries)
+        self.num_readout_queries = int(num_readout_queries)
+        if self.use_post_readout_queries:
+            if self.num_readout_queries < 1:
+                raise ValueError(
+                    f"num_readout_queries must be >= 1, got {self.num_readout_queries}"
+                )
+            self.readout_queries: nn.Parameter | None = nn.Parameter(
+                torch.randn(1, self.num_readout_queries, d_model) * 0.02
+            )
+            self.readout_attn: nn.MultiheadAttention | None = nn.MultiheadAttention(
+                embed_dim=d_model,
+                num_heads=nhead,
+                dropout=dropout,
+                batch_first=True,
+            )
+            self.readout_norm: nn.LayerNorm | None = nn.LayerNorm(d_model)
+            self.readout_proj: nn.Linear | None = nn.Linear(
+                self.num_readout_queries * d_model, d_model
+            )
+            # Zero-init residual projection guarantees 0-ULP function-preserving warm-start.
+            nn.init.zeros_(self.readout_proj.weight)
+            nn.init.zeros_(self.readout_proj.bias)
+        else:
+            self.readout_queries = None
+            self.readout_attn = None
+            self.readout_norm = None
+            self.readout_proj = None
+        self.use_split_phase_heads = bool(use_split_phase_heads)
+        if self.use_split_phase_heads:
+            if policy_head_mode != "pointer_v1":
+                raise ValueError(
+                    "use_split_phase_heads=True requires policy_head_mode='pointer_v1'"
+                )
+            if use_privileged_critic:
+                raise ValueError(
+                    "use_split_phase_heads=True cannot be combined with "
+                    "use_privileged_critic=True"
+                )
         self.pointer_action_types = POINTER_NUM_ACTION_TYPES
         self.pointer_entity_seq_len = POINTER_ENTITY_SEQ_LEN
         self.pointer_card_entity_slots = POINTER_CARD_ENTITY_SLOTS
@@ -571,9 +613,26 @@ class BalatroEntityTokenTransformer(nn.Module):
             # plus an autoregressive hand-card target pointer for selection-taking
             # consumables and pack cards. Play/Discard still use SubsetScorerHead.
             self.policy_head = None
-            self.pointer_type_head = nn.Linear(d_model, POINTER_NUM_ACTION_TYPES)
-            nn.init.orthogonal_(self.pointer_type_head.weight, gain=0.01)
-            nn.init.constant_(self.pointer_type_head.bias, 0.0)
+            if self.use_split_phase_heads:
+                self.pointer_type_head = None
+                self.pointer_type_head_combat: nn.Linear | None = nn.Linear(
+                    d_model, POINTER_NUM_ACTION_TYPES
+                )
+                self.pointer_type_head_shop: nn.Linear | None = nn.Linear(
+                    d_model, POINTER_NUM_ACTION_TYPES
+                )
+                for _head in (
+                    self.pointer_type_head_combat,
+                    self.pointer_type_head_shop,
+                ):
+                    nn.init.orthogonal_(_head.weight, gain=0.01)
+                    nn.init.constant_(_head.bias, 0.0)
+            else:
+                self.pointer_type_head = nn.Linear(d_model, POINTER_NUM_ACTION_TYPES)
+                nn.init.orthogonal_(self.pointer_type_head.weight, gain=0.01)
+                nn.init.constant_(self.pointer_type_head.bias, 0.0)
+                self.pointer_type_head_combat = None
+                self.pointer_type_head_shop = None
             self.pointer_type_embed = nn.Embedding(POINTER_NUM_ACTION_TYPES, d_model)
             nn.init.normal_(self.pointer_type_embed.weight, mean=0.0, std=0.02)
             self.pointer_entity_query = nn.Linear(d_model * 2, d_model)
@@ -605,12 +664,33 @@ class BalatroEntityTokenTransformer(nn.Module):
                 self.critic_vmin, self.critic_vmax, self.critic_num_bins + 1, dtype=torch.float32
             )
             centers = 0.5 * (edges[:-1] + edges[1:])
-            self.value_head = nn.Linear(d_model, self.critic_num_bins)
-            nn.init.normal_(self.value_head.weight, mean=0.0, std=0.01)
-            nn.init.zeros_(self.value_head.bias)
+            if self.use_split_phase_heads:
+                self.value_head = None
+                self.value_head_combat: nn.Linear | None = nn.Linear(
+                    d_model, self.critic_num_bins
+                )
+                self.value_head_shop: nn.Linear | None = nn.Linear(
+                    d_model, self.critic_num_bins
+                )
+                for _vh in (self.value_head_combat, self.value_head_shop):
+                    nn.init.normal_(_vh.weight, mean=0.0, std=0.01)
+                    nn.init.zeros_(_vh.bias)
+            else:
+                self.value_head = nn.Linear(d_model, self.critic_num_bins)
+                nn.init.normal_(self.value_head.weight, mean=0.0, std=0.01)
+                nn.init.zeros_(self.value_head.bias)
+                self.value_head_combat = None
+                self.value_head_shop = None
             self.register_buffer("_hl_bin_centers", centers, persistent=False)
         else:
-            self.value_head = nn.Linear(d_model, 1)
+            if self.use_split_phase_heads:
+                self.value_head = None
+                self.value_head_combat = nn.Linear(d_model, 1)
+                self.value_head_shop = nn.Linear(d_model, 1)
+            else:
+                self.value_head = nn.Linear(d_model, 1)
+                self.value_head_combat = None
+                self.value_head_shop = None
         self.p_win_head = nn.Linear(d_model, 1)
         self.ante_head = nn.Linear(d_model, 1)
         # Training-only asymmetric critic reading `[cls_out.detach(), privileged_vec]`.
@@ -905,6 +985,47 @@ class BalatroEntityTokenTransformer(nn.Module):
                 cls_out.dtype
             )
         cls_out = self.norm(cls_out)
+        if self.use_post_readout_queries:
+            assert (
+                self.readout_queries is not None
+                and self.readout_attn is not None
+                and self.readout_norm is not None
+                and self.readout_proj is not None
+            )
+            kv = encoded[:, 1:, :].to(dtype=self.readout_queries.dtype)
+            kpm = full_pad_mask[:, 1:]
+            all_pad = kpm.all(dim=1)
+            has_all_pad = bool(all_pad.any().item()) if kpm.device.type == "cpu" else False
+            if kpm.device.type != "cpu":
+                # Avoid host sync on GPU: unconditionally protect empty rows safely.
+                kpm_safe = torch.where(
+                    all_pad.unsqueeze(1)
+                    & (torch.arange(kpm.shape[1], device=kpm.device).unsqueeze(0) == 0),
+                    torch.zeros_like(kpm),
+                    kpm,
+                )
+                q = self.readout_queries.expand(kv.shape[0], -1, -1)
+                q_out, _ = self.readout_attn(
+                    q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
+                )
+                q_out = torch.where(
+                    all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
+                )
+            else:
+                kpm_safe = kpm
+                if has_all_pad:
+                    kpm_safe = kpm.clone()
+                    kpm_safe[all_pad, 0] = False
+                q = self.readout_queries.expand(kv.shape[0], -1, -1)
+                q_out, _ = self.readout_attn(
+                    q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
+                )
+                if has_all_pad:
+                    q_out = torch.where(
+                        all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
+                    )
+            q_flat = self.readout_norm(q_out).reshape(kv.shape[0], -1)
+            cls_out = cls_out + self.readout_proj(q_flat).to(dtype=cls_out.dtype)
         hand_out = None
         hand_pad_mask = None
         if self.enable_subset_scorer:
@@ -921,6 +1042,18 @@ class BalatroEntityTokenTransformer(nn.Module):
             assert self.policy_head is not None
             return self.policy_head(cls_out)
         if self.policy_head_mode == "pointer_v1":
+            if self.use_split_phase_heads:
+                assert (
+                    self.pointer_type_head_combat is not None
+                    and self.pointer_type_head_shop is not None
+                )
+                is_combat = (global_feats[:, 1] > 0.5).unsqueeze(-1)
+                return torch.where(
+                    is_combat,
+                    self.pointer_type_head_combat(cls_out),
+                    self.pointer_type_head_shop(cls_out),
+                )
+            assert self.pointer_type_head is not None
             return self.pointer_type_head(cls_out)
         phase_oh = global_feats[:, :6].to(dtype=cls_out.dtype)
         w_blind = (phase_oh[:, 0:1] + phase_oh[:, 2:3]).clamp(0.0, 1.0)
@@ -1629,13 +1762,36 @@ class BalatroEntityTokenTransformer(nn.Module):
         else:
             value_in = cls_out.detach() if self.detach_value_trunk else cls_out
             aux_in = cls_out
-            if self.critic_mode == "hl_gauss":
+            if self.use_split_phase_heads:
+                assert (
+                    self.value_head_combat is not None
+                    and self.value_head_shop is not None
+                )
+                is_combat = (global_feats[:, 1] > 0.5).unsqueeze(-1)
+                raw_v = torch.where(
+                    is_combat,
+                    self.value_head_combat(value_in),
+                    self.value_head_shop(value_in),
+                )
+                if self.critic_mode == "hl_gauss":
+                    value_logits_out = raw_v
+                    centers = self._hl_bin_centers.to(
+                        device=value_logits_out.device, dtype=torch.float32
+                    )
+                    value = (F.softmax(value_logits_out.float(), dim=-1) * centers).sum(
+                        dim=-1
+                    )
+                else:
+                    value = raw_v.squeeze(-1)
+            elif self.critic_mode == "hl_gauss":
+                assert self.value_head is not None
                 value_logits_out = self.value_head(value_in)
                 centers = self._hl_bin_centers.to(
                     device=value_logits_out.device, dtype=torch.float32
                 )
                 value = (F.softmax(value_logits_out.float(), dim=-1) * centers).sum(dim=-1)
             else:
+                assert self.value_head is not None
                 value = self.value_head(value_in).squeeze(-1)
         out = {
             "policy_logits": policy_logits,
@@ -1764,6 +1920,9 @@ def model_kwargs_from_config(
         "critic_vmin": float(cfg.get("critic_vmin", 0.0)),
         "critic_vmax": float(cfg.get("critic_vmax", 1.0)),
         "critic_sigma_ratio": float(cfg.get("critic_sigma_ratio", 0.75)),
+        "use_post_readout_queries": bool(cfg.get("use_post_readout_queries", False)),
+        "num_readout_queries": int(cfg.get("num_readout_queries", 4)),
+        "use_split_phase_heads": bool(cfg.get("use_split_phase_heads", False)),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))

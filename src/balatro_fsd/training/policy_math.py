@@ -102,6 +102,8 @@ PHASE_HEAD: tuple[str, ...] = (
 )
 CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
     "value_head.",
+    "value_head_combat.",
+    "value_head_shop.",
     "p_win_head.",
     "ante_head.",
     "critic_mlp.",
@@ -1152,8 +1154,17 @@ def compute_gae_2d(
     *,
     gamma: float,
     gae_lambda: float,
+    phase_idx: np.ndarray | None = None,
+    gae_lambda_combat: float | None = None,
+    gae_lambda_macro: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Vectorized 2D ``[n_envs, steps]`` float64 GAE (0-ULP identical to scalar loop)."""
+    """Vectorized 2D ``[n_envs, steps]`` float64 GAE (0-ULP identical to scalar loop).
+
+    When ``phase_idx`` and at least one of ``gae_lambda_combat`` / ``gae_lambda_macro``
+    are supplied (and differ from ``gae_lambda``), applies ``gae_lambda_combat`` to
+    selecting-hand steps (``phase_idx == 1``) and ``gae_lambda_macro`` to Shop/Pack/
+    Blind-select boundaries. ``gamma`` is left untouched.
+    """
     r2 = np.asarray(rewards, dtype=np.float64)
     v2 = np.asarray(values, dtype=np.float64)
     d2 = np.asarray(dones, dtype=bool)
@@ -1164,15 +1175,38 @@ def compute_gae_2d(
     adv2 = np.zeros((n_envs, steps), dtype=np.float32)
     last_adv = np.zeros(n_envs, dtype=np.float64)
     g = float(gamma)
-    gl = g * float(gae_lambda)
+    use_split_lam = False
+    lam_c = float(gae_lambda)
+    lam_m = float(gae_lambda)
+    if phase_idx is not None and (
+        gae_lambda_combat is not None or gae_lambda_macro is not None
+    ):
+        lam_c = float(gae_lambda if gae_lambda_combat is None else gae_lambda_combat)
+        lam_m = float(gae_lambda if gae_lambda_macro is None else gae_lambda_macro)
+        use_split_lam = not (lam_c == float(gae_lambda) and lam_m == float(gae_lambda))
     # Match exact per-step IEEE-754 float32->float64 semantics of scalar `compute_gae`.
     r_f = np.asarray(rewards, dtype=np.float32).astype(np.float64)
     v_f = np.asarray(values, dtype=np.float32).astype(np.float64)
     nv_f = np.asarray(next_values, dtype=np.float32).astype(np.float64)
-    for t in range(steps - 1, -1, -1):
-        delta = r_f[:, t] + g * nv_f[:, t] - v_f[:, t]
-        last_adv = np.where(d2[:, t], delta, delta + gl * last_adv)
-        adv2[:, t] = last_adv.astype(np.float32)
+    if use_split_lam:
+        p2 = np.asarray(phase_idx, dtype=np.int64)
+        if p2.shape != r2.shape:
+            raise ValueError(
+                f"GAE 2D phase_idx shape mismatch: got {p2.shape}, expected {r2.shape}"
+            )
+        gl_c = g * lam_c
+        gl_m = g * lam_m
+        for t in range(steps - 1, -1, -1):
+            delta = r_f[:, t] + g * nv_f[:, t] - v_f[:, t]
+            gl_t = np.where(p2[:, t] == 1, gl_c, gl_m)
+            last_adv = np.where(d2[:, t], delta, delta + gl_t * last_adv)
+            adv2[:, t] = last_adv.astype(np.float32)
+    else:
+        gl = g * float(gae_lambda)
+        for t in range(steps - 1, -1, -1):
+            delta = r_f[:, t] + g * nv_f[:, t] - v_f[:, t]
+            last_adv = np.where(d2[:, t], delta, delta + gl * last_adv)
+            adv2[:, t] = last_adv.astype(np.float32)
     returns2 = adv2 + np.asarray(values, dtype=np.float32)
     return adv2, returns2
 
@@ -1398,6 +1432,32 @@ def update_adaptive_shop_ent_mult(
         return cur
     delta = float(ent_lr) * (float(target_entropy) - ent_val)
     delta = min(2.0, max(-2.0, delta))
+    nxt = cur * math.exp(delta)
+    return min(upper, max(base, nxt))
+
+
+def update_adaptive_sub_ent_coef(
+    current_coef: float,
+    subset_entropy: float | None,
+    *,
+    target_floor: float,
+    base_coef: float,
+    max_coef: float,
+    ent_lr: float = 0.15,
+) -> float:
+    """Dual-style multiplicative update keeping subset entropy >= `target_floor`."""
+    base = max(0.0, float(base_coef))
+    upper = max(base, float(max_coef))
+    cur = min(upper, max(base, float(current_coef)))
+    if float(target_floor) <= 0.0 or subset_entropy is None:
+        return cur
+    ent_val = float(subset_entropy)
+    if not math.isfinite(ent_val):
+        return cur
+    delta = float(ent_lr) * (float(target_floor) - ent_val)
+    delta = min(2.0, max(-2.0, delta))
+    if cur == 0.0 and delta > 0.0:
+        cur = min(upper, 1.0e-4)
     nxt = cur * math.exp(delta)
     return min(upper, max(base, nxt))
 

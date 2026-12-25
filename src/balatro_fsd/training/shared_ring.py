@@ -555,6 +555,12 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
         kwargs["play_score_prior_init"] = float(flags["play_score_prior_init"])
         kwargs["policy_head_mode"] = str(flags["policy_head_mode"])
         kwargs["detach_value_trunk"] = bool(flags["detach_value_trunk"])
+        if "use_post_readout_queries" in flags:
+            kwargs["use_post_readout_queries"] = bool(flags["use_post_readout_queries"])
+        if "num_readout_queries" in flags:
+            kwargs["num_readout_queries"] = int(flags["num_readout_queries"])
+        if "use_split_phase_heads" in flags:
+            kwargs["use_split_phase_heads"] = bool(flags["use_split_phase_heads"])
         model = mod.BalatroEntityTokenTransformer(**kwargs)
         if hasattr(model, "use_bf16_autocast"):
             model.use_bf16_autocast = producer_bf16

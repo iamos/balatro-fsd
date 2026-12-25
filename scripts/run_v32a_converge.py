@@ -773,6 +773,8 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
         "--shop-ent-mult-max",
         repr(float(args.shop_ent_mult_max)),
     ]
+    if float(getattr(args, "ema_decay", 0.0) or 0.0) > 0.0:
+        flags.extend(["--ema-decay", repr(float(args.ema_decay))])
     flags.extend(str(x) for x in (args.extra_train_flag or []))
     return flags
 
@@ -842,6 +844,9 @@ def build_v32a_segment_spec(
         eval_torch_threads=int(args.eval_torch_threads),
         segment_start_global_cycle=int(online.get("ppo_cycle", 0) or 0),
         extra_train_flags=_extra_v32a_train_flags(args),
+        extra_eval_flags=(
+            ["--use-ema-eval"] if bool(getattr(args, "use_ema_eval", False)) else []
+        ),
     )
 
 
@@ -1127,6 +1132,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--eval-n-threads", type=int, default=16)
     p.add_argument("--eval-torch-threads", type=int, default=2)
     p.add_argument("--cutoff-time", default=None)
+    p.add_argument("--ema-decay", type=float, default=0.0)
+    p.add_argument("--use-ema-eval", action="store_true", default=False)
     p.add_argument("--extra-train-flag", action="append", default=[])
     p.add_argument("--dry-run", action="store_true")
     return p
