@@ -107,6 +107,14 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
     "value_head.",
     "value_head_combat.",
     "value_head_shop.",
+    "value_skip_combat.",
+    "value_skip_shop.",
+    "value_head_priv_combat.",
+    "value_head_priv_shop.",
+    "value_priv_skip_combat.",
+    "value_priv_skip_shop.",
+    "value_priv_extra_combat.",
+    "value_priv_extra_shop.",
     "p_win_head.",
     "ante_head.",
     "critic_mlp.",
@@ -272,17 +280,17 @@ def adapt_state_dict_for_v33a_warmstart(
     d_model: int | None = None,
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+    separate_physics_skip_heads: bool = False,
+    use_dual_privileged_critic: bool = False,
+    priv_dim: int = 32,
 ) -> dict[str, torch.Tensor]:
-    """Copy-init split Combat/Shop heads (and zero-pad concat/skip tail) for 0-ULP step 0."""
+    """Copy-init split Combat/Shop heads (and zero-pad concat/skip/priv tails) for 0-ULP step 0."""
     out = dict(state_dict)
     fuse_concat = str(readout_fuse_mode or "add") == "concat"
     skip_extra = int(physics_skip_dim) if use_physics_skip else 0
     if skip_extra < 0 or skip_extra > PHYSICS_SUMMARY_DIM:
         raise ValueError(f"physics_skip_dim out of range: {physics_skip_dim}")
     if d_model is None:
-        # `global_proj.0.weight` is Linear(global_token_dim, d_model) in every
-        # BalatroEntityTokenTransformer checkpoint, so its output width is an
-        # exact, layout-independent source for d_model.
         global_w = out.get("global_proj.0.weight")
         if global_w is None or global_w.ndim != 2 or int(global_w.shape[0]) <= 0:
             raise ValueError(
@@ -291,10 +299,11 @@ def adapt_state_dict_for_v33a_warmstart(
             )
         d_model = int(global_w.shape[0])
 
+    dm = int(d_model)
+    base_width = dm * 2 if fuse_concat else dm
+
     def _expand_or_clone(w: torch.Tensor) -> torch.Tensor:
         cur_width = int(w.shape[1])
-        dm = int(d_model)
-        base_width = dm * 2 if fuse_concat else dm
         target_width = base_width + skip_extra
         if cur_width == target_width:
             return w.clone()
@@ -324,9 +333,12 @@ def adapt_state_dict_for_v33a_warmstart(
             out["pointer_type_head_combat.bias"] = b.clone()
             out["pointer_type_head_shop.weight"] = _expand_or_clone(w)
             out["pointer_type_head_shop.bias"] = b.clone()
-        elif fuse_concat:
+        elif fuse_concat or use_physics_skip:
             for k in ("pointer_type_head_combat.weight", "pointer_type_head_shop.weight"):
-                if k in out:
+                if k in out and not (
+                    separate_physics_skip_heads
+                    and k.replace("_head_", "_skip_") in out
+                ):
                     out[k] = _expand_or_clone(out[k])
         if "value_head.weight" in out and "value_head_combat.weight" not in out:
             vw = out.pop("value_head.weight")
@@ -335,10 +347,62 @@ def adapt_state_dict_for_v33a_warmstart(
             out["value_head_combat.bias"] = vb.clone()
             out["value_head_shop.weight"] = _expand_or_clone(vw)
             out["value_head_shop.bias"] = vb.clone()
-        elif fuse_concat:
+        elif fuse_concat or use_physics_skip:
             for k in ("value_head_combat.weight", "value_head_shop.weight"):
-                if k in out:
+                if k in out and not (
+                    separate_physics_skip_heads
+                    and k.replace("_head_", "_skip_") in out
+                ):
                     out[k] = _expand_or_clone(out[k])
+
+        if separate_physics_skip_heads and skip_extra > 0:
+            for head_k, skip_k in (
+                ("pointer_type_head_combat.weight", "pointer_type_skip_combat.weight"),
+                ("pointer_type_head_shop.weight", "pointer_type_skip_shop.weight"),
+                ("value_head_combat.weight", "value_skip_combat.weight"),
+                ("value_head_shop.weight", "value_skip_shop.weight"),
+            ):
+                if head_k in out and skip_k not in out:
+                    w = out[head_k]
+                    if int(w.shape[1]) == base_width + skip_extra:
+                        out[head_k] = w[:, :base_width].clone()
+                        out[skip_k] = w[:, base_width:].clone()
+                    elif int(w.shape[1]) == base_width:
+                        out[head_k] = w.clone()
+                        out[skip_k] = w.new_zeros((int(w.shape[0]), skip_extra))
+                    else:
+                        raise ValueError(
+                            f"Cannot split skip columns from {head_k} shape {tuple(w.shape)} "
+                            f"(base={base_width}, skip={skip_extra})"
+                        )
+
+        if use_dual_privileged_critic:
+            pdim = int(priv_dim)
+            for phase in ("combat", "shop"):
+                pub_w_k = f"value_head_{phase}.weight"
+                pub_b_k = f"value_head_{phase}.bias"
+                priv_w_k = f"value_head_priv_{phase}.weight"
+                priv_b_k = f"value_head_priv_{phase}.bias"
+                if priv_w_k not in out and pub_w_k in out and pub_b_k in out:
+                    pub_w = out[pub_w_k]
+                    pub_b = out[pub_b_k]
+                    if separate_physics_skip_heads and skip_extra > 0:
+                        pub_sk_k = f"value_skip_{phase}.weight"
+                        priv_sk_k = f"value_priv_skip_{phase}.weight"
+                        priv_ex_k = f"value_priv_extra_{phase}.weight"
+                        out[priv_w_k] = pub_w.clone()
+                        out[priv_b_k] = pub_b.clone()
+                        if pub_sk_k in out and priv_sk_k not in out:
+                            out[priv_sk_k] = out[pub_sk_k].clone()
+                        if priv_ex_k not in out:
+                            out[priv_ex_k] = pub_w.new_zeros((int(pub_w.shape[0]), pdim))
+                    else:
+                        expanded = pub_w.new_zeros(
+                            (int(pub_w.shape[0]), int(pub_w.shape[1]) + pdim)
+                        )
+                        expanded[:, : int(pub_w.shape[1])] = pub_w
+                        out[priv_w_k] = expanded
+                        out[priv_b_k] = pub_b.clone()
     return out
 
 
@@ -360,6 +424,8 @@ def load_token_checkpoint(
     readout_fuse_mode: str | None = None,
     use_physics_skip: bool | None = None,
     physics_skip_dim: int | None = None,
+    separate_physics_skip_heads: bool | None = None,
+    use_dual_privileged_critic: bool | None = None,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Load a token checkpoint for online training or frozen evaluation.
@@ -432,6 +498,12 @@ def load_token_checkpoint(
     if physics_skip_dim is not None:
         kwargs["physics_skip_dim"] = int(physics_skip_dim)
         cfg["physics_skip_dim"] = int(physics_skip_dim)
+    if separate_physics_skip_heads is not None:
+        kwargs["separate_physics_skip_heads"] = bool(separate_physics_skip_heads)
+        cfg["separate_physics_skip_heads"] = bool(separate_physics_skip_heads)
+    if use_dual_privileged_critic is not None:
+        kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
+        cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
     model = BalatroEntityTokenTransformer(**kwargs)
     if use_ema:
         if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
@@ -441,8 +513,11 @@ def load_token_checkpoint(
         state_dict = dict(ckpt["state_dict"])
     if upgrade_v8_to_v9:
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
-    if bool(kwargs.get("use_split_phase_heads", False)) or bool(
-        kwargs.get("use_physics_skip", False)
+    if (
+        bool(kwargs.get("use_split_phase_heads", False))
+        or bool(kwargs.get("use_physics_skip", False))
+        or bool(kwargs.get("separate_physics_skip_heads", False))
+        or bool(kwargs.get("use_dual_privileged_critic", False))
     ):
         state_dict = adapt_state_dict_for_v33a_warmstart(
             state_dict,
@@ -451,6 +526,13 @@ def load_token_checkpoint(
             d_model=int(model.d_model),
             use_physics_skip=bool(kwargs.get("use_physics_skip", False)),
             physics_skip_dim=int(kwargs.get("physics_skip_dim", PHYSICS_SUMMARY_DIM)),
+            separate_physics_skip_heads=bool(
+                kwargs.get("separate_physics_skip_heads", False)
+            ),
+            use_dual_privileged_critic=bool(
+                kwargs.get("use_dual_privileged_critic", False)
+            ),
+            priv_dim=int(kwargs.get("priv_dim", 32)),
         )
     try:
         model.load_state_dict(state_dict)

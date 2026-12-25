@@ -229,11 +229,13 @@ def _probe_cuda_microbatch(
             device=device,
         )
         pad = torch.zeros((batch_size, seq_len), dtype=torch.bool, device=device)
+        from balatro_fsd.training.token_model import model_uses_privileged_inputs
+
         priv = (
             torch.zeros(
                 (batch_size, int(model.priv_dim)), dtype=torch.float32, device=device
             )
-            if getattr(model, "use_privileged_critic", False)
+            if model_uses_privileged_inputs(model)
             else None
         )
         fwd_kwargs: dict[str, Any] = {"privileged": priv}

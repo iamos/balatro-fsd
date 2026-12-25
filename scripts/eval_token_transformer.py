@@ -53,6 +53,7 @@ from balatro_fsd.training.token_model import (
     SUBSET_FEAT_DIM,
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
+    compute_skip_l2_ratios,
     model_kwargs_from_config,
 )
 from balatro_fsd.training.token_online import (
@@ -906,9 +907,12 @@ def _run_student_pointer_native(
     outcomes_list = summary.get("outcomes") or []
     missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
     val_ece = val_cal_tracker.finalize(outcomes_list)
+    skip_l2_ratios = compute_skip_l2_ratios(model)
     repr_health = repr_collector.finalize() if repr_collector is not None else None
     if repr_health is not None:
         repr_health["val_ece"] = val_ece
+        if skip_l2_ratios:
+            repr_health["skip_l2_ratios"] = skip_l2_ratios
     diagnostic_flags = compute_eval_diagnostic_flags(
         games=int(summary.get("games", args.games)),
         missed_oneshot_audit=missed_oneshot_audit,
@@ -974,6 +978,7 @@ def _run_student_pointer_native(
         "inf_count": int(inf_count),
         "missed_oneshot_audit": missed_oneshot_audit,
         "val_ece": val_ece,
+        "skip_l2_ratios": skip_l2_ratios or None,
         "repr_health": repr_health,
         "diagnostic_flags": diagnostic_flags,
         "pointer_telemetry": {

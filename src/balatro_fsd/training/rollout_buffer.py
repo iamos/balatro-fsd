@@ -47,6 +47,7 @@ from balatro_fsd.training.token_model import (
     SUBSET_FEAT_DIM,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
+    model_uses_privileged_inputs,
     next_fixed_bucket,
     pad_first_dim,
 )
@@ -1388,7 +1389,7 @@ def evaluate_buffer(
     buckets = ValueBucketMetrics()
     was_training = model.training
     model.eval()
-    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    use_priv = model_uses_privileged_inputs(model)
     pointer_mode = bool(
         getattr(buffer, "pointer_mode", False)
         or getattr(model, "policy_head_mode", "") == "pointer_v1"

@@ -567,6 +567,31 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
             if last_metrics.get("pre_ev_shop") is not None
             else None
         ),
+        "pre_ev_blind_priv": (
+            float(last_metrics["pre_ev_blind_priv"])
+            if last_metrics.get("pre_ev_blind_priv") is not None
+            else None
+        ),
+        "pre_ev_shop_priv": (
+            float(last_metrics["pre_ev_shop_priv"])
+            if last_metrics.get("pre_ev_shop_priv") is not None
+            else None
+        ),
+        "pre_ev_blind_pub": (
+            float(last_metrics["pre_ev_blind_pub"])
+            if last_metrics.get("pre_ev_blind_pub") is not None
+            else None
+        ),
+        "pre_ev_shop_pub": (
+            float(last_metrics["pre_ev_shop_pub"])
+            if last_metrics.get("pre_ev_shop_pub") is not None
+            else None
+        ),
+        "skip_l2_ratios": (
+            dict(last_metrics["skip_l2_ratios"])
+            if isinstance(last_metrics.get("skip_l2_ratios"), dict)
+            else None
+        ),
         "module_update_ratios": (
             dict(last_metrics["module_update_ratios"])
             if isinstance(last_metrics.get("module_update_ratios"), dict)
@@ -602,6 +627,7 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "dormant_pct_per_layer": None,
         "dormant_pct_mean": None,
         "val_ece": None,
+        "skip_l2_ratios": None,
     }
     if eval_gold_json is None:
         return out
@@ -645,6 +671,10 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
             out["val_ece"] = rh.get("val_ece")
     if out["val_ece"] is None and student.get("val_ece") is not None:
         out["val_ece"] = student.get("val_ece")
+    if isinstance(student.get("skip_l2_ratios"), dict):
+        out["skip_l2_ratios"] = dict(student["skip_l2_ratios"])
+    elif isinstance(rh.get("skip_l2_ratios"), dict):
+        out["skip_l2_ratios"] = dict(rh["skip_l2_ratios"])
     return out
 
 
@@ -826,8 +856,21 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         mu_txt = " ".join(
             f"{k}={mu[k]:.2e}" for k in ("encoder", "readout", "macro_head", "subset_head", "value_head") if k in mu
         ) or "-"
+        sk = h.get("skip_l2_ratios") or {}
+        sk_txt = (
+            " skip_l2=[" + " ".join(f"{k}={float(sk[k]):.4f}" for k in ("pol_combat", "pol_shop", "val_combat", "val_shop") if k in sk) + "]"
+            if sk
+            else ""
+        )
+        ev_d_txt = ""
+        if h.get("pre_ev_blind_priv") is not None or h.get("pre_ev_blind_pub") is not None:
+            bp = _fmt_num(h.get("pre_ev_blind_priv"), "5.3f").strip()
+            sp_ = _fmt_num(h.get("pre_ev_shop_priv"), "5.3f").strip()
+            bq = _fmt_num(h.get("pre_ev_blind_pub"), "5.3f").strip()
+            sq = _fmt_num(h.get("pre_ev_shop_pub"), "5.3f").strip()
+            ev_d_txt = f" ev_priv=[B={bp} S={sp_}] ev_pub=[B={bq} S={sq}]"
         lines.append(
-            f"  seg{int(s.get('segment', 0)):>2d}: L0..L3_e90={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]"
+            f"  seg{int(s.get('segment', 0)):>2d}: L0..L3_e90={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
         )
     lines.append("")
     tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
@@ -982,6 +1025,11 @@ def _collect_segment_diagnostics(
         "pack_ent": online.get("pack_entropy"),
         "pre_ev_blind": online.get("pre_ev_blind"),
         "pre_ev_shop": online.get("pre_ev_shop"),
+        "pre_ev_blind_priv": online.get("pre_ev_blind_priv"),
+        "pre_ev_shop_priv": online.get("pre_ev_shop_priv"),
+        "pre_ev_blind_pub": online.get("pre_ev_blind_pub"),
+        "pre_ev_shop_pub": online.get("pre_ev_shop_pub"),
+        "skip_l2_ratios": online.get("skip_l2_ratios"),
         "module_update_ratios": online.get("module_update_ratios"),
         "effective_shop_ent_mult": online.get("effective_shop_ent_mult"),
         "kl_kickstart_steps_done": online.get("kl_kickstart_steps_done"),

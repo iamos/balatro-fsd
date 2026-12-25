@@ -571,6 +571,14 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             kwargs["use_physics_skip"] = bool(flags["use_physics_skip"])
         if "physics_skip_dim" in flags:
             kwargs["physics_skip_dim"] = int(flags["physics_skip_dim"])
+        if "separate_physics_skip_heads" in flags:
+            kwargs["separate_physics_skip_heads"] = bool(
+                flags["separate_physics_skip_heads"]
+            )
+        if "use_dual_privileged_critic" in flags:
+            kwargs["use_dual_privileged_critic"] = bool(
+                flags["use_dual_privileged_critic"]
+            )
         model = mod.BalatroEntityTokenTransformer(**kwargs)
         if hasattr(model, "use_bf16_autocast"):
             model.use_bf16_autocast = producer_bf16

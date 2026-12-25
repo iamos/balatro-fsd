@@ -194,6 +194,32 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--skip-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "LR multiplier for separated physics_summary skip weights "
+            "(default 1.0 = OFF; v35a uses 10.0)."
+        ),
+    )
+    parser.add_argument(
+        "--skip-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional weight_decay override for separated physics_summary skip weights "
+            "(default None = match main optimizer; v35a uses 0.0)."
+        ),
+    )
+    parser.add_argument(
+        "--use-dual-privileged-critic",
+        action="store_true",
+        help=(
+            "Enable training-only dual-head asymmetric privileged critic alongside "
+            "public split phase value heads (default off; eval/inference stays 100%% public)."
+        ),
+    )
+    parser.add_argument(
         "--device",
         default=None,
         help="Torch device (legacy default: cpu; overridden by --auto-hw unless set explicitly).",

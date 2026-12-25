@@ -388,6 +388,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         readout_fuse_mode: str = "add",
         use_physics_skip: bool = False,
         physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+        separate_physics_skip_heads: bool = False,
+        use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
         normalized_version = normalize_obs_version(obs_version)
@@ -604,23 +606,38 @@ class BalatroEntityTokenTransformer(nn.Module):
                     f"physics_skip_dim must be in 1..{PHYSICS_SUMMARY_DIM}, got {physics_skip_dim}"
                 )
         self.physics_skip_dim = skip_dim
-        self.head_in_dim = (
-            (
-                d_model * 2
-                if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
-                else d_model
+        self.separate_physics_skip_heads = bool(separate_physics_skip_heads)
+        if self.separate_physics_skip_heads and not self.use_physics_skip:
+            raise ValueError(
+                "separate_physics_skip_heads=True requires use_physics_skip=True"
             )
-            + self.physics_skip_dim
+        self.base_head_in_dim = (
+            d_model * 2
+            if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
+            else d_model
         )
+        self.head_in_dim = self.base_head_in_dim + self.physics_skip_dim
+        self.use_dual_privileged_critic = bool(use_dual_privileged_critic)
         if self.use_split_phase_heads:
             if policy_head_mode != "pointer_v1":
                 raise ValueError(
                     "use_split_phase_heads=True requires policy_head_mode='pointer_v1'"
                 )
-            if use_privileged_critic:
+            if use_privileged_critic and not self.use_dual_privileged_critic:
                 raise ValueError(
                     "use_split_phase_heads=True cannot be combined with "
-                    "use_privileged_critic=True"
+                    "legacy use_privileged_critic=True (use use_dual_privileged_critic=True)"
+                )
+        if self.use_dual_privileged_critic:
+            if policy_head_mode != "pointer_v1" or not self.use_split_phase_heads:
+                raise ValueError(
+                    "use_dual_privileged_critic=True requires policy_head_mode='pointer_v1' "
+                    "and use_split_phase_heads=True"
+                )
+            if use_privileged_critic:
+                raise ValueError(
+                    "use_dual_privileged_critic=True is mutually exclusive with "
+                    "legacy use_privileged_critic=True"
                 )
         self.pointer_action_types = POINTER_NUM_ACTION_TYPES
         self.pointer_entity_seq_len = POINTER_ENTITY_SEQ_LEN
@@ -658,12 +675,30 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.policy_head = None
             if self.use_split_phase_heads:
                 self.pointer_type_head = None
-                self.pointer_type_head_combat: nn.Linear | None = nn.Linear(
-                    self.head_in_dim, POINTER_NUM_ACTION_TYPES
-                )
-                self.pointer_type_head_shop: nn.Linear | None = nn.Linear(
-                    self.head_in_dim, POINTER_NUM_ACTION_TYPES
-                )
+                if self.separate_physics_skip_heads:
+                    self.pointer_type_head_combat: nn.Linear | None = nn.Linear(
+                        self.base_head_in_dim, POINTER_NUM_ACTION_TYPES
+                    )
+                    self.pointer_type_head_shop: nn.Linear | None = nn.Linear(
+                        self.base_head_in_dim, POINTER_NUM_ACTION_TYPES
+                    )
+                    self.pointer_type_skip_combat: nn.Linear | None = nn.Linear(
+                        self.physics_skip_dim, POINTER_NUM_ACTION_TYPES, bias=False
+                    )
+                    self.pointer_type_skip_shop: nn.Linear | None = nn.Linear(
+                        self.physics_skip_dim, POINTER_NUM_ACTION_TYPES, bias=False
+                    )
+                    nn.init.zeros_(self.pointer_type_skip_combat.weight)
+                    nn.init.zeros_(self.pointer_type_skip_shop.weight)
+                else:
+                    self.pointer_type_head_combat = nn.Linear(
+                        self.head_in_dim, POINTER_NUM_ACTION_TYPES
+                    )
+                    self.pointer_type_head_shop = nn.Linear(
+                        self.head_in_dim, POINTER_NUM_ACTION_TYPES
+                    )
+                    self.pointer_type_skip_combat = None
+                    self.pointer_type_skip_shop = None
                 for _head in (
                     self.pointer_type_head_combat,
                     self.pointer_type_head_shop,
@@ -676,6 +711,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                 nn.init.constant_(self.pointer_type_head.bias, 0.0)
                 self.pointer_type_head_combat = None
                 self.pointer_type_head_shop = None
+                self.pointer_type_skip_combat = None
+                self.pointer_type_skip_shop = None
             self.pointer_type_embed = nn.Embedding(POINTER_NUM_ACTION_TYPES, d_model)
             nn.init.normal_(self.pointer_type_embed.weight, mean=0.0, std=0.02)
             self.pointer_entity_query = nn.Linear(d_model * 2, d_model)
@@ -700,6 +737,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.critic_vmin = float(critic_vmin)
         self.critic_vmax = float(critic_vmax)
         self.critic_sigma_ratio = float(critic_sigma_ratio)
+        v_out_dim = self.critic_num_bins if self.critic_mode == "hl_gauss" else 1
         if self.critic_mode == "hl_gauss":
             if self.critic_num_bins < 2:
                 raise ValueError(f"critic_num_bins must be >= 2, got {self.critic_num_bins}")
@@ -709,31 +747,59 @@ class BalatroEntityTokenTransformer(nn.Module):
             centers = 0.5 * (edges[:-1] + edges[1:])
             if self.use_split_phase_heads:
                 self.value_head = None
-                self.value_head_combat: nn.Linear | None = nn.Linear(
-                    self.head_in_dim, self.critic_num_bins
-                )
-                self.value_head_shop: nn.Linear | None = nn.Linear(
-                    self.head_in_dim, self.critic_num_bins
-                )
+                if self.separate_physics_skip_heads:
+                    self.value_head_combat: nn.Linear | None = nn.Linear(
+                        self.base_head_in_dim, v_out_dim
+                    )
+                    self.value_head_shop: nn.Linear | None = nn.Linear(
+                        self.base_head_in_dim, v_out_dim
+                    )
+                    self.value_skip_combat: nn.Linear | None = nn.Linear(
+                        self.physics_skip_dim, v_out_dim, bias=False
+                    )
+                    self.value_skip_shop: nn.Linear | None = nn.Linear(
+                        self.physics_skip_dim, v_out_dim, bias=False
+                    )
+                    nn.init.zeros_(self.value_skip_combat.weight)
+                    nn.init.zeros_(self.value_skip_shop.weight)
+                else:
+                    self.value_head_combat = nn.Linear(self.head_in_dim, v_out_dim)
+                    self.value_head_shop = nn.Linear(self.head_in_dim, v_out_dim)
+                    self.value_skip_combat = None
+                    self.value_skip_shop = None
                 for _vh in (self.value_head_combat, self.value_head_shop):
                     nn.init.normal_(_vh.weight, mean=0.0, std=0.01)
                     nn.init.zeros_(_vh.bias)
             else:
-                self.value_head = nn.Linear(d_model, self.critic_num_bins)
+                self.value_head = nn.Linear(d_model, v_out_dim)
                 nn.init.normal_(self.value_head.weight, mean=0.0, std=0.01)
                 nn.init.zeros_(self.value_head.bias)
                 self.value_head_combat = None
                 self.value_head_shop = None
+                self.value_skip_combat = None
+                self.value_skip_shop = None
             self.register_buffer("_hl_bin_centers", centers, persistent=False)
         else:
             if self.use_split_phase_heads:
                 self.value_head = None
-                self.value_head_combat = nn.Linear(self.head_in_dim, 1)
-                self.value_head_shop = nn.Linear(self.head_in_dim, 1)
+                if self.separate_physics_skip_heads:
+                    self.value_head_combat = nn.Linear(self.base_head_in_dim, 1)
+                    self.value_head_shop = nn.Linear(self.base_head_in_dim, 1)
+                    self.value_skip_combat = nn.Linear(self.physics_skip_dim, 1, bias=False)
+                    self.value_skip_shop = nn.Linear(self.physics_skip_dim, 1, bias=False)
+                    nn.init.zeros_(self.value_skip_combat.weight)
+                    nn.init.zeros_(self.value_skip_shop.weight)
+                else:
+                    self.value_head_combat = nn.Linear(self.head_in_dim, 1)
+                    self.value_head_shop = nn.Linear(self.head_in_dim, 1)
+                    self.value_skip_combat = None
+                    self.value_skip_shop = None
             else:
                 self.value_head = nn.Linear(d_model, 1)
                 self.value_head_combat = None
                 self.value_head_shop = None
+                self.value_skip_combat = None
+                self.value_skip_shop = None
         self.p_win_head = nn.Linear(d_model, 1)
         self.ante_head = nn.Linear(d_model, 1)
         # Training-only asymmetric critic reading `[cls_out.detach(), privileged_vec]`.
@@ -755,6 +821,72 @@ class BalatroEntityTokenTransformer(nn.Module):
                 self.critic_mlp.base.bias.copy_(self.value_head.bias)
         else:
             self.critic_mlp = None
+        if self.use_dual_privileged_critic:
+            assert (
+                self.value_head_combat is not None
+                and self.value_head_shop is not None
+            )
+            if self.separate_physics_skip_heads:
+                assert (
+                    self.value_skip_combat is not None
+                    and self.value_skip_shop is not None
+                )
+                self.value_head_priv_combat: nn.Linear | None = nn.Linear(
+                    self.base_head_in_dim, v_out_dim
+                )
+                self.value_head_priv_shop: nn.Linear | None = nn.Linear(
+                    self.base_head_in_dim, v_out_dim
+                )
+                self.value_priv_skip_combat: nn.Linear | None = nn.Linear(
+                    self.physics_skip_dim, v_out_dim, bias=False
+                )
+                self.value_priv_skip_shop: nn.Linear | None = nn.Linear(
+                    self.physics_skip_dim, v_out_dim, bias=False
+                )
+                self.value_priv_extra_combat: nn.Linear | None = nn.Linear(
+                    self.priv_dim, v_out_dim, bias=False
+                )
+                self.value_priv_extra_shop: nn.Linear | None = nn.Linear(
+                    self.priv_dim, v_out_dim, bias=False
+                )
+                with torch.no_grad():
+                    self.value_head_priv_combat.weight.copy_(self.value_head_combat.weight)
+                    self.value_head_priv_combat.bias.copy_(self.value_head_combat.bias)
+                    self.value_head_priv_shop.weight.copy_(self.value_head_shop.weight)
+                    self.value_head_priv_shop.bias.copy_(self.value_head_shop.bias)
+                    self.value_priv_skip_combat.weight.copy_(self.value_skip_combat.weight)
+                    self.value_priv_skip_shop.weight.copy_(self.value_skip_shop.weight)
+                    self.value_priv_extra_combat.weight.zero_()
+                    self.value_priv_extra_shop.weight.zero_()
+            else:
+                self.value_head_priv_combat = nn.Linear(
+                    self.head_in_dim + self.priv_dim, v_out_dim
+                )
+                self.value_head_priv_shop = nn.Linear(
+                    self.head_in_dim + self.priv_dim, v_out_dim
+                )
+                self.value_priv_skip_combat = None
+                self.value_priv_skip_shop = None
+                self.value_priv_extra_combat = None
+                self.value_priv_extra_shop = None
+                with torch.no_grad():
+                    self.value_head_priv_combat.weight[:, : self.head_in_dim].copy_(
+                        self.value_head_combat.weight
+                    )
+                    self.value_head_priv_combat.weight[:, self.head_in_dim :].zero_()
+                    self.value_head_priv_combat.bias.copy_(self.value_head_combat.bias)
+                    self.value_head_priv_shop.weight[:, : self.head_in_dim].copy_(
+                        self.value_head_shop.weight
+                    )
+                    self.value_head_priv_shop.weight[:, self.head_in_dim :].zero_()
+                    self.value_head_priv_shop.bias.copy_(self.value_head_shop.bias)
+        else:
+            self.value_head_priv_combat = None
+            self.value_head_priv_shop = None
+            self.value_priv_skip_combat = None
+            self.value_priv_skip_shop = None
+            self.value_priv_extra_combat = None
+            self.value_priv_extra_shop = None
 
         self.enable_subset_scorer = bool(enable_subset_scorer)
         if "hand" in self.token_groups:
@@ -1153,11 +1285,37 @@ class BalatroEntityTokenTransformer(nn.Module):
                     and self.pointer_type_head_shop is not None
                 )
                 is_combat = (global_feats[:, 1] > 0.5).unsqueeze(-1)
-                return torch.where(
-                    is_combat,
-                    self.pointer_type_head_combat(cls_out),
-                    self.pointer_type_head_shop(cls_out),
-                )
+                if self.separate_physics_skip_heads:
+                    assert (
+                        self.pointer_type_skip_combat is not None
+                        and self.pointer_type_skip_shop is not None
+                    )
+                    c_out = F.linear(
+                        cls_out,
+                        torch.cat(
+                            [
+                                self.pointer_type_head_combat.weight,
+                                self.pointer_type_skip_combat.weight,
+                            ],
+                            dim=1,
+                        ),
+                        self.pointer_type_head_combat.bias,
+                    )
+                    s_out = F.linear(
+                        cls_out,
+                        torch.cat(
+                            [
+                                self.pointer_type_head_shop.weight,
+                                self.pointer_type_skip_shop.weight,
+                            ],
+                            dim=1,
+                        ),
+                        self.pointer_type_head_shop.bias,
+                    )
+                else:
+                    c_out = self.pointer_type_head_combat(cls_out)
+                    s_out = self.pointer_type_head_shop(cls_out)
+                return torch.where(is_combat, c_out, s_out)
             assert self.pointer_type_head is not None
             return self.pointer_type_head(cls_out)
         phase_oh = global_feats[:, :6].to(dtype=cls_out.dtype)
@@ -1893,6 +2051,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             # `action_type_mask` is applied by callers after casting logits to fp32.
             del action_type_mask
         value_logits_out: torch.Tensor | None = None
+        value_pub_out: torch.Tensor | None = None
+        value_logits_pub_out: torch.Tensor | None = None
+        value_priv_out: torch.Tensor | None = None
+        value_logits_priv_out: torch.Tensor | None = None
         if self.use_privileged_critic:
             critic_in = cls_out.detach()
             aux_in = cls_out.detach()
@@ -1915,21 +2077,109 @@ class BalatroEntityTokenTransformer(nn.Module):
                     and self.value_head_shop is not None
                 )
                 is_combat = (global_feats[:, 1] > 0.5).unsqueeze(-1)
-                raw_v = torch.where(
-                    is_combat,
-                    self.value_head_combat(value_in),
-                    self.value_head_shop(value_in),
-                )
-                if self.critic_mode == "hl_gauss":
-                    value_logits_out = raw_v
-                    centers = self._hl_bin_centers.to(
-                        device=value_logits_out.device, dtype=torch.float32
+                if self.separate_physics_skip_heads:
+                    assert (
+                        self.value_skip_combat is not None
+                        and self.value_skip_shop is not None
                     )
-                    value = (F.softmax(value_logits_out.float(), dim=-1) * centers).sum(
-                        dim=-1
+                    vc = F.linear(
+                        value_in,
+                        torch.cat(
+                            [self.value_head_combat.weight, self.value_skip_combat.weight],
+                            dim=1,
+                        ),
+                        self.value_head_combat.bias,
+                    )
+                    vs = F.linear(
+                        value_in,
+                        torch.cat(
+                            [self.value_head_shop.weight, self.value_skip_shop.weight],
+                            dim=1,
+                        ),
+                        self.value_head_shop.bias,
                     )
                 else:
-                    value = raw_v.squeeze(-1)
+                    vc = self.value_head_combat(value_in)
+                    vs = self.value_head_shop(value_in)
+                raw_v = torch.where(is_combat, vc, vs)
+                if self.critic_mode == "hl_gauss":
+                    value_logits_pub_out = raw_v
+                    centers = self._hl_bin_centers.to(
+                        device=value_logits_pub_out.device, dtype=torch.float32
+                    )
+                    value_pub_out = (
+                        F.softmax(value_logits_pub_out.float(), dim=-1) * centers
+                    ).sum(dim=-1)
+                else:
+                    value_pub_out = raw_v.squeeze(-1)
+                value = value_pub_out
+                value_logits_out = value_logits_pub_out
+
+                if self.use_dual_privileged_critic and privileged is not None:
+                    assert (
+                        self.value_head_priv_combat is not None
+                        and self.value_head_priv_shop is not None
+                    )
+                    priv = torch.nan_to_num(
+                        privileged.to(device=value_in.device, dtype=value_in.dtype),
+                        nan=0.0,
+                        posinf=0.0,
+                        neginf=0.0,
+                    )
+                    if priv.shape[-1] != self.priv_dim:
+                        raise ValueError(
+                            f"Expected privileged width {self.priv_dim}, got {priv.shape[-1]}"
+                        )
+                    # Detach public trunk features so zero privileged gradient leaks
+                    # into the shared encoder or actor policy.
+                    priv_in = torch.cat([value_in.detach(), priv], dim=-1)
+                    if self.separate_physics_skip_heads:
+                        assert (
+                            self.value_priv_skip_combat is not None
+                            and self.value_priv_skip_shop is not None
+                            and self.value_priv_extra_combat is not None
+                            and self.value_priv_extra_shop is not None
+                        )
+                        vpc = F.linear(
+                            priv_in,
+                            torch.cat(
+                                [
+                                    self.value_head_priv_combat.weight,
+                                    self.value_priv_skip_combat.weight,
+                                    self.value_priv_extra_combat.weight,
+                                ],
+                                dim=1,
+                            ),
+                            self.value_head_priv_combat.bias,
+                        )
+                        vps = F.linear(
+                            priv_in,
+                            torch.cat(
+                                [
+                                    self.value_head_priv_shop.weight,
+                                    self.value_priv_skip_shop.weight,
+                                    self.value_priv_extra_shop.weight,
+                                ],
+                                dim=1,
+                            ),
+                            self.value_head_priv_shop.bias,
+                        )
+                    else:
+                        vpc = self.value_head_priv_combat(priv_in)
+                        vps = self.value_head_priv_shop(priv_in)
+                    raw_v_priv = torch.where(is_combat, vpc, vps)
+                    if self.critic_mode == "hl_gauss":
+                        value_logits_priv_out = raw_v_priv
+                        centers = self._hl_bin_centers.to(
+                            device=value_logits_priv_out.device, dtype=torch.float32
+                        )
+                        value_priv_out = (
+                            F.softmax(value_logits_priv_out.float(), dim=-1) * centers
+                        ).sum(dim=-1)
+                    else:
+                        value_priv_out = raw_v_priv.squeeze(-1)
+                    value = value_priv_out
+                    value_logits_out = value_logits_priv_out
             elif self.critic_mode == "hl_gauss":
                 assert self.value_head is not None
                 value_logits_out = self.value_head(value_in)
@@ -1945,6 +2195,14 @@ class BalatroEntityTokenTransformer(nn.Module):
             "value": value,
             "features": cls_out,
         }
+        if value_pub_out is not None:
+            out["value_pub"] = value_pub_out
+        if value_logits_pub_out is not None:
+            out["value_logits_pub"] = value_logits_pub_out
+        if value_priv_out is not None:
+            out["value_priv"] = value_priv_out
+        if value_logits_priv_out is not None:
+            out["value_logits_priv"] = value_logits_priv_out
         if query_readout is not None:
             out["query_readout"] = query_readout
         if compute_aux_heads:
@@ -2075,6 +2333,12 @@ def model_kwargs_from_config(
         "readout_fuse_mode": str(cfg.get("readout_fuse_mode", "add")),
         "use_physics_skip": bool(cfg.get("use_physics_skip", False)),
         "physics_skip_dim": int(cfg.get("physics_skip_dim", PHYSICS_SUMMARY_DIM)),
+        "separate_physics_skip_heads": bool(
+            cfg.get("separate_physics_skip_heads", False)
+        ),
+        "use_dual_privileged_critic": bool(
+            cfg.get("use_dual_privileged_critic", False)
+        ),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))
@@ -2100,3 +2364,58 @@ def model_kwargs_from_config(
                 if str(g) in CONTEXT_GROUPS
             ]
     return kwargs
+
+
+PHYSICS_SKIP_PARAM_PREFIXES: tuple[str, ...] = (
+    "pointer_type_skip_combat.",
+    "pointer_type_skip_shop.",
+    "value_skip_combat.",
+    "value_skip_shop.",
+    "value_priv_skip_combat.",
+    "value_priv_skip_shop.",
+)
+
+
+def model_uses_privileged_inputs(model: object) -> bool:
+    """True when the model consumes training-only privileged 32d features."""
+    return bool(
+        getattr(model, "use_privileged_critic", False)
+        or getattr(model, "use_dual_privileged_critic", False)
+    )
+
+
+def compute_skip_l2_ratios(model: object) -> dict[str, float]:
+    """Return `skip_l2 / max(base_l2, 1e-12)` for split policy & value heads."""
+    if not bool(getattr(model, "use_physics_skip", False)):
+        return {}
+    skip_dim = int(getattr(model, "physics_skip_dim", 0) or 0)
+    if skip_dim <= 0:
+        return {}
+    sep = bool(getattr(model, "separate_physics_skip_heads", False))
+    pairs = (
+        ("pol_combat", "pointer_type_head_combat", "pointer_type_skip_combat"),
+        ("pol_shop", "pointer_type_head_shop", "pointer_type_skip_shop"),
+        ("val_combat", "value_head_combat", "value_skip_combat"),
+        ("val_shop", "value_head_shop", "value_skip_shop"),
+    )
+    out: dict[str, float] = {}
+    with torch.no_grad():
+        for label, head_name, skip_name in pairs:
+            head = getattr(model, head_name, None)
+            if head is None:
+                continue
+            if sep:
+                sk = getattr(model, skip_name, None)
+                if sk is None:
+                    continue
+                base_l2 = float(head.weight.detach().float().norm().item())
+                skip_l2 = float(sk.weight.detach().float().norm().item())
+            else:
+                w = head.weight.detach().float()
+                if w.shape[1] <= skip_dim:
+                    continue
+                base_dim = w.shape[1] - skip_dim
+                base_l2 = float(w[:, :base_dim].norm().item())
+                skip_l2 = float(w[:, base_dim:].norm().item())
+            out[label] = round(skip_l2 / max(base_l2, 1e-12), 6)
+    return out

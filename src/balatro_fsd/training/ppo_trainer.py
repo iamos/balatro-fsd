@@ -63,7 +63,10 @@ from balatro_fsd.training.token_model import (
     SUBSET_FEAT_DIM,
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
+    PHYSICS_SKIP_PARAM_PREFIXES,
+    compute_skip_l2_ratios,
     model_kwargs_from_config,
+    model_uses_privileged_inputs,
 )
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
@@ -160,6 +163,14 @@ CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
     "value_head.",
     "value_head_combat.",
     "value_head_shop.",
+    "value_skip_combat.",
+    "value_skip_shop.",
+    "value_head_priv_combat.",
+    "value_head_priv_shop.",
+    "value_priv_skip_combat.",
+    "value_priv_skip_shop.",
+    "value_priv_extra_combat.",
+    "value_priv_extra_shop.",
     "critic_mlp.",
 )
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
@@ -170,6 +181,61 @@ MODULE_DIAG_GROUPS: tuple[str, ...] = (
     "subset_head",
     "value_head",
 )
+
+
+def build_ppo_optimizer(
+    model: torch.nn.Module,
+    *,
+    lr: float,
+    device: torch.device,
+    skip_lr_mult: float = 1.0,
+    skip_weight_decay: float | None = None,
+    base_weight_decay: float = 0.0,
+) -> torch.optim.AdamW:
+    """Create AdamW with an optional separated physics-skip LR/weight-decay group."""
+    use_split = (
+        abs(float(skip_lr_mult) - 1.0) > 1e-12 or skip_weight_decay is not None
+    )
+    fused = device.type in ("mps", "cuda")
+    if not use_split:
+        return torch.optim.AdamW(
+            model.parameters(),
+            lr=float(lr),
+            weight_decay=float(base_weight_decay),
+            fused=fused,
+        )
+    base_params: list[torch.nn.Parameter] = []
+    skip_params: list[torch.nn.Parameter] = []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if name.startswith(PHYSICS_SKIP_PARAM_PREFIXES):
+            skip_params.append(param)
+        else:
+            base_params.append(param)
+    groups: list[dict[str, Any]] = [
+        {
+            "params": base_params,
+            "lr": float(lr),
+            "weight_decay": float(base_weight_decay),
+            "lr_mult": 1.0,
+        }
+    ]
+    if skip_params:
+        eff_skip_wd = (
+            float(skip_weight_decay)
+            if skip_weight_decay is not None
+            else float(base_weight_decay)
+        )
+        groups.append(
+            {
+                "params": skip_params,
+                "lr": float(lr) * float(skip_lr_mult),
+                "weight_decay": eff_skip_wd,
+                "lr_mult": float(skip_lr_mult),
+            }
+        )
+    return torch.optim.AdamW(groups, fused=fused)
 
 
 def _classify_param_module(name: str) -> str:
@@ -507,7 +573,7 @@ def ppo_update(
         if use_hl_gauss
         else None
     )
-    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    use_priv = model_uses_privileged_inputs(model)
 
     use_subset = bool(
         getattr(args, "enable_subset_scorer", False)
@@ -823,8 +889,38 @@ def ppo_update(
 
                 values = out["value"].float().reshape(-1)
                 if hl_targets_all is not None:
-                    log_probs_v = F.log_softmax(out["value_logits"].float(), dim=-1)
-                    value_loss = -(hl_targets_all[sub_idx] * log_probs_v).sum(dim=-1).mean()
+                    if (
+                        "value_logits_priv" in out
+                        and "value_logits_pub" in out
+                    ):
+                        log_probs_priv = F.log_softmax(
+                            out["value_logits_priv"].float(), dim=-1
+                        )
+                        log_probs_pub = F.log_softmax(
+                            out["value_logits_pub"].float(), dim=-1
+                        )
+                        vf_loss_priv = -(
+                            hl_targets_all[sub_idx] * log_probs_priv
+                        ).sum(dim=-1).mean()
+                        vf_loss_pub = -(
+                            hl_targets_all[sub_idx] * log_probs_pub
+                        ).sum(dim=-1).mean()
+                        value_loss = vf_loss_priv + vf_loss_pub
+                    else:
+                        log_probs_v = F.log_softmax(out["value_logits"].float(), dim=-1)
+                        value_loss = -(hl_targets_all[sub_idx] * log_probs_v).sum(dim=-1).mean()
+                elif "value_priv" in out and "value_pub" in out:
+                    value_loss = clipped_value_loss(
+                        out["value_priv"].float().reshape(-1),
+                        old_values_t[sub_idx],
+                        returns_t[sub_idx],
+                        float(getattr(args, "value_clip", 0.0)),
+                    ) + clipped_value_loss(
+                        out["value_pub"].float().reshape(-1),
+                        old_values_t[sub_idx],
+                        returns_t[sub_idx],
+                        float(getattr(args, "value_clip", 0.0)),
+                    )
                 else:
                     value_loss = clipped_value_loss(
                         values,
@@ -1243,7 +1339,7 @@ def eval_pre_and_staleness(
         getattr(args, "enable_subset_scorer", False)
         and getattr(model, "enable_subset_scorer", False)
     )
-    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    use_priv = model_uses_privileged_inputs(model)
     pointer_mode = bool(
         getattr(buffer, "pointer_mode", False)
         or getattr(model, "policy_head_mode", "") == "pointer_v1"
@@ -1257,6 +1353,10 @@ def eval_pre_and_staleness(
             buffer.pointer_entity_slots[:n],
         )
     metrics = PhaseMetrics()
+    use_dual_priv_eval = bool(
+        getattr(model, "use_dual_privileged_critic", False) and use_priv
+    )
+    stacked_pub_parts: list[torch.Tensor] = []
     buckets = ValueBucketMetrics()
     logp_parts: list[torch.Tensor] = []
     old_parts: list[torch.Tensor] = []
@@ -1493,6 +1593,10 @@ def eval_pre_and_staleness(
                         dim=1,
                     ).detach()
                 )
+                if use_dual_priv_eval and "value_pub" in out:
+                    stacked_pub_parts.append(
+                        out["value_pub"].reshape(-1).detach().float()
+                    )
     finally:
         if was_training:
             model.train()
@@ -1527,6 +1631,28 @@ def eval_pre_and_staleness(
     ).cpu()
     result = metrics.metrics(value_std=value_std)
     result["value_buckets"] = buckets.metrics(value_std=value_std, min_cell_count=50)
+    if use_dual_priv_eval and stacked_pub_parts:
+        pred_priv_np = stacked_all[:, 5]
+        pred_pub_np = torch.cat(stacked_pub_parts, dim=0).cpu().numpy()
+        target_np = stacked_all[:, 6]
+        ph_np = buffer.phase_idx[:n]
+
+        def _ev_masked(mask: np.ndarray, pred: np.ndarray) -> float | None:
+            if not np.any(mask):
+                return None
+            y = target_np[mask].astype(np.float64)
+            p = pred[mask].astype(np.float64)
+            var_y = float(np.var(y))
+            if var_y <= 1e-12:
+                return None
+            return float(1.0 - float(np.var(y - p)) / var_y)
+
+        blind_mask = ph_np == 1
+        shop_mask = (ph_np == 3) | (ph_np == 4)
+        result["pre_ev_blind_priv"] = _ev_masked(blind_mask, pred_priv_np)
+        result["pre_ev_shop_priv"] = _ev_masked(shop_mask, pred_priv_np)
+        result["pre_ev_blind_pub"] = _ev_masked(blind_mask, pred_pub_np)
+        result["pre_ev_shop_pub"] = _ev_masked(shop_mask, pred_pub_np)
     staleness = {
         "staleness_kl": float(staleness_stacked[0].item()),
         "staleness_max_abs_logp_diff": float(staleness_stacked[1].item()),
@@ -1576,7 +1702,7 @@ def compute_policy_staleness_kl(
                 batch = buffer.batch_tensors(idx, device=device)
                 priv = (
                     batch["privileged"]
-                    if getattr(model, "use_privileged_critic", False)
+                    if model_uses_privileged_inputs(model)
                     else None
                 )
                 subset_model_kwargs: dict[str, Any] = {}
@@ -1718,6 +1844,10 @@ def run_dryrun(
     reset_truncation_counters()
     env = make_env(args, reward_cfg)
     metrics = PhaseMetrics()
+    use_dual_priv_eval = bool(
+        getattr(model, "use_dual_privileged_critic", False) and use_priv
+    )
+    stacked_pub_parts: list[torch.Tensor] = []
     outcomes: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     wins = 0
@@ -2208,7 +2338,7 @@ def run_critic(
                 batch = buffer.batch_tensors(idx_np, device=device)
                 priv = (
                     batch["privileged"]
-                    if getattr(model, "use_privileged_critic", False)
+                    if model_uses_privileged_inputs(model)
                     else None
                 )
                 critic_fwd: dict[str, Any] = {"privileged": priv}
@@ -2382,6 +2512,8 @@ def fresh_token_config(
     readout_fuse_mode: str = "add",
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+    separate_physics_skip_heads: bool = False,
+    use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     version = normalize_obs_version(obs_version)
@@ -2436,6 +2568,8 @@ def fresh_token_config(
         "readout_fuse_mode": str(readout_fuse_mode or "add"),
         "use_physics_skip": bool(use_physics_skip),
         "physics_skip_dim": int(physics_skip_dim),
+        "separate_physics_skip_heads": bool(separate_physics_skip_heads),
+        "use_dual_privileged_critic": bool(use_dual_privileged_critic),
     }
 
 
@@ -2457,6 +2591,8 @@ def init_fresh_token_model(
     readout_fuse_mode: str = "add",
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+    separate_physics_skip_heads: bool = False,
+    use_dual_privileged_critic: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -2477,6 +2613,8 @@ def init_fresh_token_model(
         readout_fuse_mode=readout_fuse_mode,
         use_physics_skip=use_physics_skip,
         physics_skip_dim=physics_skip_dim,
+        separate_physics_skip_heads=separate_physics_skip_heads,
+        use_dual_privileged_critic=use_dual_privileged_critic,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -2611,7 +2749,14 @@ def run_ppo(
     want_physics_skip_dim = int(
         getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM
     )
-    if want_physics_skip:
+    skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
+    skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
+    want_separate_skip = bool(
+        want_physics_skip
+        and (abs(skip_lr_mult - 1.0) > 1e-12 or skip_weight_decay_arg is not None)
+    )
+    want_dual_priv = bool(getattr(args, "use_dual_privileged_critic", False))
+    if want_physics_skip or want_dual_priv:
         want_split_heads = True
     if input_checkpoint is None:
         model, cfg, stats, value_mean, value_std, online_state = init_fresh_token_model(
@@ -2631,6 +2776,8 @@ def run_ppo(
             readout_fuse_mode=str(want_readout_fuse or "add"),
             use_physics_skip=want_physics_skip,
             physics_skip_dim=want_physics_skip_dim,
+            separate_physics_skip_heads=want_separate_skip,
+            use_dual_privileged_critic=want_dual_priv,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -2665,6 +2812,8 @@ def run_ppo(
             physics_skip_dim=(
                 want_physics_skip_dim if want_physics_skip else None
             ),
+            separate_physics_skip_heads=True if want_separate_skip else None,
+            use_dual_privileged_critic=True if want_dual_priv else None,
         )
         ensure_obs_version_match(
             cfg,
@@ -2674,6 +2823,14 @@ def run_ppo(
         )
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
+    cfg["separate_physics_skip_heads"] = bool(
+        getattr(model, "separate_physics_skip_heads", False)
+    )
+    cfg["use_dual_privileged_critic"] = bool(
+        getattr(model, "use_dual_privileged_critic", False)
+    )
+    if bool(getattr(model, "use_dual_privileged_critic", False)):
+        cfg["priv_dim"] = int(getattr(model, "priv_dim", PRIV_DIM))
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
     pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
@@ -2779,12 +2936,23 @@ def run_ppo(
         raise ValueError(f"--critic-burnin-cycles must be >= 0, got {burnin_cycles}")
     for p in model.parameters():
         p.requires_grad_(True)
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
+    optimizer = build_ppo_optimizer(
+        model,
         lr=float(args.lr),
-        weight_decay=0.0,
-        fused=(device.type in ("mps", "cuda")),
+        device=device,
+        skip_lr_mult=skip_lr_mult,
+        skip_weight_decay=skip_weight_decay_arg,
+        base_weight_decay=0.0,
     )
+    if len(optimizer.param_groups) > 1:
+        print(
+            f"[optimizer] split param_groups=2 base_lr={float(args.lr):.3e} "
+            f"skip_lr_mult={skip_lr_mult:g} "
+            f"skip_lr={float(args.lr) * skip_lr_mult:.3e} "
+            f"skip_wd={float(optimizer.param_groups[1]['weight_decay']):g} "
+            f"skip_tensors={len(optimizer.param_groups[1]['params'])}",
+            flush=True,
+        )
     resume_cycle_base = 0
     if bool(getattr(args, "resume_partial", False)) and input_checkpoint is not None and input_checkpoint.exists():
         resume_meta = load_training_resume_state(input_checkpoint)
@@ -3407,6 +3575,12 @@ def run_ppo(
                 "physics_skip_dim": int(
                     getattr(model, "physics_skip_dim", 0) or 0
                 ),
+                "separate_physics_skip_heads": bool(
+                    getattr(model, "separate_physics_skip_heads", False)
+                ),
+                "use_dual_privileged_critic": bool(
+                    getattr(model, "use_dual_privileged_critic", False)
+                ),
             }
             async_child_config = {
                 "collector_script": str(Path(__file__).resolve()),
@@ -3589,7 +3763,7 @@ def run_ppo(
                 lr_factor = linear_lr_factor(progress, float(getattr(args, "lr_min_frac", 1.0)))
                 lr_now = float(args.lr) * lr_factor
             for group in optimizer.param_groups:
-                group["lr"] = lr_now
+                group["lr"] = lr_now * float(group.get("lr_mult", 1.0))
             print(
                 f"[ppo] cycle={cycle_global + 1}/{total_cycles} progress={progress:.3f} "
                 f"beta={beta:.5f} lr={lr_now:.3e} decay_started={schedule.decay_started} "
@@ -3778,7 +3952,7 @@ def run_ppo(
             staged_cycle = buffer.stage_compact_tensors(
                 device=device,
                 non_blocking=bool(runtime_cfg["non_blocking_staging"]),
-                include_privileged=bool(getattr(model, "use_privileged_critic", False)),
+                include_privileged=model_uses_privileged_inputs(model),
                 include_teacher=has_teacher_cycle,
                 include_subsets=bool(
                     getattr(args, "enable_subset_scorer", False)
@@ -4217,6 +4391,35 @@ def run_ppo(
             )
             mod_upd_now = ppo_stats.get("module_update_ratios") or {}
             mod_gn_now = ppo_stats.get("module_grad_norms") or {}
+            skip_l2_now = compute_skip_l2_ratios(model)
+            def _opt_round(v: Any) -> float | None:
+                if v is None:
+                    return None
+                fv = float(v)
+                return round(fv, 6) if math.isfinite(fv) else None
+
+            pre_ev_blind_priv = _opt_round(metrics_pre.get("pre_ev_blind_priv"))
+            pre_ev_shop_priv = _opt_round(metrics_pre.get("pre_ev_shop_priv"))
+            pre_ev_blind_pub = _opt_round(metrics_pre.get("pre_ev_blind_pub"))
+            pre_ev_shop_pub = _opt_round(metrics_pre.get("pre_ev_shop_pub"))
+            dual_ev_txt = ""
+            if pre_ev_blind_priv is not None or pre_ev_blind_pub is not None:
+                dual_ev_txt = (
+                    f" evB_priv={pre_ev_blind_priv:.3f}" if pre_ev_blind_priv is not None else " evB_priv=-"
+                ) + (
+                    f" evS_priv={pre_ev_shop_priv:.3f}" if pre_ev_shop_priv is not None else " evS_priv=-"
+                ) + (
+                    f" evB_pub={pre_ev_blind_pub:.3f}" if pre_ev_blind_pub is not None else " evB_pub=-"
+                ) + (
+                    f" evS_pub={pre_ev_shop_pub:.3f}" if pre_ev_shop_pub is not None else " evS_pub=-"
+                )
+            skip_txt = (
+                " skip_l2=["
+                + " ".join(f"{k}={v:.4f}" for k, v in skip_l2_now.items())
+                + "]"
+                if skip_l2_now
+                else ""
+            )
             print(
                 "  mod_upd: "
                 + " ".join(
@@ -4231,7 +4434,9 @@ def run_ppo(
                     f" evS={pre_ev_shop_val:.3f}"
                     if pre_ev_shop_val is not None
                     else " evS=-"
-                ),
+                )
+                + dual_ev_txt
+                + skip_txt,
                 flush=True,
             )
 
@@ -4240,6 +4445,11 @@ def run_ppo(
                 "value_ev": metrics_pre["overall"]["value_ev"],
                 "pre_ev_blind": pre_ev_blind_val,
                 "pre_ev_shop": pre_ev_shop_val,
+                "pre_ev_blind_priv": pre_ev_blind_priv,
+                "pre_ev_shop_priv": pre_ev_shop_priv,
+                "pre_ev_blind_pub": pre_ev_blind_pub,
+                "pre_ev_shop_pub": pre_ev_shop_pub,
+                "skip_l2_ratios": skip_l2_now or None,
                 "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
                 "beta": beta,
                 "progress": progress,

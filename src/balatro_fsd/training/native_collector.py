@@ -64,6 +64,7 @@ from balatro_fsd.training.token_model import (
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
+    model_uses_privileged_inputs,
 )
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
@@ -934,7 +935,7 @@ def collect_rollout_native(
     phys_summary_buf = (
         getattr(state, "physics_summary_buf", None) if model_use_skip else None
     )
-    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    use_priv = model_uses_privileged_inputs(model)
     has_priv_env = hasattr(env, "step_batch_priv_into")
     episode_counters = state.episode_counters
     env_prefix = state.env_prefix
@@ -2304,7 +2305,7 @@ def collect_rollout_native_pingpong(
         )
     buf_a, buf_b = state.device_buffers(device)
     state_a, state_b = state.state_a, state.state_b
-    use_priv = bool(getattr(model, "use_privileged_critic", False))
+    use_priv = model_uses_privileged_inputs(model)
     need_full_infos = bool(
         reward_mode == "v2" and reward_cfg.get("ante_advance") is not None
     )
