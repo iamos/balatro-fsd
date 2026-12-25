@@ -1971,3 +1971,49 @@ fn vec_env_fdr_shares_config_and_ring_stats() {
     assert_eq!(stats["max_replays"], 2);
     assert!(stats["ring_len"].as_u64().unwrap() <= 4);
 }
+
+#[test]
+fn test_step_env_guarded_recovers_from_panic_and_counts() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "HYBRID_PANIC_GUARD_".to_string(),
+        200,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+    )
+    .expect("env init");
+    env.reset(Some(42)).expect("initial reset");
+
+    let out = vec_pool::step_env_guarded(&mut env, |_| panic!("synthetic upstream panic"))
+        .expect("guarded step must recover");
+    assert!(out.truncated);
+    assert!(!out.done);
+    assert!(out.upstream_panic_reset);
+    assert!(out.steering.is_none());
+    assert_eq!(out.reward, 0.0);
+
+    // Confirm env was reset to a valid playable state and can step normally.
+    let mut obs = vec![0.0f32; HYBRID_OBS_DIM];
+    let mut mask = vec![0u8; NUM_MACRO_ACTIONS];
+    env.write_into(&mut obs, &mut mask, NUM_MACRO_ACTIONS);
+    let act = mask
+        .iter()
+        .position(|&m| m != 0)
+        .expect("valid action after panic reset");
+    let next_out = env.step(act, true).expect("step after panic reset");
+    assert!(!next_out.upstream_panic_reset);
+
+    // Confirm SteeringMetrics JSON records the reset counter.
+    let mut sm = steering::SteeringMetrics::default();
+    if out.upstream_panic_reset {
+        sm.upstream_panic_resets += 1;
+    }
+    let j = sm.to_json();
+    assert_eq!(j["upstream_panic_resets"], 1);
+}

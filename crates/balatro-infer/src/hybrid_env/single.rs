@@ -227,6 +227,8 @@ pub struct StepOutcome {
     pub is_fdr_restart: bool,
     /// Ante of the restored FDR snapshot (0 when not an FDR restart).
     pub fdr_source_ante: u8,
+    /// True when an upstream engine panic was caught during step and the env was safely reset.
+    pub upstream_panic_reset: bool,
 }
 
 /// Single-instance stateful Rust environment mirroring Python `BalatroHybridEnv` + `balatro-infer --env-stdio`.
@@ -1646,6 +1648,7 @@ impl HybridEnvCore {
             episode_stake: ended_episode_stake,
             is_fdr_restart: outcome_is_fdr_restart,
             fdr_source_ante: outcome_fdr_source_ante,
+            upstream_panic_reset: false,
         })
     }
 

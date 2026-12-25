@@ -140,6 +140,7 @@ pub(super) struct SteeringMetrics {
     pub(super) stake_white: StakeBucketMetrics,
     pub(super) stake_mid: StakeBucketMetrics,
     pub(super) stake_gold: StakeBucketMetrics,
+    pub(super) upstream_panic_resets: u64,
 }
 
 impl SteeringMetrics {
@@ -246,6 +247,7 @@ impl SteeringMetrics {
             "wins": self.wins,
             "losses": self.losses,
             "truncated": self.truncated,
+            "upstream_panic_resets": self.upstream_panic_resets,
             "win_rate_pct": (self.wins as f64 / episodes_f) * 100.0,
             "death_ante_buckets": {
                 "ante_1_3": self.deaths_ante_1_3,

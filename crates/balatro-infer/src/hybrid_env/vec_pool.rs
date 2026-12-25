@@ -441,6 +441,9 @@ impl HybridVecEnvCore {
             if out.card_mask_fallback {
                 *card_mask_fallbacks += 1;
             }
+            if out.upstream_panic_reset {
+                steering.upstream_panic_resets += 1;
+            }
         }
     }
 
@@ -461,6 +464,9 @@ impl HybridVecEnvCore {
             }
             if out.card_mask_fallback {
                 self.card_mask_fallbacks += 1;
+            }
+            if out.upstream_panic_reset {
+                self.steering.upstream_panic_resets += 1;
             }
         }
     }
@@ -527,6 +533,10 @@ impl HybridVecEnvCore {
 
     pub fn card_mask_attempts(&self) -> u64 {
         self.card_mask_attempts
+    }
+
+    pub fn upstream_panic_resets(&self) -> u64 {
+        self.steering.upstream_panic_resets
     }
 
     #[inline]
@@ -1375,6 +1385,37 @@ unsafe fn write_pointer_mask_row(
     }
 }
 
+fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+pub(super) fn step_env_guarded<F>(env: &mut HybridEnvCore, f: F) -> Result<StepOutcome, String>
+where
+    F: FnOnce(&mut HybridEnvCore) -> Result<StepOutcome, String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(env))) {
+        Ok(res) => res,
+        Err(payload) => {
+            let msg = format_panic_payload(payload.as_ref());
+            eprintln!("[balatro-vec-pool] caught upstream env panic (resetting env): {msg}");
+            env.reset(None)?;
+            Ok(StepOutcome {
+                reward: 0.0,
+                done: false,
+                truncated: true,
+                upstream_panic_reset: true,
+                ..StepOutcome::default()
+            })
+        }
+    }
+}
+
 fn execute_range(
     arena: &EnvArena,
     start: usize,
@@ -1537,12 +1578,14 @@ fn execute_range(
                 for i in start..end {
                     let env = arena.env_mut(i);
                     let act = *(actions_ptr as *const usize).add(i);
-                    let out = if card_masks_ptr != 0 {
-                        let cm = *(card_masks_ptr as *const u32).add(i);
-                        env.step_with_card_mask(act, cm, true)?
-                    } else {
-                        env.step(act, true)?
-                    };
+                    let out = step_env_guarded(env, |e| {
+                        if card_masks_ptr != 0 {
+                            let cm = *(card_masks_ptr as *const u32).add(i);
+                            e.step_with_card_mask(act, cm, true)
+                        } else {
+                            e.step(act, true)
+                        }
+                    })?;
                     *(outcomes_ptr as *mut StepOutcome).add(i) = out;
                     let obs_dst = std::slice::from_raw_parts_mut(
                         (obs_ptr as *mut f32).add(i * HYBRID_OBS_DIM),
@@ -1571,13 +1614,13 @@ fn execute_range(
             } => {
                 for i in start..end {
                     let env = arena.env_mut(i);
-                    let out = env.step_pointer(
-                        *(action_types_ptr as *const u8).add(i) as usize,
-                        *(entity_slots_ptr as *const u8).add(i) as usize,
-                        *(card_masks_ptr as *const u32).add(i),
-                        *(target_masks_ptr as *const u32).add(i),
-                        true,
-                    )?;
+                    let action_type = *(action_types_ptr as *const u8).add(i) as usize;
+                    let entity_slot = *(entity_slots_ptr as *const u8).add(i) as usize;
+                    let card_mask = *(card_masks_ptr as *const u32).add(i);
+                    let target_mask = *(target_masks_ptr as *const u32).add(i);
+                    let out = step_env_guarded(env, |e| {
+                        e.step_pointer(action_type, entity_slot, card_mask, target_mask, true)
+                    })?;
                     *(outcomes_ptr as *mut StepOutcome).add(i) = out;
                     let obs_dst = std::slice::from_raw_parts_mut(
                         (obs_ptr as *mut f32).add(i * HYBRID_OBS_DIM),
@@ -1621,15 +1664,21 @@ fn execute_range(
                 let compute_privileged = privileged.enabled();
                 for i in start..end {
                     let env = arena.env_mut(i);
-                    let out = env.step_pointer_with_obs_and_priv(
-                        *(action_types_ptr as *const u8).add(i) as usize,
-                        *(entity_slots_ptr as *const u8).add(i) as usize,
-                        *(card_masks_ptr as *const u32).add(i),
-                        *(target_masks_ptr as *const u32).add(i),
-                        true,
-                        compute_obs_v4,
-                        compute_privileged,
-                    )?;
+                    let action_type = *(action_types_ptr as *const u8).add(i) as usize;
+                    let entity_slot = *(entity_slots_ptr as *const u8).add(i) as usize;
+                    let card_mask = *(card_masks_ptr as *const u32).add(i);
+                    let target_mask = *(target_masks_ptr as *const u32).add(i);
+                    let out = step_env_guarded(env, |e| {
+                        e.step_pointer_with_obs_and_priv(
+                            action_type,
+                            entity_slot,
+                            card_mask,
+                            target_mask,
+                            true,
+                            compute_obs_v4,
+                            compute_privileged,
+                        )
+                    })?;
                     *(outcomes_ptr as *mut StepOutcome).add(i) = out;
                     if compute_obs_v4 {
                         let obs_dst = std::slice::from_raw_parts_mut(
@@ -1757,7 +1806,15 @@ fn worker_loop(shared: Arc<PoolShared>) {
             }
         };
 
-        let res = steal_loop(&shared, cmd, &mut disc_buf, &mut disc_scratch);
+        let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            steal_loop(&shared, cmd, &mut disc_buf, &mut disc_scratch)
+        })) {
+            Ok(inner) => inner,
+            Err(payload) => Err(format!(
+                "worker panic: {}",
+                format_panic_payload(payload.as_ref())
+            )),
+        };
         if let Err(err) = res {
             let mut err_guard = shared.done_err.lock().unwrap();
             if err_guard.is_none() {
