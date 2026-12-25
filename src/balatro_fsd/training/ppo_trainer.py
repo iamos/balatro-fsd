@@ -1284,6 +1284,8 @@ def eval_pre_and_staleness(
                     actions = torch.from_numpy(buffer.actions[idx]).long().to(device)
                 priv = batch["privileged"] if use_priv else None
                 model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
+                if bool(getattr(model, "use_physics_skip", False)):
+                    model_forward_kwargs["physics_summary"] = batch["physics_summary"]
                 if pointer_mode:
                     assert ent_active_mask_all is not None and card_active_mask_all is not None
                     ent_active_idx = torch.from_numpy(
