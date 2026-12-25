@@ -103,9 +103,42 @@ class ReprHealthCollector:
         self._shop_pool: list[Any] = []
         self._pol_in: list[Any] = []
         self._val_in: list[Any] = []
+        self._layer_cls: dict[int, list[Any]] = {}
+        self._ffn_abs_sum: dict[int, Any] = {}
+        self._ffn_tok_cnt: dict[int, int] = {}
         self._tmp_hook: dict[str, Any] = {}
         self._hooks: list[Any] = []
         self._probe_s = 0.0
+
+        encoder = getattr(model, "encoder", None)
+        enc_layers = getattr(encoder, "layers", None) if encoder is not None else None
+        if enc_layers is not None:
+            for li, layer in enumerate(enc_layers):
+                self._layer_cls[li] = []
+                self._ffn_tok_cnt[li] = 0
+
+                def _make_layer_hook(idx: int) -> Any:
+                    def _hk(_mod: Any, _inp: Any, out: Any) -> None:
+                        t = out[0] if isinstance(out, tuple) else out
+                        if hasattr(t, "detach") and t.ndim == 3 and t.shape[1] >= 1:
+                            self._tmp_hook[f"layer_{idx}"] = t[:, 0, :].detach().float()
+
+                    return _hk
+
+                if hasattr(layer, "register_forward_hook"):
+                    self._hooks.append(layer.register_forward_hook(_make_layer_hook(li)))
+
+                lin2 = getattr(layer, "linear2", None)
+                if lin2 is not None and hasattr(lin2, "register_forward_pre_hook"):
+
+                    def _make_ffn_hook(idx: int) -> Any:
+                        def _ffn_pre(_mod: Any, inp: Any) -> None:
+                            if inp and hasattr(inp[0], "detach") and inp[0].ndim == 3:
+                                self._tmp_hook[f"ffn_{idx}"] = inp[0].detach().float()
+
+                        return _ffn_pre
+
+                    self._hooks.append(lin2.register_forward_pre_hook(_make_ffn_hook(li)))
 
         pol_mod = _find_first_module(
             model,
@@ -196,6 +229,7 @@ class ReprHealthCollector:
                     self._pol_in.append(pol_t.index_select(0, idx).cpu())
                 if val_t is not None:
                     self._val_in.append(val_t.index_select(0, idx).cpu())
+                self._record_layer_and_ffn(idx, pad_mask)
                 self.n_blind += int(blind_rows.size)
 
             if shop_rows.size > 0:
@@ -209,10 +243,38 @@ class ReprHealthCollector:
                     self._pol_in.append(pol_t.index_select(0, idx).cpu())
                 if val_t is not None:
                     self._val_in.append(val_t.index_select(0, idx).cpu())
+                self._record_layer_and_ffn(idx, pad_mask)
                 self.n_shop += int(shop_rows.size)
         finally:
             self._tmp_hook.clear()
             self._probe_s += time.perf_counter() - t0
+
+    def _record_layer_and_ffn(self, idx: Any, pad_mask: Any) -> None:
+        import torch
+
+        for li in self._layer_cls:
+            lt = self._tmp_hook.get(f"layer_{li}")
+            if lt is not None:
+                self._layer_cls[li].append(lt.index_select(0, idx).cpu())
+            ft = self._tmp_hook.get(f"ffn_{li}")
+            if ft is not None:
+                sub = ft.index_select(0, idx)
+                valid_mask = (
+                    ~pad_mask.index_select(0, idx).to(device=sub.device, dtype=torch.bool)
+                )
+                cnt = int(valid_mask.sum().item())
+                if cnt > 0:
+                    abs_sum = (
+                        (sub.abs() * valid_mask.unsqueeze(-1).float())
+                        .sum(dim=(0, 1))
+                        .cpu()
+                        .double()
+                    )
+                    if li in self._ffn_abs_sum:
+                        self._ffn_abs_sum[li] = self._ffn_abs_sum[li] + abs_sum
+                    else:
+                        self._ffn_abs_sum[li] = abs_sum
+                    self._ffn_tok_cnt[li] = self._ffn_tok_cnt.get(li, 0) + cnt
 
     def finalize(self) -> dict[str, Any]:
         t0 = time.perf_counter()
@@ -260,8 +322,81 @@ class ReprHealthCollector:
             vs = svd_effective_rank(torch.cat(self._val_in, dim=0))
             out["value_head_in_eff_rank_ctr"] = vs["eff_rank_ctr"]
             out["value_head_in_e90"] = int(vs["e90"])
+        if self._layer_cls:
+            layer_eff_ranks: list[float] = []
+            layer_e90: list[int] = []
+            for li in sorted(self._layer_cls):
+                parts = self._layer_cls[li]
+                if not parts:
+                    layer_eff_ranks.append(0.0)
+                    layer_e90.append(0)
+                    continue
+                ls = svd_effective_rank(torch.cat(parts, dim=0))
+                layer_eff_ranks.append(ls["eff_rank_ctr"])
+                layer_e90.append(int(ls["e90"]))
+            out["layer_eff_ranks"] = layer_eff_ranks
+            out["layer_e90"] = layer_e90
+        if self._ffn_abs_sum:
+            dormant_per_layer: list[float] = []
+            for li in sorted(self._ffn_abs_sum):
+                cnt = max(1, int(self._ffn_tok_cnt.get(li, 0)))
+                mean_act = self._ffn_abs_sum[li] / float(cnt)
+                layer_mean = float(mean_act.mean().item())
+                if layer_mean <= 1e-12:
+                    dormant_per_layer.append(1.0)
+                else:
+                    dorm = float((mean_act < 0.10 * layer_mean).float().mean().item())
+                    dormant_per_layer.append(round(dorm, 4))
+            out["dormant_pct_per_layer"] = dormant_per_layer
+            out["dormant_pct_mean"] = round(
+                sum(dormant_per_layer) / len(dormant_per_layer), 4
+            )
         out["probe_elapsed_s"] = round(self._probe_s + (time.perf_counter() - t0), 4)
         return out
+
+
+class ValueCalibrationTracker:
+    """Computes 10-bin Expected Calibration Error (val_ece) vs episode win/loss."""
+
+    def __init__(self, *, num_bins: int = 10) -> None:
+        self.num_bins = max(2, int(num_bins))
+        self._preds_by_seed: dict[str, list[float]] = defaultdict(list)
+
+    def record_batch(self, seeds: list[str] | tuple[str, ...], values_np: Any) -> None:
+        vals = values_np.reshape(-1)
+        for i, seed in enumerate(seeds):
+            v = float(vals[i])
+            if math.isfinite(v):
+                self._preds_by_seed[str(seed)].append(min(1.0, max(0.0, v)))
+
+    def finalize(self, outcomes: list[dict[str, Any]]) -> float | None:
+        win_by_seed = {
+            str(o["seed"]): (1.0 if bool(o.get("won", False)) else 0.0) for o in outcomes
+        }
+        bin_cnt = [0] * self.num_bins
+        bin_pred_sum = [0.0] * self.num_bins
+        bin_win_sum = [0.0] * self.num_bins
+        total = 0
+        for seed, y in win_by_seed.items():
+            preds = self._preds_by_seed.get(seed)
+            if not preds:
+                continue
+            for p in preds:
+                bi = min(self.num_bins - 1, int(p * self.num_bins))
+                bin_cnt[bi] += 1
+                bin_pred_sum[bi] += p
+                bin_win_sum[bi] += y
+                total += 1
+        if total == 0:
+            return None
+        ece = 0.0
+        for bi in range(self.num_bins):
+            c = bin_cnt[bi]
+            if c > 0:
+                ece += (float(c) / float(total)) * abs(
+                    (bin_win_sum[bi] / float(c)) - (bin_pred_sum[bi] / float(c))
+                )
+        return round(ece, 4)
 
 
 class MissedOneshotTracker:
@@ -366,6 +501,9 @@ def compute_eval_diagnostic_flags(
             or (ratio is not None and math.isfinite(float(ratio)) and float(ratio) < 0.60)
         ):
             flags.append("CLS_COLLAPSE")
+        dorm = repr_health.get("dormant_pct_mean")
+        if dorm is not None and math.isfinite(float(dorm)) and float(dorm) >= 0.20:
+            flags.append("DORMANT_HIGH")
     if missed_oneshot_audit:
         total = int(missed_oneshot_audit.get("missed_oneshot_total", 0) or 0)
         share = float(missed_oneshot_audit.get("macro_miss_share", 0.0) or 0.0)

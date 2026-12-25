@@ -547,6 +547,21 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
             if last_metrics.get("pack_entropy") is not None
             else None
         ),
+        "pre_ev_blind": (
+            float(last_metrics["pre_ev_blind"])
+            if last_metrics.get("pre_ev_blind") is not None
+            else None
+        ),
+        "pre_ev_shop": (
+            float(last_metrics["pre_ev_shop"])
+            if last_metrics.get("pre_ev_shop") is not None
+            else None
+        ),
+        "module_update_ratios": (
+            dict(last_metrics["module_update_ratios"])
+            if isinstance(last_metrics.get("module_update_ratios"), dict)
+            else None
+        ),
         "kl_anchor_checkpoint": online.get("kl_anchor_checkpoint"),
         "obs_version": payload.get("obs_version")
         or (payload.get("config") or {}).get("obs_version"),
@@ -568,6 +583,11 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "final_cls_e90": None,
         "cls_to_pool_ratio": None,
         "blind_shop_cos": None,
+        "layer_eff_ranks": None,
+        "layer_e90": None,
+        "dormant_pct_per_layer": None,
+        "dormant_pct_mean": None,
+        "val_ece": None,
     }
     if eval_gold_json is None:
         return out
@@ -599,6 +619,14 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         out["final_cls_e90"] = rh.get("final_cls_e90")
         out["cls_to_pool_ratio"] = rh.get("cls_to_pool_ratio")
         out["blind_shop_cos"] = rh.get("blind_shop_cos")
+        out["layer_eff_ranks"] = rh.get("layer_eff_ranks")
+        out["layer_e90"] = rh.get("layer_e90")
+        out["dormant_pct_per_layer"] = rh.get("dormant_pct_per_layer")
+        out["dormant_pct_mean"] = rh.get("dormant_pct_mean")
+        if rh.get("val_ece") is not None:
+            out["val_ece"] = rh.get("val_ece")
+    if out["val_ece"] is None and student.get("val_ece") is not None:
+        out["val_ece"] = student.get("val_ece")
     return out
 
 
@@ -667,6 +695,16 @@ def compute_steering_flags(
                     flags.append("SHOP_ENT_NULL")
             except Exception:
                 flags.append("SHOP_ENT_NULL")
+    dorm = metrics.get("dormant_pct_mean")
+    if dorm is not None and math.isfinite(float(dorm)) and float(dorm) >= 0.20:
+        flags.append("DORMANT_HIGH")
+    mod_upd = metrics.get("module_update_ratios")
+    if isinstance(mod_upd, dict):
+        for grp in ("readout", "macro_head"):
+            uv = mod_upd.get(grp)
+            if uv is not None and math.isfinite(float(uv)) and float(uv) < 1e-5:
+                flags.append("FREEZE_WARN")
+                break
     return flags
 
 
@@ -698,9 +736,9 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
             "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F clsE90 clsR  bsCos "
-            "| beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
+            "| dorm%  evB   evS   valECE | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
         ),
-        "-" * 196,
+        "-" * 226,
     ]
     segs = progress.get("segments") or {}
     for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
@@ -713,6 +751,11 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         m1s_pct = (
             100.0 * float(h["macro_miss_share"])
             if h.get("macro_miss_share") is not None
+            else None
+        )
+        dorm_pct = (
+            100.0 * float(h["dormant_pct_mean"])
+            if h.get("dormant_pct_mean") is not None
             else None
         )
         lines.append(
@@ -736,6 +779,10 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('final_cls_e90'), '6.0f')} "
             f"{_fmt_num(h.get('cls_to_pool_ratio'), '5.2f')} "
             f"{_fmt_num(h.get('blind_shop_cos'), '5.3f')} "
+            f"| {_fmt_num(dorm_pct, '5.1f')} "
+            f"{_fmt_num(h.get('pre_ev_blind'), '5.3f')} "
+            f"{_fmt_num(h.get('pre_ev_shop'), '5.3f')} "
+            f"{_fmt_num(h.get('val_ece'), '6.4f')} "
             f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "
             f"{_fmt_num(h.get('trainer_lr'), '.2e')} "
             f"{_fmt_num(h.get('kl_t1'), '5.3f')} "
@@ -897,6 +944,9 @@ def _collect_segment_diagnostics(
         "ptr_ent": log_tail["ptr_ent"],
         "shop_ent": online.get("shop_entropy"),
         "pack_ent": online.get("pack_entropy"),
+        "pre_ev_blind": online.get("pre_ev_blind"),
+        "pre_ev_shop": online.get("pre_ev_shop"),
+        "module_update_ratios": online.get("module_update_ratios"),
         "effective_shop_ent_mult": online.get("effective_shop_ent_mult"),
         "kl_kickstart_steps_done": online.get("kl_kickstart_steps_done"),
         "kl_beta": log_tail["kl_beta"],

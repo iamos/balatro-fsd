@@ -92,12 +92,17 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 1. **Mandatory Per-Segment & Eval Telemetry**:
    - **Win/Survival**: White%, Gold%, Avg Ante, Death Buckets (`D1-3`, `D4-5`, `D6-7`, `A7->W`)
    - **Combat Decision Audit**: `missed_oneshot_total` decomposed into Macro (`Discard` / `SellJoker` / `Other`) vs `Subset`, plus `hands_left==1` fatal count (`hl1_fatal`)
-   - **Representation & Readout Health**: `final_cls` vs `mean_pool` Activation Effective Rank (centered/uncentered), `E90` dimension, `cls_to_pool_ratio`, and `cos(Blind, Shop)`
-   - **Policy & Critic Health**: `macro_ent`, `sub_ent`, `shop_ent`, `pack_ent`, `pre_ev`, `trainer_lr`, `staleness_kl`
+   - **Representation, Layer & Plasticity Health**: `final_cls` vs `mean_pool` Activation Effective Rank (centered/uncentered), `E90` dimension, `cls_to_pool_ratio`, `cos(Blind, Shop)`, per-layer `layer_eff_ranks` / `layer_e90`, FFN `dormant_pct_per_layer` / `dormant_pct_mean`, and 5-group `module_grad_norms` / `module_update_ratios` (`encoder`, `readout`, `macro_head`, `subset_head`, `value_head`)
+   - **Policy & Critic Health**: `macro_ent`, `sub_ent`, `shop_ent`, `pack_ent`, `pre_ev`, `pre_ev_blind`, `pre_ev_shop`, `val_ece` (10-bin HL-Gauss ECE), `trainer_lr`, `staleness_kl`
 2. **Mandatory Red-Flag & Escalation Rules**:
    - **`CLS_COLLAPSE`** (`final_cls_e90 <= 16` or `cls_to_pool_ratio < 0.60`): Do NOT blindly scale `d_model`; inspect/fix readout pooling or head separation first.
    - **`MACRO_MISS`** (`missed_oneshot_total >= 20` and `macro_miss_share >= 0.70`) or **`HL1_FATAL`**: Diagnose macro head / credit assignment (Two-timescale GAE, phase separation) before blaming subset scorer.
    - **`SUB_ENT_LOW`** (`sub_ent < 0.80`) or **`SHOP_ENT_NULL`**: Flag exploration collapse or logging regression immediately; never ignore null entropy fields.
-3. **Mandatory Report Format for All Training, Eval, and Architecture Audits**:
-   - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown, (c) Representation/Readout Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine), (d) Active Flags and root-cause verdict.
-   - Never conclude "model capacity ceiling" from Win% plateau alone without citing both Weight Rank and Activation Effective Rank / `E90`.
+   - **`DORMANT_HIGH`** (`dormant_pct_mean >= 0.20`): Plasticity loss / dead FFN neurons — investigate LR/reset/ReDo before scaling width.
+   - **`FREEZE_WARN`** (`readout` or `macro_head` `update_ratio < 1e-5`): Stalled parameter group — diagnose gradient starvation or LR decay before declaring convergence.
+3. **Capacity Saturation vs Fake Convergence Verdict Rule**:
+   - **True Capacity Saturation**: `L0..L3 & mean_pool E90 > 160` AND `dormant_pct_mean < 5%` (with healthy `clsE90`, `update_ratio >= 1e-5`, and `val_ece` calibrated). Only then consider scaling `d_model` / depth.
+   - **Fake Convergence**: `dormant_pct_mean >= 20%` OR `final_cls_e90 <= 16` OR `update_ratio < 1e-5` (`readout`/`macro_head`). Do NOT scale model size; fix readout, plasticity, or credit assignment first.
+4. **Mandatory Report Format for All Training, Eval, and Architecture Audits**:
+   - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown, (c) Representation/Layer/Plasticity Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine, `L0..L3 E90`, `dorm%`, `evB/evS`, `valECE`), (d) Active Flags and root-cause verdict.
+   - Never conclude "model capacity ceiling" from Win% plateau alone without citing Weight Rank, Activation Effective Rank / `E90`, and `dormant_pct`.

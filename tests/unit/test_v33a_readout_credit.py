@@ -249,7 +249,6 @@ class TestV33AReadoutAndHeads(unittest.TestCase):
 
         m_ref.use_bf16_autocast = False
         m_v33.use_bf16_autocast = False
-        collector = ReprHealthCollector(m_v33, max_blind=8, max_shop=8)
         with torch.no_grad():
             out_ref = m_ref(
                 g,
@@ -275,10 +274,28 @@ class TestV33AReadoutAndHeads(unittest.TestCase):
                 disc_feats=disc_feats,
                 disc_counts=disc_counts,
             )
-        collector.record_batch(out_v33, pad, np.array([1, 3, 4, 0, 1]))
+        # Verify ReprHealthCollector hooks (incl. layer/FFN hooks) separately, since
+        # forward hooks on TransformerEncoderLayer opt out of the fused C++ fast path.
+        collector = ReprHealthCollector(m_v33, max_blind=8, max_shop=8)
+        with torch.no_grad():
+            out_hooked = m_v33(
+                g,
+                groups,
+                cats,
+                pad,
+                play_masks=play_masks,
+                play_feats=play_feats,
+                play_counts=play_counts,
+                disc_masks=disc_masks,
+                disc_feats=disc_feats,
+                disc_counts=disc_counts,
+            )
+        collector.record_batch(out_hooked, pad, np.array([1, 3, 4, 0, 1]))
         rh = collector.finalize()
         self.assertIn("policy_head_in_eff_rank_ctr", rh)
         self.assertIn("value_head_in_eff_rank_ctr", rh)
+        self.assertIn("layer_eff_ranks", rh)
+        self.assertIn("dormant_pct_mean", rh)
 
         for key in (
             "features",

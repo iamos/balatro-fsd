@@ -585,10 +585,12 @@ def _run_student_pointer_native(
     from balatro_fsd.diagnostics.repr_health import (
         MissedOneshotTracker,
         ReprHealthCollector,
+        ValueCalibrationTracker,
         compute_eval_diagnostic_flags,
     )
 
     oneshot_tracker = MissedOneshotTracker()
+    val_cal_tracker = ValueCalibrationTracker(num_bins=10)
     want_repr_health = bool(getattr(args, "repr_health", True))
     repr_collector = (
         ReprHealthCollector(model, max_blind=512, max_shop=512)
@@ -800,14 +802,19 @@ def _run_student_pointer_native(
                 pointer_card_max_selected = max(
                     pointer_card_max_selected, int(counts.max())
                 )
+            active_seeds_k = arena.active_seeds()
             oneshot_tracker.record_batch(
-                arena.active_seeds(),
+                active_seeds_k,
                 phases_k,
                 play_f[:k],
                 play_c[:k],
                 actions_np,
                 chosen_play_slot_by_row,
                 hands_left_k,
+            )
+            val_cal_tracker.record_batch(
+                active_seeds_k,
+                out["value"].detach().float().cpu().numpy(),
             )
             if repr_collector is not None and not repr_collector.is_full():
                 repr_collector.record_batch(out, pad_t, phases_k)
@@ -829,8 +836,12 @@ def _run_student_pointer_native(
             )
 
     summary = json.loads(arena.summary_json())
-    missed_oneshot_audit = oneshot_tracker.finalize(summary.get("outcomes") or [])
+    outcomes_list = summary.get("outcomes") or []
+    missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
+    val_ece = val_cal_tracker.finalize(outcomes_list)
     repr_health = repr_collector.finalize() if repr_collector is not None else None
+    if repr_health is not None:
+        repr_health["val_ece"] = val_ece
     diagnostic_flags = compute_eval_diagnostic_flags(
         games=int(summary.get("games", args.games)),
         missed_oneshot_audit=missed_oneshot_audit,
@@ -895,6 +906,7 @@ def _run_student_pointer_native(
         "nan_count": int(nan_count),
         "inf_count": int(inf_count),
         "missed_oneshot_audit": missed_oneshot_audit,
+        "val_ece": val_ece,
         "repr_health": repr_health,
         "diagnostic_flags": diagnostic_flags,
         "pointer_telemetry": {

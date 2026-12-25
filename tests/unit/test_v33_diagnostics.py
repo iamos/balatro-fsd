@@ -270,3 +270,143 @@ class TestV33ReprHealthAndOneshot(unittest.TestCase):
         self.assertEqual(res["missed_oneshot_hl1_fatal"], 2)
         self.assertAlmostEqual(res["macro_miss_share"], 0.75)
         self.assertAlmostEqual(res["hl1_fatal_rate"], 0.50)
+
+    def test_layer_ranks_dormant_ratio_and_value_ece(self) -> None:
+        from balatro_fsd.diagnostics.repr_health import (
+            ReprHealthCollector,
+            ValueCalibrationTracker,
+            compute_eval_diagnostic_flags,
+        )
+
+        class _FakeEncLayer(torch.nn.Module):
+            def __init__(self, d_model: int = 16, d_ff: int = 20) -> None:
+                super().__init__()
+                self.linear2 = torch.nn.Linear(d_ff, d_model)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                b, s, _ = x.shape
+                h = torch.ones((b, s, 20), dtype=x.dtype, device=x.device)
+                # Force 6 / 20 neurons (30%) strictly dead (0.0 < 10% of layer mean).
+                h[:, :, :6] = 0.0
+                return x + self.linear2(h)
+
+        class _FakeEnc(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList([_FakeEncLayer(), _FakeEncLayer()])
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                for ly in self.layers:
+                    x = ly(x)
+                return x
+
+        class _DummyEncModel(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.encoder = _FakeEnc()
+                self.pointer_type_head = torch.nn.Linear(16, 4)
+                self.value_head = torch.nn.Linear(16, 1)
+
+            def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+                enc = self.encoder(x)
+                cls_f = enc[:, 0, :]
+                self.pointer_type_head(cls_f)
+                self.value_head(cls_f)
+                return {"features": cls_f, "pointer_encoded": enc}
+
+        torch.manual_seed(5)
+        model = _DummyEncModel()
+        col = ReprHealthCollector(model, max_blind=16, max_shop=16)
+        x = torch.randn(20, 5, 16)
+        pad = torch.zeros(20, 5, dtype=torch.bool)
+        phases = np.array([1] * 10 + [3] * 10, dtype=np.int64)
+        out = model(x)
+        col.record_batch(out, pad, phases)
+        rh = col.finalize()
+        self.assertEqual(len(rh["layer_eff_ranks"]), 2)
+        self.assertEqual(len(rh["layer_e90"]), 2)
+        self.assertTrue(all(r > 0.0 for r in rh["layer_eff_ranks"]))
+        self.assertEqual(rh["dormant_pct_per_layer"], [0.3, 0.3])
+        self.assertEqual(rh["dormant_pct_mean"], 0.3)
+        flags = compute_eval_diagnostic_flags(games=500, repr_health=rh)
+        self.assertIn("DORMANT_HIGH", flags)
+
+        # ValueCalibrationTracker exact 10-bin ECE check.
+        vct = ValueCalibrationTracker(num_bins=10)
+        # s1 (win=1): pred 0.85 (bin 8), s2 (loss=0): pred 0.85 (bin 8) -> |0.5 - 0.85| = 0.35
+        # s3 (loss=0): pred 0.15 (bin 1) -> |0.0 - 0.15| = 0.15
+        # Weighted ECE = (2*0.35 + 1*0.15)/3 = 0.85/3 = 0.2833
+        vct.record_batch(["s1", "s2", "s3"], np.array([0.85, 0.85, 0.15], dtype=np.float32))
+        ece = vct.finalize(
+            [
+                {"seed": "s1", "won": True},
+                {"seed": "s2", "won": False},
+                {"seed": "s3", "won": False},
+            ]
+        )
+        self.assertAlmostEqual(float(ece), 0.2833, places=4)
+
+    def test_module_classify_freeze_warn_and_report_columns(self) -> None:
+        from balatro_fsd.training.ppo_trainer import _classify_param_module
+
+        self.assertEqual(_classify_param_module("value_head_combat.weight"), "value_head")
+        self.assertEqual(_classify_param_module("play_scorer.out.weight"), "subset_head")
+        self.assertEqual(_classify_param_module("readout_proj.weight"), "readout")
+        self.assertEqual(_classify_param_module("pointer_type_head_shop.weight"), "macro_head")
+        self.assertEqual(_classify_param_module("encoder.layers.0.linear1.weight"), "encoder")
+
+        mod = _load_converge_module()
+        flags = mod.compute_steering_flags(
+            4,
+            {
+                "dormant_pct_mean": 0.25,
+                "module_update_ratios": {"readout": 1e-6, "macro_head": 1e-3},
+            },
+        )
+        self.assertIn("DORMANT_HIGH", flags)
+        self.assertIn("FREEZE_WARN", flags)
+        flags_ok = mod.compute_steering_flags(
+            4,
+            {
+                "dormant_pct_mean": 0.04,
+                "module_update_ratios": {"readout": 5e-4, "macro_head": 1e-3},
+            },
+        )
+        self.assertNotIn("DORMANT_HIGH", flags_ok)
+        self.assertNotIn("FREEZE_WARN", flags_ok)
+
+        with tempfile.TemporaryDirectory() as td:
+            rpt = Path(td) / "rpt.txt"
+            progress = {
+                "status": "running",
+                "updated": "2026-12-25 12:30:00",
+                "segments": {
+                    "1": {
+                        "segment": 1,
+                        "promoted_to_best": True,
+                        "white_win_pct": 88.0,
+                        "white_mean_ante": 8.0,
+                        "gold_win_pct": 25.0,
+                        "gold_mean_ante": 5.0,
+                        "deaths": {
+                            "ante_1_3_death_pct": 30.0,
+                            "ante_4_5_death_pct": 30.0,
+                            "ante_6_7_death_pct": 15.0,
+                            "ante_7_to_win_pct": 85.0,
+                        },
+                        "health": {
+                            "dormant_pct_mean": 0.032,
+                            "pre_ev_blind": 0.912,
+                            "pre_ev_shop": 0.887,
+                            "val_ece": 0.0412,
+                        },
+                        "speed": {"s_per_cycle": 7.1, "collect_elapsed_s": 6.8},
+                        "steering_flags": [],
+                    }
+                },
+                "convergence": {"best_segment": 1, "best_gold_win_pct": 25.0},
+            }
+            mod.write_steering_report_txt(rpt, progress)
+            text = rpt.read_text(encoding="utf-8")
+            for tok in ("dorm%", "evB", "evS", "valECE", "0.912", "0.887", "0.0412"):
+                self.assertIn(tok, text)

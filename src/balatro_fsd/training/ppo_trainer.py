@@ -120,6 +120,7 @@ from balatro_fsd.training.token_online import (
     update_running_std,
     weights_hash,
 )
+from balatro_fsd.training.checkpoint import CRITIC_PARAM_PREFIXES
 from balatro_fsd.training.policy_math import update_adaptive_sub_ent_coef
 
 
@@ -161,6 +162,45 @@ CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
     "critic_mlp.",
 )
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
+MODULE_DIAG_GROUPS: tuple[str, ...] = (
+    "encoder",
+    "readout",
+    "macro_head",
+    "subset_head",
+    "value_head",
+)
+
+
+def _classify_param_module(name: str) -> str:
+    """Classify a parameter name into one of 5 lightweight diagnostic groups."""
+    if name.startswith(CRITIC_PARAM_PREFIXES):
+        return "value_head"
+    if name.startswith(SUBSET_HEAD_PREFIXES):
+        return "subset_head"
+    if name.startswith(
+        (
+            "readout_queries",
+            "readout_attn.",
+            "readout_norm.",
+            "readout_proj.",
+            "context_fuse.",
+            "norm.",
+        )
+    ):
+        return "readout"
+    if name.startswith(
+        (
+            "pointer_",
+            "policy_head.",
+            "blind_head.",
+            "combat_head.",
+            "shop_head.",
+            "pack_head.",
+            "action_net.",
+        )
+    ):
+        return "macro_head"
+    return "encoder"
 
 
 def update_ema_state_dict(
@@ -542,6 +582,12 @@ def ppo_update(
     epochs_run = 0
     last_grad_norm = 0.0
     zero_s = torch.zeros((), dtype=torch.float32, device=device)
+    trainable_named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
+    with torch.no_grad():
+        w_before: dict[str, torch.Tensor] = {
+            name: p.detach().clone() for name, p in trainable_named
+        }
+    last_mod_grad_sq: dict[str, float] = {}
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -994,6 +1040,15 @@ def ppo_update(
             grad_norm_t = _fast_clip_grad_norm_(
                 model.parameters(), args.max_grad_norm, device=device
             ).detach()
+            if end >= n:
+                with torch.no_grad():
+                    g_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
+                    for p_name, p in trainable_named:
+                        if p.grad is not None:
+                            grp = _classify_param_module(p_name)
+                            gv = p.grad.detach().float()
+                            g_sq[grp] += float(torch.sum(gv * gv).item())
+                    last_mod_grad_sq = g_sq
             optimizer.step()
             if ema_state_dict is not None and float(ema_decay) > 0.0:
                 update_ema_state_dict(ema_state_dict, model, float(ema_decay))
@@ -1089,6 +1144,31 @@ def ppo_update(
     def _mean(xs: list[float]) -> float:
         return round(float(np.mean(xs)), 6) if xs else 0.0
 
+    module_grad_norms: dict[str, float] = {
+        g: round(math.sqrt(max(0.0, float(last_mod_grad_sq.get(g, 0.0)))), 6)
+        for g in MODULE_DIAG_GROUPS
+    }
+    module_update_ratios: dict[str, float] = {}
+    with torch.no_grad():
+        diff_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
+        base_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
+        has_grp: dict[str, bool] = {g: False for g in MODULE_DIAG_GROUPS}
+        for p_name, p in trainable_named:
+            grp = _classify_param_module(p_name)
+            has_grp[grp] = True
+            wb = w_before[p_name]
+            dw = p.detach().float() - wb.float()
+            wf = wb.float()
+            diff_sq[grp] += float(torch.sum(dw * dw).item())
+            base_sq[grp] += float(torch.sum(wf * wf).item())
+        for g in MODULE_DIAG_GROUPS:
+            if has_grp[g]:
+                ratio = math.sqrt(max(0.0, diff_sq[g])) / (
+                    math.sqrt(max(0.0, base_sq[g])) + 1e-12
+                )
+                module_update_ratios[g] = float(f"{ratio:.6e}")
+    del w_before
+
     result = {
         "epochs_run": epochs_run,
         "policy_loss": _mean(policy_losses),
@@ -1105,6 +1185,8 @@ def ppo_update(
             if pack_ent_weighted_cnt > 0.0
             else None
         ),
+        "module_grad_norms": module_grad_norms,
+        "module_update_ratios": module_update_ratios,
         "teacher_kl_t1": _mean(teacher_kls_t1),
         "teacher_kl_temp": _mean(teacher_kls_temp),
         "teacher_kl_macro": _mean(teacher_kls_macro),
@@ -3994,9 +4076,53 @@ def run_ppo(
                 flush=True,
             )
 
+            per_phase_pre = metrics_pre.get("per_phase") or {}
+            pre_ev_blind_val = (
+                per_phase_pre.get("selecting_hand", {}).get("value_ev")
+                if isinstance(per_phase_pre.get("selecting_hand"), dict)
+                else None
+            )
+            sp_num = 0.0
+            sp_den = 0.0
+            for ph_name in ("shop", "pack_opening"):
+                ph_m = per_phase_pre.get(ph_name)
+                if isinstance(ph_m, dict) and ph_m.get("value_ev") is not None:
+                    cnt = float(ph_m.get("count", 0) or 0)
+                    ev_v = float(ph_m["value_ev"])
+                    if cnt > 0.0 and math.isfinite(ev_v):
+                        sp_num += ev_v * cnt
+                        sp_den += cnt
+            pre_ev_shop_val = round(sp_num / sp_den, 6) if sp_den > 0.0 else None
+            pre_ev_blind_val = (
+                round(float(pre_ev_blind_val), 6)
+                if pre_ev_blind_val is not None and math.isfinite(float(pre_ev_blind_val))
+                else None
+            )
+            mod_upd_now = ppo_stats.get("module_update_ratios") or {}
+            mod_gn_now = ppo_stats.get("module_grad_norms") or {}
+            print(
+                "  mod_upd: "
+                + " ".join(
+                    f"{k}={mod_upd_now[k]:.2e}" for k in mod_upd_now
+                )
+                + (
+                    f" evB={pre_ev_blind_val:.3f}"
+                    if pre_ev_blind_val is not None
+                    else " evB=-"
+                )
+                + (
+                    f" evS={pre_ev_shop_val:.3f}"
+                    if pre_ev_shop_val is not None
+                    else " evS=-"
+                ),
+                flush=True,
+            )
+
             ppo_last_metrics = {
                 "approx_kl": ppo_stats["approx_kl"],
                 "value_ev": metrics_pre["overall"]["value_ev"],
+                "pre_ev_blind": pre_ev_blind_val,
+                "pre_ev_shop": pre_ev_shop_val,
                 "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
                 "beta": beta,
                 "progress": progress,
@@ -4005,6 +4131,8 @@ def run_ppo(
                 "teacher_kl_temp": ppo_stats["teacher_kl_temp"],
                 "shop_entropy": ppo_stats.get("shop_entropy"),
                 "pack_entropy": ppo_stats.get("pack_entropy"),
+                "module_grad_norms": mod_gn_now,
+                "module_update_ratios": mod_upd_now,
             }
             online_state = {
                 "stage": "ppo",

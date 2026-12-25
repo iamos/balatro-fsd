@@ -3,6 +3,7 @@
 from balatro_fsd.diagnostics.repr_health import (
     MissedOneshotTracker,
     ReprHealthCollector,
+    ValueCalibrationTracker,
     compute_eval_diagnostic_flags,
     svd_effective_rank,
 )
@@ -10,6 +11,7 @@ from balatro_fsd.diagnostics.repr_health import (
 __all__ = [
     "MissedOneshotTracker",
     "ReprHealthCollector",
+    "ValueCalibrationTracker",
     "compute_eval_diagnostic_flags",
     "svd_effective_rank",
 ]
