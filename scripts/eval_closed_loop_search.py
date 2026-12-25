@@ -180,9 +180,11 @@ def _load_model(
     checkpoint: Path,
     device: torch.device,
     obs_version_arg: str,
+    *,
+    use_ema: bool = False,
 ) -> tuple[Any, dict[str, Any], str, bool, int]:
     model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
-        checkpoint, device=device, dropout=0.0
+        checkpoint, device=device, dropout=0.0, use_ema=use_ema
     )
     model.use_bf16_autocast = False
     model.eval()
@@ -1366,6 +1368,33 @@ def _run_eval(
     summary = json.loads(arena.summary_json())
     outcomes = summary.get("outcomes") or []
     missed = tracker.finalize(outcomes)
+    _a13 = _a45 = _a67 = _r7 = _w7 = 0
+    _games_n = max(1, int(summary.get("games", len(outcomes) or 1)))
+    for _row in outcomes:
+        _won = bool(_row.get("won", False))
+        _ante = int(_row.get("ante", 0) or 0)
+        if _won or _ante >= 7:
+            _r7 += 1
+            if _won:
+                _w7 += 1
+        if not _won:
+            if _ante <= 3:
+                _a13 += 1
+            elif _ante <= 5:
+                _a45 += 1
+            else:
+                _a67 += 1
+    _death_buckets = {
+        "ante_1_3_count": _a13,
+        "ante_4_5_count": _a45,
+        "ante_6_7_count": _a67,
+        "reached_7_count": _r7,
+        "wins_from_7_count": _w7,
+        "ante_1_3_death_pct": round(100.0 * _a13 / _games_n, 2),
+        "ante_4_5_death_pct": round(100.0 * _a45 / _games_n, 2),
+        "ante_6_7_death_pct": round(100.0 * _a67 / _games_n, 2),
+        "ante_7_to_win_pct": round(100.0 * _w7 / max(1, _r7), 2) if _r7 > 0 else 0.0,
+    }
     lats = np.asarray(batch_ms_list, dtype=np.float64)
     search_lat = np.asarray(search_latencies, dtype=np.float64)
     result: dict[str, Any] = {
@@ -1380,6 +1409,7 @@ def _run_eval(
         "softlocks": int(summary.get("softlocks", 0)),
         "nan_count": int(nan_counter[0]),
         "hl1_fatal": int(missed.get("missed_oneshot_hl1_fatal", 0)),
+        "death_buckets": _death_buckets,
         "missed_oneshot_audit": missed,
         "search_triggers": int(search_triggers),
         "search_overrides": int(search_overrides),
@@ -1481,6 +1511,11 @@ def main() -> None:
         help="Optional JSONL path for ExIt distillation records.",
     )
     parser.add_argument(
+        "--use-ema-eval",
+        action="store_true",
+        help="Evaluate ema_state_dict weights instead of online state_dict.",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
         default=Path("artifacts/v35b_closed_loop_eval_report.json"),
@@ -1501,7 +1536,7 @@ def main() -> None:
         args.out = root / args.out
 
     model, cfg, obs_version, physics_skip, physics_skip_dim = _load_model(
-        args.checkpoint, device, args.obs_version
+        args.checkpoint, device, args.obs_version, use_ema=bool(args.use_ema_eval)
     )
     from eval_token_transformer import check_fixture_logit_parity
 
@@ -1509,7 +1544,7 @@ def main() -> None:
     parity_model = None
     try:
         parity_model, _pcfg, *_prest = load_token_checkpoint(
-            args.checkpoint, device=device, dropout=0.0
+            args.checkpoint, device=device, dropout=0.0, use_ema=bool(args.use_ema_eval)
         )
         parity_model.use_bf16_autocast = False
         parity_model.eval()
