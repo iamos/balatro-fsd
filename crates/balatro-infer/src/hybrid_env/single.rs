@@ -1516,7 +1516,7 @@ impl HybridEnvCore {
         let ended = done || truncated;
         let next_phase = next_snap.phase;
         let next_dollars = next_snap.dollars;
-        let steering = if ended {
+        let steering = if ended && !self.episode_fdr_restart {
             let blind = next_snap.blind.as_ref();
             let boss_key = blind.and_then(|b| b.key.as_ref().map(|k| k.to_string()));
             let boss_name = blind.map(|b| b.name.to_string());
@@ -1554,6 +1554,9 @@ impl HybridEnvCore {
             self.reset_run_telemetry();
             Some(ep)
         } else {
+            if ended {
+                self.reset_run_telemetry();
+            }
             None
         };
 

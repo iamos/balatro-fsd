@@ -3947,6 +3947,19 @@ def run_ppo(
                     "plr_mean_score",
                 ):
                     steering_line[key] = plr_now[key]
+            fdr_ep_now = int(rollout_info.get("fdr_episodes_completed", 0) or 0)
+            fdr_wins_now = int(rollout_info.get("fdr_wins", 0) or 0)
+            fdr_wr_now = float(rollout_info.get("fdr_win_rate", 0.0) or 0.0)
+            fdr_active_log = (
+                float(getattr(args, "fdr_mix_ratio", 0.0) or 0.0) > 0.0
+                or fdr_ep_now > 0
+            )
+            if fdr_active_log:
+                steering_line["fdr_episodes_completed"] = fdr_ep_now
+                steering_line["fdr_wins"] = fdr_wins_now
+                steering_line["fdr_win_rate"] = fdr_wr_now
+                if isinstance(rollout_info.get("fdr"), dict):
+                    steering_line["fdr"] = dict(rollout_info["fdr"])
             with steering_log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(steering_line) + "\n")
             print(
@@ -3961,6 +3974,12 @@ def run_ppo(
                 + " ".join(
                     f"{bucket}:ep={m['episodes']}/win={m['win_rate_pct']:.1f}%/ante={m['mean_ante']:.2f}"
                     for bucket, m in (steering_now.get("by_stake_bucket") or {}).items()
+                )
+                + (
+                    f" fdr_ep={fdr_ep_now} fdr_wins={fdr_wins_now} "
+                    f"fdr_win_rate={fdr_wr_now * 100.0:.2f}%"
+                    if fdr_active_log
+                    else ""
                 ),
                 flush=True,
             )

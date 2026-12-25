@@ -1430,7 +1430,6 @@ def collect_rollout_native(
             if dones[i]:
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
                 truncated += 1 if is_truncated else 0
-                episodes_completed += 1
                 won_episode = bool(info.get("won", False))
                 is_fdr_restart = bool(info.get("is_fdr_restart", False))
                 fdr_source_ante = int(info.get("fdr_source_ante", 0))
@@ -1438,6 +1437,8 @@ def collect_rollout_native(
                     fdr_episodes_completed += 1
                     if won_episode:
                         fdr_wins += 1
+                else:
+                    episodes_completed += 1
                 if use_plr:
                     ended_task = plr_manager.active_tasks[i]
                     reported_seed = str(info.get("run_seed", ""))
@@ -2513,7 +2514,6 @@ def collect_rollout_native_pingpong(
             if st.dones[i]:
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
                 truncated += 1 if is_truncated else 0
-                episodes_completed += 1
                 won_episode = bool(info.get("won", False))
                 is_fdr_restart = bool(info.get("is_fdr_restart", False))
                 fdr_source_ante = int(info.get("fdr_source_ante", 0))
@@ -2521,6 +2521,8 @@ def collect_rollout_native_pingpong(
                     fdr_episodes_completed += 1
                     if won_episode:
                         fdr_wins += 1
+                else:
+                    episodes_completed += 1
                 outcomes.append(
                     {
                         "seed": native_outcome_seed(
