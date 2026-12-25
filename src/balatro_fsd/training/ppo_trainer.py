@@ -2348,6 +2348,7 @@ def fresh_token_config(
     use_post_readout_queries: bool = False,
     num_readout_queries: int = 4,
     use_split_phase_heads: bool = False,
+    readout_fuse_mode: str = "add",
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     version = normalize_obs_version(obs_version)
@@ -2399,6 +2400,7 @@ def fresh_token_config(
         "use_post_readout_queries": bool(use_post_readout_queries),
         "num_readout_queries": int(num_readout_queries),
         "use_split_phase_heads": bool(use_split_phase_heads),
+        "readout_fuse_mode": str(readout_fuse_mode or "add"),
     }
 
 
@@ -2417,6 +2419,7 @@ def init_fresh_token_model(
     use_post_readout_queries: bool = False,
     num_readout_queries: int = 4,
     use_split_phase_heads: bool = False,
+    readout_fuse_mode: str = "add",
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -2434,6 +2437,7 @@ def init_fresh_token_model(
         use_post_readout_queries=use_post_readout_queries,
         num_readout_queries=num_readout_queries,
         use_split_phase_heads=use_split_phase_heads,
+        readout_fuse_mode=readout_fuse_mode,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -2474,6 +2478,7 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     kwargs["use_split_phase_heads"] = bool(
         getattr(model, "use_split_phase_heads", False)
     )
+    kwargs["readout_fuse_mode"] = str(getattr(model, "readout_fuse_mode", "add"))
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
         infer.detach_value_trunk = bool(model.detach_value_trunk)
@@ -2560,6 +2565,7 @@ def run_ppo(
     want_post_readout = bool(getattr(args, "use_post_readout_queries", False))
     want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
     want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
+    want_readout_fuse = getattr(args, "readout_fuse_mode", None)
     if input_checkpoint is None:
         model, cfg, stats, value_mean, value_std, online_state = init_fresh_token_model(
             device=device,
@@ -2575,6 +2581,7 @@ def run_ppo(
             use_post_readout_queries=want_post_readout,
             num_readout_queries=want_num_queries,
             use_split_phase_heads=want_split_heads,
+            readout_fuse_mode=str(want_readout_fuse or "add"),
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -2602,6 +2609,9 @@ def run_ppo(
             use_post_readout_queries=True if want_post_readout else None,
             num_readout_queries=want_num_queries if want_post_readout else None,
             use_split_phase_heads=True if want_split_heads else None,
+            readout_fuse_mode=(
+                str(want_readout_fuse) if want_readout_fuse is not None else None
+            ),
         )
         ensure_obs_version_match(
             cfg,
@@ -2951,20 +2961,30 @@ def run_ppo(
         else base_shop_ent_mult
     )
     sub_ent_target_floor = float(getattr(args, "sub_ent_target_floor", 0.0) or 0.0)
+    sub_ent_target_ceil = float(getattr(args, "sub_ent_target_ceil", 0.0) or 0.0)
     sub_ent_lr = float(getattr(args, "sub_ent_lr", 0.15) or 0.15)
     base_sub_ent_coef = float(getattr(args, "subset_ent_coef", 0.002))
-    sub_ent_coef_max = max(
-        base_sub_ent_coef, float(getattr(args, "sub_ent_coef_max", 0.02) or 0.02)
-    )
+    sub_ent_band_active = sub_ent_target_floor > 0.0 or sub_ent_target_ceil > 0.0
+    if sub_ent_target_ceil > 0.0:
+        sub_ent_coef_min = max(0.0, 0.05 * base_sub_ent_coef)
+        sub_ent_coef_max = min(
+            float(getattr(args, "sub_ent_coef_max", 0.02) or 0.02),
+            max(base_sub_ent_coef, 3.0 * base_sub_ent_coef),
+        )
+    else:
+        sub_ent_coef_min = base_sub_ent_coef
+        sub_ent_coef_max = max(
+            base_sub_ent_coef, float(getattr(args, "sub_ent_coef_max", 0.02) or 0.02)
+        )
     effective_subset_ent_coef = (
         min(
             sub_ent_coef_max,
             max(
-                base_sub_ent_coef,
+                sub_ent_coef_min,
                 float(online_state.get("effective_subset_ent_coef", base_sub_ent_coef)),
             ),
         )
-        if sub_ent_target_floor > 0.0
+        if sub_ent_band_active
         else base_sub_ent_coef
     )
     ema_decay = float(getattr(args, "ema_decay", 0.0) or 0.0)
@@ -3303,6 +3323,9 @@ def run_ppo(
                 ),
                 "use_split_phase_heads": bool(
                     getattr(model, "use_split_phase_heads", False)
+                ),
+                "readout_fuse_mode": str(
+                    getattr(model, "readout_fuse_mode", "add")
                 ),
             }
             async_child_config = {
@@ -3746,7 +3769,7 @@ def run_ppo(
                     effective_shop_ent_mult if shop_ent_target > 0.0 else None
                 ),
                 subset_ent_coef_override=(
-                    effective_subset_ent_coef if sub_ent_target_floor > 0.0 else None
+                    effective_subset_ent_coef if sub_ent_band_active else None
                 ),
                 ema_state_dict=ema_state_dict,
                 ema_decay=ema_decay,
@@ -3765,12 +3788,14 @@ def run_ppo(
                     max_mult=shop_ent_mult_max,
                     ent_lr=shop_ent_lr,
                 )
-            if sub_ent_target_floor > 0.0:
+            if sub_ent_band_active:
                 effective_subset_ent_coef = update_adaptive_sub_ent_coef(
                     effective_subset_ent_coef,
                     ppo_stats.get("subset_entropy"),
                     target_floor=sub_ent_target_floor,
+                    target_ceil=sub_ent_target_ceil,
                     base_coef=base_sub_ent_coef,
+                    min_coef=sub_ent_coef_min,
                     max_coef=sub_ent_coef_max,
                     ent_lr=sub_ent_lr,
                 )
@@ -4162,7 +4187,7 @@ def run_ppo(
                 online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
             if shop_ent_target > 0.0:
                 online_state["effective_shop_ent_mult"] = float(effective_shop_ent_mult)
-            if sub_ent_target_floor > 0.0:
+            if sub_ent_band_active:
                 online_state["effective_subset_ent_coef"] = float(
                     effective_subset_ent_coef
                 )

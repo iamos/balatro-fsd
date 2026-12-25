@@ -267,9 +267,27 @@ def adapt_state_dict_for_v33a_warmstart(
     state_dict: dict[str, torch.Tensor],
     *,
     use_split_phase_heads: bool = False,
+    readout_fuse_mode: str = "add",
+    d_model: int | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Copy-init split Combat/Shop heads from legacy single heads (0-ULP step 0)."""
+    """Copy-init split Combat/Shop heads (and zero-pad concat tail) for 0-ULP step 0."""
     out = dict(state_dict)
+    fuse_concat = str(readout_fuse_mode or "add") == "concat"
+
+    def _expand_or_clone(w: torch.Tensor) -> torch.Tensor:
+        if not fuse_concat:
+            return w.clone()
+        dm = int(d_model) if d_model is not None else int(w.shape[1])
+        if int(w.shape[1]) == dm * 2:
+            return w.clone()
+        if int(w.shape[1]) != dm:
+            raise ValueError(
+                f"Cannot adapt weight shape {tuple(w.shape)} to concat width {dm * 2}"
+            )
+        expanded = w.new_zeros((int(w.shape[0]), dm * 2))
+        expanded[:, :dm] = w
+        return expanded
+
     if use_split_phase_heads:
         if (
             "pointer_type_head.weight" in out
@@ -277,17 +295,25 @@ def adapt_state_dict_for_v33a_warmstart(
         ):
             w = out.pop("pointer_type_head.weight")
             b = out.pop("pointer_type_head.bias")
-            out["pointer_type_head_combat.weight"] = w.clone()
+            out["pointer_type_head_combat.weight"] = _expand_or_clone(w)
             out["pointer_type_head_combat.bias"] = b.clone()
-            out["pointer_type_head_shop.weight"] = w.clone()
+            out["pointer_type_head_shop.weight"] = _expand_or_clone(w)
             out["pointer_type_head_shop.bias"] = b.clone()
+        elif fuse_concat:
+            for k in ("pointer_type_head_combat.weight", "pointer_type_head_shop.weight"):
+                if k in out:
+                    out[k] = _expand_or_clone(out[k])
         if "value_head.weight" in out and "value_head_combat.weight" not in out:
             vw = out.pop("value_head.weight")
             vb = out.pop("value_head.bias")
-            out["value_head_combat.weight"] = vw.clone()
+            out["value_head_combat.weight"] = _expand_or_clone(vw)
             out["value_head_combat.bias"] = vb.clone()
-            out["value_head_shop.weight"] = vw.clone()
+            out["value_head_shop.weight"] = _expand_or_clone(vw)
             out["value_head_shop.bias"] = vb.clone()
+        elif fuse_concat:
+            for k in ("value_head_combat.weight", "value_head_shop.weight"):
+                if k in out:
+                    out[k] = _expand_or_clone(out[k])
     return out
 
 
@@ -306,6 +332,7 @@ def load_token_checkpoint(
     use_post_readout_queries: bool | None = None,
     num_readout_queries: int | None = None,
     use_split_phase_heads: bool | None = None,
+    readout_fuse_mode: str | None = None,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Load a token checkpoint for online training or frozen evaluation.
@@ -369,6 +396,9 @@ def load_token_checkpoint(
     if use_split_phase_heads is not None:
         kwargs["use_split_phase_heads"] = bool(use_split_phase_heads)
         cfg["use_split_phase_heads"] = bool(use_split_phase_heads)
+    if readout_fuse_mode is not None:
+        kwargs["readout_fuse_mode"] = str(readout_fuse_mode)
+        cfg["readout_fuse_mode"] = str(readout_fuse_mode)
     model = BalatroEntityTokenTransformer(**kwargs)
     if use_ema:
         if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
@@ -380,7 +410,10 @@ def load_token_checkpoint(
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
     if bool(kwargs.get("use_split_phase_heads", False)):
         state_dict = adapt_state_dict_for_v33a_warmstart(
-            state_dict, use_split_phase_heads=True
+            state_dict,
+            use_split_phase_heads=True,
+            readout_fuse_mode=str(kwargs.get("readout_fuse_mode", "add")),
+            d_model=int(model.d_model),
         )
     try:
         model.load_state_dict(state_dict)
@@ -427,7 +460,11 @@ def load_token_checkpoint(
             raise RuntimeError(
                 "Checkpoint is missing critic_mlp weights but privileged critic is disabled"
             )
-        if readout_missing and model.readout_proj is not None:
+        if (
+            readout_missing
+            and model.readout_proj is not None
+            and getattr(model, "readout_fuse_mode", "add") == "add"
+        ):
             with torch.no_grad():
                 model.readout_proj.weight.zero_()
                 model.readout_proj.bias.zero_()

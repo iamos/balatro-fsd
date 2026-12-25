@@ -395,10 +395,24 @@ class TestV33ReprHealthAndOneshot(unittest.TestCase):
                             "ante_7_to_win_pct": 85.0,
                         },
                         "health": {
+                            "final_cls_e90": 10,
+                            "policy_head_in_e90": 24,
+                            "value_head_in_e90": 28,
+                            "query_readout_e90": 19,
+                            "layer_e90": [20, 25, 22, 10],
+                            "module_update_ratios": {
+                                "encoder": 1e-3,
+                                "readout": 5e-3,
+                                "macro_head": 3e-3,
+                                "subset_head": 2e-3,
+                                "value_head": 4e-3,
+                            },
                             "dormant_pct_mean": 0.032,
                             "pre_ev_blind": 0.912,
                             "pre_ev_shop": 0.887,
                             "val_ece": 0.0412,
+                            "fdr_ep_total": 120,
+                            "fdr_win_rate_pct": 8.3,
                         },
                         "speed": {"s_per_cycle": 7.1, "collect_elapsed_s": 6.8},
                         "steering_flags": [],
@@ -408,5 +422,20 @@ class TestV33ReprHealthAndOneshot(unittest.TestCase):
             }
             mod.write_steering_report_txt(rpt, progress)
             text = rpt.read_text(encoding="utf-8")
-            for tok in ("dorm%", "evB", "evS", "valECE", "0.912", "0.887", "0.0412"):
+            for tok in (
+                "polE90",
+                "valE90",
+                "fdrEp",
+                "fdrW%",
+                "dorm%",
+                "evB",
+                "evS",
+                "valECE",
+                "0.912",
+                "0.887",
+                "0.0412",
+                "L0..L3_e90=[20, 25, 22, 10]",
+                "qro_e90=19",
+                "mod_upd=[",
+            ):
                 self.assertIn(tok, text)

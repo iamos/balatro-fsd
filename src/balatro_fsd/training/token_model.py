@@ -383,6 +383,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_post_readout_queries: bool = False,
         num_readout_queries: int = 4,
         use_split_phase_heads: bool = False,
+        readout_fuse_mode: str = "add",
     ) -> None:
         super().__init__()
         normalized_version = normalize_obs_version(obs_version)
@@ -542,6 +543,20 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.norm = nn.LayerNorm(d_model)
         self.use_post_readout_queries = bool(use_post_readout_queries)
         self.num_readout_queries = int(num_readout_queries)
+        self.readout_fuse_mode = str(readout_fuse_mode or "add")
+        if self.readout_fuse_mode not in ("add", "concat"):
+            raise ValueError(
+                f"readout_fuse_mode must be 'add' or 'concat', got {self.readout_fuse_mode!r}"
+            )
+        if self.readout_fuse_mode == "concat":
+            if not self.use_post_readout_queries:
+                raise ValueError(
+                    "readout_fuse_mode='concat' requires use_post_readout_queries=True"
+                )
+            if not bool(use_split_phase_heads):
+                raise ValueError(
+                    "readout_fuse_mode='concat' requires use_split_phase_heads=True"
+                )
         if self.use_post_readout_queries:
             if self.num_readout_queries < 1:
                 raise ValueError(
@@ -560,15 +575,23 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.readout_proj: nn.Linear | None = nn.Linear(
                 self.num_readout_queries * d_model, d_model
             )
-            # Zero-init residual projection guarantees 0-ULP function-preserving warm-start.
-            nn.init.zeros_(self.readout_proj.weight)
-            nn.init.zeros_(self.readout_proj.bias)
+            # In 'add' mode, zero-init readout_proj guarantees 0-ULP warm-start.
+            # In 'concat' mode, the split heads' upper 256 cols are zero-initialized
+            # instead so readout_proj keeps O(1) variance (no dead 0*0 saddle point).
+            if self.readout_fuse_mode == "add":
+                nn.init.zeros_(self.readout_proj.weight)
+                nn.init.zeros_(self.readout_proj.bias)
         else:
             self.readout_queries = None
             self.readout_attn = None
             self.readout_norm = None
             self.readout_proj = None
         self.use_split_phase_heads = bool(use_split_phase_heads)
+        self.head_in_dim = (
+            d_model * 2
+            if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
+            else d_model
+        )
         if self.use_split_phase_heads:
             if policy_head_mode != "pointer_v1":
                 raise ValueError(
@@ -616,10 +639,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             if self.use_split_phase_heads:
                 self.pointer_type_head = None
                 self.pointer_type_head_combat: nn.Linear | None = nn.Linear(
-                    d_model, POINTER_NUM_ACTION_TYPES
+                    self.head_in_dim, POINTER_NUM_ACTION_TYPES
                 )
                 self.pointer_type_head_shop: nn.Linear | None = nn.Linear(
-                    d_model, POINTER_NUM_ACTION_TYPES
+                    self.head_in_dim, POINTER_NUM_ACTION_TYPES
                 )
                 for _head in (
                     self.pointer_type_head_combat,
@@ -667,10 +690,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             if self.use_split_phase_heads:
                 self.value_head = None
                 self.value_head_combat: nn.Linear | None = nn.Linear(
-                    d_model, self.critic_num_bins
+                    self.head_in_dim, self.critic_num_bins
                 )
                 self.value_head_shop: nn.Linear | None = nn.Linear(
-                    d_model, self.critic_num_bins
+                    self.head_in_dim, self.critic_num_bins
                 )
                 for _vh in (self.value_head_combat, self.value_head_shop):
                     nn.init.normal_(_vh.weight, mean=0.0, std=0.01)
@@ -685,8 +708,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         else:
             if self.use_split_phase_heads:
                 self.value_head = None
-                self.value_head_combat = nn.Linear(d_model, 1)
-                self.value_head_shop = nn.Linear(d_model, 1)
+                self.value_head_combat = nn.Linear(self.head_in_dim, 1)
+                self.value_head_shop = nn.Linear(self.head_in_dim, 1)
             else:
                 self.value_head = nn.Linear(d_model, 1)
                 self.value_head_combat = None
@@ -906,7 +929,103 @@ class BalatroEntityTokenTransformer(nn.Module):
         """
         return self._encode_sequence_impl(global_feats, group_feats, cat_ids, pad_mask)
 
+    def _compute_post_readout_queries(
+        self, encoded: torch.Tensor, full_pad_mask: torch.Tensor
+    ) -> torch.Tensor:
+        assert (
+            self.readout_queries is not None
+            and self.readout_attn is not None
+            and self.readout_norm is not None
+            and self.readout_proj is not None
+        )
+        kv = encoded[:, 1:, :].to(dtype=self.readout_queries.dtype)
+        kpm = full_pad_mask[:, 1:]
+        all_pad = kpm.all(dim=1)
+        if kpm.device.type != "cpu":
+            # Avoid host sync on GPU: unconditionally protect empty rows safely.
+            kpm_safe = torch.where(
+                all_pad.unsqueeze(1)
+                & (torch.arange(kpm.shape[1], device=kpm.device).unsqueeze(0) == 0),
+                torch.zeros_like(kpm),
+                kpm,
+            )
+            q = self.readout_queries.expand(kv.shape[0], -1, -1)
+            q_out, _ = self.readout_attn(
+                q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
+            )
+            q_out = torch.where(
+                all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
+            )
+        else:
+            has_all_pad = bool(all_pad.any().item())
+            kpm_safe = kpm
+            if has_all_pad:
+                kpm_safe = kpm.clone()
+                kpm_safe[all_pad, 0] = False
+            q = self.readout_queries.expand(kv.shape[0], -1, -1)
+            q_out, _ = self.readout_attn(
+                q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
+            )
+            if has_all_pad:
+                q_out = torch.where(
+                    all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
+                )
+        q_flat = self.readout_norm(q_out).reshape(kv.shape[0], -1)
+        return self.readout_proj(q_flat)
+
+    def _encode_sequence_with_readout(
+        self,
+        global_feats: torch.Tensor,
+        group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask = (
+            self._encode_sequence_raw(global_feats, group_feats, cat_ids, pad_mask)
+        )
+        query_readout: torch.Tensor | None = None
+        if self.use_post_readout_queries:
+            query_readout = self._compute_post_readout_queries(
+                encoded, full_pad_mask
+            ).to(dtype=cls_out.dtype)
+            if self.readout_fuse_mode == "concat":
+                head_in = torch.cat([cls_out, query_readout], dim=-1)
+            else:
+                cls_out = cls_out + query_readout
+                head_in = cls_out
+        else:
+            head_in = cls_out
+        return cls_out, head_in, query_readout, hand_out, hand_pad_mask, encoded, full_pad_mask
+
     def _encode_sequence_impl(
+        self,
+        global_feats: torch.Tensor,
+        group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        cls_out, _head_in, _qro, hand_out, hand_pad_mask, encoded, full_pad_mask = (
+            self._encode_sequence_with_readout(
+                global_feats, group_feats, cat_ids, pad_mask
+            )
+        )
+        return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask
+
+    def _encode_sequence_raw(
         self,
         global_feats: torch.Tensor,
         group_feats: list[torch.Tensor] | tuple[torch.Tensor, ...],
@@ -992,47 +1111,6 @@ class BalatroEntityTokenTransformer(nn.Module):
                 cls_out.dtype
             )
         cls_out = self.norm(cls_out)
-        if self.use_post_readout_queries:
-            assert (
-                self.readout_queries is not None
-                and self.readout_attn is not None
-                and self.readout_norm is not None
-                and self.readout_proj is not None
-            )
-            kv = encoded[:, 1:, :].to(dtype=self.readout_queries.dtype)
-            kpm = full_pad_mask[:, 1:]
-            all_pad = kpm.all(dim=1)
-            has_all_pad = bool(all_pad.any().item()) if kpm.device.type == "cpu" else False
-            if kpm.device.type != "cpu":
-                # Avoid host sync on GPU: unconditionally protect empty rows safely.
-                kpm_safe = torch.where(
-                    all_pad.unsqueeze(1)
-                    & (torch.arange(kpm.shape[1], device=kpm.device).unsqueeze(0) == 0),
-                    torch.zeros_like(kpm),
-                    kpm,
-                )
-                q = self.readout_queries.expand(kv.shape[0], -1, -1)
-                q_out, _ = self.readout_attn(
-                    q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
-                )
-                q_out = torch.where(
-                    all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
-                )
-            else:
-                kpm_safe = kpm
-                if has_all_pad:
-                    kpm_safe = kpm.clone()
-                    kpm_safe[all_pad, 0] = False
-                q = self.readout_queries.expand(kv.shape[0], -1, -1)
-                q_out, _ = self.readout_attn(
-                    q, kv, kv, key_padding_mask=kpm_safe, need_weights=False
-                )
-                if has_all_pad:
-                    q_out = torch.where(
-                        all_pad.view(-1, 1, 1), torch.zeros_like(q_out), q_out
-                    )
-            q_flat = self.readout_norm(q_out).reshape(kv.shape[0], -1)
-            cls_out = cls_out + self.readout_proj(q_flat).to(dtype=cls_out.dtype)
         hand_out = None
         hand_pad_mask = None
         if self.enable_subset_scorer:
@@ -1686,11 +1764,13 @@ class BalatroEntityTokenTransformer(nn.Module):
         card_active_idx: torch.Tensor | None = None,
         compute_aux_heads: bool = True,
     ) -> dict[str, torch.Tensor]:
-        cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask = (
-            self._encode_sequence_impl(global_feats, group_feats, cat_ids, pad_mask)
+        cls_out, head_in, query_readout, hand_out, hand_pad_mask, encoded, full_pad_mask = (
+            self._encode_sequence_with_readout(
+                global_feats, group_feats, cat_ids, pad_mask
+            )
         )
         # Actor/policy logits depend solely on public tokens; `privileged` is never read here.
-        policy_logits = self._policy_logits(global_feats, cls_out)
+        policy_logits = self._policy_logits(global_feats, head_in)
         ent_logits: torch.Tensor | None = None
         ent_selected_logits: torch.Tensor | None = None
         if self.policy_head_mode == "pointer_v1" and compute_pointer_entity:
@@ -1791,7 +1871,7 @@ class BalatroEntityTokenTransformer(nn.Module):
                 # Backward-compatible public value path when no privileged features are passed.
                 value = self.value_head(critic_in).squeeze(-1)
         else:
-            value_in = cls_out.detach() if self.detach_value_trunk else cls_out
+            value_in = head_in.detach() if self.detach_value_trunk else head_in
             aux_in = cls_out
             if self.use_split_phase_heads:
                 assert (
@@ -1829,6 +1909,8 @@ class BalatroEntityTokenTransformer(nn.Module):
             "value": value,
             "features": cls_out,
         }
+        if query_readout is not None:
+            out["query_readout"] = query_readout
         if compute_aux_heads:
             out["p_win_logit"] = self.p_win_head(aux_in).squeeze(-1)
             out["ante_pred"] = self.ante_head(aux_in).squeeze(-1)
@@ -1954,6 +2036,7 @@ def model_kwargs_from_config(
         "use_post_readout_queries": bool(cfg.get("use_post_readout_queries", False)),
         "num_readout_queries": int(cfg.get("num_readout_queries", 4)),
         "use_split_phase_heads": bool(cfg.get("use_split_phase_heads", False)),
+        "readout_fuse_mode": str(cfg.get("readout_fuse_mode", "add")),
     }
     if use_bf16_autocast is None:
         kwargs["use_bf16_autocast"] = bool(cfg.get("use_bf16_autocast", False))

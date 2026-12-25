@@ -1477,22 +1477,46 @@ def update_adaptive_sub_ent_coef(
     base_coef: float,
     max_coef: float,
     ent_lr: float = 0.15,
+    target_ceil: float = 0.0,
+    min_coef: float | None = None,
 ) -> float:
-    """Dual-style multiplicative update keeping subset entropy >= `target_floor`."""
+    """Dual-style multiplicative update keeping subset entropy inside `[floor, ceil]`.
+
+    When ``target_ceil <= 0.0`` (default OFF), preserves the legacy floor-only
+    behavior clamped to ``[base_coef, max_coef]``. When ``target_ceil > 0.0``,
+    clamps to ``[min_coef (default 0.05 * base_coef), max_coef]`` and lowers the
+    coefficient smoothly whenever ``subset_entropy > target_ceil``.
+    """
     base = max(0.0, float(base_coef))
-    upper = max(base, float(max_coef))
-    cur = min(upper, max(base, float(current_coef)))
-    if float(target_floor) <= 0.0 or subset_entropy is None:
+    if float(target_ceil) > 0.0:
+        lower = max(0.0, float(min_coef)) if min_coef is not None else max(0.0, 0.05 * base)
+    else:
+        lower = base
+    upper = max(lower, float(max_coef))
+    cur = min(upper, max(lower, float(current_coef)))
+    if subset_entropy is None:
+        return cur
+    floor = float(target_floor)
+    ceil = float(target_ceil)
+    if floor <= 0.0 and ceil <= 0.0:
         return cur
     ent_val = float(subset_entropy)
     if not math.isfinite(ent_val):
         return cur
-    delta = float(ent_lr) * (float(target_floor) - ent_val)
+    if ceil > 0.0:
+        if floor > 0.0 and ent_val < floor:
+            delta = float(ent_lr) * (floor - ent_val)
+        elif ent_val > ceil:
+            delta = float(ent_lr) * (ceil - ent_val)
+        else:
+            return cur
+    else:
+        delta = float(ent_lr) * (floor - ent_val)
     delta = min(2.0, max(-2.0, delta))
     if cur == 0.0 and delta > 0.0:
         cur = min(upper, 1.0e-4)
     nxt = cur * math.exp(delta)
-    return min(upper, max(base, nxt))
+    return min(upper, max(lower, nxt))
 
 
 

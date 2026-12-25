@@ -103,6 +103,7 @@ class ReprHealthCollector:
         self._shop_pool: list[Any] = []
         self._pol_in: list[Any] = []
         self._val_in: list[Any] = []
+        self._query_ro: list[Any] = []
         self._layer_cls: dict[int, list[Any]] = {}
         self._ffn_abs_sum: dict[int, Any] = {}
         self._ffn_tok_cnt: dict[int, int] = {}
@@ -217,6 +218,8 @@ class ReprHealthCollector:
             )
             pol_t = self._tmp_hook.get("policy_head_in")
             val_t = self._tmp_hook.get("value_head_in")
+            qro_t = out.get("query_readout")
+            qro_f = qro_t.detach().float() if qro_t is not None else None
 
             if blind_rows.size > 0:
                 idx = torch.from_numpy(blind_rows.astype(np.int64, copy=False)).to(
@@ -229,6 +232,8 @@ class ReprHealthCollector:
                     self._pol_in.append(pol_t.index_select(0, idx).cpu())
                 if val_t is not None:
                     self._val_in.append(val_t.index_select(0, idx).cpu())
+                if qro_f is not None:
+                    self._query_ro.append(qro_f.index_select(0, idx).cpu())
                 self._record_layer_and_ffn(idx, pad_mask)
                 self.n_blind += int(blind_rows.size)
 
@@ -243,6 +248,8 @@ class ReprHealthCollector:
                     self._pol_in.append(pol_t.index_select(0, idx).cpu())
                 if val_t is not None:
                     self._val_in.append(val_t.index_select(0, idx).cpu())
+                if qro_f is not None:
+                    self._query_ro.append(qro_f.index_select(0, idx).cpu())
                 self._record_layer_and_ffn(idx, pad_mask)
                 self.n_shop += int(shop_rows.size)
         finally:
@@ -322,6 +329,10 @@ class ReprHealthCollector:
             vs = svd_effective_rank(torch.cat(self._val_in, dim=0))
             out["value_head_in_eff_rank_ctr"] = vs["eff_rank_ctr"]
             out["value_head_in_e90"] = int(vs["e90"])
+        if self._query_ro:
+            qs = svd_effective_rank(torch.cat(self._query_ro, dim=0))
+            out["query_readout_eff_rank_ctr"] = qs["eff_rank_ctr"]
+            out["query_readout_e90"] = int(qs["e90"])
         if self._layer_cls:
             layer_eff_ranks: list[float] = []
             layer_e90: list[int] = []

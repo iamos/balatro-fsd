@@ -576,6 +576,12 @@ def main() -> None:
         help="Split pointer_type_head and value_head into Combat vs Shop/Pack heads (copy-init warm-start).",
     )
     parser.add_argument(
+        "--readout-fuse-mode",
+        choices=["add", "concat"],
+        default=None,
+        help="Post-encoder query readout fusion: 'add' (residual to cls) or 'concat' (512d head input bypass).",
+    )
+    parser.add_argument(
         "--ema-decay",
         type=float,
         default=0.0,
@@ -586,6 +592,12 @@ def main() -> None:
         type=float,
         default=0.0,
         help="If > 0, adaptively adjust subset entropy coefficient to keep sub_ent >= floor (0.0 = OFF).",
+    )
+    parser.add_argument(
+        "--sub-ent-target-ceil",
+        type=float,
+        default=0.0,
+        help="If > 0, adaptively lower subset entropy coefficient when sub_ent > ceil (0.0 = OFF; clamps 0.05x..3.0x).",
     )
     parser.add_argument(
         "--sub-ent-lr",

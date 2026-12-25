@@ -430,6 +430,169 @@ class TestV33AEmaAndAdaptiveAndBugFixes(unittest.TestCase):
             0.004,
         )
 
+    def test_bidirectional_sub_ent_band_and_concat_warmstart_zero_ulp(self) -> None:
+        # Bidirectional band: base=0.0002, [0.05x=1e-5, 3.0x=6e-4], [0.85, 1.05].
+        base = 0.0002
+        c_up = update_adaptive_sub_ent_coef(
+            base,
+            0.60,
+            target_floor=0.85,
+            target_ceil=1.05,
+            base_coef=base,
+            min_coef=0.05 * base,
+            max_coef=3.0 * base,
+            ent_lr=0.15,
+        )
+        self.assertGreater(c_up, base)
+        self.assertLessEqual(c_up, 3.0 * base)
+        c_dn = update_adaptive_sub_ent_coef(
+            base,
+            1.60,
+            target_floor=0.85,
+            target_ceil=1.05,
+            base_coef=base,
+            min_coef=0.05 * base,
+            max_coef=3.0 * base,
+            ent_lr=0.15,
+        )
+        self.assertLess(c_dn, base)
+        self.assertGreaterEqual(c_dn, 0.05 * base)
+        c_hold = update_adaptive_sub_ent_coef(
+            base,
+            0.95,
+            target_floor=0.85,
+            target_ceil=1.05,
+            base_coef=base,
+            min_coef=0.05 * base,
+            max_coef=3.0 * base,
+            ent_lr=0.15,
+        )
+        self.assertEqual(c_hold, base)
+
+        if not V32B_CKPT.exists():
+            self.skipTest(f"missing checkpoint {V32B_CKPT}")
+        from balatro_fsd.diagnostics.repr_health import ReprHealthCollector
+        from balatro_fsd.training.checkpoint import load_token_checkpoint
+        from balatro_fsd.training.shared_ring import (
+            apply_weights_from_shared,
+            build_weight_layout,
+            write_state_dict_to_shared,
+        )
+
+        m_ref, *_ = load_token_checkpoint(
+            V32B_CKPT, device="cpu", policy_head_mode="pointer_v1"
+        )
+        m_cat, cfg_cat, *_ = load_token_checkpoint(
+            V32B_CKPT,
+            device="cpu",
+            policy_head_mode="pointer_v1",
+            use_post_readout_queries=True,
+            num_readout_queries=4,
+            use_split_phase_heads=True,
+            readout_fuse_mode="concat",
+        )
+        self.assertEqual(cfg_cat["readout_fuse_mode"], "concat")
+        self.assertEqual(m_cat.pointer_type_head_combat.in_features, 512)
+        self.assertEqual(m_cat.value_head_combat.in_features, 512)
+        self.assertGreater(float(m_cat.readout_proj.weight.abs().max().item()), 0.0)
+
+        torch.manual_seed(17)
+        bsz = 6
+        g = torch.randn(bsz, m_ref.global_token_dim)
+        g[:, :6] = 0.0
+        g[0, 1] = g[1, 1] = g[2, 3] = g[3, 4] = g[4, 0] = g[5, 1] = 1.0
+        groups = [
+            torch.randn(bsz, m_ref.group_max_slots[n], m_ref.group_dims[n])
+            for n in m_ref.token_groups
+        ]
+        cats = torch.zeros(
+            bsz, m_ref.token_seq_len - 1, len(m_ref.cat_fields), dtype=torch.long
+        )
+        pad = torch.zeros(bsz, m_ref.token_seq_len, dtype=torch.bool)
+        pad[5, 1:] = True
+        play_masks = torch.full((bsz, 8), 1, dtype=torch.int32)
+        play_feats = torch.randn(bsz, 8, 10)
+        play_counts = torch.tensor([4, 3, 0, 0, 0, 2], dtype=torch.int32)
+        disc_masks = torch.full((bsz, 8), 2, dtype=torch.int32)
+        disc_feats = torch.randn(bsz, 8, 10)
+        disc_counts = torch.tensor([2, 1, 0, 0, 0, 1], dtype=torch.int32)
+
+        m_ref.use_bf16_autocast = False
+        m_cat.use_bf16_autocast = False
+        with torch.no_grad():
+            o_ref = m_ref(
+                g, groups, cats, pad,
+                play_masks=play_masks, play_feats=play_feats, play_counts=play_counts,
+                disc_masks=disc_masks, disc_feats=disc_feats, disc_counts=disc_counts,
+            )
+            o_cat = m_cat(
+                g, groups, cats, pad,
+                play_masks=play_masks, play_feats=play_feats, play_counts=play_counts,
+                disc_masks=disc_masks, disc_feats=disc_feats, disc_counts=disc_counts,
+            )
+        for key in (
+            "features",
+            "policy_logits",
+            "value",
+            "value_logits",
+            "pointer_entity_logits",
+            "play_subset_logits",
+            "disc_subset_logits",
+        ):
+            diff = float((o_cat[key].float() - o_ref[key].float()).abs().max().item())
+            self.assertEqual(diff, 0.0, f"non-zero concat warm-start diff on {key}: {diff}")
+
+        # Verify upper 256 cols receive non-zero gradient immediately at step 0.
+        m_cat.zero_grad(set_to_none=True)
+        o_grad = m_cat(g, groups, cats, pad)
+        (o_grad["policy_logits"].sum() + o_grad["value"].sum()).backward()
+        self.assertGreater(
+            float(m_cat.pointer_type_head_combat.weight.grad[:, 256:].abs().max().item()),
+            0.0,
+        )
+        self.assertGreater(
+            float(m_cat.value_head_combat.weight.grad[:, 256:].abs().max().item()),
+            0.0,
+        )
+
+        # Verify ReprHealthCollector on concat model records head-in & query_readout ranks.
+        col = ReprHealthCollector(m_cat, max_blind=8, max_shop=8)
+        with torch.no_grad():
+            o_hk = m_cat(g, groups, cats, pad)
+        col.record_batch(o_hk, pad, np.array([1, 1, 3, 4, 0, 1]))
+        rh = col.finalize()
+        for k in (
+            "final_cls_e90",
+            "policy_head_in_e90",
+            "value_head_in_e90",
+            "query_readout_e90",
+            "layer_e90",
+            "dormant_pct_mean",
+        ):
+            self.assertIn(k, rh)
+            self.assertIsNotNone(rh[k])
+
+        # Verify shared_ring weight layout round-trip.
+        layout = build_weight_layout(m_cat.state_dict())
+        shm = SimpleNamespace(buf=bytearray(int(layout["total_bytes"])))
+        write_state_dict_to_shared(shm, layout, m_cat.state_dict(), generation=3)
+        m_cat2, *_ = load_token_checkpoint(
+            V32B_CKPT,
+            device="cpu",
+            policy_head_mode="pointer_v1",
+            use_post_readout_queries=True,
+            num_readout_queries=4,
+            use_split_phase_heads=True,
+            readout_fuse_mode="concat",
+        )
+        apply_weights_from_shared(m_cat2, shm, layout, expected_generation=3)
+        self.assertTrue(
+            torch.equal(
+                m_cat2.pointer_type_head_combat.weight,
+                m_cat.pointer_type_head_combat.weight,
+            )
+        )
+
     def test_include_pack_in_shop_ent_and_fix_trailing_microbatch_weight(self) -> None:
         from balatro_fsd.training.ppo_trainer import ppo_update
         from balatro_fsd.training.rollout_buffer import TokenRolloutBuffer

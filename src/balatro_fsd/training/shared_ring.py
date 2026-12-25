@@ -561,6 +561,8 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             kwargs["num_readout_queries"] = int(flags["num_readout_queries"])
         if "use_split_phase_heads" in flags:
             kwargs["use_split_phase_heads"] = bool(flags["use_split_phase_heads"])
+        if "readout_fuse_mode" in flags:
+            kwargs["readout_fuse_mode"] = str(flags["readout_fuse_mode"])
         model = mod.BalatroEntityTokenTransformer(**kwargs)
         if hasattr(model, "use_bf16_autocast"):
             model.use_bf16_autocast = producer_bf16

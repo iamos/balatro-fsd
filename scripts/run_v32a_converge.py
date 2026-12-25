@@ -468,10 +468,13 @@ def parse_steering_jsonl_metrics(
 ) -> dict[str, float | None]:
     """Parse s_per_cycle, collect_elapsed_s, and tail staleness_kl from steering JSONL."""
     p = Path(steering_path)
-    out: dict[str, float | None] = {
+    out: dict[str, Any] = {
         "s_per_cycle": None,
         "collect_elapsed_s": None,
         "staleness_kl": None,
+        "fdr_ep_total": None,
+        "fdr_wins_total": None,
+        "fdr_win_rate_pct": None,
     }
     if not p.exists():
         return out
@@ -508,6 +511,13 @@ def parse_steering_jsonl_metrics(
     sk = [float(r["staleness_kl"]) for r in tail if r.get("staleness_kl") is not None]
     if sk:
         out["staleness_kl"] = round(float(statistics.mean(sk)), 6)
+    fdr_rows = [r for r in cur if r.get("fdr_episodes_completed") is not None]
+    if fdr_rows:
+        f_ep = sum(int(r.get("fdr_episodes_completed", 0) or 0) for r in fdr_rows)
+        f_w = sum(int(r.get("fdr_wins", 0) or 0) for r in fdr_rows)
+        out["fdr_ep_total"] = int(f_ep)
+        out["fdr_wins_total"] = int(f_w)
+        out["fdr_win_rate_pct"] = round(100.0 * f_w / f_ep, 2) if f_ep > 0 else 0.0
     return out
 
 
@@ -581,6 +591,10 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "macro_miss_share": None,
         "hl1_fatal_rate": None,
         "final_cls_e90": None,
+        "policy_head_in_e90": None,
+        "value_head_in_e90": None,
+        "query_readout_e90": None,
+        "query_readout_eff_rank_ctr": None,
         "cls_to_pool_ratio": None,
         "blind_shop_cos": None,
         "layer_eff_ranks": None,
@@ -617,6 +631,10 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
     rh = student.get("repr_health") or {}
     if rh:
         out["final_cls_e90"] = rh.get("final_cls_e90")
+        out["policy_head_in_e90"] = rh.get("policy_head_in_e90")
+        out["value_head_in_e90"] = rh.get("value_head_in_e90")
+        out["query_readout_e90"] = rh.get("query_readout_e90")
+        out["query_readout_eff_rank_ctr"] = rh.get("query_readout_eff_rank_ctr")
         out["cls_to_pool_ratio"] = rh.get("cls_to_pool_ratio")
         out["blind_shop_cos"] = rh.get("blind_shop_cos")
         out["layer_eff_ranks"] = rh.get("layer_eff_ranks")
@@ -735,10 +753,10 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         "",
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
-            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F clsE90 clsR  bsCos "
-            "| dorm%  evB   evS   valECE | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
+            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F clsE90 polE90 valE90 clsR  bsCos "
+            "| dorm%  evB   evS   valECE | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
         ),
-        "-" * 226,
+        "-" * 252,
     ]
     segs = progress.get("segments") or {}
     for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
@@ -777,12 +795,16 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"| {_fmt_num(m1s_pct, '5.1f')} "
             f"{_fmt_num(h.get('missed_oneshot_hl1_fatal'), '5.0f')} "
             f"{_fmt_num(h.get('final_cls_e90'), '6.0f')} "
+            f"{_fmt_num(h.get('policy_head_in_e90'), '6.0f')} "
+            f"{_fmt_num(h.get('value_head_in_e90'), '6.0f')} "
             f"{_fmt_num(h.get('cls_to_pool_ratio'), '5.2f')} "
             f"{_fmt_num(h.get('blind_shop_cos'), '5.3f')} "
             f"| {_fmt_num(dorm_pct, '5.1f')} "
             f"{_fmt_num(h.get('pre_ev_blind'), '5.3f')} "
             f"{_fmt_num(h.get('pre_ev_shop'), '5.3f')} "
             f"{_fmt_num(h.get('val_ece'), '6.4f')} "
+            f"| {_fmt_num(h.get('fdr_ep_total'), '5.0f')} "
+            f"{_fmt_num(h.get('fdr_win_rate_pct'), '5.1f')} "
             f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "
             f"{_fmt_num(h.get('trainer_lr'), '.2e')} "
             f"{_fmt_num(h.get('kl_t1'), '5.3f')} "
@@ -792,6 +814,20 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"| {_fmt_num(sp.get('s_per_cycle'), '6.2f')} "
             f"{_fmt_num(sp.get('collect_elapsed_s'), '5.2f')} "
             f"| {flags}"
+        )
+    lines.append("")
+    lines.append("=== Layer E90 & Module Update Ratios ===")
+    for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
+        s = segs[seg_key]
+        h = s.get("health") or {}
+        le = h.get("layer_e90")
+        qro_e90 = h.get("query_readout_e90")
+        mu = h.get("module_update_ratios") or {}
+        mu_txt = " ".join(
+            f"{k}={mu[k]:.2e}" for k in ("encoder", "readout", "macro_head", "subset_head", "value_head") if k in mu
+        ) or "-"
+        lines.append(
+            f"  seg{int(s.get('segment', 0)):>2d}: L0..L3_e90={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]"
         )
     lines.append("")
     tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
@@ -955,6 +991,9 @@ def _collect_segment_diagnostics(
         "kl_t15": log_tail["kl_t15"],
         "approx_kl": log_tail["approx_kl"],
         "staleness_kl": steer_m["staleness_kl"],
+        "fdr_ep_total": steer_m["fdr_ep_total"],
+        "fdr_wins_total": steer_m["fdr_wins_total"],
+        "fdr_win_rate_pct": steer_m["fdr_win_rate_pct"],
         "vf_loss": log_tail["vf_loss"],
         "pre_ev": log_tail["pre_ev"],
         "val_mean": log_tail["val_mean"],

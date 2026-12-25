@@ -1146,6 +1146,12 @@ def main() -> None:
         default=False,
         help="Override/enable split Combat/Shop heads on load (0-ULP warm-start).",
     )
+    parser.add_argument(
+        "--readout-fuse-mode",
+        choices=["add", "concat"],
+        default=None,
+        help="Override readout fusion mode ('add' or 'concat') on load.",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1172,6 +1178,7 @@ def main() -> None:
     want_post_readout = bool(getattr(args, "use_post_readout_queries", False))
     want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
     want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
+    want_readout_fuse = getattr(args, "readout_fuse_mode", None)
     want_ema = bool(getattr(args, "use_ema_eval", False))
     if effective_head_mode == "pointer_v1":
         if args.subset_select_mode:
@@ -1188,6 +1195,9 @@ def main() -> None:
             use_post_readout_queries=True if want_post_readout else None,
             num_readout_queries=want_num_queries if want_post_readout else None,
             use_split_phase_heads=True if want_split_heads else None,
+            readout_fuse_mode=(
+                str(want_readout_fuse) if want_readout_fuse is not None else None
+            ),
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
@@ -1202,6 +1212,9 @@ def main() -> None:
             use_post_readout_queries=True if want_post_readout else None,
             num_readout_queries=want_num_queries if want_post_readout else None,
             use_split_phase_heads=True if want_split_heads else None,
+            readout_fuse_mode=(
+                str(want_readout_fuse) if want_readout_fuse is not None else None
+            ),
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
