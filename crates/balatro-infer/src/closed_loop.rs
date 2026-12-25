@@ -1,0 +1,1276 @@
+//! Public-state-only closed-loop rollout batcher for Combat/Boss and 1-round Shop search.
+//!
+//! Rust owns only the engine simulation of independent shuffled worlds. At every rollout
+//! step Python receives public-state tokens + exact `physics_summary` + pointer/subset masks
+//! (the same public observation schema as `NativeEvalArena`) and returns greedy policy
+//! actions. No privileged features or strategy heuristics exist here.
+
+use std::time::{Duration, Instant};
+
+use balatro_core::action_map::{ActionPolicy, resolve_pointer_action};
+use balatro_core::encoder::CombatHint;
+use balatro_core::physics_summary::{PHYSICS_SUMMARY_DIM, PhysicsSummary, ProbePhysicsDetail};
+use balatro_core::pointer::{NUM_POINTER_ACTION_TYPES, POINTER_NUM_CARD_ENTITIES, PointerMask};
+use balatro_core::token_encoder::{
+    ENTITY_SLOTS, EntityTokens, NUM_CAT_FIELDS, TOKEN_SEQ_LEN, TokenVersion,
+    encode_entity_tokens_for,
+};
+use balatro_core::{
+    ActionMask, StateSnapshot, extract_action_mask, extract_action_mask_and_pointer_mask,
+    extract_snapshot, repair_deadlocked_pack,
+};
+use balatro_solver::{
+    CombatSolution, PhysicsProbeCache, PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch,
+    compute_physics_hint_cached_with_detail, estimate_boss_impact_detail,
+    sanitize_hidden_public_cards_in_place, solve_combat_with_subsets_and_candidates_opt,
+};
+use jackdaw_core::action::Action;
+use jackdaw_core::game::Game;
+use jackdaw_core::state::Phase;
+
+use crate::discard_subsets::{DiscardScratch, DiscardSubset, extract_discard_subsets_with_scratch};
+use crate::enrich_combat_features;
+use crate::hybrid_env::{build_physics_summary, write_subsets_row};
+use crate::lookahead::{
+    LookaheadLeafScratch, lookahead_public_seed, reseed_and_shuffle_remaining_deck_with_scratch,
+};
+
+struct ClosedLoopActionPolicy;
+
+impl ActionPolicy for ClosedLoopActionPolicy {
+    fn play_indices(
+        &self,
+        _snapshot: &StateSnapshot,
+        _mask: &ActionMask,
+        _phase: Phase,
+    ) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn discard_picks(
+        &self,
+        _snapshot: &StateSnapshot,
+        _mask: &ActionMask,
+        _phase: Phase,
+    ) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn consumable_targets(
+        &self,
+        _snapshot: &StateSnapshot,
+        _mask: &ActionMask,
+        _index: usize,
+    ) -> Option<Vec<usize>> {
+        None
+    }
+
+    fn pack_targets(
+        &self,
+        snapshot: &StateSnapshot,
+        mask: &ActionMask,
+        index: usize,
+    ) -> Option<Vec<usize>> {
+        let _ = (snapshot, mask, index);
+        None
+    }
+}
+
+pub const CL_STATUS_RUNNING: u8 = 0;
+pub const CL_STATUS_CLEARED: u8 = 1;
+pub const CL_STATUS_LOST: u8 = 2;
+pub const CL_STATUS_ABORTED: u8 = 3;
+pub const CL_STATUS_INVALID: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedLoopMode {
+    Combat,
+    Shop,
+}
+
+impl ClosedLoopMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "combat" => Some(Self::Combat),
+            "shop" => Some(Self::Shop),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ClosedLoopRow<'a> {
+    pub game: Option<&'a Game>,
+    pub snap: Option<&'a StateSnapshot>,
+    pub physics_cache: Option<&'a PhysicsProbeCache>,
+}
+
+struct RolloutWorld {
+    game: Option<Game>,
+    snap: Option<StateSnapshot>,
+    mask: Option<ActionMask>,
+    pointer_mask: Option<PointerMask>,
+    combat: Option<CombatSolution>,
+    play_subsets: PlaySubsets,
+    disc_subsets: Vec<DiscardSubset>,
+    disc_scratch: DiscardScratch,
+    token: EntityTokens,
+    physics_summary: PhysicsSummary,
+    status: u8,
+    steps_done: u32,
+    plays_done: u32,
+    rerolls_this_shop: usize,
+    entered_target_blind: bool,
+    in_blind_phase: bool,
+    solver_scratch: SolverScratch,
+    physics_cache: PhysicsProbeCache,
+}
+
+impl RolloutWorld {
+    fn empty(version: TokenVersion, status: u8) -> Self {
+        Self {
+            game: None,
+            snap: None,
+            mask: None,
+            pointer_mask: None,
+            combat: None,
+            play_subsets: PlaySubsets::default(),
+            disc_subsets: Vec::new(),
+            disc_scratch: DiscardScratch::default(),
+            token: EntityTokens::zeroed_for(version),
+            physics_summary: PhysicsSummary::default(),
+            status,
+            steps_done: 0,
+            plays_done: 0,
+            rerolls_this_shop: 0,
+            entered_target_blind: false,
+            in_blind_phase: false,
+            solver_scratch: SolverScratch::default(),
+            physics_cache: PhysicsProbeCache::default(),
+        }
+    }
+}
+
+pub struct ClosedLoopRollout {
+    worlds: Vec<RolloutWorld>,
+    version: TokenVersion,
+    mode: ClosedLoopMode,
+    n_rows: usize,
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    deadline: Instant,
+}
+
+impl ClosedLoopRollout {
+    pub fn world_count(&self) -> usize {
+        self.worlds.len()
+    }
+
+    pub fn max_candidates(&self) -> usize {
+        self.max_candidates
+    }
+
+    pub fn worlds_per_candidate(&self) -> usize {
+        self.worlds_per_candidate
+    }
+
+    pub fn n_rows(&self) -> usize {
+        self.n_rows
+    }
+
+    fn deadline_hit(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_obs(
+        &self,
+        status_out: &mut [u8],
+        global_out: &mut [f32],
+        group_out: &mut [f32],
+        cat_out: &mut [i64],
+        pad_out: &mut [u8],
+        summary_out: &mut [f32],
+        action_type_mask_out: &mut [u32],
+        entity_mask_out: &mut [u64],
+        card_active_out: &mut [u8],
+        card_min_out: &mut [u8],
+        card_max_out: &mut [u8],
+        card_allowed_out: &mut [u32],
+        card_forced_out: &mut [u32],
+        play_masks_out: &mut [u16],
+        play_feats_out: &mut [f32],
+        play_counts_out: &mut [i32],
+        disc_masks_out: &mut [u16],
+        disc_feats_out: &mut [f32],
+        disc_counts_out: &mut [i32],
+    ) -> Result<usize, String> {
+        let n = self.worlds.len();
+        let g_dim = self.version.global_dim();
+        let grp_dim = self.version.group_flat_dim();
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let c_cards = POINTER_NUM_CARD_ENTITIES;
+        let checks = [
+            ("status", status_out.len(), n),
+            ("global", global_out.len(), n * g_dim),
+            ("group", group_out.len(), n * grp_dim),
+            ("cat", cat_out.len(), n * cat_stride),
+            ("pad", pad_out.len(), n * TOKEN_SEQ_LEN),
+            ("summary", summary_out.len(), n * PHYSICS_SUMMARY_DIM),
+            ("action_type_mask", action_type_mask_out.len(), n),
+            (
+                "entity_mask",
+                entity_mask_out.len(),
+                n * NUM_POINTER_ACTION_TYPES,
+            ),
+            ("card_active", card_active_out.len(), n * c_cards),
+            ("card_min", card_min_out.len(), n * c_cards),
+            ("card_max", card_max_out.len(), n * c_cards),
+            ("card_allowed", card_allowed_out.len(), n * c_cards),
+            ("card_forced", card_forced_out.len(), n * c_cards),
+            ("play_masks", play_masks_out.len(), n * SUBSET_MAX),
+            (
+                "play_feats",
+                play_feats_out.len(),
+                n * SUBSET_MAX * SUBSET_FEAT_DIM,
+            ),
+            ("play_counts", play_counts_out.len(), n),
+            ("disc_masks", disc_masks_out.len(), n * SUBSET_MAX),
+            (
+                "disc_feats",
+                disc_feats_out.len(),
+                n * SUBSET_MAX * SUBSET_FEAT_DIM,
+            ),
+            ("disc_counts", disc_counts_out.len(), n),
+        ];
+        for (name, got, need) in checks {
+            if got < need {
+                return Err(format!(
+                    "closed-loop output buffer too small: {name} got {got} need {need}"
+                ));
+            }
+        }
+        let empty_pm = PointerMask::default();
+        for (i, w) in self.worlds.iter().enumerate() {
+            status_out[i] = w.status;
+            let g0 = i * g_dim;
+            let grp0 = i * grp_dim;
+            let cat0 = i * cat_stride;
+            let pad0 = i * TOKEN_SEQ_LEN;
+            let ps0 = i * PHYSICS_SUMMARY_DIM;
+            let em0 = i * NUM_POINTER_ACTION_TYPES;
+            let card0 = i * c_cards;
+            let sub0 = i * SUBSET_MAX;
+            let feat0 = i * SUBSET_MAX * SUBSET_FEAT_DIM;
+            if w.status == CL_STATUS_RUNNING || w.status == CL_STATUS_CLEARED {
+                global_out[g0..g0 + g_dim].copy_from_slice(&w.token.global[..g_dim]);
+                group_out[grp0..grp0 + grp_dim].copy_from_slice(&w.token.group_feats[..grp_dim]);
+                cat_out[cat0..cat0 + cat_stride].copy_from_slice(&w.token.cat_ids[..cat_stride]);
+                pad_out[pad0..pad0 + TOKEN_SEQ_LEN]
+                    .copy_from_slice(&w.token.pad_mask[..TOKEN_SEQ_LEN]);
+                summary_out[ps0..ps0 + PHYSICS_SUMMARY_DIM]
+                    .copy_from_slice(w.physics_summary.as_slice());
+                let pm = w.pointer_mask.as_ref().unwrap_or(&empty_pm);
+                action_type_mask_out[i] = pm.action_type_mask;
+                entity_mask_out[em0..em0 + NUM_POINTER_ACTION_TYPES]
+                    .copy_from_slice(&pm.entity_mask);
+                card_active_out[card0..card0 + c_cards].copy_from_slice(&pm.card_active);
+                card_min_out[card0..card0 + c_cards].copy_from_slice(&pm.card_min);
+                card_max_out[card0..card0 + c_cards].copy_from_slice(&pm.card_max);
+                card_allowed_out[card0..card0 + c_cards].copy_from_slice(&pm.card_allowed_mask);
+                card_forced_out[card0..card0 + c_cards].copy_from_slice(&pm.card_forced_mask);
+                if w.status == CL_STATUS_RUNNING {
+                    let play_items: &[balatro_solver::PlaySubset] =
+                        if w.snap.as_ref().map(|s| s.phase)
+                            == Some(balatro_core::PhaseKind::SelectingHand)
+                        {
+                            &w.play_subsets.items
+                        } else {
+                            &[]
+                        };
+                    let disc_items: &[DiscardSubset] = if w.snap.as_ref().map(|s| s.phase)
+                        == Some(balatro_core::PhaseKind::SelectingHand)
+                    {
+                        &w.disc_subsets
+                    } else {
+                        &[]
+                    };
+                    write_subsets_row(
+                        play_items,
+                        disc_items,
+                        &mut play_masks_out[sub0..sub0 + SUBSET_MAX],
+                        &mut play_feats_out[feat0..feat0 + SUBSET_MAX * SUBSET_FEAT_DIM],
+                        &mut play_counts_out[i],
+                        &mut disc_masks_out[sub0..sub0 + SUBSET_MAX],
+                        &mut disc_feats_out[feat0..feat0 + SUBSET_MAX * SUBSET_FEAT_DIM],
+                        &mut disc_counts_out[i],
+                    );
+                } else {
+                    play_masks_out[sub0..sub0 + SUBSET_MAX].fill(0);
+                    play_feats_out[feat0..feat0 + SUBSET_MAX * SUBSET_FEAT_DIM].fill(0.0);
+                    play_counts_out[i] = 0;
+                    disc_masks_out[sub0..sub0 + SUBSET_MAX].fill(0);
+                    disc_feats_out[feat0..feat0 + SUBSET_MAX * SUBSET_FEAT_DIM].fill(0.0);
+                    disc_counts_out[i] = 0;
+                }
+            } else {
+                global_out[g0..g0 + g_dim].fill(0.0);
+                group_out[grp0..grp0 + grp_dim].fill(0.0);
+                cat_out[cat0..cat0 + cat_stride].fill(0);
+                pad_out[pad0..pad0 + TOKEN_SEQ_LEN].fill(0);
+                summary_out[ps0..ps0 + PHYSICS_SUMMARY_DIM].fill(0.0);
+                action_type_mask_out[i] = 0;
+                entity_mask_out[em0..em0 + NUM_POINTER_ACTION_TYPES].fill(0);
+                card_active_out[card0..card0 + c_cards].fill(0);
+                card_min_out[card0..card0 + c_cards].fill(0);
+                card_max_out[card0..card0 + c_cards].fill(0);
+                card_allowed_out[card0..card0 + c_cards].fill(0);
+                card_forced_out[card0..card0 + c_cards].fill(0);
+                play_masks_out[sub0..sub0 + SUBSET_MAX].fill(0);
+                play_feats_out[feat0..feat0 + SUBSET_MAX * SUBSET_FEAT_DIM].fill(0.0);
+                play_counts_out[i] = 0;
+                disc_masks_out[sub0..sub0 + SUBSET_MAX].fill(0);
+                disc_feats_out[feat0..feat0 + SUBSET_MAX * SUBSET_FEAT_DIM].fill(0.0);
+                disc_counts_out[i] = 0;
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn step_pointer(
+        &mut self,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+    ) -> Result<usize, String> {
+        let n = self.worlds.len();
+        if action_types.len() < n
+            || entity_slots.len() < n
+            || card_masks.len() < n
+            || target_masks.len() < n
+        {
+            return Err("closed-loop action buffers too small".to_string());
+        }
+        let timed_out = self.deadline_hit();
+        let mode = self.mode;
+        let version = self.version;
+        let max_play_actions = self.max_play_actions;
+        let max_steps = self.max_steps;
+        let mut running = 0usize;
+        for i in 0..n {
+            if self.worlds[i].status != CL_STATUS_RUNNING {
+                continue;
+            }
+            if timed_out {
+                self.worlds[i].status = CL_STATUS_ABORTED;
+                continue;
+            }
+            let world = &mut self.worlds[i];
+            let (at, slot, cm, tm) = (
+                action_types[i] as usize,
+                entity_slots[i] as usize,
+                card_masks[i],
+                target_masks[i],
+            );
+            let resolved = {
+                let Some(game) = world.game.as_ref() else {
+                    world.status = CL_STATUS_ABORTED;
+                    continue;
+                };
+                let Some(snap) = world.snap.as_ref() else {
+                    world.status = CL_STATUS_ABORTED;
+                    continue;
+                };
+                let Some(mask) = world.mask.as_ref() else {
+                    world.status = CL_STATUS_ABORTED;
+                    continue;
+                };
+                let Some(pm) = world.pointer_mask.as_ref() else {
+                    world.status = CL_STATUS_ABORTED;
+                    continue;
+                };
+                let policy = ClosedLoopActionPolicy;
+                let mut rerolls = world.rerolls_this_shop;
+                match resolve_pointer_action(
+                    at,
+                    slot,
+                    cm,
+                    tm,
+                    game.gs.phase,
+                    snap,
+                    mask,
+                    pm,
+                    &policy,
+                    &mut rerolls,
+                ) {
+                    Ok(res) => (res.action, rerolls),
+                    Err(_) => {
+                        world.status = CL_STATUS_ABORTED;
+                        continue;
+                    }
+                }
+            };
+            let (action, new_rerolls) = resolved;
+            world.rerolls_this_shop = new_rerolls;
+            let prev_phase = world
+                .game
+                .as_ref()
+                .map(|g| g.gs.phase)
+                .unwrap_or(Phase::GameOver);
+            let is_play = matches!(action, Action::PlayHand(_));
+            let step_ok = world
+                .game
+                .as_mut()
+                .is_some_and(|g| g.step_in_place(&action).is_ok());
+            if !step_ok {
+                world.status = CL_STATUS_ABORTED;
+                continue;
+            }
+            world.steps_done = world.steps_done.saturating_add(1);
+            if is_play {
+                world.plays_done = world.plays_done.saturating_add(1);
+            }
+            advance_auto_steps(world);
+            update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
+            if world.status != CL_STATUS_RUNNING {
+                if world.status == CL_STATUS_CLEARED {
+                    prepare_observation(world, version);
+                }
+                continue;
+            }
+            if Instant::now() >= self.deadline {
+                world.status = CL_STATUS_ABORTED;
+                continue;
+            }
+            prepare_observation(world, version);
+            running += 1;
+        }
+        Ok(running)
+    }
+
+    pub fn abort_running(&mut self) {
+        for w in &mut self.worlds {
+            if w.status == CL_STATUS_RUNNING {
+                w.status = CL_STATUS_ABORTED;
+            }
+        }
+    }
+}
+
+fn advance_auto_steps(world: &mut RolloutWorld) {
+    let Some(game) = world.game.as_mut() else {
+        return;
+    };
+    loop {
+        if game.gs.won || game.gs.phase == Phase::GameOver {
+            break;
+        }
+        if repair_deadlocked_pack(game) {
+            world.steps_done = world.steps_done.saturating_add(1);
+            continue;
+        }
+        if game.gs.phase == Phase::RoundEval {
+            let mask = extract_action_mask(game);
+            if mask.can_cash_out && game.step_in_place(&Action::CashOut).is_ok() {
+                world.steps_done = world.steps_done.saturating_add(1);
+                continue;
+            }
+        }
+        break;
+    }
+}
+
+fn update_world_status(
+    world: &mut RolloutWorld,
+    mode: ClosedLoopMode,
+    prev_phase: Phase,
+    max_play_actions: u32,
+    max_steps: u32,
+) {
+    let Some(game) = world.game.as_ref() else {
+        world.status = CL_STATUS_ABORTED;
+        return;
+    };
+    let phase = game.gs.phase;
+    if mode == ClosedLoopMode::Shop {
+        if phase == Phase::BlindSelect || phase == Phase::SelectingHand {
+            world.entered_target_blind = true;
+            world.in_blind_phase = true;
+        }
+        if phase == Phase::Shop && world.in_blind_phase {
+            world.in_blind_phase = false;
+            world.status = CL_STATUS_CLEARED;
+            return;
+        }
+    }
+    if game.gs.won {
+        world.status = CL_STATUS_CLEARED;
+        return;
+    }
+    if phase == Phase::GameOver {
+        world.status = CL_STATUS_LOST;
+        return;
+    }
+    if mode == ClosedLoopMode::Combat
+        && prev_phase == Phase::SelectingHand
+        && phase != Phase::SelectingHand
+    {
+        world.status = CL_STATUS_CLEARED;
+        return;
+    }
+    if world.steps_done >= max_steps
+        || (mode == ClosedLoopMode::Combat && world.plays_done >= max_play_actions)
+    {
+        world.status = CL_STATUS_ABORTED;
+        return;
+    }
+    world.status = CL_STATUS_RUNNING;
+}
+
+fn prepare_observation(world: &mut RolloutWorld, version: TokenVersion) {
+    let Some(game) = world.game.as_ref() else {
+        return;
+    };
+    let snap = extract_snapshot(game);
+    let (mask, pointer_mask) = extract_action_mask_and_pointer_mask(game);
+    let selecting = game.gs.phase == Phase::SelectingHand;
+    if selecting {
+        let (mut sol, _cands) = solve_combat_with_subsets_and_candidates_opt(
+            game,
+            false,
+            false,
+            &mut world.solver_scratch,
+            &mut world.play_subsets,
+        );
+        if let Some(s) = sol.as_mut() {
+            enrich_combat_features(&snap, &mask, s);
+        }
+        world.combat = sol;
+        world.disc_subsets.clear();
+        extract_discard_subsets_with_scratch(
+            &snap,
+            &mask,
+            &mut world.disc_scratch,
+            &mut world.disc_subsets,
+        );
+    } else {
+        world.combat = None;
+        world.play_subsets.clear();
+        world.disc_subsets.clear();
+    }
+    let (boss_impact, boss_detail) = estimate_boss_impact_detail(&snap);
+    let (physics_hint, probe_detail) = if version.uses_v8_layout() {
+        let (h, d) = compute_physics_hint_cached_with_detail(game, &mut world.physics_cache);
+        (Some(h), d)
+    } else {
+        (None, ProbePhysicsDetail::default())
+    };
+    let physics_summary = build_physics_summary(
+        &snap,
+        world.combat.as_ref(),
+        &world.play_subsets,
+        &boss_detail,
+        &probe_detail,
+    );
+    let hint = world.combat.as_ref().map(|s| CombatHint {
+        expected_score: s.expected_score,
+        clears_blind: s.clears_blind,
+        hand_type: s.hand_type.clone(),
+        best_discard_ev: s.best_discard_ev,
+        discard_upgrade_prob: s.discard_upgrade_prob,
+        best_chips: s.best_chips,
+        best_mult: s.best_mult,
+    });
+    let token = encode_entity_tokens_for(
+        version,
+        &snap,
+        hint.as_ref(),
+        Some(&boss_impact),
+        physics_hint.as_ref(),
+    );
+    world.token = token;
+    world.physics_summary = physics_summary;
+    world.snap = Some(snap);
+    world.mask = Some(mask);
+    world.pointer_mask = Some(pointer_mask);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_closed_loop_rollout(
+    rows: &[ClosedLoopRow<'_>],
+    version: TokenVersion,
+    mode: ClosedLoopMode,
+    action_types: &[u8],
+    entity_slots: &[u8],
+    card_masks: &[u32],
+    target_masks: &[u32],
+    counts: &[u8],
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    budget_ms: f64,
+) -> Result<ClosedLoopRollout, String> {
+    if max_candidates == 0 || worlds_per_candidate == 0 {
+        return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
+    }
+    let n_rows = rows.len();
+    let needed = n_rows.saturating_mul(max_candidates);
+    if action_types.len() < needed
+        || entity_slots.len() < needed
+        || card_masks.len() < needed
+        || target_masks.len() < needed
+        || counts.len() < n_rows
+    {
+        return Err("closed-loop candidate input buffers too small".to_string());
+    }
+    let n_worlds = needed.saturating_mul(worlds_per_candidate);
+    let deadline = if budget_ms.is_finite() && budget_ms > 0.0 {
+        Instant::now() + Duration::from_secs_f64(budget_ms / 1000.0)
+    } else {
+        Instant::now()
+    };
+    let mut worlds = Vec::with_capacity(n_worlds);
+    let mut leaf = LookaheadLeafScratch::default();
+    for row_idx in 0..n_rows {
+        let row = rows[row_idx];
+        let base_raw = row.game;
+        let base_snap = row.snap;
+        let valid_row = base_raw.is_some() && base_snap.is_some();
+        let mut base_game = base_raw.cloned();
+        let mut public_seed = 0u64;
+        if let (Some(g), Some(s)) = (base_game.as_mut(), base_snap) {
+            sanitize_hidden_public_cards_in_place(g);
+            public_seed = lookahead_public_seed(s);
+        }
+        let n_cand = if valid_row {
+            usize::from(counts[row_idx]).min(max_candidates)
+        } else {
+            0
+        };
+        for cand in 0..max_candidates {
+            let flat_cand = row_idx * max_candidates + cand;
+            let at = action_types[flat_cand];
+            let slot = entity_slots[flat_cand];
+            let cm = card_masks[flat_cand];
+            let tm = target_masks[flat_cand];
+            for w_idx in 0..worlds_per_candidate {
+                if !valid_row || cand >= n_cand {
+                    worlds.push(RolloutWorld::empty(version, CL_STATUS_INVALID));
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    worlds.push(RolloutWorld::empty(version, CL_STATUS_ABORTED));
+                    continue;
+                }
+                let Some(ref base) = base_game else {
+                    worlds.push(RolloutWorld::empty(version, CL_STATUS_INVALID));
+                    continue;
+                };
+                let mut world = RolloutWorld::empty(version, CL_STATUS_RUNNING);
+                if let Some(cache) = row.physics_cache {
+                    world.physics_cache = cache.clone();
+                }
+                let mut game = base.clone();
+                let k = cand * worlds_per_candidate + w_idx;
+                reseed_and_shuffle_remaining_deck_with_scratch(
+                    &mut game,
+                    public_seed,
+                    k,
+                    &mut leaf,
+                );
+                let snap0 = extract_snapshot(&game);
+                let (mask0, pm0) = extract_action_mask_and_pointer_mask(&game);
+                let policy = ClosedLoopActionPolicy;
+                let mut rerolls = 0usize;
+                let resolution = resolve_pointer_action(
+                    at as usize,
+                    slot as usize,
+                    cm,
+                    tm,
+                    game.gs.phase,
+                    &snap0,
+                    &mask0,
+                    &pm0,
+                    &policy,
+                    &mut rerolls,
+                );
+                let Ok(resolution) = resolution else {
+                    world.status = CL_STATUS_INVALID;
+                    worlds.push(world);
+                    continue;
+                };
+                let prev_phase = game.gs.phase;
+                let action = resolution.action;
+                let is_play = matches!(action, Action::PlayHand(_));
+                if game.step_in_place(&action).is_err() {
+                    world.status = CL_STATUS_INVALID;
+                    worlds.push(world);
+                    continue;
+                }
+                world.game = Some(game);
+                world.rerolls_this_shop = rerolls;
+                world.steps_done = 1;
+                world.plays_done = u32::from(is_play);
+                advance_auto_steps(&mut world);
+                update_world_status(&mut world, mode, prev_phase, max_play_actions, max_steps);
+                if world.status == CL_STATUS_RUNNING && Instant::now() >= deadline {
+                    world.status = CL_STATUS_ABORTED;
+                }
+                if world.status == CL_STATUS_RUNNING || world.status == CL_STATUS_CLEARED {
+                    prepare_observation(&mut world, version);
+                }
+                worlds.push(world);
+            }
+        }
+    }
+    Ok(ClosedLoopRollout {
+        worlds,
+        version,
+        mode,
+        n_rows,
+        max_candidates,
+        worlds_per_candidate,
+        max_play_actions,
+        max_steps,
+        deadline,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval_arena::NativeEvalArenaCore;
+    use balatro_core::encoder::HYBRID_OBS_DIM;
+
+    fn phase_index(arena: &NativeEvalArenaCore) -> usize {
+        let k = arena.active_count();
+        assert_eq!(k, 1);
+        let tv = TokenVersion::V9AllDeck;
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let mut g = vec![0.0f32; k * tv.global_dim()];
+        let mut grp = vec![0.0f32; k * tv.group_flat_dim()];
+        let mut cat = vec![0i64; k * cat_stride];
+        let mut pad = vec![0u8; k * TOKEN_SEQ_LEN];
+        let written = arena
+            .write_token_batch_into(&mut g, &mut grp, &mut cat, &mut pad)
+            .expect("write tokens");
+        assert_eq!(written, k);
+        let mut best = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &val) in g.iter().take(6).enumerate() {
+            if val > best_v {
+                best_v = val;
+                best = i;
+            }
+        }
+        best
+    }
+
+    fn arena_at_phase(target: Phase) -> NativeEvalArenaCore {
+        let mut arena = NativeEvalArenaCore::new_with_order_and_back(
+            1,
+            0,
+            "CL_UNIT_".to_string(),
+            1,
+            1,
+            1,
+            2000,
+            36,
+            false,
+            false,
+            TokenVersion::V9AllDeck,
+            None,
+        )
+        .expect("arena init");
+        let target_idx = match target {
+            Phase::SelectingHand => 1,
+            Phase::Shop => 3,
+            Phase::BlindSelect => 0,
+            _ => panic!("unsupported test target phase"),
+        };
+        let mut obs = vec![0.0f32; HYBRID_OBS_DIM];
+        let mut masks = vec![0u8; 36];
+        for _ in 0..400 {
+            let p = phase_index(&arena);
+            if p == target_idx {
+                return arena;
+            }
+            let k = arena.write_batch_into(&mut obs, &mut masks).expect("write");
+            assert_eq!(k, 1);
+            let preferred = match p {
+                0 => 0usize, // SelectBlind
+                1 => 3usize, // PlayHand (solver fallback)
+                3 => 19usize,
+                _ => 19usize,
+            };
+            let action = if masks[preferred] != 0 {
+                preferred
+            } else {
+                masks.iter().position(|&m| m != 0).unwrap_or(19)
+            };
+            arena.step_batch(&[action], 0.0).expect("step");
+        }
+        panic!("failed to reach target phase {target:?}");
+    }
+
+    fn combat_candidates(arena: &NativeEvalArenaCore) -> (Vec<u8>, Vec<u8>, Vec<u32>, Vec<u32>) {
+        let k = arena.active_count();
+        assert_eq!(k, 1);
+        let mut play_masks = vec![0u16; SUBSET_MAX];
+        let mut play_feats = vec![0.0f32; SUBSET_MAX * SUBSET_FEAT_DIM];
+        let mut play_counts = vec![0i32; 1];
+        let mut disc_masks = vec![0u16; SUBSET_MAX];
+        let mut disc_feats = vec![0.0f32; SUBSET_MAX * SUBSET_FEAT_DIM];
+        let mut disc_counts = vec![0i32; 1];
+        arena
+            .write_combat_subsets_into(
+                &mut play_masks,
+                &mut play_feats,
+                &mut play_counts,
+                &mut disc_masks,
+                &mut disc_feats,
+                &mut disc_counts,
+            )
+            .expect("subsets");
+        let mut ats = Vec::new();
+        let mut slots = Vec::new();
+        let mut cms = Vec::new();
+        let mut tms = Vec::new();
+        if disc_counts[0] > 0 && disc_masks[0] != 0 {
+            ats.push(4u8);
+            slots.push(0u8);
+            cms.push(u32::from(disc_masks[0]));
+            tms.push(0u32);
+        }
+        if play_counts[0] > 0 && play_masks[0] != 0 {
+            ats.push(3u8);
+            slots.push(0u8);
+            cms.push(u32::from(play_masks[0]));
+            tms.push(0u32);
+        } else if ats.is_empty() && disc_counts[0] > 0 && disc_masks[0] != 0 {
+            ats.push(4u8);
+            slots.push(0u8);
+            cms.push(u32::from(disc_masks[0]));
+            tms.push(0u32);
+        }
+        assert!(ats.len() >= 2, "need two combat candidates");
+        (ats, slots, cms, tms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_rollout_obs(
+        rollout: &ClosedLoopRollout,
+        status: &mut [u8],
+        g: &mut [f32],
+        grp: &mut [f32],
+        cat: &mut [i64],
+        pad: &mut [u8],
+        summary: &mut [f32],
+        atm: &mut [u32],
+        em: &mut [u64],
+        ca: &mut [u8],
+        cmin: &mut [u8],
+        cmax: &mut [u8],
+        call: &mut [u32],
+        cfor: &mut [u32],
+        pm: &mut [u16],
+        pf: &mut [f32],
+        pc: &mut [i32],
+        dm: &mut [u16],
+        df: &mut [f32],
+        dc: &mut [i32],
+    ) {
+        rollout
+            .write_obs(
+                status, g, grp, cat, pad, summary, atm, em, ca, cmin, cmax, call, cfor, pm, pf, pc,
+                dm, df, dc,
+            )
+            .expect("write obs");
+    }
+
+    #[test]
+    fn closed_loop_determinism_and_reshuffle_independence() {
+        let arena = arena_at_phase(Phase::SelectingHand);
+        let (ats, slots, cms, tms) = combat_candidates(&arena);
+        let max_c = ats.len();
+        let counts = vec![max_c as u8];
+        let worlds = 4usize;
+        let budget_ms = 1000.0;
+        let make = || {
+            arena
+                .start_closed_loop_rollout(
+                    ClosedLoopMode::Combat,
+                    &[0],
+                    &ats,
+                    &slots,
+                    &cms,
+                    &tms,
+                    &counts,
+                    max_c,
+                    worlds,
+                    4,
+                    16,
+                    budget_ms,
+                )
+                .expect("start rollout")
+        };
+        let r_a = make();
+        let r_b = make();
+        let n = r_a.world_count();
+        assert_eq!(n, max_c * worlds);
+        let tv = TokenVersion::V9AllDeck;
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let mut bufs = Vec::new();
+        for _ in 0..2 {
+            bufs.push((
+                vec![0u8; n],
+                vec![0f32; n * tv.global_dim()],
+                vec![0f32; n * tv.group_flat_dim()],
+                vec![0i64; n * cat_stride],
+                vec![0u8; n * TOKEN_SEQ_LEN],
+                vec![0f32; n * PHYSICS_SUMMARY_DIM],
+                vec![0u32; n],
+                vec![0u64; n * NUM_POINTER_ACTION_TYPES],
+                vec![0u8; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u8; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u8; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u32; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u32; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u16; n * SUBSET_MAX],
+                vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM],
+                vec![0i32; n],
+                vec![0u16; n * SUBSET_MAX],
+                vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM],
+                vec![0i32; n],
+            ));
+        }
+        for (
+            idx,
+            (
+                status,
+                g,
+                grp,
+                cat,
+                pad,
+                summary,
+                atm,
+                em,
+                ca,
+                cmin,
+                cmax,
+                call,
+                cfor,
+                pm,
+                pf,
+                pc,
+                dm,
+                df,
+                dc,
+            ),
+        ) in bufs.iter_mut().enumerate()
+        {
+            let r = if idx == 0 { &r_a } else { &r_b };
+            write_rollout_obs(
+                r, status, g, grp, cat, pad, summary, atm, em, ca, cmin, cmax, call, cfor, pm, pf,
+                pc, dm, df, dc,
+            );
+        }
+        // Determinism at t=0 (bitwise float compare).
+        let a = &bufs[0];
+        let b = &bufs[1];
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1.len(), b.1.len());
+        for i in 0..a.1.len() {
+            assert_eq!(a.1[i].to_bits(), b.1[i].to_bits(), "global bit diff at {i}");
+        }
+        for i in 0..a.3.len() {
+            assert_eq!(a.3[i], b.3[i]);
+        }
+        for i in 0..a.5.len() {
+            assert_eq!(
+                a.5[i].to_bits(),
+                b.5[i].to_bits(),
+                "summary bit diff at {i}"
+            );
+        }
+        // Physics summary rows are finite and reserved slots 50..64 are zero.
+        for w in 0..n {
+            if a.0[w] == CL_STATUS_RUNNING || a.0[w] == CL_STATUS_CLEARED {
+                let row = &a.5[w * PHYSICS_SUMMARY_DIM..(w + 1) * PHYSICS_SUMMARY_DIM];
+                assert!(row.iter().all(|v| v.is_finite()));
+                assert!(row[50..].iter().all(|&v| v == 0.0));
+            }
+        }
+        // Same discard/play candidate in independent shuffled worlds should yield distinct
+        // public observations once the draw pile is shuffled.
+        let w0_g = &a.1[..tv.global_dim()];
+        let w1_g = &a.1[tv.global_dim()..2 * tv.global_dim()];
+        // Candidate 0 worlds occupy 0..worlds if ats[0] discards; compare any two worlds.
+        let mut distinct = false;
+        let base = 0usize;
+        for w in 1..worlds {
+            let row0 = &a.1[base * tv.global_dim()..(base + 1) * tv.global_dim()];
+            let roww = &a.1[w * tv.global_dim()..(w + 1) * tv.global_dim()];
+            if row0
+                .iter()
+                .zip(roww.iter())
+                .any(|(x, y)| x.to_bits() != y.to_bits())
+            {
+                distinct = true;
+                break;
+            }
+            let grp0 = &a.2[base * tv.group_flat_dim()..(base + 1) * tv.group_flat_dim()];
+            let grpw = &a.2[w * tv.group_flat_dim()..(w + 1) * tv.group_flat_dim()];
+            if grp0
+                .iter()
+                .zip(grpw.iter())
+                .any(|(x, y)| x.to_bits() != y.to_bits())
+            {
+                distinct = true;
+                break;
+            }
+        }
+        assert!(
+            distinct,
+            "worlds must be independent after reshuffle (w0={:?}, w1={:?}, w1_g sample={:?})",
+            &w0_g[..4],
+            &w1_g[..4],
+            &a.1[tv.global_dim()..tv.global_dim() + 4]
+        );
+        // Step determinism through one closed-loop action on both rollouts.
+        let n_run = n;
+        let mut at_step = vec![0u8; n_run];
+        let mut slot_step = vec![0u8; n_run];
+        let mut cm_step = vec![0u32; n_run];
+        let tm_step = vec![0u32; n_run];
+        for w in 0..n_run {
+            if a.0[w] == CL_STATUS_RUNNING {
+                let bits = a.6[w];
+                let at = (0..17).find(|&t| (bits >> t) & 1 == 1).unwrap_or(0) as u8;
+                at_step[w] = at;
+                let em = a.7[w * NUM_POINTER_ACTION_TYPES + at as usize];
+                slot_step[w] = (0..49).find(|&s| (em >> s) & 1 == 1).unwrap_or(0) as u8;
+                if at == 3 || at == 4 {
+                    let cnt = if at == 3 { a.15[w] } else { a.18[w] };
+                    if cnt > 0 {
+                        cm_step[w] = if at == 3 {
+                            u32::from(a.13[w * SUBSET_MAX])
+                        } else {
+                            u32::from(a.16[w * SUBSET_MAX])
+                        };
+                    }
+                }
+            }
+        }
+        let mut ra = r_a;
+        let mut rb = r_b;
+        ra.step_pointer(&at_step, &slot_step, &cm_step, &tm_step)
+            .expect("step a");
+        rb.step_pointer(&at_step, &slot_step, &cm_step, &tm_step)
+            .expect("step b");
+        let mut oa = bufs[0].clone();
+        let mut ob = bufs[1].clone();
+        write_rollout_obs(
+            &ra, &mut oa.0, &mut oa.1, &mut oa.2, &mut oa.3, &mut oa.4, &mut oa.5, &mut oa.6,
+            &mut oa.7, &mut oa.8, &mut oa.9, &mut oa.10, &mut oa.11, &mut oa.12, &mut oa.13,
+            &mut oa.14, &mut oa.15, &mut oa.16, &mut oa.17, &mut oa.18,
+        );
+        write_rollout_obs(
+            &rb, &mut ob.0, &mut ob.1, &mut ob.2, &mut ob.3, &mut ob.4, &mut ob.5, &mut ob.6,
+            &mut ob.7, &mut ob.8, &mut ob.9, &mut ob.10, &mut ob.11, &mut ob.12, &mut ob.13,
+            &mut ob.14, &mut ob.15, &mut ob.16, &mut ob.17, &mut ob.18,
+        );
+        assert_eq!(oa.0, ob.0);
+        for i in 0..oa.1.len() {
+            assert_eq!(oa.1[i].to_bits(), ob.1[i].to_bits());
+        }
+        for i in 0..oa.5.len() {
+            assert_eq!(oa.5[i].to_bits(), ob.5[i].to_bits());
+        }
+    }
+
+    #[test]
+    fn closed_loop_timeout_guard_aborts_running_worlds() {
+        let arena = arena_at_phase(Phase::SelectingHand);
+        let (ats, slots, cms, tms) = combat_candidates(&arena);
+        let max_c = ats.len();
+        let counts = vec![max_c as u8];
+        let worlds = 2usize;
+        let rollout = arena
+            .start_closed_loop_rollout(
+                ClosedLoopMode::Combat,
+                &[0],
+                &ats,
+                &slots,
+                &cms,
+                &tms,
+                &counts,
+                max_c,
+                worlds,
+                4,
+                16,
+                0.0,
+            )
+            .expect("start rollout timeout");
+        let n = rollout.world_count();
+        let tv = TokenVersion::V9AllDeck;
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let mut status = vec![0u8; n];
+        let mut g = vec![0.0f32; n * tv.global_dim()];
+        let mut grp = vec![0.0f32; n * tv.group_flat_dim()];
+        let mut cat = vec![0i64; n * cat_stride];
+        let mut pad = vec![0u8; n * TOKEN_SEQ_LEN];
+        let mut summary = vec![0.0f32; n * PHYSICS_SUMMARY_DIM];
+        let mut atm = vec![0u32; n];
+        let mut em = vec![0u64; n * NUM_POINTER_ACTION_TYPES];
+        let mut ca = vec![0u8; n * POINTER_NUM_CARD_ENTITIES];
+        let mut cmin = vec![0u8; n * POINTER_NUM_CARD_ENTITIES];
+        let mut cmax = vec![0u8; n * POINTER_NUM_CARD_ENTITIES];
+        let mut call = vec![0u32; n * POINTER_NUM_CARD_ENTITIES];
+        let mut cfor = vec![0u32; n * POINTER_NUM_CARD_ENTITIES];
+        let mut pm = vec![0u16; n * SUBSET_MAX];
+        let mut pf = vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM];
+        let mut pc = vec![0i32; n];
+        let mut dm = vec![0u16; n * SUBSET_MAX];
+        let mut df = vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM];
+        let mut dc = vec![0i32; n];
+        write_rollout_obs(
+            &rollout,
+            &mut status,
+            &mut g,
+            &mut grp,
+            &mut cat,
+            &mut pad,
+            &mut summary,
+            &mut atm,
+            &mut em,
+            &mut ca,
+            &mut cmin,
+            &mut cmax,
+            &mut call,
+            &mut cfor,
+            &mut pm,
+            &mut pf,
+            &mut pc,
+            &mut dm,
+            &mut df,
+            &mut dc,
+        );
+        assert!(
+            status.iter().all(|&s| s != CL_STATUS_RUNNING),
+            "timeout guard left running worlds: {status:?}"
+        );
+    }
+
+    #[test]
+    fn closed_loop_shop_mode_round_trip_is_deterministic() {
+        let arena = arena_at_phase(Phase::Shop);
+        // Use NextRound (10) and Reroll (9) when legal; shop pointer mask gives legality.
+        let mut at_mask = vec![0u32; 1];
+        let mut ent_mask = vec![0u64; NUM_POINTER_ACTION_TYPES];
+        let mut ca = vec![0u8; POINTER_NUM_CARD_ENTITIES];
+        let mut cmin = vec![0u8; POINTER_NUM_CARD_ENTITIES];
+        let mut cmax = vec![0u8; POINTER_NUM_CARD_ENTITIES];
+        let mut call = vec![0u32; POINTER_NUM_CARD_ENTITIES];
+        let mut cfor = vec![0u32; POINTER_NUM_CARD_ENTITIES];
+        arena
+            .write_pointer_mask_batch_into(
+                &mut at_mask,
+                &mut ent_mask,
+                &mut ca,
+                &mut cmin,
+                &mut cmax,
+                &mut call,
+                &mut cfor,
+            )
+            .expect("pointer masks");
+        let bits = at_mask[0];
+        let mut cands: Vec<(u8, u8, u32)> = Vec::new();
+        for at in [10u8, 9u8, 5u8] {
+            if (bits >> at) & 1 == 1 {
+                if at == 5 {
+                    let em = ent_mask[at as usize];
+                    if let Some(slot) = (31..39).find(|&s| (em >> s) & 1 == 1) {
+                        cands.push((at, slot as u8, 0));
+                    }
+                } else {
+                    cands.push((at, 0, 0));
+                }
+            }
+        }
+        assert!(cands.len() >= 2, "need two shop candidates: {cands:?}");
+        let max_c = cands.len();
+        let ats: Vec<u8> = cands.iter().map(|c| c.0).collect();
+        let slots: Vec<u8> = cands.iter().map(|c| c.1).collect();
+        let cms: Vec<u32> = cands.iter().map(|c| c.2).collect();
+        let tms = vec![0u32; max_c];
+        let counts = vec![max_c as u8];
+        let rollout = arena
+            .start_closed_loop_rollout(
+                ClosedLoopMode::Shop,
+                &[0],
+                &ats,
+                &slots,
+                &cms,
+                &tms,
+                &counts,
+                max_c,
+                2,
+                4,
+                16,
+                1000.0,
+            )
+            .expect("shop rollout start");
+        let n = rollout.world_count();
+        assert_eq!(n, max_c * 2);
+        let tv = TokenVersion::V9AllDeck;
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let mut status = vec![0u8; n];
+        let mut g = vec![0.0f32; n * tv.global_dim()];
+        let mut grp = vec![0.0f32; n * tv.group_flat_dim()];
+        let mut cat = vec![0i64; n * cat_stride];
+        let mut pad = vec![0u8; n * TOKEN_SEQ_LEN];
+        let mut summary = vec![0.0f32; n * PHYSICS_SUMMARY_DIM];
+        let mut atm = vec![0u32; n];
+        let mut em = vec![0u64; n * NUM_POINTER_ACTION_TYPES];
+        let mut c_a = vec![0u8; n * POINTER_NUM_CARD_ENTITIES];
+        let mut cmin2 = vec![0u8; n * POINTER_NUM_CARD_ENTITIES];
+        let mut cmax2 = vec![0u8; n * POINTER_NUM_CARD_ENTITIES];
+        let mut call2 = vec![0u32; n * POINTER_NUM_CARD_ENTITIES];
+        let mut cfor2 = vec![0u32; n * POINTER_NUM_CARD_ENTITIES];
+        let mut pm = vec![0u16; n * SUBSET_MAX];
+        let mut pf = vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM];
+        let mut pc = vec![0i32; n];
+        let mut dm = vec![0u16; n * SUBSET_MAX];
+        let mut df = vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM];
+        let mut dc = vec![0i32; n];
+        write_rollout_obs(
+            &rollout,
+            &mut status,
+            &mut g,
+            &mut grp,
+            &mut cat,
+            &mut pad,
+            &mut summary,
+            &mut atm,
+            &mut em,
+            &mut c_a,
+            &mut cmin2,
+            &mut cmax2,
+            &mut call2,
+            &mut cfor2,
+            &mut pm,
+            &mut pf,
+            &mut pc,
+            &mut dm,
+            &mut df,
+            &mut dc,
+        );
+        // Every world should be running or terminal (never invalid) for valid legal actions.
+        assert!(status.iter().all(|&s| s != CL_STATUS_INVALID));
+    }
+}

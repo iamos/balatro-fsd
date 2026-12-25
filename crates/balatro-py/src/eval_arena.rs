@@ -82,6 +82,62 @@ impl NativeEvalArena {
         self.inner.is_done()
     }
 
+    #[pyo3(signature = (
+        mode, row_indices, action_types, entity_slots, card_masks, target_masks, counts,
+        max_candidates, worlds_per_candidate, max_play_actions = 4, max_steps = 32,
+        budget_ms = 100.0
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_closed_loop_rollout(
+        &self,
+        py: Python<'_>,
+        mode: &str,
+        row_indices: Vec<usize>,
+        action_types: PyBuffer<u8>,
+        entity_slots: PyBuffer<u8>,
+        card_masks: PyBuffer<u32>,
+        target_masks: PyBuffer<u32>,
+        counts: PyBuffer<u8>,
+        max_candidates: usize,
+        worlds_per_candidate: usize,
+        max_play_actions: u32,
+        max_steps: u32,
+        budget_ms: f64,
+    ) -> PyResult<NativeClosedLoopRollout> {
+        let k = row_indices.len();
+        let active_count = self.inner.active_count();
+        if row_indices.iter().any(|&r| r >= active_count) {
+            return Err(value_error("closed-loop row_indices out of range"));
+        }
+        let need = k * max_candidates;
+        let at = readable(&action_types, need, "action_types")?.to_vec();
+        let es = readable(&entity_slots, need, "entity_slots")?.to_vec();
+        let cm = readable(&card_masks, need, "card_masks")?.to_vec();
+        let tm = readable(&target_masks, need, "target_masks")?.to_vec();
+        let cnt = readable(&counts, k, "counts")?.to_vec();
+        let mode = parse_closed_loop_mode(mode)?;
+        let inner = &self.inner;
+        let rollout = py
+            .detach(|| {
+                inner.start_closed_loop_rollout(
+                    mode,
+                    &row_indices,
+                    &at,
+                    &es,
+                    &cm,
+                    &tm,
+                    &cnt,
+                    max_candidates,
+                    worlds_per_candidate,
+                    max_play_actions,
+                    max_steps,
+                    budget_ms,
+                )
+            })
+            .map_err(value_error)?;
+        Ok(NativeClosedLoopRollout { inner: rollout })
+    }
+
     pub(super) fn write_batch_into(
         &self,
         mut obs: PyBuffer<f32>,
