@@ -356,16 +356,20 @@ def run_driver(
 
         last_hb = [0.0]
 
-        def _heartbeat(line: str) -> None:
+        def _heartbeat(
+            line: str,
+            _seg_num: int = int(seg_num),
+            _last_hb: list[float] = last_hb,
+        ) -> None:
             now = time.monotonic()
             text = line.strip()
             if not text:
                 return
-            if "cycle=" in text or now - last_hb[0] >= 5.0:
-                last_hb[0] = now
+            if "cycle=" in text or now - _last_hb[0] >= 5.0:
+                _last_hb[0] = now
                 progress["heartbeat"] = {
                     "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "segment": seg_num,
+                    "segment": _seg_num,
                     "line": text[:300],
                 }
                 atomic_write_json(progress_path, progress)

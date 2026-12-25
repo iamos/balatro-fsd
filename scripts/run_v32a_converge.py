@@ -101,6 +101,10 @@ _PPO_LINE_RE = re.compile(
     r".*?macro_ent=([-\deE.+]+)\s+ptr_ent=([-\deE.+]+)"
     r".*?sub_ent=([-\deE.+]+)"
 )
+_PPO_LR_RE = re.compile(
+    r"^\[ppo\]\s+cycle=\d+/\d+\s+progress=[-\deE.+$]+\s+"
+    r"beta=[-\deE.+]+\s+lr=([-\deE.+]+)"
+)
 _NONFINITE_RE = re.compile(
     r"\b(nan|inf|non-finite|nonfinite)\b", re.IGNORECASE
 )
@@ -384,6 +388,7 @@ def parse_train_log_tail(
         "sub_ent": None,
         "ptr_ent": None,
         "kl_beta": None,
+        "trainer_lr": None,
         "kl_t1": None,
         "kl_t15": None,
         "approx_kl": None,
@@ -398,22 +403,34 @@ def parse_train_log_tail(
         return out
     text = p.read_text(encoding="utf-8", errors="replace")
     parsed: list[dict[str, float]] = []
+    lrs: list[float] = []
     nonfinite = 0
     errors = 0
     for line in text.splitlines():
         if _ERROR_RE.search(line):
             errors += 1
+        lr_match = _PPO_LR_RE.search(line)
+        if lr_match:
+            lrs.append(float(lr_match.group(1)))
         m = _PPO_LINE_RE.search(line)
         if m:
+            beta = float(m.group(2))
+            kl_t1 = float(m.group(7))
+            kl_t15 = float(m.group(8))
+            if beta <= 0.0:
+                # Anchor KL loss is inactive at beta=0; legacy logs could still
+                # print stale/un-normalized values. Keep steering health at zero.
+                kl_t1 = 0.0
+                kl_t15 = 0.0
             parsed.append(
                 {
-                    "beta": float(m.group(2)),
+                    "beta": beta,
                     "pre_ev": float(m.group(3)),
                     "val_mean": float(m.group(4)),
                     "approx_kl": float(m.group(5)),
                     "vf_loss": float(m.group(6)),
-                    "kl_t1": float(m.group(7)),
-                    "kl_t15": float(m.group(8)),
+                    "kl_t1": kl_t1,
+                    "kl_t15": kl_t15,
                     "macro_ent": float(m.group(9)),
                     "ptr_ent": float(m.group(10)),
                     "sub_ent": float(m.group(11)),
@@ -426,6 +443,8 @@ def parse_train_log_tail(
     out["cycles_parsed"] = len(parsed)
     out["nonfinite_count"] = nonfinite
     out["error_count"] = errors
+    if lrs:
+        out["trainer_lr"] = round(lrs[-1], 12)
     if not parsed:
         return out
     tail = parsed[-max(1, int(tail_cycles)) :]
@@ -591,7 +610,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         "",
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
-            "| mEnt  sEnt  pEnt  shM  | beta    kl1   preEV  vf     valM  "
+            "| mEnt  sEnt  pEnt  shM  | beta    lr      kl1   preEV  vf     valM  "
             "| s/cyc  col_s | Flags"
         ),
         "-" * 148,
@@ -617,6 +636,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('ptr_ent'), '4.3f')} "
             f"{_fmt_num(h.get('effective_shop_ent_mult'), '4.2f')} "
             f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "
+            f"{_fmt_num(h.get('trainer_lr'), '.2e')} "
             f"{_fmt_num(h.get('kl_t1'), '5.3f')} "
             f"{_fmt_num(h.get('pre_ev'), '6.3f')} "
             f"{_fmt_num(h.get('vf_loss'), '6.3f')} "
@@ -772,6 +792,7 @@ def _collect_segment_diagnostics(
         "effective_shop_ent_mult": online.get("effective_shop_ent_mult"),
         "kl_kickstart_steps_done": online.get("kl_kickstart_steps_done"),
         "kl_beta": log_tail["kl_beta"],
+        "trainer_lr": log_tail["trainer_lr"],
         "kl_t1": log_tail["kl_t1"],
         "kl_t15": log_tail["kl_t15"],
         "approx_kl": log_tail["approx_kl"],

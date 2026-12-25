@@ -233,6 +233,11 @@ class TestV32AConvergeDriver(unittest.TestCase):
             log_lines = []
             for c in range(1, 26):
                 log_lines.append(
+                    f"[ppo] cycle={c}/3056 progress=0.001 beta=0.00000 lr=1.400e-05 "
+                    f"decay_started=False prev_approx_kl=0.01 prev_ev=0.9 "
+                    f"critic_burnin=False freeze_macro_trunk=False"
+                )
+                log_lines.append(
                     f"[ppo] cycle={c} beta=0.00000 pre_ev=0.6500 pre_mse=0.0100 "
                     f"val_mean=0.1800 approx_kl=0.0120 clip=0.100 pg=-0.0020 vf=0.4500 "
                     f"kl_t1=0.3000 kl_t15=1.2000 epochs=4 macro_ent=0.4200 ptr_ent=0.0700 "
@@ -247,8 +252,32 @@ class TestV32AConvergeDriver(unittest.TestCase):
             self.assertAlmostEqual(lt["vf_loss"], 0.45, places=5)
             self.assertAlmostEqual(lt["pre_ev"], 0.65, places=5)
             self.assertEqual(lt["kl_beta"], 0.0)
+            self.assertAlmostEqual(lt["trainer_lr"], 1.4e-5, places=12)
+            self.assertEqual(lt["kl_t1"], 0.0)
+            self.assertEqual(lt["kl_t15"], 0.0)
             self.assertEqual(lt["nonfinite_count"], 0)
             self.assertEqual(lt["error_count"], 0)
+
+            pos_log = td / "train_beta_positive.log"
+            pos_log.write_text(
+                "\n".join(
+                    [
+                        "[ppo] cycle=1/3056 progress=0.001 beta=0.02500 lr=3.500e-05 "
+                        "decay_started=False prev_approx_kl=0.01 prev_ev=0.9 "
+                        "critic_burnin=False freeze_macro_trunk=False",
+                        "[ppo] cycle=1 beta=0.02500 pre_ev=0.6500 pre_mse=0.0100 "
+                        "val_mean=0.1800 approx_kl=0.0120 clip=0.100 pg=-0.0020 "
+                        "vf=0.4500 kl_t1=0.3000 kl_t15=1.2000 epochs=4 macro_ent=0.4200 "
+                        "ptr_ent=0.0700 card_ent=0.0100 sub_ent=2.5000 gnorm=0.250",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            lt_pos = self.mod.parse_train_log_tail(pos_log, tail_cycles=20)
+            self.assertAlmostEqual(lt_pos["trainer_lr"], 3.5e-5, places=12)
+            self.assertAlmostEqual(lt_pos["kl_t1"], 0.3, places=6)
+            self.assertAlmostEqual(lt_pos["kl_t15"], 1.2, places=6)
 
             steer_path = td / "steer.jsonl"
             steer_rows = [
@@ -318,6 +347,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
             txt = report_path.read_text(encoding="utf-8")
             self.assertIn("v32a Convergence Steering Report", txt)
             self.assertIn("19.5%", txt)
+            self.assertIn("1.40e-05", txt)
             self.assertNotIn("/Users/", txt)
 
     def test_dry_run_cli_smoke(self) -> None:
