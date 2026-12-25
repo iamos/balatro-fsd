@@ -124,7 +124,7 @@ fn la_splitmix64(state: &mut u64) -> u64 {
 }
 
 #[derive(Default)]
-struct LookaheadLeafScratch {
+pub(crate) struct LookaheadLeafScratch {
     keyed: Vec<(u64, u32, usize)>,
     order: Vec<usize>,
     seed_buf: String,
@@ -135,7 +135,7 @@ struct LookaheadLeafScratch {
 /// Reorder only the remaining draw-pile cards in the cloned game. The canonical input order is
 /// derived solely from public card properties (plus sort_id tie-break for identical cards), and
 /// the permutation is driven solely by the external deterministic CRN seed.
-fn reseed_and_shuffle_remaining_deck_with_scratch(
+pub(crate) fn reseed_and_shuffle_remaining_deck_with_scratch(
     game: &mut Game,
     public_seed: u64,
     k: usize,

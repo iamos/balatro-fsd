@@ -328,6 +328,64 @@ impl NativeEvalArenaCore {
         self.active_slot_indices.is_empty()
     }
 
+    /// Start a stateful public-state-only closed-loop rollout batch from the current active
+    /// slots (independent shuffled worlds per row/candidate). No arena state is mutated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_closed_loop_rollout(
+        &self,
+        mode: crate::closed_loop::ClosedLoopMode,
+        row_indices: &[usize],
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        counts: &[u8],
+        max_candidates: usize,
+        worlds_per_candidate: usize,
+        max_play_actions: u32,
+        max_steps: u32,
+        budget_ms: f64,
+    ) -> Result<crate::closed_loop::ClosedLoopRollout, String> {
+        let rows: Vec<crate::closed_loop::ClosedLoopRow<'_>> = row_indices
+            .iter()
+            .map(|&row_idx| {
+                let slot_idx = self
+                    .active_slot_indices
+                    .get(row_idx)
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                if slot_idx == usize::MAX {
+                    return crate::closed_loop::ClosedLoopRow {
+                        game: None,
+                        snap: None,
+                        physics_cache: None,
+                    };
+                }
+                let slot = &self.slots[slot_idx];
+                crate::closed_loop::ClosedLoopRow {
+                    game: slot.game.as_ref(),
+                    snap: slot.snap.as_ref(),
+                    physics_cache: Some(&slot.physics_cache),
+                }
+            })
+            .collect();
+        crate::closed_loop::start_closed_loop_rollout(
+            &rows,
+            self.token_version,
+            mode,
+            action_types,
+            entity_slots,
+            card_masks,
+            target_masks,
+            counts,
+            max_candidates,
+            worlds_per_candidate,
+            max_play_actions,
+            max_steps,
+            budget_ms,
+        )
+    }
+
     pub fn num_macro_actions(&self) -> usize {
         self.num_macro_actions
     }
