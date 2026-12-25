@@ -79,7 +79,7 @@ class PLRBufferedEpisode:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "PLRBufferedEpisode":
+    def from_dict(cls, data: dict[str, Any]) -> PLRBufferedEpisode:
         return cls(
             seed=str(data["seed"]),
             stake=int(data["stake"]),
@@ -232,7 +232,7 @@ class PrioritizedLevelReplayBuffer:
         ps = self.scoring_distribution()
         pc = self.staleness_distribution()
         rho = self.staleness_coef
-        probs = [(1.0 - rho) * a + rho * b for a, b in zip(ps, pc)]
+        probs = [(1.0 - rho) * a + rho * b for a, b in zip(ps, pc, strict=False)]
         total = sum(probs)
         if total <= 0.0 or not math.isfinite(total):
             return [1.0 / n] * n
@@ -354,7 +354,7 @@ class PrioritizedLevelReplayBuffer:
         state: dict[str, Any],
         *,
         allowed_prefix: str | None = None,
-    ) -> "PrioritizedLevelReplayBuffer":
+    ) -> PrioritizedLevelReplayBuffer:
         state = state or {}
         state_prefix = state.get("allowed_prefix", None)
         effective_prefix = (
@@ -753,11 +753,10 @@ class PLRBatchManager:
             raise ValueError(
                 f"PLR advantages/task-id length mismatch: {adv.shape[0]} vs {task_ids.shape[0]}"
             )
-        if self.score_mode == "pvl":
-            vals = np.maximum(adv, 0.0)
-        else:
-            vals = np.abs(adv)
-        for tid, val in zip(task_ids.tolist(), vals.tolist()):
+        vals = (
+            np.maximum(adv, 0.0) if self.score_mode == "pvl" else np.abs(adv)
+        )
+        for tid, val in zip(task_ids.tolist(), vals.tolist(), strict=False):
             slot = self.episode_accum.get(tid)
             if slot is None:
                 self.episode_accum[tid] = [float(val), 1.0]
@@ -767,10 +766,11 @@ class PLRBatchManager:
 
         for _row_idx, episode_id, task in ended_events:
             slot = self.episode_accum.pop(int(episode_id), None)
-            if slot is None or slot[1] <= 0:
-                score = 0.0
-            else:
-                score = float(slot[0] / slot[1])
+            score = (
+                0.0
+                if slot is None or slot[1] <= 0
+                else float(slot[0] / slot[1])
+            )
             self._update_buffer_for_stake(task.seed, int(task.stake), score)
             self._cycle_scores.append(score)
             stake = int(task.stake)
@@ -826,7 +826,7 @@ class PLRBatchManager:
                 (float(v["top100_scoring_mass"]) for v in buf_tel.values()), default=0.0
             )
             by_stake: dict[str, Any] = {}
-            for stake, buf in self.buffers.items():
+            for stake in self.buffers:
                 st = str(stake)
                 new_c = int(self._cycle_new_by_stake.get(stake, 0))
                 rep_c = int(self._cycle_replay_by_stake.get(stake, 0))
@@ -945,7 +945,7 @@ class PLRBatchManager:
         if self.buffers is not None:
             raw_buffers = state.get("buffers")
             if isinstance(raw_buffers, dict):
-                for stake, current in list(self.buffers.items()):
+                for stake in list(self.buffers):
                     raw = raw_buffers.get(str(stake))
                     if raw:
                         restored = self._restore_buffer(raw)
@@ -956,7 +956,7 @@ class PLRBatchManager:
                                     f"restored PLR buffer for stake {stake} contains "
                                     f"entry with stake {entry.stake}"
                                 )
-                        for seed, ev_stake in restored.evicted:
+                        for _seed, ev_stake in restored.evicted:
                             if int(ev_stake) != int(stake):
                                 raise ValueError(
                                     f"restored evicted PLR entry for stake {stake} has "

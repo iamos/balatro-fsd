@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "scripts" / "run_v32a_converge.py"
@@ -329,7 +328,9 @@ class TestV32AConvergeDriver(unittest.TestCase):
                 wp, wa, gp, ga = eval_scores[spec.segment_index]
                 if which == "white":
                     return {"win_rate_pct": wp, "mean_ante": wa, "nan_count": 0, "inf_count": 0}
-                spec.eval_gold_out.write_text(gold_json.read_text(encoding="utf-8"), encoding="utf-8")
+                spec.eval_gold_out.write_text(
+                    gold_json.read_text(encoding="utf-8"), encoding="utf-8"
+                )
                 return {"win_rate_pct": gp, "mean_ante": ga, "nan_count": 0, "inf_count": 0}
 
             result = self.mod.run_driver(

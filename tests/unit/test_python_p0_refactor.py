@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import argparse
 import importlib
 import importlib.util
 import json
 import os
-import random
 import sys
 import tempfile
 import textwrap
@@ -39,26 +37,25 @@ if HAS_TORCH_STACK:
         SegmentSpec,
         advance_convergence,
         atomic_write_json,
-        build_train_cmd,
         evaluate_white_guard,
         initial_convergence_state,
         run_cmd,
         run_train_segment,
         update_best_checkpoint,
     )
-    from balatro_fsd.training.token_model import (  # noqa: E402
-        BalatroEntityTokenTransformer,
-        model_kwargs_from_config,
-    )
     from balatro_fsd.training.token_encoder import (  # noqa: E402
+        ENTITY_SLOTS,
         GLOBAL_TOKEN_DIM,
         GROUP_DIMS,
         GROUP_DIMS_V8,
         GROUP_MAX_SLOTS,
+        NUM_CAT_FIELDS,
         TOKEN_GROUPS,
         TOKEN_SEQ_LEN,
-        ENTITY_SLOTS,
-        NUM_CAT_FIELDS,
+    )
+    from balatro_fsd.training.token_model import (  # noqa: E402
+        BalatroEntityTokenTransformer,
+        model_kwargs_from_config,
     )
     from balatro_fsd.training.token_online import (  # noqa: E402
         PhaseMetrics,
@@ -74,7 +71,6 @@ if HAS_TORCH_STACK:
         load_training_resume_state,
         masked_entropy,
         masked_teacher_kl,
-        milestone_checkpoint_path,
         model_weight_hashes,
         prune_milestone_checkpoints,
         restore_rng_state,
@@ -219,6 +215,7 @@ class SegmentRunnerTest(unittest.TestCase):
     def test_run_v31c_lr_ladder_parsing_and_dry_run(self) -> None:
         import contextlib
         import io
+
         import run_v31c_converge as v31c
 
         self.assertEqual(v31c.parse_lr_ladder(None), v31c.DEFAULT_LR_LADDER)
@@ -470,7 +467,7 @@ class SegmentRunnerTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            args = v31c._build_parser().parse_args(
+            v31c._build_parser().parse_args(
                 [
                     "--dry-run",
                     "--artifacts-dir",
@@ -481,7 +478,6 @@ class SegmentRunnerTest(unittest.TestCase):
                     "b_plasma",
                 ]
             )
-            spec = ConvergenceSpec()
             plan = None
             import io
             from contextlib import redirect_stdout

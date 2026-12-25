@@ -8,19 +8,20 @@ CPU-only by design; this module never imports torch or touches GPU/MPS APIs.
 from __future__ import annotations
 
 import collections
+import contextlib
 import copy
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 # ---------------------------------------------------------------------------
@@ -38,20 +39,16 @@ def atomic_write_json(path: Path | str, payload: Any, *, indent: int | None = 2)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, target)
-        try:
+        with contextlib.suppress(Exception):
             dir_fd = os.open(str(target.parent), os.O_RDONLY)
             try:
                 os.fsync(dir_fd)
             finally:
                 os.close(dir_fd)
-        except Exception:
-            pass
     finally:
         if tmp.exists():
-            try:
+            with contextlib.suppress(Exception):
                 tmp.unlink()
-            except Exception:
-                pass
 
 
 class CommandTimeoutError(RuntimeError):
@@ -89,10 +86,8 @@ def terminate_process_group(proc: subprocess.Popen[Any], *, grace_s: float = 2.0
     try:
         os.killpg(pgid, signal.SIGTERM)
     except Exception:
-        try:
+        with contextlib.suppress(Exception):
             proc.terminate()
-        except Exception:
-            pass
     deadline = time.monotonic() + max(0.05, float(grace_s))
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -101,14 +96,10 @@ def terminate_process_group(proc: subprocess.Popen[Any], *, grace_s: float = 2.0
     try:
         os.killpg(pgid, signal.SIGKILL)
     except Exception:
-        try:
+        with contextlib.suppress(Exception):
             proc.kill()
-        except Exception:
-            pass
-    try:
+    with contextlib.suppress(Exception):
         proc.wait(timeout=max(1.0, float(grace_s)))
-    except Exception:
-        pass
 
 
 def run_cmd(
@@ -136,7 +127,10 @@ def run_cmd(
     target_log = Path(log_path) if log_path is not None else None
     if target_log is not None:
         target_log.parent.mkdir(parents=True, exist_ok=True)
-    header = f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {what} =====\n{what or ''}: {' '.join(cmd_list)}\n"
+    header = (
+        f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} {what} =====\n"
+        f"{what or ''}: {' '.join(cmd_list)}\n"
+    )
     log_fh = target_log.open("a", encoding="utf-8") if target_log is not None else None
     if log_fh is not None:
         log_fh.write(header)
@@ -165,10 +159,8 @@ def run_cmd(
                     log_fh.write(line)
                     log_fh.flush()
                 if heartbeat_cb is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         heartbeat_cb(line)
-                    except Exception:
-                        pass
         finally:
             reader_done.set()
 
@@ -185,11 +177,9 @@ def run_cmd(
     is_main = threading.current_thread() is threading.main_thread()
     if is_main:
         for sig in (signal.SIGINT, signal.SIGTERM):
-            try:
+            with contextlib.suppress(Exception):
                 old_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _signal_handler)
-            except Exception:
-                pass
 
     timed_out = False
     try:
@@ -212,21 +202,15 @@ def run_cmd(
     finally:
         if is_main:
             for sig, handler in old_handlers.items():
-                try:
+                with contextlib.suppress(Exception):
                     signal.signal(sig, handler)
-                except Exception:
-                    pass
         if log_fh is not None:
-            try:
+            with contextlib.suppress(Exception):
                 log_fh.flush()
                 log_fh.close()
-            except Exception:
-                pass
         if proc.stdout is not None:
-            try:
+            with contextlib.suppress(Exception):
                 proc.stdout.close()
-            except Exception:
-                pass
 
     elapsed_s = time.monotonic() - t0
     tail_text = "".join(tail)[-4000:]
@@ -358,11 +342,10 @@ def advance_convergence(
     improved = best is None or gold > float(best) + float(spec.improvement_eps)
     if improved:
         new["best_gold_win_pct"] = gold
-        if gold_mean_ante is not None and (
-            best is None or gold > float(best) + float(spec.improvement_eps)
-        ):
-            new["best_gold_mean_ante"] = float(gold_mean_ante)
-        elif gold_mean_ante is not None and new.get("best_gold_mean_ante") is None:
+        if (
+            gold_mean_ante is not None
+            and (best is None or gold > float(best) + float(spec.improvement_eps))
+        ) or gold_mean_ante is not None and new.get("best_gold_mean_ante") is None:
             new["best_gold_mean_ante"] = float(gold_mean_ante)
         new["no_improve_streak"] = 0
         new.setdefault("events", []).append(
@@ -652,10 +635,10 @@ def build_eval_cmd(
     root_p = Path(root)
     if which == "white":
         seed_prefix, games, stake = "DIAG_PROBE_W_", 100, 1
-        out_json, log_path = spec.eval_white_out, spec.eval_white_log
+        out_json = spec.eval_white_out
     elif which == "gold":
         seed_prefix, games, stake = "GOLD_BENCH_", 500, 8
-        out_json, log_path = spec.eval_gold_out, spec.eval_gold_log
+        out_json = spec.eval_gold_out
     else:
         raise ValueError(f"unknown eval kind: {which!r}")
     cmd: list[str] = [
@@ -828,10 +811,8 @@ def run_train_segment(
         # subtracts the checkpoint's restored `cycle` and runs only the remainder.
         spec.checkpoint_in = spec.checkpoint_out
     if spec.summary_out.exists() and not spec.checkpoint_out.exists():
-        try:
+        with contextlib.suppress(Exception):
             spec.summary_out.unlink()
-        except Exception:
-            pass
     cmd = build_train_cmd(spec, root=root_p, python=python)
     log(f"start {spec.segment_index} train: {' '.join(cmd)}")
     try:
@@ -879,10 +860,8 @@ def ensure_eval(
     log_path = spec.eval_white_log if which == "white" else spec.eval_gold_log
     if not _valid_json_file(out_json):
         if out_json.exists():
-            try:
+            with contextlib.suppress(Exception):
                 out_json.unlink()
-            except Exception:
-                pass
         cmd = build_eval_cmd(spec, which=which, root=root_p, python=python)
         log(f"start {spec.segment_index} eval {which}: {' '.join(cmd)}")
         run_cmd(
@@ -950,8 +929,7 @@ def write_markdown_report(
     warnings = progress.get("warnings") or []
     if warnings:
         lines.extend(["", "## Warnings", ""])
-        for w in warnings[-20:]:
-            lines.append(f"- `{w}`")
+        lines.extend(f"- `{w}`" for w in warnings[-20:])
     lines.append("")
     tmp = p.parent / f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     tmp.write_text("\n".join(lines), encoding="utf-8")

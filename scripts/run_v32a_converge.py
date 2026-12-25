@@ -28,9 +28,10 @@ import re
 import statistics
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -235,9 +236,7 @@ def advance_v32a_convergence(
         else:
             win_f = float(gold_win_pct)
             ante_f = float(gold_mean_ante)
-            if win_f > float(best_win) + improvement_eps:
-                improved = True
-            elif (
+            if win_f > float(best_win) + improvement_eps or (
                 abs(win_f - float(best_win)) <= improvement_eps
                 and ante_f > float(best_ante) + improvement_eps
             ):
@@ -718,8 +717,10 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         )
         lines.append(
             f"{int(s.get('segment', 0)):>3d} |  {best_mark}   "
-            f"| {_fmt_num(s.get('white_win_pct'), '5.1f')}% ({_fmt_num(s.get('white_mean_ante'), '4.2f')}) "
-            f"| {_fmt_num(s.get('gold_win_pct'), '5.1f')}% ({_fmt_num(s.get('gold_mean_ante'), '4.2f')}) "
+            f"| {_fmt_num(s.get('white_win_pct'), '5.1f')}% "
+            f"({_fmt_num(s.get('white_mean_ante'), '4.2f')}) "
+            f"| {_fmt_num(s.get('gold_win_pct'), '5.1f')}% "
+            f"({_fmt_num(s.get('gold_mean_ante'), '4.2f')}) "
             f"| {_fmt_num(d.get('ante_1_3_death_pct'), '5.1f')} "
             f"{_fmt_num(d.get('ante_4_5_death_pct'), '5.1f')} "
             f"{_fmt_num(d.get('ante_6_7_death_pct'), '5.1f')} "
@@ -1157,7 +1158,10 @@ def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
         f"stop_patience={args.stop_patience} warmup_segments={args.warmup_segments} "
         f"white_guard={args.white_guard_pct}%"
     )
-    for seg_num in range(int(args.start_segment), min(int(args.end_segment), int(args.start_segment) + 1) + 1):
+    for seg_num in range(
+        int(args.start_segment),
+        min(int(args.end_segment), int(args.start_segment) + 1) + 1,
+    ):
         spec = build_v32a_segment_spec(
             args,
             seg_num=seg_num,
@@ -1165,9 +1169,12 @@ def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
             lr_min_frac=seg_min_frac,
             segments_dir=segments_dir,
         )
-        print(f"[dry-run] seg{seg_num} train: {' '.join(build_train_cmd(spec, root=ROOT))}")
-        print(f"[dry-run] seg{seg_num} white: {' '.join(build_eval_cmd(spec, which='white', root=ROOT))}")
-        print(f"[dry-run] seg{seg_num} gold:  {' '.join(build_eval_cmd(spec, which='gold', root=ROOT))}")
+        train_cmd = " ".join(build_train_cmd(spec, root=ROOT))
+        white_cmd = " ".join(build_eval_cmd(spec, which="white", root=ROOT))
+        gold_cmd = " ".join(build_eval_cmd(spec, which="gold", root=ROOT))
+        print(f"[dry-run] seg{seg_num} train: {train_cmd}")
+        print(f"[dry-run] seg{seg_num} white: {white_cmd}")
+        print(f"[dry-run] seg{seg_num} gold:  {gold_cmd}")
 
 
 def main(argv: list[str] | None = None) -> int:
