@@ -120,6 +120,7 @@ from balatro_fsd.training.token_online import (
     update_running_std,
     weights_hash,
 )
+from balatro_fsd.training.policy_math import update_adaptive_sub_ent_coef
 
 
 
@@ -153,8 +154,37 @@ from balatro_fsd.training.native_collector import (
     rotate_hard_seeds,
 )
 
-CRITIC_HEAD_PREFIXES: tuple[str, ...] = ("value_head.", "critic_mlp.")
+CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
+    "value_head.",
+    "value_head_combat.",
+    "value_head_shop.",
+    "critic_mlp.",
+)
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
+
+
+def update_ema_state_dict(
+    ema_state_dict: dict[str, torch.Tensor],
+    model: torch.nn.Module,
+    decay: float,
+) -> None:
+    """In-place exponential moving average update of shadow eval weights."""
+    d = float(decay)
+    if d <= 0.0:
+        return
+    with torch.no_grad():
+        for key, param in model.state_dict().items():
+            ema_t = ema_state_dict.get(key)
+            if ema_t is None:
+                ema_state_dict[key] = param.detach().clone()
+                continue
+            src = param.detach()
+            if src.device != ema_t.device:
+                src = src.to(device=ema_t.device)
+            if ema_t.is_floating_point():
+                ema_t.mul_(d).add_(src, alpha=1.0 - d)
+            else:
+                ema_t.copy_(src)
 
 
 def macro_trunk_hash(model: Any) -> str:
@@ -372,6 +402,9 @@ def ppo_update(
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
     shop_ent_mult_override: float | None = None,
+    subset_ent_coef_override: float | None = None,
+    ema_state_dict: dict[str, torch.Tensor] | None = None,
+    ema_decay: float = 0.0,
     has_teacher: bool = True,
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
@@ -544,6 +577,14 @@ def ppo_update(
                 micro_end = min(mb_count, micro_start + microbatch_size)
                 micro_n = micro_end - micro_start
                 micro_weight = float(micro_n) / float(mb_count)
+                fix_trailing_mb = bool(
+                    getattr(args, "fix_trailing_microbatch_weight", False)
+                )
+                grad_weight = (
+                    float(micro_n) / float(minibatch_size)
+                    if fix_trailing_mb
+                    else micro_weight
+                )
                 sub_idx = mb_idx[micro_start:micro_end]
                 idx_np = perm_np[start + micro_start : start + micro_end]
                 if staged is not None:
@@ -748,7 +789,17 @@ def ppo_update(
                     entropy_rows = type_entropy + pointer_ent_rows + card_ent_rows
                 else:
                     entropy_rows = type_entropy
-                shop_mask_mb = (batch["global"][:, 3] > 0.5).to(dtype=type_entropy.dtype)
+                include_pack_shop_ent = bool(
+                    getattr(args, "include_pack_in_shop_ent", False)
+                )
+                if include_pack_shop_ent:
+                    shop_mask_mb = (
+                        (batch["global"][:, 3] > 0.5) | (batch["global"][:, 4] > 0.5)
+                    ).to(dtype=type_entropy.dtype)
+                else:
+                    shop_mask_mb = (batch["global"][:, 3] > 0.5).to(
+                        dtype=type_entropy.dtype
+                    )
                 shop_ent_sum_mb = (type_entropy.detach() * shop_mask_mb).sum()
                 shop_ent_cnt_mb = shop_mask_mb.sum()
                 pack_mask_mb = (batch["global"][:, 4] > 0.5).to(dtype=type_entropy.dtype)
@@ -869,6 +920,11 @@ def ppo_update(
                     kl_temp = kl_temp_macro
                     kl_t1 = kl_temp_macro
 
+                eff_sub_ent_coef = (
+                    float(subset_ent_coef_override)
+                    if subset_ent_coef_override is not None
+                    else float(getattr(args, "subset_ent_coef", 0.002))
+                )
                 if critic_only:
                     # Actor/encoder/subset are frozen during burn-in and only the
                     # PureWin critic objective contributes to the loss.
@@ -880,8 +936,7 @@ def ppo_update(
                     loss_raw = (
                         policy_loss
                         + float(args.vf_coef) * value_loss
-                        + float(getattr(args, "subset_ent_coef", 0.002))
-                        * subset_entropy_loss
+                        + eff_sub_ent_coef * subset_entropy_loss
                     )
                 else:
                     loss_raw = (
@@ -891,15 +946,13 @@ def ppo_update(
                         + float(beta) * kl_temp
                     )
                     if use_subset:
-                        loss_raw = loss_raw + float(
-                            getattr(args, "subset_ent_coef", 0.002)
-                        ) * subset_entropy_loss
+                        loss_raw = loss_raw + eff_sub_ent_coef * subset_entropy_loss
                 # Track finiteness on device and raise at epoch sync to avoid per-microbatch stalls.
                 mb_finite = mb_finite & torch.isfinite(loss_raw.detach())
 
                 # Scale by microbatch share so the accumulated gradient equals the
                 # mean loss gradient over the full logical minibatch.
-                (loss_raw * micro_weight).backward()
+                (loss_raw * grad_weight).backward()
 
                 micro_stats: dict[str, torch.Tensor] = {
                     "policy": policy_loss.detach(),
@@ -918,8 +971,18 @@ def ppo_update(
                 if pointer_mode:
                     micro_stats["pointer_entropy"] = pointer_ent_rows.mean().detach()
                     micro_stats["card_target_entropy"] = card_ent_rows.mean().detach()
+                _raw_sum_stat_keys = (
+                    "shop_ent_sum",
+                    "shop_ent_cnt",
+                    "pack_ent_sum",
+                    "pack_ent_cnt",
+                )
                 for stat_key, stat_val in micro_stats.items():
-                    scaled = stat_val * micro_weight
+                    scaled = (
+                        stat_val
+                        if (fix_trailing_mb and stat_key in _raw_sum_stat_keys)
+                        else stat_val * micro_weight
+                    )
                     stat_sums[stat_key] = (
                         scaled if stat_key not in stat_sums else stat_sums[stat_key] + scaled
                     )
@@ -932,6 +995,8 @@ def ppo_update(
                 model.parameters(), args.max_grad_norm, device=device
             ).detach()
             optimizer.step()
+            if ema_state_dict is not None and float(ema_decay) > 0.0:
+                update_ema_state_dict(ema_state_dict, model, float(ema_decay))
 
             kl_temp_all = (
                 kl_temp_parts[0] if len(kl_temp_parts) == 1 else torch.cat(kl_temp_parts)
@@ -1729,6 +1794,7 @@ def _save_cycle_checkpoint(
     milestone_state: dict[str, Any],
     ckpt_saver: AsyncCheckpointSaver | None = None,
     model_state_dict_cpu: dict[str, Any] | None = None,
+    ema_state_dict: dict[str, Any] | None = None,
     force: bool = False,
 ) -> Path | None:
     """Atomic latest checkpoint + optional time/cycle milestone save/prune."""
@@ -1765,6 +1831,7 @@ def _save_cycle_checkpoint(
             stats,
             online_state,
             model_state_dict_cpu=model_state_dict_cpu,
+            ema_state_dict=ema_state_dict,
             **save_kwargs,
         )
     else:
@@ -1774,6 +1841,7 @@ def _save_cycle_checkpoint(
             cfg,
             stats,
             online_state,
+            ema_state_dict=ema_state_dict,
             **save_kwargs,
         )
     if not due:
@@ -1787,6 +1855,7 @@ def _save_cycle_checkpoint(
         cfg,
         stats,
         online_state,
+        ema_state_dict=ema_state_dict,
         **save_kwargs,
     )
     kept = prune_milestone_checkpoints(args.out, keep)
@@ -1886,7 +1955,7 @@ def run_critic(
     stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
 
     for name, p in model.named_parameters():
-        p.requires_grad_(name.startswith(("value_head.", "critic_mlp.")))
+        p.requires_grad_(name.startswith(CRITIC_HEAD_PREFIXES))
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable,
@@ -1928,6 +1997,8 @@ def run_critic(
     )
     hashes_prev = model_weight_hashes(model)
     actor_before_all = hashes_prev["actor"]
+    gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
+    gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
     records: list[dict[str, Any]] = []
     t0 = time.monotonic()
     milestone_state: dict[str, Any] = {
@@ -1981,6 +2052,8 @@ def run_critic(
             obs_version=requested_version,
             gamma=float(args.gamma),
             gae_lambda=float(args.gae_lambda),
+            gae_lambda_combat=gae_lambda_combat,
+            gae_lambda_macro=gae_lambda_macro,
             hard_seeds=run_hard_seeds,
             state=rollout_state,
             stop_on_win=bool(args.stop_on_win),
@@ -2185,6 +2258,9 @@ def fresh_token_config(
     critic_mode: str = "scalar",
     critic_num_bins: int = 51,
     critic_sigma_ratio: float = 0.75,
+    use_post_readout_queries: bool = False,
+    num_readout_queries: int = 4,
+    use_split_phase_heads: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     version = normalize_obs_version(obs_version)
@@ -2233,6 +2309,9 @@ def fresh_token_config(
         "critic_vmin": 0.0,
         "critic_vmax": 1.0,
         "critic_sigma_ratio": float(critic_sigma_ratio),
+        "use_post_readout_queries": bool(use_post_readout_queries),
+        "num_readout_queries": int(num_readout_queries),
+        "use_split_phase_heads": bool(use_split_phase_heads),
     }
 
 
@@ -2248,6 +2327,9 @@ def init_fresh_token_model(
     critic_mode: str = "scalar",
     critic_num_bins: int = 51,
     critic_sigma_ratio: float = 0.75,
+    use_post_readout_queries: bool = False,
+    num_readout_queries: int = 4,
+    use_split_phase_heads: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
     if str(policy_head_mode) == "pointer_v1":
@@ -2262,6 +2344,9 @@ def init_fresh_token_model(
         critic_mode=critic_mode,
         critic_num_bins=critic_num_bins,
         critic_sigma_ratio=critic_sigma_ratio,
+        use_post_readout_queries=use_post_readout_queries,
+        num_readout_queries=num_readout_queries,
+        use_split_phase_heads=use_split_phase_heads,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
     model = BalatroEntityTokenTransformer(**kwargs)
@@ -2292,6 +2377,15 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     kwargs["critic_hidden_dim"] = int(getattr(model, "critic_hidden_dim", 256))
     kwargs["play_score_prior_init"] = float(
         getattr(model, "play_score_prior_init", 0.0)
+    )
+    kwargs["use_post_readout_queries"] = bool(
+        getattr(model, "use_post_readout_queries", False)
+    )
+    kwargs["num_readout_queries"] = int(
+        getattr(model, "num_readout_queries", 4)
+    )
+    kwargs["use_split_phase_heads"] = bool(
+        getattr(model, "use_split_phase_heads", False)
     )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
@@ -2376,6 +2470,9 @@ def run_ppo(
         raise ValueError(
             f"--play-score-prior-init must be finite and >= 0, got {play_score_prior_init}"
         )
+    want_post_readout = bool(getattr(args, "use_post_readout_queries", False))
+    want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
+    want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
     if input_checkpoint is None:
         model, cfg, stats, value_mean, value_std, online_state = init_fresh_token_model(
             device=device,
@@ -2388,6 +2485,9 @@ def run_ppo(
             critic_mode=str(getattr(args, "critic_mode", "scalar") or "scalar"),
             critic_num_bins=int(getattr(args, "critic_num_bins", 51) or 51),
             critic_sigma_ratio=float(getattr(args, "critic_sigma_ratio", 0.75) or 0.75),
+            use_post_readout_queries=want_post_readout,
+            num_readout_queries=want_num_queries,
+            use_split_phase_heads=want_split_heads,
         )
         print(
             f"[init] fresh random-init entity_token {requested_version} "
@@ -2412,6 +2512,9 @@ def run_ppo(
             ),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
             target_obs_version=requested_version,
+            use_post_readout_queries=True if want_post_readout else None,
+            num_readout_queries=want_num_queries if want_post_readout else None,
+            use_split_phase_heads=True if want_split_heads else None,
         )
         ensure_obs_version_match(
             cfg,
@@ -2760,9 +2863,67 @@ def run_ppo(
         if shop_ent_target > 0.0
         else base_shop_ent_mult
     )
+    sub_ent_target_floor = float(getattr(args, "sub_ent_target_floor", 0.0) or 0.0)
+    sub_ent_lr = float(getattr(args, "sub_ent_lr", 0.15) or 0.15)
+    base_sub_ent_coef = float(getattr(args, "subset_ent_coef", 0.002))
+    sub_ent_coef_max = max(
+        base_sub_ent_coef, float(getattr(args, "sub_ent_coef_max", 0.02) or 0.02)
+    )
+    effective_subset_ent_coef = (
+        min(
+            sub_ent_coef_max,
+            max(
+                base_sub_ent_coef,
+                float(online_state.get("effective_subset_ent_coef", base_sub_ent_coef)),
+            ),
+        )
+        if sub_ent_target_floor > 0.0
+        else base_sub_ent_coef
+    )
+    ema_decay = float(getattr(args, "ema_decay", 0.0) or 0.0)
+    if not (0.0 <= ema_decay < 1.0):
+        raise ValueError(f"--ema-decay must be in [0.0, 1.0), got {ema_decay}")
+    ema_state_dict: dict[str, torch.Tensor] | None = None
+    if ema_decay > 0.0:
+        loaded_ema: dict[str, torch.Tensor] | None = None
+        if (
+            input_checkpoint is not None
+            and input_checkpoint.exists()
+            and not bool(getattr(args, "reset_online_state", False))
+        ):
+            raw_ckpt_ema = torch.load(
+                input_checkpoint, map_location="cpu", weights_only=True
+            )
+            cand_ema = raw_ckpt_ema.get("ema_state_dict")
+            model_sd = model.state_dict()
+            if (
+                isinstance(cand_ema, dict)
+                and set(cand_ema.keys()) == set(model_sd.keys())
+                and all(
+                    isinstance(cand_ema[k], torch.Tensor)
+                    and tuple(cand_ema[k].shape) == tuple(model_sd[k].shape)
+                    for k in model_sd
+                )
+            ):
+                loaded_ema = {
+                    k: cand_ema[k].detach().to(device=device, dtype=model_sd[k].dtype).clone()
+                    for k in model_sd
+                }
+            del raw_ckpt_ema
+        if loaded_ema is not None:
+            ema_state_dict = loaded_ema
+        else:
+            ema_state_dict = {
+                k: v.detach().to(device=device).clone()
+                for k, v in model.state_dict().items()
+            }
+    gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
+    gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
     ppo_last_metrics = online_state.get("ppo_last_metrics")
     hashes_prev = model_weight_hashes(model)
     actor_before_all = hashes_prev["actor"]
+    gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
+    gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
     macro_trunk_hash_before_all = hashes_prev["macro_trunk"]
     subset_hash_before_all = hashes_prev["subset"]
     records: list[dict[str, Any]] = []
@@ -2907,6 +3068,8 @@ def run_ppo(
             obs_version=requested_version,
             gamma=float(args.gamma),
             gae_lambda=float(args.gae_lambda),
+            gae_lambda_combat=gae_lambda_combat,
+            gae_lambda_macro=gae_lambda_macro,
             hard_seeds=run_hard_seeds,
             state=rollout_state,
             stop_on_win=bool(args.stop_on_win),
@@ -3039,6 +3202,15 @@ def run_ppo(
                 ),
                 "detach_value_trunk": bool(
                     getattr(model, "detach_value_trunk", False)
+                ),
+                "use_post_readout_queries": bool(
+                    getattr(model, "use_post_readout_queries", False)
+                ),
+                "num_readout_queries": int(
+                    getattr(model, "num_readout_queries", 4)
+                ),
+                "use_split_phase_heads": bool(
+                    getattr(model, "use_split_phase_heads", False)
                 ),
             }
             async_child_config = {
@@ -3272,6 +3444,8 @@ def run_ppo(
                     bootstrap=np.asarray(bootstrap, dtype=np.float32),
                     gamma=float(args.gamma),
                     gae_lambda=float(args.gae_lambda),
+                    gae_lambda_combat=gae_lambda_combat,
+                    gae_lambda_macro=gae_lambda_macro,
                     value_std=float(value_std),
                     value_std_state=(
                         dict(value_std_state) if value_std_state is not None else None
@@ -3474,6 +3648,11 @@ def run_ppo(
                 shop_ent_mult_override=(
                     effective_shop_ent_mult if shop_ent_target > 0.0 else None
                 ),
+                subset_ent_coef_override=(
+                    effective_subset_ent_coef if sub_ent_target_floor > 0.0 else None
+                ),
+                ema_state_dict=ema_state_dict,
+                ema_decay=ema_decay,
                 has_teacher=has_teacher_cycle,
                 returns_t=returns_t_cycle,
                 old_log_probs_t=old_lp_t_cycle,
@@ -3488,6 +3667,15 @@ def run_ppo(
                     base_mult=base_shop_ent_mult,
                     max_mult=shop_ent_mult_max,
                     ent_lr=shop_ent_lr,
+                )
+            if sub_ent_target_floor > 0.0:
+                effective_subset_ent_coef = update_adaptive_sub_ent_coef(
+                    effective_subset_ent_coef,
+                    ppo_stats.get("subset_entropy"),
+                    target_floor=sub_ent_target_floor,
+                    base_coef=base_sub_ent_coef,
+                    max_coef=sub_ent_coef_max,
+                    ent_lr=sub_ent_lr,
                 )
             post_eval_interval = max(1, int(getattr(args, "post_eval_interval", 1)))
             run_post_eval = (
@@ -3812,6 +4000,12 @@ def run_ppo(
                 online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
             if shop_ent_target > 0.0:
                 online_state["effective_shop_ent_mult"] = float(effective_shop_ent_mult)
+            if sub_ent_target_floor > 0.0:
+                online_state["effective_subset_ent_coef"] = float(
+                    effective_subset_ent_coef
+                )
+            if ema_decay > 0.0:
+                online_state["ema_decay"] = float(ema_decay)
             _save_cycle_checkpoint(
                 args,
                 model,
@@ -3825,6 +4019,7 @@ def run_ppo(
                 milestone_state=milestone_state,
                 ckpt_saver=ckpt_saver,
                 model_state_dict_cpu=cpu_sd_cycle,
+                ema_state_dict=ema_state_dict,
                 force=(local_cycle == int(effective_cycles) - 1),
             )
             hashes_prev = hashes_after_cycle

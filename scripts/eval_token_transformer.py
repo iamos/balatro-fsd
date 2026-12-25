@@ -73,13 +73,20 @@ GROUP_FLAT_DIM = sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS)
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 
 
-def load_token_model(path: Path, device: torch.device) -> tuple[BalatroEntityTokenTransformer, dict[str, Any]]:
+def load_token_model(
+    path: Path, device: torch.device, *, use_ema: bool = False
+) -> tuple[BalatroEntityTokenTransformer, dict[str, Any]]:
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
     cfg = ckpt.get("config") or {}
     model = BalatroEntityTokenTransformer(
         **model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
     )
-    model.load_state_dict(ckpt["state_dict"])
+    if use_ema:
+        if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
+            raise ValueError(f"Checkpoint does not contain ema_state_dict: {path}")
+        model.load_state_dict(ckpt["ema_state_dict"])
+    else:
+        model.load_state_dict(ckpt["state_dict"])
     model.to(device)
     model.eval()
     return model, cfg
@@ -1103,6 +1110,30 @@ def main() -> None:
             "(max 512 Blind + 512 Shop/Pack states; default True)."
         ),
     )
+    parser.add_argument(
+        "--use-ema-eval",
+        action="store_true",
+        default=False,
+        help="Evaluate ema_state_dict weights instead of online state_dict.",
+    )
+    parser.add_argument(
+        "--use-post-readout-queries",
+        action="store_true",
+        default=False,
+        help="Override/enable post-encoder learned query readout on load (0-ULP warm-start).",
+    )
+    parser.add_argument(
+        "--num-readout-queries",
+        type=int,
+        default=4,
+        help="Learned readout query count when --use-post-readout-queries is set (default 4).",
+    )
+    parser.add_argument(
+        "--use-split-phase-heads",
+        action="store_true",
+        default=False,
+        help="Override/enable split Combat/Shop heads on load (0-ULP warm-start).",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1126,6 +1157,10 @@ def main() -> None:
         raw_cfg, requested_head_mode, source=str(args.checkpoint)
     )
     effective_head_mode = requested_head_mode
+    want_post_readout = bool(getattr(args, "use_post_readout_queries", False))
+    want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
+    want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
+    want_ema = bool(getattr(args, "use_ema_eval", False))
     if effective_head_mode == "pointer_v1":
         if args.subset_select_mode:
             print(
@@ -1138,6 +1173,10 @@ def main() -> None:
             dropout=0.0,
             enable_subset_scorer=True,
             policy_head_mode="pointer_v1",
+            use_post_readout_queries=True if want_post_readout else None,
+            num_readout_queries=want_num_queries if want_post_readout else None,
+            use_split_phase_heads=True if want_split_heads else None,
+            use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
         model.use_bf16_autocast = False
@@ -1148,12 +1187,16 @@ def main() -> None:
             device=device,
             dropout=0.0,
             enable_subset_scorer=True,
+            use_post_readout_queries=True if want_post_readout else None,
+            num_readout_queries=want_num_queries if want_post_readout else None,
+            use_split_phase_heads=True if want_split_heads else None,
+            use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
         model.use_bf16_autocast = False
         model.eval()
     else:
-        model, cfg = load_token_model(args.checkpoint, device)
+        model, cfg = load_token_model(args.checkpoint, device, use_ema=want_ema)
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
     model_head_mode = str(getattr(model, "policy_head_mode", "phase_multi"))
     if effective_head_mode == "pointer_v1":

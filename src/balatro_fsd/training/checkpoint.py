@@ -104,6 +104,8 @@ PHASE_HEAD: tuple[str, ...] = (
 )
 CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
     "value_head.",
+    "value_head_combat.",
+    "value_head_shop.",
     "p_win_head.",
     "ante_head.",
     "critic_mlp.",
@@ -261,6 +263,34 @@ def ensure_policy_head_mode_match(
         )
     return requested
 
+def adapt_state_dict_for_v33a_warmstart(
+    state_dict: dict[str, torch.Tensor],
+    *,
+    use_split_phase_heads: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Copy-init split Combat/Shop heads from legacy single heads (0-ULP step 0)."""
+    out = dict(state_dict)
+    if use_split_phase_heads:
+        if (
+            "pointer_type_head.weight" in out
+            and "pointer_type_head_combat.weight" not in out
+        ):
+            w = out.pop("pointer_type_head.weight")
+            b = out.pop("pointer_type_head.bias")
+            out["pointer_type_head_combat.weight"] = w.clone()
+            out["pointer_type_head_combat.bias"] = b.clone()
+            out["pointer_type_head_shop.weight"] = w.clone()
+            out["pointer_type_head_shop.bias"] = b.clone()
+        if "value_head.weight" in out and "value_head_combat.weight" not in out:
+            vw = out.pop("value_head.weight")
+            vb = out.pop("value_head.bias")
+            out["value_head_combat.weight"] = vw.clone()
+            out["value_head_combat.bias"] = vb.clone()
+            out["value_head_shop.weight"] = vw.clone()
+            out["value_head_shop.bias"] = vb.clone()
+    return out
+
+
 def load_token_checkpoint(
     path: Path | str,
     device: torch.device | str = "cpu",
@@ -273,6 +303,10 @@ def load_token_checkpoint(
     play_score_prior_init: float | None = None,
     allow_v8_to_v9_warmstart: bool = False,
     target_obs_version: str | None = None,
+    use_post_readout_queries: bool | None = None,
+    num_readout_queries: int | None = None,
+    use_split_phase_heads: bool | None = None,
+    use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Load a token checkpoint for online training or frozen evaluation.
 
@@ -326,10 +360,28 @@ def load_token_checkpoint(
         kwargs["enable_subset_scorer"] = bool(enable_subset_scorer)
     if play_score_prior_init is not None and float(play_score_prior_init) > 0.0:
         kwargs["play_score_prior_init"] = float(play_score_prior_init)
+    if use_post_readout_queries is not None:
+        kwargs["use_post_readout_queries"] = bool(use_post_readout_queries)
+        cfg["use_post_readout_queries"] = bool(use_post_readout_queries)
+    if num_readout_queries is not None:
+        kwargs["num_readout_queries"] = int(num_readout_queries)
+        cfg["num_readout_queries"] = int(num_readout_queries)
+    if use_split_phase_heads is not None:
+        kwargs["use_split_phase_heads"] = bool(use_split_phase_heads)
+        cfg["use_split_phase_heads"] = bool(use_split_phase_heads)
     model = BalatroEntityTokenTransformer(**kwargs)
-    state_dict = dict(ckpt["state_dict"])
+    if use_ema:
+        if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
+            raise ValueError(f"Checkpoint does not contain ema_state_dict: {path}")
+        state_dict = dict(ckpt["ema_state_dict"])
+    else:
+        state_dict = dict(ckpt["state_dict"])
     if upgrade_v8_to_v9:
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
+    if bool(kwargs.get("use_split_phase_heads", False)):
+        state_dict = adapt_state_dict_for_v33a_warmstart(
+            state_dict, use_split_phase_heads=True
+        )
     try:
         model.load_state_dict(state_dict)
     except RuntimeError:
@@ -343,6 +395,14 @@ def load_token_checkpoint(
             and getattr(model, "play_scorer", None) is not None
             and getattr(model.play_scorer, "play_score_prior", None) is not None
         ]
+        readout_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_post_readout_queries", False)
+            and k.startswith(
+                ("readout_queries", "readout_attn.", "readout_norm.", "readout_proj.")
+            )
+        ]
         subset_missing = [
             k
             for k in missing
@@ -350,7 +410,11 @@ def load_token_checkpoint(
             and k not in prior_missing
         ]
         other_missing = [
-            k for k in missing if k not in subset_missing and k not in prior_missing
+            k
+            for k in missing
+            if k not in subset_missing
+            and k not in prior_missing
+            and k not in readout_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -363,6 +427,10 @@ def load_token_checkpoint(
             raise RuntimeError(
                 "Checkpoint is missing critic_mlp weights but privileged critic is disabled"
             )
+        if readout_missing and model.readout_proj is not None:
+            with torch.no_grad():
+                model.readout_proj.weight.zero_()
+                model.readout_proj.bias.zero_()
         if critic_missing:
             with torch.no_grad():
                 model.critic_mlp.base.weight.copy_(model.value_head.weight)
@@ -609,6 +677,7 @@ class AsyncCheckpointSaver:
         global_cycle: int | None = None,
         obs_version: str | None = None,
         model_state_dict_cpu: dict[str, Any] | None = None,
+        ema_state_dict: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if model_state_dict_cpu is not None:
             sd_cpu = {
@@ -629,6 +698,8 @@ class AsyncCheckpointSaver:
             "stats": copy.deepcopy(dict(stats)),
             "online_state": copy.deepcopy(dict(online_state)),
         }
+        if ema_state_dict is not None:
+            payload["ema_state_dict"] = _snapshot_to_cpu(ema_state_dict)
         if optimizer_state_dict is not None:
             payload["optimizer_state_dict"] = _snapshot_to_cpu(optimizer_state_dict)
         if rng_state is not None:
@@ -667,6 +738,7 @@ class AsyncCheckpointSaver:
         global_cycle: int | None = None,
         obs_version: str | None = None,
         model_state_dict_cpu: dict[str, Any] | None = None,
+        ema_state_dict: dict[str, Any] | None = None,
     ) -> None:
         payload = self._build_payload(
             model,
@@ -679,6 +751,7 @@ class AsyncCheckpointSaver:
             global_cycle=global_cycle,
             obs_version=obs_version,
             model_state_dict_cpu=model_state_dict_cpu,
+            ema_state_dict=ema_state_dict,
         )
         self.submit_payload(path, payload)
 
@@ -727,6 +800,7 @@ def save_token_checkpoint(
     cycle: int | None = None,
     global_cycle: int | None = None,
     obs_version: str | None = None,
+    ema_state_dict: dict[str, Any] | None = None,
 ) -> None:
     path = Path(path)
     payload: dict[str, Any] = {
@@ -735,6 +809,11 @@ def save_token_checkpoint(
         "stats": dict(stats),
         "online_state": dict(online_state),
     }
+    if ema_state_dict is not None:
+        payload["ema_state_dict"] = {
+            k: (v.detach().to("cpu").clone() if isinstance(v, torch.Tensor) else v)
+            for k, v in ema_state_dict.items()
+        }
     if optimizer_state_dict is not None:
         payload["optimizer_state_dict"] = optimizer_state_dict
     if rng_state is not None:

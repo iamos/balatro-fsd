@@ -108,9 +108,12 @@ class ReprHealthCollector:
         self._probe_s = 0.0
 
         pol_mod = _find_first_module(
-            model, ("pointer_type_head", "policy_head", "combat_head")
+            model,
+            ("pointer_type_head", "pointer_type_head_combat", "policy_head", "combat_head"),
         )
-        val_mod = _find_first_module(model, ("value_head", "critic_mlp"))
+        val_mod = _find_first_module(
+            model, ("value_head", "value_head_combat", "critic_mlp")
+        )
         if pol_mod is not None:
             def _pol_pre(_mod: Any, inp: Any) -> None:
                 if inp and hasattr(inp[0], "detach"):

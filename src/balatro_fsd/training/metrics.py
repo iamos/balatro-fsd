@@ -99,6 +99,8 @@ PHASE_HEAD: tuple[str, ...] = (
 )
 CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
     "value_head.",
+    "value_head_combat.",
+    "value_head_shop.",
     "p_win_head.",
     "ante_head.",
     "critic_mlp.",

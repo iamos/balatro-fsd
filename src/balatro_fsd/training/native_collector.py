@@ -653,6 +653,8 @@ def finalize_rollout_gae(
     bootstrap: np.ndarray,
     gamma: float,
     gae_lambda: float,
+    gae_lambda_combat: float | None = None,
+    gae_lambda_macro: float | None = None,
     value_std: float = 1.0,
     value_std_state: dict[str, Any] | None = None,
     value_std_min: float = 1.0e-3,
@@ -702,6 +704,11 @@ def finalize_rollout_gae(
             value_std_state, mc_returns, min_std=float(value_std_min)
         )
     rewards_norm = (buffer.rewards[:n] / float(value_std_used)).astype(np.float32)
+    split_phase_idx = (
+        buffer.phase_idx[:n].reshape(n_envs, steps_per_env)
+        if (gae_lambda_combat is not None or gae_lambda_macro is not None)
+        else None
+    )
     adv_2d, ret_2d = compute_gae_2d(
         rewards_norm.reshape(n_envs, steps_per_env),
         values.reshape(n_envs, steps_per_env),
@@ -709,6 +716,9 @@ def finalize_rollout_gae(
         next_2d.astype(np.float32, copy=False),
         gamma=gamma,
         gae_lambda=gae_lambda,
+        phase_idx=split_phase_idx,
+        gae_lambda_combat=gae_lambda_combat,
+        gae_lambda_macro=gae_lambda_macro,
     )
     advantages = adv_2d.reshape(-1)
     returns = ret_2d.reshape(-1)
@@ -747,6 +757,8 @@ def collect_rollout_native(
     value_std: float,
     gamma: float,
     gae_lambda: float,
+    gae_lambda_combat: float | None = None,
+    gae_lambda_macro: float | None = None,
     hard_seeds: list[str] | None = None,
     state: NativeTokenRolloutState | None = None,
     stop_on_win: bool = False,
@@ -1491,6 +1503,8 @@ def collect_rollout_native(
             bootstrap=bootstrap,
             gamma=gamma,
             gae_lambda=gae_lambda,
+            gae_lambda_combat=gae_lambda_combat,
+            gae_lambda_macro=gae_lambda_macro,
             value_std=float(value_std),
             value_std_state=value_std_state,
             value_std_min=float(value_std_min),
@@ -2005,6 +2019,8 @@ def collect_rollout_native_pingpong(
     value_std: float,
     gamma: float,
     gae_lambda: float,
+    gae_lambda_combat: float | None = None,
+    gae_lambda_macro: float | None = None,
     state: NativePingPongRolloutState,
     obs_version: str = "v7",
     value_std_state: dict[str, Any] | None = None,
@@ -2483,6 +2499,8 @@ def collect_rollout_native_pingpong(
             bootstrap=bootstrap,
             gamma=gamma,
             gae_lambda=gae_lambda,
+            gae_lambda_combat=gae_lambda_combat,
+            gae_lambda_macro=gae_lambda_macro,
             value_std=float(value_std),
             value_std_state=value_std_state,
             value_std_min=float(value_std_min),
