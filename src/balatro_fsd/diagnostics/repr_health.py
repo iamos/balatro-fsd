@@ -1,0 +1,376 @@
+"""Evaluation-time representation/readout health & missed-oneshot audit utilities.
+
+Designed for zero training-loop overhead: run only during segment evaluations.
+Handles missing/renamed head modules defensively so future Multi-Query Pooling
+or Combat/Shop separated heads remain compatible.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import time
+from collections import defaultdict
+from typing import Any
+
+# Pointer action IDs matching crates/balatro-core/src/pointer.rs
+_PTR_PLAY = 3
+_PTR_DISCARD = 4
+_PTR_SELL_JOKER = 13
+
+
+def svd_effective_rank(mat: Any) -> dict[str, Any]:
+    """Compute centered/uncentered SVD Effective Rank and 90%/95% energy dims."""
+    import torch
+
+    x = mat.detach().float()
+    if x.ndim != 2 or x.shape[0] == 0 or x.shape[1] == 0:
+        return {
+            "n_samples": 0,
+            "dim": int(x.shape[1]) if x.ndim == 2 else 0,
+            "eff_rank_ctr": 0.0,
+            "eff_rank_unctr": 0.0,
+            "e90": 0,
+            "e95": 0,
+        }
+    n, d = int(x.shape[0]), int(x.shape[1])
+    if n < 2:
+        return {
+            "n_samples": n,
+            "dim": d,
+            "eff_rank_ctr": 0.0,
+            "eff_rank_unctr": 1.0,
+            "e90": 1,
+            "e95": 1,
+        }
+    # Compute SVD on CPU fp32 to avoid MPS driver stalls and keep exact numerical stability.
+    x_cpu = x.cpu()
+    xc = x_cpu - x_cpu.mean(dim=0, keepdim=True)
+    s_unctr = torch.linalg.svdvals(x_cpu).clamp(min=0.0)
+    s_ctr = torch.linalg.svdvals(xc).clamp(min=0.0)
+
+    def _er(s: torch.Tensor) -> float:
+        total = s.sum()
+        if float(total.item()) <= 1e-12:
+            return 0.0
+        p = s / (total + 1e-12)
+        ent = -(p * torch.log(p + 1e-12)).sum()
+        return float(torch.exp(ent).item())
+
+    def _energy_dims(s: torch.Tensor, thresh: float) -> int:
+        e = s * s
+        total = e.sum()
+        if float(total.item()) <= 1e-12:
+            return 0
+        cum = torch.cumsum(e, dim=0) / (total + 1e-12)
+        return int((cum < thresh).sum().item()) + 1
+
+    return {
+        "n_samples": n,
+        "dim": d,
+        "eff_rank_ctr": round(_er(s_ctr), 2),
+        "eff_rank_unctr": round(_er(s_unctr), 2),
+        "e90": _energy_dims(s_ctr, 0.90),
+        "e95": _energy_dims(s_ctr, 0.95),
+    }
+
+
+def _find_first_module(model: Any, names: tuple[str, ...]) -> Any | None:
+    for name in names:
+        mod = getattr(model, name, None)
+        if mod is not None and hasattr(mod, "register_forward_pre_hook"):
+            return mod
+    return None
+
+
+class ReprHealthCollector:
+    """Single-pass activation health collector (max 512 Blind + 512 Shop/Pack states)."""
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        max_blind: int = 512,
+        max_shop: int = 512,
+    ) -> None:
+        self.max_blind = max(0, int(max_blind))
+        self.max_shop = max(0, int(max_shop))
+        self.n_blind = 0
+        self.n_shop = 0
+        self._blind_cls: list[Any] = []
+        self._shop_cls: list[Any] = []
+        self._blind_pool: list[Any] = []
+        self._shop_pool: list[Any] = []
+        self._pol_in: list[Any] = []
+        self._val_in: list[Any] = []
+        self._tmp_hook: dict[str, Any] = {}
+        self._hooks: list[Any] = []
+        self._probe_s = 0.0
+
+        pol_mod = _find_first_module(
+            model, ("pointer_type_head", "policy_head", "combat_head")
+        )
+        val_mod = _find_first_module(model, ("value_head", "critic_mlp"))
+        if pol_mod is not None:
+            def _pol_pre(_mod: Any, inp: Any) -> None:
+                if inp and hasattr(inp[0], "detach"):
+                    self._tmp_hook["policy_head_in"] = inp[0].detach().float()
+
+            self._hooks.append(pol_mod.register_forward_pre_hook(_pol_pre))
+        if val_mod is not None:
+            def _val_pre(_mod: Any, inp: Any) -> None:
+                if inp and hasattr(inp[0], "detach"):
+                    self._tmp_hook["value_head_in"] = inp[0].detach().float()
+
+            self._hooks.append(val_mod.register_forward_pre_hook(_val_pre))
+
+    def is_full(self) -> bool:
+        return self.n_blind >= self.max_blind and self.n_shop >= self.max_shop
+
+    def close(self) -> None:
+        for hk in self._hooks:
+            with contextlib.suppress(Exception):
+                hk.remove()
+        self._hooks.clear()
+        self._tmp_hook.clear()
+
+    def record_batch(
+        self,
+        out: dict[str, Any],
+        pad_mask: Any,
+        phases_np: Any,
+    ) -> None:
+        """Capture Blind (phase==1) and Shop/Pack (phase in {3,4}) activations."""
+        if self.is_full():
+            self._tmp_hook.clear()
+            return
+        t0 = time.perf_counter()
+        try:
+            import numpy as np
+            import torch
+
+            cls_feat = out.get("features")
+            if cls_feat is None:
+                return
+            cls_f = cls_feat.detach().float()
+            encoded = out.get("pointer_encoded")
+            if encoded is None:
+                encoded = out.get("encoded")
+            mean_pool = None
+            if encoded is not None and encoded.ndim == 3 and encoded.shape[1] > 1:
+                ent = encoded[:, 1:, :].detach().float()
+                valid = (
+                    (~pad_mask[:, 1:].to(device=ent.device, dtype=torch.bool))
+                    .float()
+                    .unsqueeze(-1)
+                )
+                mean_pool = (ent * valid).sum(dim=1) / valid.sum(dim=1).clamp(min=1.0)
+
+            phases = np.asarray(phases_np).reshape(-1)
+            blind_need = max(0, self.max_blind - self.n_blind)
+            shop_need = max(0, self.max_shop - self.n_shop)
+            blind_rows = (
+                np.nonzero(phases == 1)[0][:blind_need]
+                if blind_need > 0
+                else np.empty(0, dtype=np.int64)
+            )
+            shop_rows = (
+                np.nonzero((phases == 3) | (phases == 4))[0][:shop_need]
+                if shop_need > 0
+                else np.empty(0, dtype=np.int64)
+            )
+            pol_t = self._tmp_hook.get("policy_head_in")
+            val_t = self._tmp_hook.get("value_head_in")
+
+            if blind_rows.size > 0:
+                idx = torch.from_numpy(blind_rows.astype(np.int64, copy=False)).to(
+                    device=cls_f.device, dtype=torch.long
+                )
+                self._blind_cls.append(cls_f.index_select(0, idx).cpu())
+                if mean_pool is not None:
+                    self._blind_pool.append(mean_pool.index_select(0, idx).cpu())
+                if pol_t is not None:
+                    self._pol_in.append(pol_t.index_select(0, idx).cpu())
+                if val_t is not None:
+                    self._val_in.append(val_t.index_select(0, idx).cpu())
+                self.n_blind += int(blind_rows.size)
+
+            if shop_rows.size > 0:
+                idx = torch.from_numpy(shop_rows.astype(np.int64, copy=False)).to(
+                    device=cls_f.device, dtype=torch.long
+                )
+                self._shop_cls.append(cls_f.index_select(0, idx).cpu())
+                if mean_pool is not None:
+                    self._shop_pool.append(mean_pool.index_select(0, idx).cpu())
+                if pol_t is not None:
+                    self._pol_in.append(pol_t.index_select(0, idx).cpu())
+                if val_t is not None:
+                    self._val_in.append(val_t.index_select(0, idx).cpu())
+                self.n_shop += int(shop_rows.size)
+        finally:
+            self._tmp_hook.clear()
+            self._probe_s += time.perf_counter() - t0
+
+    def finalize(self) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        self.close()
+        import torch
+
+        cls_parts = self._blind_cls + self._shop_cls
+        pool_parts = self._blind_pool + self._shop_pool
+        cls_all = torch.cat(cls_parts, dim=0) if cls_parts else torch.empty((0, 0))
+        pool_all = torch.cat(pool_parts, dim=0) if pool_parts else torch.empty((0, 0))
+        cls_stats = svd_effective_rank(cls_all)
+        pool_stats = svd_effective_rank(pool_all)
+
+        cls_er = float(cls_stats["eff_rank_ctr"])
+        pool_er = float(pool_stats["eff_rank_ctr"])
+        cls_to_pool_ratio = round(cls_er / pool_er, 4) if pool_er > 1e-9 else None
+
+        blind_shop_cos: float | None = None
+        if self._blind_cls and self._shop_cls:
+            mb = torch.cat(self._blind_cls, dim=0).mean(dim=0, keepdim=True)
+            ms = torch.cat(self._shop_cls, dim=0).mean(dim=0, keepdim=True)
+            blind_shop_cos = round(
+                float(torch.nn.functional.cosine_similarity(mb, ms).item()), 4
+            )
+
+        out: dict[str, Any] = {
+            "n_blind": int(self.n_blind),
+            "n_shop_pack": int(self.n_shop),
+            "final_cls_eff_rank_ctr": cls_stats["eff_rank_ctr"],
+            "final_cls_eff_rank_unctr": cls_stats["eff_rank_unctr"],
+            "final_cls_e90": int(cls_stats["e90"]),
+            "final_cls_e95": int(cls_stats["e95"]),
+            "mean_pool_eff_rank_ctr": pool_stats["eff_rank_ctr"],
+            "mean_pool_eff_rank_unctr": pool_stats["eff_rank_unctr"],
+            "mean_pool_e90": int(pool_stats["e90"]),
+            "mean_pool_e95": int(pool_stats["e95"]),
+            "cls_to_pool_ratio": cls_to_pool_ratio,
+            "blind_shop_cos": blind_shop_cos,
+        }
+        if self._pol_in:
+            ps = svd_effective_rank(torch.cat(self._pol_in, dim=0))
+            out["policy_head_in_eff_rank_ctr"] = ps["eff_rank_ctr"]
+            out["policy_head_in_e90"] = int(ps["e90"])
+        if self._val_in:
+            vs = svd_effective_rank(torch.cat(self._val_in, dim=0))
+            out["value_head_in_eff_rank_ctr"] = vs["eff_rank_ctr"]
+            out["value_head_in_e90"] = int(vs["e90"])
+        out["probe_elapsed_s"] = round(self._probe_s + (time.perf_counter() - t0), 4)
+        return out
+
+
+class MissedOneshotTracker:
+    """Tracks one-shot clearable combat turns and decomposes misses on lost runs."""
+
+    def __init__(self) -> None:
+        # Per-seed list of (miss_kind, hl1) where miss_kind is None if cleared.
+        self._by_seed: dict[str, list[tuple[str | None, bool]]] = defaultdict(list)
+
+    def record_batch(
+        self,
+        seeds: list[str] | tuple[str, ...],
+        phases_np: Any,
+        play_feats_np: Any,
+        play_counts_np: Any,
+        actions_np: Any,
+        chosen_play_slot_by_row: dict[int, int],
+        hands_left_np: Any,
+        *,
+        play_action_id: int = _PTR_PLAY,
+        discard_action_id: int = _PTR_DISCARD,
+        sell_joker_action_id: int = _PTR_SELL_JOKER,
+    ) -> None:
+        k = len(seeds)
+        for row in range(k):
+            if int(phases_np[row]) != 1:
+                continue
+            pc = int(play_counts_np[row])
+            if pc <= 0:
+                continue
+            clears = play_feats_np[row, :pc, 2] >= 0.5
+            if not bool(clears.any()):
+                continue
+            hl1 = int(hands_left_np[row]) <= 1
+            act = int(actions_np[row])
+            miss_kind: str | None
+            if act == play_action_id:
+                si = chosen_play_slot_by_row.get(row, -1)
+                miss_kind = None if 0 <= si < pc and bool(clears[si]) else "subset"
+            elif act == discard_action_id:
+                miss_kind = "macro_discard"
+            elif act == sell_joker_action_id:
+                miss_kind = "macro_sell_joker"
+            else:
+                miss_kind = "macro_other"
+            self._by_seed[str(seeds[row])].append((miss_kind, hl1))
+
+    def finalize(self, outcomes: list[dict[str, Any]]) -> dict[str, Any]:
+        lost_seeds = {str(o["seed"]) for o in outcomes if not bool(o.get("won", False))}
+        opp_turns = 0
+        macro_discard = 0
+        macro_sell_joker = 0
+        macro_other = 0
+        subset = 0
+        hl1_fatal = 0
+        for seed in lost_seeds:
+            for miss_kind, hl1 in self._by_seed.get(seed, ()):
+                opp_turns += 1
+                if miss_kind is None:
+                    continue
+                if miss_kind == "macro_discard":
+                    macro_discard += 1
+                elif miss_kind == "macro_sell_joker":
+                    macro_sell_joker += 1
+                elif miss_kind == "macro_other":
+                    macro_other += 1
+                else:
+                    subset += 1
+                if hl1:
+                    hl1_fatal += 1
+        macro_total = macro_discard + macro_sell_joker + macro_other
+        total = macro_total + subset
+        return {
+            "missed_oneshot_opp_turns": int(opp_turns),
+            "missed_oneshot_total": int(total),
+            "missed_oneshot_macro_discard": int(macro_discard),
+            "missed_oneshot_macro_sell_joker": int(macro_sell_joker),
+            "missed_oneshot_macro_other": int(macro_other),
+            "missed_oneshot_subset": int(subset),
+            "missed_oneshot_hl1_fatal": int(hl1_fatal),
+            "macro_miss_share": round(macro_total / total, 4) if total > 0 else 0.0,
+            "hl1_fatal_rate": round(hl1_fatal / total, 4) if total > 0 else 0.0,
+        }
+
+
+def compute_eval_diagnostic_flags(
+    *,
+    games: int,
+    missed_oneshot_audit: dict[str, Any] | None = None,
+    repr_health: dict[str, Any] | None = None,
+) -> list[str]:
+    """Evaluate eval-time red flags (CLS_COLLAPSE, MACRO_MISS, HL1_FATAL)."""
+    flags: list[str] = []
+    if repr_health:
+        e90 = repr_health.get("final_cls_e90")
+        ratio = repr_health.get("cls_to_pool_ratio")
+        has_samples = int(repr_health.get("n_blind", 0) or 0) + int(
+            repr_health.get("n_shop_pack", 0) or 0
+        ) > 0
+        if has_samples and (
+            (e90 is not None and int(e90) <= 16)
+            or (ratio is not None and math.isfinite(float(ratio)) and float(ratio) < 0.60)
+        ):
+            flags.append("CLS_COLLAPSE")
+    if missed_oneshot_audit:
+        total = int(missed_oneshot_audit.get("missed_oneshot_total", 0) or 0)
+        share = float(missed_oneshot_audit.get("macro_miss_share", 0.0) or 0.0)
+        hl1 = int(missed_oneshot_audit.get("missed_oneshot_hl1_fatal", 0) or 0)
+        if total >= 20 and share >= 0.70:
+            flags.append("MACRO_MISS")
+        g = max(1, int(games))
+        hl1_thresh = max(1, round(15.0 * float(g) / 500.0))
+        if hl1 >= hl1_thresh:
+            flags.append("HL1_FATAL")
+    return flags

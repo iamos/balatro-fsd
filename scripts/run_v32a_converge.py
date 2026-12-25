@@ -543,10 +543,64 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
             if last_metrics.get("shop_entropy") is not None
             else None
         ),
+        "pack_entropy": (
+            float(last_metrics["pack_entropy"])
+            if last_metrics.get("pack_entropy") is not None
+            else None
+        ),
         "kl_anchor_checkpoint": online.get("kl_anchor_checkpoint"),
         "obs_version": payload.get("obs_version")
         or (payload.get("config") or {}).get("obs_version"),
     }
+
+
+def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, Any]:
+    """Read missed_oneshot_audit & repr_health metrics from Gold eval JSON."""
+    out: dict[str, Any] = {
+        "eval_games": None,
+        "missed_oneshot_total": None,
+        "missed_oneshot_macro_discard": None,
+        "missed_oneshot_macro_sell_joker": None,
+        "missed_oneshot_macro_other": None,
+        "missed_oneshot_subset": None,
+        "missed_oneshot_hl1_fatal": None,
+        "macro_miss_share": None,
+        "hl1_fatal_rate": None,
+        "final_cls_e90": None,
+        "cls_to_pool_ratio": None,
+        "blind_shop_cos": None,
+    }
+    if eval_gold_json is None:
+        return out
+    p = Path(eval_gold_json)
+    if not p.exists():
+        return out
+    try:
+        payload = json.loads(p.read_text(encoding="utf-8"))
+        student = (payload.get("results") or {}).get("student") or {}
+    except Exception:
+        return out
+    out["eval_games"] = student.get("games")
+    moa = student.get("missed_oneshot_audit") or {}
+    if moa:
+        for k in (
+            "missed_oneshot_total",
+            "missed_oneshot_macro_discard",
+            "missed_oneshot_macro_sell_joker",
+            "missed_oneshot_macro_other",
+            "missed_oneshot_subset",
+            "missed_oneshot_hl1_fatal",
+            "macro_miss_share",
+            "hl1_fatal_rate",
+        ):
+            if k in moa:
+                out[k] = moa[k]
+    rh = student.get("repr_health") or {}
+    if rh:
+        out["final_cls_e90"] = rh.get("final_cls_e90")
+        out["cls_to_pool_ratio"] = rh.get("cls_to_pool_ratio")
+        out["blind_shop_cos"] = rh.get("blind_shop_cos")
+    return out
 
 
 def compute_steering_flags(
@@ -556,7 +610,7 @@ def compute_steering_flags(
     warmup_segments: int = DEFAULT_WARMUP_SEGMENTS,
     white_guard_pct: float = DEFAULT_WHITE_GUARD_PCT,
 ) -> list[str]:
-    """Evaluate the 6 automated v32a steering early-warning flags."""
+    """Evaluate automated v32a/v33 steering early-warning flags."""
     flags: list[str] = []
     macro_ent = metrics.get("macro_ent")
     sub_ent = metrics.get("sub_ent")
@@ -580,6 +634,40 @@ def compute_steering_flags(
         a13_pct = metrics.get("ante_1_3_death_pct")
         if a13_pct is not None and float(a13_pct) > 55.0:
             flags.append("EARLY_DEATH_SPIKE")
+    # v33 mandatory diagnostic flags (evaluation-time readout, oneshot, entropy).
+    cls_e90 = metrics.get("final_cls_e90")
+    cls_ratio = metrics.get("cls_to_pool_ratio")
+    if (cls_e90 is not None and float(cls_e90) <= 16.0) or (
+        cls_ratio is not None and math.isfinite(float(cls_ratio)) and float(cls_ratio) < 0.60
+    ):
+        flags.append("CLS_COLLAPSE")
+    mo_total = metrics.get("missed_oneshot_total")
+    mo_share = metrics.get("macro_miss_share")
+    if (
+        mo_total is not None
+        and mo_share is not None
+        and int(mo_total) >= 20
+        and float(mo_share) >= 0.70
+    ):
+        flags.append("MACRO_MISS")
+    hl1_fatal = metrics.get("missed_oneshot_hl1_fatal")
+    if hl1_fatal is not None:
+        games = int(metrics.get("eval_games") or 500)
+        hl1_thresh = max(1, round(15.0 * float(max(1, games)) / 500.0))
+        if int(hl1_fatal) >= hl1_thresh:
+            flags.append("HL1_FATAL")
+    if sub_ent is not None and 0.50 <= float(sub_ent) < 0.80:
+        flags.append("SUB_ENT_LOW")
+    if "shop_ent" in metrics:
+        se = metrics.get("shop_ent")
+        if se is None:
+            flags.append("SHOP_ENT_NULL")
+        else:
+            try:
+                if not math.isfinite(float(se)):
+                    flags.append("SHOP_ENT_NULL")
+            except Exception:
+                flags.append("SHOP_ENT_NULL")
     return flags
 
 
@@ -610,10 +698,10 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         "",
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
-            "| mEnt  sEnt  pEnt  shM  | beta    lr      kl1   preEV  vf     valM  "
-            "| s/cyc  col_s | Flags"
+            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F clsE90 clsR  bsCos "
+            "| beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
         ),
-        "-" * 148,
+        "-" * 196,
     ]
     segs = progress.get("segments") or {}
     for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
@@ -623,6 +711,11 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         h = s.get("health") or {}
         sp = s.get("speed") or {}
         flags = ",".join(s.get("steering_flags") or []) or "OK"
+        m1s_pct = (
+            100.0 * float(h["macro_miss_share"])
+            if h.get("macro_miss_share") is not None
+            else None
+        )
         lines.append(
             f"{int(s.get('segment', 0)):>3d} |  {best_mark}   "
             f"| {_fmt_num(s.get('white_win_pct'), '5.1f')}% ({_fmt_num(s.get('white_mean_ante'), '4.2f')}) "
@@ -635,6 +728,13 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('sub_ent'), '4.2f')}  "
             f"{_fmt_num(h.get('ptr_ent'), '4.3f')} "
             f"{_fmt_num(h.get('effective_shop_ent_mult'), '4.2f')} "
+            f"{_fmt_num(h.get('shop_ent'), '7.3f')} "
+            f"{_fmt_num(h.get('pack_ent'), '7.3f')} "
+            f"| {_fmt_num(m1s_pct, '5.1f')} "
+            f"{_fmt_num(h.get('missed_oneshot_hl1_fatal'), '5.0f')} "
+            f"{_fmt_num(h.get('final_cls_e90'), '6.0f')} "
+            f"{_fmt_num(h.get('cls_to_pool_ratio'), '5.2f')} "
+            f"{_fmt_num(h.get('blind_shop_cos'), '5.3f')} "
             f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "
             f"{_fmt_num(h.get('trainer_lr'), '.2e')} "
             f"{_fmt_num(h.get('kl_t1'), '5.3f')} "
@@ -781,6 +881,7 @@ def _collect_segment_diagnostics(
     white_guard_pct: float,
 ) -> dict[str, Any]:
     deaths = extract_gold_death_metrics(seg_spec.eval_gold_out)
+    diag = extract_gold_diag_metrics(seg_spec.eval_gold_out)
     log_tail = parse_train_log_tail(seg_spec.train_log, tail_cycles=20)
     steer_m = parse_steering_jsonl_metrics(seg_spec.steering_out, tail_cycles=20)
     online = read_checkpoint_online_state(seg_spec.checkpoint_out)
@@ -789,6 +890,7 @@ def _collect_segment_diagnostics(
         "sub_ent": log_tail["sub_ent"],
         "ptr_ent": log_tail["ptr_ent"],
         "shop_ent": online.get("shop_entropy"),
+        "pack_ent": online.get("pack_entropy"),
         "effective_shop_ent_mult": online.get("effective_shop_ent_mult"),
         "kl_kickstart_steps_done": online.get("kl_kickstart_steps_done"),
         "kl_beta": log_tail["kl_beta"],
@@ -800,6 +902,7 @@ def _collect_segment_diagnostics(
         "vf_loss": log_tail["vf_loss"],
         "pre_ev": log_tail["pre_ev"],
         "val_mean": log_tail["val_mean"],
+        **diag,
     }
     speed = {
         "s_per_cycle": steer_m["s_per_cycle"],

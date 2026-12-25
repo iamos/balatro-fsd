@@ -575,6 +575,19 @@ def _run_student_pointer_native(
     pointer_card_max_selected = 0
     nan_count = 0
     inf_count = 0
+    from balatro_fsd.diagnostics.repr_health import (
+        MissedOneshotTracker,
+        ReprHealthCollector,
+        compute_eval_diagnostic_flags,
+    )
+
+    oneshot_tracker = MissedOneshotTracker()
+    want_repr_health = bool(getattr(args, "repr_health", True))
+    repr_collector = (
+        ReprHealthCollector(model, max_blind=512, max_shop=512)
+        if want_repr_health
+        else None
+    )
     parity_model = parity_model if parity_model is not None else None
     if parity_model is not None:
         if getattr(parity_model, "policy_head_mode", "") != "pointer_v1":
@@ -727,6 +740,9 @@ def _run_student_pointer_native(
             play_logits_np = out["play_subset_logits"].detach().float().cpu().numpy()
             disc_logits_np = out["disc_subset_logits"].detach().float().cpu().numpy()
             selecting = global_f[:k, :6].argmax(axis=1) == 1
+            phases_k = global_f[:k, :6].argmax(axis=1)
+            hands_left_k = np.rint(global_f[:k, 10] * 6.0).astype(np.int64)
+            chosen_play_slot_by_row: dict[int, int] = {}
             play_rows = np.nonzero(selecting & (actions_np == 3))[0]
             disc_rows = np.nonzero(selecting & (actions_np == 4))[0]
             for row in play_rows:
@@ -735,6 +751,7 @@ def _run_student_pointer_native(
                     subset_missing += 1
                     continue
                 slot = int(np.argmax(play_logits_np[row, :cnt]))
+                chosen_play_slot_by_row[int(row)] = slot
                 chosen_mask = int(play_m[row, slot])
                 card_masks[row] = chosen_mask
                 play_slot_counts[slot] += 1
@@ -776,6 +793,17 @@ def _run_student_pointer_native(
                 pointer_card_max_selected = max(
                     pointer_card_max_selected, int(counts.max())
                 )
+            oneshot_tracker.record_batch(
+                arena.active_seeds(),
+                phases_k,
+                play_f[:k],
+                play_c[:k],
+                actions_np,
+                chosen_play_slot_by_row,
+                hands_left_k,
+            )
+            if repr_collector is not None and not repr_collector.is_full():
+                repr_collector.record_batch(out, pad_t, phases_k)
         batch_ms = (time.perf_counter() - t_dec) * 1000.0
         arena.step_batch_pointer(
             actions_np.astype(np.uint8),
@@ -794,6 +822,13 @@ def _run_student_pointer_native(
             )
 
     summary = json.loads(arena.summary_json())
+    missed_oneshot_audit = oneshot_tracker.finalize(summary.get("outcomes") or [])
+    repr_health = repr_collector.finalize() if repr_collector is not None else None
+    diagnostic_flags = compute_eval_diagnostic_flags(
+        games=int(summary.get("games", args.games)),
+        missed_oneshot_audit=missed_oneshot_audit,
+        repr_health=repr_health,
+    )
     trunc = summary.get("token_truncation") or {"total": 0, "counts": {}}
     attempts = int(summary.get("card_mask_attempts", 0))
     fallbacks = int(summary.get("card_mask_fallbacks", 0))
@@ -852,6 +887,9 @@ def _run_student_pointer_native(
         "runtime_max_logit_diff": float(runtime_max_logit_diff),
         "nan_count": int(nan_count),
         "inf_count": int(inf_count),
+        "missed_oneshot_audit": missed_oneshot_audit,
+        "repr_health": repr_health,
+        "diagnostic_flags": diagnostic_flags,
         "pointer_telemetry": {
             "action_type_counts": {
                 str(i): int(v) for i, v in enumerate(pointer_type_counts) if v > 0
@@ -1054,6 +1092,15 @@ def main() -> None:
         help=(
             "Enable pure-physics legal joker/card order optimization "
             "(exhaustive for <=5 jokers and 2..=5 played cards; hill-climb >5 jokers)."
+        ),
+    )
+    parser.add_argument(
+        "--repr-health",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Collect lightweight eval-time representation/readout health probe "
+            "(max 512 Blind + 512 Shop/Pack states; default True)."
         ),
     )
     parser.add_argument("--out", type=Path, default=None)

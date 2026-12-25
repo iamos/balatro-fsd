@@ -87,3 +87,17 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
    - **Rust changes**: 256 envs × 128 steps, 20 output buffers SHA-256 exact match (`hash_mismatches=[]`, `steering_exact=True`) + `verify_solver_signoff.py` (`STATIC_GATE=PASS`, `max_abs_diff=0.0`) + `cargo test --workspace` + `otool -L` clean (no dynamic `libpython3.*`/`Python.framework`) + clippy `-D warnings`.
    - **Python/model changes**: pre/post path-equivalence unit tests (exact transforms 0-ULP; algebraic fusion `allclose <= 1e-6`; non-equivalent, bf16, or RL-math changes require separate quality A/B) + 5-cycle MPS/CUDA A/B (`NaN/Inf/Error = 0`, flat RSS, normal `pre_ev`/`staleness_kl`/`sub_ent`).
 7. **Live Training Non-Interference**: While any training process is alive, ONLY a separate git worktree + `CARGO_BUILD_JOBS=8` + CPU-only validation is allowed. Main merge, `_native.abi3.so` replacement, and GPU/MPS benchmarks MUST wait until the training segment ends. Never `git push`.
+
+## 8. RL Training Diagnostics, Telemetry & Report Standard (Mandatory)
+1. **Mandatory Per-Segment & Eval Telemetry**:
+   - **Win/Survival**: White%, Gold%, Avg Ante, Death Buckets (`D1-3`, `D4-5`, `D6-7`, `A7->W`)
+   - **Combat Decision Audit**: `missed_oneshot_total` decomposed into Macro (`Discard` / `SellJoker` / `Other`) vs `Subset`, plus `hands_left==1` fatal count (`hl1_fatal`)
+   - **Representation & Readout Health**: `final_cls` vs `mean_pool` Activation Effective Rank (centered/uncentered), `E90` dimension, `cls_to_pool_ratio`, and `cos(Blind, Shop)`
+   - **Policy & Critic Health**: `macro_ent`, `sub_ent`, `shop_ent`, `pack_ent`, `pre_ev`, `trainer_lr`, `staleness_kl`
+2. **Mandatory Red-Flag & Escalation Rules**:
+   - **`CLS_COLLAPSE`** (`final_cls_e90 <= 16` or `cls_to_pool_ratio < 0.60`): Do NOT blindly scale `d_model`; inspect/fix readout pooling or head separation first.
+   - **`MACRO_MISS`** (`missed_oneshot_total >= 20` and `macro_miss_share >= 0.70`) or **`HL1_FATAL`**: Diagnose macro head / credit assignment (Two-timescale GAE, phase separation) before blaming subset scorer.
+   - **`SUB_ENT_LOW`** (`sub_ent < 0.80`) or **`SHOP_ENT_NULL`**: Flag exploration collapse or logging regression immediately; never ignore null entropy fields.
+3. **Mandatory Report Format for All Training, Eval, and Architecture Audits**:
+   - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown, (c) Representation/Readout Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine), (d) Active Flags and root-cause verdict.
+   - Never conclude "model capacity ceiling" from Win% plateau alone without citing both Weight Rank and Activation Effective Rank / `E90`.

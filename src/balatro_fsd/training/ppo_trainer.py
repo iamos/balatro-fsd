@@ -495,6 +495,8 @@ def ppo_update(
     macro_entropies: list[float] = []
     shop_ent_weighted_sum = 0.0
     shop_ent_weighted_cnt = 0.0
+    pack_ent_weighted_sum = 0.0
+    pack_ent_weighted_cnt = 0.0
     pointer_entropies: list[float] = []
     card_target_entropies: list[float] = []
     subset_entropies: list[float] = []
@@ -749,6 +751,9 @@ def ppo_update(
                 shop_mask_mb = (batch["global"][:, 3] > 0.5).to(dtype=type_entropy.dtype)
                 shop_ent_sum_mb = (type_entropy.detach() * shop_mask_mb).sum()
                 shop_ent_cnt_mb = shop_mask_mb.sum()
+                pack_mask_mb = (batch["global"][:, 4] > 0.5).to(dtype=type_entropy.dtype)
+                pack_ent_sum_mb = (type_entropy.detach() * pack_mask_mb).sum()
+                pack_ent_cnt_mb = pack_mask_mb.sum()
                 eff_shop_mult = (
                     float(shop_ent_mult_override)
                     if shop_ent_mult_override is not None
@@ -905,6 +910,8 @@ def ppo_update(
                     "macro_entropy": type_entropy.mean().detach(),
                     "shop_ent_sum": shop_ent_sum_mb.detach(),
                     "shop_ent_cnt": shop_ent_cnt_mb.detach(),
+                    "pack_ent_sum": pack_ent_sum_mb.detach(),
+                    "pack_ent_cnt": pack_ent_cnt_mb.detach(),
                 }
                 if use_subset:
                     micro_stats["subset"] = subset_ent.detach()
@@ -958,6 +965,8 @@ def ppo_update(
                     clip_frac.float(),
                     stat_sums.get("shop_ent_sum", zero_s).float(),
                     stat_sums.get("shop_ent_cnt", zero_s).float(),
+                    stat_sums.get("pack_ent_sum", zero_s).float(),
+                    stat_sums.get("pack_ent_cnt", zero_s).float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
@@ -998,6 +1007,9 @@ def ppo_update(
                 if float(r[13]) > 0.0:
                     shop_ent_weighted_sum += float(r[12])
                     shop_ent_weighted_cnt += float(r[13])
+                if float(r[15]) > 0.0:
+                    pack_ent_weighted_sum += float(r[14])
+                    pack_ent_weighted_cnt += float(r[15])
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -1021,6 +1033,11 @@ def ppo_update(
         "shop_entropy": (
             round(shop_ent_weighted_sum / shop_ent_weighted_cnt, 6)
             if shop_ent_weighted_cnt > 0.0
+            else None
+        ),
+        "pack_entropy": (
+            round(pack_ent_weighted_sum / pack_ent_weighted_cnt, 6)
+            if pack_ent_weighted_cnt > 0.0
             else None
         ),
         "teacher_kl_t1": _mean(teacher_kls_t1),
@@ -3764,6 +3781,8 @@ def run_ppo(
                 "clip_fraction": ppo_stats["clip_fraction"],
                 "teacher_kl_t1": ppo_stats["teacher_kl_t1"],
                 "teacher_kl_temp": ppo_stats["teacher_kl_temp"],
+                "shop_entropy": ppo_stats.get("shop_entropy"),
+                "pack_entropy": ppo_stats.get("pack_entropy"),
             }
             online_state = {
                 "stage": "ppo",
