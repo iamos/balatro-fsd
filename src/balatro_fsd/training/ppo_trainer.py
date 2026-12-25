@@ -2028,6 +2028,11 @@ def run_critic(
         obs_version=requested_version,
         deck=str(getattr(args, "deck", "b_red") or "b_red"),
         back=getattr(args, "back", None),
+        fdr_mix_ratio=float(getattr(args, "fdr_mix_ratio", 0.0)),
+        fdr_min_ante=int(getattr(args, "fdr_min_ante", 2)),
+        fdr_max_ante=int(getattr(args, "fdr_max_ante", 5)),
+        fdr_ring_cap=int(getattr(args, "fdr_ring_cap", 512)),
+        fdr_max_replays=int(getattr(args, "fdr_max_replays", 4)),
     )
 
     for local_cycle in range(effective_cycles):
@@ -2987,6 +2992,11 @@ def run_ppo(
             obs_version=requested_version,
             deck=str(getattr(args, "deck", "b_red") or "b_red"),
             back=getattr(args, "back", None),
+            fdr_mix_ratio=float(getattr(args, "fdr_mix_ratio", 0.0)),
+            fdr_min_ante=int(getattr(args, "fdr_min_ante", 2)),
+            fdr_max_ante=int(getattr(args, "fdr_max_ante", 5)),
+            fdr_ring_cap=int(getattr(args, "fdr_ring_cap", 512)),
+            fdr_max_replays=int(getattr(args, "fdr_max_replays", 4)),
         )
     infer_device = torch.device("cpu")
     infer_model: Any | None = None
@@ -3257,6 +3267,11 @@ def run_ppo(
                 "obs_version": requested_version,
                 "deck": str(getattr(args, "deck", "b_red") or "b_red"),
                 "back": getattr(args, "back", None),
+                "fdr_mix_ratio": float(getattr(args, "fdr_mix_ratio", 0.0)),
+                "fdr_min_ante": int(getattr(args, "fdr_min_ante", 2)),
+                "fdr_max_ante": int(getattr(args, "fdr_max_ante", 5)),
+                "fdr_ring_cap": int(getattr(args, "fdr_ring_cap", 512)),
+                "fdr_max_replays": int(getattr(args, "fdr_max_replays", 4)),
                 "rollout_steps": int(args.rollout_steps),
                 "gamma": float(args.gamma),
                 "gae_lambda": float(args.gae_lambda),

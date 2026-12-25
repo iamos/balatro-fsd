@@ -25,7 +25,12 @@ impl NativeHybridVecEnv {
         optimize_order = false,
         obs_version = "v7".to_string(),
         deck = "b_red".to_string(),
-        back = None
+        back = None,
+        fdr_mix_ratio = 0.0,
+        fdr_min_ante = 2,
+        fdr_max_ante = 5,
+        fdr_ring_cap = 512,
+        fdr_max_replays = 4
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -45,6 +50,11 @@ impl NativeHybridVecEnv {
         obs_version: String,
         deck: String,
         back: Option<String>,
+        fdr_mix_ratio: f64,
+        fdr_min_ante: u8,
+        fdr_max_ante: u8,
+        fdr_ring_cap: usize,
+        fdr_max_replays: u32,
     ) -> PyResult<Self> {
         let token_version = TokenVersion::parse(&obs_version)
             .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
@@ -54,6 +64,15 @@ impl NativeHybridVecEnv {
             Some(ref s) if !s.trim().is_empty() => serde_json::from_str(s).map_err(value_error)?,
             _ => RewardConfig::default(),
         };
+        let fdr_config = FdrConfig {
+            mix_ratio: fdr_mix_ratio,
+            min_ante: fdr_min_ante,
+            max_ante: fdr_max_ante,
+            ring_cap: fdr_ring_cap,
+            max_replays: fdr_max_replays,
+        }
+        .validated()
+        .map_err(value_error)?;
         let threads = if n_threads == 0 {
             n_envs.clamp(1, 24)
         } else {
@@ -63,7 +82,7 @@ impl NativeHybridVecEnv {
         let mixture = stake_mixture.unwrap_or_default();
         let inner = py
             .detach(|| {
-                HybridVecEnvCore::new_with_back(
+                HybridVecEnvCore::new_with_back_fdr(
                     n_envs,
                     threads,
                     stake,
@@ -78,6 +97,7 @@ impl NativeHybridVecEnv {
                     optimize_order,
                     token_version,
                     Some(back_id),
+                    fdr_config,
                 )
             })
             .map_err(value_error)?;
@@ -121,6 +141,7 @@ impl NativeHybridVecEnv {
     ) -> PyResult<StepInfos<'py>> {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
+        let include_fdr_fields = self.inner.fdr_enabled();
         disjoint(&[span(&obs), span(&masks)])?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
@@ -128,7 +149,7 @@ impl NativeHybridVecEnv {
         let outcomes = py
             .detach(|| inner.step_batch_into(&actions, obs_slice, mask_slice))
             .map_err(value_error)?;
-        build_infos(py, outcomes, full_infos)
+        build_infos(py, outcomes, full_infos, include_fdr_fields)
     }
 
     #[pyo3(signature = (actions, card_masks, obs, masks, full_infos = false))]
@@ -144,6 +165,7 @@ impl NativeHybridVecEnv {
     ) -> PyResult<StepInfos<'py>> {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
+        let include_fdr_fields = self.inner.fdr_enabled();
         disjoint(&[span(&obs), span(&masks)])?;
         let act_usize: Vec<usize> = readable(&actions, n, "actions")?
             .iter()
@@ -158,7 +180,7 @@ impl NativeHybridVecEnv {
                 inner.step_batch_with_cards_into(&act_usize, &card_vec, obs_slice, mask_slice)
             })
             .map_err(value_error)?;
-        build_infos(py, outcomes, full_infos)
+        build_infos(py, outcomes, full_infos, include_fdr_fields)
     }
 
     pub(super) fn write_solver_card_masks_into(
@@ -253,6 +275,7 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
         disjoint(&[
@@ -304,7 +327,14 @@ impl NativeHybridVecEnv {
             )
         })
         .map_err(value_error)?;
-        build_infos_zero_copy(py, inner.outcomes(), rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            inner.outcomes(),
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     #[pyo3(signature = (
@@ -349,6 +379,7 @@ impl NativeHybridVecEnv {
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let n = self.inner.len();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         let c = POINTER_NUM_CARD_ENTITIES;
         let feat_row = SUBSET_MAX * SUBSET_FEAT_DIM;
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
@@ -441,7 +472,14 @@ impl NativeHybridVecEnv {
             )
         })
         .map_err(value_error)?;
-        build_infos_zero_copy(py, inner.outcomes(), rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            inner.outcomes(),
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -548,6 +586,10 @@ impl NativeHybridVecEnv {
         self.inner.card_mask_attempts()
     }
 
+    pub(super) fn fdr_stats_json(&self) -> String {
+        self.inner.fdr_stats_json()
+    }
+
     #[pyo3(signature = (actions, obs, masks, rewards, dones, full_infos = false))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn step_batch_zero_copy<'py>(
@@ -562,6 +604,7 @@ impl NativeHybridVecEnv {
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
+        let include_fdr_fields = self.inner.fdr_enabled();
         disjoint(&[span(&obs), span(&masks), span(&rewards), span(&dones)])?;
         let act_usize: Vec<usize> = readable(&actions, n, "actions")?
             .iter()
@@ -575,7 +618,14 @@ impl NativeHybridVecEnv {
         let outcomes = py
             .detach(|| inner.step_batch_into(&act_usize, obs_slice, mask_slice))
             .map_err(value_error)?;
-        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            &outcomes,
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -640,6 +690,7 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
             span(&obs),
@@ -671,7 +722,7 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos(py, outcomes, full_infos)
+        build_infos(py, outcomes, full_infos, include_fdr_fields)
     }
 
     #[pyo3(signature = (
@@ -697,6 +748,7 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
             span(&obs),
@@ -736,7 +788,14 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            &outcomes,
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     #[pyo3(signature = (
@@ -763,6 +822,7 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
             span(&obs),
@@ -804,7 +864,14 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            &outcomes,
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     #[pyo3(signature = (
@@ -832,6 +899,7 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
         disjoint(&[
@@ -879,7 +947,14 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            &outcomes,
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     #[pyo3(signature = (
@@ -961,6 +1036,7 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
+        let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
         disjoint(&[
@@ -1006,7 +1082,14 @@ impl NativeHybridVecEnv {
                 )
             })
             .map_err(value_error)?;
-        build_infos_zero_copy(py, &outcomes, rewards_slice, dones_slice, full_infos)
+        build_infos_zero_copy(
+            py,
+            &outcomes,
+            rewards_slice,
+            dones_slice,
+            full_infos,
+            include_fdr_fields,
+        )
     }
 
     pub(super) fn token_truncation_totals(&self) -> [u64; TOKEN_GROUPS] {
@@ -1060,6 +1143,7 @@ impl NativeHybridVecEnv {
         Vec<bool>,
         Vec<Bound<'py, PyDict>>,
     )> {
+        let include_fdr_fields = self.inner.fdr_enabled();
         let inner = &mut self.inner;
         let (obs_vec, mask_vec, outcomes) = py
             .detach(|| inner.step_batch_vecs(&actions))
@@ -1069,7 +1153,7 @@ impl NativeHybridVecEnv {
             buf.copy_from_slice(&mask_vec);
             Ok(())
         })?;
-        let (rewards, dones, infos) = build_infos(py, outcomes, true)?;
+        let (rewards, dones, infos) = build_infos(py, outcomes, true, include_fdr_fields)?;
         Ok((obs_arr, mask_arr, rewards, dones, infos))
     }
 }

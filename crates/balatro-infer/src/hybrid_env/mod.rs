@@ -61,6 +61,7 @@ use crate::{
     extract_discard_candidates, smart_discard_indices, total_planet_levels_gained,
 };
 
+mod fdr;
 mod reward;
 mod single;
 mod steering;
@@ -69,7 +70,8 @@ mod tests;
 mod vec_pool;
 
 #[allow(unused_imports)]
-use self::{reward::*, single::*, steering::*, vec_pool::*};
+use self::{fdr::*, reward::*, single::*, steering::*, vec_pool::*};
+pub use fdr::*;
 pub use reward::*;
 pub use single::*;
 pub use steering::*;

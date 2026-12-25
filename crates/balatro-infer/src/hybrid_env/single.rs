@@ -223,6 +223,10 @@ pub struct StepOutcome {
     pub episode_seed: Option<String>,
     /// Exact stake of the episode that just ended (training infra telemetry only).
     pub episode_stake: u8,
+    /// True when the current episode was started from an FDR snapshot restore.
+    pub is_fdr_restart: bool,
+    /// Ante of the restored FDR snapshot (0 when not an FDR restart).
+    pub fdr_source_ante: u8,
 }
 
 /// Single-instance stateful Rust environment mirroring Python `BalatroHybridEnv` + `balatro-infer --env-stdio`.
@@ -274,6 +278,11 @@ pub struct HybridEnvCore {
     pub(super) reset_queue: Arc<Mutex<VecDeque<(String, u8)>>>,
     pub(super) current_run_seed: String,
     pub(super) num_macro_actions: usize,
+    /// Rust-internal Failure-Driven Restart runtime (`None` = OFF, zero-allocation hot path).
+    pub(super) fdr: Option<FdrRuntime>,
+    pub(super) fdr_config: FdrConfig,
+    pub(super) episode_fdr_restart: bool,
+    pub(super) episode_fdr_source_ante: u8,
 
     pub(super) game: Option<Game>,
     pub(super) episode_counter: usize,
@@ -370,12 +379,81 @@ impl HybridEnvCore {
         token_version: TokenVersion,
         back: Option<CenterId>,
     ) -> Result<Self, String> {
+        Self::new_with_back_fdr(
+            stake,
+            stake_mixture,
+            seed_prefix,
+            max_steps,
+            reward_mode,
+            reward_config,
+            hard_seeds,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            back,
+            FdrConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_back_fdr(
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+        fdr_config: FdrConfig,
+    ) -> Result<Self, String> {
+        Self::new_with_back_fdr_shared(
+            stake,
+            stake_mixture,
+            seed_prefix,
+            max_steps,
+            reward_mode,
+            reward_config,
+            hard_seeds,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            back,
+            fdr_config,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_back_fdr_shared(
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+        fdr_config: FdrConfig,
+        fdr_ring: Option<Arc<Mutex<FdrSnapshotRing>>>,
+    ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
         let stake_mixture: Vec<(u8, f64)> = stake_mixture
             .into_iter()
             .filter(|&(_, weight)| weight.is_finite() && weight > 0.0)
             .map(|(stake, weight)| (stake.clamp(1, 8), weight))
             .collect();
+        let fdr = FdrRuntime::new(fdr_config, &seed_prefix, fdr_ring);
         let mut dummy_game = Game::new_run(&RunSpec {
             back,
             stake,
@@ -428,6 +506,10 @@ impl HybridEnvCore {
             reset_queue: Arc::new(Mutex::new(VecDeque::new())),
             current_run_seed: String::new(),
             num_macro_actions,
+            fdr,
+            fdr_config,
+            episode_fdr_restart: false,
+            episode_fdr_source_ante: 0,
             game: Some(dummy_game),
             episode_counter: 0,
             steps: 0,
@@ -548,6 +630,7 @@ impl HybridEnvCore {
         } else {
             None
         };
+        let from_queue = queued.is_some();
         let (run_seed, stake) = match queued {
             Some((queued_seed, queued_stake)) => (queued_seed, queued_stake),
             None => {
@@ -565,24 +648,74 @@ impl HybridEnvCore {
         self.rerolls_this_shop = 0;
         self.sells_this_shop = 0;
         self.last_sold_joker_score = None;
+        self.episode_fdr_restart = false;
+        self.episode_fdr_source_ante = 0;
+        if let Some(fdr) = self.fdr.as_mut() {
+            fdr.clear_pending();
+        }
         self.reset_run_telemetry();
 
-        let mut g = Game::new_run(&RunSpec {
-            back: self.back,
-            stake,
-            seed: run_seed,
-            challenge: None,
-        })?;
+        let mut old_game = self.game.take();
+        let restored = if seed.is_none() && !from_queue {
+            match self.fdr.as_mut() {
+                Some(fdr) => {
+                    try_restore_fdr_snapshot(fdr, &run_seed, &mut old_game, self.back, stake)?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        let restored_fdr = restored.is_some();
+        let mut g = match restored {
+            Some((game, meta)) => {
+                self.episode_fdr_restart = true;
+                self.episode_fdr_source_ante = meta.source_ante;
+                self.current_stake = (game.gs.stake.round() as u8).clamp(1, 8);
+                game
+            }
+            None => match Game::new_run(&RunSpec {
+                back: self.back,
+                stake,
+                seed: run_seed,
+                challenge: None,
+            }) {
+                Ok(game) => {
+                    drop(old_game.take());
+                    game
+                }
+                Err(err) => {
+                    self.game = old_game;
+                    return Err(err);
+                }
+            },
+        };
         let mut play_candidates = CombatCandidates::default();
         let mut play_subsets = PlaySubsets::default();
-        let mut combat = advance_env_auto_steps_with_subsets_and_candidates_opt(
-            &mut g,
-            &mut self.swaps_this_hand,
-            &mut self.solver_scratch,
-            &mut play_subsets,
-            &mut play_candidates,
-            self.optimize_order,
-        );
+        let mut combat = if restored_fdr {
+            if g.gs.phase == Phase::SelectingHand {
+                let (sol, cands) = solve_combat_with_subsets_and_candidates_opt(
+                    &g,
+                    false,
+                    self.optimize_order,
+                    &mut self.solver_scratch,
+                    &mut play_subsets,
+                );
+                play_candidates = cands;
+                sol
+            } else {
+                None
+            }
+        } else {
+            advance_env_auto_steps_with_subsets_and_candidates_opt(
+                &mut g,
+                &mut self.swaps_this_hand,
+                &mut self.solver_scratch,
+                &mut play_subsets,
+                &mut play_candidates,
+                self.optimize_order,
+            )
+        };
         repair_deadlocked_pack(&mut g);
 
         let snap = extract_snapshot(&g);
@@ -640,6 +773,55 @@ impl HybridEnvCore {
         self.play_subsets = play_subsets;
         self.game = Some(g);
         Ok(())
+    }
+
+    #[inline]
+    pub fn fdr_enabled(&self) -> bool {
+        self.fdr_config.enabled()
+    }
+
+    pub fn fdr_stats_json(&self) -> String {
+        match self.fdr.as_ref() {
+            Some(fdr) => fdr.stats_json().to_string(),
+            None => fdr_disabled_stats_json(self.fdr_config).to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fdr_ring_len(&self) -> usize {
+        self.fdr
+            .as_ref()
+            .map_or(0, |fdr| fdr.ring.lock().unwrap().len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fdr_pending_ante(&self) -> Option<u8> {
+        self.fdr.as_ref().and_then(|fdr| fdr.pending_source_ante())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fdr_after_step(
+        &mut self,
+        prev_phase: PhaseKind,
+        next_phase: PhaseKind,
+        ante: u32,
+        hands_played: f64,
+        done: bool,
+        truncated: bool,
+        won: bool,
+    ) {
+        let Some(fdr) = self.fdr.as_mut() else {
+            return;
+        };
+        if done || truncated {
+            fdr.finalize_episode(done, truncated, won);
+            return;
+        }
+        if should_capture_fdr_snapshot(prev_phase, next_phase, ante, hands_played, &fdr.config)
+            && let Some(game) = self.game.as_ref()
+        {
+            fdr.snapshot_game(game, ante);
+        }
     }
 
     pub(super) fn resolve_direct_action(&mut self, macro_id: usize, phase: Phase) -> Action {
@@ -1078,6 +1260,7 @@ impl HybridEnvCore {
         let new_blinds = self.blinds_beaten;
         let new_ante = (g.gs.round_resets.ante.max(1.0)) as u32;
         let new_planet_levels = total_planet_levels_gained(g);
+        let fdr_hands_played = g.gs.current_round.hands_played;
         let won = g.gs.won;
         let won_transition = won && !self.prev_won;
         let done = g.gs.phase == Phase::GameOver || (self.stop_on_win && won_transition);
@@ -1407,6 +1590,20 @@ impl HybridEnvCore {
         self.play_candidates = next_candidates;
         self.play_subsets = next_subsets;
 
+        if self.fdr.is_some() {
+            self.fdr_after_step(
+                prev_phase,
+                next_phase,
+                new_ante,
+                fdr_hands_played,
+                done,
+                truncated,
+                won,
+            );
+        }
+        let outcome_is_fdr_restart = self.episode_fdr_restart;
+        let outcome_fdr_source_ante = self.episode_fdr_source_ante;
+
         let ended_episode_seed = if done || truncated {
             Some(self.current_run_seed.clone())
         } else {
@@ -1444,6 +1641,8 @@ impl HybridEnvCore {
             card_mask_fallback,
             episode_seed: ended_episode_seed,
             episode_stake: ended_episode_stake,
+            is_fdr_restart: outcome_is_fdr_restart,
+            fdr_source_ante: outcome_fdr_source_ante,
         })
     }
 
