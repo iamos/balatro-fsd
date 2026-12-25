@@ -29,6 +29,7 @@ from balatro_fsd.training.native_collector import (
     _stake_cycle_telemetry,
     _teacher_step,
 )
+from balatro_fsd.training.token_encoder import PHYSICS_SUMMARY_DIM
 from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
 from balatro_fsd.training.ppo_trainer import (
     _checkpoint_stats_scale_bits,
@@ -173,6 +174,23 @@ def main() -> None:
         help=(
             "Enable pure-physics execution-time joker/card order optimization in "
             "NativeHybridVecEnv (default off preserves legacy behavior)."
+        ),
+    )
+    parser.add_argument(
+        "--use-physics-skip",
+        action="store_true",
+        help=(
+            "Enable v34 Rust physics_summary direct skip connection into split Macro/Value "
+            "heads (default off preserves v32/v33 0-ULP compatibility)."
+        ),
+    )
+    parser.add_argument(
+        "--physics-skip-dim",
+        type=int,
+        default=PHYSICS_SUMMARY_DIM,
+        help=(
+            f"Width of physics_summary concat (default {PHYSICS_SUMMARY_DIM}; "
+            "must match Rust PHYSICS_SUMMARY_DIM)."
         ),
     )
     parser.add_argument(

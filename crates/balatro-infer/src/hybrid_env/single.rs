@@ -331,6 +331,8 @@ pub struct HybridEnvCore {
     pub(super) prev_disc_count: usize,
     pub(super) boss_impact_cache_key: Option<u64>,
     pub(super) boss_impact_cache_val: balatro_core::encoder::BossImpactHint,
+    pub(super) boss_impact_detail_cache_val: BossImpactDetail,
+    pub physics_summary: PhysicsSummary,
 }
 
 impl HybridEnvCore {
@@ -554,6 +556,8 @@ impl HybridEnvCore {
             prev_disc_count: crate::hybrid_env::SUBSET_MAX,
             boss_impact_cache_key: None,
             boss_impact_cache_val: balatro_core::encoder::BossImpactHint::default(),
+            boss_impact_detail_cache_val: BossImpactDetail::default(),
+            physics_summary: PhysicsSummary::default(),
         };
         env.reset(None)?;
         // Keep `episode_counter == 0` until the caller's first explicit `reset` / `reset_all`.
@@ -736,13 +740,15 @@ impl HybridEnvCore {
             (self.obs, self.action_mask)
         };
         let boss_key = boss_impact_cache_key(&snap);
-        let boss_impact = estimate_boss_impact(&snap);
+        let (boss_impact, boss_detail) = estimate_boss_impact_detail(&snap);
         self.boss_impact_cache_key = Some(boss_key);
         self.boss_impact_cache_val = boss_impact;
-        let physics_hint = if self.token_version.uses_v8_layout() {
-            Some(compute_physics_hint_cached(&g, &mut self.physics_cache))
+        self.boss_impact_detail_cache_val = boss_detail;
+        let (physics_hint, probe_detail) = if self.token_version.uses_v8_layout() {
+            let (h, d) = compute_physics_hint_cached_with_detail(&g, &mut self.physics_cache);
+            (Some(h), d)
         } else {
-            None
+            (None, ProbePhysicsDetail::default())
         };
         let token = encode_entity_tokens_for(
             self.token_version,
@@ -750,6 +756,13 @@ impl HybridEnvCore {
             hint.as_ref(),
             Some(&boss_impact),
             physics_hint.as_ref(),
+        );
+        let physics_summary = build_physics_summary(
+            &snap,
+            combat.as_ref(),
+            &play_subsets,
+            &boss_detail,
+            &probe_detail,
         );
         let privileged = privileged_vec(&g);
 
@@ -764,6 +777,7 @@ impl HybridEnvCore {
         self.obs = obs;
         self.action_mask = amask;
         self.token = token;
+        self.physics_summary = physics_summary;
         self.privileged = privileged;
         self.snapshot = snap;
         self.mask = mask;
@@ -1230,18 +1244,23 @@ impl HybridEnvCore {
             None
         };
         let boss_key = boss_impact_cache_key(next_snap);
-        let next_boss_impact = if self.boss_impact_cache_key == Some(boss_key) {
-            self.boss_impact_cache_val
+        let (next_boss_impact, next_boss_detail) = if self.boss_impact_cache_key == Some(boss_key) {
+            (
+                self.boss_impact_cache_val,
+                self.boss_impact_detail_cache_val,
+            )
         } else {
-            let val = estimate_boss_impact(next_snap);
+            let (val, detail) = estimate_boss_impact_detail(next_snap);
             self.boss_impact_cache_key = Some(boss_key);
             self.boss_impact_cache_val = val;
-            val
+            self.boss_impact_detail_cache_val = detail;
+            (val, detail)
         };
-        let next_physics_hint = if self.token_version.uses_v8_layout() {
-            Some(compute_physics_hint_cached(g, &mut self.physics_cache))
+        let (next_physics_hint, next_probe_detail) = if self.token_version.uses_v8_layout() {
+            let (h, d) = compute_physics_hint_cached_with_detail(g, &mut self.physics_cache);
+            (Some(h), d)
         } else {
-            None
+            (None, ProbePhysicsDetail::default())
         };
         let next_token = encode_entity_tokens_for(
             self.token_version,
@@ -1249,6 +1268,13 @@ impl HybridEnvCore {
             next_hint.as_ref(),
             Some(&next_boss_impact),
             next_physics_hint.as_ref(),
+        );
+        let next_physics_summary = build_physics_summary(
+            next_snap,
+            next_combat.as_ref(),
+            &next_subsets,
+            &next_boss_detail,
+            &next_probe_detail,
         );
         let next_privileged = if compute_privileged {
             Some(privileged_vec(g))
@@ -1583,6 +1609,7 @@ impl HybridEnvCore {
             self.action_mask = next_amask;
         }
         self.token = next_token;
+        self.physics_summary = next_physics_summary;
         if let Some(priv_vec) = next_privileged {
             self.privileged = priv_vec;
         }
@@ -1743,6 +1770,125 @@ impl HybridEnvCore {
     pub fn write_priv_into(&self, priv_dst: &mut [f32]) {
         priv_dst.copy_from_slice(&self.privileged);
     }
+
+    #[inline]
+    pub fn write_physics_summary_into(&self, summary_dst: &mut [f32]) {
+        summary_dst.copy_from_slice(self.physics_summary.as_slice());
+    }
+}
+
+/// Assemble the fixed-width pure-physics summary from already-computed public-state/solver data.
+pub fn build_physics_summary(
+    snapshot: &StateSnapshot,
+    combat: Option<&CombatSolution>,
+    play_subsets: &PlaySubsets,
+    boss_detail: &BossImpactDetail,
+    probe_detail: &ProbePhysicsDetail,
+) -> PhysicsSummary {
+    use ps_idx::*;
+    let mut summary = PhysicsSummary::default();
+    if let Some(sol) = combat {
+        let ps = &play_subsets.summary;
+        let total = ps.total_subsets.max(play_subsets.items.len() as u32);
+        let clearing = ps.clearing_subsets;
+        let any_clears = clearing > 0;
+        let best_score = if sol.expected_score.is_finite() {
+            sol.expected_score.max(0.0)
+        } else {
+            0.0
+        };
+        let best_chips = if sol.best_chips.is_finite() {
+            sol.best_chips.max(0.0)
+        } else {
+            0.0
+        };
+        let best_mult = if sol.best_mult.is_finite() {
+            sol.best_mult.max(0.0)
+        } else {
+            0.0
+        };
+        let blind_chips = snapshot.blind_chips.max(0.0);
+        let chips_remaining = (blind_chips - snapshot.chips).max(0.0);
+        let hl1 = snapshot.hands_left == 1;
+        summary.set_bool(ANY_SUBSET_CLEARS, any_clears);
+        summary.set(
+            NUM_CLEARING_SUBSETS,
+            (clearing as f64 / SUBSET_MAX as f64).clamp(0.0, 1.0),
+        );
+        summary.set(CLEAR_FRACTION, clearing as f64 / (total.max(1) as f64));
+        summary.set(
+            MAX_SUBSET_SCORE_RATIO,
+            (best_score / chips_remaining.max(1.0)).min(4.0),
+        );
+        summary.set(BEST_SCORE_LOG1P_20, log1p_scaled(best_score, 20.0));
+        summary.set(BEST_CHIPS_LOG1P_16, log1p_scaled(best_chips, 16.0));
+        summary.set(BEST_MULT_LOG1P_16, log1p_scaled(best_mult, 16.0));
+        let ht_id =
+            poker_hand_id(&sol.hand_type).unwrap_or_else(|| usize::from(ps.best_ht_id).min(11));
+        summary.set(BEST_HAND_TYPE_11, ht_id as f64 / 11.0);
+        let best_len = if sol.play_indices.is_empty() {
+            usize::from(ps.best_len)
+        } else {
+            sol.play_indices.len().min(5)
+        };
+        summary.set(BEST_LEN_5, best_len as f64 / 5.0);
+        summary.set(BEST_SCORING_COUNT_5, f64::from(ps.best_scoring_count) / 5.0);
+        summary.set_bool(HANDS_LEFT_1, hl1);
+        summary.set_bool(DISCARDS_LEFT_0, snapshot.discards_left == 0);
+        summary.set(HANDS_LEFT_6, snapshot.hands_left as f64 / 6.0);
+        summary.set(DISCARDS_LEFT_6, snapshot.discards_left as f64 / 6.0);
+        summary.set_bool(CLEARS_AND_HL1, any_clears && hl1);
+        summary.set(
+            CHIPS_REMAINING_LOG1P_20,
+            log1p_scaled(chips_remaining, 20.0),
+        );
+        summary.set_bool(
+            CLEARS_WITH_CHIPS,
+            sol.clears_blind || (blind_chips > 0.0 && snapshot.chips + best_score >= blind_chips),
+        );
+    }
+    summary.set(
+        BOSS_UNRESTRICTED_LOG1P_20,
+        log1p_scaled(boss_detail.unrestricted_score, 20.0),
+    );
+    summary.set(
+        BOSS_UNDER_BOSS_LOG1P_20,
+        log1p_scaled(boss_detail.under_boss_score, 20.0),
+    );
+    summary.set(
+        BOSS_CHIPS_TARGET_LOG1P_20,
+        log1p_scaled(boss_detail.chips_target, 20.0),
+    );
+    summary.set(
+        BOSS_AVAILABLE_HANDS_6,
+        boss_detail.available_hands.max(0.0) / 6.0,
+    );
+    summary.set(
+        BOSS_ROUNDS_UNTIL_3,
+        boss_detail.rounds_until_boss.max(0.0) / 3.0,
+    );
+    summary.set(
+        JOKER_AGG_CHIPS_LOG1P_16,
+        log1p_scaled(boss_detail.joker_chips, 16.0),
+    );
+    summary.set(
+        JOKER_AGG_MULT_LOG1P_16,
+        log1p_scaled(boss_detail.joker_mult, 16.0),
+    );
+    summary.set(
+        JOKER_AGG_XMULT_LOG1P_8,
+        log1p_scaled(boss_detail.joker_x_mult, 8.0),
+    );
+    summary.set(JOKER_AGG_COUNT_10, boss_detail.joker_count.max(0.0) / 10.0);
+    summary.set(PROBE_BASE_SCORE_LOG1P_20, probe_detail.base_score_mean);
+    summary.set(PROBE_BASE_CHIPS_LOG1P_16, probe_detail.base_chips_mean);
+    summary.set(PROBE_BASE_MULT_LOG1P_16, probe_detail.base_mult_mean);
+    summary.set(SHOP_DELTA_SCORE_MIN, probe_detail.shop_delta_score_min);
+    summary.set(SHOP_DELTA_SCORE_MAX, probe_detail.shop_delta_score_max);
+    summary.set(SHOP_DELTA_SCORE_MEAN, probe_detail.shop_delta_score_mean);
+    summary.set_bool(SHOP_SELL_REQUIRED, probe_detail.shop_sell_required);
+    fill_snapshot_physics(&mut summary, snapshot);
+    summary
 }
 
 /// Exact public-state cache key for `estimate_boss_impact`.

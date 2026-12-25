@@ -247,6 +247,8 @@ class RolloutRingStorage:
         pointer_mode: bool,
         obs_version: str,
         weight_layout: dict[str, Any],
+        use_physics_skip: bool = False,
+        physics_skip_dim: int = 64,
         prefix: str = "bfsd",
         pid: int | None = None,
     ) -> None:
@@ -258,6 +260,8 @@ class RolloutRingStorage:
             enable_subset_scorer=enable_subset_scorer,
             pointer_mode=pointer_mode,
             obs_version=obs_version,
+            use_physics_skip=use_physics_skip,
+            physics_skip_dim=physics_skip_dim,
         )
         self.weight_layout = dict(weight_layout)
         self.slot_bytes = int(self.slot_layout["total_bytes"])
@@ -563,6 +567,10 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             kwargs["use_split_phase_heads"] = bool(flags["use_split_phase_heads"])
         if "readout_fuse_mode" in flags:
             kwargs["readout_fuse_mode"] = str(flags["readout_fuse_mode"])
+        if "use_physics_skip" in flags:
+            kwargs["use_physics_skip"] = bool(flags["use_physics_skip"])
+        if "physics_skip_dim" in flags:
+            kwargs["physics_skip_dim"] = int(flags["physics_skip_dim"])
         model = mod.BalatroEntityTokenTransformer(**kwargs)
         if hasattr(model, "use_bf16_autocast"):
             model.use_bf16_autocast = producer_bf16
@@ -612,16 +620,26 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
         forward_fn = None
         if use_compile:
             try:
-                def _infer_fwd(g, groups, cats, pad, privileged=None, entity_mask=None, compute_pointer_entity=False):
-                    return model(
-                        g,
-                        groups,
-                        cats,
-                        pad,
-                        privileged=privileged,
-                        entity_mask=entity_mask,
-                        compute_pointer_entity=compute_pointer_entity,
-                    )
+                def _infer_fwd(
+                    g,
+                    groups,
+                    cats,
+                    pad,
+                    privileged=None,
+                    entity_mask=None,
+                    compute_pointer_entity=False,
+                    physics_summary=None,
+                    compute_aux_heads=True,
+                ):
+                    fwd_kwargs = {
+                        "privileged": privileged,
+                        "entity_mask": entity_mask,
+                        "compute_pointer_entity": compute_pointer_entity,
+                        "compute_aux_heads": compute_aux_heads,
+                    }
+                    if physics_summary is not None:
+                        fwd_kwargs["physics_summary"] = physics_summary
+                    return model(g, groups, cats, pad, **fwd_kwargs)
 
                 forward_fn = torch.compile(_infer_fwd, dynamic=False)
                 print("[async-ring] producer torch.compile enabled", flush=True)
@@ -654,6 +672,8 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 fdr_max_ante=int(config.get("fdr_max_ante", 5)),
                 fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
                 fdr_max_replays=int(config.get("fdr_max_replays", 4)),
+                use_physics_skip=bool(config.get("use_physics_skip", False)),
+                physics_skip_dim=int(config.get("physics_skip_dim", 64)),
             )
             print(
                 f"[async-ring] producer ping-pong enabled (half={env_state.half} x 2)",
@@ -683,6 +703,8 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 fdr_max_ante=int(config.get("fdr_max_ante", 5)),
                 fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
                 fdr_max_replays=int(config.get("fdr_max_replays", 4)),
+                use_physics_skip=bool(config.get("use_physics_skip", False)),
+                physics_skip_dim=int(config.get("physics_skip_dim", 64)),
             )
         conn.send(("ready", int(os.getpid())))
         current_generation = initial_generation

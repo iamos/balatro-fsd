@@ -44,6 +44,7 @@ from balatro_fsd.training.token_encoder import (
     OBS_VERSION,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
@@ -537,8 +538,19 @@ class NativeTokenRolloutState:
         fdr_max_ante: int = 5,
         fdr_ring_cap: int = 512,
         fdr_max_replays: int = 4,
+        use_physics_skip: bool = False,
+        physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     ) -> None:
         self.obs_version = normalize_obs_version(obs_version)
+        self.use_physics_skip = bool(use_physics_skip)
+        self.physics_skip_dim = (
+            int(physics_skip_dim) if self.use_physics_skip else 0
+        )
+        if self.use_physics_skip and self.physics_skip_dim != PHYSICS_SUMMARY_DIM:
+            raise ValueError(
+                f"NativeHybridVecEnv physics_summary requires physics_skip_dim=="
+                f"{PHYSICS_SUMMARY_DIM}, got {self.physics_skip_dim}"
+            )
         self.deck = str(deck or "b_red")
         self.back = None if back is None else str(back)
         self.fdr_mix_ratio = float(fdr_mix_ratio)
@@ -574,6 +586,10 @@ class NativeTokenRolloutState:
         self.pad_buf = np.empty((self.n_envs, TOKEN_SEQ_LEN), dtype=np.uint8)
         # Training-only asymmetric critic buffer (never fed to the actor).
         self.priv_buf = np.empty((self.n_envs, PRIV_DIM), dtype=np.float32)
+        if self.use_physics_skip:
+            self.physics_summary_buf = np.zeros(
+                (self.n_envs, self.physics_skip_dim), dtype=np.float32
+            )
         if self.enable_subset_scorer:
             self.play_masks = np.empty((self.n_envs, SUBSET_MAX), dtype=np.uint16)
             self.play_feats = np.empty(
@@ -637,6 +653,9 @@ class NativeTokenRolloutState:
             for env_idx, (seed_i, stake_i) in enumerate(initial_tasks):
                 self.env.push_reset_seed(env_idx, str(seed_i), int(stake_i))
         if hasattr(self.env, "reset_all_priv_into"):
+            reset_kwargs: dict[str, Any] = {}
+            if self.use_physics_skip:
+                reset_kwargs["physics_summary"] = self.physics_summary_buf
             self.env.reset_all_priv_into(
                 self.obs,
                 self.masks,
@@ -645,6 +664,7 @@ class NativeTokenRolloutState:
                 self.cat_buf.reshape(self.n_envs, -1),
                 self.pad_buf,
                 self.priv_buf,
+                **reset_kwargs,
             )
         else:
             self.env.reset_all_tokens_into(
@@ -798,6 +818,8 @@ def collect_rollout_native(
     fdr_max_ante: int = 5,
     fdr_ring_cap: int = 512,
     fdr_max_replays: int = 4,
+    use_physics_skip: bool | None = None,
+    physics_skip_dim: int | None = None,
 ) -> tuple[TokenRolloutBuffer, np.ndarray, np.ndarray, dict[str, Any]]:
     """Parallel token rollout collector backed by `NativeHybridVecEnv` zero-copy buffers.
 
@@ -807,6 +829,20 @@ def collect_rollout_native(
     Pass a persistent ``state`` from the trainer loop so unfinished episodes continue
     across rollout cycles; without it a fresh env is created and reset (one-shot use).
     """
+    model_use_skip = bool(getattr(model, "use_physics_skip", False))
+    if use_physics_skip is not None and bool(use_physics_skip) != model_use_skip:
+        raise ValueError(
+            "use_physics_skip does not match model.use_physics_skip"
+        )
+    model_skip_dim = (
+        int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
+        if model_use_skip
+        else 0
+    )
+    if physics_skip_dim is not None and model_use_skip and int(physics_skip_dim) != model_skip_dim:
+        raise ValueError(
+            f"physics_skip_dim mismatch: requested {physics_skip_dim}, model {model_skip_dim}"
+        )
     if state is None:
         state = NativeTokenRolloutState(
             n_envs=n_envs,
@@ -831,11 +867,21 @@ def collect_rollout_native(
             fdr_max_ante=fdr_max_ante,
             fdr_ring_cap=fdr_ring_cap,
             fdr_max_replays=fdr_max_replays,
+            use_physics_skip=model_use_skip,
+            physics_skip_dim=model_skip_dim or PHYSICS_SUMMARY_DIM,
         )
     elif normalize_obs_version(state.obs_version) != normalize_obs_version(obs_version):
         raise RuntimeError(
             f"obs_version mismatch: rollout state uses {state.obs_version!r} but "
             f"collector requested {normalize_obs_version(obs_version)!r}"
+        )
+    if bool(getattr(state, "use_physics_skip", False)) != model_use_skip:
+        raise RuntimeError(
+            "rollout state use_physics_skip does not match model.use_physics_skip"
+        )
+    if model_use_skip and int(getattr(state, "physics_skip_dim", 0)) != model_skip_dim:
+        raise RuntimeError(
+            "rollout state physics_skip_dim does not match model.physics_skip_dim"
         )
     if plr_manager is None:
         plr_manager = state.plr_manager
@@ -843,6 +889,8 @@ def collect_rollout_native(
     use_pointer = bool(pointer_mode or getattr(state, "pointer_mode", False))
     if use_pointer and not use_subset:
         raise ValueError("pointer rollout collection requires enable_subset_scorer")
+    if model_use_skip and not use_pointer:
+        raise ValueError("use_physics_skip requires pointer rollout collection")
     n_envs = state.n_envs
     steps_per_env = max(1, int(rollout_steps) // n_envs)
     total_steps = steps_per_env * n_envs
@@ -857,6 +905,8 @@ def collect_rollout_native(
             or bool(buffer.pointer_mode) != bool(use_pointer)
             or normalize_obs_version(buffer.obs_version)
             != normalize_obs_version(obs_version)
+            or bool(getattr(buffer, "use_physics_skip", False)) != model_use_skip
+            or (model_use_skip and int(getattr(buffer, "physics_skip_dim", 0)) != model_skip_dim)
         ):
             raise ValueError("shared rollout slot layout flags/version mismatch")
         buffer.size = 0
@@ -867,6 +917,8 @@ def collect_rollout_native(
             enable_subset_scorer=use_subset,
             pointer_mode=use_pointer,
             obs_version=normalize_obs_version(obs_version),
+            use_physics_skip=model_use_skip,
+            physics_skip_dim=model_skip_dim or PHYSICS_SUMMARY_DIM,
         )
 
     env = state.env
@@ -879,6 +931,9 @@ def collect_rollout_native(
     cat_buf = state.cat_buf
     pad_buf = state.pad_buf
     priv_buf = state.priv_buf
+    phys_summary_buf = (
+        getattr(state, "physics_summary_buf", None) if model_use_skip else None
+    )
     use_priv = bool(getattr(model, "use_privileged_critic", False))
     has_priv_env = hasattr(env, "step_batch_priv_into")
     episode_counters = state.episode_counters
@@ -973,6 +1028,13 @@ def collect_rollout_native(
             if use_priv
             else None
         )
+        phys_t = (
+            torch.from_numpy(
+                np.ascontiguousarray(phys_summary_buf, dtype=np.float32)
+            ).to(device)
+            if model_use_skip
+            else None
+        )
         mask_t = (
             None
             if (use_pointer and teacher_policy is None)
@@ -1026,6 +1088,8 @@ def collect_rollout_native(
             forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
             if use_pointer:
                 forward_kwargs["compute_pointer_entity"] = False
+            if model_use_skip:
+                forward_kwargs["physics_summary"] = phys_t
             out = (forward_fn or model)(
                 g, groups, cats, pad, privileged=priv_t, **forward_kwargs
             )
@@ -1232,6 +1296,7 @@ def collect_rollout_native(
             pad_buf=pad_buf,
             action_mask=masks,
             privileged_buf=priv_buf if (use_priv and has_priv_env) else None,
+            physics_summary_buf=phys_summary_buf if model_use_skip else None,
         )
         if use_subset:
             buffer.write_native_subsets_at(
@@ -1284,6 +1349,9 @@ def collect_rollout_native(
             if prof_on:
                 prof_d2h += time.perf_counter() - _t_d2h0
                 _t_rust0 = time.perf_counter()
+            step_kwargs: dict[str, Any] = {"full_infos": need_full_infos}
+            if model_use_skip:
+                step_kwargs["physics_summary"] = phys_summary_buf
             infos = env.step_batch_pointer_full_zero_copy(
                 actions_np.astype(np.uint8),
                 entity_slots_np.astype(np.uint8),
@@ -1309,7 +1377,7 @@ def collect_rollout_native(
                 state.card_max_buf,
                 state.card_allowed_buf,
                 state.card_forced_buf,
-                full_infos=need_full_infos,
+                **step_kwargs,
             )
             if prof_on:
                 prof_rust += time.perf_counter() - _t_rust0
@@ -1317,6 +1385,9 @@ def collect_rollout_native(
             if prof_on:
                 prof_d2h += time.perf_counter() - _t_d2h0
                 _t_rust0 = time.perf_counter()
+            step_kwargs = {"full_infos": True}
+            if model_use_skip:
+                step_kwargs["physics_summary"] = phys_summary_buf
             infos = env.step_batch_pointer_zero_copy_tokens_priv(
                 actions_np.astype(np.uint8),
                 entity_slots_np.astype(np.uint8),
@@ -1331,7 +1402,7 @@ def collect_rollout_native(
                 cat_buf.reshape(n_envs, -1),
                 pad_buf,
                 priv_buf,
-                full_infos=True,
+                **step_kwargs,
             )
             if prof_on:
                 prof_rust += time.perf_counter() - _t_rust0
@@ -1507,6 +1578,14 @@ def collect_rollout_native(
         if use_priv
         else None
     )
+    bootstrap_kwargs: dict[str, Any] = {
+        "privileged": priv_bootstrap,
+        "compute_pointer_entity": False,
+    }
+    if model_use_skip:
+        bootstrap_kwargs["physics_summary"] = torch.from_numpy(
+            np.ascontiguousarray(phys_summary_buf, dtype=np.float32)
+        ).to(device)
     with torch.inference_mode():
         bootstrap = (
             model(
@@ -1514,8 +1593,7 @@ def collect_rollout_native(
                 groups,
                 cats,
                 pad,
-                privileged=priv_bootstrap,
-                compute_pointer_entity=False,
+                **bootstrap_kwargs,
             )["value"]
             .reshape(-1)
             .float()
@@ -1634,10 +1712,16 @@ class _FixedDeviceStepBuffers:
         *,
         obs_version: str,
         device: torch.device,
+        use_physics_skip: bool = False,
+        physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     ) -> None:
         self.batch_size = int(batch_size)
         self.obs_version = normalize_obs_version(obs_version)
         self.device = device
+        self.use_physics_skip = bool(use_physics_skip)
+        self.physics_skip_dim = (
+            int(physics_skip_dim) if self.use_physics_skip else 0
+        )
         g_dim = global_token_dim_for_version(self.obs_version)
         dims = group_dims_for_version(self.obs_version)
         # Host staging arrays (unique per instance)
@@ -1683,6 +1767,15 @@ class _FixedDeviceStepBuffers:
         self.priv = torch.empty(
             (self.batch_size, PRIV_DIM), dtype=torch.float32, device=device
         )
+        self.physics_summary = (
+            torch.empty(
+                (self.batch_size, self.physics_skip_dim),
+                dtype=torch.float32,
+                device=device,
+            )
+            if self.use_physics_skip
+            else None
+        )
         self.card_active_dev = None
         self.card_min_dev = None
         self.card_max_dev = None
@@ -1716,6 +1809,12 @@ class _FixedDeviceStepBuffers:
             self.priv.copy_(
                 torch.from_numpy(np.ascontiguousarray(state.priv_buf, dtype=np.float32))
             )
+        if self.use_physics_skip and self.physics_summary is not None:
+            self.physics_summary.copy_(
+                torch.from_numpy(
+                    np.ascontiguousarray(state.physics_summary_buf, dtype=np.float32)
+                )
+            )
         self.at_bool_np[...] = (
             (state.action_type_mask_buf[:, None] >> self.at_bits[None, :])
             & np.uint32(1)
@@ -1740,6 +1839,8 @@ class _FixedDeviceStepBuffers:
             int(self.priv.data_ptr()),
         }
         ptrs.update(int(t.data_ptr()) for t in self.groups)
+        if self.physics_summary is not None:
+            ptrs.add(int(self.physics_summary.data_ptr()))
         return ptrs
 
 
@@ -2002,6 +2103,8 @@ class NativePingPongRolloutState:
         fdr_max_ante: int = 5,
         fdr_ring_cap: int = 512,
         fdr_max_replays: int = 4,
+        use_physics_skip: bool = False,
+        physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     ) -> None:
         if int(n_envs) < 2 or int(n_envs) % 2 != 0:
             raise ValueError(
@@ -2015,6 +2118,10 @@ class NativePingPongRolloutState:
         self.enable_subset_scorer = bool(enable_subset_scorer)
         self.pointer_mode = bool(pointer_mode)
         self.obs_version = normalize_obs_version(obs_version)
+        self.use_physics_skip = bool(use_physics_skip)
+        self.physics_skip_dim = (
+            int(physics_skip_dim) if self.use_physics_skip else 0
+        )
         self.fdr_mix_ratio = float(fdr_mix_ratio)
         self.fdr_min_ante = int(fdr_min_ante)
         self.fdr_max_ante = int(fdr_max_ante)
@@ -2043,6 +2150,8 @@ class NativePingPongRolloutState:
             fdr_max_ante=self.fdr_max_ante,
             fdr_ring_cap=self.fdr_ring_cap,
             fdr_max_replays=self.fdr_max_replays,
+            use_physics_skip=self.use_physics_skip,
+            physics_skip_dim=self.physics_skip_dim or PHYSICS_SUMMARY_DIM,
         )
         self.state_b = NativeTokenRolloutState(
             n_envs=self.half,
@@ -2067,6 +2176,8 @@ class NativePingPongRolloutState:
             fdr_max_ante=self.fdr_max_ante,
             fdr_ring_cap=self.fdr_ring_cap,
             fdr_max_replays=self.fdr_max_replays,
+            use_physics_skip=self.use_physics_skip,
+            physics_skip_dim=self.physics_skip_dim or PHYSICS_SUMMARY_DIM,
         )
         self.env = _MergedEnvProxy(self.state_a.env, self.state_b.env)
         self._buf_cache: dict[str, tuple[_FixedDeviceStepBuffers, _FixedDeviceStepBuffers]] = {}
@@ -2079,10 +2190,18 @@ class NativePingPongRolloutState:
         if pair is None:
             pair = (
                 _FixedDeviceStepBuffers(
-                    self.half, obs_version=self.obs_version, device=device
+                    self.half,
+                    obs_version=self.obs_version,
+                    device=device,
+                    use_physics_skip=self.use_physics_skip,
+                    physics_skip_dim=self.physics_skip_dim or PHYSICS_SUMMARY_DIM,
                 ),
                 _FixedDeviceStepBuffers(
-                    self.half, obs_version=self.obs_version, device=device
+                    self.half,
+                    obs_version=self.obs_version,
+                    device=device,
+                    use_physics_skip=self.use_physics_skip,
+                    physics_skip_dim=self.physics_skip_dim or PHYSICS_SUMMARY_DIM,
                 ),
             )
             self._buf_cache[key] = pair
@@ -2131,6 +2250,20 @@ def collect_rollout_native_pingpong(
         raise RuntimeError(
             f"obs_version mismatch: {state.obs_version!r} vs {normalize_obs_version(obs_version)!r}"
         )
+    model_use_skip = bool(getattr(model, "use_physics_skip", False))
+    model_skip_dim = (
+        int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
+        if model_use_skip
+        else 0
+    )
+    if bool(getattr(state, "use_physics_skip", False)) != model_use_skip:
+        raise RuntimeError(
+            "pingpong state use_physics_skip does not match model.use_physics_skip"
+        )
+    if model_use_skip and int(getattr(state, "physics_skip_dim", 0)) != model_skip_dim:
+        raise RuntimeError(
+            "pingpong state physics_skip_dim does not match model.physics_skip_dim"
+        )
     half = state.half
     n_envs = state.n_envs
     steps_per_env = max(1, int(rollout_steps) // n_envs)
@@ -2141,6 +2274,11 @@ def collect_rollout_native_pingpong(
             raise ValueError(
                 f"shared rollout slot capacity {buffer.capacity} < total_steps {total_steps}"
             )
+        if (
+            bool(getattr(buffer, "use_physics_skip", False)) != model_use_skip
+            or (model_use_skip and int(getattr(buffer, "physics_skip_dim", 0)) != model_skip_dim)
+        ):
+            raise ValueError("shared rollout slot physics_skip layout mismatch")
         buffer.size = 0
     else:
         buffer = TokenRolloutBuffer(
@@ -2149,6 +2287,8 @@ def collect_rollout_native_pingpong(
             enable_subset_scorer=True,
             pointer_mode=True,
             obs_version=normalize_obs_version(obs_version),
+            use_physics_skip=model_use_skip,
+            physics_skip_dim=model_skip_dim or PHYSICS_SUMMARY_DIM,
         )
     buf_a, buf_b = state.device_buffers(device)
     state_a, state_b = state.state_a, state.state_b
@@ -2238,14 +2378,19 @@ def collect_rollout_native_pingpong(
             _t1 = time.perf_counter()
         t_dec = time.perf_counter()
         with torch.inference_mode():
+            fwd_extra: dict[str, Any] = {
+                "privileged": dbuf.priv if use_priv else None,
+                "compute_pointer_entity": False,
+                "compute_aux_heads": False,
+            }
+            if model_use_skip:
+                fwd_extra["physics_summary"] = dbuf.physics_summary
             out = fwd_callable(
                 dbuf.g,
                 dbuf.groups,
                 dbuf.cats,
                 dbuf.pad,
-                privileged=dbuf.priv if use_priv else None,
-                compute_pointer_entity=False,
-                compute_aux_heads=False,
+                **fwd_extra,
             )
             type_logits = out["policy_logits"].float()
             logp_type, _ = masked_distribution(type_logits, dbuf.at_mask)
@@ -2426,6 +2571,9 @@ def collect_rollout_native_pingpong(
             pad_buf=st.pad_buf,
             action_mask=st.masks,
             privileged_buf=st.priv_buf if use_priv else None,
+            physics_summary_buf=(
+                st.physics_summary_buf if model_use_skip else None
+            ),
         )
         buffer.write_native_subsets_at(
             idx,
@@ -2473,6 +2621,9 @@ def collect_rollout_native_pingpong(
         nonlocal fdr_episodes_completed, fdr_wins
         if prof_on:
             _t0 = time.perf_counter()
+        step_kwargs: dict[str, Any] = {"full_infos": need_full_infos}
+        if model_use_skip:
+            step_kwargs["physics_summary"] = st.physics_summary_buf
         infos = st.env.step_batch_pointer_full_zero_copy(
             dbuf.action_types_u8_np,
             dbuf.entity_slots_u8_np,
@@ -2498,7 +2649,7 @@ def collect_rollout_native_pingpong(
             st.card_max_buf,
             st.card_allowed_buf,
             st.card_forced_buf,
-            full_infos=need_full_infos,
+            **step_kwargs,
         )
         if prof_on:
             prof_rust += time.perf_counter() - _t0
@@ -2562,14 +2713,19 @@ def collect_rollout_native_pingpong(
     def _bootstrap_half(st: NativeTokenRolloutState, dbuf: _FixedDeviceStepBuffers) -> np.ndarray:
         dbuf.copy_from_state(st, use_priv=use_priv)
         with torch.inference_mode():
+            fwd_extra: dict[str, Any] = {
+                "privileged": dbuf.priv if use_priv else None,
+                "compute_pointer_entity": False,
+            }
+            if model_use_skip:
+                fwd_extra["physics_summary"] = dbuf.physics_summary
             return (
                 fwd_callable(
                     dbuf.g,
                     dbuf.groups,
                     dbuf.cats,
                     dbuf.pad,
-                    privileged=dbuf.priv if use_priv else None,
-                    compute_pointer_entity=False,
+                    **fwd_extra,
                 )["value"]
                 .reshape(-1)
                 .float()

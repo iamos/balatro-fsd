@@ -12,6 +12,7 @@ use balatro_core::action_map::{
 use balatro_core::encoder::{
     CombatHint, HYBRID_OBS_DIM, NUM_MACRO_ACTIONS, encode_hybrid_obs_and_mask, encode_macro_mask,
 };
+use balatro_core::physics_summary::{PHYSICS_SUMMARY_DIM, PhysicsSummary, ProbePhysicsDetail};
 use balatro_core::pointer::{
     NUM_POINTER_ACTION_TYPES, POINTER_ACT_DISCARD_SUBSET, POINTER_ACT_PLAY_SUBSET,
     POINTER_ACT_SELL_CONSUMABLE, POINTER_ACT_SELL_JOKER, POINTER_NUM_CARD_ENTITIES, PointerMask,
@@ -26,9 +27,12 @@ use balatro_core::{
 };
 use balatro_solver::{
     CombatCandidates, CombatSolution, K_PLAY, PhysicsProbeCache, PlaySubset, PlaySubsets,
-    SUBSET_MAX, SolverScratch, compute_physics_hint_cached, estimate_boss_impact,
-    optimize_hand_order_with_scratch, solve_combat_with_subsets_and_candidates_opt,
+    SUBSET_MAX, SolverScratch, compute_physics_hint_cached_with_detail,
+    estimate_boss_impact_detail, optimize_hand_order_with_scratch,
+    solve_combat_with_subsets_and_candidates_opt,
 };
+#[cfg(test)]
+use balatro_solver::{compute_physics_hint_cached, estimate_boss_impact};
 use jackdaw_core::action::Action;
 use jackdaw_core::game::Game;
 use jackdaw_core::run::RunSpec;
@@ -37,7 +41,8 @@ use jackdaw_data::{CenterId, centers};
 use serde_json::{Value, json};
 
 use crate::hybrid_env::{
-    DISC_FEAT_ROW, PLAY_FEAT_ROW, SUBSET_FEAT_ROW, write_candidates_row, write_subsets_row,
+    DISC_FEAT_ROW, PLAY_FEAT_ROW, SUBSET_FEAT_ROW, build_physics_summary, write_candidates_row,
+    write_subsets_row,
 };
 pub use crate::lookahead::{
     LA_FLAG_ABORTED, LA_FLAG_EVALUATED, LA_FLAG_INSTANT_LOSS, LA_FLAG_INSTANT_WIN, LA_FLAG_INVALID,

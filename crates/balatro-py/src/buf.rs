@@ -124,6 +124,16 @@ pub(super) fn priv_buffer_check(n: usize, privileged: &PyBuffer<f32>) -> PyResul
     Ok(())
 }
 
+pub(super) fn physics_summary_buffer_check(n: usize, summary: &PyBuffer<f32>) -> PyResult<()> {
+    if summary.item_count() != n * PHYSICS_SUMMARY_DIM {
+        return Err(value_error(format!(
+            "physics_summary buffer must be sized for {n} envs: {}",
+            n * PHYSICS_SUMMARY_DIM
+        )));
+    }
+    Ok(())
+}
+
 pub(super) type StepInfos<'py> = (Vec<f32>, Vec<bool>, Vec<Bound<'py, PyDict>>);
 
 pub(super) fn build_infos<'py>(

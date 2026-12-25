@@ -12,6 +12,7 @@ use balatro_core::action_map::{
     ActionPolicy, MacroOp, canonical_op_for_macro, decode_card_mask, resolve_macro_action,
 };
 use balatro_core::encoder::{CombatHint, PhysicsHint};
+use balatro_core::physics_summary::{PHYSICS_SUMMARY_DIM, PhysicsSummary, ProbePhysicsDetail};
 use balatro_core::token_encoder::{
     ENTITY_SLOTS, EntityTokens, NUM_CAT_FIELDS, TOKEN_SEQ_LEN, TokenVersion,
     encode_entity_tokens_for,
@@ -21,8 +22,8 @@ use balatro_core::{
     extract_snapshot,
 };
 use balatro_solver::{
-    PhysicsProbeCache, SolverScratch, compute_physics_hint_cached, estimate_boss_impact,
-    optimize_hand_order_with_scratch, solve_combat_probe_play,
+    PhysicsProbeCache, PlaySubsets, SolverScratch, compute_physics_hint_cached_with_detail,
+    estimate_boss_impact_detail, optimize_hand_order_with_scratch, solve_combat_probe_play,
 };
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
@@ -31,6 +32,7 @@ use jackdaw_core::game::Game;
 use jackdaw_core::rng::{Rng, shuffle};
 use jackdaw_core::state::Phase;
 
+use crate::hybrid_env::build_physics_summary;
 use crate::{choose_consumable_targets, choose_pack_card_targets, enrich_combat_features};
 
 /// Combat lookahead Phase 0 (public-state-only) candidate flag bits returned to Python.
@@ -228,9 +230,10 @@ fn lookahead_apply_action(
 fn lookahead_encode_successor(
     game: &Game,
     physics_hint: &PhysicsHint,
+    probe_detail: &ProbePhysicsDetail,
     version: TokenVersion,
     scratch: &mut SolverScratch,
-) -> EntityTokens {
+) -> (EntityTokens, PhysicsSummary) {
     let snap = extract_snapshot(game);
     let mask = extract_action_mask(game);
     let mut sol = solve_combat_probe_play(game, false, scratch);
@@ -246,14 +249,22 @@ fn lookahead_encode_successor(
         best_chips: s.best_chips,
         best_mult: s.best_mult,
     });
-    let boss_impact = estimate_boss_impact(&snap);
-    encode_entity_tokens_for(
+    let (boss_impact, boss_detail) = estimate_boss_impact_detail(&snap);
+    let summary = build_physics_summary(
+        &snap,
+        sol.as_ref(),
+        &PlaySubsets::default(),
+        &boss_detail,
+        probe_detail,
+    );
+    let tokens = encode_entity_tokens_for(
         version,
         &snap,
         hint.as_ref(),
         Some(&boss_impact),
         Some(physics_hint),
-    )
+    );
+    (tokens, summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -267,7 +278,7 @@ fn lookahead_eval_one_with_scratch(
     version: TokenVersion,
     scratch: &mut SolverScratch,
     leaf: &mut LookaheadLeafScratch,
-) -> Result<(u8, Option<EntityTokens>), String> {
+) -> Result<(u8, Option<(EntityTokens, PhysicsSummary)>), String> {
     let mut g = base.clone();
     reseed_and_shuffle_remaining_deck_with_scratch(&mut g, public_seed, k, leaf);
     lookahead_apply_action(&mut g, action_type, indices, order_plan, leaf)?;
@@ -284,13 +295,13 @@ fn lookahead_eval_one_with_scratch(
     }
     // Recompute successor physics from the successor public state (never copy the parent hint).
     // v7 tokens ignore physics features, so skip the probe work there.
-    let physics_hint = if version.uses_v8_layout() {
-        compute_physics_hint_cached(&g, &mut leaf.physics_cache)
+    let (physics_hint, probe_detail) = if version.uses_v8_layout() {
+        compute_physics_hint_cached_with_detail(&g, &mut leaf.physics_cache)
     } else {
-        PhysicsHint::default()
+        (PhysicsHint::default(), ProbePhysicsDetail::default())
     };
-    let tokens = lookahead_encode_successor(&g, &physics_hint, version, scratch);
-    Ok((terminal, Some(tokens)))
+    let out = lookahead_encode_successor(&g, &physics_hint, &probe_detail, version, scratch);
+    Ok((terminal, Some(out)))
 }
 
 #[cfg(test)]
@@ -305,7 +316,7 @@ pub(crate) fn lookahead_eval_one(
     _physics_hint: &PhysicsHint,
     version: TokenVersion,
     scratch: &mut SolverScratch,
-) -> Result<(u8, Option<EntityTokens>), String> {
+) -> Result<(u8, Option<(EntityTokens, PhysicsSummary)>), String> {
     let mut leaf = LookaheadLeafScratch::default();
     lookahead_eval_one_with_scratch(
         base,
@@ -336,6 +347,7 @@ struct LookaheadPendingTask {
     order_plan: Option<(Vec<usize>, Vec<usize>)>,
     terminal0: u8,
     tokens0: Option<Box<EntityTokens>>,
+    summary0: Option<Box<PhysicsSummary>>,
 }
 
 #[derive(Clone, Copy)]
@@ -345,6 +357,7 @@ struct OutputPtrs {
     group: *mut f32,
     cat: *mut i64,
     pad: *mut u8,
+    summary: *mut f32,
     g_dim: usize,
     grp_dim: usize,
     cat_stride: usize,
@@ -378,7 +391,7 @@ impl OutputPtrs {
     }
 
     #[inline]
-    unsafe fn write_leaf(&self, flat_row: usize, tok: &EntityTokens) {
+    unsafe fn write_leaf(&self, flat_row: usize, tok: &EntityTokens, summary: &PhysicsSummary) {
         // SAFETY: each flat_row maps to a unique disjoint slice in every output buffer.
         unsafe {
             let global =
@@ -396,6 +409,13 @@ impl OutputPtrs {
                 TOKEN_SEQ_LEN,
             );
             tok.write_into(global, group, cat, pad);
+            if !self.summary.is_null() {
+                std::slice::from_raw_parts_mut(
+                    self.summary.add(flat_row * PHYSICS_SUMMARY_DIM),
+                    PHYSICS_SUMMARY_DIM,
+                )
+                .copy_from_slice(summary.as_slice());
+            }
         }
     }
 
@@ -414,6 +434,13 @@ impl OutputPtrs {
             .fill(0);
             std::slice::from_raw_parts_mut(self.pad.add(flat_row * TOKEN_SEQ_LEN), TOKEN_SEQ_LEN)
                 .fill(0);
+            if !self.summary.is_null() {
+                std::slice::from_raw_parts_mut(
+                    self.summary.add(flat_row * PHYSICS_SUMMARY_DIM),
+                    PHYSICS_SUMMARY_DIM,
+                )
+                .fill(0.0);
+            }
         }
     }
 }
@@ -536,6 +563,10 @@ fn lookahead_pre_row_zero_copy(
             }
             continue;
         }
+        let (tokens0, summary0) = match tok0 {
+            Some((tok, summary)) => (Some(Box::new(tok)), Some(Box::new(summary))),
+            None => (None, None),
+        };
         tasks.push(LookaheadPendingTask {
             flat_cand,
             base: base.clone(),
@@ -544,7 +575,8 @@ fn lookahead_pre_row_zero_copy(
             indices: idxs,
             order_plan,
             terminal0: t0,
-            tokens0: tok0.map(Box::new),
+            tokens0,
+            summary0,
         });
     }
     tasks
@@ -566,8 +598,8 @@ fn lookahead_finish_task_zero_copy(
     // SAFETY: leaf 0 region belongs to this task's candidate and is not written elsewhere.
     unsafe {
         ptrs.write_terminal(flat_base, task.terminal0);
-        if let Some(tok) = task.tokens0.as_deref() {
-            ptrs.write_leaf(flat_base, tok);
+        if let (Some(tok), Some(summary)) = (task.tokens0.as_deref(), task.summary0.as_deref()) {
+            ptrs.write_leaf(flat_base, tok, summary);
         }
     }
     if lookahead_deadline_hit(aborted, deadline) {
@@ -596,8 +628,8 @@ fn lookahead_finish_task_zero_copy(
                 // SAFETY: leaf (flat_cand, kk) is exclusively owned by this task.
                 unsafe {
                     ptrs.write_terminal(flat_base + kk, t);
-                    if let Some(tok) = tok.as_ref() {
-                        ptrs.write_leaf(flat_base + kk, tok);
+                    if let Some((tok, summary)) = tok.as_ref() {
+                        ptrs.write_leaf(flat_base + kk, tok, summary);
                     }
                 }
             }
@@ -633,6 +665,7 @@ pub(crate) fn write_combat_lookahead_into(
     group_out: &mut [f32],
     cat_out: &mut [i64],
     pad_out: &mut [u8],
+    summary_out: Option<&mut [f32]>,
 ) -> Result<usize, String> {
     let k_active = rows.len();
     if max_candidates == 0 || k_shuffles == 0 {
@@ -658,6 +691,11 @@ pub(crate) fn write_combat_lookahead_into(
     {
         return Err("lookahead output buffers too small for active batch".to_string());
     }
+    if let Some(ref s) = summary_out
+        && s.len() < total_rows * PHYSICS_SUMMARY_DIM
+    {
+        return Err("lookahead summary output buffer too small for active batch".to_string());
+    }
     for v in cand_flags_out[..total_cands].iter_mut() {
         *v = 0;
     }
@@ -674,12 +712,14 @@ pub(crate) fn write_combat_lookahead_into(
     };
     let aborted = AtomicBool::new(false);
     let flags: Vec<AtomicU8> = (0..total_cands).map(|_| AtomicU8::new(0)).collect();
+    let summary_ptr = summary_out.map_or(0, |s| s.as_mut_ptr() as usize);
     let ptrs = OutputPtrs {
         terminal: terminal_out.as_mut_ptr(),
         global: global_out.as_mut_ptr(),
         group: group_out.as_mut_ptr(),
         cat: cat_out.as_mut_ptr(),
         pad: pad_out.as_mut_ptr(),
+        summary: summary_ptr as *mut f32,
         g_dim,
         grp_dim,
         cat_stride,
@@ -899,6 +939,7 @@ struct ShopTokenPtrs {
     group: *mut f32,
     cat: *mut i64,
     pad: *mut u8,
+    summary: *mut f32,
     g_dim: usize,
     grp_dim: usize,
     cat_stride: usize,
@@ -925,11 +966,18 @@ impl ShopTokenPtrs {
             .fill(0);
             std::slice::from_raw_parts_mut(self.pad.add(flat_cand * TOKEN_SEQ_LEN), TOKEN_SEQ_LEN)
                 .fill(0);
+            if !self.summary.is_null() {
+                std::slice::from_raw_parts_mut(
+                    self.summary.add(flat_cand * PHYSICS_SUMMARY_DIM),
+                    PHYSICS_SUMMARY_DIM,
+                )
+                .fill(0.0);
+            }
         }
     }
 
     #[inline]
-    unsafe fn write_leaf(&self, flat_cand: usize, tok: &EntityTokens) {
+    unsafe fn write_leaf(&self, flat_cand: usize, tok: &EntityTokens, summary: &PhysicsSummary) {
         // SAFETY: caller owns the flat candidate row and validated buffer lengths.
         unsafe {
             let global =
@@ -947,6 +995,13 @@ impl ShopTokenPtrs {
                 TOKEN_SEQ_LEN,
             );
             tok.write_into(global, group, cat, pad);
+            if !self.summary.is_null() {
+                std::slice::from_raw_parts_mut(
+                    self.summary.add(flat_cand * PHYSICS_SUMMARY_DIM),
+                    PHYSICS_SUMMARY_DIM,
+                )
+                .copy_from_slice(summary.as_slice());
+            }
         }
     }
 }
@@ -1047,7 +1102,7 @@ fn evaluate_shop_candidate(
     game_work: &mut Option<Game>,
     seed_buf: &mut String,
     physics_cache: &mut PhysicsProbeCache,
-) -> (u8, Option<EntityTokens>) {
+) -> (u8, Option<(EntityTokens, PhysicsSummary)>) {
     let Some(action1) = resolve_shop_action(job.a1, row.base.gs.phase, row.snap, row.mask) else {
         return (SHOP_LA_FLAG_INVALID, None);
     };
@@ -1088,26 +1143,34 @@ fn evaluate_shop_candidate(
 
     let snap = extract_snapshot(game);
     physics_cache.reset_from_base(row.physics_cache);
-    let physics = compute_physics_hint_cached(game, physics_cache);
-    let boss_impact = estimate_boss_impact(&snap);
-    let combat_hint = if game.gs.phase == Phase::SelectingHand {
+    let (physics, probe_detail) = compute_physics_hint_cached_with_detail(game, physics_cache);
+    let (boss_impact, boss_detail) = estimate_boss_impact_detail(&snap);
+    let combat_sol = if game.gs.phase == Phase::SelectingHand {
         let mask = extract_action_mask(game);
         let mut sol = solve_combat_probe_play(game, false, scratch);
         if let Some(s) = sol.as_mut() {
             enrich_combat_features(&snap, &mask, s);
         }
-        sol.as_ref().map(|s| CombatHint {
-            expected_score: s.expected_score,
-            clears_blind: s.clears_blind,
-            hand_type: s.hand_type.clone(),
-            best_discard_ev: s.best_discard_ev,
-            discard_upgrade_prob: s.discard_upgrade_prob,
-            best_chips: s.best_chips,
-            best_mult: s.best_mult,
-        })
+        sol
     } else {
         None
     };
+    let combat_hint = combat_sol.as_ref().map(|s| CombatHint {
+        expected_score: s.expected_score,
+        clears_blind: s.clears_blind,
+        hand_type: s.hand_type.clone(),
+        best_discard_ev: s.best_discard_ev,
+        discard_upgrade_prob: s.discard_upgrade_prob,
+        best_chips: s.best_chips,
+        best_mult: s.best_mult,
+    });
+    let summary = build_physics_summary(
+        &snap,
+        combat_sol.as_ref(),
+        &PlaySubsets::default(),
+        &boss_detail,
+        &probe_detail,
+    );
     let tokens = encode_entity_tokens_for(
         version,
         &snap,
@@ -1118,7 +1181,10 @@ fn evaluate_shop_candidate(
     if !tokens_are_finite(&tokens) {
         return (SHOP_LA_FLAG_INVALID, None);
     }
-    (SHOP_LA_FLAG_VALID | SHOP_LA_FLAG_EVALUATED, Some(tokens))
+    (
+        SHOP_LA_FLAG_VALID | SHOP_LA_FLAG_EVALUATED,
+        Some((tokens, summary)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1136,6 +1202,7 @@ pub(crate) fn write_shop_lookahead_into(
     group_out: &mut [f32],
     cat_out: &mut [i64],
     pad_out: &mut [u8],
+    summary_out: Option<&mut [f32]>,
 ) -> Result<usize, String> {
     let k_active = rows.len();
     if max_candidates == 0 {
@@ -1159,6 +1226,11 @@ pub(crate) fn write_shop_lookahead_into(
         || pad_out.len() < total_cands * TOKEN_SEQ_LEN
     {
         return Err("shop lookahead output buffer too small for active batch".to_string());
+    }
+    if let Some(ref s) = summary_out
+        && s.len() < total_cands * PHYSICS_SUMMARY_DIM
+    {
+        return Err("shop lookahead summary buffer too small for active batch".to_string());
     }
     if let Some(f) = flags_out.as_deref()
         && f.len() < total_cands
@@ -1186,6 +1258,7 @@ pub(crate) fn write_shop_lookahead_into(
         group: group_out.as_mut_ptr(),
         cat: cat_out.as_mut_ptr(),
         pad: pad_out.as_mut_ptr(),
+        summary: summary_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr()),
         g_dim,
         grp_dim,
         cat_stride,
@@ -1288,10 +1361,10 @@ pub(crate) fn write_shop_lookahead_into(
                     flags[job.flat_cand].store(SHOP_LA_FLAG_ABORTED, Ordering::Relaxed);
                     continue;
                 }
-                if let Some(tokens) = maybe_tokens.as_ref() {
+                if let Some((tokens, summary)) = maybe_tokens.as_ref() {
                     // SAFETY: flat_cand belongs exclusively to this job.
                     unsafe {
-                        ptrs.write_leaf(job.flat_cand, tokens);
+                        ptrs.write_leaf(job.flat_cand, tokens, summary);
                     }
                 }
                 flags[job.flat_cand].store(flag, Ordering::Relaxed);
@@ -1357,10 +1430,10 @@ pub(crate) fn write_shop_lookahead_into(
                                     .store(SHOP_LA_FLAG_ABORTED, Ordering::Relaxed);
                                 continue;
                             }
-                            if let Some(tokens) = maybe_tokens.as_ref() {
+                            if let Some((tokens, summary)) = maybe_tokens.as_ref() {
                                 // SAFETY: flat_cand belongs exclusively to this job.
                                 unsafe {
-                                    ptrs_ref.write_leaf(job.flat_cand, tokens);
+                                    ptrs_ref.write_leaf(job.flat_cand, tokens, summary);
                                 }
                             }
                             flags_ref[job.flat_cand].store(flag, Ordering::Relaxed);

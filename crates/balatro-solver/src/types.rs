@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use balatro_core::StateSnapshot;
 use balatro_core::encoder::PhysicsHint;
+use balatro_core::physics_summary::ProbePhysicsDetail;
 use jackdaw_core::card::Card;
 use jackdaw_core::game::Game;
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,31 @@ pub struct PlaySubset {
     pub feats: [f32; SUBSET_FEAT_DIM],
 }
 
+/// Pure-physics summary accumulated over the existing PlaySubset construction loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlaySubsetSummary {
+    pub total_subsets: u32,
+    pub clearing_subsets: u32,
+    pub best_score: f64,
+    pub best_chips: f64,
+    pub best_mult: f64,
+    pub best_ht_id: u8,
+    pub best_len: u8,
+    pub best_scoring_count: u8,
+}
+
 /// Ordered (by subset priority) PlayHand subsets for the current `SelectingHand` decision.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaySubsets {
     pub items: Vec<PlaySubset>,
+    pub summary: PlaySubsetSummary,
 }
 
 impl PlaySubsets {
     #[inline]
     pub fn clear(&mut self) {
         self.items.clear();
+        self.summary = PlaySubsetSummary::default();
     }
 
     #[inline]
@@ -254,6 +270,7 @@ pub(crate) struct FastProbeKey {
 pub struct PhysicsProbeCache {
     pub key: Option<PhysicsProbeKey>,
     pub hint: PhysicsHint,
+    pub detail: ProbePhysicsDetail,
     pub(crate) fast_key: Option<FastProbeKey>,
     pub(crate) owned_jokers_hash: Option<u64>,
     pub(crate) plan_key: Option<PhysicsPlanKey>,

@@ -1,5 +1,6 @@
 use balatro_core::StateSnapshot;
 use balatro_core::encoder::BossImpactHint;
+use balatro_core::physics_summary::BossImpactDetail;
 
 use crate::discard::{FALLBACK_CHIPS, FALLBACK_MULT, HAND_NAMES, comb};
 
@@ -570,6 +571,12 @@ pub(crate) fn estimate_upcoming_boss_chips(snapshot: &StateSnapshot, key: &str) 
 /// neutralizes the score rule (`1.0`) while its reduced public `chips_required` still feeds the
 /// expected-hands ratio. Without any public boss key the default `(1.0, 0.0)` sentinel is returned.
 pub fn estimate_boss_impact(snapshot: &StateSnapshot) -> BossImpactHint {
+    estimate_boss_impact_detail(snapshot).0
+}
+
+/// Same computation as [`estimate_boss_impact`], additionally returning the already-computed
+/// pure-physics intermediates (no extra simulation/scoring) for the v34 physics summary.
+pub fn estimate_boss_impact_detail(snapshot: &StateSnapshot) -> (BossImpactHint, BossImpactDetail) {
     let active_blind = snapshot.blind.as_ref().filter(|b| b.is_boss);
     let upcoming_key = snapshot
         .upcoming_boss_key
@@ -586,7 +593,7 @@ pub fn estimate_boss_impact(snapshot: &StateSnapshot) -> BossImpactHint {
         (upcoming_key, false, false)
     };
     let Some(key) = key else {
-        return BossImpactHint::default();
+        return (BossImpactHint::default(), BossImpactDetail::default());
     };
 
     let crimson_active = active && key == "bl_final_heart";
@@ -596,7 +603,8 @@ pub fn estimate_boss_impact(snapshot: &StateSnapshot) -> BossImpactHint {
     } else {
         joker_aggregate(snapshot)
     };
-    let boss_jokers = joker_aggregate_with_rounds(snapshot, Some(rounds_until_boss(snapshot)));
+    let rounds_until = rounds_until_boss(snapshot);
+    let boss_jokers = joker_aggregate_with_rounds(snapshot, Some(rounds_until));
     let hand_idx = if key == "bl_flint" {
         actual_hand_index(snapshot)
     } else {
@@ -658,8 +666,22 @@ pub fn estimate_boss_impact(snapshot: &StateSnapshot) -> BossImpactHint {
     } else {
         (chips_target / under_boss / available_hands).clamp(0.0, 4.0)
     };
-    BossImpactHint {
-        boss_score_ratio: score_ratio,
-        boss_expected_hands_ratio: expected_hands_ratio,
-    }
+    let detail = BossImpactDetail {
+        unrestricted_score: unrestricted,
+        under_boss_score: under_boss,
+        chips_target,
+        available_hands,
+        rounds_until_boss: f64::from(rounds_until),
+        joker_chips: jokers.chips,
+        joker_mult: jokers.mult,
+        joker_x_mult: jokers.x_mult,
+        joker_count: jokers.count as f64,
+    };
+    (
+        BossImpactHint {
+            boss_score_ratio: score_ratio,
+            boss_expected_hands_ratio: expected_hands_ratio,
+        },
+        detail,
+    )
 }

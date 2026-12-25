@@ -34,6 +34,7 @@ from balatro_fsd.training.token_encoder import (
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     encode_entity_tokens,
@@ -269,24 +270,46 @@ def adapt_state_dict_for_v33a_warmstart(
     use_split_phase_heads: bool = False,
     readout_fuse_mode: str = "add",
     d_model: int | None = None,
+    use_physics_skip: bool = False,
+    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
 ) -> dict[str, torch.Tensor]:
-    """Copy-init split Combat/Shop heads (and zero-pad concat tail) for 0-ULP step 0."""
+    """Copy-init split Combat/Shop heads (and zero-pad concat/skip tail) for 0-ULP step 0."""
     out = dict(state_dict)
     fuse_concat = str(readout_fuse_mode or "add") == "concat"
+    skip_extra = int(physics_skip_dim) if use_physics_skip else 0
+    if skip_extra < 0 or skip_extra > PHYSICS_SUMMARY_DIM:
+        raise ValueError(f"physics_skip_dim out of range: {physics_skip_dim}")
 
     def _expand_or_clone(w: torch.Tensor) -> torch.Tensor:
-        if not fuse_concat:
+        cur_width = int(w.shape[1])
+        if d_model is None:
+            target_width = cur_width + (0 if not fuse_concat else 0)
+            if skip_extra and cur_width >= skip_extra:
+                target_width = cur_width + skip_extra
+            if cur_width == target_width:
+                return w.clone()
+            expanded = w.new_zeros((int(w.shape[0]), target_width))
+            expanded[:, :cur_width] = w
+            return expanded
+        dm = int(d_model)
+        base_width = dm * 2 if fuse_concat else dm
+        target_width = base_width + skip_extra
+        if cur_width == target_width:
             return w.clone()
-        dm = int(d_model) if d_model is not None else int(w.shape[1])
-        if int(w.shape[1]) == dm * 2:
-            return w.clone()
-        if int(w.shape[1]) != dm:
-            raise ValueError(
-                f"Cannot adapt weight shape {tuple(w.shape)} to concat width {dm * 2}"
-            )
-        expanded = w.new_zeros((int(w.shape[0]), dm * 2))
-        expanded[:, :dm] = w
-        return expanded
+        # v32b -> v33 concat split heads (256 -> 512), optionally followed by skip cols.
+        if fuse_concat and cur_width == dm:
+            expanded = w.new_zeros((int(w.shape[0]), target_width))
+            expanded[:, :dm] = w
+            return expanded
+        # v33b -> v34 skip columns (512 -> 512+K, or d_model -> d_model+K for add mode).
+        if cur_width == base_width:
+            expanded = w.new_zeros((int(w.shape[0]), target_width))
+            expanded[:, :cur_width] = w
+            return expanded
+        raise ValueError(
+            f"Cannot adapt weight shape {tuple(w.shape)} to target width {target_width} "
+            f"(d_model={d_model}, concat={fuse_concat}, skip={skip_extra})"
+        )
 
     if use_split_phase_heads:
         if (
@@ -333,6 +356,8 @@ def load_token_checkpoint(
     num_readout_queries: int | None = None,
     use_split_phase_heads: bool | None = None,
     readout_fuse_mode: str | None = None,
+    use_physics_skip: bool | None = None,
+    physics_skip_dim: int | None = None,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Load a token checkpoint for online training or frozen evaluation.
@@ -399,6 +424,12 @@ def load_token_checkpoint(
     if readout_fuse_mode is not None:
         kwargs["readout_fuse_mode"] = str(readout_fuse_mode)
         cfg["readout_fuse_mode"] = str(readout_fuse_mode)
+    if use_physics_skip is not None:
+        kwargs["use_physics_skip"] = bool(use_physics_skip)
+        cfg["use_physics_skip"] = bool(use_physics_skip)
+    if physics_skip_dim is not None:
+        kwargs["physics_skip_dim"] = int(physics_skip_dim)
+        cfg["physics_skip_dim"] = int(physics_skip_dim)
     model = BalatroEntityTokenTransformer(**kwargs)
     if use_ema:
         if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
@@ -408,12 +439,16 @@ def load_token_checkpoint(
         state_dict = dict(ckpt["state_dict"])
     if upgrade_v8_to_v9:
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
-    if bool(kwargs.get("use_split_phase_heads", False)):
+    if bool(kwargs.get("use_split_phase_heads", False)) or bool(
+        kwargs.get("use_physics_skip", False)
+    ):
         state_dict = adapt_state_dict_for_v33a_warmstart(
             state_dict,
-            use_split_phase_heads=True,
+            use_split_phase_heads=bool(kwargs.get("use_split_phase_heads", False)),
             readout_fuse_mode=str(kwargs.get("readout_fuse_mode", "add")),
             d_model=int(model.d_model),
+            use_physics_skip=bool(kwargs.get("use_physics_skip", False)),
+            physics_skip_dim=int(kwargs.get("physics_skip_dim", PHYSICS_SUMMARY_DIM)),
         )
     try:
         model.load_state_dict(state_dict)

@@ -29,6 +29,7 @@ from balatro_fsd.training.token_encoder import (
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     encode_entity_tokens,
@@ -137,6 +138,8 @@ def rollout_buffer_field_specs(
     enable_subset_scorer: bool = False,
     pointer_mode: bool = False,
     obs_version: str = "v7",
+    use_physics_skip: bool = False,
+    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
 ) -> list[tuple[str, tuple[int, ...], np.dtype, torch.dtype | None]]:
     """Deterministic ordered layout specs for every ``TokenRolloutBuffer`` array.
 
@@ -213,6 +216,13 @@ def rollout_buffer_field_specs(
         _add("pointer_entity_slots", (cap,), np.int64, None)
         _add("pointer_card_targets", (cap,), np.int64, None)
         _add("teacher_type_log_probs", (cap, POINTER_NUM_ACTION_TYPES), np.float32, None)
+    if use_physics_skip:
+        _add(
+            "physics_summary",
+            (cap, int(physics_skip_dim)),
+            np.float32,
+            torch.float32,
+        )
     return specs
 
 
@@ -222,6 +232,8 @@ def compute_rollout_buffer_layout(
     enable_subset_scorer: bool = False,
     pointer_mode: bool = False,
     obs_version: str = "v7",
+    use_physics_skip: bool = False,
+    physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
 ) -> dict[str, Any]:
     """Compute 64-byte-aligned byte offsets for a single contiguous shared-memory slot."""
     specs = rollout_buffer_field_specs(
@@ -229,6 +241,8 @@ def compute_rollout_buffer_layout(
         enable_subset_scorer=enable_subset_scorer,
         pointer_mode=pointer_mode,
         obs_version=obs_version,
+        use_physics_skip=use_physics_skip,
+        physics_skip_dim=physics_skip_dim,
     )
     offset = 0
     fields: dict[str, dict[str, Any]] = {}
@@ -247,6 +261,8 @@ def compute_rollout_buffer_layout(
         "obs_version": normalize_obs_version(obs_version),
         "enable_subset_scorer": bool(enable_subset_scorer),
         "pointer_mode": bool(pointer_mode),
+        "use_physics_skip": bool(use_physics_skip),
+        "physics_skip_dim": int(physics_skip_dim) if use_physics_skip else 0,
         "alignment": int(_ROLLOUT_LAYOUT_ALIGN_BYTES),
         "fields": fields,
         "used_bytes": int(offset),
@@ -266,11 +282,15 @@ class TokenRolloutBuffer:
         pointer_mode: bool = False,
         obs_version: str = "v7",
         shared_memory: Any | None = None,
+        use_physics_skip: bool = False,
+        physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     ) -> None:
         self.capacity = int(capacity)
         self.size = 0
         self.enable_subset_scorer = bool(enable_subset_scorer)
         self.pointer_mode = bool(pointer_mode)
+        self.use_physics_skip = bool(use_physics_skip)
+        self.physics_skip_dim = int(physics_skip_dim) if self.use_physics_skip else 0
         self.obs_version = normalize_obs_version(obs_version)
         self.global_token_dim = global_token_dim_for_version(self.obs_version)
         self.group_dims = group_dims_for_version(self.obs_version)
@@ -286,12 +306,16 @@ class TokenRolloutBuffer:
             enable_subset_scorer=self.enable_subset_scorer,
             pointer_mode=self.pointer_mode,
             obs_version=self.obs_version,
+            use_physics_skip=self.use_physics_skip,
+            physics_skip_dim=self.physics_skip_dim,
         )
         specs = rollout_buffer_field_specs(
             capacity,
             enable_subset_scorer=self.enable_subset_scorer,
             pointer_mode=self.pointer_mode,
             obs_version=self.obs_version,
+            use_physics_skip=self.use_physics_skip,
+            physics_skip_dim=self.physics_skip_dim,
         )
 
         def _zeros(
@@ -354,6 +378,8 @@ class TokenRolloutBuffer:
             self.pointer_entity_slots = arrays["pointer_entity_slots"]
             self.pointer_card_targets = arrays["pointer_card_targets"]
             self.teacher_type_log_probs = arrays["teacher_type_log_probs"]
+        if self.use_physics_skip:
+            self.physics_summary = arrays["physics_summary"]
         # Learner-side optional fp16 buffers for Full-Head Teacher KL Kickstart.
         # Kept outside `rollout_buffer_field_specs` so the shared-memory ring layout stays unchanged.
         self.teacher_subset_log_probs: np.ndarray | None = None
@@ -409,6 +435,8 @@ class TokenRolloutBuffer:
                     self.teacher_type_log_probs,
                 ]
             )
+        if self.use_physics_skip:
+            arrays.append(self.physics_summary)
         for arr in arrays:
             arr.fill(0)
 
@@ -431,6 +459,7 @@ class TokenRolloutBuffer:
         ante: float = 0.0,
         dollars: float = 0.0,
         privileged: np.ndarray | None = None,
+        physics_summary: np.ndarray | None = None,
     ) -> None:
         if self.size >= self.capacity:
             raise IndexError("TokenRolloutBuffer capacity exceeded")
@@ -442,6 +471,10 @@ class TokenRolloutBuffer:
         self.pad_mask[i] = tokens["pad_mask"]
         if privileged is not None:
             self.privileged[i] = np.asarray(privileged, dtype=np.float32).reshape(-1)
+        if self.use_physics_skip and physics_summary is not None:
+            self.physics_summary[i] = np.asarray(
+                physics_summary, dtype=np.float32
+            ).reshape(-1)
         self.action_mask[i] = action_mask
         self.actions[i] = int(action)
         self.log_probs[i] = float(log_prob)
@@ -471,6 +504,7 @@ class TokenRolloutBuffer:
         pad_buf: np.ndarray,
         action_mask: np.ndarray,
         privileged_buf: np.ndarray | None = None,
+        physics_summary_buf: np.ndarray | None = None,
     ) -> None:
         """Scatter native token/obs buffer rows into ``buffer[indices]``."""
         idx = np.asarray(indices, dtype=np.int64).reshape(-1)
@@ -488,6 +522,17 @@ class TokenRolloutBuffer:
             if priv_src.ndim != 2 or priv_src.shape[1] != PRIV_DIM:
                 raise ValueError(f"privileged buffer must be [B, {PRIV_DIM}]")
             self.privileged[idx] = priv_src[:count]
+        if self.use_physics_skip:
+            if physics_summary_buf is None:
+                raise ValueError(
+                    "physics_summary_buf is required when use_physics_skip=True"
+                )
+            ps_src = np.asarray(physics_summary_buf, dtype=np.float32)
+            if ps_src.ndim != 2 or ps_src.shape[1] != self.physics_skip_dim:
+                raise ValueError(
+                    f"physics_summary buffer must be [B, {self.physics_skip_dim}]"
+                )
+            self.physics_summary[idx] = ps_src[:count]
         self.global_feats[idx] = global_buf[:count]
         group_src = np.ascontiguousarray(group_buf[:count], dtype=np.float32)
         if group_src.shape[1] != self.group_flat_dim:
@@ -514,6 +559,7 @@ class TokenRolloutBuffer:
         pad_buf: np.ndarray,
         action_mask: np.ndarray,
         privileged_buf: np.ndarray | None = None,
+        physics_summary_buf: np.ndarray | None = None,
     ) -> None:
         """Copy the first ``count`` rows of native token/obs buffers into ``[start:start+count]``."""
         end = start + count
@@ -527,6 +573,7 @@ class TokenRolloutBuffer:
             pad_buf=pad_buf,
             action_mask=action_mask,
             privileged_buf=privileged_buf,
+            physics_summary_buf=physics_summary_buf,
         )
 
     def write_native_subsets_at(
@@ -677,6 +724,8 @@ class TokenRolloutBuffer:
             "pad_mask": pad,
             "privileged": priv,
         }
+        if self.use_physics_skip:
+            out["physics_summary"] = _to_device(self.physics_summary[idx])
         if include_action_mask:
             out["action_mask"] = _to_device(self.action_mask[idx])
         if include_subsets and self.enable_subset_scorer:
@@ -799,6 +848,8 @@ class TokenRolloutBuffer:
         total += self.cat_ids[:n].size * 4  # int32 staged
         total += sum(self.groups[name][:n].nbytes for name in TOKEN_GROUPS)
         total += n * 8 * 2  # actions + phase_idx as int64
+        if self.use_physics_skip:
+            total += self.physics_summary[:n].nbytes
         if include_privileged:
             total += self.privileged[:n].nbytes
         if include_pointer and self.pointer_mode:
@@ -859,6 +910,8 @@ class TokenRolloutBuffer:
             "actions": _to_device(actions_np, dtype=torch.long),
             "phase_idx": _to_device(self.phase_idx[:n], dtype=torch.long),
         }
+        if self.use_physics_skip:
+            base["physics_summary"] = _to_device(self.physics_summary[:n])
         if not self.pointer_mode:
             base["action_mask"] = _to_device(self.action_mask[:n])
         else:
@@ -1121,17 +1174,16 @@ def fill_anchor_logits(
                 ent_active_t = torch.from_numpy(ent_active_np).to(
                     device=device, dtype=torch.long
                 )
-                out = anchor_model(
-                    g,
-                    groups,
-                    cats,
-                    pad,
-                    compute_pointer_entity=True,
-                    entity_mask=batch["entity_mask"],
-                    chosen_action_type=actions_t,
-                    sparse_pointer_entity=True,
-                    pointer_entity_active_idx=ent_active_t,
-                )
+                anchor_fwd = {
+                    "compute_pointer_entity": True,
+                    "entity_mask": batch["entity_mask"],
+                    "chosen_action_type": actions_t,
+                    "sparse_pointer_entity": True,
+                    "pointer_entity_active_idx": ent_active_t,
+                }
+                if bool(getattr(anchor_model, "use_physics_skip", False)):
+                    anchor_fwd["physics_summary"] = batch["physics_summary"]
+                out = anchor_model(g, groups, cats, pad, **anchor_fwd)
                 if ent_active_np.size > 0:
                     ent_logits_sel = out["pointer_entity_selected_logits"].float()
                     ent_logits_a = ent_logits_sel.index_select(0, ent_active_t)
@@ -1162,9 +1214,10 @@ def fill_anchor_logits(
                         start + ent_active_np
                     ] = ent_lp_a.to(dtype=torch.float16).detach().cpu().numpy()
             else:
-                out = anchor_model(
-                    g, groups, cats, pad, compute_pointer_entity=False
-                )
+                anchor_fwd = {"compute_pointer_entity": False}
+                if bool(getattr(anchor_model, "use_physics_skip", False)):
+                    anchor_fwd["physics_summary"] = batch["physics_summary"]
+                out = anchor_model(g, groups, cats, pad, **anchor_fwd)
             logits = out["policy_logits"].float()
             if buffer.pointer_mode:
                 if getattr(anchor_model, "policy_head_mode", "") == "pointer_v1":
@@ -1358,6 +1411,8 @@ def evaluate_buffer(
             fwd_kwargs: dict[str, Any] = {}
             if getattr(model, "policy_head_mode", "") == "pointer_v1":
                 fwd_kwargs["compute_pointer_entity"] = False
+            if bool(getattr(model, "use_physics_skip", False)):
+                fwd_kwargs["physics_summary"] = batch["physics_summary"]
             out = model(
                 batch["global"],
                 batch["groups"],

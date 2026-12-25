@@ -67,6 +67,7 @@ impl Hasher for FxHasher {
 type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use balatro_core::encoder::PhysicsHint;
+use balatro_core::physics_summary::ProbePhysicsDetail;
 use balatro_core::token_encoder::log_ratio_norm;
 use jackdaw_core::action::Action;
 use jackdaw_core::area::{AreaId, Cards};
@@ -206,6 +207,7 @@ impl PhysicsProbeCache {
         self.key = None;
         self.fast_key = None;
         self.hint = PhysicsHint::default();
+        self.detail = ProbePhysicsDetail::default();
         self.owned_jokers_hash = None;
         self.plan_key = None;
         self.aux_key = None;
@@ -222,6 +224,7 @@ impl PhysicsProbeCache {
     pub fn reset_from_base(&mut self, base: &PhysicsProbeCache) {
         self.key = base.key;
         self.hint = base.hint.clone();
+        self.detail = base.detail;
         self.fast_key = base.fast_key;
         self.owned_jokers_hash = base.owned_jokers_hash;
         self.plan_key = base.plan_key;
@@ -1314,19 +1317,70 @@ pub fn compute_physics_hint(game: &Game) -> PhysicsHint {
     )
 }
 
-/// Cached variant of [`compute_physics_hint`].
-///
-/// Fast-checks an order-independent additive 128-bit deck multiset signature + public state
-/// hashes before copying/sorting the full deck. On cache hits returns immediately with 0
-/// heap allocations for deck sorting.
-pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -> PhysicsHint {
+fn probe_detail_from_hands(
+    game: &Game,
+    hands: &[ProbeHand],
+    hint: &PhysicsHint,
+) -> ProbePhysicsDetail {
+    let mut detail = ProbePhysicsDetail::default();
+    if !hands.is_empty() {
+        let n = hands.len() as f64;
+        let mut score_sum = 0.0f64;
+        let mut chips_sum = 0.0f64;
+        let mut mult_sum = 0.0f64;
+        for h in hands {
+            score_sum += h.base_score.max(0.0).ln_1p() / 20.0;
+            chips_sum += h.base_chips.max(0.0).ln_1p() / 16.0;
+            mult_sum += h.base_mult.max(0.0).ln_1p() / 16.0;
+        }
+        detail.base_score_mean = score_sum / n;
+        detail.base_chips_mean = chips_sum / n;
+        detail.base_mult_mean = mult_sum / n;
+    }
+    let shop_jokers = game.gs.areas.shop_jokers();
+    let mut offer_count = 0usize;
+    let mut min_ds = f64::INFINITY;
+    let mut max_ds = f64::NEG_INFINITY;
+    let mut sum_ds = 0.0f64;
+    for (i, &ds) in hint
+        .shop_delta_score
+        .iter()
+        .enumerate()
+        .take(shop_jokers.len().min(8))
+    {
+        if !shop_jokers.at(i).is_joker() {
+            continue;
+        }
+        if !ds.is_finite() {
+            continue;
+        }
+        offer_count += 1;
+        min_ds = min_ds.min(ds);
+        max_ds = max_ds.max(ds);
+        sum_ds += ds;
+    }
+    if offer_count > 0 {
+        detail.shop_delta_score_min = min_ds;
+        detail.shop_delta_score_max = max_ds;
+        detail.shop_delta_score_mean = sum_ds / offer_count as f64;
+        detail.shop_sell_required = (game.gs.areas.jokers().len() as f64) >= game.gs.joker_slots;
+    }
+    detail
+}
+
+/// Cached variant of [`compute_physics_hint`] returning the already-computed probe detail.
+pub fn compute_physics_hint_cached_with_detail(
+    game: &Game,
+    cache: &mut PhysicsProbeCache,
+) -> (PhysicsHint, ProbePhysicsDetail) {
+    let default_detail = ProbePhysicsDetail::default();
     let Some(owned_jokers_hash) = probe_jokers_hash(game) else {
         cache.clear();
-        return PhysicsHint::default();
+        return (PhysicsHint::default(), default_detail);
     };
     let Some((deck_sum1, deck_sum2, deck_len)) = probe_deck_multiset_sig(game) else {
         cache.clear();
-        return PhysicsHint::default();
+        return (PhysicsHint::default(), default_detail);
     };
     let ante = game.gs.round_resets.ante.max(0.0) as u32;
     let round = game.gs.round.max(0.0) as u32;
@@ -1353,7 +1407,7 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
         pack_items_hash,
     };
     if cache.fast_key == Some(fast_key) {
-        return cache.hint.clone();
+        return (cache.hint.clone(), cache.detail);
     }
     let deck_key = (deck_sum1, deck_sum2, deck_len);
     if cache.sorted_deck_key != Some(deck_key)
@@ -1362,7 +1416,7 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
     {
         let Some(sorted_deck_vec) = probe_sorted_public_deck_with_cap(game, deck_len) else {
             cache.clear();
-            return PhysicsHint::default();
+            return (PhysicsHint::default(), default_detail);
         };
         cache.full_deck_hash = Some(probe_full_deck_hash(&sorted_deck_vec));
         cache.sorted_deck_key = Some(deck_key);
@@ -1389,7 +1443,7 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
     };
     if cache.key == Some(key) {
         cache.fast_key = Some(fast_key);
-        return cache.hint.clone();
+        return (cache.hint.clone(), cache.detail);
     }
     let prev_key = cache.key;
     let plan_key = probe_plan_key(game, &key);
@@ -1427,9 +1481,20 @@ pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -
         &mut cache.work,
         &mut cache.play_buf,
     );
+    let detail = probe_detail_from_hands(game, cache.hands.as_slice(), &hint);
     cache.key = Some(key);
     cache.fast_key = Some(fast_key);
     cache.owned_jokers_hash = Some(owned_jokers_hash);
     cache.hint = hint.clone();
-    hint
+    cache.detail = detail;
+    (hint, detail)
+}
+
+/// Cached variant of [`compute_physics_hint`].
+///
+/// Fast-checks an order-independent additive 128-bit deck multiset signature + public state
+/// hashes before copying/sorting the full deck. On cache hits returns immediately with 0
+/// heap allocations for deck sorting.
+pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -> PhysicsHint {
+    compute_physics_hint_cached_with_detail(game, cache).0
 }

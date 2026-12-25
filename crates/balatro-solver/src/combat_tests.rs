@@ -1366,4 +1366,111 @@ mod tests {
         let direct_red = compute_physics_hint(&red);
         assert_eq!(cached_red, direct_red);
     }
+
+    #[test]
+    fn v34_play_subset_summary_matches_solution_and_entries() {
+        let game = new_selecting_hand_game("V34_SUBSET_SUMMARY_1");
+        let mut buf = SolverScratch::default();
+        let mut subsets = PlaySubsets::default();
+        let (sol, _cands) =
+            solve_combat_with_subsets_and_candidates(&game, true, &mut buf, &mut subsets);
+        let sol = sol.expect("combat solution");
+        let summary = subsets.summary;
+        assert_eq!(summary.total_subsets as usize, subsets.items.len());
+        let expected_clearing = subsets.items.iter().filter(|s| s.feats[2] >= 0.5).count() as u32;
+        assert_eq!(summary.clearing_subsets, expected_clearing);
+        assert!((summary.best_score - sol.expected_score).abs() < 1e-9);
+        assert!((summary.best_chips - sol.best_chips).abs() < 1e-9);
+        assert!((summary.best_mult - sol.best_mult).abs() < 1e-9);
+        assert_eq!(summary.best_len as usize, sol.play_indices.len());
+        let expected_ht = balatro_core::token_encoder::POKER_HAND_NAMES
+            .iter()
+            .position(|&n| n == sol.hand_type)
+            .expect("known hand type");
+        assert_eq!(summary.best_ht_id as usize, expected_ht);
+        let best_feat_score = subsets
+            .items
+            .iter()
+            .map(|s| f64::from(s.feats[0]))
+            .fold(f64::NEG_INFINITY, f64::max);
+        let expected_feat_score = sol.expected_score.max(0.0).ln_1p() / 20.0;
+        assert!((best_feat_score - expected_feat_score).abs() < 1e-5);
+    }
+
+    #[test]
+    fn v34_physics_probe_cached_with_detail_matches_direct_hint_and_cache() {
+        let mut game = new_selecting_hand_game("V34_PROBE_DETAIL_1");
+        let ctx = CostContext::default();
+        let held = Card::new(game.gs.next_sort_id(), centers::J_JOKER, None, 0.0, &ctx);
+        game.gs.areas.emplace(AreaId::Jokers, held, false, false);
+        let shop = Card::new(game.gs.next_sort_id(), centers::J_JOKER, None, 0.0, &ctx);
+        game.gs
+            .areas
+            .emplace(AreaId::ShopJokers, shop, false, false);
+        let direct = compute_physics_hint(&game);
+        let mut cache = PhysicsProbeCache::default();
+        let (cached, detail) = compute_physics_hint_cached_with_detail(&game, &mut cache);
+        assert_eq!(cached, direct);
+        assert_eq!(compute_physics_hint_cached(&game, &mut cache), direct);
+        for v in [
+            detail.base_score_mean,
+            detail.base_chips_mean,
+            detail.base_mult_mean,
+            detail.shop_delta_score_min,
+            detail.shop_delta_score_max,
+            detail.shop_delta_score_mean,
+        ] {
+            assert!(v.is_finite(), "probe detail must be finite: {v}");
+        }
+        assert!(detail.base_score_mean > 0.0);
+        assert!(detail.base_mult_mean > 0.0);
+        assert!(detail.shop_delta_score_min <= detail.shop_delta_score_max);
+        assert!(detail.shop_delta_score_mean >= detail.shop_delta_score_min);
+        assert!(detail.shop_delta_score_mean <= detail.shop_delta_score_max);
+        assert_eq!(detail.shop_delta_score_min, direct.shop_delta_score[0]);
+        assert_eq!(detail.shop_delta_score_max, direct.shop_delta_score[0]);
+        assert!(!detail.shop_sell_required);
+
+        // Fast-path cache hit returns the identical detail without re-running the probe.
+        let (cached2, detail2) = compute_physics_hint_cached_with_detail(&game, &mut cache);
+        assert_eq!(cached2, cached);
+        assert_eq!(detail2, detail);
+
+        // Full joker slots mark sell_required for a non-Negative offer.
+        game.gs.joker_slots = 1.0;
+        let (full_hint, full_detail) = compute_physics_hint_cached_with_detail(&game, &mut cache);
+        assert_eq!(full_hint, compute_physics_hint(&game));
+        assert!(full_detail.shop_sell_required);
+        assert!(full_detail.shop_delta_score_min <= full_detail.shop_delta_score_max);
+    }
+
+    #[test]
+    fn v34_boss_impact_detail_matches_hint_and_zero_without_boss() {
+        use balatro_core::physics_summary::BossImpactDetail;
+
+        let base = boss_impact_snapshot();
+        let mut no_boss = base.clone();
+        no_boss.upcoming_boss_key = None;
+        no_boss.blind = None;
+        let (hint_none, detail_none) = estimate_boss_impact_detail(&no_boss);
+        assert_eq!(hint_none, BossImpactHint::default());
+        assert_eq!(detail_none, BossImpactDetail::default());
+
+        let mut snap = base.clone();
+        snap.blind = Some(boss_impact_blind("bl_wall", 1600.0, false));
+        snap.upcoming_boss_key = Some("bl_wall".to_string().into());
+        let hint_direct = estimate_boss_impact(&snap);
+        let (hint_detail, detail) = estimate_boss_impact_detail(&snap);
+        assert_eq!(hint_detail, hint_direct);
+        assert_eq!(hint_detail, estimate_boss_impact_detail(&snap).0);
+        assert!(detail.unrestricted_score.is_finite() && detail.unrestricted_score > 0.0);
+        assert!(detail.under_boss_score.is_finite() && detail.under_boss_score > 0.0);
+        assert!(detail.chips_target.is_finite() && detail.chips_target > 0.0);
+        assert!(detail.available_hands.is_finite() && detail.available_hands >= 1.0);
+        assert!(detail.rounds_until_boss.is_finite() && detail.rounds_until_boss >= 0.0);
+        assert!(detail.joker_chips.is_finite() && detail.joker_chips >= 0.0);
+        assert!(detail.joker_mult.is_finite() && detail.joker_mult >= 0.0);
+        assert!(detail.joker_x_mult.is_finite() && detail.joker_x_mult >= 0.0);
+        assert_eq!(detail.joker_count, snap.jokers.len() as f64);
+    }
 }

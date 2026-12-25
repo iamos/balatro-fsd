@@ -1971,3 +1971,130 @@ fn vec_env_fdr_shares_config_and_ring_stats() {
     assert_eq!(stats["max_replays"], 2);
     assert!(stats["ring_len"].as_u64().unwrap() <= 4);
 }
+
+#[test]
+fn physics_summary_build_flags_clears_hands_left_and_reserved_zero() {
+    let raw: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/selecting_hand.json"
+    ))
+    .expect("fixture json");
+    let mut snap: StateSnapshot =
+        serde_json::from_value(raw["snapshot"].clone()).expect("snapshot");
+    snap.hands_left = 1;
+    snap.discards_left = 0;
+    snap.blind_chips = 1000.0;
+    snap.chips = 0.0;
+    snap.blind = None;
+    let sol = CombatSolution {
+        play_indices: vec![0, 1, 2, 3, 4],
+        joker_swaps: Vec::new(),
+        expected_score: 1500.0,
+        hand_type: "Flush".to_string(),
+        clears_blind: true,
+        top_hands: Vec::new(),
+        best_discard_ev: 9.0,
+        discard_upgrade_prob: 0.9,
+        best_chips: 100.0,
+        best_mult: 15.0,
+    };
+    let subsets = PlaySubsets {
+        items: Vec::new(),
+        summary: balatro_solver::PlaySubsetSummary {
+            total_subsets: 10,
+            clearing_subsets: 3,
+            best_score: 1500.0,
+            best_chips: 100.0,
+            best_mult: 15.0,
+            best_ht_id: 6,
+            best_len: 5,
+            best_scoring_count: 5,
+        },
+    };
+    use ps_idx::*;
+    let s = build_physics_summary(
+        &snap,
+        Some(&sol),
+        &subsets,
+        &BossImpactDetail::default(),
+        &ProbePhysicsDetail::default(),
+    );
+    assert_eq!(s.get(ANY_SUBSET_CLEARS), 1.0);
+    assert!((s.get(NUM_CLEARING_SUBSETS) - 3.0 / 256.0).abs() < 1e-6);
+    assert!((s.get(CLEAR_FRACTION) - 0.3).abs() < 1e-6);
+    assert!((s.get(MAX_SUBSET_SCORE_RATIO) - 1.5).abs() < 1e-6);
+    assert_eq!(s.get(HANDS_LEFT_1), 1.0);
+    assert_eq!(s.get(DISCARDS_LEFT_0), 1.0);
+    assert_eq!(s.get(CLEARS_AND_HL1), 1.0);
+    assert_eq!(s.get(CLEARS_WITH_CHIPS), 1.0);
+    assert!(s.values[50..].iter().all(|&v| v == 0.0));
+    assert!(s.values.iter().all(|v| v.is_finite()));
+    // Heuristic CombatSolution fields (best_discard_ev / discard_upgrade_prob) are ignored.
+    let mut sol_heuristic_changed = sol.clone();
+    sol_heuristic_changed.best_discard_ev = 0.0;
+    sol_heuristic_changed.discard_upgrade_prob = 0.0;
+    let s_same = build_physics_summary(
+        &snap,
+        Some(&sol_heuristic_changed),
+        &subsets,
+        &BossImpactDetail::default(),
+        &ProbePhysicsDetail::default(),
+    );
+    assert_eq!(s, s_same);
+
+    // Non-clearing subset summary still records direct blind clear from solution/score.
+    let mut subsets0 = subsets.clone();
+    subsets0.summary.clearing_subsets = 0;
+    let mut sol_no_direct = sol.clone();
+    sol_no_direct.clears_blind = false;
+    let s_clears_by_score = build_physics_summary(
+        &snap,
+        Some(&sol_no_direct),
+        &subsets0,
+        &BossImpactDetail::default(),
+        &ProbePhysicsDetail::default(),
+    );
+    assert_eq!(s_clears_by_score.get(ANY_SUBSET_CLEARS), 0.0);
+    assert_eq!(s_clears_by_score.get(CLEARS_WITH_CHIPS), 1.0);
+    // Lookahead leaves pass default PlaySubsets (subset aggregate unavailable).
+    let s_default_subsets = build_physics_summary(
+        &snap,
+        Some(&sol),
+        &PlaySubsets::default(),
+        &BossImpactDetail::default(),
+        &ProbePhysicsDetail::default(),
+    );
+    assert_eq!(s_default_subsets.get(ANY_SUBSET_CLEARS), 0.0);
+    assert_eq!(s_default_subsets.get(CLEARS_WITH_CHIPS), 1.0);
+}
+
+#[test]
+fn physics_summary_env_reset_and_step_are_finite_snapshot_coupled_and_reserved_zero() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "V34_PHYS_SUMMARY_".to_string(),
+        100,
+        "v2",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(77)).expect("reset");
+    let s = env.physics_summary;
+    assert!(s.values.iter().all(|v| v.is_finite()));
+    assert!(s.values[50..].iter().all(|&v| v == 0.0));
+    let expected_dollars = env.snapshot.dollars as f64 / 100.0;
+    assert!((f64::from(s.get(ps_idx::DOLLARS_100)) - expected_dollars).abs() < 1e-6);
+
+    let action = (0..env.num_macro_actions)
+        .find(|&i| env.action_mask[i])
+        .expect("legal action");
+    env.step(action, false).expect("step");
+    let s2 = env.physics_summary;
+    assert!(s2.values.iter().all(|v| v.is_finite()));
+    assert!(s2.values[50..].iter().all(|&v| v == 0.0));
+}

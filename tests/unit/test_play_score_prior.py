@@ -42,16 +42,17 @@ class PlayScorePriorUnitTest(unittest.TestCase):
         masks[1, 0] = 0b1
         masks[1, 1] = 0b10
         feats = torch.randn(b, m, 10, generator=gen)
-        # feats[..., 0] is ln(1 + score) / 16.
-        # Row 0 valid slots (0..2): scores 10, 5, 2 -> ratios 1, 6/11, 3/11.
-        feats[0, 0, 0] = math.log1p(10.0) / 16.0
-        feats[0, 1, 0] = math.log1p(5.0) / 16.0
-        feats[0, 2, 0] = math.log1p(2.0) / 16.0
-        feats[0, 3, 0] = math.log1p(99.0) / 16.0  # invalid slot, must be ignored
-        feats[0, 4, 0] = math.log1p(500.0) / 16.0  # invalid slot, must be ignored
-        # Row 1 valid slots (0..1): scores 3, 1 -> ratios 1, 2/4.
-        feats[1, 0, 0] = math.log1p(3.0) / 16.0
-        feats[1, 1, 0] = math.log1p(1.0) / 16.0
+        # feats[..., 0] is ln(1 + score) / 20 (combat.rs); the head multiplies the
+        # log-diff by 16, so the effective ratio is ((1+s)/(1+smax)) ** 0.8.
+        # Row 0 valid slots (0..2): scores 10, 5, 2 -> ratios 1, (6/11)**0.8, (3/11)**0.8.
+        feats[0, 0, 0] = math.log1p(10.0) / 20.0
+        feats[0, 1, 0] = math.log1p(5.0) / 20.0
+        feats[0, 2, 0] = math.log1p(2.0) / 20.0
+        feats[0, 3, 0] = math.log1p(99.0) / 20.0  # invalid slot, must be ignored
+        feats[0, 4, 0] = math.log1p(500.0) / 20.0  # invalid slot, must be ignored
+        # Row 1 valid slots (0..1): scores 3, 1 -> ratios 1, (2/4)**0.8.
+        feats[1, 0, 0] = math.log1p(3.0) / 20.0
+        feats[1, 1, 0] = math.log1p(1.0) / 20.0
         counts = torch.tensor([3, 2], dtype=torch.long)
         return cls_out, hand_out, hand_valid, masks, feats, counts
 
@@ -72,8 +73,8 @@ class PlayScorePriorUnitTest(unittest.TestCase):
 
         expected_ratio = torch.tensor(
             [
-                [1.0, 6.0 / 11.0, 3.0 / 11.0, 0.0, 0.0],
-                [1.0, 0.5, 0.0, 0.0, 0.0],
+                [1.0, (6.0 / 11.0) ** 0.8, (3.0 / 11.0) ** 0.8, 0.0, 0.0],
+                [1.0, 0.5 ** 0.8, 0.0, 0.0, 0.0],
             ]
         )
         valid = torch.arange(feats.shape[1]).unsqueeze(0) < counts.unsqueeze(1)
