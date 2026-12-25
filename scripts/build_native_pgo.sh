@@ -10,7 +10,9 @@ CARGO_JOBS="${CARGO_BUILD_JOBS:-8}"
 TARGET_TRIPLE="${RUST_TARGET_TRIPLE:-aarch64-apple-darwin}"
 BASE_RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup -C target-cpu=native"
 
-# Resolve llvm-profdata: explicit env -> rustc sysroot -> PATH -> Xcode xcrun.
+# Resolve llvm-profdata: explicit env -> rustc sysroot -> PATH -> Homebrew LLVM -> Xcode xcrun.
+# Prefer a recent Homebrew LLVM over Xcode's older tool because Rust raw profile
+# format versions must match the rustc LLVM version (e.g. raw v11 on LLVM 23).
 resolve_llvm_profdata() {
     if [ -n "${LLVM_PROFDATA:-}" ] && [ -x "$LLVM_PROFDATA" ]; then
         echo "$LLVM_PROFDATA"
@@ -27,6 +29,25 @@ resolve_llvm_profdata() {
         command -v llvm-profdata
         return 0
     fi
+    local brew_prefix=""
+    if command -v brew >/dev/null 2>&1; then
+        brew_prefix="$(brew --prefix llvm 2>/dev/null || true)"
+    fi
+    local brew_candidates=()
+    if [ -n "$brew_prefix" ]; then
+        brew_candidates+=("$brew_prefix/bin/llvm-profdata")
+    fi
+    brew_candidates+=(
+        "/opt/homebrew/opt/llvm/bin/llvm-profdata"
+        "/usr/local/opt/llvm/bin/llvm-profdata"
+    )
+    local brew_cand
+    for brew_cand in "${brew_candidates[@]}"; do
+        if [ -x "$brew_cand" ]; then
+            echo "$brew_cand"
+            return 0
+        fi
+    done
     if command -v xcrun >/dev/null 2>&1; then
         cand="$(xcrun -f llvm-profdata 2>/dev/null || true)"
         if [ -n "$cand" ] && [ -x "$cand" ]; then
@@ -42,7 +63,9 @@ if [ -z "$LLVM_PROFDATA_BIN" ]; then
     echo "ERROR: llvm-profdata not found (set LLVM_PROFDATA, install rustup llvm-tools-preview, or install Xcode CLI tools)." >&2
     exit 1
 fi
+LLVM_PROFDATA_VERSION="$("$LLVM_PROFDATA_BIN" --version 2>/dev/null | head -n 1 || true)"
 echo "[PGO] Using llvm-profdata: $LLVM_PROFDATA_BIN"
+echo "[PGO] llvm-profdata version: ${LLVM_PROFDATA_VERSION:-unknown}"
 
 if [ ! -x "$PYTHON_BIN" ]; then
     echo "ERROR: Python interpreter not found at $PYTHON_BIN" >&2
