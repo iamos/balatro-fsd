@@ -64,6 +64,7 @@ from balatro_fsd.training.token_model import (
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
     PHYSICS_SKIP_PARAM_PREFIXES,
+    compute_mlp_l2_ratios,
     compute_skip_l2_ratios,
     model_kwargs_from_config,
     model_uses_privileged_inputs,
@@ -171,6 +172,10 @@ CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
     "value_priv_skip_shop.",
     "value_priv_extra_combat.",
     "value_priv_extra_shop.",
+    "value_skip_mlp_combat.",
+    "value_skip_mlp_shop.",
+    "value_priv_skip_mlp_combat.",
+    "value_priv_skip_mlp_shop.",
     "critic_mlp.",
 )
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
@@ -268,6 +273,20 @@ def _classify_param_module(name: str) -> str:
     ):
         return "macro_head"
     return "encoder"
+
+
+def lr_warmup_factor(
+    local_cycle: int, warmup_cycles: int, min_frac: float = 0.1
+) -> float:
+    """Linear LR warmup multiplier ramping `min_frac -> 1.0` over `warmup_cycles`."""
+    wc = int(warmup_cycles)
+    if wc <= 0 or int(local_cycle) >= wc - 1:
+        return 1.0
+    if wc == 1:
+        return 1.0
+    c = max(0, int(local_cycle))
+    lo = float(min_frac)
+    return lo + (1.0 - lo) * (float(c) / float(wc - 1))
 
 
 def update_ema_state_dict(
@@ -631,6 +650,7 @@ def ppo_update(
     )
     policy_losses: list[float] = []
     value_losses: list[float] = []
+    val_calib_losses: list[float] = []
     entropy_losses: list[float] = []
     macro_entropies: list[float] = []
     shop_ent_weighted_sum = 0.0
@@ -888,6 +908,8 @@ def ppo_update(
                 ).mean()
 
                 values = out["value"].float().reshape(-1)
+                val_calib_coef = float(getattr(args, "val_calib_coef", 0.0) or 0.0)
+                val_calib_loss = values.new_zeros(())
                 if hl_targets_all is not None:
                     if (
                         "value_logits_priv" in out
@@ -906,9 +928,29 @@ def ppo_update(
                             hl_targets_all[sub_idx] * log_probs_pub
                         ).sum(dim=-1).mean()
                         value_loss = vf_loss_priv + vf_loss_pub
+                        if val_calib_coef > 0.0:
+                            ret_f = returns_t[sub_idx].float().reshape(-1)
+                            val_calib_priv = F.smooth_l1_loss(
+                                out["value_priv"].float().reshape(-1),
+                                ret_f,
+                                beta=0.5,
+                            )
+                            val_calib_pub = F.smooth_l1_loss(
+                                out["value_pub"].float().reshape(-1),
+                                ret_f,
+                                beta=0.5,
+                            )
+                            val_calib_loss = val_calib_priv + val_calib_pub
+                            value_loss = value_loss + val_calib_coef * val_calib_loss
                     else:
                         log_probs_v = F.log_softmax(out["value_logits"].float(), dim=-1)
                         value_loss = -(hl_targets_all[sub_idx] * log_probs_v).sum(dim=-1).mean()
+                        if val_calib_coef > 0.0:
+                            ret_f = returns_t[sub_idx].float().reshape(-1)
+                            val_calib_loss = F.smooth_l1_loss(
+                                values, ret_f, beta=0.5
+                            )
+                            value_loss = value_loss + val_calib_coef * val_calib_loss
                 elif "value_priv" in out and "value_pub" in out:
                     value_loss = clipped_value_loss(
                         out["value_priv"].float().reshape(-1),
@@ -1102,6 +1144,7 @@ def ppo_update(
                 micro_stats: dict[str, torch.Tensor] = {
                     "policy": policy_loss.detach(),
                     "value": value_loss.detach(),
+                    "val_calib": val_calib_loss.detach(),
                     "entropy": entropy_loss.detach(),
                     "kl_t1": kl_t1.detach(),
                     "kl_temp": kl_temp_samples.mean().detach(),
@@ -1186,6 +1229,7 @@ def ppo_update(
                     stat_sums.get("shop_ent_cnt", zero_s).float(),
                     stat_sums.get("pack_ent_sum", zero_s).float(),
                     stat_sums.get("pack_ent_cnt", zero_s).float(),
+                    stat_sums.get("val_calib", zero_s).float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
@@ -1229,6 +1273,7 @@ def ppo_update(
                 if float(r[15]) > 0.0:
                     pack_ent_weighted_sum += float(r[14])
                     pack_ent_weighted_cnt += float(r[15])
+                val_calib_losses.append(float(r[16]))
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -1272,6 +1317,7 @@ def ppo_update(
         "epochs_run": epochs_run,
         "policy_loss": _mean(policy_losses),
         "value_loss": _mean(value_losses),
+        "val_calib_loss": _mean(val_calib_losses),
         "entropy_loss": _mean(entropy_losses),
         "macro_entropy": _mean(macro_entropies),
         "shop_entropy": (
@@ -2513,6 +2559,7 @@ def fresh_token_config(
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     separate_physics_skip_heads: bool = False,
+    use_nonlinear_physics_skip: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
@@ -2569,6 +2616,7 @@ def fresh_token_config(
         "use_physics_skip": bool(use_physics_skip),
         "physics_skip_dim": int(physics_skip_dim),
         "separate_physics_skip_heads": bool(separate_physics_skip_heads),
+        "use_nonlinear_physics_skip": bool(use_nonlinear_physics_skip),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
     }
 
@@ -2592,6 +2640,7 @@ def init_fresh_token_model(
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     separate_physics_skip_heads: bool = False,
+    use_nonlinear_physics_skip: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
@@ -2614,6 +2663,7 @@ def init_fresh_token_model(
         use_physics_skip=use_physics_skip,
         physics_skip_dim=physics_skip_dim,
         separate_physics_skip_heads=separate_physics_skip_heads,
+        use_nonlinear_physics_skip=use_nonlinear_physics_skip,
         use_dual_privileged_critic=use_dual_privileged_critic,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
@@ -2749,6 +2799,7 @@ def run_ppo(
     want_physics_skip_dim = int(
         getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM
     )
+    want_nonlinear_skip = bool(getattr(args, "use_nonlinear_physics_skip", False))
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
@@ -2777,6 +2828,7 @@ def run_ppo(
             use_physics_skip=want_physics_skip,
             physics_skip_dim=want_physics_skip_dim,
             separate_physics_skip_heads=want_separate_skip,
+            use_nonlinear_physics_skip=want_nonlinear_skip,
             use_dual_privileged_critic=want_dual_priv,
         )
         print(
@@ -2813,7 +2865,9 @@ def run_ppo(
                 want_physics_skip_dim if want_physics_skip else None
             ),
             separate_physics_skip_heads=True if want_separate_skip else None,
+            use_nonlinear_physics_skip=True if want_nonlinear_skip else None,
             use_dual_privileged_critic=True if want_dual_priv else None,
+            use_ema=bool(getattr(args, "init_from_ema", False)),
         )
         ensure_obs_version_match(
             cfg,
@@ -2825,6 +2879,9 @@ def run_ppo(
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
     cfg["separate_physics_skip_heads"] = bool(
         getattr(model, "separate_physics_skip_heads", False)
+    )
+    cfg["use_nonlinear_physics_skip"] = bool(
+        getattr(model, "use_nonlinear_physics_skip", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
@@ -3227,6 +3284,7 @@ def run_ppo(
             input_checkpoint is not None
             and input_checkpoint.exists()
             and not bool(getattr(args, "reset_online_state", False))
+            and not bool(getattr(args, "init_from_ema", False))
         ):
             raw_ckpt_ema = torch.load(
                 input_checkpoint, map_location="cpu", weights_only=True
@@ -3578,6 +3636,9 @@ def run_ppo(
                 "separate_physics_skip_heads": bool(
                     getattr(model, "separate_physics_skip_heads", False)
                 ),
+                "use_nonlinear_physics_skip": bool(
+                    getattr(model, "use_nonlinear_physics_skip", False)
+                ),
                 "use_dual_privileged_critic": bool(
                     getattr(model, "use_dual_privileged_critic", False)
                 ),
@@ -3761,7 +3822,10 @@ def run_ppo(
                     model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
                 )
                 lr_factor = linear_lr_factor(progress, float(getattr(args, "lr_min_frac", 1.0)))
-                lr_now = float(args.lr) * lr_factor
+                warmup_mult = lr_warmup_factor(
+                    local_cycle, int(getattr(args, "lr_warmup_cycles", 0) or 0)
+                )
+                lr_now = float(args.lr) * lr_factor * warmup_mult
             for group in optimizer.param_groups:
                 group["lr"] = lr_now * float(group.get("lr_mult", 1.0))
             print(
@@ -4238,7 +4302,12 @@ def run_ppo(
                 f"approx_kl={ppo_stats['approx_kl']:.4f} "
                 f"clip={ppo_stats['clip_fraction']:.3f} "
                 f"pg={ppo_stats['policy_loss']:.4f} vf={ppo_stats['value_loss']:.4f} "
-                f"kl_t1={ppo_stats['teacher_kl_t1']:.4f} "
+                + (
+                    f"val_calib={ppo_stats.get('val_calib_loss', 0.0):.4f} "
+                    if float(getattr(args, "val_calib_coef", 0.0) or 0.0) > 0.0
+                    else ""
+                )
+                + f"kl_t1={ppo_stats['teacher_kl_t1']:.4f} "
                 f"kl_t15={ppo_stats['teacher_kl_temp']:.4f} epochs={ppo_stats['epochs_run']} "
                 f"macro_ent={ppo_stats.get('macro_entropy', 0.0):.4f}"
                 + (
@@ -4392,6 +4461,7 @@ def run_ppo(
             mod_upd_now = ppo_stats.get("module_update_ratios") or {}
             mod_gn_now = ppo_stats.get("module_grad_norms") or {}
             skip_l2_now = compute_skip_l2_ratios(model)
+            mlp_l2_now = compute_mlp_l2_ratios(model)
             def _opt_round(v: Any) -> float | None:
                 if v is None:
                     return None
@@ -4418,6 +4488,12 @@ def run_ppo(
                 + " ".join(f"{k}={v:.4f}" for k, v in skip_l2_now.items())
                 + "]"
                 if skip_l2_now
+                else ""
+            ) + (
+                " mlp_l2=["
+                + " ".join(f"{k}={v:.4f}" for k, v in mlp_l2_now.items())
+                + "]"
+                if mlp_l2_now
                 else ""
             )
             print(
@@ -4450,6 +4526,8 @@ def run_ppo(
                 "pre_ev_blind_pub": pre_ev_blind_pub,
                 "pre_ev_shop_pub": pre_ev_shop_pub,
                 "skip_l2_ratios": skip_l2_now or None,
+                "mlp_l2_ratios": mlp_l2_now or None,
+                "val_calib_loss": ppo_stats.get("val_calib_loss", 0.0),
                 "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
                 "beta": beta,
                 "progress": progress,

@@ -970,7 +970,15 @@ def build_v32a_segment_spec(
         eval_n_threads=int(args.eval_n_threads),
         eval_torch_threads=int(args.eval_torch_threads),
         segment_start_global_cycle=int(online.get("ppo_cycle", 0) or 0),
-        extra_train_flags=_extra_v32a_train_flags(args),
+        extra_train_flags=_extra_v32a_train_flags(args)
+        + (
+            ["--init-from-ema"]
+            if (
+                bool(getattr(args, "start_checkpoint_use_ema", False))
+                and seg_num == int(args.start_segment)
+            )
+            else []
+        ),
         extra_eval_flags=(
             ["--use-ema-eval"] if bool(getattr(args, "use_ema_eval", False)) else []
         ),
@@ -1272,6 +1280,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cutoff-time", default=None)
     p.add_argument("--ema-decay", type=float, default=0.0)
     p.add_argument("--use-ema-eval", action="store_true", default=False)
+    p.add_argument("--start-checkpoint-use-ema", action="store_true", default=False)
     p.add_argument("--extra-train-flag", action="append", default=[])
     p.add_argument("--dry-run", action="store_true")
     return p

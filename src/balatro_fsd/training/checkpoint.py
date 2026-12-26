@@ -115,6 +115,10 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
     "value_priv_skip_shop.",
     "value_priv_extra_combat.",
     "value_priv_extra_shop.",
+    "value_skip_mlp_combat.",
+    "value_skip_mlp_shop.",
+    "value_priv_skip_mlp_combat.",
+    "value_priv_skip_mlp_shop.",
     "p_win_head.",
     "ante_head.",
     "critic_mlp.",
@@ -425,6 +429,7 @@ def load_token_checkpoint(
     use_physics_skip: bool | None = None,
     physics_skip_dim: int | None = None,
     separate_physics_skip_heads: bool | None = None,
+    use_nonlinear_physics_skip: bool | None = None,
     use_dual_privileged_critic: bool | None = None,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
@@ -501,6 +506,9 @@ def load_token_checkpoint(
     if separate_physics_skip_heads is not None:
         kwargs["separate_physics_skip_heads"] = bool(separate_physics_skip_heads)
         cfg["separate_physics_skip_heads"] = bool(separate_physics_skip_heads)
+    if use_nonlinear_physics_skip is not None:
+        kwargs["use_nonlinear_physics_skip"] = bool(use_nonlinear_physics_skip)
+        cfg["use_nonlinear_physics_skip"] = bool(use_nonlinear_physics_skip)
     if use_dual_privileged_critic is not None:
         kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
         cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
@@ -555,6 +563,21 @@ def load_token_checkpoint(
                 ("readout_queries", "readout_attn.", "readout_norm.", "readout_proj.")
             )
         ]
+        skip_mlp_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_nonlinear_physics_skip", False)
+            and k.startswith(
+                (
+                    "pointer_type_skip_mlp_combat.",
+                    "pointer_type_skip_mlp_shop.",
+                    "value_skip_mlp_combat.",
+                    "value_skip_mlp_shop.",
+                    "value_priv_skip_mlp_combat.",
+                    "value_priv_skip_mlp_shop.",
+                )
+            )
+        ]
         subset_missing = [
             k
             for k in missing
@@ -567,6 +590,7 @@ def load_token_checkpoint(
             if k not in subset_missing
             and k not in prior_missing
             and k not in readout_missing
+            and k not in skip_mlp_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -587,6 +611,19 @@ def load_token_checkpoint(
             with torch.no_grad():
                 model.readout_proj.weight.zero_()
                 model.readout_proj.bias.zero_()
+        if skip_mlp_missing:
+            with torch.no_grad():
+                for _mlp_name in (
+                    "pointer_type_skip_mlp_combat",
+                    "pointer_type_skip_mlp_shop",
+                    "value_skip_mlp_combat",
+                    "value_skip_mlp_shop",
+                    "value_priv_skip_mlp_combat",
+                    "value_priv_skip_mlp_shop",
+                ):
+                    _mlp = getattr(model, _mlp_name, None)
+                    if _mlp is not None:
+                        _mlp.fc2.weight.zero_()
         if critic_missing:
             with torch.no_grad():
                 model.critic_mlp.base.weight.copy_(model.value_head.weight)

@@ -185,6 +185,40 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--use-nonlinear-physics-skip",
+        action="store_true",
+        help=(
+            "Enable v36a 2-layer zero-init Residual MLP over physics_summary(64d) "
+            "added to linear physics-skip outputs (default off = 0-ULP legacy)."
+        ),
+    )
+    parser.add_argument(
+        "--val-calib-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight for fp32 SmoothL1(beta=0.5) HL-Gauss expectation calibration loss "
+            "added to vf_loss (default 0.0 = OFF; v36a uses 0.15)."
+        ),
+    )
+    parser.add_argument(
+        "--lr-warmup-cycles",
+        type=int,
+        default=0,
+        help=(
+            "Linear LR warmup cycles (0.1*base_lr -> 1.0*base_lr, preserving skip lr_mult) "
+            "for fresh optimizers (default 0 = OFF; v36a uses 10)."
+        ),
+    )
+    parser.add_argument(
+        "--init-from-ema",
+        action="store_true",
+        help=(
+            "Load ema_state_dict weights instead of online state_dict when warm-starting "
+            "from --checkpoint / --init-checkpoint."
+        ),
+    )
+    parser.add_argument(
         "--physics-skip-dim",
         type=int,
         default=PHYSICS_SUMMARY_DIM,

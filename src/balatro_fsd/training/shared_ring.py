@@ -575,6 +575,10 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             kwargs["separate_physics_skip_heads"] = bool(
                 flags["separate_physics_skip_heads"]
             )
+        if "use_nonlinear_physics_skip" in flags:
+            kwargs["use_nonlinear_physics_skip"] = bool(
+                flags["use_nonlinear_physics_skip"]
+            )
         if "use_dual_privileged_critic" in flags:
             kwargs["use_dual_privileged_critic"] = bool(
                 flags["use_dual_privileged_critic"]

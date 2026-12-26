@@ -331,6 +331,26 @@ class SubsetScorerHead(nn.Module):
         return logits.masked_fill(~valid_mask, -1.0e9)
 
 
+class PhysicsSkipResidualMLP(nn.Module):
+    """2-layer zero-init residual MLP over the 64d pure-physics summary vector.
+
+    Architecture: Linear(in_dim, 128) -> LayerNorm(128) -> GELU -> Linear(128, out_dim, bias=False).
+    Final projection weight is initialized to exact zero so step-0 warm-start from a
+    linear physics-skip checkpoint is 0-ULP identical.
+    """
+
+    def __init__(self, in_dim: int, out_dim: int, hidden_dim: int = 128) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(int(in_dim), int(hidden_dim))
+        self.ln = nn.LayerNorm(int(hidden_dim))
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(int(hidden_dim), int(out_dim), bias=False)
+        nn.init.zeros_(self.fc2.weight)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.act(self.ln(self.fc1(x))))
+
+
 class BalatroEntityTokenTransformer(nn.Module):
     """Transformer over `GLOBAL + entity-group tokens + context tokens`.
 
@@ -389,6 +409,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_physics_skip: bool = False,
         physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
         separate_physics_skip_heads: bool = False,
+        use_nonlinear_physics_skip: bool = False,
         use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
@@ -610,6 +631,14 @@ class BalatroEntityTokenTransformer(nn.Module):
         if self.separate_physics_skip_heads and not self.use_physics_skip:
             raise ValueError(
                 "separate_physics_skip_heads=True requires use_physics_skip=True"
+            )
+        self.use_nonlinear_physics_skip = bool(use_nonlinear_physics_skip)
+        if self.use_nonlinear_physics_skip and (
+            not self.use_physics_skip or not self.use_split_phase_heads
+        ):
+            raise ValueError(
+                "use_nonlinear_physics_skip=True requires use_physics_skip=True and "
+                "use_split_phase_heads=True"
             )
         self.base_head_in_dim = (
             d_model * 2
@@ -887,6 +916,37 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.value_priv_skip_shop = None
             self.value_priv_extra_combat = None
             self.value_priv_extra_shop = None
+
+        if self.use_nonlinear_physics_skip:
+            self.pointer_type_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
+                PhysicsSkipResidualMLP(self.physics_skip_dim, POINTER_NUM_ACTION_TYPES, 128)
+            )
+            self.pointer_type_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
+                PhysicsSkipResidualMLP(self.physics_skip_dim, POINTER_NUM_ACTION_TYPES, 128)
+            )
+            self.value_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
+                PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+            )
+            self.value_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
+                PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+            )
+            if self.use_dual_privileged_critic:
+                self.value_priv_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
+                    PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+                )
+                self.value_priv_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
+                    PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+                )
+            else:
+                self.value_priv_skip_mlp_combat = None
+                self.value_priv_skip_mlp_shop = None
+        else:
+            self.pointer_type_skip_mlp_combat = None
+            self.pointer_type_skip_mlp_shop = None
+            self.value_skip_mlp_combat = None
+            self.value_skip_mlp_shop = None
+            self.value_priv_skip_mlp_combat = None
+            self.value_priv_skip_mlp_shop = None
 
         self.enable_subset_scorer = bool(enable_subset_scorer)
         if "hand" in self.token_groups:
@@ -1315,6 +1375,14 @@ class BalatroEntityTokenTransformer(nn.Module):
                 else:
                     c_out = self.pointer_type_head_combat(cls_out)
                     s_out = self.pointer_type_head_shop(cls_out)
+                if self.use_nonlinear_physics_skip:
+                    assert (
+                        self.pointer_type_skip_mlp_combat is not None
+                        and self.pointer_type_skip_mlp_shop is not None
+                    )
+                    phys_in = cls_out[:, -self.physics_skip_dim :]
+                    c_out = c_out + self.pointer_type_skip_mlp_combat(phys_in)
+                    s_out = s_out + self.pointer_type_skip_mlp_shop(phys_in)
                 return torch.where(is_combat, c_out, s_out)
             assert self.pointer_type_head is not None
             return self.pointer_type_head(cls_out)
@@ -2101,6 +2169,14 @@ class BalatroEntityTokenTransformer(nn.Module):
                 else:
                     vc = self.value_head_combat(value_in)
                     vs = self.value_head_shop(value_in)
+                if self.use_nonlinear_physics_skip:
+                    assert (
+                        self.value_skip_mlp_combat is not None
+                        and self.value_skip_mlp_shop is not None
+                    )
+                    phys_val_in = value_in[:, -self.physics_skip_dim :]
+                    vc = vc + self.value_skip_mlp_combat(phys_val_in)
+                    vs = vs + self.value_skip_mlp_shop(phys_val_in)
                 raw_v = torch.where(is_combat, vc, vs)
                 if self.critic_mode == "hl_gauss":
                     value_logits_pub_out = raw_v
@@ -2167,6 +2243,14 @@ class BalatroEntityTokenTransformer(nn.Module):
                     else:
                         vpc = self.value_head_priv_combat(priv_in)
                         vps = self.value_head_priv_shop(priv_in)
+                    if self.use_nonlinear_physics_skip:
+                        assert (
+                            self.value_priv_skip_mlp_combat is not None
+                            and self.value_priv_skip_mlp_shop is not None
+                        )
+                        phys_priv_in = value_in[:, -self.physics_skip_dim :].detach()
+                        vpc = vpc + self.value_priv_skip_mlp_combat(phys_priv_in)
+                        vps = vps + self.value_priv_skip_mlp_shop(phys_priv_in)
                     raw_v_priv = torch.where(is_combat, vpc, vps)
                     if self.critic_mode == "hl_gauss":
                         value_logits_priv_out = raw_v_priv
@@ -2194,6 +2278,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             "policy_logits": policy_logits,
             "value": value,
             "features": cls_out,
+            "head_in": head_in,
         }
         if value_pub_out is not None:
             out["value_pub"] = value_pub_out
@@ -2336,6 +2421,9 @@ def model_kwargs_from_config(
         "separate_physics_skip_heads": bool(
             cfg.get("separate_physics_skip_heads", False)
         ),
+        "use_nonlinear_physics_skip": bool(
+            cfg.get("use_nonlinear_physics_skip", False)
+        ),
         "use_dual_privileged_critic": bool(
             cfg.get("use_dual_privileged_critic", False)
         ),
@@ -2373,7 +2461,38 @@ PHYSICS_SKIP_PARAM_PREFIXES: tuple[str, ...] = (
     "value_skip_shop.",
     "value_priv_skip_combat.",
     "value_priv_skip_shop.",
+    "value_priv_extra_combat.",
+    "value_priv_extra_shop.",
+    "pointer_type_skip_mlp_combat.",
+    "pointer_type_skip_mlp_shop.",
+    "value_skip_mlp_combat.",
+    "value_skip_mlp_shop.",
+    "value_priv_skip_mlp_combat.",
+    "value_priv_skip_mlp_shop.",
 )
+
+
+def compute_mlp_l2_ratios(model: object) -> dict[str, float]:
+    """Return `mlp_fc2_l2 / max(base_l2, 1e-12)` for nonlinear physics-skip MLPs."""
+    if not bool(getattr(model, "use_nonlinear_physics_skip", False)):
+        return {}
+    pairs = (
+        ("pol_combat", "pointer_type_head_combat", "pointer_type_skip_mlp_combat"),
+        ("pol_shop", "pointer_type_head_shop", "pointer_type_skip_mlp_shop"),
+        ("val_combat", "value_head_combat", "value_skip_mlp_combat"),
+        ("val_shop", "value_head_shop", "value_skip_mlp_shop"),
+    )
+    out: dict[str, float] = {}
+    with torch.no_grad():
+        for label, head_name, mlp_name in pairs:
+            head = getattr(model, head_name, None)
+            mlp = getattr(model, mlp_name, None)
+            if head is None or mlp is None:
+                continue
+            base_l2 = float(head.weight.detach().float().norm().item())
+            mlp_l2 = float(mlp.fc2.weight.detach().float().norm().item())
+            out[label] = round(mlp_l2 / max(base_l2, 1e-12), 6)
+    return out
 
 
 def model_uses_privileged_inputs(model: object) -> bool:
