@@ -208,3 +208,13 @@
    - **통계적 유의성 필터**: **`delta_pwin >= 0.05` AND `z >= 1.645`** (합성 SE z-score) 통과 건만 증류셋에 채택.
    - **자동 과적합/붕괴 차단**: **`exit_acc > 0.95`** 또는 **`sub_ent < 0.80`** 감지 시 `beta`를 즉시 절반(`beta *= 0.5`)으로 감쇠.
    - **순수 물리 원칙**: Rust `crates/` 내 전략 휴리스틱 **0줄**, Public-State-Only(`privileged=None` at review/eval/inference), `softmax`/`KL`/`HL-Gauss`/`CE` 전부 **fp32** 유지.
+
+5. **Fast Reanalyze Hardware Preset (fp32-only, M5 Ultra / MPS, `feat/cli-presets` 정합)**:
+   - 다음 세대 `EXIT_TRAIN_0..1999` Pool Reanalyze 기본 권장 플래그(`scripts/review_lost_games.py`, **2,000시드 ~4~5분 목표**):
+     ```bash
+     --rollout-engine pool --pool-subpools 2 --pool-slots 1024 \
+     --rayon-threads 24 --n-threads 24 --replay-slots 256 \
+     --n-slots 128 --torch-threads 2 --device mps
+     ```
+   - **정밀도 정책 (strict fp32)**: `AGENTS.md` §7.1-6 원칙에 따라 **Encoder `bf16` autocast는 적용하지 않고 전 구간 fp32를 유지**한다.
+   - 추가 허용 최적화(fp32 동치 유지): `torch.inference_mode()` 전환 및 2-프로세스 MPS 샤딩(`0..999` + `1000..1999`).
