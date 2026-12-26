@@ -80,14 +80,18 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:12346/ `
 `F9` 자동 새 런 ON/OFF)를 지원합니다.
 
 ```powershell
+# PowerShell 실행 정책 무관 원클릭 Zero-Shell 설정 (모드 복사 + fsd_hud_config.json 자동 생성)
+python scripts\win11\setup_zero_shell.py
+
+# 또는 수동 PowerShell 설치 스크립트 (HUD 파일만 복사)
 .\scripts\win11\install_hud_mod.ps1
 # -> %APPDATA%\Balatro\Mods\BalatroFSD_HUD\ 로 복사됨
 ```
 
-설치 후 Balatro를 재시작하면 자동 로드됩니다. `run_balatrobot_agent.py`는
-Windows에서 `%APPDATA%\Balatro\Mods\BalatroFSD_HUD` 폴더가 존재하면 자동으로
-감지하여 `fsd_hud_state.json`을 원자적으로 갱신하고 `fsd_hud_control.json`의
-`F8`/`F9` 제어 신호를 반영합니다.
+설치 후 Balatro를 재시작하면 자동 로드됩니다. `fsd_hud_config.json`의
+`auto_launch: true`(기본)면 게임 로드 후 콘솔 창 없이 `scripts/run_balatrobot_agent.py`가
+백그라운드(`--wait-for-server --exit-on-disconnect --single-instance-lock`)로 자동 실행됩니다.
+`F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF), `F10`(수동 재기동) 핫키를 지원합니다.
 
 ### 3. Python + PyTorch + 저장소/체크포인트
 

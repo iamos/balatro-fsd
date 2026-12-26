@@ -100,6 +100,57 @@ def build_parser() -> argparse.ArgumentParser:
         help="Delay in seconds before calling 'start' RPC on auto-restart (default: 2.0).",
     )
     parser.add_argument(
+        "--menu-wait-s",
+        type=float,
+        default=10.0,
+        help="Max seconds to poll gamestate for MENU after menu() RPC on auto-restart (default: 10.0).",
+    )
+    parser.add_argument(
+        "--menu-poll-s",
+        type=float,
+        default=0.2,
+        help="Poll interval in seconds while waiting for MENU state (default: 0.2).",
+    )
+    parser.add_argument(
+        "--wait-for-server",
+        action="store_true",
+        help="Poll health endpoint until BalatroBot server is ready (up to --wait-for-server-timeout-s).",
+    )
+    parser.add_argument(
+        "--wait-for-server-timeout-s",
+        type=float,
+        default=30.0,
+        help="Max seconds to wait for server health when --wait-for-server is set (default: 30.0).",
+    )
+    parser.add_argument(
+        "--wait-for-server-poll-s",
+        type=float,
+        default=0.5,
+        help="Poll interval in seconds when waiting for server health (default: 0.5).",
+    )
+    parser.add_argument(
+        "--exit-on-disconnect",
+        action="store_true",
+        help="Exit cleanly (code 0) after --disconnect-threshold consecutive RPC failures.",
+    )
+    parser.add_argument(
+        "--disconnect-threshold",
+        type=int,
+        default=5,
+        help="Consecutive RPC failures before exiting when --exit-on-disconnect is set (default: 5).",
+    )
+    parser.add_argument(
+        "--single-instance-lock",
+        default=None,
+        metavar="PATH",
+        help="PID lock file path to prevent duplicate agent processes (removed on exit).",
+    )
+    parser.add_argument(
+        "--start-paused",
+        action="store_true",
+        help="Start in PAUSED state waiting for HUD F8 resume signal.",
+    )
+    parser.add_argument(
         "--deck",
         default="RED",
         help="Deck name for --auto-restart 'start' RPC (default: RED).",
@@ -257,24 +308,144 @@ def _action_label(action: list[Any] | None) -> str:
     return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
 
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class SingleInstanceLock:
+    """PID-backed single-instance lock file that reclaims stale/dead locks cleanly."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.pid = os.getpid()
+        self._acquired = False
+
+    def acquire(self) -> bool:
+        try:
+            if self.path.exists():
+                try:
+                    existing = json.loads(self.path.read_text(encoding="utf-8"))
+                    old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    old_pid = 0
+                if old_pid and old_pid != self.pid and _is_pid_alive(old_pid):
+                    return False
+            if self.path.parent and not self.path.parent.exists():
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.path.with_name(f".{self.path.name}.tmp.{self.pid}")
+            payload = json.dumps(
+                {"pid": self.pid, "started_at": time.time()},
+                separators=(",", ":"),
+            )
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self.path)
+            self._acquired = True
+            return True
+        except OSError:
+            return False
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        try:
+            if self.path.exists():
+                try:
+                    existing = json.loads(self.path.read_text(encoding="utf-8"))
+                    owner = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    owner = self.pid
+                if owner == self.pid:
+                    self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._acquired = False
+
+
+def wait_for_server(
+    client: BalatroBotRPCClient,
+    *,
+    timeout_s: float = 30.0,
+    poll_s: float = 0.5,
+) -> bool:
+    """Poll ``health`` endpoint until ready or ``timeout_s`` elapses."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            client.check_health()
+            return True
+        except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError):
+            if time.monotonic() >= deadline:
+                return False
+            if poll_s > 0:
+                time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+
+
 def _restart_run(
     client: BalatroBotRPCClient,
     *,
     deck: str,
     stake: str,
     seed: str | None = None,
+    menu_timeout_s: float = 10.0,
+    menu_poll_s: float = 0.2,
 ) -> None:
-    """Start a fresh Balatro run via RPC, falling back through ``menu`` on INVALID_STATE."""
+    """Safely restart via ``menu()`` -> poll ``state == MENU`` -> ``start()``.
+
+    Calling ``start()`` directly from ``GAME_OVER`` triggers a ``viewed_back`` nil
+    index error inside coder/balatrobot ``endpoints/start.lua``.
+    """
     try:
-        client.start(deck=deck, stake=stake, seed=seed)
-        return
+        client.menu()
     except BalatroBotRPCError as exc:
         err_name = (exc.error_name or "").upper()
-        if "INVALID_STATE" in err_name or exc.code == -32002:
-            client.menu()
-            client.start(deck=deck, stake=stake, seed=seed)
-            return
-        raise
+        if "INVALID_STATE" not in err_name and exc.code != -32002:
+            raise
+
+    deadline = time.monotonic() + max(0.0, float(menu_timeout_s))
+    in_menu = False
+    while True:
+        gs = client.gamestate()
+        cur_state = str(gs.get("state") or gs.get("phase") or "").upper()
+        if cur_state == "MENU":
+            in_menu = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        if menu_poll_s > 0:
+            time.sleep(min(menu_poll_s, max(0.0, deadline - time.monotonic())))
+
+    if not in_menu:
+        raise BalatroBotTransportError(
+            f"timed out waiting for MENU state after {menu_timeout_s:.1f}s before start()"
+        )
+    client.start(deck=deck, stake=stake, seed=seed)
 
 
 def select_safe_plan(
@@ -348,7 +519,33 @@ def run_agent(argv: list[str] | None = None) -> int:
         parser.error("--timeout-s must be > 0")
     if args.restart_delay_s < 0:
         parser.error("--restart-delay-s must be >= 0")
+    if args.menu_wait_s < 0:
+        parser.error("--menu-wait-s must be >= 0")
+    if args.menu_poll_s < 0:
+        parser.error("--menu-poll-s must be >= 0")
+    if args.wait_for_server_timeout_s < 0:
+        parser.error("--wait-for-server-timeout-s must be >= 0")
+    if args.disconnect_threshold < 1:
+        parser.error("--disconnect-threshold must be >= 1")
 
+    lock: SingleInstanceLock | None = None
+    if args.single_instance_lock:
+        lock = SingleInstanceLock(args.single_instance_lock)
+        if not lock.acquire():
+            print(
+                f"[balatrobot] another instance holds lock {args.single_instance_lock}; exiting.",
+                flush=True,
+            )
+            return 0
+
+    try:
+        return _run_agent_locked(args)
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _run_agent_locked(args: argparse.Namespace) -> int:
     client = BalatroBotRPCClient(base_url=args.url, timeout=args.timeout_s)
 
     if args.dump_gamestate:
@@ -358,11 +555,24 @@ def run_agent(argv: list[str] | None = None) -> int:
         hud_dir=args.hud_dir, hud_state_path=args.hud_state_path
     )
 
-    try:
-        client.check_health()
-    except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
-        print(f"[balatrobot] health check failed: {exc}", file=sys.stderr)
-        return 1
+    if args.wait_for_server:
+        ready = wait_for_server(
+            client,
+            timeout_s=args.wait_for_server_timeout_s,
+            poll_s=args.wait_for_server_poll_s,
+        )
+        if not ready:
+            print(
+                f"[balatrobot] server not ready within {args.wait_for_server_timeout_s:.1f}s.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        try:
+            client.check_health()
+        except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
+            print(f"[balatrobot] health check failed: {exc}", file=sys.stderr)
+            return 1
 
     resolved_device = resolve_device(args.device)
     try:
@@ -393,7 +603,10 @@ def run_agent(argv: list[str] | None = None) -> int:
     wins = 0
     losses = 0
     auto_restart = bool(args.auto_restart)
-    paused = False
+    paused = bool(args.start_paused)
+    consecutive_disconnects = 0
+    disconnect_threshold = int(args.disconnect_threshold)
+    exit_on_disconnect = bool(args.exit_on_disconnect)
     last_control_token: Any = None
     last_p_win: float | None = None
     last_action = "-"
@@ -438,7 +651,7 @@ def run_agent(argv: list[str] | None = None) -> int:
             if "auto_restart" in ctrl and isinstance(ctrl["auto_restart"], bool):
                 auto_restart = bool(ctrl["auto_restart"])
 
-    _emit_hud("RUNNING")
+    _emit_hud("PAUSED" if paused else "RUNNING")
     try:
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
@@ -451,6 +664,7 @@ def run_agent(argv: list[str] | None = None) -> int:
             t_gs0 = time.perf_counter()
             try:
                 gamestate = client.gamestate()
+                consecutive_disconnects = 0
             except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
                 print(f"[balatrobot] gamestate failed: {exc}", file=sys.stderr)
                 _append_jsonl(
@@ -461,6 +675,21 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
+                if exit_on_disconnect:
+                    consecutive_disconnects += 1
+                    _emit_hud("DISCONNECTED")
+                    if consecutive_disconnects >= disconnect_threshold:
+                        print(
+                            f"[balatrobot] disconnected {consecutive_disconnects} consecutive times; "
+                            "exiting cleanly.",
+                            flush=True,
+                        )
+                        exit_code = 0
+                        break
+                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    if retry_s > 0:
+                        time.sleep(retry_s)
+                    continue
                 exit_code = 1
                 break
             gamestate_rpc_ms = (time.perf_counter() - t_gs0) * 1000.0
@@ -532,6 +761,8 @@ def run_agent(argv: list[str] | None = None) -> int:
                             deck=str(args.deck),
                             stake=str(args.stake),
                             seed=args.seed,
+                            menu_timeout_s=float(args.menu_wait_s),
+                            menu_poll_s=float(args.menu_poll_s),
                         )
                         print(
                             f"[balatrobot] auto-restarted run deck={args.deck} "
@@ -696,6 +927,21 @@ def run_agent(argv: list[str] | None = None) -> int:
                 },
             )
             if rpc_error is not None:
+                if exit_on_disconnect:
+                    consecutive_disconnects += 1
+                    _emit_hud("DISCONNECTED")
+                    if consecutive_disconnects >= disconnect_threshold:
+                        print(
+                            f"[balatrobot] action RPC failed {consecutive_disconnects} consecutive "
+                            "times; exiting cleanly.",
+                            flush=True,
+                        )
+                        exit_code = 0
+                        break
+                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    if retry_s > 0:
+                        time.sleep(retry_s)
+                    continue
                 exit_code = 1
                 break
             if args.mode == "auto" and args.delay_ms > 0:

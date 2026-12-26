@@ -1,16 +1,22 @@
 -- BalatroFSD_HUD: Lightweight, crash-safe Steamodded companion overlay
 -- Works alongside coder/balatrobot with zero RPC/hook conflict.
 -- Controls:
---   F8 : Toggle AI pause/resume (writes fsd_hud_control.json)
---   F9 : Toggle Auto-Restart ON/OFF (writes fsd_hud_control.json)
+--   F8  : Toggle AI pause/resume (writes fsd_hud_control.json)
+--   F9  : Toggle Auto-Restart ON/OFF (writes fsd_hud_control.json)
+--   F10 : Launch Zero-Shell background agent (Windows only, duplicate-guarded)
 
 BalatroFSD_HUD = BalatroFSD_HUD or {}
 local HUD = BalatroFSD_HUD
 
 HUD.STATE_FILE = "fsd_hud_state.json"
 HUD.CONTROL_FILE = "fsd_hud_control.json"
+HUD.CONFIG_FILE = "fsd_hud_config.json"
+HUD.LOCK_FILE = "fsd_agent.lock"
 HUD.POLL_INTERVAL_S = 0.25
 HUD.STALE_TIMEOUT_S = 10.0
+HUD.HEARTBEAT_FRESH_S = 12.0
+HUD.LOCK_FRESH_S = 8.0
+HUD.AUTO_LAUNCH_DELAY_S = 1.5
 
 HUD.state = HUD.state or {
     status = "DISCONNECTED",
@@ -33,7 +39,10 @@ HUD.control = HUD.control or {
     seq = 0,
 }
 
+HUD.config = HUD.config or nil
 HUD._last_poll_t = -1
+HUD._init_t = nil
+HUD._auto_launched = false
 HUD._mod_dir = nil
 
 local function resolve_mod_dir()
@@ -71,12 +80,35 @@ local function file_path(name)
     return dir .. name
 end
 
--- Minimal, safe JSON parser for flat HUD state objects (no external deps).
+local function is_windows()
+    local sep = "\\"
+    pcall(function()
+        if package and package.config then
+            sep = package.config:sub(1, 1)
+        end
+    end)
+    if sep == "\\" then
+        return true
+    end
+    local appdata = nil
+    pcall(function()
+        appdata = os.getenv and os.getenv("APPDATA")
+    end)
+    return appdata ~= nil and #appdata > 0
+end
+
+local function unescape_json_str(s)
+    if type(s) ~= "string" then
+        return s
+    end
+    return (s:gsub("\\\\", "\0"):gsub('\\"', '"'):gsub("\\/", "/"):gsub("\0", "\\"))
+end
+
+-- Minimal, safe JSON parser for flat HUD state/config objects (no external deps).
 local function parse_json_flat(text)
     if type(text) ~= "string" or #text == 0 then
         return nil
     end
-    -- Prefer built-in json module if available in runtime
     local ok_mod, mod = pcall(function() return json end)
     if ok_mod and mod and type(mod.decode) == "function" then
         local ok_dec, decoded = pcall(mod.decode, text)
@@ -85,28 +117,208 @@ local function parse_json_flat(text)
         end
     end
     local out = {}
-    -- Match "key": "string"
-    for k, v in text:gmatch('"([%w_]+)"%s*:%s*"([^"]*)"') do
-        out[k] = v
+    -- Match "key": "string" (handles escaped backslashes and quotes in pure Lua)
+    local i = 1
+    while i <= #text do
+        local ks, ke, key = text:find('"([%w_]+)"%s*:%s*"', i)
+        if not ks then
+            break
+        end
+        local j = ke + 1
+        local buf = {}
+        while j <= #text do
+            local ch = text:sub(j, j)
+            if ch == "\\" and j < #text then
+                local nxt = text:sub(j + 1, j + 1)
+                if nxt == "\\" or nxt == '"' or nxt == "/" then
+                    buf[#buf + 1] = nxt
+                elseif nxt == "n" then
+                    buf[#buf + 1] = "\n"
+                elseif nxt == "t" then
+                    buf[#buf + 1] = "\t"
+                else
+                    buf[#buf + 1] = nxt
+                end
+                j = j + 2
+            elseif ch == '"' then
+                break
+            else
+                buf[#buf + 1] = ch
+                j = j + 1
+            end
+        end
+        out[key] = table.concat(buf)
+        i = j + 1
     end
-    -- Match "key": number / bool / null
+    -- Match "key": number / bool / null (only if not already matched as a string)
     for k, raw in text:gmatch('"([%w_]+)"%s*:%s*([%-0-9%.eE]+)') do
-        local num = tonumber(raw)
-        if num ~= nil then
-            out[k] = num
+        if out[k] == nil then
+            local num = tonumber(raw)
+            if num ~= nil then
+                out[k] = num
+            end
         end
     end
-    for k, b in text:gmatch('"([%w_]+)"%s*:%s*(true)') do
-        out[k] = true
+    for k in text:gmatch('"([%w_]+)"%s*:%s*true') do
+        if out[k] == nil then
+            out[k] = true
+        end
     end
-    for k, b in text:gmatch('"([%w_]+)"%s*:%s*(false)') do
-        out[k] = false
+    for k in text:gmatch('"([%w_]+)"%s*:%s*false') do
+        if out[k] == nil then
+            out[k] = false
+        end
     end
     for k in text:gmatch('"([%w_]+)"%s*:%s*null') do
-        out[k] = nil
+        if out[k] == nil then
+            out[k] = nil
+        end
     end
     return out
 end
+
+local function read_json_file(name)
+    local result = nil
+    pcall(function()
+        local fh = io.open(file_path(name), "rb")
+        if not fh then
+            return
+        end
+        local content = fh:read("*a")
+        fh:close()
+        local parsed = parse_json_flat(content)
+        if type(parsed) == "table" then
+            result = parsed
+        end
+    end)
+    return result
+end
+
+local function load_config()
+    if HUD.config ~= nil then
+        return HUD.config
+    end
+    local cfg = read_json_file(HUD.CONFIG_FILE)
+    if type(cfg) == "table" then
+        HUD.config = cfg
+    end
+    return HUD.config
+end
+
+local function is_agent_active()
+    local wall_now = 0
+    pcall(function()
+        wall_now = os.time and os.time() or 0
+    end)
+    -- 1. Check fresh HUD heartbeat
+    if HUD.state and HUD.state.status and HUD.state.status ~= "DISCONNECTED" then
+        local upd = tonumber(HUD.state.updated_at) or 0
+        if upd > 0 and wall_now > 0 and (wall_now - upd) < HUD.HEARTBEAT_FRESH_S then
+            return true
+        end
+    end
+    -- 2. Check recent lock file creation (SingleInstanceLock also checks PID liveness)
+    local lock = read_json_file(HUD.LOCK_FILE)
+    if type(lock) == "table" then
+        local started = tonumber(lock.started_at) or 0
+        if started > 0 and wall_now > 0 and (wall_now - started) < HUD.LOCK_FRESH_S then
+            return true
+        end
+    end
+    return false
+end
+
+local function win_quote(s)
+    local str = tostring(s or "")
+    str = str:gsub('"', "")
+    return '"' .. str .. '"'
+end
+
+local function normalize_win_dir(p)
+    local s = tostring(p or "")
+    s = s:gsub("/", "\\")
+    while #s > 3 and s:sub(-1) == "\\" do
+        s = s:sub(1, -2)
+    end
+    return s
+end
+
+local function launch_agent(manual)
+    local ok = pcall(function()
+        if not is_windows() then
+            return
+        end
+        if is_agent_active() then
+            return
+        end
+        local cfg = load_config()
+        if type(cfg) ~= "table" then
+            return
+        end
+        if not manual and cfg.auto_launch == false then
+            return
+        end
+        local repo_dir = cfg.repo_dir
+        if type(repo_dir) ~= "string" or #repo_dir == 0 then
+            return
+        end
+        local repo_win = normalize_win_dir(repo_dir)
+        local mod_win = normalize_win_dir(resolve_mod_dir() or "")
+        local pythonw = cfg.pythonw_exe
+        if type(pythonw) ~= "string" or #pythonw == 0 then
+            pythonw = repo_win .. "\\.venv\\Scripts\\pythonw.exe"
+        else
+            pythonw = pythonw:gsub("/", "\\")
+        end
+        local ckpt = cfg.checkpoint
+        if type(ckpt) ~= "string" or #ckpt == 0 then
+            ckpt = repo_win .. "\\artifacts\\entity_token_v36a_seg6.pt"
+        else
+            ckpt = ckpt:gsub("/", "\\")
+        end
+        local script_path = repo_win .. "\\scripts\\run_balatrobot_agent.py"
+        local lock_path = mod_win .. "\\" .. HUD.LOCK_FILE
+        local url = tostring(cfg.url or "http://127.0.0.1:12346")
+        local device = tostring(cfg.device or "auto")
+        local delay_ms = tonumber(cfg.delay_ms) or 400
+        local deck = tostring(cfg.deck or "RED")
+        local stake = tostring(cfg.stake or "WHITE")
+
+        local extra = ""
+        if cfg.auto_restart ~= false then
+            extra = extra .. " --auto-restart"
+        end
+        if cfg.start_paused == true then
+            extra = extra .. " --start-paused"
+        end
+
+        local py_path = repo_win .. "\\src"
+        local cmd = string.format(
+            'cmd /c set "PYTHONPATH=%s" && set "PYTHONUTF8=1" && start "" /b /min %s -u %s'
+                .. " --checkpoint %s --url %s --device %s --mode auto --delay-ms %d"
+                .. " --deck %s --stake %s --hud-dir %s"
+                .. " --wait-for-server --exit-on-disconnect --single-instance-lock %s%s",
+            py_path,
+            win_quote(pythonw),
+            win_quote(script_path),
+            win_quote(ckpt),
+            win_quote(url),
+            win_quote(device),
+            math.floor(delay_ms),
+            win_quote(deck),
+            win_quote(stake),
+            win_quote(mod_win),
+            win_quote(lock_path),
+            extra
+        )
+        if os.execute then
+            os.execute(cmd)
+        end
+    end)
+    return ok
+end
+
+HUD.launch_agent = launch_agent
 
 local function write_control_file()
     local ok = pcall(function()
@@ -151,20 +363,20 @@ local function poll_state_file()
     if ok_t and type(t_val) == "number" then
         now = t_val
     end
+    if HUD._init_t == nil then
+        HUD._init_t = now
+    end
+    if not HUD._auto_launched and (now - HUD._init_t) >= HUD.AUTO_LAUNCH_DELAY_S then
+        HUD._auto_launched = true
+        pcall(launch_agent, false)
+    end
     if HUD._last_poll_t >= 0 and (now - HUD._last_poll_t) < HUD.POLL_INTERVAL_S then
         return
     end
     HUD._last_poll_t = now
 
     local ok = pcall(function()
-        local fh = io.open(file_path(HUD.STATE_FILE), "rb")
-        if not fh then
-            HUD.state.status = "DISCONNECTED"
-            return
-        end
-        local content = fh:read("*a")
-        fh:close()
-        local parsed = parse_json_flat(content)
+        local parsed = read_json_file(HUD.STATE_FILE)
         if type(parsed) ~= "table" then
             HUD.state.status = "DISCONNECTED"
             return
@@ -213,8 +425,8 @@ local function draw_hud()
         poll_state_file()
 
         local lg = love.graphics
-        local sw, sh = lg.getDimensions()
-        local w, h = 270, 108
+        local sw, _sh = lg.getDimensions()
+        local w, h = 340, 112
         local x = math.max(10, sw - w - 12)
         local y = 12
 
@@ -246,33 +458,33 @@ local function draw_hud()
         local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
         local auto_flag = (HUD.control.auto_restart or HUD.state.auto_restart) and "ON" or "OFF"
         local wl_str = string.format("W:%d  L:%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
-        local act_str = truncate(HUD.state.last_action, 26)
+        local act_str = truncate(HUD.state.last_action, 34)
 
         -- Header line
         lg.setColor(sr, sg, sb, 1.0)
-        lg.print("FSD AI: " .. status, x + 10, y + 8)
+        lg.print("FSD AI: " .. status, x + 12, y + 8)
         lg.setColor(0.82, 0.88, 0.95, 0.95)
-        lg.print("Auto:" .. auto_flag, x + w - 74, y + 8)
+        lg.print("Auto:" .. auto_flag, x + w - 76, y + 8)
 
         -- p_win + latency
         lg.setColor(0.95, 0.97, 1.0, 1.0)
-        lg.print(string.format("p_win: %s   lat: %s", pwin_str, infer_str), x + 10, y + 28)
+        lg.print(string.format("p_win: %s   lat: %s", pwin_str, infer_str), x + 12, y + 29)
 
         -- Last action
         lg.setColor(0.76, 0.88, 1.0, 0.95)
-        lg.print("Act: " .. act_str, x + 10, y + 48)
+        lg.print("Act: " .. act_str, x + 12, y + 49)
 
         -- Session W/L + Ante/Round
         lg.setColor(0.90, 0.92, 0.95, 0.92)
         lg.print(
             string.format("%s   A%d R%d", wl_str, tonumber(HUD.state.ante) or 1, tonumber(HUD.state.round) or 0),
-            x + 10,
-            y + 68
+            x + 12,
+            y + 69
         )
 
-        -- Hotkey hint
-        lg.setColor(0.62, 0.70, 0.78, 0.85)
-        lg.print("[F8] Pause/Resume   [F9] Auto-Restart", x + 10, y + 86)
+        -- Hotkey hint (concise labels to fit cleanly inside w=340)
+        lg.setColor(0.62, 0.70, 0.78, 0.88)
+        lg.print("[F8] Pause/Run  [F9] AutoRun  [F10] Launch", x + 12, y + 89)
 
         if prev_font then
             lg.setFont(prev_font)
@@ -295,6 +507,9 @@ local function handle_keypressed(key)
             HUD.control.auto_restart = not cur
             HUD.state.auto_restart = HUD.control.auto_restart
             write_control_file()
+        elseif key == "f10" then
+            HUD.config = nil
+            launch_agent(true)
         end
     end)
 end

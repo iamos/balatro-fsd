@@ -1547,16 +1547,22 @@ class ActionTranslatorUnitTest(unittest.TestCase):
 
     def test_phase_gate_blocks_balatrobot_invalid_sell_in_round_eval(self) -> None:
         joker = _joker_blueprint()
+        cons = _consumable_pluto()
         gs = _base_gamestate(
             state="ROUND_EVAL",
             hand=[],
             jokers=[joker],
+            consumables=[cons],
             blinds=_blinds(small_status="DEFEATED"),
         )
         snapshot, mask = StateTranslator().translate(gs)
-        self.assertEqual(mask["sellable_joker_indices"], [0])
+        self.assertEqual(mask["sellable_joker_indices"], [])
+        self.assertEqual(mask["sellable_consumable_indices"], [])
+        # Even with a forged mask, ActionTranslator still blocks invalid SellCard in round_eval.
+        forged = dict(mask)
+        forged["sellable_joker_indices"] = [0]
         with self.assertRaises(IllegalActionError):
-            self.translator.translate(["SellCard", "jokers", 0], snapshot=snapshot, mask=mask)
+            self.translator.translate(["SellCard", "jokers", 0], snapshot=snapshot, mask=forged)
 
     def test_eternal_joker_and_targeted_buy_and_use_guards(self) -> None:
         eternal = _joker_blueprint()
@@ -2241,13 +2247,21 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
         ]
         states[2]["won"] = True
-        idx_box = {"i": 0}
+        idx_box = {"i": 0, "in_menu": False}
         start_calls: list[dict[str, Any]] = []
+        rpc_seq: list[str] = []
 
         def handler(method: str, params: dict[str, Any]) -> Any:
+            rpc_seq.append(method)
             if method == "health":
                 return {"status": "ok"}
+            if method == "menu":
+                idx_box["in_menu"] = True
+                return {"ok": True}
             if method == "gamestate":
+                if idx_box["in_menu"]:
+                    idx_box["in_menu"] = False
+                    return {"state": "MENU"}
                 i = min(idx_box["i"], len(states) - 1)
                 idx_box["i"] += 1
                 return copy.deepcopy(states[i])
@@ -2280,6 +2294,10 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                         "--auto-restart",
                         "--restart-delay-s",
                         "0",
+                        "--menu-wait-s",
+                        "2",
+                        "--menu-poll-s",
+                        "0",
                         "--deck",
                         "RED",
                         "--stake",
@@ -2296,6 +2314,13 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             self.assertEqual(len(start_calls), 2)
             self.assertEqual(start_calls[0], {"deck": "RED", "stake": "WHITE"})
             self.assertEqual(start_calls[1], {"deck": "RED", "stake": "WHITE"})
+            # Verify menu() -> gamestate(MENU) -> start() sequence every restart.
+            self.assertEqual(rpc_seq.count("menu"), 2)
+            for i, m in enumerate(rpc_seq):
+                if m == "start":
+                    self.assertGreaterEqual(i, 2)
+                    self.assertEqual(rpc_seq[i - 2], "menu")
+                    self.assertEqual(rpc_seq[i - 1], "gamestate")
 
             records = [
                 json.loads(line)
@@ -2335,6 +2360,261 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             updated = json.loads(hud_state_path.read_text(encoding="utf-8"))
             self.assertEqual(updated["status"], "PAUSED")
             self.assertAlmostEqual(updated["p_win"], 0.85)
+
+    def test_auto_restart_calls_menu_polls_until_menu_then_starts(self) -> None:
+        cli = _load_cli_module()
+        calls: list[str] = []
+        poll_states = ["GAME_OVER", "GAME_OVER", "MENU"]
+        idx = {"i": 0}
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            calls.append(method)
+            if method == "menu":
+                return {"ok": True}
+            if method == "gamestate":
+                st = poll_states[min(idx["i"], len(poll_states) - 1)]
+                idx["i"] += 1
+                return {"state": st}
+            if method == "start":
+                self.assertEqual(params, {"deck": "RED", "stake": "WHITE"})
+                return {"ok": True}
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=5.0)
+        cli._restart_run(
+            client,
+            deck="RED",
+            stake="WHITE",
+            menu_timeout_s=2.0,
+            menu_poll_s=0.0,
+        )
+        self.assertEqual(calls, ["menu", "gamestate", "gamestate", "gamestate", "start"])
+
+    def test_sellable_masked_empty_in_non_sell_phases(self) -> None:
+        translator = StateTranslator()
+        joker = _joker_blueprint()
+        cons = _consumable_pluto()
+        for st in ("BLIND_SELECT", "ROUND_EVAL", "SMODS_BOOSTER_OPENED", "GAME_OVER"):
+            gs = _base_gamestate(state=st, hand=[], jokers=[joker], consumables=[cons])
+            _snap, mask = translator.translate(gs)
+            self.assertEqual(mask["sellable_joker_indices"], [], f"state={st}")
+            self.assertEqual(mask["sellable_consumable_indices"], [], f"state={st}")
+        for st in ("SELECTING_HAND", "SHOP"):
+            gs = _base_gamestate(state=st, hand=[], jokers=[joker], consumables=[cons])
+            _snap, mask = translator.translate(gs)
+            self.assertEqual(mask["sellable_joker_indices"], [0], f"state={st}")
+            self.assertEqual(mask["sellable_consumable_indices"], [0], f"state={st}")
+
+    def test_wait_for_server_polls_until_healthy_and_times_out(self) -> None:
+        cli = _load_cli_module()
+        attempts = {"n": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise _MockRPCError(-32000, "starting", "NOT_READY")
+                return {"status": "ok"}
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=5.0)
+        self.assertTrue(cli.wait_for_server(client, timeout_s=2.0, poll_s=0.01))
+        self.assertEqual(attempts["n"], 3)
+
+        def fail_handler(_method: str, _params: dict[str, Any]) -> Any:
+            raise _MockRPCError(-32000, "down", "NOT_READY")
+
+        down = MockBalatrobotServer(fail_handler)
+        self.addCleanup(down.close)
+        self.assertFalse(
+            cli.wait_for_server(
+                BalatroBotRPCClient(down.url, timeout=2.0),
+                timeout_s=0.05,
+                poll_s=0.01,
+            )
+        )
+
+    def test_exit_on_disconnect_exits_cleanly_after_threshold(self) -> None:
+        cli = _load_cli_module()
+        gs_calls = {"n": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                gs_calls["n"] += 1
+                raise _MockRPCError(-32000, "gone", "INTERNAL_ERROR")
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--exit-on-disconnect",
+                    "--disconnect-threshold",
+                    "3",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(gs_calls["n"], 3)
+
+    def test_single_instance_lock_prevents_duplicate_and_cleans_up(self) -> None:
+        cli = _load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "fsd_agent.lock"
+            # Live lock held by current PID? Simulate another live PID using os.getppid()
+            # (or current PID is ignored by same-process acquire, so use ppid which is alive).
+            live_pid = os.getppid()
+            if live_pid > 0 and live_pid != os.getpid():
+                lock_path.write_text(
+                    json.dumps({"pid": live_pid, "started_at": time.time()}),
+                    encoding="utf-8",
+                )
+                lock = cli.SingleInstanceLock(lock_path)
+                self.assertFalse(lock.acquire())
+            # Stale dead PID lock must be reclaimed and deleted on release.
+            lock_path.write_text(
+                json.dumps({"pid": 999999, "started_at": 1.0}),
+                encoding="utf-8",
+            )
+            lock2 = cli.SingleInstanceLock(lock_path)
+            self.assertTrue(lock2.acquire())
+            self.assertTrue(lock_path.exists())
+            lock2.release()
+            self.assertFalse(lock_path.exists())
+
+    def test_start_paused_waits_for_f8_resume(self) -> None:
+        cli = _load_cli_module()
+        gs = _base_gamestate(state="BLIND_SELECT", blinds=_blinds(small_status="SELECT"))
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(gs)
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            ctrl_path = hud_dir / "fsd_hud_control.json"
+            state_path = hud_dir / "fsd_hud_state.json"
+
+            saw_paused = threading.Event()
+
+            def _resume_later() -> None:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if state_path.exists():
+                        try:
+                            st = json.loads(state_path.read_text(encoding="utf-8"))
+                            if st.get("status") == "PAUSED":
+                                saw_paused.set()
+                                ctrl_path.write_text(
+                                    json.dumps({"paused": False, "seq": 1}),
+                                    encoding="utf-8",
+                                )
+                                return
+                        except Exception:
+                            pass
+                    time.sleep(0.05)
+
+            t = threading.Thread(target=_resume_later, daemon=True)
+            t.start()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--start-paused",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "1",
+                    ]
+                )
+            t.join(timeout=2.0)
+            self.assertEqual(code, 0)
+            self.assertTrue(saw_paused.is_set())
+
+    def test_setup_zero_shell_copies_mod_and_generates_config(self) -> None:
+        setup_path = REPO / "scripts" / "win11" / "setup_zero_shell.py"
+        spec = importlib.util.spec_from_file_location("setup_zero_shell", setup_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "BalatroFSD_HUD"
+            with redirect_stdout(io.StringIO()):
+                rc = mod.main(
+                    [
+                        "--repo-dir",
+                        str(REPO),
+                        "--target-dir",
+                        str(dst),
+                        "--device",
+                        "cpu",
+                        "--delay-ms",
+                        "400",
+                        "--deck",
+                        "RED",
+                        "--stake",
+                        "WHITE",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((dst / "BalatroFSD_HUD.json").exists())
+            self.assertTrue((dst / "BalatroFSD_HUD.lua").exists())
+            cfg_path = dst / "fsd_hud_config.json"
+            self.assertTrue(cfg_path.exists())
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for key in (
+                "repo_dir",
+                "pythonw_exe",
+                "checkpoint",
+                "url",
+                "device",
+                "delay_ms",
+                "deck",
+                "stake",
+                "auto_launch",
+                "start_paused",
+                "auto_restart",
+            ):
+                self.assertIn(key, cfg)
+            self.assertEqual(cfg["device"], "cpu")
+            self.assertEqual(cfg["delay_ms"], 400)
+            self.assertEqual(cfg["deck"], "RED")
+            self.assertEqual(cfg["stake"], "WHITE")
+            self.assertTrue(cfg["auto_launch"])
+            self.assertFalse(cfg["start_paused"])
+            self.assertTrue(cfg["auto_restart"])
 
 
 if __name__ == "__main__":

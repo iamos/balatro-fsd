@@ -2047,8 +2047,12 @@ class StateTranslator:
                 if int(item["cost"]) <= spendable
             ]
 
-        sellable_joker_indices = [int(j["index"]) for j in jokers if not j.get("eternal")]
-        sellable_consumable_indices = [int(c["index"]) for c in consumables]
+        if phase in ("selecting_hand", "shop"):
+            sellable_joker_indices = [int(j["index"]) for j in jokers if not j.get("eternal")]
+            sellable_consumable_indices = [int(c["index"]) for c in consumables]
+        else:
+            sellable_joker_indices = []
+            sellable_consumable_indices = []
 
         usable_consumable_indices: list[int] = []
         usable_consumable_choices: list[dict[str, Any]] = []
