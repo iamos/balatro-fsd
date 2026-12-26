@@ -1,0 +1,13 @@
+{
+  "id": "balatro_fsd_hud",
+  "name": "Balatro FSD HUD",
+  "author": ["balatro-fsd"],
+  "description": "Lightweight companion overlay HUD for BalatroBot FSD agent (status, win probability, last action, W/L, F8 pause, F9 auto-restart).",
+  "prefix": "fsdhud",
+  "main_file": "BalatroFSD_HUD.lua",
+  "priority": 200,
+  "badge_colour": "1E6F5C",
+  "badge_text_colour": "FFFFFF",
+  "version": "0.1.0",
+  "dependencies": ["Steamodded (>=1.0.0)"]
+}

@@ -16,7 +16,7 @@
 .EXAMPLE
     .\scripts\win11\start_balatrobot_agent.ps1 `
         -Checkpoint artifacts\entity_token_v36a_seg6.pt `
-        -Url http://<WIN11_HOST>:12346 -Mode auto -LogJsonl logs\live.jsonl
+        -Url http://<WIN11_HOST>:12346 -Mode auto -AutoRestart -Deck RED -Stake WHITE
 #>
 [CmdletBinding()]
 param(
@@ -33,9 +33,21 @@ param(
 
     [double]$DelayMs = 300,
 
-    [double]$TimeoutS = 2.0,
+    [double]$TimeoutS = 30.0,
 
     [int]$MaxSteps = 0,
+
+    [switch]$AutoRestart,
+
+    [double]$RestartDelayS = 2.0,
+
+    [string]$Deck = "RED",
+
+    [string]$Stake = "WHITE",
+
+    [string]$Seed = "",
+
+    [string]$HudDir = "",
 
     [switch]$NoUseEma,
 
@@ -93,8 +105,20 @@ $AgentArgs = @(
     "--mode", $Mode,
     "--delay-ms", "$DelayMs",
     "--timeout-s", "$TimeoutS",
-    "--max-steps", "$MaxSteps"
+    "--max-steps", "$MaxSteps",
+    "--restart-delay-s", "$RestartDelayS",
+    "--deck", $Deck,
+    "--stake", $Stake
 )
+if ($AutoRestart) {
+    $AgentArgs += "--auto-restart"
+}
+if ($Seed) {
+    $AgentArgs += @("--seed", $Seed)
+}
+if ($HudDir) {
+    $AgentArgs += @("--hud-dir", $HudDir)
+}
 if ($NoUseEma) {
     $AgentArgs += "--no-use-ema"
 } else {
@@ -110,6 +134,6 @@ if ($LogJsonl) {
     $AgentArgs += @("--log-jsonl", $LogJsonl)
 }
 
-Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode checkpoint=$Checkpoint"
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestart checkpoint=$Checkpoint"
 & $Python -u @AgentArgs
 exit $LASTEXITCODE

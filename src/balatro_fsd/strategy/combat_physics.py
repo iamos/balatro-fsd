@@ -1,0 +1,1171 @@
+"""Pure-Python public-state Balatro combat scoring & subset physics.
+
+Stdlib-only mirror of the pure-physics paths in:
+- ``crates/balatro-solver/src/combat.rs`` (PlaySubset enumeration & 10-dim features)
+- ``crates/balatro-infer/src/discard_subsets.rs`` (DiscardSubset enumeration & 10-dim features)
+- ``crates/balatro-core/src/physics_summary.rs`` (64-dim physics_summary)
+- ``crates/balatro-infer/src/hybrid_env/single.rs`` (build_physics_summary)
+
+Zero strategy heuristics and zero hidden state: reads only public ``StateSnapshot`` and
+``ActionMask`` fields. Used by ``TokenTransformerPolicy`` when Rust ``_native`` subset or
+physics buffers are not supplied (e.g. Windows 11 live BalatroBot inference).
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import struct
+from typing import Any
+
+SUBSET_MAX: int = 256
+SUBSET_FEAT_DIM: int = 10
+PHYSICS_SUMMARY_DIM: int = 64
+
+POKER_HAND_NAMES: tuple[str, ...] = (
+    "Flush Five",
+    "Flush House",
+    "Five of a Kind",
+    "Straight Flush",
+    "Four of a Kind",
+    "Full House",
+    "Flush",
+    "Straight",
+    "Three of a Kind",
+    "Two Pair",
+    "Pair",
+    "High Card",
+)
+_HAND_NAME_TO_ID: dict[str, int] = {name: i for i, name in enumerate(POKER_HAND_NAMES)}
+
+_FALLBACK_CHIPS: tuple[float, ...] = (
+    160.0,
+    140.0,
+    120.0,
+    100.0,
+    60.0,
+    40.0,
+    35.0,
+    30.0,
+    30.0,
+    20.0,
+    10.0,
+    5.0,
+)
+_FALLBACK_MULT: tuple[float, ...] = (
+    16.0,
+    14.0,
+    12.0,
+    8.0,
+    7.0,
+    4.0,
+    4.0,
+    4.0,
+    3.0,
+    2.0,
+    2.0,
+    1.0,
+)
+
+_RANK_NUM: dict[str, int] = {
+    "2": 2,
+    "3": 3,
+    "4": 4,
+    "5": 5,
+    "6": 6,
+    "7": 7,
+    "8": 8,
+    "9": 9,
+    "10": 10,
+    "Jack": 11,
+    "Queen": 12,
+    "King": 13,
+    "Ace": 14,
+}
+_RANK_NOMINAL_CHIPS: dict[str, float] = {
+    "2": 2.0,
+    "3": 3.0,
+    "4": 4.0,
+    "5": 5.0,
+    "6": 6.0,
+    "7": 7.0,
+    "8": 8.0,
+    "9": 9.0,
+    "10": 10.0,
+    "Jack": 10.0,
+    "Queen": 10.0,
+    "King": 10.0,
+    "Ace": 11.0,
+}
+_SUIT_CODE_0: dict[str, int] = {
+    "Hearts": 0,
+    "Diamonds": 1,
+    "Clubs": 2,
+    "Spades": 3,
+}
+_SUIT_ID_1: dict[str, int] = {
+    "Hearts": 1,
+    "Diamonds": 2,
+    "Clubs": 3,
+    "Spades": 4,
+}
+
+
+def _f32(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
+    return float(struct.unpack("<f", struct.pack("<f", value))[0])
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    if value < lo:
+        return lo
+    if value > hi:
+        return hi
+    return value
+
+
+def _log1p_scaled(value: float, scale: float) -> float:
+    return math.log1p(max(0.0, float(value))) / scale
+
+
+def _norm_seal(card: dict[str, Any]) -> str:
+    s = card.get("seal")
+    return str(s).strip().lower() if s else ""
+
+
+def _norm_enh(card: dict[str, Any]) -> str:
+    e = card.get("enhancement")
+    return str(e).strip().lower() if e else ""
+
+
+def _norm_edition(card: dict[str, Any]) -> str:
+    ed = card.get("edition")
+    return str(ed).strip().lower() if ed else ""
+
+
+def _has_active_joker(snapshot: dict[str, Any], key: str) -> bool:
+    for j in snapshot.get("jokers") or ():
+        if j.get("key") == key and not j.get("debuffed"):
+            return True
+    return False
+
+
+def _card_base_chips(card: dict[str, Any]) -> float:
+    bc = card.get("base_chips")
+    if isinstance(bc, (int, float)) and math.isfinite(bc):
+        return float(bc)
+    rank = card.get("rank")
+    if rank in _RANK_NOMINAL_CHIPS:
+        return _RANK_NOMINAL_CHIPS[rank]
+    return 0.0
+
+
+def _poker_hand_stats(snapshot: dict[str, Any], ht_id: int) -> tuple[float, float]:
+    poker_hands = snapshot.get("poker_hands") or ()
+    name = POKER_HAND_NAMES[ht_id]
+    if ht_id < len(poker_hands):
+        ph = poker_hands[ht_id]
+        if isinstance(ph, dict) and ph.get("name", name) == name:
+            chips = float(ph.get("chips", 0.0))
+            mult = float(ph.get("mult", 0.0))
+            if chips > 0.0 and mult > 0.0:
+                return chips, mult
+    for ph in poker_hands:
+        if isinstance(ph, dict) and ph.get("name") == name:
+            chips = float(ph.get("chips", 0.0))
+            mult = float(ph.get("mult", 0.0))
+            if chips > 0.0 and mult > 0.0:
+                return chips, mult
+    return _FALLBACK_CHIPS[ht_id], _FALLBACK_MULT[ht_id]
+
+
+def _suits_match_list(
+    cards: list[tuple[int, dict[str, Any]]],
+    *,
+    needed: int,
+    smeared: bool,
+) -> list[int] | None:
+    """Return played-slot positions forming a flush of length >= ``needed`` if any."""
+    non_stone: list[tuple[int, str, bool]] = []
+    for pos, (_hand_idx, c) in enumerate(cards):
+        if _norm_enh(c) == "m_stone":
+            continue
+        is_wild = _norm_enh(c) == "m_wild"
+        suit = c.get("suit")
+        if is_wild:
+            non_stone.append((pos, "Wild", True))
+        elif suit in _SUIT_CODE_0:
+            non_stone.append((pos, str(suit), False))
+    if len(non_stone) < needed:
+        return None
+    if smeared:
+        red = [pos for pos, s, w in non_stone if w or s in ("Hearts", "Diamonds")]
+        black = [pos for pos, s, w in non_stone if w or s in ("Clubs", "Spades")]
+        if len(red) >= needed and len(red) >= len(black):
+            return red
+        if len(black) >= needed:
+            return black
+        return None
+    best: list[int] | None = None
+    for target in ("Hearts", "Diamonds", "Clubs", "Spades"):
+        matched = [pos for pos, s, w in non_stone if w or s == target]
+        if len(matched) >= needed and (best is None or len(matched) > len(best)):
+            best = matched
+    return best
+
+
+def _straight_positions(
+    cards: list[tuple[int, dict[str, Any]]],
+    *,
+    needed: int,
+    shortcut: bool,
+) -> list[int] | None:
+    """Return played-slot positions forming a straight of length >= ``needed`` if any."""
+    by_rank: dict[int, list[int]] = {}
+    for pos, (_hand_idx, c) in enumerate(cards):
+        if _norm_enh(c) == "m_stone":
+            continue
+        r = _RANK_NUM.get(str(c.get("rank") or ""))
+        if r is not None:
+            by_rank.setdefault(r, []).append(pos)
+    if len(by_rank) < needed:
+        return None
+    max_gap = 2 if shortcut else 1
+
+    def _find_run(rank_set: dict[int, list[int]]) -> list[int] | None:
+        sorted_ranks = sorted(rank_set.keys(), reverse=True)
+        n = len(sorted_ranks)
+        for start in range(n):
+            run = [sorted_ranks[start]]
+            prev = sorted_ranks[start]
+            for j in range(start + 1, n):
+                cur = sorted_ranks[j]
+                if prev - cur <= max_gap:
+                    run.append(cur)
+                    prev = cur
+                    if len(run) == needed:
+                        pos_out: list[int] = []
+                        for rr in run:
+                            pos_out.extend(rank_set[rr])
+                        return pos_out
+                else:
+                    break
+        return None
+
+    res = _find_run(by_rank)
+    if res is not None:
+        return res
+    if 14 in by_rank:
+        low_map = dict(by_rank)
+        low_map[1] = low_map.pop(14)
+        res = _find_run(low_map)
+        if res is not None:
+            return res
+    return None
+
+
+def _classify_hand(
+    cards: list[tuple[int, dict[str, Any]]],
+    *,
+    four_fingers: bool,
+    shortcut: bool,
+    smeared: bool,
+    splash: bool,
+) -> tuple[int, list[int]]:
+    """Return ``(hand_type_id, scoring_positions_into_cards)``."""
+    needed = 4 if four_fingers else 5
+    flush_pos = _suits_match_list(cards, needed=needed, smeared=smeared)
+    straight_pos = _straight_positions(cards, needed=needed, shortcut=shortcut)
+
+    rank_groups: dict[int, list[int]] = {}
+    stone_pos: list[int] = []
+    for pos, (_hi, c) in enumerate(cards):
+        if _norm_enh(c) == "m_stone":
+            stone_pos.append(pos)
+            continue
+        r = _RANK_NUM.get(str(c.get("rank") or ""))
+        if r is not None:
+            rank_groups.setdefault(r, []).append(pos)
+
+    counts = sorted(
+        ((len(ps), r, ps) for r, ps in rank_groups.items()),
+        key=lambda t: (t[0], t[1]),
+        reverse=True,
+    )
+    all_pos = list(range(len(cards)))
+
+    def _with_extras(base: list[int]) -> list[int]:
+        if splash:
+            return all_pos
+        if not stone_pos:
+            return base
+        seen = set(base)
+        out = list(base)
+        for sp in stone_pos:
+            if sp not in seen:
+                out.append(sp)
+        return out
+
+    # Flush Five
+    if counts and counts[0][0] >= 5 and flush_pos is not None:
+        return 0, _with_extras(sorted(counts[0][2]))
+    # Flush House
+    if len(counts) >= 2 and counts[0][0] >= 3 and counts[1][0] >= 2 and flush_pos is not None:
+        return 1, _with_extras(sorted(counts[0][2] + counts[1][2]))
+    # Five of a Kind
+    if counts and counts[0][0] >= 5:
+        return 2, _with_extras(sorted(counts[0][2]))
+    # Straight Flush
+    if flush_pos is not None and straight_pos is not None:
+        return 3, _with_extras(sorted(set(flush_pos) | set(straight_pos)))
+    # Four of a Kind
+    if counts and counts[0][0] >= 4:
+        return 4, _with_extras(sorted(counts[0][2]))
+    # Full House
+    if len(counts) >= 2 and counts[0][0] >= 3 and counts[1][0] >= 2:
+        return 5, _with_extras(sorted(counts[0][2] + counts[1][2]))
+    # Flush
+    if flush_pos is not None:
+        return 6, _with_extras(sorted(flush_pos))
+    # Straight
+    if straight_pos is not None:
+        return 7, _with_extras(sorted(straight_pos))
+    # Three of a Kind
+    if counts and counts[0][0] >= 3:
+        return 8, _with_extras(sorted(counts[0][2]))
+    # Two Pair
+    if len(counts) >= 2 and counts[0][0] >= 2 and counts[1][0] >= 2:
+        return 9, _with_extras(sorted(counts[0][2] + counts[1][2]))
+    # Pair
+    if counts and counts[0][0] >= 2:
+        return 10, _with_extras(sorted(counts[0][2]))
+    # High Card
+    if counts:
+        return 11, _with_extras(sorted(counts[0][2]))
+    return 11, _with_extras(stone_pos[:1] if stone_pos else [])
+
+
+def evaluate_hand_subset(
+    snapshot: dict[str, Any],
+    indices: list[int] | tuple[int, ...],
+) -> tuple[float, str, int, float, float]:
+    """Pure-physics score estimate for playing ``indices`` from ``snapshot['hand']``.
+
+    Returns ``(score, hand_type_name, scoring_count, total_chips, total_mult)``.
+    """
+    hand = snapshot.get("hand") or ()
+    if not indices or not hand:
+        return 0.0, "High Card", 0, 0.0, 0.0
+
+    played: list[tuple[int, dict[str, Any]]] = [
+        (int(i), hand[int(i)]) for i in indices if 0 <= int(i) < len(hand)
+    ]
+    if not played:
+        return 0.0, "High Card", 0, 0.0, 0.0
+
+    four_fingers = _has_active_joker(snapshot, "j_four_fingers")
+    shortcut = _has_active_joker(snapshot, "j_shortcut")
+    smeared = _has_active_joker(snapshot, "j_smeared_joker")
+    splash = _has_active_joker(snapshot, "j_splash")
+
+    ht_id, scoring_positions = _classify_hand(
+        played,
+        four_fingers=four_fingers,
+        shortcut=shortcut,
+        smeared=smeared,
+        splash=splash,
+    )
+    hand_type = POKER_HAND_NAMES[ht_id]
+    scoring_count = len(scoring_positions)
+
+    blind = snapshot.get("blind")
+    blind_disabled = bool(blind.get("disabled")) if isinstance(blind, dict) else True
+    blind_key = str(blind.get("key") or "") if isinstance(blind, dict) else ""
+    if not blind_disabled and isinstance(blind, dict):
+        if blind_key == "bl_psychic" and len(played) < 5:
+            return 0.0, hand_type, scoring_count, 0.0, 0.0
+        if blind_key == "bl_eye":
+            eye_hands = blind.get("eye_hands") or ()
+            if hand_type in eye_hands:
+                return 0.0, hand_type, scoring_count, 0.0, 0.0
+        if blind_key == "bl_mouth":
+            mouth_hand = blind.get("mouth_hand")
+            if mouth_hand and str(mouth_hand) != hand_type:
+                return 0.0, hand_type, scoring_count, 0.0, 0.0
+
+    chips, mult = _poker_hand_stats(snapshot, ht_id)
+    if not blind_disabled and blind_key == "bl_flint":
+        chips = max(1.0, math.floor(chips * 0.5 + 0.5))
+        mult = max(1.0, math.floor(mult * 0.5 + 0.5))
+
+    # Scoring cards
+    for pos in scoring_positions:
+        _hi, card = played[pos]
+        if card.get("debuffed"):
+            continue
+        enh = _norm_enh(card)
+        ed = _norm_edition(card)
+        retriggers = 2 if _norm_seal(card) == "red" else 1
+        card_chips = 50.0 if enh == "m_stone" else _card_base_chips(card)
+        for _ in range(retriggers):
+            chips += card_chips
+            if enh == "m_bonus":
+                chips += 30.0
+            elif enh == "m_mult":
+                mult += 4.0
+            elif enh == "m_glass":
+                mult *= 2.0
+        if ed == "foil":
+            chips += 50.0
+        elif ed == "holo":
+            mult += 10.0
+        elif ed == "polychrome":
+            mult *= 1.5
+
+    # Held-in-hand effects (Steel cards)
+    played_set = {hi for hi, _c in played}
+    for hi, card in enumerate(hand):
+        if hi in played_set or card.get("debuffed"):
+            continue
+        if _norm_enh(card) == "m_steel":
+            retriggers = 2 if _norm_seal(card) == "red" else 1
+            for _ in range(retriggers):
+                mult *= 1.5
+
+    # Public non-debuffed Joker aggregate stats & editions
+    for j in snapshot.get("jokers") or ():
+        if j.get("debuffed"):
+            continue
+        if j.get("perishable") and float(j.get("perish_tally", 1.0)) <= 0.0:
+            continue
+        ed = _norm_edition(j)
+        if ed == "foil":
+            chips += 50.0
+        chips += max(0.0, float(j.get("chips_val", 0.0)))
+        mult += max(0.0, float(j.get("mult_val", 0.0)))
+        if ed == "holo":
+            mult += 10.0
+        x_val = float(j.get("x_mult_val", 1.0))
+        if x_val > 0.0 and x_val != 1.0:
+            mult *= x_val
+        if ed == "polychrome":
+            mult *= 1.5
+
+    if str(snapshot.get("back") or "") == "b_plasma":
+        avg = math.floor((chips + mult) / 2.0)
+        chips = avg
+        mult = avg
+        score = avg * avg
+    else:
+        score = chips * mult
+
+    if not math.isfinite(score):
+        score = 0.0
+    score = max(0.0, score)
+    chips = max(0.0, chips) if math.isfinite(chips) else 0.0
+    mult = max(0.0, mult) if math.isfinite(mult) else 0.0
+    return score, hand_type, scoring_count, chips, mult
+
+
+def _forced_indices(snapshot: dict[str, Any], mask: dict[str, Any]) -> list[int]:
+    hand = snapshot.get("hand") or ()
+    n = len(hand)
+    forced: list[int] = []
+    for idx in mask.get("forced_hand_indices") or ():
+        i = int(idx)
+        if 0 <= i < n and i not in forced:
+            forced.append(i)
+    for i, card in enumerate(hand):
+        if card.get("forced_selection") and i not in forced:
+            forced.append(i)
+    forced.sort()
+    return forced
+
+
+def _subset_mask(indices: tuple[int, ...] | list[int]) -> int:
+    m = 0
+    for i in indices:
+        if 0 <= i < 16:
+            m |= 1 << i
+    return m
+
+
+def _pad_subset_output(
+    items: list[tuple[int, list[float]]],
+) -> tuple[list[int], list[list[float]], int]:
+    cnt = min(len(items), SUBSET_MAX)
+    masks = [0] * SUBSET_MAX
+    feats = [[0.0] * SUBSET_FEAT_DIM for _ in range(SUBSET_MAX)]
+    for i in range(cnt):
+        masks[i] = int(items[i][0])
+        feats[i] = items[i][1]
+    return masks, feats, cnt
+
+
+def build_play_subsets_py(
+    snapshot: dict[str, Any],
+    mask: dict[str, Any],
+) -> dict[str, Any]:
+    """Enumerate pure-physics PlayHand subsets mirroring ``combat.rs:build_play_subsets_into``."""
+    empty_summary = {
+        "total_subsets": 0,
+        "clearing_subsets": 0,
+        "best_score": 0.0,
+        "best_chips": 0.0,
+        "best_mult": 0.0,
+        "best_ht_id": 11,
+        "best_len": 0,
+        "best_scoring_count": 0,
+    }
+    hand = snapshot.get("hand") or ()
+    n = len(hand)
+    if (
+        snapshot.get("phase") != "selecting_hand"
+        or n == 0
+        or int(snapshot.get("hands_left", 0)) <= 0
+    ):
+        masks, feats, cnt = _pad_subset_output([])
+        return {
+            "masks": masks,
+            "feats": feats,
+            "count": cnt,
+            "summary": empty_summary,
+            "combat": None,
+        }
+
+    forced = _forced_indices(snapshot, mask)
+    if len(forced) > 5 or len(forced) > n:
+        masks, feats, cnt = _pad_subset_output([])
+        return {
+            "masks": masks,
+            "feats": feats,
+            "count": cnt,
+            "summary": empty_summary,
+            "combat": None,
+        }
+
+    # Precompute hand attribute bitmasks matching combat.rs.
+    steel_mask = 0
+    gold_mask = 0
+    blue_mask = 0
+    glass_mask = 0
+    for i, card in enumerate(hand[:16]):
+        if card.get("debuffed"):
+            continue
+        bit = 1 << i
+        enh = _norm_enh(card)
+        if enh == "m_steel":
+            steel_mask |= bit
+        elif enh == "m_gold":
+            gold_mask |= bit
+        elif enh == "m_glass":
+            glass_mask |= bit
+        if _norm_seal(card) == "blue":
+            blue_mask |= bit
+
+    cur_chips = float(snapshot.get("chips", 0.0))
+    blind = snapshot.get("blind")
+    blind_chips = float(snapshot.get("blind_chips", 0.0))
+    if blind_chips <= 0.0 and isinstance(blind, dict):
+        blind_chips = float(blind.get("chips_required", 0.0))
+    remaining_chips = blind_chips - cur_chips
+    remaining_denom = max(remaining_chips, 1.0)
+
+    forced_set = set(forced)
+    optional = [i for i in range(n) if i not in forced_set]
+    max_extra = min(5 - len(forced), len(optional))
+    min_extra = 1 if not forced else 0
+
+    entries: list[tuple[float, int, int, int, int, float, float, str, list[int], list[float]]] = []
+    for extra in range(min_extra, max_extra + 1):
+        for comb in itertools.combinations(optional, extra):
+            indices = sorted((*forced, *comb)) if forced else list(comb)
+            smask = _subset_mask(indices)
+            if smask == 0:
+                continue
+            score, hand_type, scoring_count, t_chips, t_mult = evaluate_hand_subset(
+                snapshot, indices
+            )
+            score_pos = max(0.0, score)
+            clears = score_pos >= remaining_chips
+            ht_id = _HAND_NAME_TO_ID.get(hand_type, 11)
+            held = ~smask
+            feats = [
+                _f32(_clamp(math.log1p(score_pos) / 20.0, 0.0, 2.0)),
+                _f32(_clamp(score_pos / remaining_denom, 0.0, 2.0)),
+                1.0 if clears else 0.0,
+                _f32(ht_id / 11.0),
+                _f32(len(indices) / 5.0),
+                _f32(scoring_count / 5.0),
+                _f32(_clamp((steel_mask & held).bit_count() / 5.0, 0.0, 2.0)),
+                _f32(_clamp((blue_mask & held).bit_count() / 5.0, 0.0, 2.0)),
+                _f32(_clamp((gold_mask & held).bit_count() / 5.0, 0.0, 2.0)),
+                _f32(_clamp((glass_mask & smask).bit_count() / 5.0, 0.0, 2.0)),
+            ]
+            entries.append(
+                (
+                    score,
+                    len(indices),
+                    smask,
+                    ht_id,
+                    scoring_count,
+                    t_chips,
+                    t_mult,
+                    hand_type,
+                    indices,
+                    feats,
+                )
+            )
+
+    if not entries:
+        masks, feats, cnt = _pad_subset_output([])
+        return {
+            "masks": masks,
+            "feats": feats,
+            "count": cnt,
+            "summary": empty_summary,
+            "combat": None,
+        }
+
+    # Exact match to combat.rs:play_subset_cmp: score desc, len asc, mask asc.
+    entries.sort(key=lambda e: (-e[0], e[1], e[2]))
+
+    clearing_subsets = sum(1 for e in entries if e[9][2] >= 0.5)
+    best = entries[0]
+    summary = {
+        "total_subsets": len(entries),
+        "clearing_subsets": clearing_subsets,
+        "best_score": float(best[0]),
+        "best_chips": float(best[5]),
+        "best_mult": float(best[6]),
+        "best_ht_id": int(best[3]),
+        "best_len": int(best[1]),
+        "best_scoring_count": int(best[4]),
+    }
+    combat = {
+        "expected_score": float(best[0]),
+        "clears_blind": bool(cur_chips + float(best[0]) >= blind_chips) if blind_chips > 0.0 else True,
+        "hand_type": str(best[7]),
+        "best_chips": float(best[5]),
+        "best_mult": float(best[6]),
+        "play_indices": list(best[8]),
+        "best_discard_ev": 0.0,
+        "discard_upgrade_prob": 0.0,
+    }
+
+    if n <= 8 or len(entries) <= SUBSET_MAX:
+        selected_items = [(e[2], e[9]) for e in entries[:SUBSET_MAX]]
+    else:
+        required = [False] * len(entries)
+        seen_type = [False] * 12
+        for i, e in enumerate(entries):
+            t = min(max(int(e[3]), 0), 11)
+            if not seen_type[t]:
+                seen_type[t] = True
+                required[i] = True
+        min_one_idx = None
+        min_one_key = None
+        for i, e in enumerate(entries):
+            if e[1] == 1:
+                k = (e[0], e[2])
+                if min_one_key is None or k < min_one_key:
+                    min_one_key = k
+                    min_one_idx = i
+        if min_one_idx is not None:
+            required[min_one_idx] = True
+        selected_count = sum(1 for r in required if r)
+        if selected_count > SUBSET_MAX:
+            selected_items = [
+                (e[2], e[9]) for i, e in enumerate(entries) if required[i]
+            ][:SUBSET_MAX]
+        else:
+            for i in range(len(entries)):
+                if selected_count >= SUBSET_MAX:
+                    break
+                if not required[i]:
+                    required[i] = True
+                    selected_count += 1
+            selected_items = [(e[2], e[9]) for i, e in enumerate(entries) if required[i]]
+
+    masks, feats, cnt = _pad_subset_output(selected_items)
+    return {
+        "masks": masks,
+        "feats": feats,
+        "count": cnt,
+        "summary": summary,
+        "combat": combat,
+    }
+
+
+def _kept_straight_span(ranks: list[int]) -> int:
+    if not ranks:
+        return 0
+    hi_span = max(ranks) - min(ranks)
+    if 14 in ranks:
+        lo_ranks = [1 if r == 14 else r for r in ranks]
+        return min(hi_span, max(lo_ranks) - min(lo_ranks))
+    return hi_span
+
+
+def build_discard_subsets_py(
+    snapshot: dict[str, Any],
+    mask: dict[str, Any],
+) -> dict[str, Any]:
+    """Enumerate pure-physics Discard subsets mirroring ``discard_subsets.rs``."""
+    if snapshot.get("phase") != "selecting_hand" or not mask.get("can_discard"):
+        masks, feats, cnt = _pad_subset_output([])
+        return {"masks": masks, "feats": feats, "count": cnt}
+
+    hand = snapshot.get("hand") or ()
+    n = len(hand)
+    if n == 0:
+        masks, feats, cnt = _pad_subset_output([])
+        return {"masks": masks, "feats": feats, "count": cnt}
+
+    forced = _forced_indices(snapshot, mask)
+    if len(forced) > 5 or len(forced) > n:
+        masks, feats, cnt = _pad_subset_output([])
+        return {"masks": masks, "feats": feats, "count": cnt}
+
+    card_ranks: list[int] = []
+    card_suits: list[int] = []
+    steel_mask = 0
+    gold_mask = 0
+    blue_mask = 0
+    purple_mask = 0
+    for i, card in enumerate(hand[:16]):
+        bit = 1 << i
+        if not card.get("debuffed"):
+            enh = _norm_enh(card)
+            if enh == "m_steel":
+                steel_mask |= bit
+            elif enh == "m_gold":
+                gold_mask |= bit
+            seal = _norm_seal(card)
+            if seal == "blue":
+                blue_mask |= bit
+            elif seal == "purple":
+                purple_mask |= bit
+        card_ranks.append(_RANK_NUM.get(str(card.get("rank") or ""), 0))
+        card_suits.append(_SUIT_ID_1.get(str(card.get("suit") or ""), 0))
+
+    valid_mask = 0xFFFF if n >= 16 else (1 << n) - 1
+    forced_set = set(forced)
+    optional = [i for i in range(n) if i not in forced_set]
+    max_extra = min(5 - len(forced), len(optional))
+    min_extra = 1 if not forced else 0
+
+    entries: list[tuple[int, int, int, list[float]]] = []
+    for extra in range(min_extra, max_extra + 1):
+        for comb in itertools.combinations(optional, extra):
+            indices = (*forced, *comb) if forced else comb
+            smask = _subset_mask(indices)
+            if smask == 0:
+                continue
+            num_disc = len(indices)
+            held = (~smask) & valid_mask
+            kept_size = n - (smask & valid_mask).bit_count()
+            kept_max_rank = 0
+            kept_max_suit = 0
+            kept_ranks: list[int] = []
+            for i in range(min(n, 16)):
+                if (held >> i) & 1:
+                    r = card_ranks[i]
+                    if r > 0:
+                        if r > kept_max_rank:
+                            kept_max_rank = r
+                        kept_ranks.append(r)
+                    s = card_suits[i]
+                    if s > kept_max_suit:
+                        kept_max_suit = s
+            span = _kept_straight_span(kept_ranks)
+            key = kept_max_rank + kept_max_suit
+            feats = [
+                _f32(num_disc / 5.0),
+                _f32(kept_size / 12.0),
+                _f32(kept_max_suit / 5.0),
+                _f32(kept_max_rank / 5.0),
+                _f32(span / 5.0),
+                1.0 if kept_size > 0 else 0.0,
+                _f32(_clamp((steel_mask & held).bit_count() / 5.0, 0.0, 2.0)),
+                _f32(_clamp((blue_mask & held).bit_count() / 5.0, 0.0, 2.0)),
+                _f32(_clamp((gold_mask & held).bit_count() / 5.0, 0.0, 2.0)),
+                _f32(_clamp((purple_mask & smask).bit_count() / 5.0, 0.0, 2.0)),
+            ]
+            entries.append((key, num_disc, smask, feats))
+
+    if not entries:
+        masks, feats, cnt = _pad_subset_output([])
+        return {"masks": masks, "feats": feats, "count": cnt}
+
+    # Exact match to discard_subsets.rs: key desc, len desc, mask asc.
+    entries.sort(key=lambda e: (-e[0], -e[1], e[2]))
+
+    if n > 8 and len(entries) > SUBSET_MAX:
+        mandatory = [e for e in entries if e[1] == 1 or e[1] == 5]
+        if len(mandatory) >= SUBSET_MAX:
+            selected_items = [(e[2], e[3]) for e in mandatory[:SUBSET_MAX]]
+        else:
+            required = [e[1] == 1 or e[1] == 5 for e in entries]
+            sel = len(mandatory)
+            for i in range(len(entries)):
+                if sel >= SUBSET_MAX:
+                    break
+                if not required[i]:
+                    required[i] = True
+                    sel += 1
+            selected_items = [(e[2], e[3]) for i, e in enumerate(entries) if required[i]]
+    else:
+        selected_items = [(e[2], e[3]) for e in entries[:SUBSET_MAX]]
+
+    masks, feats, cnt = _pad_subset_output(selected_items)
+    return {"masks": masks, "feats": feats, "count": cnt}
+
+
+def _rounds_until_boss(snapshot: dict[str, Any]) -> int:
+    slot = str(snapshot.get("blind_on_deck") or "").strip()
+    if not slot:
+        blind = snapshot.get("blind")
+        if isinstance(blind, dict):
+            slot = str(blind.get("slot") or "").strip()
+    if slot == "Small":
+        return 2
+    if slot == "Big":
+        return 1
+    return 0
+
+
+def _average_card_chips(snapshot: dict[str, Any]) -> float:
+    ds = snapshot.get("deck_summary") or {}
+    counts = ds.get("full_deck_rank_counts") or ()
+    total = 0.0
+    cards = 0.0
+    for i, count in enumerate(counts):
+        c = float(count)
+        if i == 12:
+            chips = 11.0
+        elif i >= 9:
+            chips = 10.0
+        else:
+            chips = float(i + 2)
+        total += chips * c
+        cards += c
+    return total / cards if cards > 0.0 else 6.0
+
+
+def _joker_aggregate(
+    snapshot: dict[str, Any], *, rounds_until: int | None = None, include_debuffed: bool = False
+) -> tuple[float, float, float, int]:
+    chips = 0.0
+    mult = 0.0
+    x_mult = 1.0
+    count = 0
+    for j in snapshot.get("jokers") or ():
+        if not include_debuffed and j.get("debuffed"):
+            continue
+        if j.get("perishable") and float(j.get("perish_tally", 1.0)) <= 0.0:
+            continue
+        if rounds_until is not None and j.get("perishable"):
+            if float(j.get("perish_tally", 0.0)) <= float(rounds_until):
+                continue
+        chips += max(0.0, float(j.get("chips_val", 0.0)))
+        mult += max(0.0, float(j.get("mult_val", 0.0)))
+        x = float(j.get("x_mult_val", 1.0))
+        if x <= 0.0:
+            x = 1.0
+        x_mult = min(x_mult * x, 1.0e6)
+        count += 1
+    return chips, mult, x_mult, count
+
+
+def _hand_score_proxy(
+    snapshot: dict[str, Any],
+    j_chips: float,
+    j_mult: float,
+    j_xmult: float,
+    chips: float,
+    mult: float,
+    card_loss: float,
+    avg: float,
+) -> float:
+    card_chips = 5.0 * avg * (1.0 - _clamp(card_loss, 0.0, 1.0))
+    total_chips = max(0.0, chips + card_chips + j_chips)
+    total_mult = max(0.0, mult + j_mult)
+    if str(snapshot.get("back") or "") == "b_plasma":
+        p_avg = math.floor((total_chips + total_mult * j_xmult) / 2.0)
+        score = p_avg * p_avg
+    else:
+        score = total_chips * total_mult * j_xmult
+    return max(0.0, score) if math.isfinite(score) else 0.0
+
+
+def _best_proxy_score(
+    snapshot: dict[str, Any],
+    j_chips: float,
+    j_mult: float,
+    j_xmult: float,
+    avg: float,
+    card_loss: float = 0.0,
+) -> float:
+    best = 0.0
+    for h_idx in range(12):
+        c, m = _poker_hand_stats(snapshot, h_idx)
+        s = _hand_score_proxy(snapshot, j_chips, j_mult, j_xmult, c, m, card_loss, avg)
+        if s > best:
+            best = s
+    return best
+
+
+def estimate_boss_impact_py(
+    snapshot: dict[str, Any],
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Pure-Python public-state boss impact & detail mirroring ``boss.rs``."""
+    blind = snapshot.get("blind")
+    active_blind = blind if isinstance(blind, dict) and blind.get("is_boss") else None
+    upcoming_key = str(snapshot.get("upcoming_boss_key") or "").strip() or None
+    if active_blind is not None:
+        key = str(active_blind.get("key") or "").strip() or upcoming_key
+        active = True
+        disabled = bool(active_blind.get("disabled"))
+    else:
+        key = upcoming_key
+        active = False
+        disabled = False
+
+    if not key:
+        return (
+            {"boss_score_ratio": 1.0, "boss_expected_hands_ratio": 0.0},
+            {
+                "unrestricted_score": 0.0,
+                "under_boss_score": 0.0,
+                "chips_target": 0.0,
+                "available_hands": 0.0,
+                "rounds_until_boss": 0.0,
+                "joker_chips": 0.0,
+                "joker_mult": 0.0,
+                "joker_x_mult": 1.0,
+                "joker_count": 0.0,
+            },
+        )
+
+    crimson_active = active and key == "bl_final_heart"
+    j_chips, j_mult, j_xmult, j_count = _joker_aggregate(
+        snapshot, include_debuffed=crimson_active
+    )
+    rounds_until = _rounds_until_boss(snapshot)
+    bj_c, bj_m, bj_x, bj_cnt = _joker_aggregate(snapshot, rounds_until=rounds_until)
+    avg = _average_card_chips(snapshot)
+    unrestricted = _best_proxy_score(snapshot, j_chips, j_mult, j_xmult, avg)
+
+    if disabled:
+        under_boss = _best_proxy_score(snapshot, bj_c, bj_m, bj_x, avg)
+    elif key == "bl_flint":
+        best_flint = 0.0
+        for h_idx in range(12):
+            c, m = _poker_hand_stats(snapshot, h_idx)
+            s = _hand_score_proxy(
+                snapshot,
+                bj_c,
+                bj_m,
+                bj_x,
+                max(1.0, math.floor(c * 0.5 + 0.5)),
+                max(1.0, math.floor(m * 0.5 + 0.5)),
+                0.0,
+                avg,
+            )
+            if s > best_flint:
+                best_flint = s
+        under_boss = best_flint
+    elif key == "bl_final_heart" and bj_cnt > 0 and not (
+        active and any(j.get("debuffed") for j in (snapshot.get("jokers") or ()))
+    ):
+        keep = (bj_cnt - 1) / bj_cnt
+        rx = 1.0 + (bj_x - 1.0) * keep if bj_x > 1.0 else bj_x
+        under_boss = _best_proxy_score(snapshot, bj_c * keep, bj_m * keep, rx, avg)
+    elif key in ("bl_club", "bl_goad", "bl_window", "bl_head"):
+        under_boss = _best_proxy_score(snapshot, bj_c, bj_m, bj_x, avg, card_loss=0.25)
+    elif key == "bl_plant":
+        ds = snapshot.get("deck_summary") or {}
+        dt = max(1.0, float(snapshot.get("deck_total", 52)))
+        face_ratio = _clamp(float(ds.get("face_cards", 0)) / dt, 0.0, 1.0)
+        under_boss = _best_proxy_score(snapshot, bj_c, bj_m, bj_x, avg, card_loss=face_ratio)
+    elif key == "bl_final_leaf":
+        under_boss = _best_proxy_score(snapshot, bj_c, bj_m, bj_x, avg, card_loss=1.0)
+    else:
+        under_boss = _best_proxy_score(snapshot, bj_c, bj_m, bj_x, avg)
+
+    score_ratio = 1.0 if disabled or unrestricted <= 0.0 else _clamp(under_boss / unrestricted, 0.0, 2.0)
+
+    if active and active_blind is not None:
+        chips_target = float(active_blind.get("chips_required", 0.0))
+        if chips_target <= 0.0:
+            chips_target = float(snapshot.get("blind_chips", 0.0))
+    else:
+        # Ante 1..8 base blind curve (White Stake; scaled by ante_scaling & stake_scaling).
+        _base_by_ante = {
+            1: 300.0,
+            2: 800.0,
+            3: 2000.0,
+            4: 5000.0,
+            5: 11000.0,
+            6: 20000.0,
+            7: 35000.0,
+            8: 50000.0,
+        }
+        ante = max(1, int(snapshot.get("ante", 1)))
+        base = _base_by_ante.get(ante, 50000.0)
+        mult_boss = 4.0 if key == "bl_wall" else (6.0 if key == "bl_final_vessel" else 2.0)
+        chips_target = base * mult_boss * float(snapshot.get("ante_scaling", 1.0) or 1.0)
+
+    if active:
+        available_hands = float(max(1, int(snapshot.get("hands_left", 1))))
+    elif key == "bl_needle":
+        available_hands = 1.0
+    else:
+        available_hands = float(max(1, int(snapshot.get("hands_left", 4))))
+
+    if under_boss <= 0.0:
+        expected_hands_ratio = 4.0
+    elif chips_target <= 0.0:
+        expected_hands_ratio = 0.0
+    else:
+        expected_hands_ratio = _clamp(chips_target / under_boss / available_hands, 0.0, 4.0)
+
+    return (
+        {
+            "boss_score_ratio": float(score_ratio),
+            "boss_expected_hands_ratio": float(expected_hands_ratio),
+        },
+        {
+            "unrestricted_score": float(unrestricted),
+            "under_boss_score": float(under_boss),
+            "chips_target": float(chips_target),
+            "available_hands": float(available_hands),
+            "rounds_until_boss": float(rounds_until),
+            "joker_chips": float(j_chips),
+            "joker_mult": float(j_mult),
+            "joker_x_mult": float(j_xmult),
+            "joker_count": float(j_count),
+        },
+    )
+
+
+def _ps_set(out: list[float], idx: int, value: float) -> None:
+    if 0 <= idx < PHYSICS_SUMMARY_DIM:
+        out[idx] = _f32(_clamp(value, -10.0, 10.0)) if math.isfinite(value) else 0.0
+
+
+def build_physics_summary_py(
+    snapshot: dict[str, Any],
+    combat: dict[str, Any] | None,
+    play_summary: dict[str, Any] | None,
+    boss_detail: dict[str, Any] | None,
+    probe_detail: dict[str, Any] | None = None,
+) -> list[float]:
+    """Assemble the 64-dim ``physics_summary`` mirroring ``build_physics_summary``."""
+    out = [0.0] * PHYSICS_SUMMARY_DIM
+    if combat is not None:
+        ps = play_summary or {}
+        total = max(int(ps.get("total_subsets", 0)), 1)
+        clearing = int(ps.get("clearing_subsets", 0))
+        any_clears = clearing > 0
+        raw_score = float(combat.get("expected_score", 0.0))
+        best_score = max(0.0, raw_score) if math.isfinite(raw_score) else 0.0
+        raw_chips = float(combat.get("best_chips", 0.0))
+        best_chips = max(0.0, raw_chips) if math.isfinite(raw_chips) else 0.0
+        raw_mult = float(combat.get("best_mult", 0.0))
+        best_mult = max(0.0, raw_mult) if math.isfinite(raw_mult) else 0.0
+        blind_chips = max(0.0, float(snapshot.get("blind_chips", 0.0)))
+        cur_chips = float(snapshot.get("chips", 0.0))
+        chips_remaining = max(0.0, blind_chips - cur_chips)
+        hands_left = int(snapshot.get("hands_left", 0))
+        discards_left = int(snapshot.get("discards_left", 0))
+        hl1 = hands_left == 1
+
+        _ps_set(out, 0, 1.0 if any_clears else 0.0)
+        _ps_set(out, 1, _clamp(clearing / float(SUBSET_MAX), 0.0, 1.0))
+        _ps_set(out, 2, clearing / float(total))
+        _ps_set(out, 3, min(best_score / max(chips_remaining, 1.0), 4.0))
+        _ps_set(out, 4, _log1p_scaled(best_score, 20.0))
+        _ps_set(out, 5, _log1p_scaled(best_chips, 16.0))
+        _ps_set(out, 6, _log1p_scaled(best_mult, 16.0))
+        ht_id = _HAND_NAME_TO_ID.get(
+            str(combat.get("hand_type") or ""),
+            min(int(ps.get("best_ht_id", 11)), 11),
+        )
+        _ps_set(out, 7, ht_id / 11.0)
+        play_indices = combat.get("play_indices") or ()
+        best_len = min(len(play_indices), 5) if play_indices else int(ps.get("best_len", 0))
+        _ps_set(out, 8, best_len / 5.0)
+        _ps_set(out, 9, int(ps.get("best_scoring_count", 0)) / 5.0)
+        _ps_set(out, 10, 1.0 if hl1 else 0.0)
+        _ps_set(out, 11, 1.0 if discards_left == 0 else 0.0)
+        _ps_set(out, 12, hands_left / 6.0)
+        _ps_set(out, 13, discards_left / 6.0)
+        _ps_set(out, 14, 1.0 if (any_clears and hl1) else 0.0)
+        _ps_set(out, 15, _log1p_scaled(chips_remaining, 20.0))
+        _ps_set(
+            out,
+            16,
+            1.0
+            if (bool(combat.get("clears_blind")) or (blind_chips > 0.0 and cur_chips + best_score >= blind_chips))
+            else 0.0,
+        )
+
+    bd = boss_detail or {}
+    _ps_set(out, 17, _log1p_scaled(float(bd.get("unrestricted_score", 0.0)), 20.0))
+    _ps_set(out, 18, _log1p_scaled(float(bd.get("under_boss_score", 0.0)), 20.0))
+    _ps_set(out, 19, _log1p_scaled(float(bd.get("chips_target", 0.0)), 20.0))
+    _ps_set(out, 20, max(0.0, float(bd.get("available_hands", 0.0))) / 6.0)
+    _ps_set(out, 21, max(0.0, float(bd.get("rounds_until_boss", 0.0))) / 3.0)
+    _ps_set(out, 22, _log1p_scaled(float(bd.get("joker_chips", 0.0)), 16.0))
+    _ps_set(out, 23, _log1p_scaled(float(bd.get("joker_mult", 0.0)), 16.0))
+    _ps_set(out, 24, _log1p_scaled(float(bd.get("joker_x_mult", 0.0)), 8.0))
+    _ps_set(out, 25, max(0.0, float(bd.get("joker_count", 0.0))) / 10.0)
+
+    pd = probe_detail or {}
+    _ps_set(out, 26, float(pd.get("base_score_mean", 0.0)))
+    _ps_set(out, 27, float(pd.get("base_chips_mean", 0.0)))
+    _ps_set(out, 28, float(pd.get("base_mult_mean", 0.0)))
+    _ps_set(out, 29, float(pd.get("shop_delta_score_min", 0.0)))
+    _ps_set(out, 30, float(pd.get("shop_delta_score_max", 0.0)))
+    _ps_set(out, 31, float(pd.get("shop_delta_score_mean", 0.0)))
+    _ps_set(out, 32, 1.0 if pd.get("shop_sell_required") else 0.0)
+
+    # fill_snapshot_physics (indices 33..49)
+    idol_suit = snapshot.get("round_idol_suit")
+    if idol_suit in _SUIT_CODE_0:
+        _ps_set(out, 33, 1.0)
+        _ps_set(out, 34, (_SUIT_CODE_0[idol_suit] + 1.0) / 4.0)
+    idol_rank = snapshot.get("round_idol_rank")
+    if idol_rank in _RANK_NUM:
+        _ps_set(out, 35, 1.0)
+        _ps_set(out, 36, _RANK_NUM[idol_rank] / 14.0)
+    mail_rank = snapshot.get("round_mail_rank")
+    if mail_rank in _RANK_NUM:
+        _ps_set(out, 37, 1.0)
+        _ps_set(out, 38, _RANK_NUM[mail_rank] / 14.0)
+    ancient_suit = snapshot.get("round_ancient_suit")
+    if ancient_suit in _SUIT_CODE_0:
+        _ps_set(out, 39, 1.0)
+        _ps_set(out, 40, (_SUIT_CODE_0[ancient_suit] + 1.0) / 4.0)
+    castle_suit = snapshot.get("round_castle_suit")
+    if castle_suit in _SUIT_CODE_0:
+        _ps_set(out, 41, 1.0)
+        _ps_set(out, 42, (_SUIT_CODE_0[castle_suit] + 1.0) / 4.0)
+    blind = snapshot.get("blind")
+    if isinstance(blind, dict):
+        mouth = blind.get("mouth_hand")
+        if mouth in _HAND_NAME_TO_ID:
+            _ps_set(out, 43, 1.0)
+            _ps_set(out, 44, _HAND_NAME_TO_ID[mouth] / 11.0)
+        eye_hands = blind.get("eye_hands") or ()
+        _ps_set(out, 45, min(len(eye_hands), 12) / 12.0)
+
+    _ps_set(out, 46, max(0, int(snapshot.get("interest_amount", 0))) / 25.0)
+    _ps_set(out, 47, max(0, int(snapshot.get("rental_rate", 0))) / 10.0)
+    _ps_set(out, 48, int(snapshot.get("dollars", 0)) / 100.0)
+    free_slots = max(0.0, float(snapshot.get("joker_limit", 5)) - len(snapshot.get("jokers") or ()))
+    _ps_set(out, 49, free_slots / 8.0)
+    return out

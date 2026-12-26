@@ -20,6 +20,14 @@ from balatro_fsd.schema import (
     PhaseKind,
 )
 from balatro_fsd.strategy.base import UXGuard
+from balatro_fsd.strategy.combat_physics import (
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+    build_discard_subsets_py,
+    build_physics_summary_py,
+    build_play_subsets_py,
+    estimate_boss_impact_py,
+)
 from balatro_fsd.training.checkpoint import checkpoint_obs_version, load_token_checkpoint
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
@@ -28,7 +36,10 @@ from balatro_fsd.training.encoder import (
     encode_hybrid_obs_and_mask,
     macro_id_to_action,
 )
-from balatro_fsd.training.policy_math import POINTER_ENTITY_ACTION_TYPES
+from balatro_fsd.training.policy_math import (
+    POINTER_ENTITY_ACTION_TYPES,
+    sample_pointer_policy,
+)
 from balatro_fsd.training.token_encoder import (
     TOKEN_GROUPS,
     encode_entity_tokens,
@@ -60,13 +71,18 @@ _POINTER_ACTION_LABELS: tuple[str, ...] = (
 )
 
 
-def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any] | None:
+def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
     try:
         from balatro_fsd._native import estimate_boss_impact_json
 
         return json.loads(estimate_boss_impact_json(json.dumps(snap)))
     except Exception:
-        return None
+        return estimate_boss_impact_py(snap)[0]
+
+
+def _bitmask_to_indices(mask_u16: int) -> list[int]:
+    m = int(mask_u16) & 0xFFFF
+    return [i for i in range(16) if (m >> i) & 1]
 
 
 def _targets_for_choice(mask: dict[str, Any], key: str, index: int) -> Any:
@@ -84,6 +100,9 @@ def _resolve_pointer_action(
     mask: dict[str, Any],
     action_type: int,
     entity_slot: int,
+    *,
+    play_indices: list[int] | None = None,
+    disc_indices: list[int] | None = None,
 ) -> tuple[list[Any], str] | None:
     """Map a legal `(pointer action type, entity slot)` to a canonical action JSON."""
     at = int(action_type)
@@ -96,7 +115,13 @@ def _resolve_pointer_action(
         return ["SkipBlind"], _POINTER_ACTION_LABELS[at]
     if at == 2:
         return ["CashOut"], _POINTER_ACTION_LABELS[at]
-    if at in (3, 4):
+    if at == 3:
+        if play_indices:
+            return ["PlayHand", list(play_indices)], _POINTER_ACTION_LABELS[at]
+        return macro_id_to_action(at, snapshot, mask)
+    if at == 4:
+        if disc_indices:
+            return ["Discard", list(disc_indices)], _POINTER_ACTION_LABELS[at]
         return macro_id_to_action(at, snapshot, mask)
     if at in (5, 6):
         idx = slot - 31
@@ -203,6 +228,49 @@ def _pointer_legal_masks(
     return at_mask, ent_mask
 
 
+def _empty_subset_bundle() -> dict[str, Any]:
+    return {
+        "masks": [0] * SUBSET_MAX,
+        "feats": [[0.0] * SUBSET_FEAT_DIM for _ in range(SUBSET_MAX)],
+        "count": 0,
+    }
+
+
+def _subset_tensors(
+    play_subsets: dict[str, Any],
+    disc_subsets: dict[str, Any],
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    play_masks_list = list(play_subsets.get("masks") or [])[:SUBSET_MAX]
+    if len(play_masks_list) < SUBSET_MAX:
+        play_masks_list.extend([0] * (SUBSET_MAX - len(play_masks_list)))
+    play_feats_list = list(play_subsets.get("feats") or [])[:SUBSET_MAX]
+    if len(play_feats_list) < SUBSET_MAX:
+        play_feats_list.extend(
+            [[0.0] * SUBSET_FEAT_DIM for _ in range(SUBSET_MAX - len(play_feats_list))]
+        )
+    play_cnt = int(play_subsets.get("count", 0))
+
+    disc_masks_list = list(disc_subsets.get("masks") or [])[:SUBSET_MAX]
+    if len(disc_masks_list) < SUBSET_MAX:
+        disc_masks_list.extend([0] * (SUBSET_MAX - len(disc_masks_list)))
+    disc_feats_list = list(disc_subsets.get("feats") or [])[:SUBSET_MAX]
+    if len(disc_feats_list) < SUBSET_MAX:
+        disc_feats_list.extend(
+            [[0.0] * SUBSET_FEAT_DIM for _ in range(SUBSET_MAX - len(disc_feats_list))]
+        )
+    disc_cnt = int(disc_subsets.get("count", 0))
+
+    return {
+        "play_masks": torch.tensor([play_masks_list], dtype=torch.long, device=device),
+        "play_feats": torch.tensor([play_feats_list], dtype=torch.float32, device=device),
+        "play_counts": torch.tensor([play_cnt], dtype=torch.long, device=device),
+        "disc_masks": torch.tensor([disc_masks_list], dtype=torch.long, device=device),
+        "disc_feats": torch.tensor([disc_feats_list], dtype=torch.float32, device=device),
+        "disc_counts": torch.tensor([disc_cnt], dtype=torch.long, device=device),
+    }
+
+
 class TokenTransformerPolicy:
     """Wrapper around an entity-token Transformer emitting canonical `ActionDecision` payloads."""
 
@@ -258,6 +326,8 @@ class TokenTransformerPolicy:
         self.obs_version = checkpoint_obs_version(cfg)
         self.global_token_dim = int(getattr(model, "global_token_dim", 186))
         self.policy_head_mode = str(getattr(model, "policy_head_mode", "phase_multi"))
+        self.enable_subset_scorer = bool(getattr(model, "enable_subset_scorer", False))
+        self.critic_mode = str(getattr(model, "critic_mode", ""))
         self.use_physics_skip = bool(getattr(model, "use_physics_skip", False))
         self.physics_skip_dim = int(
             getattr(model, "physics_skip_dim", 0) if self.use_physics_skip else 0
@@ -295,24 +365,124 @@ class TokenTransformerPolicy:
     def name(self) -> str:
         return "entity-token-transformer"
 
+    def _p_win_from_out(self, out: dict[str, torch.Tensor]) -> float:
+        if self.critic_mode == "hl_gauss":
+            # Trained PPO critic outputs HL-Gauss expected win probability in [0, 1].
+            # With privileged=None, value_pub equals value.
+            val_t = out.get("value_pub", out["value"])[0].float()
+            return float(torch.clamp(val_t, 0.0, 1.0).item())
+        return float(torch.sigmoid(out["p_win_logit"][0]).item())
+
     def _physics_summary_tensor(
-        self, snapshot: dict[str, Any], combat: dict[str, Any] | None
+        self,
+        snapshot: dict[str, Any],
+        combat: dict[str, Any] | None,
+        *,
+        play_summary: dict[str, Any] | None = None,
+        boss_detail: dict[str, Any] | None = None,
+        override: list[float] | torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if not self.use_physics_skip:
             return None
-        values: list[float] = []
-        try:
-            from balatro_fsd._native import physics_summary_json
-
-            raw = physics_summary_json(
-                json.dumps(snapshot), json.dumps(combat) if combat is not None else None
-            )
+        if override is not None:
+            if isinstance(override, torch.Tensor):
+                ps = override.to(device=self.device, dtype=torch.float32)
+                if ps.ndim == 1:
+                    ps = ps.unsqueeze(0)
+                return ps[:, : self.physics_skip_dim]
+            values = [float(x) for x in override[: self.physics_skip_dim]]
+        else:
+            if boss_detail is None:
+                _, boss_detail = estimate_boss_impact_py(snapshot)
+            raw = build_physics_summary_py(snapshot, combat, play_summary, boss_detail)
             values = [float(x) for x in raw[: self.physics_skip_dim]]
-        except Exception:
-            values = []
         if len(values) < self.physics_skip_dim:
             values.extend([0.0] * (self.physics_skip_dim - len(values)))
         return torch.tensor([values], dtype=torch.float32, device=self.device)
+
+    def forward_pointer_batch(
+        self,
+        global_feats: torch.Tensor,
+        groups: list[torch.Tensor] | tuple[torch.Tensor, ...],
+        cat_ids: torch.Tensor,
+        pad_mask: torch.Tensor,
+        *,
+        action_type_mask: torch.Tensor,
+        entity_mask: torch.Tensor,
+        physics_summary: torch.Tensor | None = None,
+        play_masks: torch.Tensor | None = None,
+        play_feats: torch.Tensor | None = None,
+        play_counts: torch.Tensor | None = None,
+        disc_masks: torch.Tensor | None = None,
+        disc_feats: torch.Tensor | None = None,
+        disc_counts: torch.Tensor | None = None,
+        card_active: torch.Tensor | None = None,
+        card_min: torch.Tensor | None = None,
+        card_max: torch.Tensor | None = None,
+        card_allowed: torch.Tensor | None = None,
+        card_forced: torch.Tensor | None = None,
+        action_mode: str = "argmax",
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+        """Run exact batched pointer_v1 + subset forward matching `eval_token_transformer.py`."""
+        g_t, grp_t, cat_t, pad_t = slice_token_inputs_for_model(
+            self.model, global_feats, list(groups), cat_ids, pad_mask
+        )
+        bsz = int(g_t.shape[0])
+        fwd_kwargs: dict[str, Any] = {
+            "entity_mask": entity_mask.to(device=self.device, dtype=torch.bool),
+            "privileged": None,
+        }
+        if self.use_physics_skip:
+            if physics_summary is None:
+                raise ValueError("physics_summary is required for use_physics_skip model")
+            fwd_kwargs["physics_summary"] = physics_summary.to(
+                device=self.device, dtype=torch.float32
+            )[:, : self.physics_skip_dim]
+        if self.enable_subset_scorer and all(
+            v is not None
+            for v in (
+                play_masks,
+                play_feats,
+                play_counts,
+                disc_masks,
+                disc_feats,
+                disc_counts,
+            )
+        ):
+            fwd_kwargs["play_masks"] = play_masks.to(device=self.device, dtype=torch.long)
+            fwd_kwargs["play_feats"] = play_feats.to(device=self.device, dtype=torch.float32)
+            fwd_kwargs["play_counts"] = play_counts.to(device=self.device, dtype=torch.long)
+            fwd_kwargs["disc_masks"] = disc_masks.to(device=self.device, dtype=torch.long)
+            fwd_kwargs["disc_feats"] = disc_feats.to(device=self.device, dtype=torch.float32)
+            fwd_kwargs["disc_counts"] = disc_counts.to(device=self.device, dtype=torch.long)
+
+        if card_active is None:
+            card_active = torch.zeros((bsz, 9), dtype=torch.long, device=self.device)
+        if card_min is None:
+            card_min = torch.zeros((bsz, 9), dtype=torch.long, device=self.device)
+        if card_max is None:
+            card_max = torch.zeros((bsz, 9), dtype=torch.long, device=self.device)
+        if card_allowed is None:
+            card_allowed = torch.zeros((bsz, 9), dtype=torch.long, device=self.device)
+        if card_forced is None:
+            card_forced = torch.zeros((bsz, 9), dtype=torch.long, device=self.device)
+
+        with torch.no_grad():
+            out = self.model(g_t, grp_t, cat_t, pad_t, **fwd_kwargs)
+            sample = sample_pointer_policy(
+                self.model,
+                out,
+                action_type_mask=action_type_mask.to(device=self.device, dtype=torch.bool),
+                entity_mask=entity_mask.to(device=self.device, dtype=torch.bool),
+                pad_mask=pad_t,
+                card_active=card_active.to(device=self.device, dtype=torch.long),
+                card_min=card_min.to(device=self.device, dtype=torch.long),
+                card_max=card_max.to(device=self.device, dtype=torch.long),
+                card_allowed=card_allowed.to(device=self.device, dtype=torch.long),
+                card_forced=card_forced.to(device=self.device, dtype=torch.long),
+                action_mode=action_mode,
+            )
+        return out, sample
 
     def decide(
         self,
@@ -320,22 +490,62 @@ class TokenTransformerPolicy:
         mask: dict[str, Any],
         mode: OperationMode = OperationMode.FSD,
         combat: dict[str, Any] | None = None,
+        *,
+        play_subsets: dict[str, Any] | None = None,
+        disc_subsets: dict[str, Any] | None = None,
+        physics_summary: list[float] | torch.Tensor | None = None,
+        boss_impact: dict[str, Any] | None = None,
+        physics_hint: dict[str, Any] | None = None,
     ) -> ActionDecision:
         t0 = time.perf_counter()
+        phase = str(snapshot.get("phase") or "")
+        is_selecting = phase == "selecting_hand"
+
+        if is_selecting:
+            if play_subsets is None and (
+                combat is None or self.enable_subset_scorer or self.use_physics_skip
+            ):
+                play_subsets = build_play_subsets_py(snapshot, mask)
+            if combat is None and play_subsets is not None:
+                combat = play_subsets.get("combat")
+            if disc_subsets is None and self.enable_subset_scorer:
+                disc_subsets = build_discard_subsets_py(snapshot, mask)
+
+        boss_detail: dict[str, float] | None = None
+        if boss_impact is None:
+            boss_impact = _boss_impact_for_snapshot(snapshot)
+        if self.use_physics_skip and physics_summary is None:
+            _, boss_detail = estimate_boss_impact_py(snapshot)
+
         obs_vec, amask = encode_hybrid_obs_and_mask(snapshot, mask, combat)
         payload = encode_entity_tokens(
             snapshot,
             global_feats=obs_vec[:GLOBAL_DIM],
             solver_feats=obs_vec[self.SOLVER_START : self.SOLVER_START + 4],
-            boss_impact=_boss_impact_for_snapshot(snapshot),
+            combat=combat,
+            boss_impact=boss_impact,
+            physics=physics_hint,
             obs_version=self.obs_version,
         )
-        physics_t = self._physics_summary_tensor(snapshot, combat)
+        play_summary = play_subsets.get("summary") if play_subsets is not None else None
+        physics_t = self._physics_summary_tensor(
+            snapshot,
+            combat,
+            play_summary=play_summary,
+            boss_detail=boss_detail,
+            override=physics_summary,
+        )
         is_pointer = self.policy_head_mode == "pointer_v1"
         at_mask_np: list[bool] = []
         ent_mask_np: list[list[bool]] = []
         if is_pointer:
             at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask)
+
+        play_bundle = play_subsets if play_subsets is not None else _empty_subset_bundle()
+        disc_bundle = disc_subsets if disc_subsets is not None else _empty_subset_bundle()
+        play_count = int(play_bundle.get("count", 0))
+        disc_count = int(disc_bundle.get("count", 0))
+
         with torch.no_grad():
             g_t = torch.tensor([payload["global"]], dtype=torch.float32, device=self.device)
             groups_t = [
@@ -347,9 +557,14 @@ class TokenTransformerPolicy:
             g_t, groups_t, cat_t, pad_t = slice_token_inputs_for_model(
                 self.model, g_t, groups_t, cat_t, pad_t
             )
-            fwd_kwargs: dict[str, Any] = {}
+            fwd_kwargs: dict[str, Any] = {
+                # Public-state-only contract: privileged stays None at inference time.
+                "privileged": None,
+            }
             if physics_t is not None:
                 fwd_kwargs["physics_summary"] = physics_t
+            if self.enable_subset_scorer:
+                fwd_kwargs.update(_subset_tensors(play_bundle, disc_bundle, self.device))
             if is_pointer:
                 at_mask_t = torch.tensor(
                     [at_mask_np], dtype=torch.bool, device=self.device
@@ -358,8 +573,6 @@ class TokenTransformerPolicy:
                     [ent_mask_np], dtype=torch.bool, device=self.device
                 )
                 fwd_kwargs["entity_mask"] = ent_mask_t
-                # Public-state-only contract: privileged stays None at inference time.
-                fwd_kwargs["privileged"] = None
                 out = self.model(g_t, groups_t, cat_t, pad_t, **fwd_kwargs)
                 type_logits = out["policy_logits"].float()
                 masked_type = type_logits.masked_fill(~at_mask_t, -1e9)
@@ -370,16 +583,33 @@ class TokenTransformerPolicy:
                     ent_logits_f = ent_logits[0].float().detach().cpu().tolist()
                 else:
                     ent_logits_f = None
-                p_win = float(torch.sigmoid(out["p_win_logit"][0]).item())
+                p_win = self._p_win_from_out(out)
                 ante_pred = float(out["ante_pred"][0].item())
             else:
                 m_t = torch.tensor([amask], dtype=torch.bool, device=self.device)
-                fwd_kwargs["privileged"] = None
                 out = self.model(g_t, groups_t, cat_t, pad_t, **fwd_kwargs)
                 logits = out["policy_logits"].masked_fill(~m_t, -1e9)
                 probs = torch.softmax(logits, dim=-1)[0]
-                p_win = float(torch.sigmoid(out["p_win_logit"][0]).item())
+                p_win = self._p_win_from_out(out)
                 ante_pred = float(out["ante_pred"][0].item())
+
+            chosen_play_indices: list[int] | None = None
+            chosen_disc_indices: list[int] | None = None
+            if self.enable_subset_scorer and is_selecting:
+                play_logits = out.get("play_subset_logits")
+                if play_logits is not None and play_count > 0:
+                    p_slot = int(torch.argmax(play_logits[0, :play_count]).item())
+                    p_mask = int(play_bundle["masks"][p_slot])
+                    decoded = _bitmask_to_indices(p_mask)
+                    if decoded:
+                        chosen_play_indices = decoded
+                disc_logits = out.get("disc_subset_logits")
+                if disc_logits is not None and disc_count > 0:
+                    d_slot = int(torch.argmax(disc_logits[0, :disc_count]).item())
+                    d_mask = int(disc_bundle["masks"][d_slot])
+                    decoded = _bitmask_to_indices(d_mask)
+                    if decoded:
+                        chosen_disc_indices = decoded
 
         proposals: list[ActionProposal] = []
         chosen_action: list[Any] | None = None
@@ -394,11 +624,7 @@ class TokenTransformerPolicy:
                     break
                 slot = 0
                 if at in POINTER_ENTITY_ACTION_TYPES:
-                    legal_slots = [
-                        s
-                        for s, ok in enumerate(ent_mask_np[at])
-                        if ok
-                    ]
+                    legal_slots = [s for s, ok in enumerate(ent_mask_np[at]) if ok]
                     if not legal_slots:
                         continue
                     if ent_logits_f is not None:
@@ -408,7 +634,14 @@ class TokenTransformerPolicy:
                         )
                     else:
                         slot = legal_slots[0]
-                resolved = _resolve_pointer_action(snapshot, mask, at, slot)
+                resolved = _resolve_pointer_action(
+                    snapshot,
+                    mask,
+                    at,
+                    slot,
+                    play_indices=chosen_play_indices,
+                    disc_indices=chosen_disc_indices,
+                )
                 if resolved is None:
                     continue
                 act, label = resolved
@@ -429,7 +662,12 @@ class TokenTransformerPolicy:
                     legal_ids, key=lambda i: float(probs[i].item()), reverse=True
                 )
                 for rank_idx, macro_id in enumerate(ranked[:3]):
-                    act, label = macro_id_to_action(macro_id, snapshot, mask)
+                    if macro_id == 3 and chosen_play_indices:
+                        act, label = ["PlayHand", list(chosen_play_indices)], "Play Hand"
+                    elif macro_id == 4 and chosen_disc_indices:
+                        act, label = ["Discard", list(chosen_disc_indices)], "Discard"
+                    else:
+                        act, label = macro_id_to_action(macro_id, snapshot, mask)
                     if rank_idx == 0:
                         chosen_action = act
                     proposals.append(

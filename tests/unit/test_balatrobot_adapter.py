@@ -2132,6 +2132,210 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
 
         return TokenTransformerPolicy(self.ckpt_path, device="cpu", use_ema=True)
 
+    def test_cli_default_timeout_is_30s(self) -> None:
+        cli = _load_cli_module()
+        parser = cli.build_parser()
+        args = parser.parse_args(["--checkpoint", "dummy.pt"])
+        self.assertEqual(args.timeout_s, 30.0)
+        self.assertFalse(args.auto_restart)
+        self.assertEqual(args.restart_delay_s, 2.0)
+        self.assertEqual(args.deck, "RED")
+        self.assertEqual(args.stake, "WHITE")
+        self.assertEqual(BalatroBotRPCClient().timeout, 30.0)
+
+    def test_korean_locale_gamestate_translates_cleanly(self) -> None:
+        kr_hand = [
+            {
+                "id": 1,
+                "key": "D_A",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "D", "rank": "A", "effect": "다이아몬드 에이스 (+11 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 2,
+                "key": "C_K",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "K", "effect": "클로버 킹 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 3,
+                "key": "C_Q",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "Q", "effect": "클로버 퀸 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 4,
+                "key": "C_J",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "J", "effect": "클로버 잭 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 5,
+                "key": "C_T",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "T", "effect": "클로버 10 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 6,
+                "key": "C_9",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "9", "effect": "클로버 9 (+9 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+        ]
+        kr_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=kr_hand,
+            blinds=_blinds(small_status="CURRENT"),
+            deck="RED",
+            stake="WHITE",
+        )
+        snapshot, mask = StateTranslator().translate(kr_gs)
+        validate_snapshot_dict(snapshot)
+        validate_mask_dict(mask)
+        self.assertEqual(snapshot["stake"], 1)
+        self.assertEqual(snapshot["back"], "b_red")
+        self.assertEqual(snapshot["hand"][0]["rank"], "Ace")
+        self.assertEqual(snapshot["hand"][0]["suit"], "Diamonds")
+        self.assertEqual(snapshot["hand"][1]["rank"], "King")
+        self.assertEqual(snapshot["hand"][1]["suit"], "Clubs")
+
+        # Verify CPU policy inference handles Korean locale snapshot without fallback to [0]
+        from balatro_fsd.schema import OperationMode
+
+        policy = self.policy_for_edge_case()
+        decision = policy.decide(snapshot, mask, mode=OperationMode.FSD, combat=None)
+        self.assertIsNotNone(decision.action)
+        self.assertNotEqual(decision.action, ["PlayHand", [0]])
+        cmds = ActionTranslator().translate(decision.action, snapshot=snapshot, mask=mask)
+        self.assertTrue(len(cmds) >= 1)
+
+    def test_cli_auto_restart_and_hud_state_and_controls(self) -> None:
+        cli = _load_cli_module()
+        states = [
+            _base_gamestate(state="BLIND_SELECT", blinds=_blinds(small_status="SELECT")),
+            _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
+            _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
+        ]
+        states[2]["won"] = True
+        idx_box = {"i": 0}
+        start_calls: list[dict[str, Any]] = []
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                i = min(idx_box["i"], len(states) - 1)
+                idx_box["i"] += 1
+                return copy.deepcopy(states[i])
+            if method == "start":
+                start_calls.append(dict(params))
+                return {"ok": True}
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            jsonl_path = Path(tmp) / "auto_restart.jsonl"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--auto-restart",
+                        "--restart-delay-s",
+                        "0",
+                        "--deck",
+                        "RED",
+                        "--stake",
+                        "WHITE",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "3",
+                        "--log-jsonl",
+                        str(jsonl_path),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(len(start_calls), 2)
+            self.assertEqual(start_calls[0], {"deck": "RED", "stake": "WHITE"})
+            self.assertEqual(start_calls[1], {"deck": "RED", "stake": "WHITE"})
+
+            records = [
+                json.loads(line)
+                for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            # Step 1 active, step 2 loss (L=1), step 3 win (W=1)
+            self.assertEqual(records[1]["outcome"], "loss")
+            self.assertEqual(records[1]["wins"], 0)
+            self.assertEqual(records[1]["losses"], 1)
+            self.assertEqual(records[2]["outcome"], "win")
+            self.assertEqual(records[2]["wins"], 1)
+            self.assertEqual(records[2]["losses"], 1)
+
+            hud_state_path = hud_dir / "fsd_hud_state.json"
+            self.assertTrue(hud_state_path.exists())
+            hud_state = json.loads(hud_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(hud_state["status"], "DISCONNECTED")
+            self.assertEqual(hud_state["wins"], 1)
+            self.assertEqual(hud_state["losses"], 1)
+
+            # Verify F8/F9 control JSON read helper
+            ctrl_path = hud_dir / "fsd_hud_control.json"
+            ctrl_path.write_text(
+                json.dumps({"paused": True, "auto_restart": False, "seq": 5}),
+                encoding="utf-8",
+            )
+            ctrl = cli.read_hud_control(ctrl_path)
+            self.assertIsNotNone(ctrl)
+            assert ctrl is not None
+            self.assertTrue(ctrl["paused"])
+            self.assertFalse(ctrl["auto_restart"])
+            self.assertEqual(ctrl["seq"], 5)
+
+            # Verify atomic HUD state write
+            cli.write_hud_state(hud_state_path, {"status": "PAUSED", "p_win": 0.85})
+            updated = json.loads(hud_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["status"], "PAUSED")
+            self.assertAlmostEqual(updated["p_win"], 0.85)
+
 
 if __name__ == "__main__":
     unittest.main()

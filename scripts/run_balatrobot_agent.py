@@ -7,12 +7,15 @@ Usage examples:
     python scripts/run_balatrobot_agent.py --checkpoint <CKPT> \
         --dump-gamestate gamestate.json
     python scripts/run_balatrobot_agent.py --checkpoint <CKPT> --dry-run
+    python scripts/run_balatrobot_agent.py --checkpoint <CKPT> --mode auto \
+        --auto-restart --deck RED --stake WHITE
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from datetime import UTC, datetime
@@ -29,6 +32,9 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     StateTranslator,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
+
+HUD_STATE_FILENAME = "fsd_hud_state.json"
+HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -72,14 +78,56 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout-s",
         type=float,
-        default=2.0,
-        help="JSON-RPC connection/read timeout in seconds (default: 2.0).",
+        default=30.0,
+        help="JSON-RPC connection/read timeout in seconds (default: 30.0).",
     )
     parser.add_argument(
         "--max-steps",
         type=int,
         default=0,
         help="Maximum steps to execute (0 = unlimited).",
+    )
+    parser.add_argument(
+        "--auto-restart",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Automatically start a new run via balatrobot 'start' RPC on game_over/win.",
+    )
+    parser.add_argument(
+        "--restart-delay-s",
+        type=float,
+        default=2.0,
+        help="Delay in seconds before calling 'start' RPC on auto-restart (default: 2.0).",
+    )
+    parser.add_argument(
+        "--deck",
+        default="RED",
+        help="Deck name for --auto-restart 'start' RPC (default: RED).",
+    )
+    parser.add_argument(
+        "--stake",
+        default="WHITE",
+        help="Stake name for --auto-restart 'start' RPC (default: WHITE).",
+    )
+    parser.add_argument(
+        "--seed",
+        default=None,
+        help="Optional fixed seed for --auto-restart 'start' RPC (default: random).",
+    )
+    parser.add_argument(
+        "--hud-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory for BalatroFSD_HUD state/control JSON files "
+            "(auto-detects %%APPDATA%%\\Balatro\\Mods\\BalatroFSD_HUD on Windows)."
+        ),
+    )
+    parser.add_argument(
+        "--hud-state-path",
+        default=None,
+        metavar="JSON_PATH",
+        help="Explicit path for fsd_hud_state.json (control file defaults to sibling).",
     )
     parser.add_argument(
         "--dump-gamestate",
@@ -118,6 +166,56 @@ def resolve_device(device: str) -> str:
     return "cpu"
 
 
+def resolve_hud_paths(
+    hud_dir: str | None = None,
+    hud_state_path: str | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve ``(state_path, control_path)`` for BalatroFSD_HUD integration."""
+    if hud_state_path:
+        state_path = Path(hud_state_path)
+        control_path = state_path.parent / HUD_CONTROL_FILENAME
+        return state_path, control_path
+    if hud_dir:
+        d = Path(hud_dir)
+        return d / HUD_STATE_FILENAME, d / HUD_CONTROL_FILENAME
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidate = Path(appdata) / "Balatro" / "Mods" / "BalatroFSD_HUD"
+        if candidate.is_dir():
+            return candidate / HUD_STATE_FILENAME, candidate / HUD_CONTROL_FILENAME
+    return None, None
+
+
+def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
+    """Atomically write HUD state JSON; never crashes the agent loop on I/O errors."""
+    if path is None:
+        return
+    try:
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        tmp_path.write_text(data, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        return
+
+
+def read_hud_control(path: Path | None) -> dict[str, Any] | None:
+    """Safely read HUD control JSON written by F8/F9 hotkeys inside Balatro."""
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return None
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -146,6 +244,37 @@ def _state_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
         "shop_items": len(snapshot.get("shop_items") or []),
         "pack_cards": len(snapshot.get("pack_cards") or []),
     }
+
+
+def _action_label(action: list[Any] | None) -> str:
+    if not action:
+        return "-"
+    op = str(action[0])
+    if len(action) == 1:
+        return op
+    if op in ("PlayHand", "Discard") and isinstance(action[1], list):
+        return f"{op} {action[1]}"
+    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
+
+
+def _restart_run(
+    client: BalatroBotRPCClient,
+    *,
+    deck: str,
+    stake: str,
+    seed: str | None = None,
+) -> None:
+    """Start a fresh Balatro run via RPC, falling back through ``menu`` on INVALID_STATE."""
+    try:
+        client.start(deck=deck, stake=stake, seed=seed)
+        return
+    except BalatroBotRPCError as exc:
+        err_name = (exc.error_name or "").upper()
+        if "INVALID_STATE" in err_name or exc.code == -32002:
+            client.menu()
+            client.start(deck=deck, stake=stake, seed=seed)
+            return
+        raise
 
 
 def select_safe_plan(
@@ -217,11 +346,17 @@ def run_agent(argv: list[str] | None = None) -> int:
         parser.error("--delay-ms must be >= 0")
     if args.timeout_s <= 0:
         parser.error("--timeout-s must be > 0")
+    if args.restart_delay_s < 0:
+        parser.error("--restart-delay-s must be >= 0")
 
     client = BalatroBotRPCClient(base_url=args.url, timeout=args.timeout_s)
 
     if args.dump_gamestate:
         return _dump_gamestate(client, args.dump_gamestate)
+
+    hud_state_path, hud_control_path = resolve_hud_paths(
+        hud_dir=args.hud_dir, hud_state_path=args.hud_state_path
+    )
 
     try:
         client.check_health()
@@ -246,15 +381,72 @@ def run_agent(argv: list[str] | None = None) -> int:
     ema_note = "ema" if getattr(policy, "used_ema", False) else "weights"
     print(
         f"[balatrobot] connected url={args.url} device={resolved_device} "
-        f"obs_version={policy.obs_version} weights={ema_note}"
+        f"obs_version={policy.obs_version} weights={ema_note} "
+        f"timeout_s={args.timeout_s} auto_restart={bool(args.auto_restart)}"
     )
+    if hud_state_path is not None:
+        print(f"[balatrobot] hud state={hud_state_path} control={hud_control_path}")
 
     state_translator = StateTranslator()
     action_translator = ActionTranslator()
     step = 0
+    wins = 0
+    losses = 0
+    auto_restart = bool(args.auto_restart)
+    paused = False
+    last_control_token: Any = None
+    last_p_win: float | None = None
+    last_action = "-"
+    last_inference_ms = 0.0
+    last_phase = "-"
+    last_ante = 1
+    last_round = 0
+    run_active = False
     exit_code = 0
+
+    def _emit_hud(status: str) -> None:
+        write_hud_state(
+            hud_state_path,
+            {
+                "status": status,
+                "p_win": round(float(last_p_win), 4) if last_p_win is not None else None,
+                "last_action": last_action,
+                "phase": last_phase,
+                "ante": last_ante,
+                "round": last_round,
+                "wins": wins,
+                "losses": losses,
+                "auto_restart": auto_restart,
+                "paused": paused,
+                "inference_ms": round(float(last_inference_ms), 2),
+                "deck": str(args.deck),
+                "stake": str(args.stake),
+                "updated_at": time.time(),
+            },
+        )
+
+    def _sync_hud_control() -> None:
+        nonlocal paused, auto_restart, last_control_token
+        ctrl = read_hud_control(hud_control_path)
+        if not ctrl:
+            return
+        token = ctrl.get("seq", ctrl.get("updated_at"))
+        if "paused" in ctrl and isinstance(ctrl["paused"], bool):
+            paused = bool(ctrl["paused"])
+        if token != last_control_token:
+            last_control_token = token
+            if "auto_restart" in ctrl and isinstance(ctrl["auto_restart"], bool):
+                auto_restart = bool(ctrl["auto_restart"])
+
+    _emit_hud("RUNNING")
     try:
         while args.max_steps == 0 or step < args.max_steps:
+            _sync_hud_control()
+            while paused:
+                _emit_hud("PAUSED")
+                time.sleep(0.2)
+                _sync_hud_control()
+
             step += 1
             t_gs0 = time.perf_counter()
             try:
@@ -269,7 +461,8 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
-                return 1
+                exit_code = 1
+                break
             gamestate_rpc_ms = (time.perf_counter() - t_gs0) * 1000.0
             try:
                 snapshot, mask = state_translator.translate(gamestate)
@@ -286,11 +479,33 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"state_translation: {type(exc).__name__}: {exc}",
                     },
                 )
-                return 1
+                exit_code = 1
+                break
 
             summary = _state_summary(snapshot)
-            if snapshot.get("phase") == "game_over":
-                print(f"[balatrobot] game_over/menu detected (step={step}); stopping safely.")
+            last_phase = str(summary.get("phase") or "-")
+            last_ante = int(summary.get("ante") or 1)
+            last_round = int(summary.get("round") or 0)
+            raw_state = str(gamestate.get("state") or gamestate.get("phase") or "").upper()
+            is_won = bool(snapshot.get("won")) or raw_state == "GAME_WON"
+            is_terminal = snapshot.get("phase") == "game_over" or is_won
+
+            if is_terminal:
+                if is_won:
+                    wins += 1
+                    run_outcome = "win"
+                elif raw_state == "GAME_OVER" or run_active:
+                    losses += 1
+                    run_outcome = "loss"
+                else:
+                    run_outcome = "menu"
+                run_active = False
+                last_action = f"RUN_{run_outcome.upper()}"
+                print(
+                    f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
+                    f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
+                    flush=True,
+                )
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -302,9 +517,39 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "rpc_ms": round(gamestate_rpc_ms, 3),
                         "dry_run": bool(args.dry_run),
                         "terminal": True,
+                        "outcome": run_outcome,
+                        "wins": wins,
+                        "losses": losses,
                     },
                 )
+                _emit_hud("RUNNING" if auto_restart else "DISCONNECTED")
+                if auto_restart and not args.dry_run:
+                    if args.restart_delay_s > 0:
+                        time.sleep(args.restart_delay_s)
+                    try:
+                        _restart_run(
+                            client,
+                            deck=str(args.deck),
+                            stake=str(args.stake),
+                            seed=args.seed,
+                        )
+                        print(
+                            f"[balatrobot] auto-restarted run deck={args.deck} "
+                            f"stake={args.stake} (W={wins}/L={losses}).",
+                            flush=True,
+                        )
+                    except (
+                        BalatroBotRPCError,
+                        BalatroBotTransportError,
+                        BalatroBotProtocolError,
+                    ) as exc:
+                        print(f"[balatrobot] auto-restart failed: {exc}", file=sys.stderr)
+                        exit_code = 1
+                        break
+                    continue
                 break
+
+            run_active = True
 
             try:
                 t_inf0 = time.perf_counter()
@@ -329,7 +574,8 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"inference: {type(exc).__name__}: {exc}",
                     },
                 )
-                return 1
+                exit_code = 1
+                break
 
             chosen_action, commands, used_fallback, note = select_safe_plan(
                 decision, snapshot, mask, action_translator
@@ -353,15 +599,22 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": note,
                     },
                 )
-                return 1
+                exit_code = 1
+                break
+
+            last_p_win = decision.p_win
+            last_action = _action_label(chosen_action)
+            last_inference_ms = inference_ms
+            _emit_hud("PAUSED" if paused else "RUNNING")
 
             action_desc = _format_commands(commands)
+            p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
             line = (
                 f"[step {step}] {summary['phase']} ante={summary['ante']} "
                 f"round={summary['round']} $={summary['dollars']} "
-                f"hand={summary['hand_size']} action={json.dumps(chosen_action)} "
-                f"rpc={action_desc} infer={inference_ms:.1f}ms "
-                f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
+                f"hand={summary['hand_size']} p_win={p_win_pct:.1f}% "
+                f"action={json.dumps(chosen_action)} rpc={action_desc} "
+                f"infer={inference_ms:.1f}ms gamestate_rpc={gamestate_rpc_ms:.1f}ms"
             )
             if used_fallback:
                 line += f" fallback=({note})"
@@ -395,7 +648,7 @@ def run_agent(argv: list[str] | None = None) -> int:
             if args.mode == "step":
                 try:
                     answer = input("Press Enter to execute (q + Enter to quit): ")
-                except EOFError, KeyboardInterrupt:
+                except (EOFError, KeyboardInterrupt):
                     print("\n[balatrobot] step aborted; exiting safely.")
                     break
                 if answer.strip().lower() in ("q", "quit", "exit"):
@@ -438,6 +691,8 @@ def run_agent(argv: list[str] | None = None) -> int:
                     "fallback": used_fallback,
                     "fallback_note": note,
                     "error": rpc_error,
+                    "wins": wins,
+                    "losses": losses,
                 },
             )
             if rpc_error is not None:
@@ -447,7 +702,9 @@ def run_agent(argv: list[str] | None = None) -> int:
                 time.sleep(args.delay_ms / 1000.0)
     except KeyboardInterrupt:
         print("\n[balatrobot] interrupted; exiting safely.")
-        return 130
+        exit_code = 130
+    finally:
+        _emit_hud("DISCONNECTED")
     return exit_code
 
 

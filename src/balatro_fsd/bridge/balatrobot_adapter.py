@@ -549,7 +549,7 @@ class BalatroBotRPCClient:
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:12346",
-        timeout: float = 2.0,
+        timeout: float = 30.0,
         *,
         max_body_bytes: int = MAX_RPC_BODY_BYTES,
     ) -> None:
