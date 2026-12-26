@@ -253,6 +253,212 @@ class TestClosedLoopPoolNative(unittest.TestCase):
                     np.asarray(pooled_ds["arrays"][key]),
                 )
 
+    def test_rayon_threads_1_4_8_have_exact_same_schedule_results(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_checkpoint(tmp / "tiny.pt")
+            base = dict(
+                seeds_start=0,
+                num_seeds=4,
+                stake=8,
+                max_inflections=6,
+                max_inflections_per_seed=4,
+                candidates_m=3,
+                rollouts_k=4,
+                device="cpu",
+                max_steps=160,
+                horizon_play_actions=1,
+                horizon_steps=4,
+                n_slots=4,
+                n_threads=2,
+                torch_threads=1,
+                rollout_engine="pool",
+                replay_slots=4,
+                pool_slots=8,
+            )
+            reports = []
+            for rayon_threads in (1, 4, 8):
+                report = run_postgame_review(
+                    config=ReviewConfig(**base, rayon_threads=rayon_threads),
+                    checkpoint=ckpt,
+                    out_dataset=tmp / f"pool_r{rayon_threads}.jsonl",
+                    out_report=tmp / f"pool_r{rayon_threads}.json",
+                )
+                reports.append(report)
+            baseline = reports[0]
+            self.assertGreater(int(baseline["inflections"]["total"]), 0)
+            for report in reports[1:]:
+                for key in ("episodes", "inflections", "reviews"):
+                    self.assertEqual(baseline[key], report[key], key)
+                arrays_a = load_exit_dataset(
+                    tmp / "pool_r1.jsonl"
+                )["arrays"]
+                arrays_b = load_exit_dataset(
+                    tmp / f"pool_r{report['config']['rayon_threads']}.jsonl"
+                )["arrays"]
+                for key in arrays_a:
+                    if key == "schema":
+                        continue
+                    np.testing.assert_array_equal(
+                        np.asarray(arrays_a[key]), np.asarray(arrays_b[key])
+                    )
+
+    def test_pooled_replay_repeated_runs_memory_plateau(self) -> None:
+        import gc
+        import tracemalloc
+
+        from balatro_fsd.review.postgame_review import (
+            _replay_lost_seeds_pooled,
+            _run_seed_outcomes,
+            load_review_model,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_checkpoint(tmp / "tiny.pt")
+            cfg = ReviewConfig(
+                seeds_start=0,
+                num_seeds=4,
+                stake=8,
+                max_inflections=6,
+                max_inflections_per_seed=4,
+                candidates_m=3,
+                rollouts_k=4,
+                device="cpu",
+                max_steps=160,
+                horizon_play_actions=1,
+                horizon_steps=4,
+                n_slots=4,
+                n_threads=2,
+                torch_threads=1,
+                rollout_engine="pool",
+                replay_slots=4,
+                pool_slots=8,
+                rayon_threads=4,
+            )
+            cfg.validate()
+            model, _, obs_version, physics_skip, physics_skip_dim = load_review_model(
+                ckpt, use_ema=False, device="cpu"
+            )
+            model.eval()
+            outcomes = _run_seed_outcomes(
+                model=model,
+                cfg=cfg,
+                obs_version=obs_version,
+                physics_skip=physics_skip,
+                physics_skip_dim=physics_skip_dim,
+                device=torch.device("cpu"),
+            )
+            lost = [row for row in outcomes if not bool(row.get("won", False))]
+            self.assertGreater(len(lost), 0)
+            tracemalloc.start()
+            try:
+                for _ in range(2):
+                    reviews = _replay_lost_seeds_pooled(
+                        model=model,
+                        cfg=cfg,
+                        lost_rows=lost,
+                        obs_version=obs_version,
+                        physics_skip=physics_skip,
+                        physics_skip_dim=physics_skip_dim,
+                        device=torch.device("cpu"),
+                    )
+                    self.assertGreater(len(reviews), 0)
+                    del reviews
+                gc.collect()
+                baseline, _ = tracemalloc.get_traced_memory()
+                for _ in range(4):
+                    reviews = _replay_lost_seeds_pooled(
+                        model=model,
+                        cfg=cfg,
+                        lost_rows=lost,
+                        obs_version=obs_version,
+                        physics_skip=physics_skip,
+                        physics_skip_dim=physics_skip_dim,
+                        device=torch.device("cpu"),
+                    )
+                    self.assertGreater(len(reviews), 0)
+                    del reviews
+                gc.collect()
+                after, _ = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            # Plateau: Python live allocations must not grow linearly with repeated runs.
+            self.assertLess(
+                after - baseline,
+                2 * 1024 * 1024,
+                f"python tracemalloc grew by {after - baseline} bytes",
+            )
+
+    def test_split_pool_k2_k3_matches_single_pool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_checkpoint(tmp / "tiny.pt")
+            base = dict(
+                seeds_start=0,
+                num_seeds=4,
+                stake=8,
+                max_inflections=6,
+                max_inflections_per_seed=4,
+                candidates_m=3,
+                rollouts_k=4,
+                device="cpu",
+                max_steps=160,
+                horizon_play_actions=1,
+                horizon_steps=4,
+                n_slots=4,
+                n_threads=2,
+                torch_threads=1,
+                rollout_engine="pool",
+                replay_slots=4,
+                pool_slots=8,
+                rayon_threads=2,
+            )
+            reports = []
+            timings = []
+            for subpools in (1, 2, 3):
+                timing: dict[str, float] = {}
+                report = run_postgame_review(
+                    config=ReviewConfig(
+                        **base, pool_subpools=subpools
+                    ),
+                    checkpoint=ckpt,
+                    out_dataset=tmp / f"split_{subpools}.jsonl",
+                    out_report=tmp / f"split_{subpools}.json",
+                    timing_out=timing,
+                )
+                reports.append(report)
+                timings.append(timing)
+            self.assertGreater(int(reports[0]["inflections"]["total"]), 0)
+            for idx, report in enumerate(reports[1:], start=2):
+                for key in ("episodes", "inflections", "reviews"):
+                    self.assertEqual(
+                        reports[0][key], report[key], f"K={idx} {key}"
+                    )
+                ds0 = load_exit_dataset(tmp / "split_1.jsonl")["arrays"]
+                dsx = load_exit_dataset(tmp / f"split_{idx}.jsonl")["arrays"]
+                for key in ds0:
+                    if key == "schema":
+                        continue
+                    np.testing.assert_array_equal(
+                        np.asarray(ds0[key]), np.asarray(dsx[key])
+                    )
+            for timing in timings:
+                for key in (
+                    "phase1_eval_s",
+                    "replay_extract_s",
+                    "pool_driver_s",
+                    "rust_step_s",
+                    "h2d_s",
+                    "forward_s",
+                    "d2h_s",
+                    "decode_s",
+                ):
+                    self.assertIn(key, timing)
+                    self.assertGreaterEqual(float(timing[key]), 0.0)
+            self.assertGreater(float(timings[1]["forward_s"]), 0.0)
+            self.assertGreater(float(timings[1]["rust_step_s"]), 0.0)
+
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
 class TestClosedLoopPoolConfig(unittest.TestCase):
@@ -264,6 +470,8 @@ class TestClosedLoopPoolConfig(unittest.TestCase):
             dict(replay_slots=257),
             dict(pool_slots=0),
             dict(pool_slots=4097),
+            dict(pool_subpools=0),
+            dict(pool_subpools=4),
             dict(rayon_threads=0),
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -288,6 +496,9 @@ class TestClosedLoopPoolConfig(unittest.TestCase):
                     "64",
                     "--pool-slots",
                     "512",
+                    "--pool-subpools",
+                    "3",
+                    "--cuda-copy-stream",
                     "--rayon-threads",
                     "6",
                     "--n-slots",
@@ -300,6 +511,8 @@ class TestClosedLoopPoolConfig(unittest.TestCase):
         self.assertEqual(cfg.rollout_engine, "pool")
         self.assertEqual(cfg.replay_slots, 64)
         self.assertEqual(cfg.pool_slots, 512)
+        self.assertEqual(cfg.pool_subpools, 3)
+        self.assertTrue(cfg.cuda_copy_stream)
         self.assertEqual(cfg.rayon_threads, 6)
         self.assertEqual(cfg.n_slots, 128)
         self.assertFalse(cfg.pool_obs_check_finite)

@@ -12,7 +12,17 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+static DEBUG_PANIC_NEXT_POOL_INIT: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn debug_arm_next_pool_init_panic() {
+    DEBUG_PANIC_NEXT_POOL_INIT.store(true, Ordering::SeqCst);
+}
 
 use balatro_core::PhaseKind;
 use balatro_core::pointer::{
@@ -583,6 +593,10 @@ fn init_slot_worker(
     let target_mask = spec.target_masks[candidate_idx];
     let base = &spec.base;
     let init_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(test)]
+        if DEBUG_PANIC_NEXT_POOL_INIT.swap(false, Ordering::SeqCst) {
+            panic!("injected closed-loop pool init panic");
+        }
         init_rollout_world(
             base,
             version,
@@ -799,5 +813,242 @@ fn write_world_row(
             dst.copy_from_slice(&item.feats);
         }
         row.disc_counts[0] = dc as i64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::closed_loop::{CL_STATUS_ABORTED, ClosedLoopMode, debug_arm_next_step_panic};
+    use crate::eval_arena::NativeEvalArenaCore;
+    use balatro_core::token_encoder::{ENTITY_SLOTS, NUM_CAT_FIELDS, TOKEN_SEQ_LEN};
+    use std::sync::Mutex;
+
+    static PANIC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestRows {
+        slot_state: Vec<u8>,
+        slot_gen: Vec<u32>,
+        global: Vec<f32>,
+        group: Vec<f32>,
+        cat: Vec<i64>,
+        pad: Vec<u8>,
+        physics: Vec<f32>,
+        at_mask: Vec<u8>,
+        entity_mask: Vec<u8>,
+        card_active: Vec<i64>,
+        card_min: Vec<i64>,
+        card_max: Vec<i64>,
+        card_allowed: Vec<i64>,
+        card_forced: Vec<i64>,
+        play_masks: Vec<i64>,
+        play_feats: Vec<f32>,
+        play_counts: Vec<i64>,
+        disc_masks: Vec<i64>,
+        disc_feats: Vec<f32>,
+        disc_counts: Vec<i64>,
+    }
+
+    impl TestRows {
+        fn new(n: usize, version: TokenVersion) -> Self {
+            let g_dim = version.global_dim();
+            let grp_dim = version.group_flat_dim();
+            let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+            let feat_len = SUBSET_MAX * SUBSET_FEAT_DIM;
+            Self {
+                slot_state: vec![0; n],
+                slot_gen: vec![0; n],
+                global: vec![0.0; n * g_dim],
+                group: vec![0.0; n * grp_dim],
+                cat: vec![0; n * cat_stride],
+                pad: vec![0; n * TOKEN_SEQ_LEN],
+                physics: vec![0.0; n * 64],
+                at_mask: vec![0; n * NUM_POINTER_ACTION_TYPES],
+                entity_mask: vec![0; n * NUM_POINTER_ACTION_TYPES * POINTER_ENTITY_SEQ_LEN],
+                card_active: vec![0; n * POINTER_NUM_CARD_ENTITIES],
+                card_min: vec![0; n * POINTER_NUM_CARD_ENTITIES],
+                card_max: vec![0; n * POINTER_NUM_CARD_ENTITIES],
+                card_allowed: vec![0; n * POINTER_NUM_CARD_ENTITIES],
+                card_forced: vec![0; n * POINTER_NUM_CARD_ENTITIES],
+                play_masks: vec![0; n * SUBSET_MAX],
+                play_feats: vec![0.0; n * feat_len],
+                play_counts: vec![0; n],
+                disc_masks: vec![0; n * SUBSET_MAX],
+                disc_feats: vec![0.0; n * feat_len],
+                disc_counts: vec![0; n],
+            }
+        }
+
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        fn rows_mut(&mut self, n: usize, version: TokenVersion) -> Vec<SlotObsRowMut<'_>> {
+            let g_dim = version.global_dim();
+            let grp_dim = version.group_flat_dim();
+            let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+            let feat_len = SUBSET_MAX * SUBSET_FEAT_DIM;
+            let mut slot_state = self.slot_state.chunks_exact_mut(1);
+            let mut slot_gen = self.slot_gen.chunks_exact_mut(1);
+            let mut global = self.global.chunks_exact_mut(g_dim);
+            let mut group = self.group.chunks_exact_mut(grp_dim);
+            let mut cat = self.cat.chunks_exact_mut(cat_stride);
+            let mut pad = self.pad.chunks_exact_mut(TOKEN_SEQ_LEN);
+            let mut physics = self.physics.chunks_exact_mut(64);
+            let mut at_mask = self.at_mask.chunks_exact_mut(NUM_POINTER_ACTION_TYPES);
+            let mut entity_mask = self
+                .entity_mask
+                .chunks_exact_mut(NUM_POINTER_ACTION_TYPES * POINTER_ENTITY_SEQ_LEN);
+            let mut card_active = self.card_active.chunks_exact_mut(POINTER_NUM_CARD_ENTITIES);
+            let mut card_min = self.card_min.chunks_exact_mut(POINTER_NUM_CARD_ENTITIES);
+            let mut card_max = self.card_max.chunks_exact_mut(POINTER_NUM_CARD_ENTITIES);
+            let mut card_allowed = self
+                .card_allowed
+                .chunks_exact_mut(POINTER_NUM_CARD_ENTITIES);
+            let mut card_forced = self.card_forced.chunks_exact_mut(POINTER_NUM_CARD_ENTITIES);
+            let mut play_masks = self.play_masks.chunks_exact_mut(SUBSET_MAX);
+            let mut play_feats = self.play_feats.chunks_exact_mut(feat_len);
+            let mut play_counts = self.play_counts.chunks_exact_mut(1);
+            let mut disc_masks = self.disc_masks.chunks_exact_mut(SUBSET_MAX);
+            let mut disc_feats = self.disc_feats.chunks_exact_mut(feat_len);
+            let mut disc_counts = self.disc_counts.chunks_exact_mut(1);
+            (0..n)
+                .map(|_| SlotObsRowMut {
+                    slot_state: slot_state.next().unwrap(),
+                    slot_gen: slot_gen.next().unwrap(),
+                    global: global.next().unwrap(),
+                    group: group.next().unwrap(),
+                    cat: cat.next().unwrap(),
+                    pad: pad.next().unwrap(),
+                    physics: physics.next().unwrap(),
+                    at_mask: at_mask.next().unwrap(),
+                    entity_mask: entity_mask.next().unwrap(),
+                    card_active: card_active.next().unwrap(),
+                    card_min: card_min.next().unwrap(),
+                    card_max: card_max.next().unwrap(),
+                    card_allowed: card_allowed.next().unwrap(),
+                    card_forced: card_forced.next().unwrap(),
+                    play_masks: play_masks.next().unwrap(),
+                    play_feats: play_feats.next().unwrap(),
+                    play_counts: play_counts.next().unwrap(),
+                    disc_masks: disc_masks.next().unwrap(),
+                    disc_feats: disc_feats.next().unwrap(),
+                    disc_counts: disc_counts.next().unwrap(),
+                })
+                .collect()
+        }
+    }
+
+    fn arena_at_start() -> NativeEvalArenaCore {
+        NativeEvalArenaCore::new_with_order_and_back(
+            1,
+            0,
+            "POOL_UNIT_".to_string(),
+            1,
+            1,
+            1,
+            200,
+            36,
+            false,
+            false,
+            TokenVersion::V9AllDeck,
+            None,
+        )
+        .expect("arena init")
+    }
+
+    fn make_task(arena: &NativeEvalArenaCore) -> ClosedLoopTaskSpec {
+        arena
+            .create_closed_loop_task(
+                0,
+                ClosedLoopMode::Combat,
+                &[0],
+                &[0],
+                &[0],
+                &[0],
+                1,
+                1,
+                4,
+                32,
+                60000.0,
+                0,
+                0,
+                0,
+            )
+            .expect("task")
+    }
+
+    #[test]
+    fn test_pool_init_panic_is_isolated_to_one_slot() {
+        let _guard = PANIC_TEST_LOCK.lock().unwrap();
+        let arena = arena_at_start();
+        let version = TokenVersion::V9AllDeck;
+        let mut pool = ClosedLoopPool::new(PoolConfig {
+            capacity: 1,
+            obs_version: version,
+            rayon_threads: 1,
+            seed_max_index: 1999,
+        })
+        .expect("pool");
+        pool.enqueue_task(make_task(&arena)).expect("enqueue");
+        let mut rows_buf = TestRows::new(1, version);
+        let mut rows = rows_buf.rows_mut(1, version);
+        debug_arm_next_pool_init_panic();
+        let mut report = StepReport::default();
+        let active = pool.initial_fill(&mut rows, &mut report).expect("fill");
+        assert_eq!(active, 0);
+        assert_eq!(report.completed.len(), 1);
+        assert_eq!(report.completed[0].status, CL_STATUS_ABORTED);
+        assert_eq!(report.completed[0].score, 0.0);
+        assert_eq!(pool.active_slot_states(), vec![SLOT_PHASE_FREE]);
+    }
+
+    #[test]
+    fn test_pool_step_panic_becomes_aborted_await_pwin_leaf() {
+        let _guard = PANIC_TEST_LOCK.lock().unwrap();
+        let arena = arena_at_start();
+        let version = TokenVersion::V9AllDeck;
+        let mut pool = ClosedLoopPool::new(PoolConfig {
+            capacity: 1,
+            obs_version: version,
+            rayon_threads: 1,
+            seed_max_index: 1999,
+        })
+        .expect("pool");
+        pool.enqueue_task(make_task(&arena)).expect("enqueue");
+        let mut rows_buf = TestRows::new(1, version);
+        let mut rows = rows_buf.rows_mut(1, version);
+        let mut report = StepReport::default();
+        assert_eq!(pool.initial_fill(&mut rows, &mut report).expect("fill"), 1);
+        let slot_generation = rows[0].slot_gen[0];
+        assert_eq!(rows[0].slot_state[0], SLOT_PHASE_RUNNING);
+        debug_arm_next_step_panic();
+        let actions = ActionRows {
+            action_types: &[0],
+            entity_slots: &[0],
+            card_masks: &[0],
+            target_masks: &[0],
+            action_gen: &[slot_generation],
+            p_win: &[0.0],
+        };
+        let mut step_report = StepReport::default();
+        pool.step_and_refill(&mut rows, actions, &mut step_report)
+            .expect("step");
+        assert!(step_report.completed.is_empty());
+        assert_eq!(step_report.active_slots, 1);
+        assert_eq!(rows[0].slot_state[0], SLOT_PHASE_AWAIT_PWIN);
+        assert_eq!(pool.active_slot_states(), vec![SLOT_PHASE_AWAIT_PWIN]);
+        let finish_actions = ActionRows {
+            action_types: &[0],
+            entity_slots: &[0],
+            card_masks: &[0],
+            target_masks: &[0],
+            action_gen: &[slot_generation],
+            p_win: &[0.42],
+        };
+        let mut finish_report = StepReport::default();
+        pool.step_and_refill(&mut rows, finish_actions, &mut finish_report)
+            .expect("finish");
+        assert_eq!(finish_report.completed.len(), 1);
+        assert_eq!(finish_report.completed[0].status, CL_STATUS_ABORTED);
+        assert!((finish_report.completed[0].score - 0.42).abs() < 1e-6);
+        assert_eq!(pool.active_slot_states(), vec![SLOT_PHASE_FREE]);
     }
 }
