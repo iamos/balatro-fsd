@@ -117,26 +117,26 @@ pub struct ClosedLoopRow<'a> {
     pub physics_cache: Option<&'a PhysicsProbeCache>,
 }
 
-struct RolloutWorld {
-    game: Option<Game>,
-    snap: Option<StateSnapshot>,
-    mask: Option<ActionMask>,
-    pointer_mask: Option<PointerMask>,
-    combat: Option<CombatSolution>,
-    play_subsets: PlaySubsets,
-    disc_subsets: Vec<DiscardSubset>,
-    disc_scratch: DiscardScratch,
-    token: EntityTokens,
-    physics_summary: PhysicsSummary,
-    status: u8,
-    steps_done: u32,
-    plays_done: u32,
-    blinds_cleared: u32,
-    rerolls_this_shop: usize,
-    entered_target_blind: bool,
-    in_blind_phase: bool,
-    solver_scratch: SolverScratch,
-    physics_cache: PhysicsProbeCache,
+pub(crate) struct RolloutWorld {
+    pub(crate) game: Option<Game>,
+    pub(crate) snap: Option<StateSnapshot>,
+    pub(crate) mask: Option<ActionMask>,
+    pub(crate) pointer_mask: Option<PointerMask>,
+    pub(crate) combat: Option<CombatSolution>,
+    pub(crate) play_subsets: PlaySubsets,
+    pub(crate) disc_subsets: Vec<DiscardSubset>,
+    pub(crate) disc_scratch: DiscardScratch,
+    pub(crate) token: EntityTokens,
+    pub(crate) physics_summary: PhysicsSummary,
+    pub(crate) status: u8,
+    pub(crate) steps_done: u32,
+    pub(crate) plays_done: u32,
+    pub(crate) blinds_cleared: u32,
+    pub(crate) rerolls_this_shop: usize,
+    pub(crate) entered_target_blind: bool,
+    pub(crate) in_blind_phase: bool,
+    pub(crate) solver_scratch: SolverScratch,
+    pub(crate) physics_cache: PhysicsProbeCache,
 }
 
 impl RolloutWorld {
@@ -373,6 +373,7 @@ impl ClosedLoopRollout {
         let version = self.version;
         let max_play_actions = self.max_play_actions;
         let max_steps = self.max_steps;
+        let deadline = self.deadline;
         let mut running = 0usize;
         for i in 0..n {
             if self.worlds[i].status != CL_STATUS_RUNNING {
@@ -382,94 +383,19 @@ impl ClosedLoopRollout {
                 self.worlds[i].status = CL_STATUS_ABORTED;
                 continue;
             }
-            let world = &mut self.worlds[i];
-            let (at, slot, cm, tm) = (
-                action_types[i] as usize,
-                entity_slots[i] as usize,
+            if step_world_pointer(
+                &mut self.worlds[i],
+                action_types[i],
+                entity_slots[i],
                 card_masks[i],
                 target_masks[i],
-            );
-            let resolved = {
-                let Some(game) = world.game.as_ref() else {
-                    world.status = CL_STATUS_ABORTED;
-                    continue;
-                };
-                let Some(snap) = world.snap.as_ref() else {
-                    world.status = CL_STATUS_ABORTED;
-                    continue;
-                };
-                let Some(mask) = world.mask.as_ref() else {
-                    world.status = CL_STATUS_ABORTED;
-                    continue;
-                };
-                let Some(pm) = world.pointer_mask.as_ref() else {
-                    world.status = CL_STATUS_ABORTED;
-                    continue;
-                };
-                let policy = ClosedLoopActionPolicy;
-                let mut rerolls = world.rerolls_this_shop;
-                match resolve_pointer_action(
-                    at,
-                    slot,
-                    cm,
-                    tm,
-                    game.gs.phase,
-                    snap,
-                    mask,
-                    pm,
-                    &policy,
-                    &mut rerolls,
-                ) {
-                    Ok(res) => (res.action, rerolls),
-                    Err(_) => {
-                        world.status = CL_STATUS_ABORTED;
-                        continue;
-                    }
-                }
-            };
-            let (action, new_rerolls) = resolved;
-            world.rerolls_this_shop = new_rerolls;
-            let prev_phase = world
-                .game
-                .as_ref()
-                .map(|g| g.gs.phase)
-                .unwrap_or(Phase::GameOver);
-            let is_play = matches!(action, Action::PlayHand(_));
-            let step_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let step_ok = world
-                    .game
-                    .as_mut()
-                    .is_some_and(|g| g.step_in_place(&action).is_ok());
-                if !step_ok {
-                    world.status = CL_STATUS_ABORTED;
-                    return false;
-                }
-                world.steps_done = world.steps_done.saturating_add(1);
-                if is_play {
-                    world.plays_done = world.plays_done.saturating_add(1);
-                }
-                advance_auto_steps(world);
-                update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
-                if world.status != CL_STATUS_RUNNING {
-                    if world.status == CL_STATUS_CLEARED {
-                        prepare_observation(world, version);
-                    }
-                    return false;
-                }
-                if Instant::now() >= self.deadline {
-                    world.status = CL_STATUS_ABORTED;
-                    return false;
-                }
-                prepare_observation(world, version);
-                true
-            }));
-            match step_outcome {
-                Ok(true) => running += 1,
-                Ok(false) => {}
-                Err(_) => {
-                    world.game = None;
-                    world.status = CL_STATUS_ABORTED;
-                }
+                mode,
+                version,
+                max_play_actions,
+                max_steps,
+                deadline,
+            ) {
+                running += 1;
             }
         }
         Ok(running)
@@ -484,7 +410,7 @@ impl ClosedLoopRollout {
     }
 }
 
-fn advance_auto_steps(world: &mut RolloutWorld) {
+pub(crate) fn advance_auto_steps(world: &mut RolloutWorld) {
     let Some(game) = world.game.as_mut() else {
         return;
     };
@@ -507,7 +433,7 @@ fn advance_auto_steps(world: &mut RolloutWorld) {
     }
 }
 
-fn update_world_status(
+pub(crate) fn update_world_status(
     world: &mut RolloutWorld,
     mode: ClosedLoopMode,
     prev_phase: Phase,
@@ -564,7 +490,7 @@ fn update_world_status(
     world.status = CL_STATUS_RUNNING;
 }
 
-fn prepare_observation(world: &mut RolloutWorld, version: TokenVersion) {
+pub(crate) fn prepare_observation(world: &mut RolloutWorld, version: TokenVersion) {
     let Some(game) = world.game.as_ref() else {
         return;
     };
@@ -630,6 +556,204 @@ fn prepare_observation(world: &mut RolloutWorld, version: TokenVersion) {
     world.snap = Some(snap);
     world.mask = Some(mask);
     world.pointer_mask = Some(pointer_mask);
+}
+
+/// Advance one RUNNING rollout world by a single pointer action.
+/// Returns true iff the world is still RUNNING after the step.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_world_pointer(
+    world: &mut RolloutWorld,
+    action_type: u8,
+    entity_slot: u8,
+    card_mask: u32,
+    target_mask: u32,
+    mode: ClosedLoopMode,
+    version: TokenVersion,
+    max_play_actions: u32,
+    max_steps: u32,
+    deadline: Instant,
+) -> bool {
+    if world.status != CL_STATUS_RUNNING {
+        return false;
+    }
+    if Instant::now() >= deadline {
+        world.status = CL_STATUS_ABORTED;
+        return false;
+    }
+    let resolved = {
+        let Some(game) = world.game.as_ref() else {
+            world.status = CL_STATUS_ABORTED;
+            return false;
+        };
+        let Some(snap) = world.snap.as_ref() else {
+            world.status = CL_STATUS_ABORTED;
+            return false;
+        };
+        let Some(mask) = world.mask.as_ref() else {
+            world.status = CL_STATUS_ABORTED;
+            return false;
+        };
+        let Some(pm) = world.pointer_mask.as_ref() else {
+            world.status = CL_STATUS_ABORTED;
+            return false;
+        };
+        let policy = ClosedLoopActionPolicy;
+        let mut rerolls = world.rerolls_this_shop;
+        match resolve_pointer_action(
+            action_type as usize,
+            entity_slot as usize,
+            card_mask,
+            target_mask,
+            game.gs.phase,
+            snap,
+            mask,
+            pm,
+            &policy,
+            &mut rerolls,
+        ) {
+            Ok(res) => (res.action, rerolls),
+            Err(_) => {
+                world.status = CL_STATUS_ABORTED;
+                return false;
+            }
+        }
+    };
+    let (action, new_rerolls) = resolved;
+    world.rerolls_this_shop = new_rerolls;
+    let prev_phase = world
+        .game
+        .as_ref()
+        .map(|g| g.gs.phase)
+        .unwrap_or(Phase::GameOver);
+    let is_play = matches!(action, Action::PlayHand(_));
+    let step_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let step_ok = world
+            .game
+            .as_mut()
+            .is_some_and(|g| g.step_in_place(&action).is_ok());
+        if !step_ok {
+            world.status = CL_STATUS_ABORTED;
+            return false;
+        }
+        world.steps_done = world.steps_done.saturating_add(1);
+        if is_play {
+            world.plays_done = world.plays_done.saturating_add(1);
+        }
+        advance_auto_steps(world);
+        update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
+        if world.status != CL_STATUS_RUNNING {
+            if world.status == CL_STATUS_CLEARED {
+                prepare_observation(world, version);
+            }
+            return false;
+        }
+        if Instant::now() >= deadline {
+            world.status = CL_STATUS_ABORTED;
+            return false;
+        }
+        prepare_observation(world, version);
+        true
+    }));
+    match step_outcome {
+        Ok(running) => running,
+        Err(_) => {
+            world.game = None;
+            world.status = CL_STATUS_ABORTED;
+            false
+        }
+    }
+}
+
+/// Sanitized public base snapshot shared by all rollout worlds of one task.
+pub struct ClosedLoopBase {
+    pub(crate) game: Game,
+    pub(crate) public_seed: u64,
+    pub(crate) physics_cache: Option<PhysicsProbeCache>,
+}
+
+/// Clone + sanitize a public base row exactly like `start_closed_loop_rollout`.
+pub fn prepare_closed_loop_base(row: ClosedLoopRow<'_>) -> Result<ClosedLoopBase, String> {
+    let (Some(base_raw), Some(base_snap)) = (row.game, row.snap) else {
+        return Err("closed-loop base row is missing game or snapshot".to_string());
+    };
+    let physics_cache = row.physics_cache.cloned();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut base = base_raw.clone();
+        sanitize_game_sort_ids(&mut base);
+        sanitize_hidden_public_cards_in_place(&mut base);
+        let public_seed = lookahead_public_seed(base_snap);
+        ClosedLoopBase {
+            game: base,
+            public_seed,
+            physics_cache,
+        }
+    }));
+    result.map_err(|_| "closed-loop base setup panicked".to_string())
+}
+
+/// Initialize one independent shuffled rollout world from a sanitized public base.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn init_rollout_world(
+    base: &ClosedLoopBase,
+    version: TokenVersion,
+    mode: ClosedLoopMode,
+    action_type: u8,
+    entity_slot: u8,
+    card_mask: u32,
+    target_mask: u32,
+    k: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    deadline: Instant,
+    leaf: &mut LookaheadLeafScratch,
+) -> RolloutWorld {
+    let mut world = RolloutWorld::empty(version, CL_STATUS_RUNNING);
+    if let Some(cache) = base.physics_cache.as_ref() {
+        world.physics_cache = cache.clone();
+    }
+    let mut game = base.game.clone();
+    sanitize_game_sort_ids(&mut game);
+    reseed_and_shuffle_remaining_deck_with_scratch(&mut game, base.public_seed, k, leaf);
+    let snap0 = extract_snapshot(&game);
+    let (mask0, pm0) = extract_action_mask_and_pointer_mask(&game);
+    let policy = ClosedLoopActionPolicy;
+    let mut rerolls = 0usize;
+    let resolution = resolve_pointer_action(
+        action_type as usize,
+        entity_slot as usize,
+        card_mask,
+        target_mask,
+        game.gs.phase,
+        &snap0,
+        &mask0,
+        &pm0,
+        &policy,
+        &mut rerolls,
+    );
+    let Ok(resolution) = resolution else {
+        world.status = CL_STATUS_INVALID;
+        return world;
+    };
+    let prev_phase = game.gs.phase;
+    let action = resolution.action;
+    let is_play = matches!(action, Action::PlayHand(_));
+    if game.step_in_place(&action).is_err() {
+        world.status = CL_STATUS_INVALID;
+        return world;
+    }
+    world.game = Some(game);
+    world.rerolls_this_shop = rerolls;
+    world.steps_done = 1;
+    world.plays_done = u32::from(is_play);
+    advance_auto_steps(&mut world);
+    update_world_status(&mut world, mode, prev_phase, max_play_actions, max_steps);
+    if world.status == CL_STATUS_RUNNING && Instant::now() >= deadline {
+        world.status = CL_STATUS_ABORTED;
+    }
+    if world.status == CL_STATUS_RUNNING || world.status == CL_STATUS_CLEARED {
+        prepare_observation(&mut world, version);
+    }
+    world
 }
 
 #[allow(clippy::too_many_arguments)]

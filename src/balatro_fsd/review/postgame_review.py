@@ -1143,6 +1143,11 @@ class ReviewConfig:
     n_threads: int = 4
     torch_threads: int = 2
     deck: str = "b_red"
+    rollout_engine: str = "legacy"
+    replay_slots: int = 1
+    pool_slots: int = 1024
+    rayon_threads: int = 4
+    pool_obs_check_finite: bool = True
 
     def validate(self) -> None:
         validate_exit_train_seed_range(self.seeds_start, self.num_seeds)
@@ -1190,6 +1195,21 @@ class ReviewConfig:
             raise ValueError("budget_ms must be finite and > 0")
         if int(self.n_slots) < 1 or int(self.n_threads) < 1:
             raise ValueError("n_slots and n_threads must be >= 1")
+        engine = str(self.rollout_engine).strip().lower()
+        if engine not in ("legacy", "pool"):
+            raise ValueError(
+                f"unsupported rollout_engine {self.rollout_engine!r}; must be 'legacy' or 'pool'"
+            )
+        if not (1 <= int(self.replay_slots) <= 256):
+            raise ValueError(
+                f"replay_slots must be in 1..=256, got {self.replay_slots}"
+            )
+        if not (1 <= int(self.pool_slots) <= 4096):
+            raise ValueError(
+                f"pool_slots must be in 1..=4096, got {self.pool_slots}"
+            )
+        if int(self.rayon_threads) < 1:
+            raise ValueError(f"rayon_threads must be >= 1, got {self.rayon_threads}")
 
 
 class CounterfactualSimulator:
@@ -1227,6 +1247,36 @@ class CounterfactualSimulator:
             horizon_play_actions=int(self.config.horizon_play_actions),
             horizon_steps=int(self.config.horizon_steps),
             budget_ms=float(self.config.budget_ms),
+        )
+        if len(results) != len(candidates):
+            raise RuntimeError(
+                f"backend returned {len(results)} results for {len(candidates)} candidates"
+            )
+        return self.finalize_results(
+            view,
+            candidates,
+            schedule,
+            results,
+            classification=cls,
+        )
+
+    def finalize_results(
+        self,
+        view: DecisionView,
+        candidates: Sequence[CandidateSpec],
+        schedule: Sequence[Sequence[str]],
+        results: Sequence[CandidateRolloutResult],
+        *,
+        classification: InflectionClassification | None = None,
+    ) -> InflectionReview:
+        """Compute candidate statistics/significance from completed rollout results."""
+        cls = classification if classification is not None else classify_inflection(view)
+        if cls is None:
+            raise ValueError("decision view is not an inflection point")
+        digest = public_obs_digest(view.public_obs)
+        flat_seeds = [seed for grp in schedule for seed in grp]
+        validate_fresh_rollout_seeds(
+            view.seed_id, flat_seeds, forbidden_seeds=(digest,)
         )
         if len(results) != len(candidates):
             raise RuntimeError(
@@ -1862,6 +1912,814 @@ class NativeClosedLoopBackend:
                 )
             )
         return results
+
+
+# ---------------------------------------------------------------------------
+# Fixed-capacity closed-loop pool backend (RFC Phase 1B single pool)
+# ---------------------------------------------------------------------------
+def _select_rollout_mode_and_steps(
+    phase_idx: int,
+    candidates: Sequence[CandidateSpec],
+    cfg: ReviewConfig,
+) -> tuple[str, int]:
+    """Mirror NativeClosedLoopBackend mode/horizon selection for one task."""
+    if int(phase_idx) == 1:
+        if int(cfg.sell_multi_round_blinds) > 1 and any(
+            int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+        ):
+            return (
+                f"combat_multi:{int(cfg.sell_multi_round_blinds)}",
+                max(
+                    int(cfg.horizon_steps),
+                    int(cfg.sell_multi_round_blinds) * 48,
+                ),
+            )
+        return "combat", int(cfg.horizon_steps)
+    return "shop", int(cfg.horizon_steps)
+
+
+def _build_review_candidates_for_row(
+    public_obs: PublicObs,
+    orig_action: PointerAction,
+    decoded: dict[str, Any],
+    row: int,
+    *,
+    phase_idx: int,
+    phase: str,
+    cfg: ReviewConfig,
+) -> list[CandidateSpec]:
+    """Build top-M candidates + top-physics PlayHand injection for one row."""
+    at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
+    ent_mask_bool = _decode_entity_masks(public_obs.entity_mask)
+    lp_type = _masked_log_softmax_1d(
+        np.asarray(decoded["logits"][row], dtype=np.float64), at_mask_bool
+    )
+    if decoded["entity_logits"] is not None:
+        lp_ent = _masked_log_softmax_rows(
+            np.asarray(decoded["entity_logits"][row], dtype=np.float64),
+            ent_mask_bool,
+        )
+    else:
+        lp_ent = np.full(
+            (NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN),
+            -math.inf,
+            dtype=np.float64,
+        )
+    candidates = build_policy_candidates(
+        orig_action=orig_action,
+        lp_type=lp_type,
+        lp_ent=lp_ent,
+        play_logits=decoded["play_logits"][row],
+        play_masks=public_obs.play_masks,
+        play_count=int(public_obs.play_counts),
+        disc_logits=decoded["disc_logits"][row],
+        disc_masks=public_obs.disc_masks,
+        disc_count=int(public_obs.disc_counts),
+        action_type_mask=int(public_obs.action_type_mask),
+        entity_mask=public_obs.entity_mask,
+        candidates_m=int(cfg.candidates_m),
+    )
+    play_cnt_now = int(public_obs.play_counts)
+    if (
+        int(phase_idx) == 1
+        and phase == "selecting_hand"
+        and play_cnt_now > 0
+        and int(public_obs.action_type_mask) & (1 << POINTER_PLAY)
+    ):
+        top_play_slot = int(np.argmax(public_obs.play_feats[:play_cnt_now, 0]))
+        top_play_mask = int(public_obs.play_masks[top_play_slot]) & 0xFFFF
+        top_play_action = PointerAction(
+            action_type=POINTER_PLAY,
+            entity_slot=0,
+            card_mask=top_play_mask,
+            target_mask=0,
+        )
+        if not any(c.action.as_tuple() == top_play_action.as_tuple() for c in candidates):
+            top_spec = CandidateSpec(
+                action=top_play_action, policy_logp=None, is_original=False
+            )
+            if len(candidates) < int(cfg.candidates_m):
+                candidates.append(top_spec)
+            else:
+                replace_idx = next(
+                    (
+                        i
+                        for i in range(len(candidates) - 1, -1, -1)
+                        if not candidates[i].is_original
+                    ),
+                    None,
+                )
+                if replace_idx is not None:
+                    candidates[replace_idx] = top_spec
+    return candidates
+
+
+class PooledClosedLoopBackend:
+    """Continuous fixed-shape pool backend for public-state-only review rollouts."""
+
+    def __init__(
+        self,
+        *,
+        model: Any,
+        device: Any,
+        cfg: ReviewConfig,
+        obs_version: str,
+        physics_skip: bool,
+        physics_skip_dim: int,
+    ) -> None:
+        _require_torch_deps()
+        from balatro_fsd._native import NativeClosedLoopPool
+
+        self.model = model
+        self.device = device
+        self.cfg = cfg
+        self.obs_version = normalize_obs_version(obs_version)
+        self.physics_skip = bool(physics_skip)
+        self.physics_skip_dim = int(physics_skip_dim)
+        self.capacity = int(cfg.pool_slots)
+        pin_memory = bool(getattr(device, "type", "cpu") == "cuda")
+        self.pool = NativeClosedLoopPool(
+            capacity=self.capacity,
+            obs_version=self.obs_version,
+            rayon_threads=int(cfg.rayon_threads),
+            seed_max_index=EXIT_TRAIN_MAX_INDEX,
+        )
+        self.obs_buffers = _allocate_pool_obs_buffers(
+            self.capacity,
+            self.obs_version,
+            pin_memory=pin_memory,
+        )
+        self.action_buffers = _allocate_pool_action_buffers(
+            self.capacity, pin_memory=pin_memory
+        )
+        self.p_win_buf = _alloc_pool_array(
+            (self.capacity,), np.float32, pin_memory=pin_memory
+        )
+        self.task_records: dict[int, dict[str, Any]] = {}
+        self.ready: list[tuple[tuple[int, int], InflectionReview]] = []
+        self.simulator = CounterfactualSimulator(self, cfg)
+        self.stats: dict[str, int] = {
+            "pool_steps": 0,
+            "pool_initialized_slots": 0,
+            "pool_stale_actions": 0,
+            "pool_tasks_completed": 0,
+        }
+        self.last_active_slots = 0
+
+    def simulate(self, *_args: Any, **_kwargs: Any) -> Any:  # pragma: no cover
+        raise NotImplementedError("PooledClosedLoopBackend uses submit_task/run_until_done")
+
+    def enqueue_record(self, record: dict[str, Any]) -> int:
+        task_id = int(self.pool.enqueue_task(record["native_task"]))
+        record["task_id"] = task_id
+        record["scores"] = np.full(
+            (len(record["candidates"]), int(self.cfg.rollouts_k)),
+            np.nan,
+            dtype=np.float64,
+        )
+        record["statuses"] = np.zeros(
+            (len(record["candidates"]), int(self.cfg.rollouts_k)),
+            dtype=np.uint8,
+        )
+        record["done"] = np.zeros(
+            (len(record["candidates"]), int(self.cfg.rollouts_k)),
+            dtype=bool,
+        )
+        record["completed_count"] = 0
+        self.task_records[task_id] = record
+        return task_id
+
+    def _process_report(self, report: Any) -> None:
+        self.stats["pool_stale_actions"] += int(report.stale_actions)
+        self.stats["pool_initialized_slots"] += int(report.initialized)
+        self.last_active_slots = int(report.active_slots)
+        for item in report.completed:
+            task_id, cand, r, status, score = (
+                int(item[0]),
+                int(item[1]),
+                int(item[2]),
+                int(item[3]),
+                float(item[4]),
+            )
+            record = self.task_records.get(task_id)
+            if record is None:
+                raise RuntimeError(f"pool returned completion for unknown task {task_id}")
+            k = int(self.cfg.rollouts_k)
+            m = len(record["candidates"])
+            if not (0 <= cand < m and 0 <= r < k):
+                raise RuntimeError(
+                    f"pool completion index out of range: task={task_id} cand={cand} r={r}"
+                )
+            if record["done"][cand, r]:
+                raise RuntimeError(
+                    f"duplicate pool completion: task={task_id} cand={cand} r={r}"
+                )
+            record["scores"][cand, r] = score
+            record["statuses"][cand, r] = status
+            record["done"][cand, r] = True
+            record["completed_count"] += 1
+            if record["completed_count"] == m * k:
+                results = [
+                    CandidateRolloutResult(
+                        action=record["candidates"][c].action,
+                        scores=record["scores"][c].copy(),
+                        statuses=record["statuses"][c].copy(),
+                        rollout_seed_ids=tuple(record["schedule"][c]),
+                    )
+                    for c in range(m)
+                ]
+                review = self.simulator.finalize_results(
+                    record["view"],
+                    record["candidates"],
+                    record["schedule"],
+                    results,
+                    classification=record["classification"],
+                )
+                self.ready.append((record["order_key"], review))
+                self.stats["pool_tasks_completed"] += 1
+                del self.task_records[task_id]
+
+    def run_until_done(self) -> list[tuple[tuple[int, int], InflectionReview]]:
+        if not self.task_records:
+            return []
+        obs_args = _pool_obs_args(self.obs_buffers)
+        fill_report = self.pool.initial_fill(*obs_args)
+        self._process_report(fill_report)
+        while self.task_records:
+            if self.last_active_slots <= 0:
+                raise RuntimeError(
+                    "closed-loop pool has unfinished tasks but no active slots"
+                )
+            decoded = _pool_forward_decode(
+                self.model,
+                self.obs_buffers,
+                device=self.device,
+                obs_version=self.obs_version,
+                physics_skip=self.physics_skip,
+                physics_skip_dim=self.physics_skip_dim,
+                check_finite=bool(self.cfg.pool_obs_check_finite),
+            )
+            np.copyto(
+                self.action_buffers["action_types"],
+                decoded["actions"].astype(np.uint8),
+            )
+            np.copyto(
+                self.action_buffers["entity_slots"],
+                decoded["entity_slots"].astype(np.uint8),
+            )
+            np.copyto(
+                self.action_buffers["card_masks"],
+                decoded["card_masks"].astype(np.uint32),
+            )
+            np.copyto(
+                self.action_buffers["target_masks"],
+                decoded["target_masks"].astype(np.uint32),
+            )
+            np.copyto(self.action_buffers["action_gen"], self.obs_buffers["slot_gen"])
+            np.copyto(self.p_win_buf, decoded["p_win"])
+            report = self.pool.step_and_refill(
+                *obs_args,
+                self.action_buffers["action_types"],
+                self.action_buffers["entity_slots"],
+                self.action_buffers["card_masks"],
+                self.action_buffers["target_masks"],
+                self.action_buffers["action_gen"],
+                self.p_win_buf,
+            )
+            self.stats["pool_steps"] += 1
+            self._process_report(report)
+        out = list(self.ready)
+        out.sort(key=lambda item: item[0])
+        self.ready.clear()
+        return out
+
+
+def _pool_dtype_to_torch(dtype: Any) -> Any:
+    import torch
+
+    return {
+        np.dtype(np.uint8): torch.uint8,
+        np.dtype(np.uint32): torch.uint32,
+        np.dtype(np.int64): torch.int64,
+        np.dtype(np.float32): torch.float32,
+    }[np.dtype(dtype)]
+
+
+def _alloc_pool_array(
+    shape: tuple[int, ...], dtype: Any, *, pin_memory: bool = False
+) -> Any:
+    if pin_memory:
+        import torch
+
+        host = torch.empty(shape, dtype=_pool_dtype_to_torch(dtype), pin_memory=True)
+        arr = host.numpy()
+        arr.fill(0)
+        return arr
+    return np.zeros(shape, dtype=dtype)
+
+
+def _allocate_pool_obs_buffers(
+    capacity: int, obs_version: str, *, pin_memory: bool = False
+) -> dict[str, Any]:
+    version = normalize_obs_version(obs_version)
+    g_dim = _global_token_dim(version)
+    grp_dim = _group_flat_dim(version)
+    cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
+    n_card = POINTER_NUM_CARD_ENTITIES
+    n_at = NUM_POINTER_ACTION_TYPES
+    entity_seq = POINTER_ENTITY_SEQ_LEN
+    spec: tuple[tuple[str, tuple[int, ...], Any], ...] = (
+        ("slot_state", (capacity,), np.uint8),
+        ("slot_gen", (capacity,), np.uint32),
+        ("global", (capacity, g_dim), np.float32),
+        ("group", (capacity, grp_dim), np.float32),
+        ("cat", (capacity, ENTITY_SLOTS, NUM_CAT_FIELDS), np.int64),
+        ("pad", (capacity, TOKEN_SEQ_LEN), np.uint8),
+        ("physics", (capacity, PHYSICS_SUMMARY_DIM), np.float32),
+        ("at_mask", (capacity, n_at), np.uint8),
+        ("entity_mask", (capacity, n_at, entity_seq), np.uint8),
+        ("card_active", (capacity, n_card), np.int64),
+        ("card_min", (capacity, n_card), np.int64),
+        ("card_max", (capacity, n_card), np.int64),
+        ("card_allowed", (capacity, n_card), np.int64),
+        ("card_forced", (capacity, n_card), np.int64),
+        ("play_masks", (capacity, SUBSET_MAX), np.int64),
+        ("play_feats", (capacity, SUBSET_MAX, SUBSET_FEAT_DIM), np.float32),
+        ("play_counts", (capacity,), np.int64),
+        ("disc_masks", (capacity, SUBSET_MAX), np.int64),
+        ("disc_feats", (capacity, SUBSET_MAX, SUBSET_FEAT_DIM), np.float32),
+        ("disc_counts", (capacity,), np.int64),
+    )
+    out: dict[str, Any] = {}
+    for name, shape, dtype in spec:
+        out[name] = _alloc_pool_array(shape, dtype, pin_memory=pin_memory)
+    # Dummy legal action type 0 on every row until Rust writes real rows.
+    out["at_mask"][:, 0] = 1
+    _ = cat_stride
+    return out
+
+
+def _allocate_pool_action_buffers(
+    capacity: int, *, pin_memory: bool = False
+) -> dict[str, Any]:
+    return {
+        name: _alloc_pool_array((capacity,), dtype, pin_memory=pin_memory)
+        for name, dtype in (
+            ("action_types", np.uint8),
+            ("entity_slots", np.uint8),
+            ("card_masks", np.uint32),
+            ("target_masks", np.uint32),
+            ("action_gen", np.uint32),
+        )
+    }
+
+
+def _pool_obs_args(buffers: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        buffers["slot_state"],
+        buffers["slot_gen"],
+        buffers["global"],
+        buffers["group"],
+        buffers["cat"],
+        buffers["pad"],
+        buffers["physics"],
+        buffers["at_mask"],
+        buffers["entity_mask"],
+        buffers["card_active"],
+        buffers["card_min"],
+        buffers["card_max"],
+        buffers["card_allowed"],
+        buffers["card_forced"],
+        buffers["play_masks"],
+        buffers["play_feats"],
+        buffers["play_counts"],
+        buffers["disc_masks"],
+        buffers["disc_feats"],
+        buffers["disc_counts"],
+    )
+
+
+def _pool_forward_decode(
+    model: Any,
+    buffers: dict[str, Any],
+    *,
+    device: Any,
+    obs_version: str,
+    physics_skip: bool,
+    physics_skip_dim: int,
+    check_finite: bool = True,
+) -> dict[str, Any]:
+    """Fixed-shape public forward on one preallocated pool buffer set."""
+    _require_torch_deps()
+    from balatro_fsd.training.token_online import sample_pointer_policy
+
+    version = normalize_obs_version(obs_version)
+    capacity = int(buffers["global"].shape[0])
+    g_t = torch.from_numpy(buffers["global"]).to(device)
+    grp_t = torch.from_numpy(buffers["group"]).to(device)
+    offsets = _group_flat_offsets(version)
+    dims = _group_dims(version)
+    split_sizes = [offsets[i + 1] - offsets[i] for i in range(len(TOKEN_GROUPS))]
+    chunks = torch.split(grp_t, split_sizes, dim=1)
+    groups = [
+        chunks[i].reshape(
+            capacity,
+            GROUP_MAX_SLOTS[name],
+            dims[name],
+        )
+        for i, name in enumerate(TOKEN_GROUPS)
+    ]
+    cat_t = torch.from_numpy(buffers["cat"]).to(device)
+    pad_t = torch.from_numpy(buffers["pad"].view(np.bool_)).to(device)
+    ps_t = None
+    if physics_skip:
+        ps_t = torch.from_numpy(buffers["physics"][:, :physics_skip_dim]).to(device)
+    at_mask_t = torch.from_numpy(buffers["at_mask"].view(np.bool_)).to(device)
+    ent_mask_t = torch.from_numpy(buffers["entity_mask"].view(np.bool_)).to(device)
+    card_active_t = torch.from_numpy(buffers["card_active"]).to(device)
+    card_min_t = torch.from_numpy(buffers["card_min"]).to(device)
+    card_max_t = torch.from_numpy(buffers["card_max"]).to(device)
+    card_allowed_t = torch.from_numpy(buffers["card_allowed"]).to(device)
+    card_forced_t = torch.from_numpy(buffers["card_forced"]).to(device)
+    play_masks_t = torch.from_numpy(buffers["play_masks"]).to(device)
+    play_feats_t = torch.from_numpy(buffers["play_feats"]).to(device)
+    play_counts_t = torch.from_numpy(buffers["play_counts"]).to(device)
+    disc_masks_t = torch.from_numpy(buffers["disc_masks"]).to(device)
+    disc_feats_t = torch.from_numpy(buffers["disc_feats"]).to(device)
+    disc_counts_t = torch.from_numpy(buffers["disc_counts"]).to(device)
+    subset_kwargs = {
+        "play_masks": play_masks_t,
+        "play_feats": play_feats_t,
+        "play_counts": play_counts_t,
+        "disc_masks": disc_masks_t,
+        "disc_feats": disc_feats_t,
+        "disc_counts": disc_counts_t,
+    }
+    with torch.no_grad():
+        out = _forward_public_tokens(
+            model,
+            g_t,
+            groups,
+            cat_t,
+            pad_t,
+            physics_summary=ps_t,
+            entity_mask=ent_mask_t,
+            compute_pointer_entity=True,
+            subset_kwargs=subset_kwargs,
+        )
+        if "p_win_prob" not in out:
+            raise RuntimeError(
+                "checkpoint lacks calibrated p_win_prob head "
+                "(use_p_win_head must be enabled)"
+            )
+        if check_finite:
+            for key in (
+                "policy_logits",
+                "p_win_prob",
+                "play_subset_logits",
+                "disc_subset_logits",
+                "pointer_entity_logits",
+            ):
+                tensor = out.get(key)
+                if tensor is not None and not bool(torch.isfinite(tensor).all().item()):
+                    raise RuntimeError(
+                        f"non-finite pooled forward output: {key} (including dummy/padded rows)"
+                    )
+        ptr = sample_pointer_policy(
+            model,
+            out,
+            action_type_mask=at_mask_t,
+            entity_mask=ent_mask_t,
+            pad_mask=pad_t,
+            card_active=card_active_t,
+            card_min=card_min_t,
+            card_max=card_max_t,
+            card_allowed=card_allowed_t,
+            card_forced=card_forced_t,
+            action_mode="argmax",
+        )
+        actions = ptr["action_types"].detach().cpu().numpy().astype(np.int64)
+        slots = ptr["entity_slots"].detach().cpu().numpy().astype(np.int64)
+        targets = (
+            ptr["card_targets"].detach().cpu().numpy().astype(np.int64) & 0xFFFF
+        )
+        play_logits = (
+            out["play_subset_logits"].detach().float().cpu().numpy()
+        )
+        disc_logits = (
+            out["disc_subset_logits"].detach().float().cpu().numpy()
+        )
+        p_win = out["p_win_prob"].detach().float().cpu().numpy().reshape(-1)
+    entity_slots = np.where(
+        np.isin(actions, POINTER_ENTITY_ACTION_TYPES), slots, 0
+    ).astype(np.int64)
+    card_masks = np.zeros((capacity,), dtype=np.uint32)
+    play_rows = np.flatnonzero(
+        (actions == POINTER_PLAY) & (buffers["play_counts"] > 0)
+    )
+    if play_rows.size:
+        counts = np.minimum(buffers["play_counts"][play_rows], SUBSET_MAX)
+        valid = (
+            np.arange(SUBSET_MAX, dtype=np.int64)[None, :]
+            < counts.astype(np.int64)[:, None]
+        )
+        masked = np.where(valid, play_logits[play_rows], -np.inf)
+        choice = np.argmax(masked, axis=1)
+        card_masks[play_rows] = buffers["play_masks"][
+            play_rows, choice
+        ].astype(np.uint32)
+    disc_rows = np.flatnonzero(
+        (actions == POINTER_DISCARD) & (buffers["disc_counts"] > 0)
+    )
+    if disc_rows.size:
+        counts = np.minimum(buffers["disc_counts"][disc_rows], SUBSET_MAX)
+        valid = (
+            np.arange(SUBSET_MAX, dtype=np.int64)[None, :]
+            < counts.astype(np.int64)[:, None]
+        )
+        masked = np.where(valid, disc_logits[disc_rows], -np.inf)
+        choice = np.argmax(masked, axis=1)
+        card_masks[disc_rows] = buffers["disc_masks"][
+            disc_rows, choice
+        ].astype(np.uint32)
+    return {
+        "actions": actions,
+        "entity_slots": entity_slots,
+        "card_masks": card_masks,
+        "target_masks": targets.astype(np.uint32),
+        "p_win": np.ascontiguousarray(p_win, dtype=np.float32),
+    }
+
+
+def _replay_lost_seeds_pooled(
+    *,
+    model: Any,
+    cfg: ReviewConfig,
+    lost_rows: Sequence[dict[str, Any]],
+    obs_version: str,
+    physics_skip: bool,
+    physics_skip_dim: int,
+    device: Any,
+) -> list[InflectionReview]:
+    """Batched lost-seed replay -> pool tasks -> continuous rollouts."""
+    _require_torch_deps()
+    from balatro_fsd._native import NativeEvalArena
+    from balatro_fsd.training.encoder import HYBRID_OBS_DIM
+
+    if not lost_rows:
+        return []
+    ordered = sorted(
+        lost_rows,
+        key=lambda row: int(str(row.get("seed", "")).split("_")[-1]),
+    )
+    replay_slots = max(1, min(int(cfg.replay_slots), len(ordered)))
+    remaining_budget = int(cfg.max_inflections)
+    reviews: list[InflectionReview] = []
+    backend = PooledClosedLoopBackend(
+        model=model,
+        device=device,
+        cfg=cfg,
+        obs_version=obs_version,
+        physics_skip=physics_skip,
+        physics_skip_dim=physics_skip_dim,
+    )
+    for chunk_start in range(0, len(ordered), replay_slots):
+        if remaining_budget <= 0:
+            break
+        chunk = ordered[chunk_start : chunk_start + replay_slots]
+        chunk_specs: list[tuple[str, int]] = []
+        for row in chunk:
+            seed = validate_exit_train_seed(str(row.get("seed", "")))
+            seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
+            chunk_specs.append((seed, seed_index))
+        hard_seeds = [seed for seed, _ in chunk_specs]
+        seed_to_index = {seed: idx for seed, idx in chunk_specs}
+        arena = NativeEvalArena(
+            n_games=len(hard_seeds),
+            seed_prefix=EXIT_TRAIN_PREFIX,
+            seed_offset=min(idx for _, idx in chunk_specs),
+            stake=int(cfg.stake),
+            n_slots=len(hard_seeds),
+            n_threads=max(1, min(int(cfg.n_threads), len(hard_seeds))),
+            max_steps=int(cfg.max_steps),
+            num_macro_actions=NUM_MACRO_ACTIONS,
+            stop_on_win=True,
+            optimize_order=False,
+            obs_version=obs_version,
+            deck=str(cfg.deck),
+            hard_seeds=hard_seeds,
+        )
+        buffers = _run_obs_buffers(len(hard_seeds), obs_version)
+        obs = np.empty((len(hard_seeds), HYBRID_OBS_DIM), dtype=np.float32)
+        states = {
+            seed: {
+                "decision_index": 0,
+                "prev_pwin": None,
+                "enqueued": 0,
+            }
+            for seed in hard_seeds
+        }
+        candidate_tasks: list[dict[str, Any]] = []
+        while not arena.is_done:
+            k = int(arena.write_batch_into(obs, buffers["mask"]))
+            if k <= 0:
+                break
+            active = arena.active_seeds()
+            if len(active) != k:
+                raise RuntimeError(
+                    f"batched replay active seed mismatch: {len(active)} != {k}"
+                )
+            for seed_id in active:
+                validate_exit_train_seed(seed_id)
+                if seed_id not in states:
+                    raise RuntimeError(
+                        f"batched replay returned unexpected seed {seed_id!r}"
+                    )
+            kt = int(
+                arena.write_token_batch_into(
+                    buffers["global"][:k],
+                    buffers["group"][:k],
+                    buffers["cat"][:k],
+                    buffers["pad"][:k],
+                )
+            )
+            if kt != k:
+                raise RuntimeError(f"token batch mismatch {kt} != {k}")
+            kps = int(arena.write_physics_summary_into(buffers["physics"][:k]))
+            if kps != k:
+                raise RuntimeError(f"physics summary mismatch {kps} != {k}")
+            ks = int(
+                arena.write_combat_subsets_into(
+                    buffers["play_masks"][:k],
+                    buffers["play_feats"][:k],
+                    buffers["play_counts"][:k],
+                    buffers["disc_masks"][:k],
+                    buffers["disc_feats"][:k],
+                    buffers["disc_counts"][:k],
+                )
+            )
+            if ks != k:
+                raise RuntimeError(f"subset batch mismatch {ks} != {k}")
+            kp = int(
+                arena.write_pointer_mask_batch_into(
+                    buffers["at_mask"][:k],
+                    buffers["entity_mask"][:k],
+                    buffers["card_active"][:k],
+                    buffers["card_min"][:k],
+                    buffers["card_max"][:k],
+                    buffers["card_allowed"][:k],
+                    buffers["card_forced"][:k],
+                )
+            )
+            if kp != k:
+                raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
+            _out, decoded = _eval_batch(
+                model,
+                buffers=buffers,
+                k=k,
+                device=device,
+                obs_version=obs_version,
+                physics_skip=physics_skip,
+                physics_skip_dim=physics_skip_dim,
+            )
+            step_at = np.zeros((k,), dtype=np.uint8)
+            step_slot = np.zeros((k,), dtype=np.uint8)
+            step_cm = np.zeros((k,), dtype=np.uint32)
+            step_tm = np.zeros((k,), dtype=np.uint32)
+            for row, seed_id in enumerate(active):
+                st = states[seed_id]
+                pwin = float(decoded["p_win_prob"][row])
+                at = int(decoded["actions"][row])
+                slot = (
+                    int(decoded["entity_slots"][row])
+                    if at in POINTER_ENTITY_ACTION_TYPES
+                    else 0
+                )
+                orig_action = PointerAction(
+                    action_type=at,
+                    entity_slot=slot,
+                    card_mask=int(decoded["card_masks"][row]),
+                    target_mask=int(decoded["target_masks"][row]) & 0xFFFF,
+                )
+                public_obs = _make_public_obs_from_buffers(buffers, row, obs_version)
+                meta_global = decode_global_features(public_obs.global_obs)
+                phase_idx = int(meta_global["phase_idx"])
+                phase = str(meta_global["phase"])
+                view = DecisionView(
+                    seed_id=seed_id,
+                    stake=int(cfg.stake),
+                    decision_index=int(st["decision_index"]),
+                    phase_idx=phase_idx,
+                    phase=phase,
+                    orig_action=orig_action,
+                    p_win_prob=pwin,
+                    prev_p_win_prob=st["prev_pwin"],
+                    public_obs=public_obs,
+                )
+                classification = detect_inflection(view)
+                winnable_ok = _passes_min_orig_pwin(
+                    pwin,
+                    st["prev_pwin"],
+                    classification.category if classification is not None else None,
+                    min_orig_pwin=float(cfg.min_orig_pwin),
+                    exempt_panic_sell_min_pwin=bool(cfg.exempt_panic_sell_min_pwin),
+                )
+                if (
+                    classification is not None
+                    and winnable_ok
+                    and (cfg.categories is None or classification.category in cfg.categories)
+                    and int(st["enqueued"]) < int(cfg.max_inflections_per_seed)
+                ):
+                    candidates = _build_review_candidates_for_row(
+                        public_obs,
+                        orig_action,
+                        decoded,
+                        row,
+                        phase_idx=phase_idx,
+                        phase=phase,
+                        cfg=cfg,
+                    )
+                    if candidates:
+                        mode_str, eff_steps = _select_rollout_mode_and_steps(
+                            phase_idx, candidates, cfg
+                        )
+                        digest = public_obs_digest(public_obs)
+                        schedule = build_rollout_seed_schedule(
+                            digest,
+                            len(candidates),
+                            int(cfg.rollouts_k),
+                        )
+                        flat_seeds = [seed for grp in schedule for seed in grp]
+                        validate_fresh_rollout_seeds(
+                            seed_id, flat_seeds, forbidden_seeds=(digest,)
+                        )
+                        at_arr = np.asarray(
+                            [c.action.action_type for c in candidates], dtype=np.uint8
+                        )
+                        slot_arr = np.asarray(
+                            [c.action.entity_slot for c in candidates], dtype=np.uint8
+                        )
+                        cm_arr = np.asarray(
+                            [c.action.card_mask for c in candidates], dtype=np.uint32
+                        )
+                        tm_arr = np.asarray(
+                            [c.action.target_mask for c in candidates], dtype=np.uint32
+                        )
+                        seed_index = int(seed_to_index[seed_id])
+                        native_task = arena.create_closed_loop_task(
+                            row,
+                            mode_str,
+                            np.ascontiguousarray(at_arr),
+                            np.ascontiguousarray(slot_arr),
+                            np.ascontiguousarray(cm_arr),
+                            np.ascontiguousarray(tm_arr),
+                            len(candidates),
+                            int(cfg.rollouts_k),
+                            int(cfg.horizon_play_actions),
+                            int(eff_steps),
+                            float(cfg.budget_ms),
+                            int(seed_index),
+                            int(st["decision_index"]),
+                            int(st["enqueued"]),
+                        )
+                        candidate_tasks.append(
+                            {
+                                "native_task": native_task,
+                                "order_key": (
+                                    seed_index,
+                                    int(st["decision_index"]),
+                                ),
+                                "view": view,
+                                "candidates": tuple(candidates),
+                                "classification": classification,
+                                "schedule": schedule,
+                            }
+                        )
+                        st["enqueued"] = int(st["enqueued"]) + 1
+                step_at[row] = np.uint8(at)
+                step_slot[row] = np.uint8(slot)
+                step_cm[row] = np.uint32(orig_action.card_mask)
+                step_tm[row] = np.uint32(orig_action.target_mask)
+                st["prev_pwin"] = pwin
+                st["decision_index"] = int(st["decision_index"]) + 1
+            arena.step_batch_pointer(
+                np.ascontiguousarray(step_at),
+                np.ascontiguousarray(step_slot),
+                np.ascontiguousarray(step_cm),
+                np.ascontiguousarray(step_tm),
+                batch_latency_ms=0.0,
+            )
+        candidate_tasks.sort(key=lambda task: task["order_key"])
+        selected = candidate_tasks[:remaining_budget]
+        remaining_budget -= len(selected)
+        if not selected:
+            continue
+        for task in selected:
+            backend.enqueue_record(task)
+        finished = backend.run_until_done()
+        for _order_key, review in finished:
+            reviews.append(review)
+    return reviews
 
 
 # ---------------------------------------------------------------------------
@@ -2588,6 +3446,12 @@ def build_autopsy_report(
             "horizon_steps": int(config.horizon_steps),
             "budget_ms": float(config.budget_ms),
             "use_ema": bool(config.use_ema),
+            "rollout_engine": str(config.rollout_engine).strip().lower(),
+            "replay_slots": int(config.replay_slots),
+            "pool_slots": int(config.pool_slots),
+            "rayon_threads": int(config.rayon_threads),
+            "n_slots": int(config.n_slots),
+            "n_threads": int(config.n_threads),
         },
         "seed_isolation": {
             "namespace": "EXIT_TRAIN",
@@ -2911,27 +3775,38 @@ def run_postgame_review(
     lost_rows = [row for row in outcomes if not bool(row.get("won", False))]
     lost_rows.sort(key=lambda row: int(str(row.get("seed", "")).split("_")[-1]))
     reviews: list[InflectionReview] = []
-    for row in lost_rows:
-        if len(reviews) >= int(config.max_inflections):
-            break
-        seed = validate_exit_train_seed(str(row.get("seed", "")))
-        seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
-        per_seed_cap = min(
-            int(config.max_inflections_per_seed),
-            int(config.max_inflections) - len(reviews),
-        )
-        seed_reviews = _replay_lost_seed(
+    if str(config.rollout_engine).strip().lower() == "pool":
+        reviews = _replay_lost_seeds_pooled(
             model=model,
             cfg=config,
-            seed_index=seed_index,
-            expected_seed=seed,
+            lost_rows=lost_rows,
             obs_version=obs_version,
             physics_skip=physics_skip,
             physics_skip_dim=physics_skip_dim,
             device=device,
-            remaining_budget=per_seed_cap,
         )
-        reviews.extend(seed_reviews)
+    else:
+        for row in lost_rows:
+            if len(reviews) >= int(config.max_inflections):
+                break
+            seed = validate_exit_train_seed(str(row.get("seed", "")))
+            seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
+            per_seed_cap = min(
+                int(config.max_inflections_per_seed),
+                int(config.max_inflections) - len(reviews),
+            )
+            seed_reviews = _replay_lost_seed(
+                model=model,
+                cfg=config,
+                seed_index=seed_index,
+                expected_seed=seed,
+                obs_version=obs_version,
+                physics_skip=physics_skip,
+                physics_skip_dim=physics_skip_dim,
+                device=device,
+                remaining_budget=per_seed_cap,
+            )
+            reviews.extend(seed_reviews)
     dataset_paths = write_exit_dataset(reviews, out_dataset)
     report = build_autopsy_report(
         config=config,

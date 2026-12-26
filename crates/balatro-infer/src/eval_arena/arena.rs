@@ -26,6 +26,7 @@ pub struct NativeEvalArenaCore {
     pub(super) n_games: usize,
     pub(super) seed_offset: usize,
     pub(super) seed_prefix: String,
+    pub(super) hard_seeds: Vec<String>,
     pub(super) stake: u8,
     pub(super) back: CenterId,
     pub(super) max_steps: u64,
@@ -111,7 +112,48 @@ impl NativeEvalArenaCore {
         token_version: TokenVersion,
         back: Option<CenterId>,
     ) -> Result<Self, String> {
+        Self::new_with_order_back_and_seeds(
+            n_games,
+            seed_offset,
+            seed_prefix,
+            stake,
+            n_slots,
+            n_threads,
+            max_steps,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            back,
+            Vec::new(),
+        )
+    }
+
+    /// Same as `new_with_order_and_back`, but when `hard_seeds` is non-empty the arena runs
+    /// exactly those seed strings in order instead of the contiguous `seed_prefix + seed_offset`
+    /// range. This is used by post-game review chunk replay over arbitrary lost-seed subsets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_order_back_and_seeds(
+        n_games: usize,
+        seed_offset: usize,
+        seed_prefix: String,
+        stake: u8,
+        n_slots: usize,
+        n_threads: usize,
+        max_steps: u64,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+        hard_seeds: Vec<String>,
+    ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
+        let n_games = if hard_seeds.is_empty() {
+            n_games.max(1)
+        } else {
+            hard_seeds.len()
+        };
         if n_games > crate::MAX_ENV_COUNT || n_slots > crate::MAX_ENV_COUNT {
             return Err(format!(
                 "n_games and n_slots must be <= {}, got n_games={n_games} n_slots={n_slots}",
@@ -124,7 +166,9 @@ impl NativeEvalArenaCore {
                 crate::MAX_THREAD_COUNT
             ));
         }
-        let n_games = n_games.max(1);
+        if hard_seeds.iter().any(|seed| seed.is_empty()) {
+            return Err("hard_seeds must contain non-empty seed strings".to_string());
+        }
         let n_slots = n_slots.clamp(1, n_games);
         let n_threads = n_threads.max(1).min(n_slots);
         let num_macro_actions = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
@@ -144,6 +188,7 @@ impl NativeEvalArenaCore {
             n_games,
             seed_offset,
             seed_prefix,
+            hard_seeds,
             stake,
             back,
             max_steps,
@@ -162,6 +207,7 @@ impl NativeEvalArenaCore {
             n_games: arena.n_games,
             seed_offset: arena.seed_offset,
             seed_prefix: arena.seed_prefix.as_str(),
+            hard_seeds: &arena.hard_seeds,
             stake: arena.stake,
             back: arena.back,
             max_steps: arena.max_steps,
@@ -406,6 +452,66 @@ impl NativeEvalArenaCore {
             max_steps,
             budget_ms,
         )
+    }
+
+    /// Snapshot the current active row into an owned closed-loop pool task.
+    /// No arena state is mutated; the base clone is sanitized and public-seed hashed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_closed_loop_task(
+        &self,
+        row_index: usize,
+        mode: crate::closed_loop::ClosedLoopMode,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        max_candidates: usize,
+        worlds_per_candidate: usize,
+        max_play_actions: u32,
+        max_steps: u32,
+        budget_ms: f64,
+        seed_index: u16,
+        decision_index: u32,
+        inflection_idx: u16,
+    ) -> Result<crate::closed_loop_pool::ClosedLoopTaskSpec, String> {
+        let slot_idx = self
+            .active_slot_indices
+            .get(row_index)
+            .copied()
+            .ok_or_else(|| format!("closed-loop task row_index out of range: {row_index}"))?;
+        let slot = &self.slots[slot_idx];
+        let row = crate::closed_loop::ClosedLoopRow {
+            game: slot.game.as_ref(),
+            snap: slot.snap.as_ref(),
+            physics_cache: Some(&slot.physics_cache),
+        };
+        let base = crate::closed_loop::prepare_closed_loop_base(row)?;
+        if max_candidates == 0 || worlds_per_candidate == 0 {
+            return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
+        }
+        if action_types.len() < max_candidates
+            || entity_slots.len() < max_candidates
+            || card_masks.len() < max_candidates
+            || target_masks.len() < max_candidates
+        {
+            return Err("closed-loop task candidate buffers too small".to_string());
+        }
+        Ok(crate::closed_loop_pool::ClosedLoopTaskSpec {
+            seed_index,
+            decision_index,
+            inflection_idx,
+            mode,
+            action_types: action_types[..max_candidates].to_vec(),
+            entity_slots: entity_slots[..max_candidates].to_vec(),
+            card_masks: card_masks[..max_candidates].to_vec(),
+            target_masks: target_masks[..max_candidates].to_vec(),
+            max_candidates,
+            worlds_per_candidate,
+            max_play_actions,
+            max_steps,
+            budget_ms,
+            base,
+        })
     }
 
     pub fn num_macro_actions(&self) -> usize {
@@ -690,6 +796,7 @@ impl NativeEvalArenaCore {
             n_games: self.n_games,
             seed_offset: self.seed_offset,
             seed_prefix: self.seed_prefix.as_str(),
+            hard_seeds: &self.hard_seeds,
             stake: self.stake,
             back: self.back,
             max_steps: self.max_steps,
@@ -817,6 +924,7 @@ impl NativeEvalArenaCore {
             n_games: self.n_games,
             seed_offset: self.seed_offset,
             seed_prefix: self.seed_prefix.as_str(),
+            hard_seeds: &self.hard_seeds,
             stake: self.stake,
             back: self.back,
             max_steps: self.max_steps,

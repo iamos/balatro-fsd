@@ -62,6 +62,7 @@ pub(super) struct ArenaCfg<'a> {
     pub(super) n_games: usize,
     pub(super) seed_offset: usize,
     pub(super) seed_prefix: &'a str,
+    pub(super) hard_seeds: &'a [String],
     pub(super) stake: u8,
     pub(super) back: CenterId,
     pub(super) max_steps: u64,
@@ -138,7 +139,10 @@ impl EvalSlot {
                 self.game = None;
                 return Ok(false);
             }
-            let seed = format!("{}{}", cfg.seed_prefix, cfg.seed_offset + idx);
+            let seed = match cfg.hard_seeds.get(idx) {
+                Some(seed) => seed.clone(),
+                None => format!("{}{}", cfg.seed_prefix, cfg.seed_offset + idx),
+            };
             self.current_seed = seed.clone();
             #[cfg(test)]
             if self.panic_seed_indices.contains(&idx) {

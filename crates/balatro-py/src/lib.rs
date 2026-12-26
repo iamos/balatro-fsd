@@ -37,12 +37,14 @@ use serde_json::json;
 
 mod buf;
 mod closed_loop;
+mod closed_loop_pool;
 mod eval_arena;
 mod json_api;
 mod vec_env;
 
 pub(crate) use buf::*;
 pub(crate) use closed_loop::*;
+pub(crate) use closed_loop_pool::*;
 pub(crate) use eval_arena::*;
 pub(crate) use json_api::*;
 pub(crate) use vec_env::*;
@@ -52,6 +54,9 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeHybridVecEnv>()?;
     m.add_class::<NativeEvalArena>()?;
     m.add_class::<NativeClosedLoopRollout>()?;
+    m.add_class::<NativeClosedLoopTask>()?;
+    m.add_class::<NativeClosedLoopPool>()?;
+    m.add_class::<NativePoolStepReport>()?;
     m.add_function(wrap_pyfunction!(encode_hybrid_obs_and_mask_json, m)?)?;
     m.add_function(wrap_pyfunction!(encode_entity_tokens_json, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_boss_impact_json, m)?)?;

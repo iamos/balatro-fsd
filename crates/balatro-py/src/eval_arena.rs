@@ -6,6 +6,7 @@ use balatro_infer::{
     MAX_LOOKAHEAD_CANDIDATES, MAX_LOOKAHEAD_SHUFFLES, MAX_LOOKAHEAD_TOTAL_CANDS,
     MAX_LOOKAHEAD_TOTAL_ROWS, MAX_THREAD_COUNT,
 };
+use numpy::PyReadonlyArray1;
 
 fn checked_mul_usize(a: usize, b: usize, what: &str) -> PyResult<usize> {
     a.checked_mul(b)
@@ -33,7 +34,8 @@ impl NativeEvalArena {
         optimize_order = false,
         obs_version = "v7".to_string(),
         deck = "b_red".to_string(),
-        back = None
+        back = None,
+        hard_seeds = None
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -51,6 +53,7 @@ impl NativeEvalArena {
         obs_version: String,
         deck: String,
         back: Option<String>,
+        hard_seeds: Option<Vec<String>>,
     ) -> PyResult<Self> {
         if n_games > MAX_ENV_COUNT || n_slots > MAX_ENV_COUNT {
             return Err(value_error(format!(
@@ -68,7 +71,7 @@ impl NativeEvalArena {
             parse_deck_back(back.as_deref().unwrap_or(deck.as_str())).map_err(value_error)?;
         let inner = py
             .detach(|| {
-                NativeEvalArenaCore::new_with_order_and_back(
+                NativeEvalArenaCore::new_with_order_back_and_seeds(
                     n_games,
                     seed_offset,
                     seed_prefix,
@@ -81,6 +84,7 @@ impl NativeEvalArena {
                     optimize_order,
                     token_version,
                     Some(back_id),
+                    hard_seeds.unwrap_or_default(),
                 )
             })
             .map_err(value_error)?;
@@ -177,6 +181,56 @@ impl NativeEvalArena {
             })
             .map_err(value_error)?;
         Ok(NativeClosedLoopRollout { inner: rollout })
+    }
+
+    #[pyo3(signature = (
+        row_index, mode, action_types, entity_slots, card_masks, target_masks,
+        max_candidates, worlds_per_candidate, max_play_actions, max_steps, budget_ms,
+        seed_index, decision_index, inflection_idx
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_closed_loop_task(
+        &self,
+        row_index: usize,
+        mode: &str,
+        action_types: PyReadonlyArray1<'_, u8>,
+        entity_slots: PyReadonlyArray1<'_, u8>,
+        card_masks: PyReadonlyArray1<'_, u32>,
+        target_masks: PyReadonlyArray1<'_, u32>,
+        max_candidates: usize,
+        worlds_per_candidate: usize,
+        max_play_actions: u32,
+        max_steps: u32,
+        budget_ms: f64,
+        seed_index: u16,
+        decision_index: u32,
+        inflection_idx: u16,
+    ) -> PyResult<NativeClosedLoopTask> {
+        let mode = parse_closed_loop_mode(mode)?;
+        let at = action_types.as_slice().map_err(value_error)?;
+        let es = entity_slots.as_slice().map_err(value_error)?;
+        let cm = card_masks.as_slice().map_err(value_error)?;
+        let tm = target_masks.as_slice().map_err(value_error)?;
+        let spec = self
+            .inner
+            .create_closed_loop_task(
+                row_index,
+                mode,
+                at,
+                es,
+                cm,
+                tm,
+                max_candidates,
+                worlds_per_candidate,
+                max_play_actions,
+                max_steps,
+                budget_ms,
+                seed_index,
+                decision_index,
+                inflection_idx,
+            )
+            .map_err(value_error)?;
+        Ok(NativeClosedLoopTask { inner: Some(spec) })
     }
 
     pub(super) fn write_batch_into(
