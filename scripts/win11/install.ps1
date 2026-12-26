@@ -317,9 +317,10 @@ function Install-LovelyInjector {
         Write-DryRun "would fetch latest Windows release zip from https://github.com/ethangreen-dev/lovely-injector/releases and extract winmm.dll to $lovelyTarget"
         return
     }
-    $tmpDir = Join-Path $env:TEMP ("lovely-injector-" + [guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+    $stagingDir = $null
     try {
+        $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
         $headers = @{ "User-Agent" = "balatro-fsd-win11-installer" }
         $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ethangreen-dev/lovely-injector/releases/latest" -Headers $headers
         $asset = $null
@@ -333,17 +334,21 @@ function Install-LovelyInjector {
         if ($null -eq $asset) {
             throw "No Windows release zip asset found at https://github.com/ethangreen-dev/lovely-injector/releases"
         }
-        $zipPath = Join-Path $tmpDir ([string]$asset.name)
+        $zipPath = Join-Path $stagingDir ([string]$asset.name)
         Invoke-WebRequest -Uri ([string]$asset.browser_download_url) -OutFile $zipPath -Headers $headers
-        Expand-Archive -LiteralPath $zipPath -DestinationPath $tmpDir -Force
-        $dll = Get-ChildItem -LiteralPath $tmpDir -Recurse -Filter "winmm.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -eq $dll) {
-            throw "winmm.dll not found inside Lovely Injector release zip."
+        $extractDir = Join-Path $stagingDir "extract"
+        New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+        Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+        $dll = Get-ChildItem -LiteralPath $extractDir -Recurse -Filter "winmm.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (($null -eq $dll) -or ($dll.Length -le 0)) {
+            throw "winmm.dll not found or empty inside Lovely Injector release zip."
         }
         Copy-Item -LiteralPath $dll.FullName -Destination $lovelyTarget -Force
         Write-Step "Installed Lovely Injector: $lovelyTarget"
     } finally {
-        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -399,7 +404,26 @@ function Install-Steamodded {
         throw "git is required to install Steamodded (smods)."
     }
     New-Item -ItemType Directory -Path $modsDir -Force | Out-Null
-    Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/Steamodded/smods.git", $smodsDir) | Out-Null
+    $stagingDir = $null
+    try {
+        $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+        $stagedSmods = Join-Path $stagingDir "smods"
+        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/Steamodded/smods.git", $stagedSmods) | Out-Null
+        $stagedItems = @(Get-ChildItem -LiteralPath $stagedSmods -Force -ErrorAction SilentlyContinue)
+        if ($stagedItems.Count -eq 0) {
+            throw "Steamodded clone produced no files: $stagedSmods"
+        }
+        if (-not (Test-Path -LiteralPath $smodsDir)) {
+            New-Item -ItemType Directory -Path $smodsDir -Force | Out-Null
+        }
+        Copy-Item -Path (Join-Path $stagedSmods "*") -Destination $smodsDir -Recurse -Force
+        Write-Step "Installed Steamodded (smods): $smodsDir"
+    } finally {
+        if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Install-BalatroBot {
@@ -425,21 +449,29 @@ function Install-BalatroBot {
         throw "git is required to install BalatroBot."
     }
     New-Item -ItemType Directory -Path $modsDir -Force | Out-Null
-    if (-not (Test-Path -LiteralPath $balatrobotDir)) {
-        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/coder/balatrobot.git", $balatrobotDir) | Out-Null
-    } else {
-        $tmpDir = Join-Path $env:TEMP ("balatrobot-" + [guid]::NewGuid().ToString("N"))
-        try {
-            Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/coder/balatrobot.git", $tmpDir) | Out-Null
-            Copy-Item -Path (Join-Path $tmpDir "*") -Destination $balatrobotDir -Recurse -Force
-        } finally {
-            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+    $stagingDir = $null
+    try {
+        $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
+        New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+        $stagedBot = Join-Path $stagingDir "balatrobot"
+        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/coder/balatrobot.git", $stagedBot) | Out-Null
+        $stagedLua = Join-Path $stagedBot "balatrobot.lua"
+        if (-not (Test-Path -LiteralPath $stagedLua)) {
+            throw "BalatroBot checkout completed but balatrobot.lua is missing in staging: $stagedLua"
+        }
+        if (-not (Test-Path -LiteralPath $balatrobotDir)) {
+            New-Item -ItemType Directory -Path $balatrobotDir -Force | Out-Null
+        }
+        Copy-Item -Path (Join-Path $stagedBot "*") -Destination $balatrobotDir -Recurse -Force
+        if (-not (Test-Path -LiteralPath $balatrobotLua)) {
+            throw "BalatroBot copy completed but balatrobot.lua is missing: $balatrobotLua"
+        }
+        Write-Step "Installed BalatroBot: $balatrobotDir"
+    } finally {
+        if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-    if (-not (Test-Path -LiteralPath $balatrobotLua)) {
-        throw "BalatroBot checkout completed but balatrobot.lua is missing: $balatrobotLua"
-    }
-    Write-Step "Installed BalatroBot: $balatrobotDir"
 }
 
 function Install-ExternalMods {

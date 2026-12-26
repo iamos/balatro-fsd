@@ -412,6 +412,55 @@ class Win11BootstrapTest(unittest.TestCase):
             resolution.index("Find-NonWindowsAppsPython"),
         )
 
+    def test_install_ps1_temp_staging_atomic_and_finally_cleanup(self) -> None:
+        text = INSTALL_PS1_PATH.read_text(encoding="utf-8")
+        staging_literal = 'Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"'
+        self.assertGreaterEqual(text.count(staging_literal), 3)
+        self.assertNotIn('("lovely-injector-" + [guid]', text)
+        self.assertNotIn('("balatrobot-" + [guid]', text)
+
+        functions = (
+            ("Install-LovelyInjector", "Find-ExistingSteamodded"),
+            ("Install-Steamodded", "Install-BalatroBot"),
+            ("Install-BalatroBot", "Install-ExternalMods"),
+        )
+        bodies: dict[str, str] = {}
+        for func_name, next_func in functions:
+            start = text.index(f"function {func_name}")
+            end = text.index(f"\nfunction {next_func}", start)
+            body = text[start:end]
+            bodies[func_name] = body
+            self.assertIn(staging_literal, body, func_name)
+            self.assertIn("finally {", body, func_name)
+            self.assertIn("if ($stagingDir -and (Test-Path -LiteralPath $stagingDir))", body)
+            self.assertIn("Remove-Item -LiteralPath $stagingDir -Recurse -Force", body)
+
+        lovely_body = bodies["Install-LovelyInjector"]
+        self.assertIn('$extractDir = Join-Path $stagingDir "extract"', lovely_body)
+        self.assertIn(
+            "Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force",
+            lovely_body,
+        )
+        self.assertIn(
+            "Copy-Item -LiteralPath $dll.FullName -Destination $lovelyTarget -Force",
+            lovely_body,
+        )
+        self.assertLess(
+            lovely_body.index("$dll.Length -le 0"),
+            lovely_body.index("Copy-Item -LiteralPath $dll.FullName"),
+        )
+
+        steamodded_body = bodies["Install-Steamodded"]
+        self.assertLess(
+            steamodded_body.index("$stagedItems.Count -eq 0"),
+            steamodded_body.index("Copy-Item -Path"),
+        )
+        balatrobot_body = bodies["Install-BalatroBot"]
+        self.assertLess(
+            balatrobot_body.index("$stagedLua"),
+            balatrobot_body.index("Copy-Item -Path"),
+        )
+
     def test_zero_pii_guard_across_installer_helper_readme_and_doc(self) -> None:
         files = [INSTALL_PS1_PATH, BOOTSTRAP_PATH, README_PATH, ADAPTER_DOC_PATH]
         hardcoded_patterns = [
