@@ -1,0 +1,2849 @@
+"""Public-state-only post-game review (PIMC counterfactual replay) for v38.
+
+This module builds a statistically rigorous "go-style post-game review" on top of
+the existing public-state-only Rust closed-loop rollout batcher:
+
+* Samples **lost** episodes from the strict training-only `EXIT_TRAIN_0..1999`
+  namespace (never benchmark or sealed holdout seeds).
+* Extracts high-leverage inflection points from public-state snapshots:
+  sharp calibrated p_win drops, combat SellJoker (non-Verdant-Leaf), critical
+  combat (hands_left <= 2 or Boss Blind), and high-leverage shop states
+  (dollars >= 6 with a legal buyable joker / pack / voucher).
+* For each inflection, takes the top-M legal policy candidates (always forcing
+  at least one legal PlayHand candidate when the original action was SellJoker
+  or Discard), and evaluates every candidate over fresh randomized future RNG
+  seeds via the native public-state-only closed-loop simulator. The original
+  episode's future RNG seed is never reused: rollout seed identities are derived
+  from the public observation digest and candidate/rollout indices, and the
+  Rust simulator re-seeds the hidden deck and RNG from the public snapshot hash.
+  No privileged fields or strategy heuristics are used anywhere.
+* Scores terminal/leaf states with the calibrated undiscounted `p_win_prob`
+  head and accepts a counterfactual correction only when the gain passes both
+  the minimum effect-size gate and the combined-SE z-score gate.
+* Emits a structured Failure Autopsy report and a verified ExIt distillation
+  dataset (JSONL metadata + NPZ public observation/mask arrays) for v38 mixed
+  PPO + ExIt training.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+try:  # Keep pure seed-isolation / statistics helpers importable without torch.
+    import numpy as np
+except ImportError:  # pragma: no cover - lightweight Python env
+    np = None  # type: ignore[assignment]
+
+try:
+    import torch
+except ImportError:  # pragma: no cover - lightweight Python env
+    torch = None  # type: ignore[assignment]
+
+from balatro_fsd.training.token_encoder import (
+    ENTITY_SLOTS,
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_OFFSETS_V8,
+    GROUP_MAX_SLOTS,
+    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    PHYSICS_SUMMARY_DIM,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    normalize_obs_version,
+)
+from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
+
+# ---------------------------------------------------------------------------
+# Strict benchmark isolation: EXIT_TRAIN_0..1999 only.
+# ---------------------------------------------------------------------------
+EXIT_TRAIN_PREFIX = "EXIT_TRAIN_"
+EXIT_TRAIN_MIN_INDEX = 0
+EXIT_TRAIN_MAX_INDEX = 1999
+EXIT_TRAIN_NUM_SEEDS = EXIT_TRAIN_MAX_INDEX - EXIT_TRAIN_MIN_INDEX + 1
+
+FORBIDDEN_BENCHMARK_PREFIXES = ("GOLD_BENCH_", "WHITE_BENCH_")
+FORBIDDEN_SEALED_PREFIXES = ("GOLD_HOLDOUT1", "SEALED_HOLDOUT2")
+FORBIDDEN_OTHER_PREFIXES = (
+    "DIAG_PROBE_",
+    "STAKE_DIAG_",
+    "TOKEN_TRAIN_",
+    "FSD_BENCH_",
+    "BLIND_GEN",
+)
+FORBIDDEN_SEED_MARKERS = (
+    *FORBIDDEN_BENCHMARK_PREFIXES,
+    *FORBIDDEN_SEALED_PREFIXES,
+    *FORBIDDEN_OTHER_PREFIXES,
+)
+
+# ---------------------------------------------------------------------------
+# Public pointer action schema constants (mirrors token_model/policy_math).
+# ---------------------------------------------------------------------------
+NUM_POINTER_ACTION_TYPES = 17
+POINTER_ENTITY_SEQ_LEN = 49
+POINTER_NUM_CARD_ENTITIES = 9
+SUBSET_MAX = 256
+SUBSET_FEAT_DIM = 10
+NUM_MACRO_ACTIONS = 36
+
+PHASE_NAMES: tuple[str, ...] = (
+    "blind_select",
+    "selecting_hand",
+    "round_eval",
+    "shop",
+    "pack_opening",
+    "game_over",
+)
+POINTER_PLAY = 3
+POINTER_DISCARD = 4
+POINTER_BUY_SHOP = 5
+POINTER_BUY_AND_USE = 6
+POINTER_BUY_VOUCHER = 7
+POINTER_BUY_PACK = 8
+POINTER_SELL_JOKER = 13
+POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
+POINTER_STATIC_ACTION_TYPES: tuple[int, ...] = (0, 1, 2, 9, 10, 12, 16)
+POINTER_BUY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8)
+
+VERDANT_LEAF_BOSS_KEY = "bl_final_leaf"
+PWIN_DROP_THRESHOLD = -0.15
+SHOP_HIGH_LEVERAGE_DOLLARS = 6
+CRITICAL_COMBAT_HANDS_LEFT = 2
+
+CL_RUNNING = 0
+CL_CLEARED = 1
+CL_LOST = 2
+CL_ABORTED = 3
+CL_INVALID = 4
+
+CATEGORY_COMBAT_PANIC_SELL = "combat_panic_sell"
+CATEGORY_MISSED_LETHAL_DISCARD = "missed_lethal_discard"
+CATEGORY_SHOP_SKIP = "shop_skip"
+CATEGORY_BOSS_BLUNDER = "boss_blunder"
+CATEGORY_COMBAT_CRITICAL = "combat_critical"
+CATEGORY_OTHER = "other"
+REQUIRED_CATEGORIES: tuple[str, ...] = (
+    CATEGORY_COMBAT_PANIC_SELL,
+    CATEGORY_MISSED_LETHAL_DISCARD,
+    CATEGORY_SHOP_SKIP,
+    CATEGORY_BOSS_BLUNDER,
+)
+CATEGORIES: tuple[str, ...] = (
+    *REQUIRED_CATEGORIES,
+    CATEGORY_COMBAT_CRITICAL,
+    CATEGORY_OTHER,
+)
+
+SCHEMA_REPORT = "v38_postgame_review_report_v1"
+SCHEMA_EXIT_RECORD = "v38_exit_review_v1"
+SCHEMA_EXIT_DATASET = "v38_exit_review_dataset_v1"
+
+ZERO_SE_Z_SENTINEL = 1.0e6
+
+
+# ---------------------------------------------------------------------------
+# Seed isolation guards
+# ---------------------------------------------------------------------------
+def validate_exit_train_seed(seed: str) -> str:
+    """Validate a seed belongs strictly to the `EXIT_TRAIN_0..1999` namespace.
+
+    Benchmark seeds (`GOLD_BENCH_*`, `WHITE_BENCH_*`) and sealed holdout seeds
+    (`GOLD_HOLDOUT1*`, `SEALED_HOLDOUT2*`) are rejected with explicit ValueError.
+    """
+    s = str(seed) if seed is not None else ""
+    if not s:
+        raise ValueError("EXIT_TRAIN seed must be non-empty")
+    for marker in FORBIDDEN_SEALED_PREFIXES:
+        if marker in s:
+            raise ValueError(
+                f"Refusing sealed holdout seed {s!r}: marker {marker!r} is strictly reserved"
+            )
+    for marker in FORBIDDEN_BENCHMARK_PREFIXES:
+        if marker in s:
+            raise ValueError(
+                f"Refusing benchmark seed {s!r}: marker {marker!r} is not EXIT_TRAIN"
+            )
+    for marker in FORBIDDEN_SEED_MARKERS:
+        if marker in s:
+            raise ValueError(
+                f"Refusing non-EXIT_TRAIN seed {s!r}: forbidden marker {marker!r}"
+            )
+    if not s.startswith(EXIT_TRAIN_PREFIX):
+        raise ValueError(
+            f"Seed {s!r} must use the strict EXIT_TRAIN namespace "
+            f"({EXIT_TRAIN_PREFIX}0..{EXIT_TRAIN_MAX_INDEX})"
+        )
+    suffix = s[len(EXIT_TRAIN_PREFIX) :]
+    if not suffix or not suffix.isdigit():
+        raise ValueError(f"Seed {s!r} has a non-numeric EXIT_TRAIN index")
+    if len(suffix) > 1 and suffix.startswith("0"):
+        raise ValueError(f"Seed {s!r} must use canonical integer formatting")
+    idx = int(suffix)
+    if not (EXIT_TRAIN_MIN_INDEX <= idx <= EXIT_TRAIN_MAX_INDEX):
+        raise ValueError(
+            f"Seed {s!r} index {idx} is outside EXIT_TRAIN range "
+            f"{EXIT_TRAIN_MIN_INDEX}..{EXIT_TRAIN_MAX_INDEX}"
+        )
+    return s
+
+
+def validate_exit_train_seed_range(seeds_start: int, num_seeds: int) -> tuple[int, int]:
+    """Validate a contiguous EXIT_TRAIN seed range and return `(start, count)`."""
+    try:
+        start = int(seeds_start)
+        count = int(num_seeds)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("seeds_start and num_seeds must be integers") from exc
+    if start != seeds_start or count != num_seeds:
+        raise ValueError("seeds_start and num_seeds must be exact integers")
+    if start < EXIT_TRAIN_MIN_INDEX:
+        raise ValueError(
+            f"seeds_start={start} below EXIT_TRAIN minimum {EXIT_TRAIN_MIN_INDEX}"
+        )
+    if count <= 0:
+        raise ValueError(f"num_seeds must be > 0, got {count}")
+    end = start + count - 1
+    if end > EXIT_TRAIN_MAX_INDEX:
+        raise ValueError(
+            f"Requested EXIT_TRAIN range {start}..{end} exceeds max index "
+            f"{EXIT_TRAIN_MAX_INDEX}; benchmark/sealed seeds are never allowed"
+        )
+    return start, count
+
+
+def exit_train_seeds(seeds_start: int, num_seeds: int) -> list[str]:
+    """Return validated contiguous EXIT_TRAIN seed IDs."""
+    start, count = validate_exit_train_seed_range(seeds_start, num_seeds)
+    seeds = [f"{EXIT_TRAIN_PREFIX}{idx}" for idx in range(start, start + count)]
+    for seed in seeds:
+        validate_exit_train_seed(seed)
+    return seeds
+
+
+# ---------------------------------------------------------------------------
+# Observation version helpers & public observation container
+# ---------------------------------------------------------------------------
+def _group_flat_offsets(version: str) -> tuple[int, ...]:
+    normalized = normalize_obs_version(version)
+    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
+        return GROUP_FLAT_OFFSETS_V8
+    offsets = [0]
+    for name in TOKEN_GROUPS:
+        offsets.append(offsets[-1] + GROUP_MAX_SLOTS[name] * GROUP_DIMS[name])
+    return tuple(offsets)
+
+
+def _group_dims(version: str) -> dict[str, int]:
+    normalized = normalize_obs_version(version)
+    return GROUP_DIMS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_DIMS
+
+
+def _group_flat_dim(version: str) -> int:
+    normalized = normalize_obs_version(version)
+    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
+        return GROUP_FLAT_DIM_V8
+    return _group_flat_offsets(version)[-1]
+
+
+def _global_token_dim(version: str) -> int:
+    normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V9:
+        return GLOBAL_TOKEN_DIM_V9
+    if normalized == OBS_VERSION_V8:
+        return GLOBAL_TOKEN_DIM_V8
+    return GLOBAL_TOKEN_DIM
+
+
+@dataclass
+class PublicObs:
+    """All public model inputs + legal masks captured at one decision point."""
+
+    global_obs: Any
+    group_obs: Any
+    cat_ids: Any
+    pad_mask: Any
+    physics_summary: Any
+    action_type_mask: int
+    entity_mask: Any
+    card_active: Any
+    card_min: Any
+    card_max: Any
+    card_allowed: Any
+    card_forced: Any
+    play_masks: Any
+    play_feats: Any
+    play_counts: Any
+    disc_masks: Any
+    disc_feats: Any
+    disc_counts: Any
+    macro_action_mask: Any
+    obs_version: str = OBS_VERSION_V9
+
+
+def _as_array(value: Any, shape: tuple[int, ...], dtype: Any) -> Any:
+    if np is None:
+        raise RuntimeError("numpy is required for public observation arrays")
+    if value is None:
+        return np.zeros(shape, dtype=dtype)
+    arr = np.asarray(value, dtype=dtype)
+    if arr.shape != shape:
+        arr = arr.reshape(shape)
+    return arr.copy()
+
+
+def make_public_obs(
+    *,
+    global_obs: Any,
+    group_obs: Any = None,
+    cat_ids: Any = None,
+    pad_mask: Any = None,
+    physics_summary: Any = None,
+    action_type_mask: int = 0,
+    entity_mask: Any = None,
+    card_active: Any = None,
+    card_min: Any = None,
+    card_max: Any = None,
+    card_allowed: Any = None,
+    card_forced: Any = None,
+    play_masks: Any = None,
+    play_feats: Any = None,
+    play_counts: Any = 0,
+    disc_masks: Any = None,
+    disc_feats: Any = None,
+    disc_counts: Any = 0,
+    macro_action_mask: Any = None,
+    obs_version: str = OBS_VERSION_V9,
+) -> PublicObs:
+    """Create a validated public observation snapshot with zero-filled defaults."""
+    if np is None:
+        raise RuntimeError("numpy is required to build PublicObs")
+    version = normalize_obs_version(obs_version)
+    g_dim = _global_token_dim(version)
+    grp_dim = _group_flat_dim(version)
+    cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
+    n_card = POINTER_NUM_CARD_ENTITIES
+    n_at = NUM_POINTER_ACTION_TYPES
+
+    def _scalar_int(value: Any) -> int:
+        arr = np.asarray(value)
+        return int(arr.reshape(-1)[0]) if arr.size else 0
+
+    return PublicObs(
+        global_obs=_as_array(global_obs, (g_dim,), np.float32),
+        group_obs=_as_array(group_obs, (grp_dim,), np.float32),
+        cat_ids=_as_array(cat_ids, (cat_stride,), np.int64),
+        pad_mask=_as_array(pad_mask, (TOKEN_SEQ_LEN,), np.uint8),
+        physics_summary=_as_array(
+            physics_summary, (PHYSICS_SUMMARY_DIM,), np.float32
+        ),
+        action_type_mask=_scalar_int(action_type_mask),
+        entity_mask=_as_array(entity_mask, (n_at,), np.uint64),
+        card_active=_as_array(card_active, (n_card,), np.uint8),
+        card_min=_as_array(card_min, (n_card,), np.uint8),
+        card_max=_as_array(card_max, (n_card,), np.uint8),
+        card_allowed=_as_array(card_allowed, (n_card,), np.uint32),
+        card_forced=_as_array(card_forced, (n_card,), np.uint32),
+        play_masks=_as_array(play_masks, (SUBSET_MAX,), np.uint16),
+        play_feats=_as_array(play_feats, (SUBSET_MAX, SUBSET_FEAT_DIM), np.float32),
+        play_counts=np.int32(_scalar_int(play_counts)),
+        disc_masks=_as_array(disc_masks, (SUBSET_MAX,), np.uint16),
+        disc_feats=_as_array(disc_feats, (SUBSET_MAX, SUBSET_FEAT_DIM), np.float32),
+        disc_counts=np.int32(_scalar_int(disc_counts)),
+        macro_action_mask=_as_array(macro_action_mask, (NUM_MACRO_ACTIONS,), np.uint8),
+        obs_version=version,
+    )
+
+
+def public_obs_digest(public_obs: PublicObs) -> str:
+    """Stable SHA-256 digest of all public observation/mask arrays (no hidden state)."""
+    if np is None:
+        raise RuntimeError("numpy is required for public_obs_digest")
+    h = hashlib.sha256()
+    h.update(public_obs.obs_version.encode("utf-8"))
+    h.update(b"|")
+    h.update(str(int(public_obs.action_type_mask)).encode("ascii"))
+    for name in (
+        "global_obs",
+        "group_obs",
+        "cat_ids",
+        "pad_mask",
+        "physics_summary",
+        "entity_mask",
+        "card_active",
+        "card_min",
+        "card_max",
+        "card_allowed",
+        "card_forced",
+        "play_masks",
+        "play_feats",
+        "play_counts",
+        "disc_masks",
+        "disc_feats",
+        "disc_counts",
+        "macro_action_mask",
+    ):
+        arr = np.ascontiguousarray(getattr(public_obs, name))
+        h.update(name.encode("ascii"))
+        h.update(str(arr.dtype.str).encode("ascii"))
+        h.update(str(tuple(int(x) for x in arr.shape)).encode("ascii"))
+        h.update(arr.tobytes())
+    return h.hexdigest()
+
+
+def decode_global_features(global_obs: Any) -> dict[str, Any]:
+    """Decode the public `obs_v4` global feature prefix (177 dims)."""
+    if np is None:
+        raise RuntimeError("numpy is required for global decoding")
+    g = np.asarray(global_obs, dtype=np.float64)
+    phase_idx = int(np.argmax(g[:6]))
+    ante = int(round(float(g[6]) * 8.0))
+    round_num = int(round(float(g[7]) * 24.0))
+    stake = int(round(float(g[8]) * 8.0))
+    dollars = int(round(float(g[9]) * 25.0))
+    hands_left = int(round(float(g[10]) * 6.0))
+    discards_left = int(round(float(g[11]) * 6.0))
+    is_boss = bool(float(g[78]) > 0.5) if g.size > 78 else False
+    active_boss_key: str | None = None
+    if g.size >= 78:
+        active_idx = np.flatnonzero(g[50:78] > 0.9)
+        if active_idx.size:
+            idx = int(active_idx[0])
+            if 0 <= idx < len(BOSS_BLIND_KEYS):
+                active_boss_key = BOSS_BLIND_KEYS[idx]
+    return {
+        "phase_idx": phase_idx,
+        "phase": PHASE_NAMES[phase_idx] if 0 <= phase_idx < len(PHASE_NAMES) else "unknown",
+        "ante": ante,
+        "round": round_num,
+        "stake": stake,
+        "dollars": dollars,
+        "hands_left": hands_left,
+        "discards_left": discards_left,
+        "is_boss": is_boss,
+        "active_boss_key": active_boss_key,
+    }
+
+
+def _group_slots(
+    group_obs: Any, name: str, obs_version: str
+) -> Any:
+    if np is None:
+        raise RuntimeError("numpy is required for token group decoding")
+    row = np.asarray(group_obs, dtype=np.float32)
+    offsets = _group_flat_offsets(obs_version)
+    dims = _group_dims(obs_version)
+    idx = TOKEN_GROUPS.index(name)
+    start = offsets[idx]
+    slots = int(GROUP_MAX_SLOTS[name])
+    dim = int(dims[name])
+    return row[start : start + slots * dim].reshape(slots, dim)
+
+
+def decode_shop_items(public_obs: PublicObs) -> list[dict[str, Any]]:
+    """Decode public shop token group rows into lightweight item metadata."""
+    if np is None:
+        raise RuntimeError("numpy is required for shop decoding")
+    version = normalize_obs_version(public_obs.obs_version)
+    feats = _group_slots(public_obs.group_obs, "shop", version)
+    cats = np.asarray(public_obs.cat_ids, dtype=np.int64).reshape(
+        ENTITY_SLOTS, NUM_CAT_FIELDS
+    )
+    pad = np.asarray(public_obs.pad_mask)
+    # Entity slots before shop: hand(16) + jokers(10) + consumables(4) = 30.
+    entity_start = sum(
+        int(GROUP_MAX_SLOTS[n]) for n in ("hand", "jokers", "consumables")
+    )
+    token_start = 1 + entity_start
+    items: list[dict[str, Any]] = []
+    for slot in range(feats.shape[0]):
+        if token_start + slot < pad.size and bool(pad[token_start + slot]):
+            continue
+        row = feats[slot]
+        ent = entity_start + slot
+        subtype = int(cats[ent, 1]) if ent < cats.shape[0] else 0
+        is_voucher = subtype == 5 or float(row[6]) > 0.5
+        is_booster = subtype == 6 or float(row[7]) > 0.5
+        kind = "voucher" if is_voucher else ("booster" if is_booster else "shop_item")
+        items.append(
+            {
+                "slot": slot,
+                "item_id": int(cats[ent, 0]) if ent < cats.shape[0] else 0,
+                "subtype": subtype,
+                "kind": kind,
+                "is_joker": bool(subtype == 1),
+                "cost": int(round(float(row[0]) * 15.0)),
+            }
+        )
+    return items
+
+
+def _has_legal_entity_buy(public_obs: PublicObs) -> bool:
+    em = np.asarray(public_obs.entity_mask, dtype=np.uint64)
+    for action_type in POINTER_BUY_ACTION_TYPES:
+        if int(public_obs.action_type_mask) & (1 << action_type):
+            if action_type < em.size and int(em[action_type]) != 0:
+                return True
+    return False
+
+
+def has_buyable_joker_pack_voucher(public_obs: PublicObs, dollars: int) -> bool:
+    """True if a legal joker/pack/voucher offer is affordable in the public shop."""
+    if np is None:
+        return False
+    if int(dollars) < SHOP_HIGH_LEVERAGE_DOLLARS:
+        return False
+    if not _has_legal_entity_buy(public_obs):
+        return False
+    for item in decode_shop_items(public_obs):
+        if int(item["cost"]) > int(dollars):
+            continue
+        if item["kind"] in ("voucher", "booster"):
+            return True
+        if item["kind"] == "shop_item" and bool(item["is_joker"]):
+            return True
+    return False
+
+
+def has_lethal_play_candidate(public_obs: PublicObs) -> bool:
+    """True if any legal PlayHand subset is flagged as clearing the blind."""
+    if np is None:
+        return False
+    count = int(np.asarray(public_obs.play_counts).reshape(-1)[0])
+    if count <= 0:
+        return False
+    count = min(count, SUBSET_MAX)
+    feats = np.asarray(public_obs.play_feats, dtype=np.float32)
+    masks = np.asarray(public_obs.play_masks)
+    if feats.shape[0] < count or masks.shape[0] < count:
+        return False
+    clear_flags = feats[:count, 2] >= 0.5
+    legal_masks = masks[:count] != 0
+    return bool(np.any(clear_flags & legal_masks))
+
+
+# ---------------------------------------------------------------------------
+# Pointer action & decision view
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PointerAction:
+    action_type: int
+    entity_slot: int = 0
+    card_mask: int = 0
+    target_mask: int = 0
+
+    def as_tuple(self) -> tuple[int, int, int, int]:
+        return (
+            int(self.action_type),
+            int(self.entity_slot),
+            int(self.card_mask),
+            int(self.target_mask),
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "action_type": int(self.action_type),
+            "entity_slot": int(self.entity_slot),
+            "card_mask": int(self.card_mask),
+            "target_mask": int(self.target_mask),
+        }
+
+
+@dataclass
+class DecisionView:
+    """Public-state-only snapshot + policy/action context at one decision."""
+
+    seed_id: str
+    stake: int
+    decision_index: int
+    phase_idx: int
+    phase: str
+    orig_action: PointerAction
+    p_win_prob: float
+    prev_p_win_prob: float | None
+    public_obs: PublicObs
+
+
+@dataclass
+class InflectionClassification:
+    triggers: tuple[str, ...]
+    category: str
+    delta_step_pwin: float | None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def classify_inflection(view: DecisionView) -> InflectionClassification | None:
+    """Return inflection classification if this decision is high-leverage."""
+    if np is None:
+        raise RuntimeError("numpy is required for inflection detection")
+    obs = view.public_obs
+    meta = decode_global_features(obs.global_obs)
+    phase_idx = int(view.phase_idx)
+    phase = view.phase or str(meta.get("phase", "unknown"))
+    delta_step: float | None = None
+    if view.prev_p_win_prob is not None:
+        delta_step = float(view.p_win_prob) - float(view.prev_p_win_prob)
+    triggers: list[str] = []
+    if delta_step is not None and delta_step <= PWIN_DROP_THRESHOLD:
+        triggers.append("pwin_drop")
+    is_boss = bool(meta["is_boss"])
+    hands_left = int(meta["hands_left"])
+    dollars = int(meta["dollars"])
+    active_boss_key = meta.get("active_boss_key")
+    orig_type = int(view.orig_action.action_type)
+    if phase_idx == 1:  # selecting_hand
+        if hands_left <= CRITICAL_COMBAT_HANDS_LEFT or is_boss:
+            triggers.append("critical_combat")
+        if orig_type == POINTER_SELL_JOKER and active_boss_key != VERDANT_LEAF_BOSS_KEY:
+            triggers.append("combat_sell_joker")
+    buyable_shop = False
+    if phase_idx == 3:  # shop
+        buyable_shop = has_buyable_joker_pack_voucher(obs, dollars)
+        if buyable_shop:
+            triggers.append("shop_high_leverage")
+    if not triggers:
+        return None
+    lethal_play = has_lethal_play_candidate(obs)
+    if "combat_sell_joker" in triggers:
+        category = CATEGORY_COMBAT_PANIC_SELL
+    elif phase_idx == 1:
+        if orig_type == POINTER_DISCARD and lethal_play:
+            category = CATEGORY_MISSED_LETHAL_DISCARD
+        elif is_boss:
+            category = CATEGORY_BOSS_BLUNDER
+        else:
+            category = CATEGORY_COMBAT_CRITICAL
+    elif phase_idx == 3:
+        category = CATEGORY_SHOP_SKIP
+    else:
+        category = CATEGORY_OTHER
+    meta = dict(meta)
+    meta.update(
+        {
+            "lethal_play_available": bool(lethal_play),
+            "buyable_shop_offer": bool(buyable_shop),
+            "delta_step_pwin": delta_step,
+            "p_win_prob": float(view.p_win_prob),
+            "prev_p_win_prob": (
+                None if view.prev_p_win_prob is None else float(view.prev_p_win_prob)
+            ),
+            "phase": phase,
+            "orig_action_type": orig_type,
+        }
+    )
+    return InflectionClassification(
+        triggers=tuple(triggers),
+        category=category,
+        delta_step_pwin=delta_step,
+        meta=meta,
+    )
+
+
+def detect_inflection(view: DecisionView) -> InflectionClassification | None:
+    """Alias of `classify_inflection` used by the review runner."""
+    return classify_inflection(view)
+
+
+# ---------------------------------------------------------------------------
+# Top-M legal policy candidate selection
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class CandidateSpec:
+    action: PointerAction
+    policy_logp: float | None = None
+    is_original: bool = False
+
+
+def _masked_log_softmax_1d(logits: Any, mask: Any) -> Any:
+    x = np.asarray(logits, dtype=np.float64)
+    m = np.asarray(mask, dtype=bool)
+    if x.shape != m.shape:
+        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
+    out = np.full(x.shape, -math.inf, dtype=np.float64)
+    if not np.any(m):
+        return out
+    valid = x[m]
+    vmax = float(np.max(valid))
+    if not math.isfinite(vmax):
+        out[m] = -math.inf
+        return out
+    exps = np.exp(valid - vmax)
+    lse = vmax + math.log(float(np.sum(exps)))
+    out[m] = valid - lse
+    return out
+
+
+def _masked_log_softmax_rows(logits: Any, mask: Any) -> Any:
+    x = np.asarray(logits, dtype=np.float64)
+    m = np.asarray(mask, dtype=bool)
+    if x.shape != m.shape:
+        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
+    out = np.full(x.shape, -math.inf, dtype=np.float64)
+    for row in range(x.shape[0]):
+        out[row] = _masked_log_softmax_1d(x[row], m[row])
+    return out
+
+
+def _decode_action_type_mask(action_type_mask: int) -> Any:
+    bits = int(action_type_mask)
+    return np.asarray(
+        [bool(bits & (1 << t)) for t in range(NUM_POINTER_ACTION_TYPES)],
+        dtype=bool,
+    )
+
+
+def _decode_entity_masks(entity_mask: Any) -> Any:
+    em = np.asarray(entity_mask, dtype=np.uint64).reshape(NUM_POINTER_ACTION_TYPES)
+    out = np.zeros((NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN), dtype=bool)
+    for t in range(NUM_POINTER_ACTION_TYPES):
+        word = int(em[t])
+        if word == 0:
+            continue
+        for s in range(POINTER_ENTITY_SEQ_LEN):
+            if (word >> s) & 1:
+                out[t, s] = True
+    return out
+
+
+def _action_policy_logp(
+    action: PointerAction,
+    *,
+    lp_type: Any,
+    lp_ent: Any,
+    play_lp: Any,
+    play_masks: Any,
+    disc_lp: Any,
+    disc_masks: Any,
+) -> float | None:
+    t = int(action.action_type)
+    if t < 0 or t >= NUM_POINTER_ACTION_TYPES:
+        return None
+    base = float(lp_type[t])
+    if not math.isfinite(base):
+        return None
+    if t == POINTER_PLAY:
+        if action.card_mask == 0 or play_lp.size == 0:
+            return None
+        matches = np.flatnonzero(
+            np.asarray(play_masks)[: play_lp.size] == int(action.card_mask)
+        )
+        if matches.size == 0:
+            return None
+        sub = float(play_lp[int(matches[0])])
+        return base + sub if math.isfinite(sub) else None
+    if t == POINTER_DISCARD:
+        if action.card_mask == 0 or disc_lp.size == 0:
+            return None
+        matches = np.flatnonzero(
+            np.asarray(disc_masks)[: disc_lp.size] == int(action.card_mask)
+        )
+        if matches.size == 0:
+            return None
+        sub = float(disc_lp[int(matches[0])])
+        return base + sub if math.isfinite(sub) else None
+    if t in POINTER_ENTITY_ACTION_TYPES:
+        slot = int(action.entity_slot)
+        if slot < 0 or slot >= lp_ent.shape[1]:
+            return None
+        ent = float(lp_ent[t, slot])
+        return base + ent if math.isfinite(ent) else None
+    return base
+
+
+def build_policy_candidates(
+    *,
+    orig_action: PointerAction,
+    lp_type: Any,
+    lp_ent: Any,
+    play_logits: Any,
+    play_masks: Any,
+    play_count: int,
+    disc_logits: Any,
+    disc_masks: Any,
+    disc_count: int,
+    action_type_mask: int,
+    entity_mask: Any,
+    candidates_m: int = 4,
+) -> list[CandidateSpec]:
+    """Select top-M legal policy candidates, forcing PlayHand for Sell/Discard."""
+    if np is None:
+        raise RuntimeError("numpy is required for candidate selection")
+    m = int(candidates_m)
+    if m < 1:
+        raise ValueError(f"candidates_m must be >= 1, got {m}")
+    lp_type = np.asarray(lp_type, dtype=np.float64).reshape(-1)
+    lp_ent = np.asarray(lp_ent, dtype=np.float64).reshape(
+        NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN
+    )
+    at_legal = _decode_action_type_mask(action_type_mask)
+    ent_legal = _decode_entity_masks(entity_mask)
+    p_count = max(0, min(int(play_count), SUBSET_MAX))
+    d_count = max(0, min(int(disc_count), SUBSET_MAX))
+    play_masks_arr = np.asarray(play_masks, dtype=np.int64).reshape(-1)
+    disc_masks_arr = np.asarray(disc_masks, dtype=np.int64).reshape(-1)
+    play_lp = (
+        _masked_log_softmax_1d(play_logits[:p_count], play_masks_arr[:p_count] != 0)
+        if p_count > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    disc_lp = (
+        _masked_log_softmax_1d(disc_logits[:d_count], disc_masks_arr[:d_count] != 0)
+        if d_count > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    orig_lp = _action_policy_logp(
+        orig_action,
+        lp_type=lp_type,
+        lp_ent=lp_ent,
+        play_lp=play_lp,
+        play_masks=play_masks_arr,
+        disc_lp=disc_lp,
+        disc_masks=disc_masks_arr,
+    )
+    orig = CandidateSpec(
+        action=PointerAction(*orig_action.as_tuple()),
+        policy_logp=orig_lp,
+        is_original=True,
+    )
+    ranked: list[tuple[float, PointerAction]] = []
+    seen: set[tuple[int, int, int, int]] = {orig.action.as_tuple()}
+
+    def _add(action: PointerAction, score: float) -> None:
+        key = action.as_tuple()
+        if key in seen or key[0] < 0 or key[0] >= NUM_POINTER_ACTION_TYPES:
+            return
+        if not bool(at_legal[key[0]]):
+            return
+        if not math.isfinite(score):
+            return
+        seen.add(key)
+        ranked.append((float(score), action))
+
+    for t in POINTER_STATIC_ACTION_TYPES:
+        if bool(at_legal[t]):
+            _add(PointerAction(t, 0, 0, 0), float(lp_type[t]))
+    if bool(at_legal[POINTER_PLAY]) and p_count > 0:
+        base = float(lp_type[POINTER_PLAY])
+        for slot in range(p_count):
+            cm = int(play_masks_arr[slot])
+            if cm == 0:
+                continue
+            score = base + float(play_lp[slot])
+            _add(PointerAction(POINTER_PLAY, 0, cm, 0), score)
+    if bool(at_legal[POINTER_DISCARD]) and d_count > 0:
+        base = float(lp_type[POINTER_DISCARD])
+        for slot in range(d_count):
+            cm = int(disc_masks_arr[slot])
+            if cm == 0:
+                continue
+            score = base + float(disc_lp[slot])
+            _add(PointerAction(POINTER_DISCARD, 0, cm, 0), score)
+    for t in POINTER_ENTITY_ACTION_TYPES:
+        if not bool(at_legal[t]):
+            continue
+        base = float(lp_type[t])
+        for slot in range(POINTER_ENTITY_SEQ_LEN):
+            if not bool(ent_legal[t, slot]):
+                continue
+            score = base + float(lp_ent[t, slot])
+            _add(PointerAction(t, slot, 0, 0), score)
+    ranked.sort(key=lambda item: (-item[0], item[1].as_tuple()))
+    chosen: list[CandidateSpec] = [orig]
+    for score, action in ranked:
+        if len(chosen) >= m:
+            break
+        chosen.append(CandidateSpec(action=action, policy_logp=score, is_original=False))
+    if orig.action.action_type in (POINTER_SELL_JOKER, POINTER_DISCARD):
+        if not any(c.action.action_type == POINTER_PLAY for c in chosen):
+            best_play: CandidateSpec | None = next(
+                (
+                    CandidateSpec(action=action, policy_logp=score, is_original=False)
+                    for score, action in ranked
+                    if action.action_type == POINTER_PLAY
+                ),
+                None,
+            )
+            if best_play is not None:
+                if len(chosen) < m:
+                    chosen.append(best_play)
+                elif len(chosen) >= 2:
+                    chosen[-1] = best_play
+    return chosen[:m]
+
+
+# ---------------------------------------------------------------------------
+# Fresh RNG seed schedule (public-observation-derived, never episode RNG)
+# ---------------------------------------------------------------------------
+def fresh_rollout_seed_ids(
+    public_digest: str, candidate_index: int, rollouts_k: int
+) -> list[str]:
+    """Deterministic fresh RNG seed IDs derived from public digest + indices."""
+    if rollouts_k <= 0:
+        raise ValueError(f"rollouts_k must be > 0, got {rollouts_k}")
+    if candidate_index < 0:
+        raise ValueError(f"candidate_index must be >= 0, got {candidate_index}")
+    digest = str(public_digest)
+    if not digest:
+        raise ValueError("public_digest must be non-empty")
+    seeds: list[str] = []
+    for r in range(int(rollouts_k)):
+        token = hashlib.sha256(
+            f"{digest}:candidate={int(candidate_index)}:rollout={r}".encode()
+        ).hexdigest()[:16]
+        seeds.append(
+            f"FRESH_RNG_{digest[:16]}_c{int(candidate_index)}_r{r}_{token}"
+        )
+    return seeds
+
+
+def build_rollout_seed_schedule(
+    public_digest: str, num_candidates: int, rollouts_k: int
+) -> list[list[str]]:
+    """Per-candidate K fresh seed IDs; all IDs globally unique."""
+    if num_candidates <= 0:
+        raise ValueError(f"num_candidates must be > 0, got {num_candidates}")
+    schedule = [
+        fresh_rollout_seed_ids(public_digest, c, rollouts_k)
+        for c in range(int(num_candidates))
+    ]
+    flat = [seed for group in schedule for seed in group]
+    if len(set(flat)) != len(flat):
+        raise ValueError("fresh rollout seed schedule contains duplicates")
+    return schedule
+
+
+def validate_fresh_rollout_seeds(
+    episode_seed_id: str,
+    seed_ids: Sequence[str],
+    *,
+    forbidden_seeds: Sequence[str] = (),
+) -> None:
+    """Guard: K rollout seeds must be unique and never reuse an episode RNG seed."""
+    seeds = [str(s) for s in seed_ids]
+    if not seeds:
+        raise ValueError("rollout seed list must be non-empty")
+    if len(set(seeds)) != len(seeds):
+        raise ValueError("fresh rollout seeds must be unique across K rollouts")
+    forbidden = {str(episode_seed_id), *(str(x) for x in forbidden_seeds if str(x))}
+    for seed in seeds:
+        if seed in forbidden:
+            raise ValueError(
+                f"fresh rollout seed {seed!r} reuses original episode seed identity"
+            )
+        if any(marker in seed for marker in FORBIDDEN_SEED_MARKERS):
+            raise ValueError(
+                f"fresh rollout seed {seed!r} contains forbidden benchmark/holdout marker"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Significance filter & PIMC simulator orchestration
+# ---------------------------------------------------------------------------
+@dataclass
+class SignificanceResult:
+    orig_mean_pwin: float
+    orig_se_pwin: float
+    best_mean_pwin: float
+    best_se_pwin: float
+    delta_pwin: float
+    combined_se: float
+    z_score: float
+    accepted: bool
+    reason: str
+
+
+def _sample_mean_se(scores: Any) -> tuple[float, float]:
+    if np is None:
+        raise RuntimeError("numpy is required for significance stats")
+    arr = np.asarray(scores, dtype=np.float64).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    n = int(arr.size)
+    if n == 0:
+        return float("nan"), float("nan")
+    mean = float(np.mean(arr))
+    if n < 2:
+        return mean, 0.0
+    se = float(np.std(arr, ddof=1) / math.sqrt(float(n)))
+    return mean, se
+
+
+def evaluate_significance(
+    orig_scores: Sequence[float],
+    best_scores: Sequence[float],
+    *,
+    min_delta_pwin: float = 0.05,
+    z_thresh: float = 1.645,
+) -> SignificanceResult:
+    """Variance-aware acceptance gate for a counterfactual correction."""
+    o = np.asarray(orig_scores, dtype=np.float64).reshape(-1)
+    b = np.asarray(best_scores, dtype=np.float64).reshape(-1)
+    o = o[np.isfinite(o)]
+    b = b[np.isfinite(b)]
+    if o.size == 0 or b.size == 0:
+        return SignificanceResult(
+            orig_mean_pwin=float("nan"),
+            orig_se_pwin=float("nan"),
+            best_mean_pwin=float("nan"),
+            best_se_pwin=float("nan"),
+            delta_pwin=float("nan"),
+            combined_se=float("nan"),
+            z_score=0.0,
+            accepted=False,
+            reason="no_valid_rollouts",
+        )
+    orig_mean, orig_se = _sample_mean_se(o)
+    best_mean, best_se = _sample_mean_se(b)
+    delta = best_mean - orig_mean
+    if o.size < 2 or b.size < 2:
+        return SignificanceResult(
+            orig_mean_pwin=orig_mean,
+            orig_se_pwin=orig_se,
+            best_mean_pwin=best_mean,
+            best_se_pwin=best_se,
+            delta_pwin=delta,
+            combined_se=float("nan"),
+            z_score=0.0,
+            accepted=False,
+            reason="insufficient_rollouts",
+        )
+    combined_se = math.sqrt(orig_se * orig_se + best_se * best_se)
+    if combined_se <= 1e-12:
+        if delta > 0:
+            z_score = ZERO_SE_Z_SENTINEL
+        elif delta < 0:
+            z_score = -ZERO_SE_Z_SENTINEL
+        else:
+            z_score = 0.0
+    else:
+        z_score = delta / combined_se
+    if delta <= 0.0:
+        accepted = False
+        reason = "non_positive_delta"
+    elif delta < float(min_delta_pwin):
+        accepted = False
+        reason = "below_min_delta"
+    elif z_score < float(z_thresh):
+        accepted = False
+        reason = "below_z_threshold"
+    else:
+        accepted = True
+        reason = "accepted"
+    return SignificanceResult(
+        orig_mean_pwin=orig_mean,
+        orig_se_pwin=orig_se,
+        best_mean_pwin=best_mean,
+        best_se_pwin=best_se,
+        delta_pwin=delta,
+        combined_se=combined_se,
+        z_score=float(z_score),
+        accepted=accepted,
+        reason=reason,
+    )
+
+
+@dataclass
+class CandidateRolloutResult:
+    action: PointerAction
+    scores: Any
+    statuses: Any | None = None
+    rollout_seed_ids: tuple[str, ...] = ()
+
+
+@dataclass
+class CandidateStat:
+    action: PointerAction
+    mean_pwin: float
+    se_pwin: float
+    n_rollouts: int
+    n_cleared: int
+    n_lost: int
+    n_aborted: int
+    n_invalid: int
+    rollout_seed_ids: tuple[str, ...]
+    policy_logp: float | None = None
+    is_original: bool = False
+    valid: bool = True
+    scores: tuple[float, ...] = ()
+
+
+@dataclass
+class InflectionReview:
+    seed_id: str
+    stake: int
+    decision_index: int
+    phase: str
+    category: str
+    triggers: tuple[str, ...]
+    orig_action: PointerAction
+    best_action: PointerAction
+    candidates: tuple[CandidateStat, ...]
+    best_index: int
+    delta_pwin: float
+    orig_mean_pwin: float
+    orig_se_pwin: float
+    best_mean_pwin: float
+    best_se_pwin: float
+    combined_se: float
+    z_score: float
+    accepted: bool
+    reject_reason: str
+    meta: dict[str, Any] = field(default_factory=dict)
+    public_obs: PublicObs | None = None
+
+
+class CounterfactualBackend(Protocol):
+    def simulate(
+        self,
+        view: DecisionView,
+        candidates: Sequence[CandidateSpec],
+        rollout_seed_ids: Sequence[Sequence[str]],
+        *,
+        horizon_play_actions: int,
+        horizon_steps: int,
+        budget_ms: float,
+    ) -> list[CandidateRolloutResult]:  # pragma: no cover - protocol
+        ...
+
+
+@dataclass
+class ReviewConfig:
+    seeds_start: int = 0
+    num_seeds: int = 10
+    stake: int = 8
+    max_inflections: int = 32
+    candidates_m: int = 4
+    rollouts_k: int = 16
+    min_delta_pwin: float = 0.05
+    z_thresh: float = 1.645
+    device: str = "cpu"
+    max_steps: int = 2000
+    horizon_play_actions: int = 8
+    horizon_steps: int = 96
+    budget_ms: float = 60000.0
+    use_ema: bool = False
+    n_slots: int = 4
+    n_threads: int = 4
+    torch_threads: int = 2
+    deck: str = "b_red"
+
+    def validate(self) -> None:
+        validate_exit_train_seed_range(self.seeds_start, self.num_seeds)
+        if not (1 <= int(self.stake) <= 8):
+            raise ValueError(f"stake must be in 1..8, got {self.stake}")
+        if int(self.max_inflections) < 1:
+            raise ValueError(f"max_inflections must be >= 1, got {self.max_inflections}")
+        if int(self.candidates_m) < 2:
+            raise ValueError(f"candidates_m must be >= 2, got {self.candidates_m}")
+        if int(self.rollouts_k) < 2:
+            raise ValueError(f"rollouts_k must be >= 2, got {self.rollouts_k}")
+        if not math.isfinite(float(self.min_delta_pwin)) or self.min_delta_pwin < 0.0:
+            raise ValueError("min_delta_pwin must be finite and >= 0")
+        if not math.isfinite(float(self.z_thresh)) or self.z_thresh < 0.0:
+            raise ValueError("z_thresh must be finite and >= 0")
+        if str(self.device).strip().lower() != "cpu":
+            raise ValueError(
+                "CPU-only review pipeline: device must be 'cpu' "
+                f"(got {self.device!r}); MPS/CUDA workloads are forbidden during training"
+            )
+        if int(self.max_steps) < 1:
+            raise ValueError("max_steps must be >= 1")
+        if int(self.horizon_play_actions) < 1 or int(self.horizon_steps) < 1:
+            raise ValueError("rollout horizon bounds must be >= 1")
+        if not math.isfinite(float(self.budget_ms)) or float(self.budget_ms) <= 0.0:
+            raise ValueError("budget_ms must be finite and > 0")
+        if int(self.n_slots) < 1 or int(self.n_threads) < 1:
+            raise ValueError("n_slots and n_threads must be >= 1")
+
+
+class CounterfactualSimulator:
+    """Runs candidate rollouts under fresh public-derived seeds and filters by z."""
+
+    def __init__(self, backend: CounterfactualBackend, config: ReviewConfig) -> None:
+        config.validate()
+        self.backend = backend
+        self.config = config
+
+    def evaluate(
+        self,
+        view: DecisionView,
+        candidates: Sequence[CandidateSpec],
+        *,
+        classification: InflectionClassification | None = None,
+    ) -> InflectionReview:
+        if not candidates:
+            raise ValueError("candidates must be non-empty")
+        cls = classification if classification is not None else classify_inflection(view)
+        if cls is None:
+            raise ValueError("decision view is not an inflection point")
+        digest = public_obs_digest(view.public_obs)
+        schedule = build_rollout_seed_schedule(
+            digest, len(candidates), int(self.config.rollouts_k)
+        )
+        flat_seeds = [seed for grp in schedule for seed in grp]
+        validate_fresh_rollout_seeds(
+            view.seed_id, flat_seeds, forbidden_seeds=(digest,)
+        )
+        results = self.backend.simulate(
+            view,
+            candidates,
+            schedule,
+            horizon_play_actions=int(self.config.horizon_play_actions),
+            horizon_steps=int(self.config.horizon_steps),
+            budget_ms=float(self.config.budget_ms),
+        )
+        if len(results) != len(candidates):
+            raise RuntimeError(
+                f"backend returned {len(results)} results for {len(candidates)} candidates"
+            )
+        stats: list[CandidateStat] = []
+        for idx, (spec, result) in enumerate(zip(candidates, results, strict=True)):
+            if result.action.as_tuple() != spec.action.as_tuple():
+                raise RuntimeError(
+                    f"backend candidate {idx} action mismatch: "
+                    f"{result.action.as_tuple()} != {spec.action.as_tuple()}"
+                )
+            scores = np.asarray(result.scores, dtype=np.float64).reshape(-1)
+            statuses = (
+                np.asarray(result.statuses, dtype=np.uint8).reshape(-1)
+                if result.statuses is not None
+                else np.zeros((scores.size,), dtype=np.uint8)
+            )
+            finite = np.isfinite(scores)
+            valid = bool(scores.size >= int(self.config.rollouts_k) and np.all(finite))
+            if scores.size != int(self.config.rollouts_k):
+                raise RuntimeError(
+                    f"backend candidate {idx} returned {scores.size} rollout scores, "
+                    f"expected {self.config.rollouts_k}"
+                )
+            mean, se = _sample_mean_se(scores)
+            n_cleared = int(np.sum(statuses == CL_CLEARED))
+            n_lost = int(np.sum(statuses == CL_LOST))
+            n_aborted = int(
+                np.sum((statuses == CL_ABORTED) | (statuses == CL_RUNNING))
+            )
+            n_invalid = int(np.sum(statuses == CL_INVALID))
+            seed_ids = tuple(result.rollout_seed_ids or schedule[idx])
+            validate_fresh_rollout_seeds(view.seed_id, seed_ids)
+            stats.append(
+                CandidateStat(
+                    action=spec.action,
+                    mean_pwin=float(mean) if math.isfinite(mean) else float("nan"),
+                    se_pwin=float(se) if math.isfinite(se) else float("nan"),
+                    n_rollouts=int(scores.size),
+                    n_cleared=n_cleared,
+                    n_lost=n_lost,
+                    n_aborted=n_aborted,
+                    n_invalid=n_invalid,
+                    rollout_seed_ids=seed_ids,
+                    policy_logp=spec.policy_logp,
+                    is_original=bool(spec.is_original),
+                    valid=valid,
+                    scores=tuple(float(x) for x in scores),
+                )
+            )
+        orig_idx = next((i for i, c in enumerate(stats) if c.is_original), 0)
+        valid_indices = [
+            i for i, c in enumerate(stats) if c.valid and math.isfinite(c.mean_pwin)
+        ]
+        if not valid_indices:
+            sig = SignificanceResult(
+                orig_mean_pwin=float("nan"),
+                orig_se_pwin=float("nan"),
+                best_mean_pwin=float("nan"),
+                best_se_pwin=float("nan"),
+                delta_pwin=float("nan"),
+                combined_se=float("nan"),
+                z_score=0.0,
+                accepted=False,
+                reason="no_valid_rollouts",
+            )
+            best_idx = orig_idx
+        else:
+            best_idx = max(valid_indices, key=lambda i: (stats[i].mean_pwin, -i))
+            orig_stat = stats[orig_idx]
+            best_stat = stats[best_idx]
+            sig = evaluate_significance(
+                orig_stat.scores,
+                best_stat.scores,
+                min_delta_pwin=float(self.config.min_delta_pwin),
+                z_thresh=float(self.config.z_thresh),
+            )
+            if best_idx == orig_idx and sig.accepted:
+                sig = SignificanceResult(
+                    orig_mean_pwin=sig.orig_mean_pwin,
+                    orig_se_pwin=sig.orig_se_pwin,
+                    best_mean_pwin=sig.best_mean_pwin,
+                    best_se_pwin=sig.best_se_pwin,
+                    delta_pwin=sig.delta_pwin,
+                    combined_se=sig.combined_se,
+                    z_score=sig.z_score,
+                    accepted=False,
+                    reason="best_is_original",
+                )
+        orig_stat = stats[orig_idx]
+        best_stat = stats[best_idx]
+        return InflectionReview(
+            seed_id=str(view.seed_id),
+            stake=int(view.stake),
+            decision_index=int(view.decision_index),
+            phase=str(view.phase),
+            category=str(cls.category),
+            triggers=tuple(cls.triggers),
+            orig_action=orig_stat.action,
+            best_action=best_stat.action,
+            candidates=tuple(stats),
+            best_index=int(best_idx),
+            delta_pwin=float(sig.delta_pwin),
+            orig_mean_pwin=float(sig.orig_mean_pwin),
+            orig_se_pwin=float(sig.orig_se_pwin),
+            best_mean_pwin=float(sig.best_mean_pwin),
+            best_se_pwin=float(sig.best_se_pwin),
+            combined_se=float(sig.combined_se),
+            z_score=float(sig.z_score),
+            accepted=bool(sig.accepted),
+            reject_reason=str(sig.reason),
+            meta=dict(cls.meta),
+            public_obs=view.public_obs,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Native public-state-only closed-loop backend
+# ---------------------------------------------------------------------------
+def _require_torch_deps() -> None:
+    if np is None or torch is None:
+        raise RuntimeError("numpy and torch are required for native review rollouts")
+
+
+def _to_token_tensors(
+    global_buf: Any,
+    group_buf: Any,
+    cat_buf: Any,
+    pad_buf: Any,
+    *,
+    device: Any,
+    obs_version: str,
+) -> tuple[Any, list[Any], Any, Any]:
+    from balatro_fsd.training.token_online import native_token_tensors
+
+    return native_token_tensors(
+        np.ascontiguousarray(global_buf, dtype=np.float32),
+        np.ascontiguousarray(group_buf, dtype=np.float32),
+        np.ascontiguousarray(cat_buf, dtype=np.int64),
+        np.ascontiguousarray(pad_buf, dtype=np.uint8),
+        device=device,
+        obs_version=obs_version,
+    )
+
+
+def _forward_public_tokens(
+    model: Any,
+    global_feats: Any,
+    groups: Sequence[Any],
+    cat_ids: Any,
+    pad_mask: Any,
+    *,
+    physics_summary: Any | None = None,
+    entity_mask: Any | None = None,
+    compute_pointer_entity: bool = True,
+    subset_kwargs: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Public-state-only forward: no hidden/privileged tensor is ever supplied."""
+    from balatro_fsd.training.token_online import slice_token_inputs_for_model
+
+    g, grp, c, p = slice_token_inputs_for_model(
+        model, global_feats, list(groups), cat_ids, pad_mask
+    )
+    kwargs: dict[str, Any] = {}
+    if getattr(model, "policy_head_mode", "") == "pointer_v1":
+        kwargs["compute_pointer_entity"] = compute_pointer_entity
+    if entity_mask is not None:
+        kwargs["entity_mask"] = entity_mask
+    if physics_summary is not None:
+        kwargs["physics_summary"] = physics_summary
+    if subset_kwargs:
+        kwargs.update(subset_kwargs)
+    return model(g, grp, c, p, **kwargs)
+
+
+def _rollout_obs_buffers(n_worlds: int, obs_version: str) -> dict[str, Any]:
+    version = normalize_obs_version(obs_version)
+    g_dim = _global_token_dim(version)
+    grp_dim = _group_flat_dim(version)
+    cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
+    n_card = POINTER_NUM_CARD_ENTITIES
+    return {
+        "status": np.empty((n_worlds,), dtype=np.uint8),
+        "global": np.empty((n_worlds, g_dim), dtype=np.float32),
+        "group": np.empty((n_worlds, grp_dim), dtype=np.float32),
+        "cat": np.empty((n_worlds, cat_stride), dtype=np.int64),
+        "pad": np.empty((n_worlds, TOKEN_SEQ_LEN), dtype=np.uint8),
+        "physics": np.empty((n_worlds, PHYSICS_SUMMARY_DIM), dtype=np.float32),
+        "at_mask": np.empty((n_worlds,), dtype=np.uint32),
+        "entity_mask": np.empty(
+            (n_worlds, NUM_POINTER_ACTION_TYPES), dtype=np.uint64
+        ),
+        "card_active": np.zeros((n_worlds, n_card), dtype=np.uint8),
+        "card_min": np.zeros((n_worlds, n_card), dtype=np.uint8),
+        "card_max": np.zeros((n_worlds, n_card), dtype=np.uint8),
+        "card_allowed": np.zeros((n_worlds, n_card), dtype=np.uint32),
+        "card_forced": np.zeros((n_worlds, n_card), dtype=np.uint32),
+        "play_masks": np.empty((n_worlds, SUBSET_MAX), dtype=np.uint16),
+        "play_feats": np.empty(
+            (n_worlds, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+        ),
+        "play_counts": np.empty((n_worlds,), dtype=np.int32),
+        "disc_masks": np.empty((n_worlds, SUBSET_MAX), dtype=np.uint16),
+        "disc_feats": np.empty(
+            (n_worlds, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+        ),
+        "disc_counts": np.empty((n_worlds,), dtype=np.int32),
+    }
+
+
+def _write_rollout_obs(rollout: Any, buffers: dict[str, Any]) -> None:
+    rollout.write_obs(
+        buffers["status"],
+        buffers["global"],
+        buffers["group"],
+        buffers["cat"],
+        buffers["pad"],
+        buffers["physics"],
+        buffers["at_mask"],
+        buffers["entity_mask"],
+        buffers["card_active"],
+        buffers["card_min"],
+        buffers["card_max"],
+        buffers["card_allowed"],
+        buffers["card_forced"],
+        buffers["play_masks"],
+        buffers["play_feats"].reshape(-1),
+        buffers["play_counts"],
+        buffers["disc_masks"],
+        buffers["disc_feats"].reshape(-1),
+        buffers["disc_counts"],
+    )
+
+
+def _run_obs_buffers(
+    max_slots: int, obs_version: str
+) -> dict[str, Any]:
+    version = normalize_obs_version(obs_version)
+    g_dim = _global_token_dim(version)
+    grp_dim = _group_flat_dim(version)
+    cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
+    n_card = POINTER_NUM_CARD_ENTITIES
+    return {
+        "global": np.empty((max_slots, g_dim), dtype=np.float32),
+        "group": np.empty((max_slots, grp_dim), dtype=np.float32),
+        "cat": np.empty((max_slots, cat_stride), dtype=np.int64),
+        "pad": np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8),
+        "physics": np.empty((max_slots, PHYSICS_SUMMARY_DIM), dtype=np.float32),
+        "at_mask": np.zeros((max_slots,), dtype=np.uint32),
+        "entity_mask": np.zeros(
+            (max_slots, NUM_POINTER_ACTION_TYPES), dtype=np.uint64
+        ),
+        "card_active": np.zeros((max_slots, n_card), dtype=np.uint8),
+        "card_min": np.zeros((max_slots, n_card), dtype=np.uint8),
+        "card_max": np.zeros((max_slots, n_card), dtype=np.uint8),
+        "card_allowed": np.zeros((max_slots, n_card), dtype=np.uint32),
+        "card_forced": np.zeros((max_slots, n_card), dtype=np.uint32),
+        "play_masks": np.empty((max_slots, SUBSET_MAX), dtype=np.uint16),
+        "play_feats": np.empty(
+            (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+        ),
+        "play_counts": np.empty((max_slots,), dtype=np.int32),
+        "disc_masks": np.empty((max_slots, SUBSET_MAX), dtype=np.uint16),
+        "disc_feats": np.empty(
+            (max_slots, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32
+        ),
+        "disc_counts": np.empty((max_slots,), dtype=np.int32),
+        "mask": np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8),
+    }
+
+
+@dataclass
+class _ModelMeta:
+    obs_version: str
+    physics_skip: bool
+    physics_skip_dim: int
+    device: Any
+    model: Any
+
+
+class NativeClosedLoopBackend:
+    """Thin adapter over `NativeEvalArena.start_closed_loop_rollout`."""
+
+    def __init__(
+        self,
+        *,
+        arena: Any,
+        row_index: int,
+        model: Any,
+        device: Any,
+        obs_version: str,
+        physics_skip: bool,
+        physics_skip_dim: int,
+    ) -> None:
+        _require_torch_deps()
+        self.arena = arena
+        self.row_index = int(row_index)
+        self.model = model
+        self.device = device
+        self.obs_version = normalize_obs_version(obs_version)
+        self.physics_skip = bool(physics_skip)
+        self.physics_skip_dim = int(physics_skip_dim)
+
+    def simulate(
+        self,
+        view: DecisionView,
+        candidates: Sequence[CandidateSpec],
+        rollout_seed_ids: Sequence[Sequence[str]],
+        *,
+        horizon_play_actions: int,
+        horizon_steps: int,
+        budget_ms: float,
+    ) -> list[CandidateRolloutResult]:
+        _require_torch_deps()
+        from balatro_fsd.training.token_online import sample_pointer_policy
+
+        n_candidates = len(candidates)
+        k_rollouts = int(len(rollout_seed_ids[0])) if rollout_seed_ids else 0
+        if n_candidates <= 0 or k_rollouts <= 0:
+            raise ValueError("candidates and rollout seeds must be non-empty")
+        if any(len(ids) != k_rollouts for ids in rollout_seed_ids):
+            raise ValueError("rollout seed schedule must have uniform K")
+        mode = "combat" if int(view.phase_idx) == 1 else "shop"
+        at_arr = np.asarray(
+            [c.action.action_type for c in candidates], dtype=np.uint8
+        )
+        slot_arr = np.asarray(
+            [c.action.entity_slot for c in candidates], dtype=np.uint8
+        )
+        cm_arr = np.asarray(
+            [c.action.card_mask for c in candidates], dtype=np.uint32
+        )
+        tm_arr = np.asarray(
+            [c.action.target_mask for c in candidates], dtype=np.uint32
+        )
+        counts = np.asarray([n_candidates], dtype=np.uint8)
+        t0 = time.monotonic()
+        rollout = self.arena.start_closed_loop_rollout(
+            mode,
+            [self.row_index],
+            np.ascontiguousarray(at_arr),
+            np.ascontiguousarray(slot_arr),
+            np.ascontiguousarray(cm_arr),
+            np.ascontiguousarray(tm_arr),
+            np.ascontiguousarray(counts),
+            n_candidates,
+            k_rollouts,
+            int(horizon_play_actions),
+            int(horizon_steps),
+            float(budget_ms),
+        )
+        n_worlds = int(rollout.world_count)
+        buffers = _rollout_obs_buffers(n_worlds, self.obs_version)
+        at_bits = np.arange(NUM_POINTER_ACTION_TYPES, dtype=np.uint32)
+        ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+        _write_rollout_obs(rollout, buffers)
+        # Keep the last public observation per world so horizon-aborted worlds
+        # can be scored as leaves with calibrated p_win_prob (not as losses).
+        last_global = np.zeros_like(buffers["global"])
+        last_group = np.zeros_like(buffers["group"])
+        last_cat = np.zeros_like(buffers["cat"])
+        last_pad = np.zeros_like(buffers["pad"])
+        last_physics = np.zeros_like(buffers["physics"])
+        has_last_obs = buffers["status"] == CL_RUNNING
+        if np.any(has_last_obs):
+            init_idx = np.nonzero(has_last_obs)[0]
+            last_global[init_idx] = buffers["global"][init_idx]
+            last_group[init_idx] = buffers["group"][init_idx]
+            last_cat[init_idx] = buffers["cat"][init_idx]
+            last_pad[init_idx] = buffers["pad"][init_idx]
+            last_physics[init_idx] = buffers["physics"][init_idx]
+        max_iters = int(horizon_steps) + 1
+        iters = 0
+        while iters < max_iters:
+            if (time.monotonic() - t0) * 1000.0 >= float(budget_ms):
+                rollout.abort_running()
+                break
+            status = buffers["status"]
+            run_idx = np.nonzero(status == CL_RUNNING)[0]
+            if run_idx.size == 0:
+                break
+            iters += 1
+            idx = run_idx.astype(np.int64)
+            last_global[idx] = buffers["global"][idx]
+            last_group[idx] = buffers["group"][idx]
+            last_cat[idx] = buffers["cat"][idx]
+            last_pad[idx] = buffers["pad"][idx]
+            last_physics[idx] = buffers["physics"][idx]
+            has_last_obs[idx] = True
+            g_t, grp_t, cat_t, pad_t = _to_token_tensors(
+                buffers["global"][idx],
+                buffers["group"][idx],
+                buffers["cat"][idx],
+                buffers["pad"][idx],
+                device=self.device,
+                obs_version=self.obs_version,
+            )
+            ps_t = None
+            if self.physics_skip:
+                ps_t = torch.from_numpy(
+                    np.ascontiguousarray(
+                        buffers["physics"][idx, : self.physics_skip_dim],
+                        dtype=np.float32,
+                    )
+                ).to(self.device)
+            at_mask_bool = (
+                (buffers["at_mask"][idx, None] >> at_bits[None, :]) & np.uint32(1)
+            ).astype(bool)
+            ent_mask_bool = (
+                (buffers["entity_mask"][idx, :, None] >> ent_shifts[None, None, :])
+                & np.uint64(1)
+            ).astype(bool)
+            at_mask_t = torch.from_numpy(at_mask_bool).to(self.device)
+            ent_mask_t = torch.from_numpy(ent_mask_bool).to(self.device)
+            card_active_t = torch.from_numpy(
+                buffers["card_active"][idx].astype(np.int64)
+            ).to(self.device)
+            card_min_t = torch.from_numpy(
+                buffers["card_min"][idx].astype(np.int64)
+            ).to(self.device)
+            card_max_t = torch.from_numpy(
+                buffers["card_max"][idx].astype(np.int64)
+            ).to(self.device)
+            card_allowed_t = torch.from_numpy(
+                buffers["card_allowed"][idx].astype(np.int64)
+            ).to(self.device)
+            card_forced_t = torch.from_numpy(
+                buffers["card_forced"][idx].astype(np.int64)
+            ).to(self.device)
+            subset_kwargs = {
+                "play_masks": torch.from_numpy(
+                    np.ascontiguousarray(buffers["play_masks"][idx], dtype=np.int64)
+                ).to(self.device),
+                "play_feats": torch.from_numpy(
+                    np.ascontiguousarray(buffers["play_feats"][idx])
+                ).to(self.device),
+                "play_counts": torch.from_numpy(
+                    np.ascontiguousarray(buffers["play_counts"][idx], dtype=np.int64)
+                ).to(self.device),
+                "disc_masks": torch.from_numpy(
+                    np.ascontiguousarray(buffers["disc_masks"][idx], dtype=np.int64)
+                ).to(self.device),
+                "disc_feats": torch.from_numpy(
+                    np.ascontiguousarray(buffers["disc_feats"][idx])
+                ).to(self.device),
+                "disc_counts": torch.from_numpy(
+                    np.ascontiguousarray(buffers["disc_counts"][idx], dtype=np.int64)
+                ).to(self.device),
+            }
+            with torch.no_grad():
+                out = _forward_public_tokens(
+                    self.model,
+                    g_t,
+                    list(grp_t),
+                    cat_t,
+                    pad_t,
+                    physics_summary=ps_t,
+                    entity_mask=ent_mask_t,
+                    compute_pointer_entity=True,
+                    subset_kwargs=subset_kwargs,
+                )
+                ptr = sample_pointer_policy(
+                    self.model,
+                    out,
+                    action_type_mask=at_mask_t,
+                    entity_mask=ent_mask_t,
+                    pad_mask=pad_t,
+                    card_active=card_active_t,
+                    card_min=card_min_t,
+                    card_max=card_max_t,
+                    card_allowed=card_allowed_t,
+                    card_forced=card_forced_t,
+                    action_mode="argmax",
+                )
+                a_types = (
+                    ptr["action_types"].detach().cpu().numpy().astype(np.int64)
+                )
+                e_slots = (
+                    ptr["entity_slots"].detach().cpu().numpy().astype(np.int64)
+                )
+                t_masks = (
+                    ptr["card_targets"].detach().cpu().numpy().astype(np.int64)
+                )
+                play_logits = (
+                    out["play_subset_logits"].detach().float().cpu().numpy()
+                )
+                disc_logits = (
+                    out["disc_subset_logits"].detach().float().cpu().numpy()
+                )
+            at_full = np.zeros((n_worlds,), dtype=np.uint8)
+            slot_full = np.zeros((n_worlds,), dtype=np.uint8)
+            cm_full = np.zeros((n_worlds,), dtype=np.uint32)
+            tm_full = np.zeros((n_worlds,), dtype=np.uint32)
+            for li, wi in enumerate(run_idx.tolist()):
+                at = int(a_types[li])
+                slot = int(e_slots[li]) if at in POINTER_ENTITY_ACTION_TYPES else 0
+                cm = 0
+                if at == POINTER_PLAY:
+                    cnt = int(buffers["play_counts"][wi])
+                    if cnt > 0:
+                        slot_idx = int(np.argmax(play_logits[li, :cnt]))
+                        cm = int(buffers["play_masks"][wi, slot_idx])
+                elif at == POINTER_DISCARD:
+                    cnt = int(buffers["disc_counts"][wi])
+                    if cnt > 0:
+                        slot_idx = int(np.argmax(disc_logits[li, :cnt]))
+                        cm = int(buffers["disc_masks"][wi, slot_idx])
+                at_full[wi] = at
+                slot_full[wi] = slot
+                cm_full[wi] = cm
+                tm_full[wi] = int(t_masks[li]) & 0xFFFF
+            rollout.step_pointer(
+                np.ascontiguousarray(at_full),
+                np.ascontiguousarray(slot_full),
+                np.ascontiguousarray(cm_full),
+                np.ascontiguousarray(tm_full),
+            )
+            _write_rollout_obs(rollout, buffers)
+        _write_rollout_obs(rollout, buffers)
+        run_after = buffers["status"] == CL_RUNNING
+        if np.any(run_after):
+            ra_idx = np.nonzero(run_after)[0]
+            last_global[ra_idx] = buffers["global"][ra_idx]
+            last_group[ra_idx] = buffers["group"][ra_idx]
+            last_cat[ra_idx] = buffers["cat"][ra_idx]
+            last_pad[ra_idx] = buffers["pad"][ra_idx]
+            last_physics[ra_idx] = buffers["physics"][ra_idx]
+            has_last_obs[ra_idx] = True
+        statuses = buffers["status"].copy()
+        scores = np.zeros((n_worlds,), dtype=np.float64)
+        bad_idx = np.nonzero(statuses == CL_INVALID)[0]
+        if bad_idx.size:
+            scores[bad_idx] = np.nan
+        def _score_leaf_rows(
+            row_idx: Any,
+            *,
+            global_src: Any,
+            group_src: Any,
+            cat_src: Any,
+            pad_src: Any,
+            physics_src: Any,
+        ) -> Any:
+            idx = np.asarray(row_idx, dtype=np.int64)
+            g_t, grp_t, cat_t, pad_t = _to_token_tensors(
+                global_src[idx],
+                group_src[idx],
+                cat_src[idx],
+                pad_src[idx],
+                device=self.device,
+                obs_version=self.obs_version,
+            )
+            ps_t = None
+            if self.physics_skip:
+                ps_t = torch.from_numpy(
+                    np.ascontiguousarray(
+                        physics_src[idx, : self.physics_skip_dim],
+                        dtype=np.float32,
+                    )
+                ).to(self.device)
+            with torch.no_grad():
+                out_v = _forward_public_tokens(
+                    self.model,
+                    g_t,
+                    list(grp_t),
+                    cat_t,
+                    pad_t,
+                    physics_summary=ps_t,
+                    compute_pointer_entity=False,
+                )
+                if "p_win_prob" not in out_v:
+                    raise RuntimeError(
+                        "checkpoint lacks calibrated p_win_prob head "
+                        "(use_p_win_head must be enabled)"
+                    )
+                pwin = (
+                    out_v["p_win_prob"].detach().float().cpu().numpy().reshape(-1)
+                )
+            if not bool(np.isfinite(pwin).all()):
+                raise RuntimeError(
+                    "non-finite calibrated p_win_prob on leaf rollout state"
+                )
+            return pwin.astype(np.float64)
+
+        cleared_idx = np.nonzero(statuses == CL_CLEARED)[0]
+        if cleared_idx.size:
+            scores[cleared_idx] = _score_leaf_rows(
+                cleared_idx,
+                global_src=buffers["global"],
+                group_src=buffers["group"],
+                cat_src=buffers["cat"],
+                pad_src=buffers["pad"],
+                physics_src=buffers["physics"],
+            )
+        leaf_idx = np.nonzero(
+            ((statuses == CL_ABORTED) | (statuses == CL_RUNNING)) & has_last_obs
+        )[0]
+        if leaf_idx.size:
+            scores[leaf_idx] = _score_leaf_rows(
+                leaf_idx,
+                global_src=last_global,
+                group_src=last_group,
+                cat_src=last_cat,
+                pad_src=last_pad,
+                physics_src=last_physics,
+            )
+        # LOST terminal worlds score 0.0; invalid candidates -> NaN.
+        results: list[CandidateRolloutResult] = []
+        for cand in range(n_candidates):
+            start = cand * k_rollouts
+            end = start + k_rollouts
+            results.append(
+                CandidateRolloutResult(
+                    action=candidates[cand].action,
+                    scores=scores[start:end].copy(),
+                    statuses=statuses[start:end].copy(),
+                    rollout_seed_ids=tuple(rollout_seed_ids[cand]),
+                )
+            )
+        return results
+
+
+# ---------------------------------------------------------------------------
+# Model loading / replay helpers
+# ---------------------------------------------------------------------------
+def load_review_model(
+    checkpoint: str | Path,
+    *,
+    use_ema: bool = False,
+    device: str = "cpu",
+) -> tuple[Any, dict[str, Any], str, bool, int]:
+    """Load a pointer_v1 + calibrated p_win head checkpoint on CPU."""
+    _require_torch_deps()
+    if str(device).strip().lower() != "cpu":
+        raise ValueError("CPU-only review pipeline: device must be 'cpu'")
+    from balatro_fsd.training.token_online import load_token_checkpoint
+
+    model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+        Path(checkpoint),
+        device=torch.device("cpu"),
+        dropout=0.0,
+        use_ema=bool(use_ema),
+    )
+    if getattr(model, "policy_head_mode", "") != "pointer_v1":
+        raise RuntimeError(
+            "v38 post-game review requires a pointer_v1 checkpoint "
+            f"(got {getattr(model, 'policy_head_mode', '')!r})"
+        )
+    if not bool(getattr(model, "use_p_win_head", False)) or getattr(
+        model, "p_win_calib_head", None
+    ) is None:
+        raise RuntimeError(
+            "v38 post-game review requires a calibrated p_win_calib_head "
+            "(use_p_win_head=True)"
+        )
+    obs_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+    physics_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_skip_dim = (
+        int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
+        if physics_skip
+        else 0
+    )
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model, cfg, obs_version, physics_skip, physics_skip_dim
+
+
+def _eval_batch(
+    model: Any,
+    *,
+    buffers: dict[str, Any],
+    k: int,
+    device: Any,
+    obs_version: str,
+    physics_skip: bool,
+    physics_skip_dim: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run public model forward + argmax pointer decode on `k` active rows."""
+    _require_torch_deps()
+    from balatro_fsd.training.token_online import sample_pointer_policy
+
+    g_t, grp_t, cat_t, pad_t = _to_token_tensors(
+        buffers["global"][:k],
+        buffers["group"][:k],
+        buffers["cat"][:k],
+        buffers["pad"][:k],
+        device=device,
+        obs_version=obs_version,
+    )
+    ps_t = None
+    if physics_skip:
+        ps_t = torch.from_numpy(
+            np.ascontiguousarray(
+                buffers["physics"][:k, :physics_skip_dim], dtype=np.float32
+            )
+        ).to(device)
+    at_bits = np.arange(NUM_POINTER_ACTION_TYPES, dtype=np.uint32)
+    ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+    at_mask_bool = (
+        (buffers["at_mask"][:k, None] >> at_bits[None, :]) & np.uint32(1)
+    ).astype(bool)
+    ent_mask_bool = (
+        (buffers["entity_mask"][:k, :, None] >> ent_shifts[None, None, :])
+        & np.uint64(1)
+    ).astype(bool)
+    at_mask_t = torch.from_numpy(at_mask_bool).to(device)
+    ent_mask_t = torch.from_numpy(ent_mask_bool).to(device)
+    card_active_t = torch.from_numpy(
+        buffers["card_active"][:k].astype(np.int64)
+    ).to(device)
+    card_min_t = torch.from_numpy(buffers["card_min"][:k].astype(np.int64)).to(device)
+    card_max_t = torch.from_numpy(buffers["card_max"][:k].astype(np.int64)).to(device)
+    card_allowed_t = torch.from_numpy(
+        buffers["card_allowed"][:k].astype(np.int64)
+    ).to(device)
+    card_forced_t = torch.from_numpy(
+        buffers["card_forced"][:k].astype(np.int64)
+    ).to(device)
+    subset_kwargs = {
+        "play_masks": torch.from_numpy(
+            np.ascontiguousarray(buffers["play_masks"][:k], dtype=np.int64)
+        ).to(device),
+        "play_feats": torch.from_numpy(
+            np.ascontiguousarray(buffers["play_feats"][:k])
+        ).to(device),
+        "play_counts": torch.from_numpy(
+            np.ascontiguousarray(buffers["play_counts"][:k], dtype=np.int64)
+        ).to(device),
+        "disc_masks": torch.from_numpy(
+            np.ascontiguousarray(buffers["disc_masks"][:k], dtype=np.int64)
+        ).to(device),
+        "disc_feats": torch.from_numpy(
+            np.ascontiguousarray(buffers["disc_feats"][:k])
+        ).to(device),
+        "disc_counts": torch.from_numpy(
+            np.ascontiguousarray(buffers["disc_counts"][:k], dtype=np.int64)
+        ).to(device),
+    }
+    with torch.no_grad():
+        out = _forward_public_tokens(
+            model,
+            g_t,
+            list(grp_t),
+            cat_t,
+            pad_t,
+            physics_summary=ps_t,
+            entity_mask=ent_mask_t,
+            compute_pointer_entity=True,
+            subset_kwargs=subset_kwargs,
+        )
+        if "p_win_prob" not in out:
+            raise RuntimeError(
+                "checkpoint lacks calibrated p_win_prob head "
+                "(use_p_win_head must be enabled)"
+            )
+        ptr = sample_pointer_policy(
+            model,
+            out,
+            action_type_mask=at_mask_t,
+            entity_mask=ent_mask_t,
+            pad_mask=pad_t,
+            card_active=card_active_t,
+            card_min=card_min_t,
+            card_max=card_max_t,
+            card_allowed=card_allowed_t,
+            card_forced=card_forced_t,
+            action_mode="argmax",
+        )
+        logits_np = out["policy_logits"].detach().float().cpu().numpy()
+        ent_logits_np = (
+            out["pointer_entity_logits"].detach().float().cpu().numpy()
+            if "pointer_entity_logits" in out
+            else None
+        )
+        pwin_np = out["p_win_prob"].detach().float().cpu().numpy().reshape(-1)
+        actions_np = ptr["action_types"].detach().cpu().numpy().astype(np.int64)
+        slots_np = ptr["entity_slots"].detach().cpu().numpy().astype(np.int64)
+        targets_np = ptr["card_targets"].detach().cpu().numpy().astype(np.int64)
+        play_logits_np = (
+            out["play_subset_logits"].detach().float().cpu().numpy()
+        )
+        disc_logits_np = (
+            out["disc_subset_logits"].detach().float().cpu().numpy()
+        )
+    masks = np.zeros((k,), dtype=np.uint32)
+    for row in range(k):
+        at = int(actions_np[row])
+        if at == POINTER_PLAY:
+            cnt = int(buffers["play_counts"][row])
+            if cnt > 0:
+                slot_idx = int(np.argmax(play_logits_np[row, :cnt]))
+                masks[row] = int(buffers["play_masks"][row, slot_idx])
+        elif at == POINTER_DISCARD:
+            cnt = int(buffers["disc_counts"][row])
+            if cnt > 0:
+                slot_idx = int(np.argmax(disc_logits_np[row, :cnt]))
+                masks[row] = int(buffers["disc_masks"][row, slot_idx])
+    decoded = {
+        "actions": actions_np,
+        "entity_slots": slots_np,
+        "card_masks": masks,
+        "target_masks": np.ascontiguousarray(targets_np.astype(np.uint32)),
+        "p_win_prob": pwin_np,
+        "logits": logits_np,
+        "entity_logits": ent_logits_np,
+        "play_logits": play_logits_np,
+        "disc_logits": disc_logits_np,
+    }
+    return out, decoded
+
+
+def _make_public_obs_from_buffers(
+    buffers: dict[str, Any], row: int, obs_version: str
+) -> PublicObs:
+    return make_public_obs(
+        global_obs=buffers["global"][row],
+        group_obs=buffers["group"][row],
+        cat_ids=buffers["cat"][row],
+        pad_mask=buffers["pad"][row],
+        physics_summary=buffers["physics"][row],
+        action_type_mask=int(buffers["at_mask"][row]),
+        entity_mask=buffers["entity_mask"][row],
+        card_active=buffers["card_active"][row],
+        card_min=buffers["card_min"][row],
+        card_max=buffers["card_max"][row],
+        card_allowed=buffers["card_allowed"][row],
+        card_forced=buffers["card_forced"][row],
+        play_masks=buffers["play_masks"][row],
+        play_feats=buffers["play_feats"][row],
+        play_counts=int(buffers["play_counts"][row]),
+        disc_masks=buffers["disc_masks"][row],
+        disc_feats=buffers["disc_feats"][row],
+        disc_counts=int(buffers["disc_counts"][row]),
+        macro_action_mask=buffers["mask"][row],
+        obs_version=obs_version,
+    )
+
+
+def _run_seed_outcomes(
+    *,
+    model: Any,
+    cfg: ReviewConfig,
+    obs_version: str,
+    physics_skip: bool,
+    physics_skip_dim: int,
+    device: Any,
+) -> list[dict[str, Any]]:
+    """Phase 1: greedy evaluation across EXIT_TRAIN seeds to find lost episodes."""
+    _require_torch_deps()
+    from balatro_fsd._native import NativeEvalArena
+    from balatro_fsd.training.encoder import HYBRID_OBS_DIM
+
+    seeds = exit_train_seeds(cfg.seeds_start, cfg.num_seeds)
+    n_games = len(seeds)
+    n_slots = max(1, min(int(cfg.n_slots), n_games))
+    n_threads = max(1, min(int(cfg.n_threads), n_slots))
+    arena = NativeEvalArena(
+        n_games=n_games,
+        seed_prefix=EXIT_TRAIN_PREFIX,
+        seed_offset=int(cfg.seeds_start),
+        stake=int(cfg.stake),
+        n_slots=n_slots,
+        n_threads=n_threads,
+        max_steps=int(cfg.max_steps),
+        num_macro_actions=NUM_MACRO_ACTIONS,
+        stop_on_win=True,
+        optimize_order=False,
+        obs_version=obs_version,
+        deck=str(cfg.deck),
+    )
+    max_slots = int(arena.max_slots)
+    buffers = _run_obs_buffers(max_slots, obs_version)
+    obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
+    while not arena.is_done:
+        k = int(arena.write_batch_into(obs, buffers["mask"]))
+        if k <= 0:
+            break
+        for seed in arena.active_seeds():
+            validate_exit_train_seed(seed)
+        kt = int(
+            arena.write_token_batch_into(
+                buffers["global"][:k],
+                buffers["group"][:k],
+                buffers["cat"][:k],
+                buffers["pad"][:k],
+            )
+        )
+        if kt != k:
+            raise RuntimeError(f"token batch mismatch {kt} != {k}")
+        kps = int(arena.write_physics_summary_into(buffers["physics"][:k]))
+        if kps != k:
+            raise RuntimeError(f"physics summary mismatch {kps} != {k}")
+        ks = int(
+            arena.write_combat_subsets_into(
+                buffers["play_masks"][:k],
+                buffers["play_feats"][:k],
+                buffers["play_counts"][:k],
+                buffers["disc_masks"][:k],
+                buffers["disc_feats"][:k],
+                buffers["disc_counts"][:k],
+            )
+        )
+        if ks != k:
+            raise RuntimeError(f"subset batch mismatch {ks} != {k}")
+        kp = int(
+            arena.write_pointer_mask_batch_into(
+                buffers["at_mask"][:k],
+                buffers["entity_mask"][:k],
+                buffers["card_active"][:k],
+                buffers["card_min"][:k],
+                buffers["card_max"][:k],
+                buffers["card_allowed"][:k],
+                buffers["card_forced"][:k],
+            )
+        )
+        if kp != k:
+            raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
+        _out, decoded = _eval_batch(
+            model,
+            buffers=buffers,
+            k=k,
+            device=device,
+            obs_version=obs_version,
+            physics_skip=physics_skip,
+            physics_skip_dim=physics_skip_dim,
+        )
+        arena.step_batch_pointer(
+            np.ascontiguousarray(decoded["actions"].astype(np.uint8)),
+            np.ascontiguousarray(decoded["entity_slots"].astype(np.uint8)),
+            np.ascontiguousarray(decoded["card_masks"], dtype=np.uint32),
+            np.ascontiguousarray(decoded["target_masks"], dtype=np.uint32),
+            batch_latency_ms=0.0,
+        )
+    summary = json.loads(arena.summary_json())
+    outcomes = list(summary.get("outcomes") or [])
+    for row in outcomes:
+        validate_exit_train_seed(str(row.get("seed", "")))
+    return outcomes
+
+
+def _replay_lost_seed(
+    *,
+    model: Any,
+    cfg: ReviewConfig,
+    seed_index: int,
+    expected_seed: str,
+    obs_version: str,
+    physics_skip: bool,
+    physics_skip_dim: int,
+    device: Any,
+    remaining_budget: int,
+) -> list[InflectionReview]:
+    """Phase 2: replay one lost seed and run PIMC at detected inflection points."""
+    _require_torch_deps()
+    from balatro_fsd._native import NativeEvalArena
+    from balatro_fsd.training.encoder import HYBRID_OBS_DIM
+
+    arena = NativeEvalArena(
+        n_games=1,
+        seed_prefix=EXIT_TRAIN_PREFIX,
+        seed_offset=int(seed_index),
+        stake=int(cfg.stake),
+        n_slots=1,
+        n_threads=1,
+        max_steps=int(cfg.max_steps),
+        num_macro_actions=NUM_MACRO_ACTIONS,
+        stop_on_win=True,
+        optimize_order=False,
+        obs_version=obs_version,
+        deck=str(cfg.deck),
+    )
+    buffers = _run_obs_buffers(1, obs_version)
+    obs = np.empty((1, HYBRID_OBS_DIM), dtype=np.float32)
+    reviews: list[InflectionReview] = []
+    decision_index = 0
+    prev_pwin: float | None = None
+    while not arena.is_done and len(reviews) < remaining_budget:
+        k = int(arena.write_batch_into(obs, buffers["mask"]))
+        if k <= 0:
+            break
+        if k != 1:
+            raise RuntimeError(f"single-seed replay expected k=1, got {k}")
+        active = arena.active_seeds()
+        if not active:
+            break
+        seed_id = validate_exit_train_seed(active[0])
+        if seed_id != expected_seed:
+            raise RuntimeError(
+                f"active seed mismatch during replay: {seed_id!r} != {expected_seed!r}"
+            )
+        kt = int(
+            arena.write_token_batch_into(
+                buffers["global"][:k],
+                buffers["group"][:k],
+                buffers["cat"][:k],
+                buffers["pad"][:k],
+            )
+        )
+        if kt != k:
+            raise RuntimeError(f"token batch mismatch {kt} != {k}")
+        kps = int(arena.write_physics_summary_into(buffers["physics"][:k]))
+        if kps != k:
+            raise RuntimeError(f"physics summary mismatch {kps} != {k}")
+        ks = int(
+            arena.write_combat_subsets_into(
+                buffers["play_masks"][:k],
+                buffers["play_feats"][:k],
+                buffers["play_counts"][:k],
+                buffers["disc_masks"][:k],
+                buffers["disc_feats"][:k],
+                buffers["disc_counts"][:k],
+            )
+        )
+        if ks != k:
+            raise RuntimeError(f"subset batch mismatch {ks} != {k}")
+        kp = int(
+            arena.write_pointer_mask_batch_into(
+                buffers["at_mask"][:k],
+                buffers["entity_mask"][:k],
+                buffers["card_active"][:k],
+                buffers["card_min"][:k],
+                buffers["card_max"][:k],
+                buffers["card_allowed"][:k],
+                buffers["card_forced"][:k],
+            )
+        )
+        if kp != k:
+            raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
+        out, decoded = _eval_batch(
+            model,
+            buffers=buffers,
+            k=k,
+            device=device,
+            obs_version=obs_version,
+            physics_skip=physics_skip,
+            physics_skip_dim=physics_skip_dim,
+        )
+        pwin = float(decoded["p_win_prob"][0])
+        at = int(decoded["actions"][0])
+        slot = int(decoded["entity_slots"][0]) if at in POINTER_ENTITY_ACTION_TYPES else 0
+        orig_action = PointerAction(
+            action_type=at,
+            entity_slot=slot,
+            card_mask=int(decoded["card_masks"][0]),
+            target_mask=int(decoded["target_masks"][0]) & 0xFFFF,
+        )
+        public_obs = _make_public_obs_from_buffers(buffers, 0, obs_version)
+        meta_global = decode_global_features(public_obs.global_obs)
+        phase_idx = int(meta_global["phase_idx"])
+        phase = str(meta_global["phase"])
+        view = DecisionView(
+            seed_id=seed_id,
+            stake=int(cfg.stake),
+            decision_index=int(decision_index),
+            phase_idx=phase_idx,
+            phase=phase,
+            orig_action=orig_action,
+            p_win_prob=pwin,
+            prev_p_win_prob=prev_pwin,
+            public_obs=public_obs,
+        )
+        classification = detect_inflection(view)
+        if classification is not None:
+            at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
+            ent_mask_bool = _decode_entity_masks(public_obs.entity_mask)
+            lp_type = _masked_log_softmax_1d(
+                decoded["logits"][0], at_mask_bool
+            )
+            if decoded["entity_logits"] is not None:
+                lp_ent = _masked_log_softmax_rows(
+                    decoded["entity_logits"][0], ent_mask_bool
+                )
+            else:
+                lp_ent = np.full(
+                    (NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN),
+                    -math.inf,
+                    dtype=np.float64,
+                )
+            candidates = build_policy_candidates(
+                orig_action=orig_action,
+                lp_type=lp_type,
+                lp_ent=lp_ent,
+                play_logits=decoded["play_logits"][0],
+                play_masks=public_obs.play_masks,
+                play_count=int(public_obs.play_counts),
+                disc_logits=decoded["disc_logits"][0],
+                disc_masks=public_obs.disc_masks,
+                disc_count=int(public_obs.disc_counts),
+                action_type_mask=int(public_obs.action_type_mask),
+                entity_mask=public_obs.entity_mask,
+                candidates_m=int(cfg.candidates_m),
+            )
+            backend = NativeClosedLoopBackend(
+                arena=arena,
+                row_index=0,
+                model=model,
+                device=device,
+                obs_version=obs_version,
+                physics_skip=physics_skip,
+                physics_skip_dim=physics_skip_dim,
+            )
+            simulator = CounterfactualSimulator(backend, cfg)
+            review = simulator.evaluate(
+                view, candidates, classification=classification
+            )
+            reviews.append(review)
+            if len(reviews) >= remaining_budget:
+                break
+        arena.step_batch_pointer(
+            np.ascontiguousarray(
+                np.asarray([orig_action.action_type], dtype=np.uint8)
+            ),
+            np.ascontiguousarray(
+                np.asarray([orig_action.entity_slot], dtype=np.uint8)
+            ),
+            np.ascontiguousarray(
+                np.asarray([orig_action.card_mask], dtype=np.uint32)
+            ),
+            np.ascontiguousarray(
+                np.asarray([orig_action.target_mask], dtype=np.uint32)
+            ),
+            batch_latency_ms=0.0,
+        )
+        prev_pwin = pwin
+        decision_index += 1
+    return reviews
+
+
+# ---------------------------------------------------------------------------
+# Failure Autopsy report & ExIt dataset serialization
+# ---------------------------------------------------------------------------
+def _scrub_text(value: str) -> str:
+    text = str(value)
+    home = str(Path.home())
+    for prefix in (home, "/" + "Us" + "ers"):
+        if prefix and prefix in text:
+            text = text.replace(prefix, "<redacted>")
+    return text
+
+
+def _round_or_none(value: Any, digits: int = 6) -> float | None:
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(f):
+        return None
+    return round(f, digits)
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if np is not None and isinstance(value, np.ndarray):
+        return _json_safe(value.tolist())
+    if np is not None and isinstance(value, (np.bool_,)):
+        return bool(value)
+    if np is not None and isinstance(value, (np.integer,)):
+        return int(value)
+    if np is not None and isinstance(value, (np.floating,)):
+        value = float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return round(value, 6)
+    if isinstance(value, str):
+        return _scrub_text(value)
+    return value
+
+
+def _empty_category_stats() -> dict[str, Any]:
+    return {
+        "count": 0,
+        "accepted": 0,
+        "rejected": 0,
+        "mean_delta_pwin": 0.0,
+        "mean_accepted_delta_pwin": 0.0,
+        "sum_accepted_delta_pwin": 0.0,
+        "win_rate_loss_attributed_pct": 0.0,
+        "max_abs_delta_pwin": 0.0,
+    }
+
+
+def build_autopsy_report(
+    *,
+    config: ReviewConfig,
+    outcomes: Sequence[dict[str, Any]],
+    reviews: Sequence[InflectionReview],
+    checkpoint_name: str,
+    obs_version: str,
+) -> dict[str, Any]:
+    """Aggregate lost episodes + inflection reviews into Failure Autopsy report."""
+    seeds_requested = exit_train_seeds(config.seeds_start, config.num_seeds)
+    outcomes_list = list(outcomes)
+    lost_rows = [row for row in outcomes_list if not bool(row.get("won", False))]
+    won_rows = [row for row in outcomes_list if bool(row.get("won", False))]
+    lost_count = len(lost_rows)
+    by_category: dict[str, dict[str, Any]] = {
+        cat: _empty_category_stats() for cat in CATEGORIES
+    }
+    by_category_accum: dict[str, dict[str, list[float]]] = {
+        cat: {"deltas": [], "accepted": []} for cat in CATEGORIES
+    }
+    for review in reviews:
+        cat = review.category
+        if cat not in by_category:
+            by_category[cat] = _empty_category_stats()
+            by_category_accum[cat] = {"deltas": [], "accepted": []}
+        stats = by_category[cat]
+        stats["count"] += 1
+        if review.accepted:
+            stats["accepted"] += 1
+        else:
+            stats["rejected"] += 1
+        delta = float(review.delta_pwin)
+        if math.isfinite(delta):
+            by_category_accum[cat]["deltas"].append(delta)
+            stats["max_abs_delta_pwin"] = max(
+                stats["max_abs_delta_pwin"], abs(delta)
+            )
+            if review.accepted:
+                by_category_accum[cat]["accepted"].append(delta)
+    for cat, stats in by_category.items():
+        deltas = by_category_accum.get(cat, {}).get("deltas", [])
+        accepted = by_category_accum.get(cat, {}).get("accepted", [])
+        stats["mean_delta_pwin"] = (
+            round(float(sum(deltas)) / len(deltas), 6) if deltas else 0.0
+        )
+        stats["mean_accepted_delta_pwin"] = (
+            round(float(sum(accepted)) / len(accepted), 6) if accepted else 0.0
+        )
+        stats["sum_accepted_delta_pwin"] = round(float(sum(accepted)), 6)
+        stats["win_rate_loss_attributed_pct"] = round(
+            100.0 * float(sum(accepted)) / max(1, lost_count), 3
+        )
+        stats["max_abs_delta_pwin"] = round(float(stats["max_abs_delta_pwin"]), 6)
+    accepted_reviews = [r for r in reviews if r.accepted]
+    rejected_count = len([r for r in reviews if not r.accepted])
+    summaries = []
+    for review in reviews:
+        summaries.append(
+            {
+                "seed_id": review.seed_id,
+                "stake": int(review.stake),
+                "decision_index": int(review.decision_index),
+                "phase": review.phase,
+                "category": review.category,
+                "triggers": list(review.triggers),
+                "orig_action": review.orig_action.to_dict(),
+                "best_action": review.best_action.to_dict(),
+                "delta_pwin": _round_or_none(review.delta_pwin),
+                "z_score": _round_or_none(review.z_score),
+                "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
+                "best_mean_pwin": _round_or_none(review.best_mean_pwin),
+                "combined_se": _round_or_none(review.combined_se),
+                "accepted": bool(review.accepted),
+                "reject_reason": review.reject_reason,
+                "n_candidates": len(review.candidates),
+                "rollouts_k": int(config.rollouts_k),
+            }
+        )
+    report = {
+        "schema": SCHEMA_REPORT,
+        "checkpoint": _scrub_text(Path(str(checkpoint_name)).name),
+        "obs_version": normalize_obs_version(obs_version),
+        "public_state_only": True,
+        "strategy_heuristics": False,
+        "config": {
+            "seeds_start": int(config.seeds_start),
+            "num_seeds": int(config.num_seeds),
+            "stake": int(config.stake),
+            "max_inflections": int(config.max_inflections),
+            "candidates_m": int(config.candidates_m),
+            "rollouts_k": int(config.rollouts_k),
+            "min_delta_pwin": float(config.min_delta_pwin),
+            "z_thresh": float(config.z_thresh),
+            "device": "cpu",
+            "horizon_play_actions": int(config.horizon_play_actions),
+            "horizon_steps": int(config.horizon_steps),
+            "budget_ms": float(config.budget_ms),
+            "use_ema": bool(config.use_ema),
+        },
+        "seed_isolation": {
+            "namespace": "EXIT_TRAIN",
+            "min_index": EXIT_TRAIN_MIN_INDEX,
+            "max_index": EXIT_TRAIN_MAX_INDEX,
+            "requested_seed_ids": seeds_requested,
+            "rejected_benchmark_prefixes": list(FORBIDDEN_BENCHMARK_PREFIXES),
+            "rejected_sealed_prefixes": list(FORBIDDEN_SEALED_PREFIXES),
+        },
+        "episodes": {
+            "seeds_requested": len(seeds_requested),
+            "seeds_completed": len(outcomes_list),
+            "won": len(won_rows),
+            "lost": lost_count,
+            "lost_seed_ids": [str(row.get("seed")) for row in lost_rows],
+            "outcomes": _json_safe(outcomes_list),
+        },
+        "inflections": {
+            "total": len(reviews),
+            "analyzed": len(reviews),
+            "accepted": len(accepted_reviews),
+            "rejected": rejected_count,
+            "by_category": by_category,
+        },
+        "required_categories": list(REQUIRED_CATEGORIES),
+        "per_category": by_category,
+        "reviews": summaries,
+        "fresh_rng_policy": {
+            "derivation": "sha256(public_obs_digest + candidate_index + rollout_index)",
+            "reuses_original_episode_rng": False,
+            "native_closed_loop_reseeds_from_public_snapshot": True,
+        },
+        "exit_distillation_contract": {
+            "schema": SCHEMA_EXIT_RECORD,
+            "accepted_only": True,
+            "records": len(accepted_reviews),
+            "public_obs_included": True,
+            "legal_masks_included": True,
+        },
+    }
+    return _json_safe(report)
+
+
+def _public_obs_b64(arr: Any) -> str:
+    return base64.b64encode(
+        np.ascontiguousarray(arr, dtype=np.float32).tobytes()
+    ).decode("ascii")
+
+
+def _record_from_review(index: int, review: InflectionReview, rollouts_k: int) -> dict[str, Any]:
+    if np is None:
+        raise RuntimeError("numpy is required to serialize ExIt records")
+    if review.public_obs is None:
+        raise ValueError("accepted review is missing public_obs")
+    obs = review.public_obs
+    digest = public_obs_digest(obs)
+    legal_type_mask = _decode_action_type_mask(obs.action_type_mask)
+    candidates_json = []
+    for cand in review.candidates:
+        candidates_json.append(
+            {
+                "action": cand.action.to_dict(),
+                "mean_pwin": _round_or_none(cand.mean_pwin),
+                "se_pwin": _round_or_none(cand.se_pwin),
+                "policy_logp": _round_or_none(cand.policy_logp),
+                "is_original": bool(cand.is_original),
+                "valid": bool(cand.valid),
+                "n_rollouts": int(cand.n_rollouts),
+                "n_cleared": int(cand.n_cleared),
+                "n_lost": int(cand.n_lost),
+                "n_aborted": int(cand.n_aborted),
+                "n_invalid": int(cand.n_invalid),
+                "rollout_seed_ids": list(cand.rollout_seed_ids),
+            }
+        )
+    record = {
+        "schema": SCHEMA_EXIT_RECORD,
+        "index": int(index),
+        "seed_id": validate_exit_train_seed(review.seed_id),
+        "stake": int(review.stake),
+        "decision_index": int(review.decision_index),
+        "phase": str(review.phase),
+        "category": str(review.category),
+        "triggers": list(review.triggers),
+        "public_obs_digest": digest,
+        "public_obs": {
+            "global_b64": _public_obs_b64(obs.global_obs),
+            "physics_summary_b64": _public_obs_b64(obs.physics_summary),
+            "global_dim": int(np.asarray(obs.global_obs).size),
+            "physics_summary_dim": int(np.asarray(obs.physics_summary).size),
+            "obs_version": obs.obs_version,
+        },
+        "legal_mask": {
+            "action_type_mask": int(obs.action_type_mask),
+            "legal_action_types": [
+                int(t) for t in np.flatnonzero(legal_type_mask).tolist()
+            ],
+            "entity_mask_hex": [
+                hex(int(x)) for x in np.asarray(obs.entity_mask).reshape(-1)
+            ],
+            "macro_action_mask": [
+                int(x) for x in np.asarray(obs.macro_action_mask).reshape(-1)
+            ],
+        },
+        "orig_action": review.orig_action.to_dict(),
+        "best_action": review.best_action.to_dict(),
+        "delta_pwin": _round_or_none(review.delta_pwin),
+        "z_score": _round_or_none(review.z_score),
+        "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
+        "orig_se_pwin": _round_or_none(review.orig_se_pwin),
+        "best_mean_pwin": _round_or_none(review.best_mean_pwin),
+        "best_se_pwin": _round_or_none(review.best_se_pwin),
+        "combined_se": _round_or_none(review.combined_se),
+        "reject_reason": review.reject_reason,
+        "rollouts_k": int(rollouts_k),
+        "candidates": candidates_json,
+    }
+    return _json_safe(record)
+
+
+def _dataset_paths(out_path: str | Path) -> tuple[Path, Path]:
+    p = Path(out_path)
+    if p.suffix.lower() == ".npz":
+        return p.with_suffix(".jsonl"), p
+    if p.suffix.lower() == ".jsonl":
+        return p, p.with_suffix(".npz")
+    return Path(str(p) + ".jsonl"), Path(str(p) + ".npz")
+
+
+def write_exit_dataset(
+    reviews: Sequence[InflectionReview],
+    out_path: str | Path,
+    *,
+    include_rejected: bool = False,
+) -> dict[str, Path]:
+    """Write verified ExIt dataset JSONL metadata + NPZ public arrays."""
+    if np is None:
+        raise RuntimeError("numpy is required to write the ExIt dataset")
+    jsonl_path, npz_path = _dataset_paths(out_path)
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    npz_path.parent.mkdir(parents=True, exist_ok=True)
+    selected = [
+        r for r in reviews if bool(r.accepted) or (include_rejected and r.public_obs)
+    ]
+    records: list[dict[str, Any]] = []
+    arrays: dict[str, list[Any]] = {
+        "global_obs": [],
+        "group_obs": [],
+        "cat_ids": [],
+        "pad_mask": [],
+        "physics_summary": [],
+        "action_type_mask": [],
+        "entity_mask": [],
+        "card_active": [],
+        "card_min": [],
+        "card_max": [],
+        "card_allowed": [],
+        "card_forced": [],
+        "play_masks": [],
+        "play_feats": [],
+        "play_counts": [],
+        "disc_masks": [],
+        "disc_feats": [],
+        "disc_counts": [],
+        "legal_action_mask": [],
+        "macro_action_mask": [],
+        "seed_ids": [],
+        "phases": [],
+        "categories": [],
+        "decision_indices": [],
+        "stakes": [],
+        "orig_action_type": [],
+        "orig_entity_slot": [],
+        "orig_card_mask": [],
+        "orig_target_mask": [],
+        "best_action_type": [],
+        "best_entity_slot": [],
+        "best_card_mask": [],
+        "best_target_mask": [],
+        "delta_pwin": [],
+        "z_score": [],
+        "orig_mean_pwin": [],
+        "orig_se_pwin": [],
+        "best_mean_pwin": [],
+        "best_se_pwin": [],
+        "accepted": [],
+    }
+    for idx, review in enumerate(selected):
+        rollouts_k = int(review.candidates[0].n_rollouts) if review.candidates else 0
+        record = _record_from_review(idx, review, rollouts_k)
+        records.append(record)
+        obs = review.public_obs
+        assert obs is not None
+        arrays["global_obs"].append(np.asarray(obs.global_obs, dtype=np.float32))
+        arrays["group_obs"].append(np.asarray(obs.group_obs, dtype=np.float32))
+        arrays["cat_ids"].append(np.asarray(obs.cat_ids, dtype=np.int64))
+        arrays["pad_mask"].append(np.asarray(obs.pad_mask, dtype=np.uint8))
+        arrays["physics_summary"].append(
+            np.asarray(obs.physics_summary, dtype=np.float32)
+        )
+        arrays["action_type_mask"].append(np.uint32(obs.action_type_mask))
+        arrays["entity_mask"].append(np.asarray(obs.entity_mask, dtype=np.uint64))
+        arrays["card_active"].append(np.asarray(obs.card_active, dtype=np.uint8))
+        arrays["card_min"].append(np.asarray(obs.card_min, dtype=np.uint8))
+        arrays["card_max"].append(np.asarray(obs.card_max, dtype=np.uint8))
+        arrays["card_allowed"].append(np.asarray(obs.card_allowed, dtype=np.uint32))
+        arrays["card_forced"].append(np.asarray(obs.card_forced, dtype=np.uint32))
+        arrays["play_masks"].append(np.asarray(obs.play_masks, dtype=np.uint16))
+        arrays["play_feats"].append(np.asarray(obs.play_feats, dtype=np.float32))
+        arrays["play_counts"].append(np.int32(int(obs.play_counts)))
+        arrays["disc_masks"].append(np.asarray(obs.disc_masks, dtype=np.uint16))
+        arrays["disc_feats"].append(np.asarray(obs.disc_feats, dtype=np.float32))
+        arrays["disc_counts"].append(np.int32(int(obs.disc_counts)))
+        arrays["legal_action_mask"].append(
+            _decode_action_type_mask(obs.action_type_mask).astype(np.uint8)
+        )
+        arrays["macro_action_mask"].append(
+            np.asarray(obs.macro_action_mask, dtype=np.uint8)
+        )
+        arrays["seed_ids"].append(str(review.seed_id))
+        arrays["phases"].append(str(review.phase))
+        arrays["categories"].append(str(review.category))
+        arrays["decision_indices"].append(np.int64(review.decision_index))
+        arrays["stakes"].append(np.int64(review.stake))
+        arrays["orig_action_type"].append(np.uint8(review.orig_action.action_type))
+        arrays["orig_entity_slot"].append(np.uint8(review.orig_action.entity_slot))
+        arrays["orig_card_mask"].append(np.uint32(review.orig_action.card_mask))
+        arrays["orig_target_mask"].append(np.uint32(review.orig_action.target_mask))
+        arrays["best_action_type"].append(np.uint8(review.best_action.action_type))
+        arrays["best_entity_slot"].append(np.uint8(review.best_action.entity_slot))
+        arrays["best_card_mask"].append(np.uint32(review.best_action.card_mask))
+        arrays["best_target_mask"].append(np.uint32(review.best_action.target_mask))
+        arrays["delta_pwin"].append(np.float64(review.delta_pwin))
+        arrays["z_score"].append(np.float64(review.z_score))
+        arrays["orig_mean_pwin"].append(np.float64(review.orig_mean_pwin))
+        arrays["orig_se_pwin"].append(np.float64(review.orig_se_pwin))
+        arrays["best_mean_pwin"].append(np.float64(review.best_mean_pwin))
+        arrays["best_se_pwin"].append(np.float64(review.best_se_pwin))
+        arrays["accepted"].append(np.uint8(1 if review.accepted else 0))
+    with jsonl_path.open("w", encoding="utf-8") as fh:
+        for record in records:
+            fh.write(json.dumps(record, separators=(",", ":"), ensure_ascii=False) + "\n")
+    npz_payload: dict[str, Any] = {
+        "schema": np.asarray(SCHEMA_EXIT_DATASET),
+        "n_records": np.asarray(len(records), dtype=np.int64),
+    }
+    for key, values in arrays.items():
+        if not values:
+            if key in ("seed_ids", "phases", "categories"):
+                npz_payload[key] = np.asarray([], dtype="<U1")
+            elif key in ("action_type_mask",):
+                npz_payload[key] = np.asarray([], dtype=np.uint32)
+            elif key in ("entity_mask",):
+                npz_payload[key] = np.zeros((0, NUM_POINTER_ACTION_TYPES), dtype=np.uint64)
+            elif key == "legal_action_mask":
+                npz_payload[key] = np.zeros(
+                    (0, NUM_POINTER_ACTION_TYPES), dtype=np.uint8
+                )
+            elif key == "macro_action_mask":
+                npz_payload[key] = np.zeros((0, NUM_MACRO_ACTIONS), dtype=np.uint8)
+            else:
+                npz_payload[key] = np.asarray([], dtype=np.float64)
+        else:
+            npz_payload[key] = np.stack(values, axis=0)
+    np.savez_compressed(npz_path, **npz_payload)
+    return {"jsonl": jsonl_path, "npz": npz_path}
+
+
+def load_exit_dataset(
+    out_path: str | Path,
+) -> dict[str, Any]:
+    """Load a written ExIt dataset (JSONL records + NPZ arrays)."""
+    if np is None:
+        raise RuntimeError("numpy is required to load the ExIt dataset")
+    jsonl_path, npz_path = _dataset_paths(out_path)
+    records: list[dict[str, Any]] = []
+    if jsonl_path.exists():
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                records.append(json.loads(line))
+    arrays: dict[str, Any] = {}
+    if npz_path.exists():
+        with np.load(npz_path, allow_pickle=False) as payload:
+            for key in payload.files:
+                arrays[key] = payload[key]
+    return {
+        "jsonl_path": jsonl_path,
+        "npz_path": npz_path,
+        "records": records,
+        "arrays": arrays,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Orchestrator
+# ---------------------------------------------------------------------------
+def run_postgame_review(
+    *,
+    config: ReviewConfig,
+    checkpoint: str | Path,
+    out_dataset: str | Path,
+    out_report: str | Path,
+) -> dict[str, Any]:
+    """Execute the full lost-game review pipeline and persist report + dataset."""
+    _require_torch_deps()
+    config.validate()
+    torch.set_num_threads(max(1, int(config.torch_threads)))
+    device = torch.device("cpu")
+    model, _cfg, obs_version, physics_skip, physics_skip_dim = load_review_model(
+        checkpoint, use_ema=bool(config.use_ema), device="cpu"
+    )
+    outcomes = _run_seed_outcomes(
+        model=model,
+        cfg=config,
+        obs_version=obs_version,
+        physics_skip=physics_skip,
+        physics_skip_dim=physics_skip_dim,
+        device=device,
+    )
+    lost_rows = [row for row in outcomes if not bool(row.get("won", False))]
+    lost_rows.sort(key=lambda row: int(str(row.get("seed", "")).split("_")[-1]))
+    reviews: list[InflectionReview] = []
+    for row in lost_rows:
+        if len(reviews) >= int(config.max_inflections):
+            break
+        seed = validate_exit_train_seed(str(row.get("seed", "")))
+        seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
+        remaining = int(config.max_inflections) - len(reviews)
+        seed_reviews = _replay_lost_seed(
+            model=model,
+            cfg=config,
+            seed_index=seed_index,
+            expected_seed=seed,
+            obs_version=obs_version,
+            physics_skip=physics_skip,
+            physics_skip_dim=physics_skip_dim,
+            device=device,
+            remaining_budget=remaining,
+        )
+        reviews.extend(seed_reviews)
+    dataset_paths = write_exit_dataset(reviews, out_dataset)
+    report = build_autopsy_report(
+        config=config,
+        outcomes=outcomes,
+        reviews=reviews,
+        checkpoint_name=Path(str(checkpoint)).name,
+        obs_version=obs_version,
+    )
+    report["dataset"] = {
+        "jsonl": dataset_paths["jsonl"].name,
+        "npz": dataset_paths["npz"].name,
+        "records": int(len([r for r in reviews if r.accepted])),
+    }
+    report_path = Path(out_report)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(_json_safe(report), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return report
