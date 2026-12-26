@@ -98,7 +98,7 @@ DEFAULT_WHITE_GUARD_PCT = 82.0
 _PPO_LINE_RE = re.compile(
     r"\[ppo\]\s+cycle=(\d+)\s+beta=([-\deE.+]+)\s+pre_ev=([-\deE.+]+)"
     r".*?val_mean=([-\deE.+]+)\s+approx_kl=([-\deE.+]+)"
-    r".*?vf=([-\deE.+]+)\s+kl_t1=([-\deE.+]+)\s+kl_t15=([-\deE.+]+)"
+    r".*?vf=([-\deE.+]+)(?:\s+val_calib=[-\deE.+]+)?\s+kl_t1=([-\deE.+]+)\s+kl_t15=([-\deE.+]+)"
     r".*?macro_ent=([-\deE.+]+)\s+ptr_ent=([-\deE.+]+)"
     r".*?sub_ent=([-\deE.+]+)"
 )
