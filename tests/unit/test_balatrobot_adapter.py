@@ -1,0 +1,2137 @@
+"""CPU-only tests for the Windows 11 / coder/balatrobot JSON-RPC 2.0 adapter.
+
+All model inference in this module explicitly uses ``device="cpu"``. Torch-dependent
+tests skip when torch/numpy are unavailable (lightweight Python discovery still runs
+the stdlib client/translator/mock-server tests).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from balatro_fsd.bridge.balatrobot_adapter import (
+    ActionTranslator,
+    BalatroBotProtocolError,
+    BalatroBotRPCClient,
+    BalatroBotRPCError,
+    BalatroBotTransportError,
+    IllegalActionError,
+    RPCCommand,
+    StateTranslationError,
+    StateTranslator,
+    UnsupportedActionError,
+)
+from balatro_fsd.schema import validate_mask_dict, validate_snapshot_dict
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES_DIR = REPO / "tests" / "fixtures"
+HAS_TORCH = importlib.util.find_spec("torch") is not None
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+
+SUIT_NAME_TO_LETTER = {"Hearts": "H", "Diamonds": "D", "Clubs": "C", "Spades": "S"}
+RANK_NAME_TO_LETTER = {
+    "2": "2",
+    "3": "3",
+    "4": "4",
+    "5": "5",
+    "6": "6",
+    "7": "7",
+    "8": "8",
+    "9": "9",
+    "10": "T",
+    "Jack": "J",
+    "Queen": "Q",
+    "King": "K",
+    "Ace": "A",
+}
+DECK_SUITS = ("H", "D", "C", "S")
+DECK_RANKS = ("2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A")
+
+
+def _artifact_path(name: str) -> Path | None:
+    candidates = [REPO / "artifacts" / name]
+    env_dir = os.environ.get("BALATRO_FSD_ARTIFACTS_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / name)
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-common-dir"],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            common = Path(proc.stdout.strip())
+            if not common.is_absolute():
+                common = (REPO / common).resolve()
+            candidates.append(common.parent / "artifacts" / name)
+    except Exception:
+        pass
+    for path in candidates:
+        if path.exists():
+            return path
+    return None
+
+
+def _fixture_payload(name: str) -> dict[str, Any]:
+    return json.loads((FIXTURES_DIR / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def _base_hands() -> dict[str, dict[str, Any]]:
+    snapshot = _fixture_payload("selecting_hand")["snapshot"]
+    out: dict[str, dict[str, Any]] = {}
+    for idx, hand in enumerate(snapshot["poker_hands"]):
+        out[hand["name"]] = {
+            "order": idx + 1,
+            "level": hand["level"],
+            "chips": hand["chips"],
+            "mult": hand["mult"],
+            "played": hand["played"],
+            "played_this_round": 0,
+            "example": [],
+        }
+    return out
+
+
+def _bcard(
+    key: str,
+    *,
+    sort_id: int,
+    set_name: str,
+    label: str,
+    suit_letter: str | None = None,
+    rank_letter: str | None = None,
+    modifier: dict[str, Any] | None = None,
+    state: dict[str, Any] | None = None,
+    cost: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    value: dict[str, Any] = {"effect": label}
+    if suit_letter is not None:
+        value["suit"] = suit_letter
+    if rank_letter is not None:
+        value["rank"] = rank_letter
+    return {
+        "id": sort_id,
+        "key": key,
+        "set": set_name,
+        "label": label,
+        "value": value,
+        "modifier": modifier if modifier else [],
+        "state": state if state else [],
+        "cost": cost if cost is not None else {"sell": 1, "buy": 1},
+    }
+
+
+def _area(cards: list[dict[str, Any]], *, limit: int) -> dict[str, Any]:
+    return {
+        "count": len(cards),
+        "limit": limit,
+        "cards": cards,
+        "highlighted_limit": 5 if limit == 8 else 1,
+    }
+
+
+def _blinds(
+    *,
+    small_status: str = "CURRENT",
+    big_status: str = "UPCOMING",
+    boss_status: str = "UPCOMING",
+    small_tag: str = "Polychrome Tag",
+    big_tag: str = "Investment Tag",
+    boss_name: str = "The Manacle",
+    boss_score: float = 600.0,
+) -> dict[str, Any]:
+    return {
+        "small": {
+            "type": "SMALL",
+            "status": small_status,
+            "name": "Small Blind",
+            "effect": "",
+            "score": 300.0,
+            "tag_name": small_tag,
+            "tag_effect": small_tag,
+        },
+        "big": {
+            "type": "BIG",
+            "status": big_status,
+            "name": "Big Blind",
+            "effect": "",
+            "score": 450.0,
+            "tag_name": big_tag,
+            "tag_effect": big_tag,
+        },
+        "boss": {
+            "type": "BOSS",
+            "status": boss_status,
+            "name": boss_name,
+            "effect": boss_name,
+            "score": boss_score,
+            "tag_name": "",
+            "tag_effect": "",
+        },
+    }
+
+
+def _standard_deck_cards(exclude_keys: set[str], *, start_id: int = 100) -> list[dict[str, Any]]:
+    cards: list[dict[str, Any]] = []
+    sort_id = start_id
+    for suit in DECK_SUITS:
+        for rank in DECK_RANKS:
+            key = f"{suit}_{rank}"
+            if key in exclude_keys:
+                continue
+            cards.append(
+                _bcard(
+                    key,
+                    sort_id=sort_id,
+                    set_name="DEFAULT",
+                    label="Base Card",
+                    suit_letter=suit,
+                    rank_letter=rank,
+                    state={"hidden": True},
+                    cost={"sell": 1, "buy": 1},
+                )
+            )
+            sort_id += 1
+    return cards
+
+
+def _hand_cards_from_fixture() -> list[dict[str, Any]]:
+    snapshot = _fixture_payload("selecting_hand")["snapshot"]
+    cards: list[dict[str, Any]] = []
+    for card in snapshot["hand"]:
+        suit_letter = SUIT_NAME_TO_LETTER[card["suit"]]
+        rank_letter = RANK_NAME_TO_LETTER[card["rank"]]
+        cards.append(
+            _bcard(
+                f"{suit_letter}_{rank_letter}",
+                sort_id=int(card["sort_id"]),
+                set_name="DEFAULT",
+                label="Base Card",
+                suit_letter=suit_letter,
+                rank_letter=rank_letter,
+                cost={"sell": 1, "buy": 1},
+            )
+        )
+    return cards
+
+
+def _base_gamestate(
+    *,
+    state: str = "SELECTING_HAND",
+    hand: list[dict[str, Any]] | None = None,
+    deck_cards: list[dict[str, Any]] | None = None,
+    jokers: list[dict[str, Any]] | None = None,
+    consumables: list[dict[str, Any]] | None = None,
+    shop: list[dict[str, Any]] | None = None,
+    vouchers: list[dict[str, Any]] | None = None,
+    packs: list[dict[str, Any]] | None = None,
+    pack: list[dict[str, Any]] | None = None,
+    blinds: dict[str, Any] | None = None,
+    money: int = 4,
+    round_num: int = 1,
+    ante_num: int = 1,
+    deck: str = "RED",
+    stake: str = "WHITE",
+    round_info: dict[str, Any] | None = None,
+    used_vouchers: dict[str, str] | None = None,
+    hands: dict[str, dict[str, Any]] | None = None,
+    joker_limit: int = 5,
+    consumable_limit: int = 2,
+    hand_limit: int = 8,
+) -> dict[str, Any]:
+    hand_cards = [] if hand is None else list(hand)
+    cards = list(deck_cards) if deck_cards is not None else _standard_deck_cards(set())
+    gs: dict[str, Any] = {
+        "state": state,
+        "round_num": round_num,
+        "ante_num": ante_num,
+        "money": money,
+        "won": False,
+        "deck": deck,
+        "stake": stake,
+        "seed": "PUBLIC_STATE_ONLY_TEST_SEED",
+        "used_vouchers": used_vouchers if used_vouchers is not None else {},
+        "hands": _base_hands() if hands is None else hands,
+        "round": round_info
+        if round_info is not None
+        else {
+            "hands_left": 4,
+            "hands_played": 0,
+            "discards_left": 4,
+            "discards_used": 0,
+            "reroll_cost": 5,
+            "chips": 0,
+        },
+        "blinds": _blinds() if blinds is None else blinds,
+        "jokers": _area([] if jokers is None else jokers, limit=joker_limit),
+        "consumables": _area([] if consumables is None else consumables, limit=consumable_limit),
+        "cards": _area(cards, limit=52),
+        "hand": _area(hand_cards, limit=hand_limit),
+    }
+    if shop is not None:
+        gs["shop"] = _area(shop, limit=4)
+    if vouchers is not None:
+        gs["vouchers"] = _area(vouchers, limit=2)
+    if packs is not None:
+        gs["packs"] = _area(packs, limit=2)
+    if pack is not None:
+        gs["pack"] = _area(pack, limit=5)
+    return gs
+
+
+def _canonical_defaults_snapshot() -> dict[str, Any]:
+    return {
+        "schema_version": "1.0.0",
+        "phase": "game_over",
+        "ante": 1,
+        "round": 0,
+        "stake": 1,
+        "won": False,
+        "dollars": 0,
+        "interest_cap": 25,
+        "reroll_cost": 5,
+        "hands_left": 0,
+        "discards_left": 0,
+        "chips": 0.0,
+        "blind_chips": 0.0,
+        "blind": None,
+        "hand": [],
+        "jokers": [],
+        "joker_limit": 5,
+        "consumables": [],
+        "consumable_limit": 2,
+        "shop_items": [],
+        "shop_vouchers": [],
+        "shop_boosters": [],
+        "pack_cards": [],
+        "deck_remaining": 0,
+        "deck_total": 0,
+        "poker_hands": [],
+        "deck_summary": {
+            "suit_counts": [0, 0, 0, 0],
+            "face_cards": 0,
+            "aces": 0,
+            "enhanced_cards": 0,
+            "steel_cards": 0,
+            "glass_cards": 0,
+            "gold_cards": 0,
+            "edition_cards": 0,
+            "seal_cards": 0,
+            "full_deck_rank_counts": [0] * 13,
+            "remaining_suit_counts": [0, 0, 0, 0],
+            "remaining_rank_counts": [0] * 13,
+            "full_enhancement_counts": [0] * 8,
+            "full_seal_counts": [0] * 4,
+            "full_edition_counts": [0] * 4,
+            "remaining_enhancement_counts": [0] * 8,
+            "remaining_seal_counts": [0] * 4,
+            "remaining_edition_counts": [0] * 4,
+        },
+        "upcoming_boss_key": None,
+        "blind_tags": [None, None],
+        "used_vouchers": [],
+        "free_rerolls": 0,
+        "held_tags": [],
+        "blind_on_deck": None,
+        "pack_choices_left": 0,
+        "last_tarot_planet": None,
+        "round_played_hands": [],
+        "most_played_hand": None,
+        "round_idol_suit": None,
+        "round_idol_rank": None,
+        "round_mail_rank": None,
+        "round_ancient_suit": None,
+        "round_castle_suit": None,
+        "skips": 0,
+        "hands_played": 0,
+        "unused_discards": 0,
+        "hand_size": 8,
+        "bankrupt_at": 0,
+        "shop_free": False,
+        "back": "",
+        "no_blind_reward_small": False,
+        "stake_scaling": 0.0,
+        "enable_eternals_in_shop": False,
+        "enable_perishables_in_shop": False,
+        "enable_rentals_in_shop": False,
+        "no_interest": False,
+        "interest_amount": 1,
+        "rental_rate": 3,
+        "ante_scaling": 1.0,
+        "money_per_hand": 1,
+        "money_per_discard": 0,
+        "spectral_rate": 0.0,
+    }
+
+
+def _canonical_mask_defaults(phase: str = "selecting_hand") -> dict[str, Any]:
+    return {
+        "phase": phase,
+        "can_select_blind": False,
+        "can_skip_blind": False,
+        "can_reroll_boss": False,
+        "can_play_hand": False,
+        "can_discard": False,
+        "hand_size": 0,
+        "forced_hand_indices": [],
+        "can_cash_out": False,
+        "can_reroll": False,
+        "can_next_round": False,
+        "buyable_shop_indices": [],
+        "redeemable_voucher_indices": [],
+        "openable_booster_indices": [],
+        "sellable_joker_indices": [],
+        "sellable_consumable_indices": [],
+        "usable_consumable_indices": [],
+        "usable_consumable_choices": [],
+        "buy_and_use_choices": [],
+        "pickable_pack_indices": [],
+        "pickable_pack_choices": [],
+        "can_skip_pack": False,
+        "legal_action_count": 0,
+    }
+
+
+def _selecting_hand_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    fixture = _fixture_payload("selecting_hand")
+    hand_cards = _hand_cards_from_fixture()
+    hand_keys = {c["key"] for c in hand_cards}
+    deck_cards = _standard_deck_cards(hand_keys)
+    gamestate = _base_gamestate(
+        state="SELECTING_HAND",
+        hand=hand_cards,
+        deck_cards=deck_cards,
+        blinds=_blinds(small_status="CURRENT"),
+        money=4,
+        round_num=1,
+        ante_num=1,
+    )
+    expected = _canonical_defaults_snapshot()
+    for key, value in fixture["snapshot"].items():
+        expected[key] = copy.deepcopy(value)
+    expected["blind"] = {
+        **expected["blind"],
+        "mouth_hand": None,
+        "eye_hands": [],
+    }
+    expected["no_interest"] = False
+    expected["interest_amount"] = 1
+    expected["rental_rate"] = 3
+    expected["ante_scaling"] = 1.0
+    expected["money_per_hand"] = 1
+    expected["money_per_discard"] = 0
+    expected["spectral_rate"] = 0.0
+    expected["blind_tags"] = ["tag_polychrome", "tag_investment"]
+    expected["upcoming_boss_key"] = "bl_manacle"
+    expected["round_idol_suit"] = None
+    expected["round_idol_rank"] = None
+    expected["round_mail_rank"] = None
+    expected["round_ancient_suit"] = None
+    expected["round_castle_suit"] = None
+    expected["round_played_hands"] = [False] * 12
+    expected["most_played_hand"] = "High Card"
+    # Standard-deck-minus-hand remaining counts match the fixture; full-deck counts are
+    # not exposed by balatrobot gamestate and stay at canonical zeros.
+    ds = fixture["snapshot"]["deck_summary"]
+    expected["deck_summary"] = {
+        "suit_counts": [0, 0, 0, 0],
+        "face_cards": 0,
+        "aces": 0,
+        "enhanced_cards": 0,
+        "steel_cards": 0,
+        "glass_cards": 0,
+        "gold_cards": 0,
+        "edition_cards": 0,
+        "seal_cards": 0,
+        "full_deck_rank_counts": [0] * 13,
+        "remaining_suit_counts": copy.deepcopy(ds["remaining_suit_counts"]),
+        "remaining_rank_counts": copy.deepcopy(ds["remaining_rank_counts"]),
+        "full_enhancement_counts": [0] * 8,
+        "full_seal_counts": [0] * 4,
+        "full_edition_counts": [0] * 4,
+        "remaining_enhancement_counts": [0] * 8,
+        "remaining_seal_counts": [0] * 4,
+        "remaining_edition_counts": [0] * 4,
+    }
+    expected_mask = copy.deepcopy(fixture["mask"])
+    expected_mask["sellable_consumable_indices"] = []
+    return gamestate, expected, expected_mask
+
+
+def _joker_blueprint(*, sort_id: int = 101, sell: int = 5, buy: int = 10) -> dict[str, Any]:
+    return _bcard(
+        "j_blueprint",
+        sort_id=sort_id,
+        set_name="JOKER",
+        label="Blueprint",
+        cost={"sell": sell, "buy": buy},
+    )
+
+
+def _consumable_pluto(*, sort_id: int = 102, sell: int = 1, buy: int = 3) -> dict[str, Any]:
+    return _bcard(
+        "c_pluto",
+        sort_id=sort_id,
+        set_name="PLANET",
+        label="Pluto",
+        modifier={"enhancement": "HAND UPGRADE"},
+        cost={"sell": sell, "buy": buy},
+    )
+
+
+def _voucher_crystal_ball(*, sort_id: int = 103, buy: int = 10) -> dict[str, Any]:
+    return _bcard(
+        "v_crystal_ball",
+        sort_id=sort_id,
+        set_name="VOUCHER",
+        label="Crystal Ball",
+        cost={"sell": 5, "buy": buy},
+    )
+
+
+def _booster_buffoon(*, sort_id: int = 104, buy: int = 4) -> dict[str, Any]:
+    return _bcard(
+        "p_buffoon_normal_1",
+        sort_id=sort_id,
+        set_name="BOOSTER",
+        label="Buffoon Pack",
+        cost={"sell": 2, "buy": buy},
+    )
+
+
+def _shop_item_expected(
+    index: int,
+    key: str,
+    name: str,
+    set_name: str,
+    cost: int,
+    *,
+    is_joker: bool = False,
+) -> dict[str, Any]:
+    return {
+        "index": index,
+        "key": key,
+        "name": name,
+        "set": set_name,
+        "cost": cost,
+        "edition": None,
+        "chips_val": 0.0,
+        "mult_val": 0.0,
+        "x_mult_val": 1.0 if is_joker else 0.0,
+        "is_scaling": False,
+        "scaling_counter": 0.0,
+        "eternal": False,
+        "perishable": False,
+        "rental": False,
+        "perish_tally": 0.0,
+        "rank": None,
+        "suit": None,
+        "base_chips": 0.0,
+        "is_playing_card": False,
+        "enhancement": None,
+        "seal": None,
+    }
+
+
+def _full_standard_deck_summary() -> dict[str, Any]:
+    ds = _canonical_defaults_snapshot()["deck_summary"]
+    ds["remaining_suit_counts"] = [13, 13, 13, 13]
+    ds["remaining_rank_counts"] = [4] * 13
+    return ds
+
+
+def _shop_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    gamestate = _base_gamestate(
+        state="SHOP",
+        hand=[],
+        deck_cards=_standard_deck_cards(set()),
+        jokers=[_joker_blueprint()],
+        consumables=[],
+        shop=[_joker_blueprint(sort_id=201), _consumable_pluto(sort_id=202)],
+        vouchers=[_voucher_crystal_ball()],
+        packs=[_booster_buffoon()],
+        blinds=_blinds(small_status="DEFEATED"),
+        money=20,
+        round_num=2,
+        ante_num=1,
+    )
+    expected = _canonical_defaults_snapshot()
+    expected.update(
+        {
+            "phase": "shop",
+            "ante": 1,
+            "round": 2,
+            "stake": 1,
+            "won": False,
+            "dollars": 20,
+            "interest_cap": 25,
+            "reroll_cost": 5,
+            "hands_left": 4,
+            "discards_left": 4,
+            "chips": 0.0,
+            "blind_chips": 0.0,
+            "blind": None,
+            "hand": [],
+            "jokers": [
+                {
+                    "index": 0,
+                    "sort_id": 101,
+                    "key": "j_blueprint",
+                    "name": "Blueprint",
+                    "edition": None,
+                    "sell_cost": 5,
+                    "eternal": False,
+                    "perishable": False,
+                    "rental": False,
+                    "debuffed": False,
+                    "chips_val": 0.0,
+                    "mult_val": 0.0,
+                    "x_mult_val": 1.0,
+                    "is_scaling": False,
+                    "scaling_counter": 0.0,
+                    "perish_tally": 0.0,
+                }
+            ],
+            "joker_limit": 5,
+            "consumables": [],
+            "consumable_limit": 2,
+            "shop_items": [
+                _shop_item_expected(0, "j_blueprint", "Blueprint", "Joker", 10, is_joker=True),
+                _shop_item_expected(1, "c_pluto", "Pluto", "Planet", 3),
+            ],
+            "shop_vouchers": [
+                _shop_item_expected(0, "v_crystal_ball", "Crystal Ball", "Voucher", 10)
+            ],
+            "shop_boosters": [
+                _shop_item_expected(0, "p_buffoon_normal_1", "Buffoon Pack", "Booster", 4)
+            ],
+            "pack_cards": [],
+            "deck_remaining": 52,
+            "deck_total": 52,
+            "poker_hands": _fixture_payload("selecting_hand")["snapshot"]["poker_hands"],
+            "deck_summary": _full_standard_deck_summary(),
+            "upcoming_boss_key": "bl_manacle",
+            "blind_tags": ["tag_polychrome", "tag_investment"],
+            "used_vouchers": [],
+            "blind_on_deck": "Small",
+            "most_played_hand": "High Card",
+            "round_played_hands": [False] * 12,
+            "back": "b_red",
+        }
+    )
+    expected_mask = _canonical_mask_defaults("shop")
+    expected_mask.update(
+        {
+            "can_reroll": True,
+            "can_next_round": True,
+            "buyable_shop_indices": [0, 1],
+            "buy_and_use_choices": [{"index": 1, "targets": None}],
+            "redeemable_voucher_indices": [0],
+            "openable_booster_indices": [0],
+            "sellable_joker_indices": [0],
+            "legal_action_count": 8,
+        }
+    )
+    return gamestate, expected, expected_mask
+
+
+def _pack_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    gamestate = _base_gamestate(
+        state="SMODS_BOOSTER_OPENED",
+        hand=[],
+        deck_cards=_standard_deck_cards(set()),
+        jokers=[],
+        consumables=[],
+        shop=[],
+        vouchers=[],
+        packs=[],
+        pack=[_joker_blueprint(sort_id=301, sell=2, buy=5), _consumable_pluto(sort_id=302)],
+        blinds=_blinds(small_status="DEFEATED"),
+        money=10,
+        round_num=1,
+        ante_num=1,
+    )
+    expected = _canonical_defaults_snapshot()
+    expected.update(
+        {
+            "phase": "pack_opening",
+            "ante": 1,
+            "round": 1,
+            "stake": 1,
+            "won": False,
+            "dollars": 10,
+            "interest_cap": 25,
+            "reroll_cost": 5,
+            "hands_left": 4,
+            "discards_left": 4,
+            "chips": 0.0,
+            "blind_chips": 0.0,
+            "blind": None,
+            "hand": [],
+            "jokers": [],
+            "joker_limit": 5,
+            "consumables": [],
+            "consumable_limit": 2,
+            "shop_items": [],
+            "shop_vouchers": [],
+            "shop_boosters": [],
+            "pack_cards": [
+                _shop_item_expected(0, "j_blueprint", "Blueprint", "Joker", 5, is_joker=True),
+                _shop_item_expected(1, "c_pluto", "Pluto", "Planet", 3),
+            ],
+            "deck_remaining": 52,
+            "deck_total": 52,
+            "poker_hands": _fixture_payload("selecting_hand")["snapshot"]["poker_hands"],
+            "deck_summary": _full_standard_deck_summary(),
+            "upcoming_boss_key": "bl_manacle",
+            "blind_tags": ["tag_polychrome", "tag_investment"],
+            "used_vouchers": [],
+            "blind_on_deck": "Small",
+            "pack_choices_left": 0,
+            "most_played_hand": "High Card",
+            "round_played_hands": [False] * 12,
+            "back": "b_red",
+        }
+    )
+    expected_mask = _canonical_mask_defaults("pack_opening")
+    expected_mask.update(
+        {
+            "pickable_pack_indices": [0, 1],
+            "pickable_pack_choices": [
+                {"index": 0, "targets": None},
+                {"index": 1, "targets": None},
+            ],
+            "can_skip_pack": True,
+            "legal_action_count": 3,
+        }
+    )
+    return gamestate, expected, expected_mask
+
+
+# ---------------------------------------------------------------------------
+# Mock JSON-RPC 2.0 HTTP server
+# ---------------------------------------------------------------------------
+
+
+class _MockRPCError(Exception):
+    def __init__(self, code: int, message: str, name: str = "INTERNAL_ERROR") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.name = name
+
+
+class MockBalatrobotServer:
+    def __init__(
+        self,
+        handler: Any | None = None,
+        *,
+        gamestate: dict[str, Any] | None = None,
+        response_delay_s: float = 0.0,
+        raw_response: bytes | None = None,
+        raw_status: int = 200,
+    ) -> None:
+        self.handler = handler
+        self.gamestate = gamestate
+        self.response_delay_s = float(response_delay_s)
+        self.raw_response = raw_response
+        self.raw_status = int(raw_status)
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                body = b'{"error":"method not allowed"}'
+                self.send_response(405)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:  # noqa: N802
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(length)
+                    if outer.raw_response is not None:
+                        self.send_response(outer.raw_status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(outer.raw_response)))
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(outer.raw_response)
+                        self.close_connection = True
+                        return
+                    body = json.loads(raw.decode("utf-8"))
+                    with outer.lock:
+                        outer.requests.append(body)
+                    if outer.response_delay_s > 0:
+                        time.sleep(outer.response_delay_s)
+                    rid = body.get("id")
+                    method = body.get("method")
+                    params = body.get("params") or {}
+                    try:
+                        if outer.handler is None:
+                            if method == "health":
+                                result: Any = {"status": "ok"}
+                            elif method == "gamestate":
+                                result = copy.deepcopy(outer.gamestate)
+                            else:
+                                raise _MockRPCError(
+                                    -32002, f"unsupported method {method}", "INVALID_STATE"
+                                )
+                        else:
+                            result = outer.handler(method, params)
+                    except _MockRPCError as exc:
+                        response = {
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": exc.code,
+                                "message": exc.message,
+                                "data": {"name": exc.name},
+                            },
+                            "id": rid,
+                        }
+                    except Exception as exc:
+                        response = {
+                            "jsonrpc": "2.0",
+                            "error": {
+                                "code": -32000,
+                                "message": f"{type(exc).__name__}: {exc}",
+                                "data": {"name": "INTERNAL_ERROR"},
+                            },
+                            "id": rid,
+                        }
+                    else:
+                        response = {"jsonrpc": "2.0", "result": result, "id": rid}
+                    data = json.dumps(response).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.close_connection = True
+                except BrokenPipeError, ConnectionResetError:
+                    return
+                except Exception:
+                    return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.port = int(self.httpd.server_address[1])
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2.0)
+
+
+def _make_scripted_chain_handler(states: list[dict[str, Any]]):
+    index = {"i": 0}
+    allowed = {
+        "BLIND_SELECT": {"select", "skip"},
+        "SELECTING_HAND": {"play", "discard", "use", "sell"},
+        "ROUND_EVAL": {"cash_out"},
+        "SHOP": {"buy", "reroll", "next_round", "sell", "use"},
+        "SMODS_BOOSTER_OPENED": {"pack"},
+        "GAME_OVER": set(),
+    }
+    lock = threading.Lock()
+
+    def handler(method: str, params: dict[str, Any]) -> Any:
+        with lock:
+            if method == "health":
+                return {"status": "ok"}
+            cur = states[min(index["i"], len(states) - 1)]
+            if method == "gamestate":
+                return copy.deepcopy(cur)
+            state_name = str(cur.get("state", "UNKNOWN"))
+            if method not in allowed.get(state_name, set()):
+                raise _MockRPCError(
+                    -32002,
+                    f"method {method!r} not allowed in {state_name}",
+                    "INVALID_STATE",
+                )
+            index["i"] = min(index["i"] + 1, len(states) - 1)
+            nxt = states[min(index["i"], len(states) - 1)]
+            return copy.deepcopy(nxt)
+
+    return handler
+
+
+def _e2e_states() -> list[dict[str, Any]]:
+    hand_cards = _hand_cards_from_fixture()
+    hand_keys = {c["key"] for c in hand_cards}
+    blind_select = _base_gamestate(
+        state="BLIND_SELECT",
+        hand=[],
+        deck_cards=_standard_deck_cards(set()),
+        blinds=_blinds(small_status="SELECT"),
+        money=4,
+        round_num=0,
+        ante_num=1,
+    )
+    selecting = _selecting_hand_case()[0]
+    round_eval = _base_gamestate(
+        state="ROUND_EVAL",
+        hand=[],
+        deck_cards=_standard_deck_cards(hand_keys),
+        blinds=_blinds(small_status="DEFEATED"),
+        money=4,
+        round_num=1,
+        ante_num=1,
+        round_info={
+            "hands_left": 2,
+            "hands_played": 1,
+            "discards_left": 2,
+            "discards_used": 0,
+            "reroll_cost": 5,
+            "chips": 548,
+        },
+    )
+    shop = _base_gamestate(
+        state="SHOP",
+        hand=[],
+        deck_cards=_standard_deck_cards(set()),
+        jokers=[],
+        consumables=[],
+        shop=[_joker_blueprint(sort_id=401)],
+        vouchers=[],
+        packs=[_booster_buffoon(sort_id=402)],
+        blinds=_blinds(small_status="DEFEATED"),
+        money=20,
+        round_num=1,
+        ante_num=1,
+    )
+    pack = _pack_case()[0]
+    game_over = _base_gamestate(
+        state="GAME_OVER",
+        hand=[],
+        deck_cards=_standard_deck_cards(set()),
+        blinds=_blinds(small_status="DEFEATED"),
+        money=0,
+        round_num=1,
+        ante_num=1,
+    )
+    return [blind_select, selecting, round_eval, shop, pack, shop, game_over]
+
+
+# ---------------------------------------------------------------------------
+# Synthetic v36a checkpoint helper
+# ---------------------------------------------------------------------------
+
+
+def _synthetic_v36a_config() -> dict[str, Any]:
+    return {
+        "obs_version": "v9_all_deck",
+        "d_model": 64,
+        "nhead": 2,
+        "num_layers": 2,
+        "dim_feedforward": 128,
+        "num_actions": 36,
+        "dropout": 0.0,
+        "policy_head_mode": "pointer_v1",
+        "enable_subset_scorer": True,
+        "use_physics_skip": True,
+        "physics_skip_dim": 64,
+        "separate_physics_skip_heads": True,
+        "use_nonlinear_physics_skip": True,
+        "use_dual_privileged_critic": True,
+        "use_privileged_critic": False,
+        "priv_dim": 32,
+        "use_split_phase_heads": True,
+        "readout_fuse_mode": "concat",
+        "use_post_readout_queries": True,
+        "num_readout_queries": 4,
+        "play_score_prior_init": 10.0,
+        "global_token_dim": 211,
+        "context_key_visible": True,
+        "critic_mode": "hl_gauss",
+        "critic_num_bins": 51,
+        "critic_vmin": 0.0,
+        "critic_vmax": 1.0,
+        "critic_sigma_ratio": 0.75,
+        "use_bf16_autocast": False,
+    }
+
+
+def _write_synthetic_v36a_checkpoint(
+    path: Path, *, seed: int = 0
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    import torch
+
+    from balatro_fsd.training.token_model import (
+        BalatroEntityTokenTransformer,
+        model_kwargs_from_config,
+    )
+
+    torch.manual_seed(seed)
+    cfg = _synthetic_v36a_config()
+    model = BalatroEntityTokenTransformer(**model_kwargs_from_config(cfg, dropout=0.0))
+    state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    ema = {k: v.detach().clone() for k, v in state.items()}
+    first_key = next(iter(ema))
+    ema[first_key] = ema[first_key] + 0.0001
+    torch.save(
+        {
+            "config": cfg,
+            "state_dict": state,
+            "ema_state_dict": ema,
+            "stats": {},
+        },
+        path,
+    )
+    return state, ema
+
+
+# ---------------------------------------------------------------------------
+# Lightweight stdlib tests
+# ---------------------------------------------------------------------------
+
+
+class StateTranslatorUnitTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.translator = StateTranslator()
+
+    def test_selecting_hand_translation_exact(self) -> None:
+        gamestate, expected, expected_mask = _selecting_hand_case()
+        snapshot, mask = self.translator.translate(gamestate)
+        validate_snapshot_dict(snapshot)
+        validate_mask_dict(mask)
+        self.assertEqual(snapshot, expected)
+        self.assertEqual(mask, expected_mask)
+
+    def test_shop_and_pack_translation_exact(self) -> None:
+        for builder in (_shop_case, _pack_case):
+            gamestate, expected, expected_mask = builder()
+            snapshot, mask = self.translator.translate(gamestate)
+            validate_snapshot_dict(snapshot)
+            validate_mask_dict(mask)
+            self.assertEqual(snapshot, expected)
+            self.assertEqual(mask, expected_mask)
+
+    def test_phase_aliases_and_casing(self) -> None:
+        cases = {
+            "BLIND_SELECT": "blind_select",
+            "SELECTING_HAND": "selecting_hand",
+            "ROUND_EVAL": "round_eval",
+            "SHOP": "shop",
+            "SMODS_BOOSTER_OPENED": "pack_opening",
+            "BOOSTER_OPENED": "pack_opening",
+            "PACK_OPENING": "pack_opening",
+            "GAME_OVER": "game_over",
+            "MENU": "game_over",
+            "UNKNOWN": "game_over",
+        }
+        for raw, expected_phase in cases.items():
+            snapshot, mask = self.translator.translate({"state": raw})
+            self.assertEqual(snapshot["phase"], expected_phase)
+            self.assertEqual(mask["phase"], expected_phase)
+            validate_snapshot_dict(snapshot)
+            validate_mask_dict(mask)
+
+    def test_missing_and_empty_fields_are_safe(self) -> None:
+        for gs in (
+            {},
+            {"state": "SELECTING_HAND"},
+            {"state": "SHOP"},
+            {"state": "SHOP", "shop": [], "vouchers": [], "packs": []},
+            {"state": "SELECTING_HAND", "hand": {"cards": []}},
+            {"state": "SMODS_BOOSTER_OPENED", "pack": {"cards": []}},
+        ):
+            snapshot, mask = self.translator.translate(gs)
+            validate_snapshot_dict(snapshot)
+            validate_mask_dict(mask)
+            self.assertEqual(snapshot["hand"], [])
+        with self.assertRaises(StateTranslationError):
+            self.translator.translate([])  # type: ignore[arg-type]
+        with self.assertRaises(StateTranslationError):
+            self.translator.translate({"state": 123})
+        with self.assertRaises(StateTranslationError):
+            self.translator.translate({"state": "NOT_A_REAL_STATE"})
+
+    def test_rank_suit_enhancement_edition_seal_and_stickers(self) -> None:
+        hand = [
+            _bcard(
+                "H_A",
+                sort_id=7,
+                set_name="DEFAULT",
+                label="Base Card",
+                suit_letter="H",
+                rank_letter="A",
+                modifier={"enhancement": "GLASS", "edition": "POLYCHROME", "seal": "RED"},
+                state={"debuff": True},
+            ),
+            _bcard(
+                "S_T",
+                sort_id=8,
+                set_name="ENHANCED",
+                label="Stone Card",
+                suit_letter="S",
+                rank_letter="T",
+                modifier={"enhancement": "STONE"},
+            ),
+            _bcard(
+                "C_K",
+                sort_id=9,
+                set_name="DEFAULT",
+                label="Base Card",
+                suit_letter="C",
+                rank_letter="K",
+                state={"hidden": True},
+            ),
+        ]
+        gs = _base_gamestate(state="SELECTING_HAND", hand=hand)
+        snapshot, _mask = self.translator.translate(gs)
+        plain = snapshot["hand"][0]
+        self.assertEqual(plain["rank"], "Ace")
+        self.assertEqual(plain["suit"], "Hearts")
+        self.assertEqual(plain["enhancement"], "m_glass")
+        self.assertEqual(plain["edition"], "polychrome")
+        self.assertEqual(plain["seal"], "red")
+        self.assertTrue(plain["debuffed"])
+        self.assertEqual(plain["base_chips"], 11.0)
+        stone = snapshot["hand"][1]
+        self.assertEqual(stone["enhancement"], "m_stone")
+        self.assertIsNone(stone["rank"])
+        self.assertIsNone(stone["suit"])
+        self.assertEqual(stone["base_chips"], 0.0)
+        hidden = snapshot["hand"][2]
+        self.assertIsNone(hidden["rank"])
+        self.assertIsNone(hidden["suit"])
+        self.assertEqual(hidden["sort_id"], 0)
+        self.assertEqual(hidden["base_chips"], 0.0)
+
+        joker = _bcard(
+            "j_lucky_cat",
+            sort_id=20,
+            set_name="JOKER",
+            label="Lucky Cat",
+            modifier={
+                "edition": "FOIL",
+                "eternal": True,
+                "perishable": 3,
+                "rental": True,
+            },
+            state={"debuff": True},
+            cost={"sell": 6, "buy": 8},
+        )
+        consumable = _bcard(
+            "c_death",
+            sort_id=21,
+            set_name="TAROT",
+            label="Death",
+            cost={"sell": 1, "buy": 3},
+        )
+        gs2 = _base_gamestate(
+            state="SELECTING_HAND", hand=[], jokers=[joker], consumables=[consumable]
+        )
+        snap2, mask2 = self.translator.translate(gs2)
+        j = snap2["jokers"][0]
+        self.assertEqual(j["key"], "j_lucky_cat")
+        self.assertEqual(j["edition"], "foil")
+        self.assertEqual(j["sell_cost"], 6)
+        self.assertTrue(j["eternal"])
+        self.assertTrue(j["perishable"])
+        self.assertEqual(j["perish_tally"], 3.0)
+        self.assertTrue(j["rental"])
+        self.assertTrue(j["debuffed"])
+        self.assertEqual(j["chips_val"], 0.0)
+        self.assertEqual(j["mult_val"], 0.0)
+        self.assertEqual(j["x_mult_val"], 1.0)
+        self.assertFalse(j["is_scaling"])
+        self.assertEqual(snap2["consumables"][0]["set"], "Tarot")
+        self.assertEqual(mask2["sellable_joker_indices"], [])
+        self.assertEqual(mask2["sellable_consumable_indices"], [0])
+
+    def test_card_extra_aliases_and_defaults(self) -> None:
+        hand = [
+            _bcard(
+                "D_Q",
+                sort_id=1,
+                set_name="DEFAULT",
+                label="Base Card",
+                suit_letter="D",
+                rank_letter="Q",
+                cost={"sell": 1, "buy": 1},
+            )
+        ]
+        hand[0]["fsd"] = {"base_chips": 17.0, "forced_selection": True}
+        joker = _joker_blueprint()
+        joker["fsd"] = {
+            "chips_val": 25.0,
+            "mult_val": 8.0,
+            "x_mult_val": 1.5,
+            "is_scaling": True,
+            "scaling_counter": 4.0,
+            "perishable": True,
+            "perish_tally": 2.0,
+        }
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=[joker],
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        snap, mask = self.translator.translate(gs)
+        self.assertEqual(snap["hand"][0]["base_chips"], 17.0)
+        self.assertTrue(snap["hand"][0]["forced_selection"])
+        self.assertEqual(mask["forced_hand_indices"], [0])
+        j = snap["jokers"][0]
+        self.assertEqual(j["chips_val"], 25.0)
+        self.assertEqual(j["mult_val"], 8.0)
+        self.assertEqual(j["x_mult_val"], 1.5)
+        self.assertTrue(j["is_scaling"])
+        self.assertEqual(j["scaling_counter"], 4.0)
+        self.assertTrue(j["perishable"])
+        self.assertEqual(j["perish_tally"], 2.0)
+
+    def test_public_state_only_seed_and_deck_order_ignored(self) -> None:
+        gamestate, expected, _mask = _selecting_hand_case()
+        base_snapshot, base_mask = self.translator.translate(gamestate)
+        mutated = copy.deepcopy(gamestate)
+        mutated["seed"] = "A_TOTALLY_DIFFERENT_SEED"
+        mutated["cards"]["cards"] = list(reversed(mutated["cards"]["cards"]))
+        mutated["round"]["chips"] = gamestate["round"]["chips"]
+        snapshot, mask = self.translator.translate(mutated)
+        self.assertNotIn("seed", snapshot)
+        self.assertEqual(snapshot, base_snapshot)
+        self.assertEqual(mask, base_mask)
+
+    def test_fake_hidden_joker_and_hand_cards_do_not_leak_identity(self) -> None:
+        joker = _joker_blueprint()
+        joker["state"] = {"hidden": True}
+        hand = _hand_cards_from_fixture()[:1]
+        hand[0]["state"] = {"hidden": True}
+        gs = _base_gamestate(state="SELECTING_HAND", hand=hand, jokers=[joker])
+        snap, _ = self.translator.translate(gs)
+        self.assertEqual(snap["jokers"][0]["key"], "hidden")
+        self.assertEqual(snap["jokers"][0]["name"], "Hidden Joker")
+        self.assertIsNone(snap["hand"][0]["rank"])
+        self.assertIsNone(snap["hand"][0]["suit"])
+
+    def test_deck_stake_modifiers_derived_from_public_rules(self) -> None:
+        gs = _base_gamestate(state="SHOP", money=50, deck="GREEN", stake="GOLD")
+        gs["used_vouchers"] = {"v_seed_money": "Seed Money"}
+        gs["jokers"]["cards"] = [
+            _bcard("j_to_the_moon", sort_id=1, set_name="JOKER", label="To the Moon")
+        ]
+        snap, _ = self.translator.translate(gs)
+        self.assertEqual(snap["back"], "b_green")
+        self.assertEqual(snap["stake"], 8)
+        self.assertTrue(snap["no_interest"])
+        self.assertEqual(snap["money_per_hand"], 2)
+        self.assertEqual(snap["money_per_discard"], 1)
+        self.assertEqual(snap["interest_cap"], 50)
+        self.assertEqual(snap["interest_amount"], 2)
+        self.assertTrue(snap["no_blind_reward_small"])
+        self.assertEqual(snap["stake_scaling"], 3.0)
+        self.assertTrue(snap["enable_eternals_in_shop"])
+        self.assertTrue(snap["enable_perishables_in_shop"])
+        self.assertTrue(snap["enable_rentals_in_shop"])
+        plasma = _base_gamestate(state="SHOP", deck="PLASMA", stake="WHITE")
+        plasma_snap, _ = self.translator.translate(plasma)
+        self.assertEqual(plasma_snap["ante_scaling"], 2.0)
+        ghost = _base_gamestate(state="SHOP", deck="GHOST", stake="WHITE")
+        ghost_snap, _ = self.translator.translate(ghost)
+        self.assertEqual(ghost_snap["spectral_rate"], 2.0)
+
+    def test_mask_consumable_and_pack_targets(self) -> None:
+        consumables = [
+            _bcard("c_magician", sort_id=1, set_name="TAROT", label="The Magician"),
+            _bcard("c_pluto", sort_id=2, set_name="PLANET", label="Pluto"),
+            _bcard("c_ankh", sort_id=3, set_name="SPECTRAL", label="Ankh"),
+        ]
+        hand = _hand_cards_from_fixture()[:2]
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            consumables=consumables,
+            jokers=[_joker_blueprint()],
+        )
+        snap, mask = self.translator.translate(gs)
+        self.assertEqual(mask["usable_consumable_indices"], [0, 1, 2])
+        self.assertEqual(mask["usable_consumable_choices"][0], {"index": 0, "targets": [0]})
+        self.assertEqual(mask["usable_consumable_choices"][1], {"index": 1, "targets": None})
+        self.assertEqual(mask["usable_consumable_choices"][2], {"index": 2, "targets": None})
+
+        # Targeted consumables cannot be used in SHOP; non-targeted can.
+        shop_gs = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            consumables=consumables,
+            jokers=[_joker_blueprint()],
+            money=10,
+        )
+        _snap, shop_mask = self.translator.translate(shop_gs)
+        self.assertEqual(shop_mask["usable_consumable_indices"], [1, 2])
+
+        pack_gs = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED",
+            hand=hand,
+            jokers=[_joker_blueprint()],
+            pack=[
+                _bcard("c_aura", sort_id=10, set_name="SPECTRAL", label="Aura"),
+                _bcard("c_pluto", sort_id=11, set_name="PLANET", label="Pluto"),
+            ],
+        )
+        _snap, pack_mask = self.translator.translate(pack_gs)
+        self.assertEqual(pack_mask["pickable_pack_indices"], [0, 1])
+        self.assertEqual(pack_mask["pickable_pack_choices"][0]["index"], 0)
+        self.assertEqual(pack_mask["pickable_pack_choices"][0]["targets"], [0])
+        self.assertIsNone(pack_mask["pickable_pack_choices"][1]["targets"])
+
+
+class BalatroBotRPCClientTest(unittest.TestCase):
+    def test_health_gamestate_id_increment_and_action_params(self) -> None:
+        gamestate, _expected, _mask = _selecting_hand_case()
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return gamestate
+            if method == "play":
+                return gamestate
+            raise _MockRPCError(-32001, f"bad method {method}", "BAD_REQUEST")
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=2.0)
+        self.assertEqual(client.health(), {"status": "ok"})
+        self.assertEqual(client.gamestate()["state"], "SELECTING_HAND")
+        client.play([0, 2])
+        ids = [req["id"] for req in server.requests]
+        self.assertEqual(ids, [1, 2, 3])
+        self.assertEqual(server.requests[2]["method"], "play")
+        self.assertEqual(server.requests[2]["params"], {"cards": [0, 2]})
+        self.assertTrue(all(req["jsonrpc"] == "2.0" for req in server.requests))
+
+    def test_jsonrpc_error_response_parsed(self) -> None:
+        def handler(_method: str, _params: dict[str, Any]) -> Any:
+            raise _MockRPCError(-32002, "Action not allowed", "INVALID_STATE")
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=2.0)
+        with self.assertRaises(BalatroBotRPCError) as ctx:
+            client.gamestate()
+        self.assertEqual(ctx.exception.code, -32002)
+        self.assertEqual(ctx.exception.error_name, "INVALID_STATE")
+        self.assertEqual(ctx.exception.data.get("name"), "INVALID_STATE")
+
+    def test_timeout_raises_transport_error(self) -> None:
+        server = MockBalatrobotServer(
+            lambda method, _params: {"status": "ok"},
+            response_delay_s=0.4,
+        )
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=0.08)
+        with self.assertRaises(BalatroBotTransportError):
+            client.health()
+
+    def test_invalid_json_and_bad_envelope_raise_protocol_error(self) -> None:
+        server = MockBalatrobotServer(raw_response=b"not json at all")
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=1.0)
+        with self.assertRaises(BalatroBotProtocolError):
+            client.call("health", {})
+
+        server2 = MockBalatrobotServer(
+            raw_response=json.dumps(
+                {"jsonrpc": "2.0", "result": {"status": "ok"}, "id": 999}
+            ).encode()
+        )
+        self.addCleanup(server2.close)
+        client2 = BalatroBotRPCClient(server2.url, timeout=1.0)
+        with self.assertRaises(BalatroBotProtocolError):
+            client2.call("health", {})
+
+        server3 = MockBalatrobotServer(
+            raw_response=json.dumps({"jsonrpc": "2.0", "id": 1}).encode()
+        )
+        self.addCleanup(server3.close)
+        client3 = BalatroBotRPCClient(server3.url, timeout=1.0)
+        with self.assertRaises(BalatroBotProtocolError):
+            client3.call("health", {})
+
+    def test_unreachable_server_raises_transport_error(self) -> None:
+        server = MockBalatrobotServer(lambda _method, _params: {"status": "ok"})
+        url = server.url
+        server.close()
+        client = BalatroBotRPCClient(url, timeout=0.5)
+        with self.assertRaises(BalatroBotTransportError):
+            client.health()
+
+
+class ActionTranslatorUnitTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.translator = ActionTranslator()
+
+    def test_all_supported_canonical_actions_map_to_expected_methods(self) -> None:
+        hand = _hand_cards_from_fixture()
+        selecting_snapshot, selecting_mask = StateTranslator().translate(
+            _base_gamestate(state="SELECTING_HAND", hand=hand)
+        )
+        play = self.translator.translate(
+            ["PlayHand", [0, 2]], snapshot=selecting_snapshot, mask=selecting_mask
+        )
+        self.assertEqual([(c.method, c.params) for c in play], [("play", {"cards": [0, 2]})])
+        discard = self.translator.translate(
+            ["Discard", [1, 3, 5]],
+            snapshot=selecting_snapshot,
+            mask=selecting_mask,
+        )
+        self.assertEqual(
+            [(c.method, c.params) for c in discard],
+            [("discard", {"cards": [1, 3, 5]})],
+        )
+
+        blind_snapshot, blind_mask = StateTranslator().translate(
+            _base_gamestate(
+                state="BLIND_SELECT",
+                hand=[],
+                blinds=_blinds(small_status="SELECT"),
+            )
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["SelectBlind"], snapshot=blind_snapshot, mask=blind_mask
+            ),
+            RPCCommand("select", {}),
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["SkipBlind"], snapshot=blind_snapshot, mask=blind_mask
+            ).method,
+            "skip",
+        )
+
+        round_snapshot, round_mask = StateTranslator().translate(
+            _base_gamestate(
+                state="ROUND_EVAL",
+                hand=[],
+                blinds=_blinds(small_status="DEFEATED"),
+            )
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["CashOut"], snapshot=round_snapshot, mask=round_mask
+            ).method,
+            "cash_out",
+        )
+
+        shop_snapshot, shop_mask = StateTranslator().translate(_shop_case()[0])
+        expectations = [
+            (["BuyCard", 0], [("buy", {"card": 0})]),
+            (["RedeemVoucher", 0], [("buy", {"voucher": 0})]),
+            (["OpenBooster", 0], [("buy", {"pack": 0})]),
+            (["Reroll"], [("reroll", {})]),
+            (["NextRound"], [("next_round", {})]),
+            (["SellCard", "jokers", 0], [("sell", {"joker": 0})]),
+            (["BuyAndUse", 1, None], [("buy", {"card": 1}), ("use", {"consumable": 0})]),
+        ]
+        for action, expected in expectations:
+            cmds = self.translator.translate(action, snapshot=shop_snapshot, mask=shop_mask)
+            self.assertEqual([(c.method, c.params) for c in cmds], expected, action)
+
+        pack_snapshot, pack_mask = StateTranslator().translate(_pack_case()[0])
+        self.assertEqual(
+            self.translator.translate_one(
+                ["PickPackCard", 0, None], snapshot=pack_snapshot, mask=pack_mask
+            ).as_tuple(),
+            ("pack", {"card": 0}),
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["SkipPack"], snapshot=pack_snapshot, mask=pack_mask
+            ).as_tuple(),
+            ("pack", {"skip": True}),
+        )
+
+        consumable_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            consumables=[
+                _bcard("c_magician", sort_id=1, set_name="TAROT", label="The Magician"),
+                _bcard("c_pluto", sort_id=2, set_name="PLANET", label="Pluto"),
+            ],
+        )
+        c_snap, c_mask = StateTranslator().translate(consumable_gs)
+        self.assertEqual(
+            self.translator.translate_one(
+                ["UseConsumable", 0, [0]], snapshot=c_snap, mask=c_mask
+            ).as_tuple(),
+            ("use", {"consumable": 0, "cards": [0]}),
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["UseConsumable", 1, None], snapshot=c_snap, mask=c_mask
+            ).as_tuple(),
+            ("use", {"consumable": 1}),
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["SellCard", "consumables", 0], snapshot=c_snap, mask=c_mask
+            ).as_tuple(),
+            ("sell", {"consumable": 0}),
+        )
+
+    def test_model_output_dict_with_pointer_or_subset_card_indices(self) -> None:
+        hand = _hand_cards_from_fixture()
+        snapshot, mask = StateTranslator().translate(
+            _base_gamestate(state="SELECTING_HAND", hand=hand)
+        )
+        for payload, expected_cards in (
+            ({"macro": "PlayHand", "subset_cards": [0, 4]}, [0, 4]),
+            ({"macro_id": 4, "pointer_card_indices": [1, 2, 3]}, [1, 2, 3]),
+            ({"action": ["Discard", [7]], "subset_mask": (1 << 5) | (1 << 6)}, [5, 6]),
+            ({"macro_action": ["PlayHand", [0]], "cards": [2]}, [2]),
+        ):
+            cmds = self.translator.translate(payload, snapshot=snapshot, mask=mask)
+            self.assertEqual(len(cmds), 1)
+            self.assertIn(cmds[0].method, ("play", "discard"))
+            self.assertEqual(cmds[0].params["cards"], expected_cards)
+
+    def test_illegal_actions_are_refused_before_any_rpc(self) -> None:
+        hand = _hand_cards_from_fixture()
+        snapshot, mask = StateTranslator().translate(
+            _base_gamestate(state="SELECTING_HAND", hand=hand)
+        )
+        no_play_mask = dict(mask)
+        no_play_mask["can_play_hand"] = False
+        for action, mask_override, exc_type in (
+            (["PlayHand", [0]], no_play_mask, IllegalActionError),
+            (["PlayHand", []], mask, IllegalActionError),
+            (["PlayHand", [0, 0]], mask, IllegalActionError),
+            (["PlayHand", [0, 99]], mask, IllegalActionError),
+            (["PlayHand", [0, 1, 2, 3, 4, 5]], mask, IllegalActionError),
+            (["Discard", [-1]], mask, IllegalActionError),
+            (["BuyCard", 0], mask, IllegalActionError),
+            (["RerollBoss"], mask, UnsupportedActionError),
+            (["NotARealAction", 0], mask, UnsupportedActionError),
+            ({"macro": "PlayHand", "subset_mask": -1}, mask, IllegalActionError),
+        ):
+            use_mask = mask_override
+            with self.assertRaises(exc_type):  # type: ignore[arg-type]
+                self.translator.translate(action, snapshot=snapshot, mask=use_mask)
+
+    def test_phase_gate_blocks_balatrobot_invalid_sell_in_round_eval(self) -> None:
+        joker = _joker_blueprint()
+        gs = _base_gamestate(
+            state="ROUND_EVAL",
+            hand=[],
+            jokers=[joker],
+            blinds=_blinds(small_status="DEFEATED"),
+        )
+        snapshot, mask = StateTranslator().translate(gs)
+        self.assertEqual(mask["sellable_joker_indices"], [0])
+        with self.assertRaises(IllegalActionError):
+            self.translator.translate(["SellCard", "jokers", 0], snapshot=snapshot, mask=mask)
+
+    def test_eternal_joker_and_targeted_buy_and_use_guards(self) -> None:
+        eternal = _joker_blueprint()
+        eternal["modifier"] = {"eternal": True}
+        gs = _base_gamestate(state="SHOP", hand=[], jokers=[eternal], money=20)
+        snapshot, mask = StateTranslator().translate(gs)
+        self.assertEqual(mask["sellable_joker_indices"], [])
+        with self.assertRaises(IllegalActionError):
+            self.translator.translate(["SellCard", "jokers", 0], snapshot=snapshot, mask=mask)
+        shop_gs = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            shop=[_bcard("c_magician", sort_id=1, set_name="TAROT", label="The Magician")],
+            money=20,
+        )
+        shop_snap, shop_mask = StateTranslator().translate(shop_gs)
+        self.assertEqual(shop_mask["buyable_shop_indices"], [0])
+        self.assertEqual(shop_mask["buy_and_use_choices"], [])
+        with self.assertRaises(IllegalActionError):
+            self.translator.translate(["BuyAndUse", 0, None], snapshot=shop_snap, mask=shop_mask)
+
+    def test_swap_jokers_right_maps_to_rearrange_permutation(self) -> None:
+        gs = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            jokers=[_joker_blueprint(sort_id=1), _joker_blueprint(sort_id=2)],
+            money=20,
+        )
+        snapshot, mask = StateTranslator().translate(gs)
+        cmd = self.translator.translate_one(["SwapJokersRight", 0], snapshot=snapshot, mask=mask)
+        self.assertEqual(cmd.as_tuple(), ("rearrange", {"jokers": [1, 0]}))
+        cmd_left = self.translator.translate_one(
+            ["SwapJokersLeft", 1], snapshot=snapshot, mask=mask
+        )
+        self.assertEqual(cmd_left.as_tuple(), ("rearrange", {"jokers": [1, 0]}))
+
+    def test_fallback_action_is_legal_and_phase_appropriate(self) -> None:
+        hand = _hand_cards_from_fixture()
+        snapshot, mask = StateTranslator().translate(
+            _base_gamestate(state="SELECTING_HAND", hand=hand)
+        )
+        fallback = self.translator.fallback_action(snapshot, mask)
+        self.assertIsNotNone(fallback)
+        cmds = self.translator.translate(fallback, snapshot=snapshot, mask=mask)
+        self.assertEqual(cmds[0].method, "play")
+        shop_snap, shop_mask = StateTranslator().translate(_shop_case()[0])
+        self.assertEqual(self.translator.fallback_action(shop_snap, shop_mask), ["NextRound"])
+
+
+# ---------------------------------------------------------------------------
+# Torch / numpy CPU-only tests: 0-ULP parity, checkpoints, mock E2E
+# ---------------------------------------------------------------------------
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TorchCPUAdapterTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.ckpt_path = Path(cls._tmp.name) / "synthetic_v36a.pt"
+        cls.state_dict, cls.ema_state_dict = _write_synthetic_v36a_checkpoint(
+            cls.ckpt_path, seed=11
+        )
+        from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
+
+        cls.policy = TokenTransformerPolicy(cls.ckpt_path, device="cpu", use_ema=True)
+        cls.policy_no_ema = TokenTransformerPolicy(cls.ckpt_path, device="cpu", use_ema=False)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    @staticmethod
+    def _observation_bundle(
+        policy: Any, snapshot: dict[str, Any], mask: dict[str, Any]
+    ) -> dict[str, Any]:
+        import numpy as np
+        import torch
+        from balatro_fsd._native import physics_summary_json
+
+        from balatro_fsd.strategy.rl_policy import _boss_impact_for_snapshot, _pointer_legal_masks
+        from balatro_fsd.training.encoder import GLOBAL_DIM, encode_hybrid_obs_and_mask
+        from balatro_fsd.training.token_encoder import TOKEN_GROUPS, encode_entity_tokens
+        from balatro_fsd.training.token_online import slice_token_inputs_for_model
+
+        obs_vec, amask = encode_hybrid_obs_and_mask(snapshot, mask, None)
+        boss_impact = _boss_impact_for_snapshot(snapshot)
+        payload = encode_entity_tokens(
+            snapshot,
+            global_feats=obs_vec[:GLOBAL_DIM],
+            solver_feats=obs_vec[policy.SOLVER_START : policy.SOLVER_START + 4],
+            boss_impact=boss_impact,
+            obs_version=policy.obs_version,
+        )
+        physics_values = (
+            list(physics_summary_json(json.dumps(snapshot), None))
+            if policy.use_physics_skip
+            else []
+        )
+        model = policy.model
+        g_t = torch.tensor([payload["global"]], dtype=torch.float32, device="cpu")
+        groups_t = [
+            torch.tensor([payload["groups"][name]], dtype=torch.float32, device="cpu")
+            for name in TOKEN_GROUPS
+        ]
+        cat_t = torch.tensor([payload["cat_ids"]], dtype=torch.long, device="cpu")
+        pad_t = torch.tensor([payload["pad_mask"]], dtype=torch.bool, device="cpu")
+        g_t, groups_t, cat_t, pad_t = slice_token_inputs_for_model(
+            model, g_t, groups_t, cat_t, pad_t
+        )
+        kwargs: dict[str, Any] = {"privileged": None}
+        if policy.use_physics_skip:
+            kwargs["physics_summary"] = torch.tensor(
+                [physics_values[: policy.physics_skip_dim]],
+                dtype=torch.float32,
+                device="cpu",
+            )
+        with torch.no_grad():
+            if policy.policy_head_mode == "pointer_v1":
+                at_mask, ent_mask = _pointer_legal_masks(snapshot, amask)
+                at_mask_t = torch.tensor([at_mask], dtype=torch.bool, device="cpu")
+                kwargs["entity_mask"] = torch.tensor([ent_mask], dtype=torch.bool, device="cpu")
+                out = model(g_t, groups_t, cat_t, pad_t, **kwargs)
+                logits = out["policy_logits"].float().masked_fill(~at_mask_t, -1e9)
+                entity_logits = out["pointer_entity_logits"].float()
+            else:
+                m_t = torch.tensor([amask], dtype=torch.bool, device="cpu")
+                out = model(g_t, groups_t, cat_t, pad_t, **kwargs)
+                logits = out["policy_logits"].float().masked_fill(~m_t, -1e9)
+                entity_logits = out["policy_logits"].float()
+            p_win = torch.sigmoid(out["p_win_logit"][0]).float()
+            value = out["value"].float()
+        group_flat = np.concatenate(
+            [
+                np.asarray(payload["groups"][name], dtype=np.float32).reshape(-1)
+                for name in TOKEN_GROUPS
+            ]
+        )
+        return {
+            "obs_vec": np.asarray(obs_vec, dtype=np.float32),
+            "amask": np.asarray(amask, dtype=bool),
+            "global": np.asarray(payload["global"], dtype=np.float32),
+            "group_flat": group_flat,
+            "cat_ids": np.asarray(payload["cat_ids"], dtype=np.int64),
+            "pad_mask": np.asarray(payload["pad_mask"], dtype=bool),
+            "physics_summary": np.asarray(physics_values, dtype=np.float32),
+            "policy_logits": logits.detach().cpu().numpy(),
+            "pointer_entity_logits": entity_logits.detach().cpu().numpy(),
+            "p_win": p_win.detach().cpu().numpy(),
+            "value": value.detach().cpu().numpy(),
+        }
+
+    def _assert_bundle_zero_ulp(self, a: dict[str, Any], b: dict[str, Any], label: str) -> None:
+        import numpy as np
+
+        self.assertEqual(set(a.keys()), set(b.keys()), label)
+        for key in a:
+            arr_a = a[key]
+            arr_b = b[key]
+            self.assertEqual(arr_a.shape, arr_b.shape, f"{label}:{key} shape")
+            if arr_a.dtype.kind in ("b", "i", "u"):
+                self.assertTrue(np.array_equal(arr_a, arr_b), f"{label}:{key} exact mismatch")
+                continue
+            diff = (
+                float(np.max(np.abs(arr_a.astype(np.float64) - arr_b.astype(np.float64))))
+                if arr_a.size
+                else 0.0
+            )
+            self.assertEqual(diff, 0.0, f"{label}:{key} max_abs_diff={diff}")
+            if arr_a.dtype == np.float32:
+                self.assertTrue(
+                    np.array_equal(arr_a.view(np.uint32), arr_b.view(np.uint32)),
+                    f"{label}:{key} bitwise mismatch",
+                )
+
+    def test_synthetic_v36a_ema_load_and_privileged_none_cpu(self) -> None:
+        import torch
+
+        policy = self.policy
+        self.assertTrue(policy.used_ema)
+        self.assertEqual(policy.obs_version, "v9_all_deck")
+        self.assertTrue(policy.use_physics_skip)
+        self.assertEqual(policy.physics_skip_dim, 64)
+        self.assertTrue(policy.use_nonlinear_physics_skip)
+        self.assertTrue(policy.use_dual_privileged_critic)
+        self.assertFalse(policy.model.use_bf16_autocast)
+        self.assertFalse(policy.model.training)
+        # Check EMA weights were selected (not the raw state_dict).
+        name, tensor = next(iter(policy.model.state_dict().items()))
+        self.assertTrue(torch.equal(tensor, self.ema_state_dict[name]))
+        self.assertFalse(torch.equal(tensor, self.state_dict[name]))
+        # --no-use-ema selects raw weights.
+        self.assertFalse(self.policy_no_ema.used_ema)
+        name2, tensor2 = next(iter(self.policy_no_ema.model.state_dict().items()))
+        self.assertTrue(torch.equal(tensor2, self.state_dict[name2]))
+
+        snapshot, mask = StateTranslator().translate(_selecting_hand_case()[0])
+        from balatro_fsd.schema import OperationMode
+
+        decision = policy.decide(snapshot, mask, mode=OperationMode.FSD, combat=None)
+        self.assertIsNotNone(decision.action)
+        self.assertTrue(decision.proposals)
+        self.assertTrue(math.isfinite(decision.p_win))
+        self.assertGreaterEqual(decision.p_win, 0.0)
+        self.assertLessEqual(decision.p_win, 1.0)
+
+    def test_no_ema_checkpoint_falls_back_safely_when_ema_requested(self) -> None:
+        import torch
+
+        ckpt_path = Path(self._tmp.name) / "synthetic_no_ema.pt"
+        torch.save(
+            {"config": _synthetic_v36a_config(), "state_dict": self.state_dict, "stats": {}},
+            ckpt_path,
+        )
+        from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
+
+        policy = TokenTransformerPolicy(ckpt_path, device="cpu", use_ema=True)
+        self.assertTrue(policy.use_ema_requested)
+        self.assertFalse(policy.used_ema)
+        self.assertEqual(policy.obs_version, "v9_all_deck")
+        snapshot, mask = StateTranslator().translate(_selecting_hand_case()[0])
+        from balatro_fsd.schema import OperationMode
+
+        decision = policy.decide(snapshot, mask, mode=OperationMode.FSD, combat=None)
+        self.assertIsNotNone(decision.action)
+
+    def test_real_v35a_ext_seg6_checkpoint_readonly_cpu(self) -> None:
+        ckpt = _artifact_path("entity_token_v35a_ext_seg6.pt")
+        if ckpt is None:
+            self.skipTest("v35a_ext_seg6.pt artifact unavailable")
+        from balatro_fsd.schema import OperationMode
+        from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
+
+        policy = TokenTransformerPolicy(ckpt, device="cpu", use_ema=True)
+        self.assertTrue(policy.used_ema)
+        self.assertEqual(policy.obs_version, "v9_all_deck")
+        self.assertTrue(policy.use_dual_privileged_critic)
+        self.assertFalse(policy.use_nonlinear_physics_skip)
+        snapshot, mask = StateTranslator().translate(_shop_case()[0])
+        decision = policy.decide(snapshot, mask, mode=OperationMode.FSD, combat=None)
+        self.assertIsNotNone(decision.action)
+        self.assertTrue(math.isfinite(decision.p_win))
+        # Validate the chosen action is legal and translatable without sending anything.
+        ActionTranslator().translate(decision.action, snapshot=snapshot, mask=mask)
+
+    def test_zero_ulp_parity_canonical_vs_translated_all_phases(self) -> None:
+        from balatro_fsd.schema import OperationMode
+
+        cases = [
+            ("selecting_hand", *_selecting_hand_case()),
+            ("shop", *_shop_case()),
+            ("pack_opening", *_pack_case()),
+        ]
+        for label, gamestate, expected_snapshot, expected_mask in cases:
+            translated_snapshot, translated_mask = StateTranslator().translate(gamestate)
+            self.assertEqual(translated_snapshot, expected_snapshot, f"{label} snapshot")
+            self.assertEqual(translated_mask, expected_mask, f"{label} mask")
+
+            canon_bundle = self._observation_bundle(self.policy, expected_snapshot, expected_mask)
+            trans_bundle = self._observation_bundle(
+                self.policy, translated_snapshot, translated_mask
+            )
+            self._assert_bundle_zero_ulp(canon_bundle, trans_bundle, label)
+
+            canon_dec = self.policy.decide(
+                expected_snapshot, expected_mask, mode=OperationMode.FSD, combat=None
+            )
+            trans_dec = self.policy.decide(
+                translated_snapshot, translated_mask, mode=OperationMode.FSD, combat=None
+            )
+            self.assertEqual(canon_dec.action, trans_dec.action, label)
+            self.assertEqual(canon_dec.p_win, trans_dec.p_win, label)
+            self.assertEqual(
+                [p.action for p in canon_dec.proposals],
+                [p.action for p in trans_dec.proposals],
+                label,
+            )
+            self.assertEqual(
+                [p.prob for p in canon_dec.proposals],
+                [p.prob for p in trans_dec.proposals],
+                label,
+            )
+            if trans_dec.action is not None:
+                ActionTranslator().translate(
+                    trans_dec.action, snapshot=translated_snapshot, mask=translated_mask
+                )
+
+
+def _load_cli_module():
+    scripts_dir = str(REPO / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import run_balatrobot_agent as cli  # type: ignore
+
+    return cli
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class MockJsonRpcEndToEndTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.ckpt_path = Path(cls._tmp.name) / "synthetic_v36a.pt"
+        _write_synthetic_v36a_checkpoint(cls.ckpt_path, seed=5)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmp.cleanup()
+
+    def test_full_loop_health_gamestate_inference_action_all_phases(self) -> None:
+        cli = _load_cli_module()
+        states = _e2e_states()
+        server = MockBalatrobotServer(_make_scripted_chain_handler(states))
+        self.addCleanup(server.close)
+        log_path = Path(self._tmp.name) / "e2e.jsonl"
+        if log_path.exists():
+            log_path.unlink()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--use-ema",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--timeout-s",
+                    "2.0",
+                    "--max-steps",
+                    str(len(states)),
+                    "--log-jsonl",
+                    str(log_path),
+                ]
+            )
+        self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
+        methods = [req["method"] for req in server.requests]
+        self.assertEqual(methods[0], "health")
+        self.assertIn("gamestate", methods)
+        action_methods = set(methods) - {"health", "gamestate"}
+        self.assertTrue(action_methods & {"select", "skip"}, action_methods)
+        self.assertTrue(action_methods & {"play", "discard"}, action_methods)
+        self.assertIn("cash_out", action_methods)
+        self.assertTrue(action_methods & {"buy", "reroll", "next_round"}, action_methods)
+        self.assertIn("pack", action_methods)
+        # Each recorded action request carried JSON-RPC params object and matching id.
+        for req in server.requests:
+            self.assertEqual(req["jsonrpc"], "2.0")
+            self.assertIn("id", req)
+            self.assertIsInstance(req.get("params"), dict)
+        lines = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        active_lines = [line for line in lines if line.get("action") is not None]
+        self.assertGreaterEqual(len(active_lines), 5)
+        for line in active_lines:
+            for key in (
+                "timestamp",
+                "step",
+                "state",
+                "action",
+                "method",
+                "params",
+                "inference_ms",
+                "rpc_ms",
+            ):
+                self.assertIn(key, line)
+            self.assertGreaterEqual(line["inference_ms"], 0.0)
+            self.assertGreaterEqual(line["rpc_ms"], 0.0)
+            self.assertFalse(line["dry_run"])
+
+    def test_dump_gamestate_writes_raw_json_and_sends_no_action(self) -> None:
+        cli = _load_cli_module()
+        gamestate, _expected, _mask = _selecting_hand_case()
+        server = MockBalatrobotServer(gamestate=gamestate)
+        self.addCleanup(server.close)
+        out_path = Path(self._tmp.name) / "dump" / "gamestate.json"
+        if out_path.exists():
+            out_path.unlink()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--dump-gamestate",
+                    str(out_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(out_path.exists())
+        self.assertEqual(json.loads(out_path.read_text(encoding="utf-8")), gamestate)
+        self.assertEqual([req["method"] for req in server.requests], ["gamestate"])
+
+    def test_dry_run_sends_no_action_rpc_and_logs_action_and_latency(self) -> None:
+        cli = _load_cli_module()
+        gamestate = _selecting_hand_case()[0]
+        server = MockBalatrobotServer(gamestate=gamestate)
+        self.addCleanup(server.close)
+        log_path = Path(self._tmp.name) / "dry.jsonl"
+        if log_path.exists():
+            log_path.unlink()
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--dry-run",
+                    "--log-jsonl",
+                    str(log_path),
+                ]
+            )
+        self.assertEqual(code, 0)
+        methods = [req["method"] for req in server.requests]
+        self.assertEqual(methods, ["health", "gamestate"])
+        text = stdout.getvalue()
+        self.assertIn("dry-run", text)
+        self.assertIn("infer=", text)
+        self.assertTrue("PlayHand" in text or "Discard" in text, text)
+        lines = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0]["dry_run"])
+        self.assertIsNotNone(lines[0]["action"])
+        self.assertIn("inference_ms", lines[0])
+        self.assertIn("rpc_ms", lines[0])
+
+    def test_step_mode_executes_after_enter_and_quits_on_eof(self) -> None:
+        cli = _load_cli_module()
+        states = _e2e_states()
+        server = MockBalatrobotServer(_make_scripted_chain_handler(states))
+        self.addCleanup(server.close)
+        # Feed empty input -> step mode should treat EOF as safe stop without action.
+        from unittest import mock
+
+        stdout = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=EOFError),
+            redirect_stdout(stdout),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "step",
+                    "--max-steps",
+                    "1",
+                ]
+            )
+        self.assertEqual(code, 0)
+        methods = [req["method"] for req in server.requests]
+        self.assertEqual(methods, ["health", "gamestate"])
+        self.assertIn("step aborted", stdout.getvalue())
+
+    def test_cli_handles_gamestate_rpc_error_and_timeout_cleanly(self) -> None:
+        cli = _load_cli_module()
+
+        def error_handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            raise _MockRPCError(-32000, "boom", "INTERNAL_ERROR")
+
+        server = MockBalatrobotServer(error_handler)
+        self.addCleanup(server.close)
+        stderr = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--max-steps",
+                    "1",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("gamestate failed", stderr.getvalue())
+
+        slow = MockBalatrobotServer(lambda method, _params: {"status": "ok"}, response_delay_s=0.4)
+        self.addCleanup(slow.close)
+        stderr2 = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(stderr2):
+            code2 = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    slow.url,
+                    "--device",
+                    "cpu",
+                    "--timeout-s",
+                    "0.08",
+                    "--max-steps",
+                    "1",
+                ]
+            )
+        self.assertEqual(code2, 1)
+        self.assertIn("health check failed", stderr2.getvalue())
+
+    def test_cli_falls_back_safely_on_illegal_decision_action(self) -> None:
+        cli = _load_cli_module()
+        snapshot, mask = StateTranslator().translate(_shop_case()[0])
+        from balatro_fsd.schema import ActionDecision, OperationMode
+
+        decision = ActionDecision(
+            schema_version="1.0.0",
+            mode=OperationMode.FSD,
+            should_execute=True,
+            action=["RerollBoss"],  # unsupported by balatrobot
+            proposals=[],
+        )
+        action, commands, used_fallback, note = cli.select_safe_plan(
+            decision, snapshot, mask, ActionTranslator()
+        )
+        self.assertTrue(used_fallback)
+        self.assertEqual(action, ["NextRound"])
+        self.assertIsNotNone(commands)
+        assert commands is not None
+        self.assertEqual(commands[0].method, "next_round")
+        self.assertIn("RerollBoss", note or "")
+
+    def test_empty_hand_and_shop_policy_and_translator_are_safe(self) -> None:
+        from balatro_fsd.schema import OperationMode
+
+        for gs in (
+            {"state": "SELECTING_HAND"},
+            {"state": "SHOP"},
+            {"state": "SMODS_BOOSTER_OPENED"},
+        ):
+            snapshot, mask = StateTranslator().translate(gs)
+            validate_snapshot_dict(snapshot)
+            validate_mask_dict(mask)
+            decision = self.policy_for_edge_case().decide(
+                snapshot, mask, mode=OperationMode.FSD, combat=None
+            )
+            self.assertIsInstance(decision.source, str)
+            # Empty-hand fallback may be rejected by the translator; that's the
+            # intended safety guard (no illegal action is ever sent).
+            with contextlib.suppress(Exception):
+                ActionTranslator().translate(decision.action, snapshot=snapshot, mask=mask)
+
+    def policy_for_edge_case(self):
+        from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
+
+        return TokenTransformerPolicy(self.ckpt_path, device="cpu", use_ema=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

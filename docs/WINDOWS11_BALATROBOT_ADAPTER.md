@@ -1,0 +1,457 @@
+# Windows 11 BalatroBot Adapter (coder/balatrobot JSON-RPC 2.0)
+
+이 문서는 Windows 11의 실제 Steam Balatro(`Lovely Injector` + `Steamodded` +
+오픈소스 `coder/balatrobot` 모드)와 Balatro FSD RL 체크포인트(v34 / v35a /
+v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연결하는 방법을
+설명합니다.
+
+- 기존 자체 Steamodded 브리지 `mods/balatro_fsd_bridge/BalatroFSD.lua`와
+  `balatro-infer --serve` / `external_server.py` / `sidecar_client.py`는 삭제하지
+  않았으며 하위 호환을 위해 그대로 보존됩니다.
+- 새 어댑터는 공개 상태만 사용합니다. 추론 시 `privileged=None`이며,
+  `gamestate`의 `seed`와 덱 순서는 관측/로그/스냅샷에 사용하지 않습니다.
+- 모든 모델 추론은 `device="cpu" / "cuda" / "mps"` 선택이 가능하지만, 검증 테스트는
+  **CPU-only (`device="cpu"`)** 로만 수행합니다.
+- 문서/코드에는 개인 절대경로, 사용자명, 호스트명, 실제 IP를 기록하지 않습니다.
+  아래 예시의 `<...>` 자리표시자를 실제 환경 값으로 바꿔 사용하세요.
+
+관련 파일:
+
+- `src/balatro_fsd/bridge/balatrobot_adapter.py`
+  (`BalatroBotRPCClient`, `StateTranslator`, `ActionTranslator`)
+- `scripts/run_balatrobot_agent.py` (실행 CLI)
+- `scripts/win11/start_balatrobot_agent.ps1` (Windows 11 PowerShell 래퍼)
+- `tests/unit/test_balatrobot_adapter.py` (CPU-only 단위/Mock E2E/0-ULP 패리티 테스트)
+
+---
+
+## (a) Windows 11 사전 준비
+
+### 1. Balatro + Lovely Injector + Steamodded
+
+1. Steam에서 Balatro(1.0.1+)를 설치합니다.
+2. [Lovely Injector](https://github.com/ethangreen-dev/lovely-injector)를 설치하고
+   `version.dll`을 Balatro 설치 폴더(예: `C:\Program Files (x86)\Steam\steamapps\common\Balatro\`)
+   에 둡니다.
+3. [Steamodded](https://github.com/Steamodded/smods)을 설치합니다.
+   Balatro 모드 폴더는 `%APPDATA%\Balatro\Mods\` 이며, 그 안에 `smods\`가 있어야 합니다.
+
+### 2. coder/balatrobot 모드 설치
+
+[coder/balatrobot releases](https://github.com/coder/balatrobot/releases)에서 최신
+릴리스를 받아 아래 구조가 되도록 복사합니다.
+
+```text
+%APPDATA%\Balatro\Mods\
+├── smods\
+└── balatrobot\
+    ├── balatrobot.json
+    ├── balatrobot.lua
+    └── src\lua\...
+```
+
+`uv`가 없다면 설치한 뒤, Balatro를 balatrobot CLI로 실행합니다.
+
+```powershell
+# 로컬(Windows 11 단독) 실행: 기본 127.0.0.1:12346
+uvx balatrobot serve --fast
+
+# LAN 원격 추론을 받으려면 모든 인터페이스에 바인딩 (신뢰된 사설 LAN에서만 사용)
+uvx balatrobot serve --host 0.0.0.0 --port 12346 --fast
+```
+
+연결 확인(PowerShell):
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:12346/ `
+  -ContentType "application/json" `
+  -Body '{"jsonrpc":"2.0","method":"health","params":{},"id":1}'
+# 기대 결과: status = ok
+```
+
+### 3. Python + PyTorch + 저장소/체크포인트
+
+- Windows 11 CUDA 추론: CUDA 지원 PyTorch wheel이 설치된 Python 가상환경을 준비합니다.
+- CUDA가 없거나 CPU만 쓸 경우 CPU wheel로 동작합니다(래퍼가 자동 감지).
+- 저장소와 체크포인트(`entity_token_v34_seg6.pt`, `entity_token_v35a_seg6.pt`,
+  `entity_token_v35a_ext_seg6.pt`, `entity_token_v36a_seg*.pt` 등)를 준비합니다.
+  체크포인트는 읽기 전용으로만 참조합니다.
+- PowerShell 래퍼는 기본적으로 저장소 루트의 `.venv\Scripts\python.exe`를 찾고,
+  없으면 PATH의 `python`을 사용합니다(`-Python`으로 명시 가능).
+
+---
+
+## (b) 실행 예시
+
+### 모드 A — Windows 11 단독 실행 (CUDA 자동 감지, 없으면 CPU)
+
+터미널 1에서 BalatroBot 서버 실행:
+
+```powershell
+uvx balatrobot serve --fast
+```
+
+터미널 2에서 래퍼 실행:
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -Mode step
+```
+
+- `-Device auto`(기본)는 Python으로 `torch.cuda.is_available()`를 확인해 CUDA가
+  있으면 `cuda`, 없으면 `cpu`로 실행합니다. 명시하려면 `-Device cpu` 또는
+  `-Device cuda`를 사용합니다.
+- 기본은 EMA 가중치 우선(`--use-ema`)입니다. 원본 `state_dict`를 쓰려면
+  `-NoUseEma`를 넘깁니다.
+- 자동 연속 실행:
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -Mode auto -DelayMs 300 -LogJsonl logs\v36a_live.jsonl
+```
+
+### 모드 B — Windows 11 Balatro + Mac Studio LAN 원격 추론
+
+Windows 11에서 BalatroBot 서버를 LAN에 열고(신뢰된 사설 LAN + 방화벽에서 TCP 12346
+인바운드 허용; 공용 네트워크에는 노출하지 마세요):
+
+```powershell
+# 관리자 PowerShell 예시 (사설 프로필만 허용)
+New-NetFirewallRule -DisplayName "Balatrobot LAN 12346" `
+  -Direction Inbound -Protocol TCP -LocalPort 12346 `
+  -Profile Private -Action Allow
+
+uvx balatrobot serve --host 0.0.0.0 --port 12346 --fast
+```
+
+Mac Studio(또는 GPU 머신)에서 저장소를 두고, BalatroBot URL만 Windows 11 호스트로
+지정해 추론 프로세스를 실행합니다. macOS에서는 `--device mps`가 가능하며,
+강제 CPU 검증은 `--device cpu`를 사용합니다. `<WIN11_HOST>`는 Windows 11의 LAN
+호스트명 또는 IP로 바꿉니다.
+
+```bash
+PYTHONPATH=src python scripts/run_balatrobot_agent.py \
+  --checkpoint artifacts/entity_token_v36a_seg6.pt \
+  --url http://<WIN11_HOST>:12346 \
+  --device mps \
+  --use-ema \
+  --mode step \
+  --timeout-s 2.0
+```
+
+자동 모드 + JSONL 로그:
+
+```bash
+PYTHONPATH=src python scripts/run_balatrobot_agent.py \
+  --checkpoint artifacts/entity_token_v35a_ext_seg6.pt \
+  --url http://<WIN11_HOST>:12346 \
+  --device cpu \
+  --mode auto --delay-ms 300 --max-steps 0 \
+  --log-jsonl logs/remote_live.jsonl
+```
+
+### CLI 옵션 요약 (`scripts/run_balatrobot_agent.py`)
+
+| 옵션 | 기본값 | 설명 |
+|---|---|---|
+| `--checkpoint <path>` | (필수) | 토큰 트랜스포머 체크포인트 경로(읽기 전용) |
+| `--url <url>` | `http://127.0.0.1:12346` | BalatroBot JSON-RPC 엔드포인트 |
+| `--device {auto,cpu,cuda,mps}` | `auto` | `auto`는 CUDA → MPS → CPU 순 |
+| `--use-ema` / `--no-use-ema` | `--use-ema` | EMA 가중치 우선(없으면 `state_dict`로 안전 폴백) |
+| `--mode {auto,step}` | `step` | `step`: Enter마다 1수 실행, `auto`: 연속 실행 |
+| `--delay-ms <ms>` | `300` | `auto` 모드 스텝 간격 |
+| `--timeout-s <s>` | `2.0` | RPC 연결/읽기 타임아웃 |
+| `--max-steps <n>` | `0` | 최대 스텝 수(0=무제한) |
+| `--dump-gamestate <json>` | 없음 | 원본 `gamestate` JSON 1회 저장 후 종료 |
+| `--dry-run` | 꺼짐 | 실제 액션 RPC 없이 선택 액션/지연시간(ms)만 출력 |
+| `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 |
+
+- `--use-ema`로 요청했지만 체크포인트에 `ema_state_dict`가 없으면 원본 `state_dict`로
+  폴백하고 시작 로그에 `weights=weights`로 표시합니다.
+- v34 / v35a / v35a_ext / v36a의 `use_nonlinear_physics_skip=True`,
+  `use_dual_privileged_critic=True`, `use_physics_skip=True`, `enable_subset_scorer=True`,
+  `policy_head_mode=pointer_v1` 등은 체크포인트 `config`에서 자동 감지/검증됩니다.
+- 추론은 fp32이며 bf16 autocast를 끕니다(`model.use_bf16_autocast = False`).
+- `ActionDecision`은 항상 `privileged=None` 공개 상태 경로로 계산됩니다.
+- `Ctrl+C`, 연결 끊김, 잘못된 JSON/JSON-RPC 오류 시 스택트레이스 없이 안전 종료합니다.
+
+---
+
+## (c) 첫 연결 검증 절차
+
+실제 게임에서 스키마와 액션 매핑을 단계적으로 검증합니다.
+
+### 1단계 — 원본 gamestate 덤프
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -DumpGamestate logs\gamestate_first.json
+```
+
+또는 직접:
+
+```bash
+PYTHONPATH=src python scripts/run_balatrobot_agent.py \
+  --checkpoint artifacts/entity_token_v36a_seg6.pt \
+  --url http://127.0.0.1:12346 \
+  --dump-gamestate logs/gamestate_first.json
+```
+
+- 이 모드는 모델을 로드하지 않고 `gamestate`만 1회 요청해 결과 JSON을 저장한 뒤
+  종료합니다. 액션 RPC는 전혀 보내지 않습니다.
+- 덤프 파일은 원본이므로 `seed` 등이 포함될 수 있습니다. 로컬 디버깅용으로만
+  사용하고 모델 입력/공유 로그로 사용하지 마세요.
+- 아래 (d) 매핑표와 비교해 실제 balatrobot 버전의 키 이름/구조를 확인합니다.
+
+### 2단계 — Dry-run
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -DryRun -LogJsonl logs\dry_run.jsonl
+```
+
+- `health` → `gamestate` → 모델 추론 → 액션 변환/검증 → 예상 액션과 추론 ms만 출력하고
+  종료합니다. 실제 액션 RPC는 보내지 않습니다.
+- 출력 예: `[step 1] selecting_hand ... action=["PlayHand",[0]] rpc=play({"cards":[0]}) infer=12.3ms ...`
+
+### 3단계 — Step 모드
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -Mode step -LogJsonl logs\step.jsonl
+```
+
+- 매 스텝 상태 요약/선택 액션/RPC 호출을 보여주고 Enter 입력을 기다린 뒤 1수 실행합니다.
+- `q` + Enter 또는 `Ctrl+C`로 안전 종료합니다.
+- 모델 액션이 마스크/엔드포인트 게이트에서 거부되면 proposals → 결정론적 mask fallback
+  순으로 안전한 합법 액션을 선택하며, 거부된 액션은 RPC로 전송되지 않습니다.
+
+### 4단계 — Auto 모드
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -Mode auto -DelayMs 300 -MaxSteps 50 -LogJsonl logs\auto.jsonl
+```
+
+- 각 스텝은 `health`(시작 시 1회) → `gamestate` → 추론 → 액션 RPC → `delay-ms` 대기
+  순서로 진행됩니다.
+- JSONL 레코드에는 `timestamp`, `step`, `state` 요약(`phase`, `ante`, `round`,
+  `dollars`, `hands_left`, `discards_left`, 손/조커/소모품/상점/팩 수), `action`,
+  `method`, `params`, `inference_ms`, `rpc_ms`(총 RPC), `gamestate_rpc_ms`,
+  `action_rpc_ms`, `dry_run`, `fallback`, `p_win`이 기록됩니다.
+
+---
+
+## (d) balatrobot gamestate ↔ v9_all_deck 스키마 매핑표
+
+기준: `coder/balatrobot` v1.5.2의 `src/lua/utils/gamestate.lua` 뷰(0-based 인덱스,
+카드 `index`는 배열 위치에서 생성). `StateTranslator`는 방어적 별칭과 명확한 검증을
+갖추고, 표준 gamestate에 없는 필드는 아래에 명시된 대로 기본값/공개 규칙 유도/선택적
+확장 별칭을 사용합니다.
+
+### 1. 최상위 gamestate → `StateSnapshot`
+
+| balatrobot gamestate | StateSnapshot | 변환 규칙 / 비고 |
+|---|---|---|
+| `state` (별칭 `phase`) | `phase` | `BLIND_SELECT`→`blind_select`, `SELECTING_HAND`→`selecting_hand`, `ROUND_EVAL`→`round_eval`, `SHOP`→`shop`, `SMODS_BOOSTER_OPENED`/`BOOSTER_OPENED`/`PACK_OPENING`→`pack_opening`, `GAME_OVER`/`MENU`/`UNKNOWN`→`game_over`. 누락 시 `game_over`, 알 수 없는 문자열은 `StateTranslationError`. |
+| `deck` (별칭 `back`, `deck_key`) | `back` | 표시명 `RED`..`ERRATIC` → `b_red`..`b_erratic` (이미 `b_*`면 유지). |
+| `stake` | `stake` | `WHITE`..`GOLD` → 1..8, 숫자도 허용. |
+| `ante_num` (별칭 `ante`) | `ante` | 최소 1. |
+| `round_num` (별칭 `round` 숫자/`round.round_num`) | `round` | `round` 객체와 `round_num`이 둘 다 있으면 `round_num` 우선. |
+| `money` (별칭 `dollars`) | `dollars` | 반올림 정수. |
+| `won` | `won` | bool. |
+| `used_vouchers` | `used_vouchers` | 객체 키 목록을 정렬해 키 문자열(`v_*`)로 변환; 리스트도 허용. |
+| `hands` | `poker_hands`, `round_played_hands`, `hands_played`, `most_played_hand` | 12개 정규 순서(`Flush Five`..`High Card`)로 매핑. `round_played_hands[i] = played_this_round > 0`(Eye/Mouth 특수 규칙은 근사). `hands_played`는 `sum(played)`(선택적 최상위 별칭 우선). `most_played_hand`는 최다 `played`(모두 0이면 `High Card`, 선택적 별칭 우선). |
+| `round.{hands_left,discards_left,reroll_cost,chips}` | 동일 필드 | `chips`는 `round.chips`에서 읽음. `hands_played`(라운드 값)은 `hands_played`(런 누적 추정)와 별개. |
+| `blinds.{small,big,boss}` | `blind`, `blind_chips`, `blind_on_deck`, `upcoming_boss_key`, `blind_tags` | `status=CURRENT`(없으면 `SELECT`)인 슬롯을 활성 blind로 선택. `selecting_hand`일 때만 `blind` dict 생성(`key`는 표시명/키 매핑표로 `bl_*` 변환, `score`→`chips_required`/`blind_chips`, `type=BOSS`→`is_boss`). 활성/선택 슬롯이 없으면 마지막 `DEFEATED`/`SKIPPED` 슬롯을 `blind_on_deck`으로 보존. `blinds.boss.{key,name}`→`upcoming_boss_key`. `small/big.tag_name`→`blind_tags[i]`(표시명을 `tag_*` 키로 매핑). `disabled`, `mouth_hand`, `eye_hands`는 표준 gamestate에 없음(별칭 없으면 `false`/`null`/`[]`). |
+| `seed` | **(사용 안 함)** | Public-State-Only: 스냅샷/로그/관측에 절대 포함하지 않음. |
+| `jokers` Area | `jokers`, `joker_limit` | `limit`→`joker_limit`. 카드 배열 순서대로 `index=0..`. |
+| `consumables` (별칭 `consumeables`) Area | `consumables`, `consumable_limit` | `limit`→`consumable_limit`(기본 2). |
+| `hand` Area | `hand`, `hand_size` | `limit`→`hand_size`(기본 8). `hand_size`(mask)는 실제 손패 카드 수. |
+| `cards` Area (별칭 `deck_area`, `draw_pile`, `deck` 객체) | `deck_remaining`, `deck_total`, `deck_summary.remaining_*` | `deck_remaining=len(cards.cards)`(없으면 `count`), `deck_total=cards.limit`(선택적 최상위 별칭 우선). 카드 순서는 저장하지 않고 **집계 카운트만** 사용해 `remaining_suit_counts[4]`, `remaining_rank_counts[13]`, `remaining_enhancement_counts[8]`, `remaining_seal_counts[4]`, `remaining_edition_counts[4]` 계산. |
+| `shop` Area | `shop_items` | 각 카드의 `cost.buy`→`cost`, `set`/`key`/`label`/`value.effect`/`modifier`/`state` 매핑. |
+| `vouchers` Area | `shop_vouchers` | 동일. |
+| `packs` Area | `shop_boosters` | 동일. |
+| `pack` Area | `pack_cards` | 동일. `pack` 카드가 `DEFAULT`/`ENHANCED` 또는 `[HDCS]_[rank]` 키면 `is_playing_card=true`, `rank`/`suit`/`base_chips`/`enhancement`/`seal` 채움. |
+| (없음) | `pack_choices_left` | 표준 gamestate에 없음. 별칭 없으면 0. |
+| (없음) | `free_rerolls`, `held_tags`, `shop_free`, `last_tarot_planet`, `skips`, `unused_discards` | 표준 gamestate에 없음. 별칭 없으면 각각 0, `[]`, `false`, `null`, `skipped` blind 수, 0. |
+| (없음) | `round_idol_suit`, `round_idol_rank`, `round_mail_rank`, `round_ancient_suit`, `round_castle_suit` | 표준 gamestate에 없음. 별칭 없으면 `null`(해당 조커 효과의 물리 요약 피처는 0/무효 처리). |
+| (없음) | `bankrupt_at`, `interest_cap`, `interest_amount`, `rental_rate` | 공개 규칙으로 유도(아래 3절) 및 기본값. 선택적 최상위 별칭 우선. |
+| (없음) | `no_blind_reward_small`, `stake_scaling`, `enable_eternals_in_shop`, `enable_perishables_in_shop`, `enable_rentals_in_shop`, `no_interest`, `ante_scaling`, `money_per_hand`, `money_per_discard`, `spectral_rate` | stake/deck 공개 규칙으로 유도(아래 3절), 선택적 별칭 우선. |
+
+### 2. 카드/Area 필드 → `StateSnapshot` 카드 뷰
+
+| balatrobot card 필드 | canonical 필드 | 변환 규칙 |
+|---|---|---|
+| 배열 위치 | `index` | 0-based (별칭 `index`가 있으면 우선). |
+| `id` | `sort_id` | 정수; hidden hand/joker는 `0`. |
+| `key` | `key` | `j_*`/`c_*`/`v_*`/`p_*`/`H_A` 등 그대로. |
+| `label` / `value.effect` | `name` | 조커/소모품/상점/팩 카드 이름(별칭 `name` 우선). |
+| `value.suit` (`H/D/C/S`) | `suit` | `Hearts/Diamonds/Clubs/Spades`; 키 `H_A` 형식도 fallback. |
+| `value.rank` (`2..9/T/J/Q/K/A`) | `rank` | `2..9`, `10`, `Jack`, `Queen`, `King`, `Ace`; 키 fallback. |
+| `set` (`JOKER/TAROT/PLANET/SPECTRAL/VOUCHER/BOOSTER/DEFAULT/ENHANCED`) | `set` | `Joker/Tarot/Planet/Spectral/Voucher/Booster/Default/Enhanced`; `key` 접두사 fallback. |
+| `modifier.enhancement` (`BONUS/MULT/WILD/GLASS/STEEL/STONE/GOLD/LUCKY`) | `enhancement` | 플레이 카드에서만 `m_bonus`..`m_lucky`로 변환(조커/소모품의 `enhancement` 문자열은 무시). `m_stone`이면 `rank`/`suit` `null`, `base_chips=0`(별칭 없으면). |
+| `modifier.edition` (`FOIL/HOLO/POLYCHROME/NEGATIVE`) | `edition` | 소문자 `foil/holo/polychrome/negative`. |
+| `modifier.seal` (`RED/BLUE/PURPLE/GOLD`) | `seal` | 소문자 `red/blue/purple/gold`. |
+| `state.debuff` | `debuffed` | bool. |
+| `state.hidden` | (hand/joker) | face-down hand card는 Public-State-Only에 따라 `rank/suit/enhancement/edition/seal=null`, `base_chips=0`, `sort_id=0`; face-down joker는 `key="hidden"`, `name="Hidden Joker"`, 판매가/스티커/스탯 기본값. 덱 Area에서는 집계용으로만 속성 사용. |
+| `cost.sell` | `sell_cost` | 조커/소모품. |
+| `cost.buy` | `cost` | 상점/팩 아이템. |
+| `modifier.eternal`, `modifier.perishable`(정수 잔여 라운드), `modifier.rental` | `eternal`, `perishable`, `perish_tally`, `rental` | `perishable` 값이 숫자면 `perishable=true`, `perish_tally=값`. |
+| (없음) | `base_chips` | 플레이 카드는 랭크 명목 칩(Ace=11, Jack/Queen/King/10=10, 2..9=값)으로 근사; `bonus`/`perma_bonus`는 표준 gamestate에 없어 별칭 `base_chips` 없으면 무시. |
+| (없음) | `forced_selection` | 표준 gamestate에 없음; 별칭 없으면 `false`. |
+| (없음) | `chips_val`, `mult_val`, `x_mult_val`, `is_scaling`, `scaling_counter` | 표준 gamestate에 없음(조커 기능 수치). 별칭 없으면 조커는 `0, 0, 1.0, false, 0`, 비조커 상점/팩 아이템은 `0, 0, 0, false, 0`. 가능하면 `fsd`/`extra` 확장 필드에서 읽음. |
+
+**선택적 확장 별칭**: 표준 balatrobot에 아직 없는 카드 필드는 카드 객체의 최상위,
+`fsd`, `extra`, `ability` 딕셔너리에 동일 이름이 있으면 자동으로 사용합니다
+(`chips_val`, `mult_val`, `x_mult_val`, `is_scaling`, `scaling_counter`,
+`base_chips`, `forced_selection`, `perishable`, `perish_tally`, `rank`,
+`suit`, `enhancement`, `edition`, `seal`). 최상위 `deck_summary` 또는
+`full_deck_cards`/`playing_cards`가 있으면 full-deck 통계도 채워집니다.
+
+### 3. 표준 gamestate에 없지만 공개 규칙으로 결정론적 유도하는 필드
+
+| 조건 | StateSnapshot 필드 |
+|---|---|
+| `stake >= 2` | `no_blind_reward_small = true` |
+| `stake >= 3` / `stake >= 6` | `stake_scaling = 2.0` / `3.0` |
+| `stake >= 4` / `>= 7` / `>= 8` | `enable_eternals_in_shop` / `enable_perishables_in_shop` / `enable_rentals_in_shop = true` |
+| `deck == b_green` | `no_interest = true`, `money_per_hand = 2`, `money_per_discard = 1` |
+| `deck == b_plasma` | `ante_scaling = 2.0` |
+| `deck == b_ghost` | `spectral_rate = 2.0` |
+| `v_seed_money` / `v_money_tree` in `used_vouchers` | `interest_cap = 50` / `100` (기본 25) |
+| `j_to_the_moon` in jokers | `interest_amount = 1 + 개수` (기본 1) |
+| `j_credit_card` in jokers | `bankrupt_at = -20 * 개수` (기본 0) |
+| 기본값 | `rental_rate = 3`, `interest_cap = 25`, `interest_amount = 1`, `ante_scaling = 1.0`, `money_per_hand = 1`, `money_per_discard = 0`, `spectral_rate = 0.0`, `no_interest = false` |
+
+### 4. `ActionMask` 매핑
+
+| ActionMask 필드 | 생성 규칙 |
+|---|---|
+| `phase` | snapshot과 동일. |
+| `can_select_blind` / `can_skip_blind` | `blind_select` / (`blind_select`이고 `blind_on_deck != "Boss"`). |
+| `can_play_hand` / `can_discard` | `selecting_hand` + 손패 존재 + `hands_left>0` / `discards_left>0`. |
+| `forced_hand_indices` | `forced_selection=true`인 hand index. |
+| `can_cash_out` | `phase == round_eval`. |
+| `can_reroll` | `phase == shop` + `reroll_cost <= dollars - bankrupt_at`. |
+| `can_next_round` | `phase == shop`. |
+| `buyable_shop_indices` | `phase == shop` + 가격 <= spendable + (Joker 슬롯 여유 / 소모품 슬롯 여유). |
+| `buy_and_use_choices` | 구매 가능한 Tarot/Planet/Spectral 중 SHOP에서 즉시 사용 가능한 항목 `{index, targets:null}`. |
+| `redeemable_voucher_indices` | `phase == shop` + voucher 가격 <= spendable. |
+| `openable_booster_indices` | `phase == shop` + booster 가격 <= spendable. |
+| `sellable_joker_indices` | `eternal`이 아닌 조커 전체(phase 무관; canonical 스키마와 동일). |
+| `sellable_consumable_indices` | 모든 소모품 index. |
+| `usable_consumable_indices` / `usable_consumable_choices` | `selecting_hand`/`shop`에서 사용 가능한 소모품. 손패 타겟이 필요한 Tarot/Spectral(`max_highlighted` 보유 20종)은 `selecting_hand`에서만 가능하며 기본 타겟 목록(강제 카드 우선 + 낮은 index)을 채움. `c_ankh`는 조커 1개 이상 필요. Aura는 balatrobot `use`가 타겟을 못 잡으므로 미사용 처리. |
+| `pickable_pack_indices` / `pickable_pack_choices` | `pack_opening`의 팩 카드(조커 슬롯 full이면 Negative 외 제외, 손패 타겟 요구 카드는 타겟 존재 시에만). Aura는 1장(에디션 없는 카드 우선) 타겟. |
+| `can_skip_pack` | `phase == pack_opening`. |
+| `legal_action_count` | canonical과 유사하게 base action + 구매/바우처/부스터/팩 픽 + 판매/사용 + SortHand/hand swap/joker swap 수를 합산(관측 텐서에는 포함되지 않는 메타데이터). |
+
+### 5. 액션 → balatrobot JSON-RPC 매핑 및 안전 가드
+
+`ActionTranslator`는 명령을 반환하기 전에 `ActionMask`와 balatrobot 상태 게이트를 모두
+검증합니다. 검증 실패 시 예외를 발생시키며 **어떤 RPC도 전송되지 않습니다**. CLI는
+모델 선택 액션 → proposals → 결정론적 mask fallback 순으로 안전한 액션을 고르므로
+불법 액션 전송(`refused`)은 0입니다.
+
+| canonical action | balatrobot (method, params) | 가드/비고 |
+|---|---|---|
+| `["SelectBlind"]` | `("select", {})` | `blind_select`, `can_select_blind` |
+| `["SkipBlind"]` | `("skip", {})` | `blind_select`, `can_skip_blind`, Boss 불가 |
+| `["PlayHand", [i...]]` | `("play", {"cards":[...]})` | `selecting_hand`, `can_play_hand`, 1..5장, 중복/범위 검증, `forced_hand_indices` 포함 필수 |
+| `["Discard", [i...]]` | `("discard", {"cards":[...]})` | `selecting_hand`, `can_discard`, 동일 카드 검증 |
+| `["CashOut"]` | `("cash_out", {})` | `round_eval`, `can_cash_out` |
+| `["BuyCard", i]` | `("buy", {"card": i})` | `shop`, `buyable_shop_indices` |
+| `["BuyAndUse", i, targets]` | `("buy", {"card": i})` → `("use", {"consumable": len(consumables)})` | `shop`, `buy_and_use_choices`; 손패 타겟이 필요한 카드는 balatrobot `use`가 SHOP에서 거부하므로 `UnsupportedActionError`(fallback) |
+| `["RedeemVoucher", i]` | `("buy", {"voucher": i})` | `shop`, `redeemable_voucher_indices` |
+| `["OpenBooster", i]` | `("buy", {"pack": i})` | `shop`, `openable_booster_indices` |
+| `["Reroll"]` | `("reroll", {})` | `shop`, `can_reroll` |
+| `["NextRound"]` | `("next_round", {})` | `shop`, `can_next_round` |
+| `["PickPackCard", i, targets]` | `("pack", {"card": i, "targets": [...]?})` | `pack_opening`, `pickable_pack_indices`; 타겟 요구 카드는 타겟 필수(없으면 마스크/손패 기본 타겟, 부족 시 거부) |
+| `["SkipPack"]` | `("pack", {"skip": true})` | `pack_opening`, `can_skip_pack` |
+| `["SellCard", "jokers", i]` | `("sell", {"joker": i})` | `selecting_hand`/`shop` state gate, `sellable_joker_indices`, eternal 거부 |
+| `["SellCard", "consumables", i]` | `("sell", {"consumable": i})` | `selecting_hand`/`shop`, `sellable_consumable_indices` |
+| `["UseConsumable", i, targets]` | `("use", {"consumable": i, "cards":[...]?})` | `selecting_hand`/`shop`, `usable_consumable_choices`; 타겟 요구 카드는 타겟 검증/기본 채움 |
+| `["SwapJokersRight"/"Left", i]` | `("rearrange", {"jokers": permutation})` | `selecting_hand`/`shop`/`pack_opening`, 조커 2개 이상; 모델 pointer 정책은 일반적으로 사용하지 않음 |
+| `["RerollBoss"]` | 없음 | balatrobot 엔드포인트 없음 → `UnsupportedActionError`, 절대 전송 안 함 |
+| 모델 출력 dict | 위 표 참조 | `{"macro": "PlayHand", "subset_cards":[...]}`, `{"macro_id":4, "pointer_card_indices":[...]}`, `{"action":["Discard",...], "subset_mask": bitmask}` 등 지원 |
+
+### 6. 실게임 `--dump-gamestate`로 반드시 확인이 필요한 필드
+
+표준 balatrobot v1.5.2 gamestate에는 아래 정보가 없거나 버전/Steamodded에 따라 달라질
+수 있으므로 첫 연결 덤프로 실제 키/값을 확인하고, 필요하면 후속 브리지/확장 별칭으로
+보강하세요.
+
+1. **조커 기능 수치**: `chips_val`, `mult_val`, `x_mult_val`, `is_scaling`,
+   `scaling_counter` (현재 기본값 0/0/1/false/0; v9 관측/물리 요약 품질에 직접 영향).
+2. **플레이 카드 `base_chips`의 bonus/perma_bonus**와 `forced_selection` (현재 랭크 명목 칩/`false`).
+3. **full-deck 통계**: `deck_summary.suit_counts`, `face_cards`, `aces`,
+   `enhanced_cards`, `steel/glass/gold_cards`, `edition_cards`, `seal_cards`,
+   `full_deck_rank_counts`, `full_enhancement_counts`, `full_seal_counts`,
+   `full_edition_counts` (현재 0; `cards` Area의 draw pile 집계만 remaining_*에 반영).
+   `deck_total`이 `cards.limit`과 항상 같은지도 확인.
+4. **라운드/조커 타겟 필드**: `round_idol_suit/rank`, `round_mail_rank`,
+   `round_ancient_suit`, `round_castle_suit`, `blind.mouth_hand`, `blind.eye_hands`,
+   `blind.disabled` (현재 `null`/`false`; 물리 요약의 Mouth/Eye/Idol/Mail/Ancient/Castle 피처가 0이 됨).
+5. **메타/경제 필드**: `pack_choices_left`, `free_rerolls`, `held_tags`,
+   `shop_free`, `last_tarot_planet`, `skips`, `unused_discards`,
+   `no_interest`, `ante_scaling`, `spectral_rate`, `money_per_hand`,
+   `money_per_discard`, `interest_cap`, `interest_amount`, `rental_rate`,
+   `bankrupt_at`, stake modifier flags(대부분 공개 규칙으로 유도/기본값).
+6. **표시명 매핑**: 보스/태그 `name`이 로컬라이즈 언어에 따라 달라지는지(현재 영어 표시명
+   기준 매핑), `blind_tags`가 키(`tag_*`)를 제공하는 버전인지.
+7. **Area/카드 구조**: `consumables` 오타 키(`consumeables`) 여부, `pack` 카드의
+   `cost.buy` 의미(팩 내부 카드 비용 vs 상점 비용), `hand.limit`이 실제 손패 수가 아닌
+   최대 손패 크기인지, `round.played_this_round`가 shop/round_eval에서 리셋되는 시점.
+8. **소모품 사용 가능 판정**: `can_use_consumeable`이 gamestate에 없으므로 카드 키/타겟
+   요구사항/페이즈 휴리스틱으로 마스크를 만듭니다. 실제 게임에서 `NOT_ALLOWED`가 나오는
+   특수 카드(Aura 등)가 있으면 첫 스텝 로그/덤프로 확인하세요.
+9. **상점/팩 슬롯 규칙**: Negative 조커의 슬롯 초과 구매 가능 여부, 풀 슬롯 Joker 구매/픽
+   거부, eternal 조커 판매 불가 등 — 어댑터는 보수적으로 마스크를 만들고 서버 오류 시
+   안전 종료합니다.
+10. **`seed`/덱 순서**: `gamestate`에 포함되지만 모델 관측에는 절대 사용하지 않습니다.
+    `--dump-gamestate`로 저장한 원본 파일에는 포함될 수 있으므로 로컬 디버깅 전용으로만
+    취급하세요.
+
+---
+
+## (e) 트러블슈팅 체크리스트
+
+- [ ] **Connection refused / cannot reach**: Balatro가 실행 중인지, Lovely + Steamodded +
+      `balatrobot` 모드가 로드됐는지 확인. `health`를 curl/PowerShell로 호출.
+- [ ] **LAN에서 연결 불가**: 서버가 `--host 0.0.0.0`으로 바인딩됐는지, Windows 방화벽
+      인바운드 TCP 12346이 사설 프로필에 허용됐는지 확인. URL은 `http://<WIN11_HOST>:12346`.
+- [ ] **HTTP 404/405**: balatrobot은 `POST /`만 받습니다. URL 끝 슬래시/경로를 확인하고
+      일반 GET이 아닌 JSON-RPC POST를 사용하세요.
+- [ ] **Timeout**: 게임이 메뉴/애니메이션/잠금 상태로 멈췄거나 액션이 상태 전환을 기다리는
+      중일 수 있습니다. `--timeout-s`를 늘리거나 게임이 `BLIND_SELECT`/`SELECTING_HAND`/
+      `SHOP` 등 결정 상태인지 확인.
+- [ ] **JSON-RPC error**: `-32002 INVALID_STATE`는 현재 상태와 액션이 불일치, `-32001 BAD_REQUEST`는
+      인덱스/파라미터 오류, `-32003 NOT_ALLOWED`는 게임 규칙 거부입니다. `--log-jsonl`의
+      `state`/`action`/`params`와 첫 `--dump-gamestate`를 비교하세요.
+- [ ] **Illegal action fallback**: 로그 `fallback=true`, `fallback_note` 확인. 이 경우에도
+      거부된 액션은 전송되지 않으며 proposals/결정론적 fallback 액션이 실행됩니다.
+- [ ] **체크포인트 로드 실패**: `--checkpoint` 경로, PyTorch 버전, 체크포인트의 `config`
+      (`obs_version=v9_all_deck`, `policy_head_mode=pointer_v1`, physics-skip/dual critic 플래그)
+      확인. EMA가 없는 체크포인트는 자동으로 `state_dict` 폴백(`weights=weights`).
+- [ ] **CUDA 자동 감지 실패**: `python -c "import torch; print(torch.cuda.is_available())"`로
+      확인. CUDA가 없으면 래퍼가 CPU로 실행합니다. 강제 지정은 `-Device cpu`.
+- [ ] **MPS 오류(macOS)**: `--device mps` 대신 `--device cpu`로 검증하고, PyTorch 빌드의
+      MPS 지원 여부를 확인하세요.
+- [ ] **잘못된 JSON/빈 응답**: balatrobot 응답 인코딩/버전 문제 가능. 서버 로그와 함께
+      `--dump-gamestate`로 응답 형식 확인.
+- [ ] **게임이 MENU/GAME_OVER**: CLI는 해당 상태를 감지해 액션 없이 안전 종료합니다.
+      Balatro에서 런을 시작한 뒤 다시 실행하세요.
+- [ ] **Ctrl+C / 연결 끊김**: CLI는 `KeyboardInterrupt`/transport 오류를 잡아 안전하게
+      종료합니다. 필요 시 `logs/*.jsonl`의 마지막 레코드로 원인 확인.
