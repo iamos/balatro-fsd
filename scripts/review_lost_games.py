@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""CLI entrypoint for the v38 public-state-only post-game review pipeline.
+
+Examples:
+  python scripts/review_lost_games.py --checkpoint artifacts/entity_token_v37a_seg7.pt \
+      --seeds-start 0 --num-seeds 20 --stake 8 --device cpu \
+      --out-dataset artifacts/v38_exit_review.jsonl \
+      --out-report artifacts/v38_review_report.json
+
+  python scripts/review_lost_games.py --checkpoint <ckpt> --smoke \
+      --out-dataset /tmp/exit.jsonl --out-report /tmp/report.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+# CPU-only guardrail: must be set before torch/native runtime initialization.
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _SCRIPT_DIR.parent
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from balatro_fsd.review.postgame_review import (  # noqa: E402
+    EXIT_TRAIN_MAX_INDEX,
+    ReviewConfig,
+    run_postgame_review,
+    validate_exit_train_seed_range,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "v38 public-state-only post-game review: PIMC counterfactual replay "
+            "over lost EXIT_TRAIN episodes."
+        )
+    )
+    parser.add_argument("--checkpoint", required=True, help="pointer_v1 + p_win checkpoint")
+    parser.add_argument("--seeds-start", type=int, default=0)
+    parser.add_argument("--num-seeds", type=int, default=10)
+    parser.add_argument("--stake", type=int, default=8)
+    parser.add_argument("--max-inflections", type=int, default=32)
+    parser.add_argument("--candidates-m", type=int, default=4)
+    parser.add_argument("--rollouts-k", type=int, default=16)
+    parser.add_argument("--min-delta-pwin", type=float, default=0.05)
+    parser.add_argument("--z-thresh", type=float, default=1.645)
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--out-dataset", default="artifacts/v38_exit_review.jsonl")
+    parser.add_argument("--out-report", default="artifacts/v38_review_report.json")
+    parser.add_argument("--use-ema", action="store_true")
+    parser.add_argument("--max-steps", type=int, default=2000)
+    parser.add_argument("--horizon-play-actions", type=int, default=8)
+    parser.add_argument("--horizon-steps", type=int, default=96)
+    parser.add_argument("--budget-ms", type=float, default=60000.0)
+    parser.add_argument("--n-slots", type=int, default=4)
+    parser.add_argument("--n-threads", type=int, default=4)
+    parser.add_argument("--torch-threads", type=int, default=2)
+    parser.add_argument("--deck", default="b_red")
+    parser.add_argument(
+        "--smoke",
+        action="store_true",
+        help="fast CPU-only end-to-end check (2 seeds, K=4, max 2 inflections)",
+    )
+    return parser
+
+
+def _display_path(path: str | Path) -> str:
+    p = Path(path)
+    try:
+        return str(p.resolve().relative_to(_REPO_ROOT))
+    except Exception:
+        return p.name
+
+
+def args_to_config(args: argparse.Namespace) -> ReviewConfig:
+    seeds_start = int(args.seeds_start)
+    num_seeds = int(args.num_seeds)
+    rollouts_k = int(args.rollouts_k)
+    max_inflections = int(args.max_inflections)
+    max_steps = int(args.max_steps)
+    n_slots = int(args.n_slots)
+    n_threads = int(args.n_threads)
+    if args.smoke:
+        seeds_start = 0
+        num_seeds = 2
+        rollouts_k = 4
+        max_inflections = min(max_inflections, 2)
+        max_steps = min(max_steps, 400)
+        n_slots = 1
+        n_threads = 1
+    validate_exit_train_seed_range(seeds_start, num_seeds)
+    return ReviewConfig(
+        seeds_start=seeds_start,
+        num_seeds=num_seeds,
+        stake=int(args.stake),
+        max_inflections=max_inflections,
+        candidates_m=int(args.candidates_m),
+        rollouts_k=rollouts_k,
+        min_delta_pwin=float(args.min_delta_pwin),
+        z_thresh=float(args.z_thresh),
+        device=str(args.device),
+        max_steps=max_steps,
+        horizon_play_actions=int(args.horizon_play_actions),
+        horizon_steps=int(args.horizon_steps),
+        budget_ms=float(args.budget_ms),
+        use_ema=bool(args.use_ema),
+        n_slots=n_slots,
+        n_threads=n_threads,
+        torch_threads=int(args.torch_threads),
+        deck=str(args.deck),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = args_to_config(args)
+        config.validate()
+        report = run_postgame_review(
+            config=config,
+            checkpoint=args.checkpoint,
+            out_dataset=args.out_dataset,
+            out_report=args.out_report,
+        )
+    except ValueError as exc:
+        print(f"[review] rejected: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # keep CLI errors concise and privacy-safe
+        print(f"[review] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    out_dataset = str(args.out_dataset)
+    if out_dataset.lower().endswith(".npz"):
+        dataset_jsonl = Path(out_dataset).with_suffix(".jsonl")
+    elif out_dataset.lower().endswith(".jsonl"):
+        dataset_jsonl = Path(out_dataset)
+    else:
+        dataset_jsonl = Path(out_dataset + ".jsonl")
+    summary: dict[str, Any] = {
+        "schema": report.get("schema"),
+        "episodes": {
+            "requested": report["episodes"]["seeds_requested"],
+            "won": report["episodes"]["won"],
+            "lost": report["episodes"]["lost"],
+        },
+        "inflections": {
+            "total": report["inflections"]["total"],
+            "accepted": report["inflections"]["accepted"],
+            "by_category": {
+                cat: report["inflections"]["by_category"][cat]["count"]
+                for cat in report.get("required_categories", [])
+            },
+        },
+        "dataset": {
+            "jsonl": _display_path(dataset_jsonl),
+            "records": report["exit_distillation_contract"]["records"],
+        },
+        "report": _display_path(args.out_report),
+        "seed_namespace": f"EXIT_TRAIN_0..{EXIT_TRAIN_MAX_INDEX}",
+        "device": "cpu",
+    }
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

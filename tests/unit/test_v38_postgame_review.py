@@ -1,0 +1,925 @@
+"""Unit tests for the v38 public-state-only post-game review & ExIt pipeline."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from balatro_fsd.review.postgame_review import (
+    EXIT_TRAIN_MAX_INDEX,
+    REQUIRED_CATEGORIES,
+    SCHEMA_EXIT_RECORD,
+    SCHEMA_REPORT,
+    CandidateRolloutResult,
+    CandidateSpec,
+    InflectionReview,
+    PointerAction,
+    ReviewConfig,
+    build_autopsy_report,
+    build_policy_candidates,
+    build_rollout_seed_schedule,
+    classify_inflection,
+    evaluate_significance,
+    exit_train_seeds,
+    fresh_rollout_seed_ids,
+    load_exit_dataset,
+    make_public_obs,
+    public_obs_digest,
+    validate_exit_train_seed,
+    validate_exit_train_seed_range,
+    validate_fresh_rollout_seeds,
+    write_exit_dataset,
+)
+
+try:
+    import numpy as np
+    import torch
+except ImportError:  # pragma: no cover - lightweight Python env
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+
+HAS_TORCH = torch is not None
+HAS_NUMPY = np is not None
+REPO = Path(__file__).resolve().parents[2]
+
+
+class TestV38SeedIsolation(unittest.TestCase):
+    def test_exit_train_accepts_only_strict_range(self) -> None:
+        self.assertEqual(validate_exit_train_seed("EXIT_TRAIN_0"), "EXIT_TRAIN_0")
+        self.assertEqual(
+            validate_exit_train_seed(f"EXIT_TRAIN_{EXIT_TRAIN_MAX_INDEX}"),
+            f"EXIT_TRAIN_{EXIT_TRAIN_MAX_INDEX}",
+        )
+        seeds = exit_train_seeds(1998, 2)
+        self.assertEqual(seeds, ["EXIT_TRAIN_1998", "EXIT_TRAIN_1999"])
+        self.assertEqual(validate_exit_train_seed_range(0, 2000), (0, 2000))
+
+    def test_rejects_benchmark_and_sealed_holdout_seeds(self) -> None:
+        bad_seeds = (
+            "GOLD_BENCH_0",
+            "GOLD_BENCH_499",
+            "WHITE_BENCH_0",
+            "WHITE_BENCH_99",
+            "GOLD_HOLDOUT1_0",
+            "SEALED_HOLDOUT2_0",
+            "SEALED_HOLDOUT2_999",
+            "DIAG_PROBE_W_0",
+            "STAKE_DIAG_0",
+            "TOKEN_TRAIN_V37A_0",
+            "EXIT_TRAIN_2000",
+            "EXIT_TRAIN_-1",
+            "EXIT_TRAIN_abc",
+            "EXIT_TRAIN_000",
+            "",
+        )
+        for seed in bad_seeds:
+            with self.subTest(seed=seed):
+                with self.assertRaises(ValueError):
+                    validate_exit_train_seed(seed)
+        for start, count in ((-1, 1), (0, 0), (1995, 10), (2000, 1), (0, 2001)):
+            with self.subTest(start=start, count=count):
+                with self.assertRaises(ValueError):
+                    validate_exit_train_seed_range(start, count)
+
+
+class TestV38SignificanceFilter(unittest.TestCase):
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
+    def test_accepts_clear_high_z_improvement(self) -> None:
+        res = evaluate_significance(
+            [0.2] * 16, [0.8] * 16, min_delta_pwin=0.05, z_thresh=1.645
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.reason, "accepted")
+        self.assertAlmostEqual(res.delta_pwin, 0.6, places=9)
+        self.assertGreaterEqual(res.z_score, 1.645)
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
+    def test_rejects_noisy_small_sample_fluke(self) -> None:
+        orig = [0.2, 0.4, 0.2, 0.4]
+        best = [0.9, 0.1, 0.8, 0.2]
+        res = evaluate_significance(
+            orig, best, min_delta_pwin=0.05, z_thresh=1.645
+        )
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.reason, "below_z_threshold")
+        self.assertGreater(res.delta_pwin, 0.05)
+        self.assertLess(res.z_score, 1.645)
+        expected_se = (
+            float(np.std(orig, ddof=1)) / 2.0
+        ) ** 2 + (float(np.std(best, ddof=1)) / 2.0) ** 2
+        self.assertAlmostEqual(res.combined_se, expected_se**0.5, places=9)
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
+    def test_rejects_small_delta_even_at_high_z(self) -> None:
+        res = evaluate_significance(
+            [0.50] * 16, [0.52] * 16, min_delta_pwin=0.05, z_thresh=1.645
+        )
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.reason, "below_min_delta")
+        self.assertAlmostEqual(res.delta_pwin, 0.02, places=9)
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
+    def test_rejects_single_rollout_sample(self) -> None:
+        res = evaluate_significance([0.2], [0.9], min_delta_pwin=0.05, z_thresh=1.645)
+        self.assertFalse(res.accepted)
+        self.assertEqual(res.reason, "insufficient_rollouts")
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38FreshRngAndSimulator(unittest.TestCase):
+    def _public_obs(self):
+        g = np.zeros((211,), dtype=np.float32)
+        g[1] = 1.0  # selecting_hand
+        g[6] = 0.375  # ante 3
+        g[8] = 1.0  # stake 8
+        g[10] = 1.0 / 6.0  # hands_left 1
+        g[78] = 0.0
+        play_feats = np.zeros((256, 10), dtype=np.float32)
+        play_feats[0, 2] = 1.0  # lethal PlayHand available
+        obs = make_public_obs(
+            global_obs=g,
+            group_obs=np.linspace(0.0, 1.0, 825, dtype=np.float32),
+            cat_ids=np.arange(336, dtype=np.int64) % 7,
+            pad_mask=np.zeros((49,), dtype=np.uint8),
+            physics_summary=np.linspace(0.0, 0.5, 64, dtype=np.float32),
+            action_type_mask=(1 << 3) | (1 << 4) | (1 << 13),
+            entity_mask=np.asarray(
+                [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0], dtype=np.uint64
+            ),
+            play_masks=np.asarray([3, 5] + [0] * 254, dtype=np.uint16),
+            play_feats=play_feats,
+            play_counts=2,
+            macro_action_mask=np.ones((36,), dtype=np.uint8),
+        )
+        return obs
+
+    def test_fresh_rollout_seed_schedule_unique_and_never_episode_seed(self) -> None:
+        obs = self._public_obs()
+        digest = public_obs_digest(obs)
+        schedule = build_rollout_seed_schedule(digest, 4, 16)
+        self.assertEqual(len(schedule), 4)
+        flat = [seed for grp in schedule for seed in grp]
+        self.assertEqual(len(flat), 64)
+        self.assertEqual(len(set(flat)), 64)
+        self.assertNotIn("EXIT_TRAIN_0", flat)
+        for seed in flat:
+            self.assertTrue(seed.startswith("FRESH_RNG_"))
+            self.assertIn(digest[:16], seed)
+        again = build_rollout_seed_schedule(digest, 4, 16)
+        self.assertEqual(schedule, again)
+        other = build_rollout_seed_schedule("0" * 64, 4, 16)
+        self.assertNotEqual(flat, [seed for grp in other for seed in grp])
+        self.assertNotEqual(
+            fresh_rollout_seed_ids(digest, 0, 4), fresh_rollout_seed_ids(digest, 1, 4)
+        )
+        validate_fresh_rollout_seeds("EXIT_TRAIN_0", flat)
+        with self.assertRaises(ValueError):
+            validate_fresh_rollout_seeds("EXIT_TRAIN_0", [flat[0], flat[0]])
+        with self.assertRaises(ValueError):
+            validate_fresh_rollout_seeds("EXIT_TRAIN_0", ["EXIT_TRAIN_0"])
+        with self.assertRaises(ValueError):
+            validate_fresh_rollout_seeds("EXIT_TRAIN_0", ["GOLD_BENCH_0"])
+
+    def _make_view(self):
+        from balatro_fsd.review.postgame_review import DecisionView
+
+        obs = self._public_obs()
+        return DecisionView(
+            seed_id="EXIT_TRAIN_0",
+            stake=8,
+            decision_index=7,
+            phase_idx=1,
+            phase="selecting_hand",
+            orig_action=PointerAction(4, 0, 3, 0),
+            p_win_prob=0.40,
+            prev_p_win_prob=0.60,
+            public_obs=obs,
+        )
+
+    def test_simulator_passes_unique_fresh_seeds_and_accepts_clear_gain(self) -> None:
+        from balatro_fsd.review.postgame_review import CounterfactualSimulator
+
+        received: dict[str, object] = {}
+
+        class FakeBackend:
+            def simulate(
+                self,
+                view,
+                candidates,
+                rollout_seed_ids,
+                *,
+                horizon_play_actions,
+                horizon_steps,
+                budget_ms,
+            ):
+                received["seeds"] = [list(x) for x in rollout_seed_ids]
+                received["horizon"] = (horizon_play_actions, horizon_steps, budget_ms)
+                return [
+                    CandidateRolloutResult(
+                        action=candidates[0].action,
+                        scores=np.asarray([0.2, 0.2, 0.2, 0.2]),
+                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
+                        rollout_seed_ids=tuple(rollout_seed_ids[0]),
+                    ),
+                    CandidateRolloutResult(
+                        action=candidates[1].action,
+                        scores=np.asarray([0.9, 0.8, 0.9, 0.8]),
+                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
+                        rollout_seed_ids=tuple(rollout_seed_ids[1]),
+                    ),
+                ]
+
+        view = self._make_view()
+        cands = [
+            CandidateSpec(action=view.orig_action, is_original=True),
+            CandidateSpec(action=PointerAction(3, 0, 5, 0)),
+        ]
+        cfg = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=4,
+            min_delta_pwin=0.05,
+            z_thresh=1.645,
+            horizon_play_actions=6,
+            horizon_steps=40,
+            budget_ms=1234.0,
+        )
+        review = CounterfactualSimulator(FakeBackend(), cfg).evaluate(view, cands)
+        self.assertEqual(review.category, "missed_lethal_discard")
+        self.assertTrue(review.accepted)
+        self.assertAlmostEqual(review.delta_pwin, 0.65, places=9)
+        self.assertEqual(review.best_action.action_type, 3)
+        self.assertEqual(received["horizon"], (6, 40, 1234.0))
+        flat = [s for grp in received["seeds"] for s in grp]
+        self.assertEqual(len(flat), 8)
+        self.assertEqual(len(set(flat)), 8)
+        self.assertNotIn("EXIT_TRAIN_0", flat)
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38InflectionAndCandidates(unittest.TestCase):
+    def _view(
+        self,
+        *,
+        global_obs,
+        orig_action,
+        pwin=0.5,
+        prev_pwin=None,
+        play_clear=False,
+        action_type_mask=0,
+        entity_mask=None,
+        group_obs=None,
+        cat_ids=None,
+        pad_mask=None,
+    ):
+        from balatro_fsd.review.postgame_review import DecisionView
+
+        play_masks = np.zeros((256,), dtype=np.uint16)
+        play_feats = np.zeros((256, 10), dtype=np.float32)
+        play_count = 0
+        if play_clear:
+            play_masks[0] = 3
+            play_feats[0, 2] = 1.0
+            play_count = 1
+        obs = make_public_obs(
+            global_obs=global_obs,
+            group_obs=group_obs,
+            cat_ids=cat_ids,
+            pad_mask=pad_mask,
+            action_type_mask=action_type_mask,
+            entity_mask=entity_mask,
+            play_masks=play_masks,
+            play_feats=play_feats,
+            play_counts=play_count,
+        )
+        phase_names = (
+            "blind_select",
+            "selecting_hand",
+            "round_eval",
+            "shop",
+            "pack_opening",
+            "game_over",
+        )
+        phase_idx = int(np.argmax(obs.global_obs[:6]))
+        return DecisionView(
+            seed_id="EXIT_TRAIN_5",
+            stake=8,
+            decision_index=0,
+            phase_idx=phase_idx,
+            phase=phase_names[phase_idx],
+            orig_action=orig_action,
+            p_win_prob=pwin,
+            prev_p_win_prob=prev_pwin,
+            public_obs=obs,
+        )
+
+    def _global(self, phase_idx=1, *, hands_left=4, dollars=10, is_boss=False, boss_key=None):
+        from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
+
+        g = np.zeros((211,), dtype=np.float32)
+        g[phase_idx] = 1.0
+        g[6] = 0.375  # ante 3
+        g[8] = 1.0  # stake 8
+        g[9] = dollars / 25.0
+        g[10] = hands_left / 6.0
+        g[11] = 1.0
+        if is_boss:
+            g[78] = 1.0
+        if boss_key is not None:
+            g[50 + BOSS_BLIND_KEYS.index(boss_key)] = 1.0
+        return g
+
+    def test_inflection_categories_and_triggers(self) -> None:
+        # Sharp p_win drop on a non-combat phase.
+        v_drop = self._view(
+            global_obs=self._global(0, hands_left=4),
+            orig_action=PointerAction(0, 0, 0, 0),
+            pwin=0.44,
+            prev_pwin=0.60,
+        )
+        cls = classify_inflection(v_drop)
+        self.assertIsNotNone(cls)
+        self.assertIn("pwin_drop", cls.triggers)
+        self.assertEqual(cls.category, "other")
+        v_no_drop = self._view(
+            global_obs=self._global(0, hands_left=4),
+            orig_action=PointerAction(0, 0, 0, 0),
+            pwin=0.46,
+            prev_pwin=0.60,
+        )
+        self.assertIsNone(classify_inflection(v_no_drop))
+
+        # Combat panic sell (non-Verdant-Leaf).
+        v_sell = self._view(
+            global_obs=self._global(1, hands_left=4, is_boss=False, boss_key="bl_club"),
+            orig_action=PointerAction(13, 0, 0, 0),
+        )
+        cls = classify_inflection(v_sell)
+        self.assertIsNotNone(cls)
+        self.assertIn("combat_sell_joker", cls.triggers)
+        self.assertEqual(cls.category, "combat_panic_sell")
+
+        # Verdant Leaf SellJoker must not be labeled combat_panic_sell.
+        v_verdant = self._view(
+            global_obs=self._global(
+                1, hands_left=4, is_boss=True, boss_key="bl_final_leaf"
+            ),
+            orig_action=PointerAction(13, 0, 0, 0),
+        )
+        cls = classify_inflection(v_verdant)
+        self.assertIsNotNone(cls)
+        self.assertNotIn("combat_sell_joker", cls.triggers)
+        self.assertNotEqual(cls.category, "combat_panic_sell")
+
+        # Critical combat + lethal PlayHand available -> missed_lethal_discard.
+        v_disc = self._view(
+            global_obs=self._global(1, hands_left=1, is_boss=False),
+            orig_action=PointerAction(4, 0, 3, 0),
+            play_clear=True,
+        )
+        cls = classify_inflection(v_disc)
+        self.assertIsNotNone(cls)
+        self.assertIn("critical_combat", cls.triggers)
+        self.assertEqual(cls.category, "missed_lethal_discard")
+
+        # Boss blind blunder.
+        v_boss = self._view(
+            global_obs=self._global(1, hands_left=4, is_boss=True, boss_key="bl_head"),
+            orig_action=PointerAction(3, 0, 3, 0),
+        )
+        cls = classify_inflection(v_boss)
+        self.assertIsNotNone(cls)
+        self.assertEqual(cls.category, "boss_blunder")
+
+        # High-leverage shop state with affordable joker.
+        obs = make_public_obs(
+            global_obs=self._global(3, dollars=10),
+            action_type_mask=1 << 5,
+            entity_mask=np.asarray(
+                [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                dtype=np.uint64,
+            ),
+        )
+        # Populate shop slot 0: cost=5, subtype=joker(1), pad_mask[31]=0 (present).
+        from balatro_fsd.review.postgame_review import _group_flat_offsets
+
+        offsets = _group_flat_offsets(obs.obs_version)
+        shop_start = offsets[3]
+        obs.group_obs[shop_start] = 5.0 / 15.0
+        cats = obs.cat_ids.reshape(48, 7)
+        cats[30, 1] = 1  # shop slot 0 subtype = joker
+        from balatro_fsd.review.postgame_review import DecisionView
+
+        v_shop = DecisionView(
+            seed_id="EXIT_TRAIN_5",
+            stake=8,
+            decision_index=0,
+            phase_idx=3,
+            phase="shop",
+            orig_action=PointerAction(10, 0, 0, 0),
+            p_win_prob=0.5,
+            prev_p_win_prob=0.5,
+            public_obs=obs,
+        )
+        cls = classify_inflection(v_shop)
+        self.assertIsNotNone(cls)
+        self.assertIn("shop_high_leverage", cls.triggers)
+        self.assertEqual(cls.category, "shop_skip")
+
+    def test_candidate_builder_forces_playhand_for_sell_and_discard(self) -> None:
+        at_mask = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 13)
+        ent = np.zeros((17,), dtype=np.uint64)
+        ent[5] = 1 << 0  # BuyShop slot 0
+        ent[13] = (1 << 0) | (1 << 1)  # SellJoker slots 0,1
+        lp_type = np.full((17,), -10.0, dtype=np.float64)
+        lp_type[3] = -2.0
+        lp_type[4] = -5.0
+        lp_type[5] = 0.0
+        lp_type[13] = 5.0
+        lp_ent = np.full((17, 49), -10.0, dtype=np.float64)
+        lp_ent[13, 0] = 1.0
+        lp_ent[13, 1] = 0.5
+        lp_ent[5, 0] = 0.1
+        play_masks = np.zeros((256,), dtype=np.uint16)
+        play_masks[:3] = [3, 5, 9]
+        play_logits = np.full((256,), -10.0, dtype=np.float64)
+        play_logits[:3] = [2.0, 1.0, 0.5]
+        disc_masks = np.zeros((256,), dtype=np.uint16)
+        disc_logits = np.zeros((256,), dtype=np.float64)
+        orig = PointerAction(13, 0, 0, 0)
+        cands = build_policy_candidates(
+            orig_action=orig,
+            lp_type=lp_type,
+            lp_ent=lp_ent,
+            play_logits=play_logits,
+            play_masks=play_masks,
+            play_count=3,
+            disc_logits=disc_logits,
+            disc_masks=disc_masks,
+            disc_count=0,
+            action_type_mask=at_mask,
+            entity_mask=ent,
+            candidates_m=2,
+        )
+        self.assertEqual(len(cands), 2)
+        self.assertTrue(cands[0].is_original)
+        self.assertEqual(cands[0].action, orig)
+        self.assertIn(3, [c.action.action_type for c in cands])
+        # With M=4, the PlayHand candidate should still be present and top-ranked.
+        cands4 = build_policy_candidates(
+            orig_action=orig,
+            lp_type=lp_type,
+            lp_ent=lp_ent,
+            play_logits=play_logits,
+            play_masks=play_masks,
+            play_count=3,
+            disc_logits=disc_logits,
+            disc_masks=disc_masks,
+            disc_count=0,
+            action_type_mask=at_mask,
+            entity_mask=ent,
+            candidates_m=4,
+        )
+        self.assertEqual(len(cands4), 4)
+        self.assertTrue(cands4[0].is_original)
+        self.assertIn(3, [c.action.action_type for c in cands4])
+        # Discard original with no lethal flag still forces a legal PlayHand.
+        orig_disc = PointerAction(4, 0, 1, 0)
+        lp_type[4] = 5.0
+        cands_disc = build_policy_candidates(
+            orig_action=orig_disc,
+            lp_type=lp_type,
+            lp_ent=lp_ent,
+            play_logits=play_logits,
+            play_masks=play_masks,
+            play_count=3,
+            disc_logits=disc_logits,
+            disc_masks=np.asarray([1] + [0] * 255, dtype=np.uint16),
+            disc_count=1,
+            action_type_mask=at_mask,
+            entity_mask=ent,
+            candidates_m=2,
+        )
+        self.assertEqual(len(cands_disc), 2)
+        self.assertIn(3, [c.action.action_type for c in cands_disc])
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38AutopsyAndDataset(unittest.TestCase):
+    def _public_obs(self, seed_offset: int = 0):
+        g = np.zeros((211,), dtype=np.float32)
+        g[1] = 1.0
+        g[6] = 0.375
+        g[8] = 1.0
+        g[9] = 12.0 / 25.0
+        g[10] = 2.0 / 6.0
+        g = (g + seed_offset * 0.001).astype(np.float32)
+        return make_public_obs(
+            global_obs=g,
+            group_obs=np.arange(825, dtype=np.float32) * 0.01 + seed_offset,
+            cat_ids=(np.arange(336, dtype=np.int64) + seed_offset) % 7,
+            pad_mask=np.zeros((49,), dtype=np.uint8),
+            physics_summary=np.arange(64, dtype=np.float32) * 0.02,
+            action_type_mask=(1 << 3) | (1 << 4) | (1 << 5) | (1 << 13),
+            entity_mask=np.asarray([1 if i in (5, 13) else 0 for i in range(17)], dtype=np.uint64),
+            play_masks=np.asarray([3, 5] + [0] * 254, dtype=np.uint16),
+            play_feats=np.zeros((256, 10), dtype=np.float32),
+            play_counts=2,
+            macro_action_mask=np.arange(36, dtype=np.uint8),
+        )
+
+    def _review(
+        self,
+        *,
+        seed_id="EXIT_TRAIN_0",
+        decision_index=5,
+        category="combat_panic_sell",
+        accepted=False,
+        delta=0.0,
+        z=0.0,
+        orig=None,
+        best=None,
+        seed_offset=0,
+    ):
+        from balatro_fsd.review.postgame_review import CandidateStat
+
+        orig = orig if orig is not None else PointerAction(13, 0, 0, 0)
+        best = best if best is not None else PointerAction(3, 0, 5, 0)
+        obs = self._public_obs(seed_offset)
+        seed_ids = tuple(fresh_rollout_seed_ids(public_obs_digest(obs), 0, 4))
+        cand = CandidateStat(
+            action=orig,
+            mean_pwin=0.2,
+            se_pwin=0.05,
+            n_rollouts=4,
+            n_cleared=1,
+            n_lost=3,
+            n_aborted=0,
+            n_invalid=0,
+            rollout_seed_ids=seed_ids,
+            is_original=True,
+            valid=True,
+            scores=(0.2, 0.2, 0.2, 0.2),
+        )
+        cand_best = CandidateStat(
+            action=best,
+            mean_pwin=0.2 + delta,
+            se_pwin=0.05,
+            n_rollouts=4,
+            n_cleared=3,
+            n_lost=1,
+            n_aborted=0,
+            n_invalid=0,
+            rollout_seed_ids=tuple(fresh_rollout_seed_ids(public_obs_digest(obs), 1, 4)),
+            valid=True,
+            scores=(0.2 + delta,) * 4,
+        )
+        return InflectionReview(
+            seed_id=seed_id,
+            stake=8,
+            decision_index=decision_index,
+            phase="selecting_hand",
+            category=category,
+            triggers=("combat_sell_joker", "critical_combat"),
+            orig_action=orig,
+            best_action=best,
+            candidates=(cand, cand_best),
+            best_index=1 if accepted else 0,
+            delta_pwin=delta,
+            orig_mean_pwin=0.2,
+            orig_se_pwin=0.05,
+            best_mean_pwin=0.2 + delta,
+            best_se_pwin=0.05,
+            combined_se=0.07,
+            z_score=z,
+            accepted=accepted,
+            reject_reason="accepted" if accepted else "below_z_threshold",
+            meta={"phase": "selecting_hand"},
+            public_obs=obs,
+        )
+
+    def test_failure_autopsy_aggregation(self) -> None:
+        cfg = ReviewConfig(seeds_start=0, num_seeds=2, stake=8, rollouts_k=4)
+        outcomes = [
+            {"seed": "EXIT_TRAIN_0", "won": False, "ante": 5},
+            {"seed": "EXIT_TRAIN_1", "won": True, "ante": 8},
+        ]
+        reviews = [
+            self._review(
+                seed_id="EXIT_TRAIN_0",
+                category="combat_panic_sell",
+                accepted=True,
+                delta=0.5,
+                z=4.0,
+            ),
+            self._review(
+                seed_id="EXIT_TRAIN_0",
+                category="shop_skip",
+                accepted=False,
+                delta=0.01,
+                z=0.5,
+                orig=PointerAction(10, 0, 0, 0),
+                best=PointerAction(5, 0, 0, 0),
+                seed_offset=1,
+            ),
+            self._review(
+                seed_id="EXIT_TRAIN_0",
+                category="boss_blunder",
+                accepted=True,
+                delta=0.3,
+                z=3.0,
+                orig=PointerAction(3, 0, 3, 0),
+                best=PointerAction(3, 0, 5, 0),
+                seed_offset=2,
+            ),
+        ]
+        report = build_autopsy_report(
+            config=cfg,
+            outcomes=outcomes,
+            reviews=reviews,
+            checkpoint_name="private/should/not/leak/v38_test.pt",
+            obs_version="v9_all_deck",
+        )
+        self.assertEqual(report["schema"], SCHEMA_REPORT)
+        self.assertEqual(report["checkpoint"], "v38_test.pt")
+        self.assertTrue(report["public_state_only"])
+        self.assertEqual(report["episodes"]["won"], 1)
+        self.assertEqual(report["episodes"]["lost"], 1)
+        self.assertEqual(report["episodes"]["lost_seed_ids"], ["EXIT_TRAIN_0"])
+        self.assertEqual(report["inflections"]["total"], 3)
+        self.assertEqual(report["inflections"]["accepted"], 2)
+        self.assertEqual(report["inflections"]["rejected"], 1)
+        for cat in REQUIRED_CATEGORIES:
+            self.assertIn(cat, report["inflections"]["by_category"])
+        sell = report["inflections"]["by_category"]["combat_panic_sell"]
+        self.assertEqual(sell["count"], 1)
+        self.assertEqual(sell["accepted"], 1)
+        self.assertAlmostEqual(sell["sum_accepted_delta_pwin"], 0.5, places=6)
+        self.assertAlmostEqual(sell["win_rate_loss_attributed_pct"], 50.0, places=3)
+        boss = report["inflections"]["by_category"]["boss_blunder"]
+        self.assertAlmostEqual(boss["win_rate_loss_attributed_pct"], 30.0, places=3)
+        shop = report["inflections"]["by_category"]["shop_skip"]
+        self.assertEqual(shop["count"], 1)
+        self.assertEqual(shop["accepted"], 0)
+        rendered = json.dumps(report)
+        self.assertNotIn(str(Path.home()), rendered)
+        self.assertNotIn("private/should", rendered)
+
+    def test_exit_dataset_serialization_round_trip(self) -> None:
+        accepted = self._review(
+            accepted=True, delta=0.7, z=6.0, seed_offset=0
+        )
+        rejected = self._review(
+            accepted=False, delta=0.01, z=0.2, seed_offset=1
+        )
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            paths = write_exit_dataset([accepted, rejected], tmp / "exit.jsonl")
+            self.assertTrue(paths["jsonl"].exists())
+            self.assertTrue(paths["npz"].exists())
+            loaded = load_exit_dataset(tmp / "exit.jsonl")
+            records = loaded["records"]
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["schema"], SCHEMA_EXIT_RECORD)
+            self.assertEqual(rec["seed_id"], "EXIT_TRAIN_0")
+            self.assertEqual(rec["phase"], "selecting_hand")
+            self.assertEqual(rec["orig_action"], accepted.orig_action.to_dict())
+            self.assertEqual(rec["best_action"], accepted.best_action.to_dict())
+            self.assertAlmostEqual(rec["delta_pwin"], 0.7, places=6)
+            self.assertAlmostEqual(rec["z_score"], 6.0, places=6)
+            self.assertIn("legal_mask", rec)
+            self.assertIn("public_obs", rec)
+            obs = accepted.public_obs
+            assert obs is not None
+            import base64
+
+            global_decoded = np.frombuffer(
+                base64.b64decode(rec["public_obs"]["global_b64"]), dtype=np.float32
+            )
+            np.testing.assert_allclose(global_decoded, obs.global_obs)
+            arrays = loaded["arrays"]
+            self.assertEqual(int(arrays["n_records"]), 1)
+            np.testing.assert_allclose(arrays["global_obs"][0], obs.global_obs)
+            np.testing.assert_allclose(arrays["group_obs"][0], obs.group_obs)
+            np.testing.assert_array_equal(arrays["cat_ids"][0], obs.cat_ids)
+            np.testing.assert_array_equal(arrays["pad_mask"][0], obs.pad_mask)
+            np.testing.assert_allclose(arrays["physics_summary"][0], obs.physics_summary)
+            np.testing.assert_array_equal(arrays["entity_mask"][0], obs.entity_mask)
+            self.assertEqual(int(arrays["action_type_mask"][0]), obs.action_type_mask)
+            legal_mask = arrays["legal_action_mask"][0]
+            self.assertEqual(int(legal_mask.sum()), int(obs.action_type_mask).bit_count())
+            self.assertEqual(int(arrays["orig_action_type"][0]), 13)
+            self.assertEqual(int(arrays["best_action_type"][0]), 3)
+            self.assertAlmostEqual(float(arrays["delta_pwin"][0]), 0.7, places=6)
+            self.assertAlmostEqual(float(arrays["z_score"][0]), 6.0, places=6)
+            self.assertEqual(str(arrays["seed_ids"][0]), "EXIT_TRAIN_0")
+            self.assertEqual(str(arrays["phases"][0]), "selecting_hand")
+            # Empty dataset round-trip also works.
+            empty_paths = write_exit_dataset([], tmp / "empty.jsonl")
+            self.assertTrue(empty_paths["jsonl"].exists())
+            empty = load_exit_dataset(tmp / "empty.jsonl")
+            self.assertEqual(empty["records"], [])
+            self.assertEqual(int(empty["arrays"]["n_records"]), 0)
+
+    def test_no_hidden_privileged_or_absolute_paths_in_sources(self) -> None:
+        module_src = (
+            REPO / "src" / "balatro_fsd" / "review" / "postgame_review.py"
+        ).read_text(encoding="utf-8")
+        script_src = (REPO / "scripts" / "review_lost_games.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("privileged=", module_src)
+        self.assertNotIn("privileged=", script_src)
+        self.assertNotIn("CUDA_VISIBLE_DEVICES=\"0\"", script_src)
+        self.assertIn("CUDA_VISIBLE_DEVICES", script_src)
+        forbidden_home_fragments = ("/" + "Us" + "ers/", "/" + "hom" + "e/")
+        for src in (module_src, script_src):
+            for fragment in forbidden_home_fragments:
+                self.assertNotIn(fragment, src)
+
+
+def _make_tiny_checkpoint(path: Path) -> Path:
+    """Create a tiny pointer_v1 + p_win checkpoint for CPU smoke tests."""
+    from balatro_fsd.training.token_model import (
+        BalatroEntityTokenTransformer,
+        model_kwargs_from_config,
+    )
+
+    cfg = {
+        "obs_version": "v9_all_deck",
+        "global_token_dim": 211,
+        "d_model": 32,
+        "nhead": 1,
+        "num_layers": 1,
+        "dim_feedforward": 64,
+        "policy_head_mode": "pointer_v1",
+        "enable_subset_scorer": True,
+        "use_p_win_head": True,
+        "use_physics_skip": False,
+        "critic_mode": "scalar",
+        "num_actions": 36,
+        "use_pos_embedding": True,
+        "use_catalog_embeddings": True,
+        "detach_value_trunk": False,
+        "use_privileged_critic": False,
+        "priv_dim": 32,
+        "critic_hidden_dim": 64,
+        "context_key_visible": True,
+        "play_score_prior_init": 0.0,
+        "critic_num_bins": 51,
+        "critic_vmin": 0.0,
+        "critic_vmax": 1.0,
+        "critic_sigma_ratio": 0.75,
+        "use_post_readout_queries": False,
+        "num_readout_queries": 4,
+        "use_split_phase_heads": False,
+        "readout_fuse_mode": "add",
+        "physics_skip_dim": 64,
+        "separate_physics_skip_heads": False,
+        "use_nonlinear_physics_skip": False,
+        "use_context_conditioned_physics_skip": False,
+        "use_aux_survival_head": False,
+        "use_mean_pool_readout_skip": False,
+        "use_dual_privileged_critic": False,
+    }
+    kwargs = model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
+    torch.manual_seed(0)
+    model = BalatroEntityTokenTransformer(**kwargs)
+    with torch.no_grad():
+        model.p_win_calib_head[-1].weight.normal_(0.0, 0.1)
+        model.p_win_calib_head[-1].bias.zero_()
+    torch.save(
+        {
+            "config": cfg,
+            "state_dict": model.state_dict(),
+            "stats": {},
+            "online_state": {},
+        },
+        path,
+    )
+    return path
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38SmokeCLI(unittest.TestCase):
+    def test_smoke_cli_cpu_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_tiny_checkpoint(tmp / "tiny.pt")
+            out_dataset = tmp / "exit.jsonl"
+            out_report = tmp / "report.json"
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get(
+                "PYTHONPATH", ""
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO / "scripts" / "review_lost_games.py"),
+                    "--checkpoint",
+                    str(ckpt),
+                    "--smoke",
+                    "--out-dataset",
+                    str(out_dataset),
+                    "--out-report",
+                    str(out_report),
+                ],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"smoke CLI failed:\nstdout={proc.stdout[-2000:]}\nstderr={proc.stderr[-3000:]}",
+            )
+            self.assertTrue(out_report.exists())
+            self.assertTrue(out_dataset.exists())
+            self.assertTrue(out_dataset.with_suffix(".npz").exists())
+            report = json.loads(out_report.read_text(encoding="utf-8"))
+            self.assertEqual(report["schema"], SCHEMA_REPORT)
+            self.assertTrue(report["public_state_only"])
+            self.assertEqual(report["config"]["device"], "cpu")
+            self.assertEqual(report["config"]["num_seeds"], 2)
+            self.assertEqual(report["config"]["rollouts_k"], 4)
+            self.assertEqual(report["episodes"]["seeds_requested"], 2)
+            self.assertEqual(
+                report["seed_isolation"]["requested_seed_ids"],
+                ["EXIT_TRAIN_0", "EXIT_TRAIN_1"],
+            )
+            for cat in REQUIRED_CATEGORIES:
+                self.assertIn(cat, report["inflections"]["by_category"])
+            loaded = load_exit_dataset(out_dataset)
+            for rec in loaded["records"]:
+                self.assertEqual(rec["schema"], SCHEMA_EXIT_RECORD)
+                self.assertTrue(rec["seed_id"].startswith("EXIT_TRAIN_"))
+            rendered = out_report.read_text(encoding="utf-8") + out_dataset.read_text(
+                encoding="utf-8"
+            )
+            for forbidden in (
+                "GOLD_BENCH_0",
+                "WHITE_BENCH_0",
+                "SEALED_HOLDOUT2_0",
+                "GOLD_HOLDOUT1_0",
+                "EXIT_TRAIN_2000",
+                str(Path.home()),
+            ):
+                self.assertNotIn(forbidden, rendered)
+            for outcome in report["episodes"]["outcomes"]:
+                self.assertTrue(str(outcome["seed"]).startswith("EXIT_TRAIN_"))
+            for review in report["reviews"]:
+                self.assertTrue(str(review["seed_id"]).startswith("EXIT_TRAIN_"))
+
+    def test_cli_rejects_benchmark_range_and_non_cpu_device(self) -> None:
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get(
+            "PYTHONPATH", ""
+        )
+        script = str(REPO / "scripts" / "review_lost_games.py")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "--checkpoint",
+                "artifacts/does-not-matter.pt",
+                "--seeds-start",
+                str(EXIT_TRAIN_MAX_INDEX),
+                "--num-seeds",
+                "2",
+            ],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("EXIT_TRAIN", proc.stderr)
+        proc2 = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "--checkpoint",
+                "artifacts/does-not-matter.pt",
+                "--device",
+                "mps",
+            ],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc2.returncode, 2)
+        self.assertIn("cpu", proc2.stderr.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
