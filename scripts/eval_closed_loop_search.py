@@ -33,6 +33,19 @@ import audit_gold_losses as agl  # noqa: E402
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
 
 from balatro_fsd.diagnostics.repr_health import MissedOneshotTracker  # noqa: E402
+from balatro_fsd.review.postgame_review import (  # noqa: E402
+    CandidateStat,
+    EXIT_TRAIN_MAX_INDEX,
+    InflectionReview,
+    PointerAction,
+    SCHEMA_EXIT_DATASET,
+    _action_policy_logp,
+    _masked_log_softmax_1d,
+    _sample_mean_se,
+    make_public_obs,
+    validate_exit_train_seed,
+    write_exit_dataset,
+)
 from balatro_fsd.training.checkpoint import (  # noqa: E402
     checkpoint_obs_version,
     ensure_obs_version_match,
@@ -340,13 +353,37 @@ def _evaluate_rollout(
     parity_model: Any | None = None,
     parity_box: list[float] | None = None,
     parity_checked: list[bool] | None = None,
+    leaf_value_source: str = "value",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Drive neural greedy policy + public value through one closed-loop rollout batch."""
+    """Drive neural greedy policy + public leaf value through one closed-loop batch.
+
+    ``leaf_value_source='value'`` preserves the legacy discounted public critic
+    behavior. ``leaf_value_source='p_win'`` uses the GRVC-calibrated undiscounted
+    ``p_win_prob`` for cleared and aborted/running leaf worlds.
+    """
+    if leaf_value_source not in ("value", "p_win"):
+        raise ValueError(f"unknown leaf_value_source: {leaf_value_source!r}")
     n = int(rollout.world_count)
     b = _rollout_obs_buffers(n, obs_version)
     at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
     ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
     _call_write_obs(rollout, b)
+    last_global = np.zeros_like(b["global"])
+    last_group = np.zeros_like(b["group"])
+    last_cat = np.zeros_like(b["cat"])
+    last_pad = np.zeros_like(b["pad"])
+    last_physics = np.zeros_like(b["physics"])
+    has_last_obs = np.zeros((n,), dtype=bool)
+    init_obs_idx = np.nonzero(
+        (b["status"] == CL_RUNNING) | (b["status"] == CL_CLEARED)
+    )[0]
+    if init_obs_idx.size:
+        last_global[init_obs_idx] = b["global"][init_obs_idx]
+        last_group[init_obs_idx] = b["group"][init_obs_idx]
+        last_cat[init_obs_idx] = b["cat"][init_obs_idx]
+        last_pad[init_obs_idx] = b["pad"][init_obs_idx]
+        last_physics[init_obs_idx] = b["physics"][init_obs_idx]
+        has_last_obs[init_obs_idx] = True
     iters = 0
     while iters < max_iters:
         if (time.perf_counter() - start_time) * 1000.0 >= budget_ms:
@@ -358,6 +395,12 @@ def _evaluate_rollout(
             break
         iters += 1
         idx = run_idx.astype(np.int64)
+        last_global[idx] = b["global"][idx]
+        last_group[idx] = b["group"][idx]
+        last_cat[idx] = b["cat"][idx]
+        last_pad[idx] = b["pad"][idx]
+        last_physics[idx] = b["physics"][idx]
+        has_last_obs[idx] = True
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
             np.ascontiguousarray(b["global"][idx]),
             np.ascontiguousarray(b["group"][idx]),
@@ -512,21 +555,33 @@ def _evaluate_rollout(
     _call_write_obs(rollout, b)
     status = b["status"].copy()
     scores = np.full((n,), np.nan, dtype=np.float32)
-    cleared_idx = np.nonzero(status == CL_CLEARED)[0]
-    if cleared_idx.size:
-        idx = cleared_idx.astype(np.int64)
+
+    def _score_leaf_indices(
+        row_idx: np.ndarray,
+        *,
+        global_src: np.ndarray,
+        group_src: np.ndarray,
+        cat_src: np.ndarray,
+        pad_src: np.ndarray,
+        physics_src: np.ndarray,
+    ) -> np.ndarray:
+        idx = np.asarray(row_idx, dtype=np.int64)
+        if idx.size == 0:
+            return np.zeros((0,), dtype=np.float32)
         g_t, grp_t, cat_t, pad_t = native_token_tensors(
-            np.ascontiguousarray(b["global"][idx]),
-            np.ascontiguousarray(b["group"][idx]),
-            np.ascontiguousarray(b["cat"][idx]),
-            np.ascontiguousarray(b["pad"][idx]),
+            np.ascontiguousarray(global_src[idx]),
+            np.ascontiguousarray(group_src[idx]),
+            np.ascontiguousarray(cat_src[idx]),
+            np.ascontiguousarray(pad_src[idx]),
             device=device,
             obs_version=obs_version,
         )
         ps_t = None
         if physics_skip:
             ps_t = torch.from_numpy(
-                np.ascontiguousarray(b["physics"][idx, :physics_skip_dim], dtype=np.float32)
+                np.ascontiguousarray(
+                    physics_src[idx, :physics_skip_dim], dtype=np.float32
+                )
             ).to(device)
         with torch.no_grad():
             out_v = _forward_tokens(
@@ -538,13 +593,49 @@ def _evaluate_rollout(
                 physics_summary=ps_t,
                 compute_pointer_entity=False,
             )
-            vals = _public_values(model, out_v)
+            if leaf_value_source == "p_win":
+                if "p_win_prob" not in out_v:
+                    raise RuntimeError(
+                        "leaf_value_source='p_win' requires checkpoint p_win_prob head"
+                    )
+                vals = out_v["p_win_prob"].detach().float().cpu().numpy().reshape(-1)
+            else:
+                vals = _public_values(model, out_v)
         if not bool(np.isfinite(vals).all()):
             nan_counter[0] += 1
+        return vals
+
+    cleared_idx = np.nonzero(status == CL_CLEARED)[0]
+    if cleared_idx.size:
+        vals = _score_leaf_indices(
+            cleared_idx,
+            global_src=b["global"],
+            group_src=b["group"],
+            cat_src=b["cat"],
+            pad_src=b["pad"],
+            physics_src=b["physics"],
+        )
         for li, wi in enumerate(cleared_idx.tolist()):
             v = float(vals[li])
             if math.isfinite(v):
                 scores[wi] = v
+    if leaf_value_source == "p_win":
+        leaf_idx = np.nonzero(
+            ((status == CL_ABORTED) | (status == CL_RUNNING)) & has_last_obs
+        )[0]
+        if leaf_idx.size:
+            vals = _score_leaf_indices(
+                leaf_idx,
+                global_src=last_global,
+                group_src=last_group,
+                cat_src=last_cat,
+                pad_src=last_pad,
+                physics_src=last_physics,
+            )
+            for li, wi in enumerate(leaf_idx.tolist()):
+                v = float(vals[li])
+                if math.isfinite(v):
+                    scores[wi] = v
     lost_idx = np.nonzero(status == CL_LOST)[0]
     scores[lost_idx] = 0.0
     return scores, status
@@ -567,7 +658,12 @@ def _aggregate_candidate_worlds(
         if st == CL_CLEARED:
             v = float(scores[idx])
             vals.append(v if math.isfinite(v) else 0.0)
-        elif st in (CL_LOST, CL_ABORTED, CL_RUNNING):
+        elif st in (CL_ABORTED, CL_RUNNING):
+            # Legacy value mode leaves aborted scores NaN -> 0.0; p_win mode
+            # fills calibrated leaf scores for aborted/running worlds.
+            v = float(scores[idx])
+            vals.append(v if math.isfinite(v) else 0.0)
+        elif st == CL_LOST:
             vals.append(0.0)
         else:
             return None
@@ -641,6 +737,189 @@ def _make_exit_record(
         ],
     }
     return record
+
+
+def _make_v38_gise_review(
+    *,
+    kind: str,
+    seed: str,
+    stake: int,
+    decision_index: int,
+    phase: str,
+    obs_version: str,
+    row: int,
+    global_f: np.ndarray,
+    group_f: np.ndarray,
+    cat_f: np.ndarray,
+    pad_f: np.ndarray,
+    physics_f: np.ndarray,
+    masks: np.ndarray,
+    at_buf: np.ndarray,
+    ent_buf: np.ndarray,
+    card_active_buf: np.ndarray,
+    card_min_buf: np.ndarray,
+    card_max_buf: np.ndarray,
+    card_allowed_buf: np.ndarray,
+    card_forced_buf: np.ndarray,
+    play_m: np.ndarray,
+    play_f: np.ndarray,
+    play_c: np.ndarray,
+    disc_m: np.ndarray,
+    disc_f: np.ndarray,
+    disc_c: np.ndarray,
+    cands: list[tuple[int, int, int, int]],
+    scores: np.ndarray,
+    statuses: np.ndarray,
+    sel_pos: int,
+    max_c: int,
+    wpc: int,
+    best_idx: int,
+    override: bool,
+    confident_gain: bool,
+    type_logp_row: np.ndarray,
+    lp_ent_row: np.ndarray,
+    play_logits_row: np.ndarray,
+    disc_logits_row: np.ndarray,
+    exit_seed_max_index: int,
+) -> InflectionReview | None:
+    """Convert one search-triggered decision into a GISE-compatible review."""
+    try:
+        seed_ok = validate_exit_train_seed(
+            str(seed), max_index=int(exit_seed_max_index)
+        )
+    except ValueError:
+        return None
+    if not cands:
+        return None
+    p_cnt = max(0, min(int(play_c[row]), SUBSET_MAX))
+    d_cnt = max(0, min(int(disc_c[row]), SUBSET_MAX))
+    play_masks_row = np.asarray(play_m[row, :p_cnt], dtype=np.int64)
+    disc_masks_row = np.asarray(disc_m[row, :d_cnt], dtype=np.int64)
+    play_lp = (
+        _masked_log_softmax_1d(
+            np.asarray(play_logits_row[row, :p_cnt], dtype=np.float64),
+            play_masks_row != 0,
+        )
+        if p_cnt > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    disc_lp = (
+        _masked_log_softmax_1d(
+            np.asarray(disc_logits_row[row, :d_cnt], dtype=np.float64),
+            disc_masks_row != 0,
+        )
+        if d_cnt > 0
+        else np.zeros((0,), dtype=np.float64)
+    )
+    stats: list[CandidateStat] = []
+    for ci, cand in enumerate(cands):
+        at, slot, cm, tm = (int(x) for x in cand)
+        wb = (int(sel_pos) * int(max_c) + ci) * int(wpc)
+        sl = slice(wb, wb + int(wpc))
+        sc = np.asarray(scores[sl], dtype=np.float64)
+        st = (
+            np.asarray(statuses[sl], dtype=np.uint8)
+            if statuses is not None
+            else np.zeros((sc.size,), dtype=np.uint8)
+        )
+        finite = np.isfinite(sc)
+        valid = bool(sc.size >= int(wpc) and np.all(finite))
+        mean, se = _sample_mean_se(sc)
+        n_cleared = int(np.sum(st == CL_CLEARED))
+        n_lost = int(np.sum(st == CL_LOST))
+        n_aborted = int(np.sum((st == CL_ABORTED) | (st == CL_RUNNING)))
+        n_invalid = int(np.sum(st == CL_INVALID))
+        aborted_frac = float(n_aborted) / float(sc.size) if sc.size > 0 else 0.0
+        action = PointerAction(at, slot, cm, tm)
+        prior_lp = _action_policy_logp(
+            action,
+            lp_type=np.asarray(type_logp_row, dtype=np.float64),
+            lp_ent=np.asarray(lp_ent_row, dtype=np.float64),
+            play_lp=play_lp,
+            play_masks=play_masks_row,
+            disc_lp=disc_lp,
+            disc_masks=disc_masks_row,
+        )
+        stats.append(
+            CandidateStat(
+                action=action,
+                mean_pwin=float(mean) if math.isfinite(mean) else float("nan"),
+                se_pwin=float(se) if math.isfinite(se) else float("nan"),
+                n_rollouts=int(sc.size),
+                n_cleared=n_cleared,
+                n_lost=n_lost,
+                n_aborted=n_aborted,
+                n_invalid=n_invalid,
+                rollout_seed_ids=(),
+                policy_logp=prior_lp,
+                is_original=(ci == 0),
+                valid=valid,
+                scores=tuple(float(x) for x in sc),
+                aborted_frac=float(aborted_frac),
+            )
+        )
+    valid_idx = [i for i, c in enumerate(stats) if c.valid and math.isfinite(c.mean_pwin)]
+    chosen_idx = int(best_idx) if 0 <= int(best_idx) < len(stats) else 0
+    if chosen_idx not in valid_idx and valid_idx:
+        chosen_idx = max(valid_idx, key=lambda i: (stats[i].mean_pwin, -i))
+    orig_stat = stats[0]
+    best_stat = stats[chosen_idx]
+    delta = (
+        float(best_stat.mean_pwin - orig_stat.mean_pwin)
+        if math.isfinite(best_stat.mean_pwin) and math.isfinite(orig_stat.mean_pwin)
+        else 0.0
+    )
+    combined_se = (
+        math.sqrt(orig_stat.se_pwin**2 + best_stat.se_pwin**2)
+        if math.isfinite(orig_stat.se_pwin) and math.isfinite(best_stat.se_pwin)
+        else float("nan")
+    )
+    accepted = bool(override or confident_gain)
+    public_obs = make_public_obs(
+        global_obs=global_f[row],
+        group_obs=group_f[row],
+        cat_ids=cat_f[row],
+        pad_mask=pad_f[row],
+        physics_summary=physics_f[row],
+        action_type_mask=int(at_buf[row]),
+        entity_mask=ent_buf[row],
+        card_active=card_active_buf[row],
+        card_min=card_min_buf[row],
+        card_max=card_max_buf[row],
+        card_allowed=card_allowed_buf[row],
+        card_forced=card_forced_buf[row],
+        play_masks=play_m[row],
+        play_feats=play_f[row],
+        play_counts=int(play_c[row]),
+        disc_masks=disc_m[row],
+        disc_feats=disc_f[row],
+        disc_counts=int(disc_c[row]),
+        macro_action_mask=masks[row],
+        obs_version=obs_version,
+    )
+    return InflectionReview(
+        seed_id=seed_ok,
+        stake=int(stake),
+        decision_index=int(decision_index),
+        phase=str(phase),
+        category=f"search_{kind}",
+        triggers=("search_override",) if override else ("search_confident_gain",),
+        orig_action=orig_stat.action,
+        best_action=best_stat.action,
+        candidates=tuple(stats),
+        best_index=int(chosen_idx),
+        delta_pwin=float(delta),
+        orig_mean_pwin=float(orig_stat.mean_pwin),
+        orig_se_pwin=float(orig_stat.se_pwin),
+        best_mean_pwin=float(best_stat.mean_pwin),
+        best_se_pwin=float(best_stat.se_pwin),
+        combined_se=float(combined_se),
+        z_score=float(delta / combined_se) if combined_se and math.isfinite(combined_se) and combined_se > 1e-12 else 0.0,
+        accepted=accepted,
+        reject_reason="search_accepted" if accepted else "below_search_margin",
+        meta={"phase": str(phase), "kind": str(kind)},
+        public_obs=public_obs,
+    )
 
 
 def _build_combat_candidates(
@@ -806,6 +1085,8 @@ def _run_eval(
     shop_enabled: bool,
     export_path: Path | None,
     parity_model: Any | None = None,
+    gise_export_path: Path | None = None,
+    exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
 ) -> dict[str, Any]:
     arena = NativeEvalArena(
         n_games=int(args.games),
@@ -856,6 +1137,8 @@ def _run_eval(
     search_overrides = 0
     search_latencies: list[float] = []
     exit_records = 0
+    gise_reviews: list[InflectionReview] = []
+    gise_records_skipped = 0
     decision_counter = 0
     export_fh = None
     if export_path is not None:
@@ -1115,6 +1398,7 @@ def _run_eval(
                             parity_model=parity_model,
                             parity_box=parity_box,
                             parity_checked=parity_checked,
+                            leaf_value_source=str(args.leaf_value_source),
                         )
                         lat_ms = (time.perf_counter() - t_s0) * 1000.0
                         search_latencies.append(lat_ms)
@@ -1184,6 +1468,53 @@ def _run_eval(
                                     )
                                     export_fh.write(rec_json + "\n")
                                     exit_records += 1
+                            if gise_export_path is not None and (override or confident_gain):
+                                gise_review = _make_v38_gise_review(
+                                    kind="combat",
+                                    seed=active_seeds[orig_row],
+                                    stake=int(args.stake),
+                                    decision_index=decision_counter - k + orig_row,
+                                    phase="selecting_hand",
+                                    obs_version=obs_version,
+                                    row=orig_row,
+                                    global_f=global_f,
+                                    group_f=group_f,
+                                    cat_f=cat_f,
+                                    pad_f=pad_f,
+                                    physics_f=physics_f,
+                                    masks=masks,
+                                    at_buf=at_buf,
+                                    ent_buf=ent_buf,
+                                    card_active_buf=card_active_buf,
+                                    card_min_buf=card_min_buf,
+                                    card_max_buf=card_max_buf,
+                                    card_allowed_buf=card_allowed_buf,
+                                    card_forced_buf=card_forced_buf,
+                                    play_m=play_m,
+                                    play_f=play_f,
+                                    play_c=play_c,
+                                    disc_m=disc_m,
+                                    disc_f=disc_f,
+                                    disc_c=disc_c,
+                                    cands=cands,
+                                    scores=scores,
+                                    statuses=statuses,
+                                    sel_pos=sel_pos_c,
+                                    max_c=max_c,
+                                    wpc=wpc,
+                                    best_idx=best_idx,
+                                    override=override,
+                                    confident_gain=confident_gain,
+                                    type_logp_row=type_logp[orig_row],
+                                    lp_ent_row=lp_ent[orig_row],
+                                    play_logits_row=play_logits_np,
+                                    disc_logits_row=disc_logits_np,
+                                    exit_seed_max_index=int(exit_seed_max_index),
+                                )
+                                if gise_review is None:
+                                    gise_records_skipped += 1
+                                else:
+                                    gise_reviews.append(gise_review)
 
             # ---- 1-Round Shop closed-loop rollout ----
             if shop_enabled and np.any(phases == SHOP_PHASE):
@@ -1286,6 +1617,7 @@ def _run_eval(
                             parity_model=parity_model,
                             parity_box=parity_box,
                             parity_checked=parity_checked,
+                            leaf_value_source=str(args.leaf_value_source),
                         )
                         lat_ms = (time.perf_counter() - t_s0) * 1000.0
                         search_latencies.append(lat_ms)
@@ -1356,6 +1688,53 @@ def _run_eval(
                                     )
                                     export_fh.write(rec_json + "\n")
                                     exit_records += 1
+                            if gise_export_path is not None and (override or confident_gain):
+                                gise_review = _make_v38_gise_review(
+                                    kind="shop",
+                                    seed=active_seeds[orig_row],
+                                    stake=int(args.stake),
+                                    decision_index=decision_counter - k + orig_row,
+                                    phase="shop",
+                                    obs_version=obs_version,
+                                    row=orig_row,
+                                    global_f=global_f,
+                                    group_f=group_f,
+                                    cat_f=cat_f,
+                                    pad_f=pad_f,
+                                    physics_f=physics_f,
+                                    masks=masks,
+                                    at_buf=at_buf,
+                                    ent_buf=ent_buf,
+                                    card_active_buf=card_active_buf,
+                                    card_min_buf=card_min_buf,
+                                    card_max_buf=card_max_buf,
+                                    card_allowed_buf=card_allowed_buf,
+                                    card_forced_buf=card_forced_buf,
+                                    play_m=play_m,
+                                    play_f=play_f,
+                                    play_c=play_c,
+                                    disc_m=disc_m,
+                                    disc_f=disc_f,
+                                    disc_c=disc_c,
+                                    cands=cands,
+                                    scores=scores,
+                                    statuses=statuses,
+                                    sel_pos=sel_pos,
+                                    max_c=max_c,
+                                    wpc=wpc,
+                                    best_idx=best_idx,
+                                    override=override,
+                                    confident_gain=confident_gain,
+                                    type_logp_row=type_logp[orig_row],
+                                    lp_ent_row=lp_ent[orig_row],
+                                    play_logits_row=play_logits_np,
+                                    disc_logits_row=disc_logits_np,
+                                    exit_seed_max_index=int(exit_seed_max_index),
+                                )
+                                if gise_review is None:
+                                    gise_records_skipped += 1
+                                else:
+                                    gise_reviews.append(gise_review)
 
             # Record chosen one-shot turns with the post-search actions.
             chosen_play_slot_by_row: dict[int, int] = {}
@@ -1425,6 +1804,14 @@ def _run_eval(
     }
     lats = np.asarray(batch_ms_list, dtype=np.float64)
     search_lat = np.asarray(search_latencies, dtype=np.float64)
+    gise_dataset_paths: dict[str, Path] | None = None
+    if gise_export_path is not None:
+        gise_dataset_paths = write_exit_dataset(
+            gise_reviews,
+            gise_export_path,
+            save_all_candidates=True,
+            exit_seed_max_index=int(exit_seed_max_index),
+        )
     result: dict[str, Any] = {
         "mode": mode_name,
         "combat_rollout_enabled": bool(combat_enabled),
@@ -1460,7 +1847,19 @@ def _run_eval(
         if search_lat.size
         else 0.0,
         "search_budget_ms": float(budget_ms),
+        "leaf_value_source": str(getattr(args, "leaf_value_source", "value")),
         "exit_records_written": int(exit_records),
+        "gise_exit_records_written": int(len(gise_reviews)),
+        "gise_exit_records_skipped": int(gise_records_skipped),
+        "gise_exit_dataset_jsonl": (
+            gise_dataset_paths["jsonl"].name if gise_dataset_paths else None
+        ),
+        "gise_exit_dataset_npz": (
+            gise_dataset_paths["npz"].name if gise_dataset_paths else None
+        ),
+        "gise_exit_dataset_schema": (
+            SCHEMA_EXIT_DATASET if gise_export_path is not None else None
+        ),
         "elapsed_s": round(time.monotonic() - t0, 2),
         "physics_skip": bool(physics_skip),
         "obs_version": obs_version,
@@ -1548,6 +1947,33 @@ def main() -> None:
         help="Optional JSONL path for ExIt distillation records.",
     )
     parser.add_argument(
+        "--leaf-value-source",
+        choices=("value", "p_win"),
+        default="value",
+        help=(
+            "Leaf value source for PIMC rollouts: legacy discounted public value "
+            "or GRVC-calibrated undiscounted p_win_prob (also used for aborted leaves)."
+        ),
+    )
+    parser.add_argument(
+        "--export-gise-dataset",
+        "--export-v38-dataset",
+        "--export-v38-exit-dataset",
+        dest="export_gise_dataset",
+        type=Path,
+        default=None,
+        help=(
+            "Opt-in path for v38_exit_review_dataset_v1 (GISE-compatible JSONL+NPZ) "
+            "export. Only EXIT_TRAIN seeds are accepted; benchmark/sealed seeds skipped."
+        ),
+    )
+    parser.add_argument(
+        "--exit-seed-max-index",
+        type=int,
+        default=EXIT_TRAIN_MAX_INDEX,
+        help="Maximum EXIT_TRAIN seed index accepted by --export-gise-dataset.",
+    )
+    parser.add_argument(
         "--use-ema-eval",
         action="store_true",
         help="Evaluate ema_state_dict weights instead of online state_dict.",
@@ -1569,6 +1995,11 @@ def main() -> None:
         raise FileNotFoundError(args.checkpoint)
     if args.export_exit_dataset is not None and not args.export_exit_dataset.is_absolute():
         args.export_exit_dataset = root / args.export_exit_dataset
+    if (
+        args.export_gise_dataset is not None
+        and not args.export_gise_dataset.is_absolute()
+    ):
+        args.export_gise_dataset = root / args.export_gise_dataset
     if not args.out.is_absolute():
         args.out = root / args.out
 
@@ -1599,7 +2030,7 @@ def main() -> None:
     if args.mode in ("all", "shop_combat"):
         mode_plan.append(("shop_combat", True, True))
     export_mode = None
-    if args.export_exit_dataset is not None:
+    if args.export_exit_dataset is not None or args.export_gise_dataset is not None:
         for m_name, c_on, s_on in reversed(mode_plan):
             if c_on or s_on:
                 export_mode = m_name
@@ -1607,6 +2038,9 @@ def main() -> None:
     results: dict[str, Any] = {}
     for m_name, c_on, s_on in mode_plan:
         exp_path = args.export_exit_dataset if m_name == export_mode else None
+        gise_exp_path = (
+            args.export_gise_dataset if m_name == export_mode else None
+        )
         if args.export_exit_dataset is not None and exp_path is None:
             # Ensure a clean/empty dataset exists if only greedy mode was selected.
             pass
@@ -1628,17 +2062,27 @@ def main() -> None:
             shop_enabled=s_on,
             export_path=exp_path,
             parity_model=parity_model,
+            gise_export_path=gise_exp_path,
+            exit_seed_max_index=int(args.exit_seed_max_index),
         )
         r = results[m_name]
         _log(
             f"done mode={m_name} wins={r['wins']}/{r['games']} ante={r['mean_ante']} "
             f"hl1F={r['hl1_fatal']} triggers={r['search_triggers']} "
             f"overrides={r['search_overrides']} p95={r['latency_p95_ms']}ms "
-            f"search_p95={r['search_latency_p95_ms']}ms exit_records={r['exit_records_written']}"
+            f"search_p95={r['search_latency_p95_ms']}ms exit_records={r['exit_records_written']} "
+            f"gise_exit_records={r['gise_exit_records_written']}"
         )
     if args.export_exit_dataset is not None and export_mode is None:
         args.export_exit_dataset.parent.mkdir(parents=True, exist_ok=True)
         args.export_exit_dataset.write_text("", encoding="utf-8")
+    if args.export_gise_dataset is not None and export_mode is None:
+        write_exit_dataset(
+            [],
+            args.export_gise_dataset,
+            save_all_candidates=True,
+            exit_seed_max_index=int(args.exit_seed_max_index),
+        )
 
     report: dict[str, Any] = {
         "experiment": "v35b_public_state_closed_loop_rollout",
@@ -1682,9 +2126,26 @@ def main() -> None:
             "shop_trigger_mode": args.shop_trigger_mode,
             "rollout_max_play_actions": int(args.rollout_max_play_actions),
             "rollout_max_steps": int(args.rollout_max_steps),
+            "leaf_value_source": str(args.leaf_value_source),
         },
         "results": results,
     }
+    if args.export_gise_dataset is not None:
+        report["gise_exit_export"] = {
+            "path": _scrub_text(str(args.export_gise_dataset.relative_to(root)))
+            if args.export_gise_dataset.is_relative_to(root)
+            else args.export_gise_dataset.name,
+            "mode": export_mode,
+            "records": int(results[export_mode]["gise_exit_records_written"])
+            if export_mode is not None
+            else 0,
+            "skipped_non_exit_train": int(
+                results[export_mode]["gise_exit_records_skipped"]
+            )
+            if export_mode is not None
+            else 0,
+            "schema": SCHEMA_EXIT_DATASET,
+        }
     if args.export_exit_dataset is not None:
         report["exit_export"] = {
             "path": _scrub_text(str(args.export_exit_dataset.relative_to(root)))
@@ -1723,7 +2184,10 @@ def main() -> None:
                     "search_latency_p50_ms",
                     "search_latency_p95_ms",
                     "search_latency_max_ms",
+                    "leaf_value_source",
                     "exit_records_written",
+                    "gise_exit_records_written",
+                    "gise_exit_records_skipped",
                     "runtime_max_logit_diff",
                     "elapsed_s",
                 )

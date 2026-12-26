@@ -76,6 +76,9 @@ EXIT_TRAIN_PREFIX = "EXIT_TRAIN_"
 EXIT_TRAIN_MIN_INDEX = 0
 EXIT_TRAIN_MAX_INDEX = 1999
 EXIT_TRAIN_NUM_SEEDS = EXIT_TRAIN_MAX_INDEX - EXIT_TRAIN_MIN_INDEX + 1
+DEFAULT_EXIT_TRAIN_MAX_INDEX = EXIT_TRAIN_MAX_INDEX
+# Hard ceiling for the Rust seed_max_index/slot field (u32) and Python range checks.
+EXIT_TRAIN_INDEX_CEILING = 2**32 - 1
 
 FORBIDDEN_BENCHMARK_PREFIXES = ("GOLD_BENCH_", "WHITE_BENCH_")
 FORBIDDEN_SEALED_PREFIXES = ("GOLD_HOLDOUT1", "SEALED_HOLDOUT2")
@@ -116,7 +119,13 @@ POINTER_BUY_SHOP = 5
 POINTER_BUY_AND_USE = 6
 POINTER_BUY_VOUCHER = 7
 POINTER_BUY_PACK = 8
+POINTER_PICK_PACK_ITEM = 11
 POINTER_SELL_JOKER = 13
+POINTER_USE_CONSUMABLE = 15
+POINTER_CARD_TARGET_ACTION_TYPES: tuple[int, ...] = (
+    POINTER_PICK_PACK_ITEM,
+    POINTER_USE_CONSUMABLE,
+)
 POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
 POINTER_STATIC_ACTION_TYPES: tuple[int, ...] = (0, 1, 2, 9, 10, 12, 16)
 POINTER_BUY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8)
@@ -138,6 +147,14 @@ CATEGORY_SHOP_SKIP = "shop_skip"
 CATEGORY_BOSS_BLUNDER = "boss_blunder"
 CATEGORY_COMBAT_CRITICAL = "combat_critical"
 CATEGORY_OTHER = "other"
+CATEGORY_SHOP_DECISION = "shop_decision"
+CATEGORY_PACK_OPENING = "pack_opening"
+CATEGORY_BLIND_SELECT = "blind_select"
+OPT_IN_CATEGORIES: tuple[str, ...] = (
+    CATEGORY_SHOP_DECISION,
+    CATEGORY_PACK_OPENING,
+    CATEGORY_BLIND_SELECT,
+)
 REQUIRED_CATEGORIES: tuple[str, ...] = (
     CATEGORY_COMBAT_PANIC_SELL,
     CATEGORY_MISSED_LETHAL_DISCARD,
@@ -148,6 +165,7 @@ CATEGORIES: tuple[str, ...] = (
     *REQUIRED_CATEGORIES,
     CATEGORY_COMBAT_CRITICAL,
     CATEGORY_OTHER,
+    *OPT_IN_CATEGORIES,
 )
 
 SCHEMA_REPORT = "v38_postgame_review_report_v1"
@@ -160,12 +178,31 @@ ZERO_SE_Z_SENTINEL = 1.0e6
 # ---------------------------------------------------------------------------
 # Seed isolation guards
 # ---------------------------------------------------------------------------
-def validate_exit_train_seed(seed: str) -> str:
-    """Validate a seed belongs strictly to the `EXIT_TRAIN_0..1999` namespace.
+def _validate_exit_seed_max_index(max_index: int) -> int:
+    try:
+        max_idx = int(max_index)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("exit seed max_index must be an integer") from exc
+    if max_idx != max_index:
+        raise ValueError("exit seed max_index must be an exact integer")
+    if max_idx < EXIT_TRAIN_MIN_INDEX or max_idx > EXIT_TRAIN_INDEX_CEILING:
+        raise ValueError(
+            f"exit seed max_index must be in {EXIT_TRAIN_MIN_INDEX}..{EXIT_TRAIN_INDEX_CEILING}, "
+            f"got {max_idx}"
+        )
+    return max_idx
+
+
+def validate_exit_train_seed(
+    seed: str, *, max_index: int = EXIT_TRAIN_MAX_INDEX
+) -> str:
+    """Validate a seed belongs strictly to the configurable EXIT_TRAIN namespace.
 
     Benchmark seeds (`GOLD_BENCH_*`, `WHITE_BENCH_*`) and sealed holdout seeds
-    (`GOLD_HOLDOUT1*`, `SEALED_HOLDOUT2*`) are rejected with explicit ValueError.
+    (`GOLD_HOLDOUT1*`, `SEALED_HOLDOUT2*`) are always rejected regardless of the
+    configured upper bound. The default upper bound stays 1999 for compatibility.
     """
+    max_idx = _validate_exit_seed_max_index(max_index)
     s = str(seed) if seed is not None else ""
     if not s:
         raise ValueError("EXIT_TRAIN seed must be non-empty")
@@ -187,7 +224,7 @@ def validate_exit_train_seed(seed: str) -> str:
     if not s.startswith(EXIT_TRAIN_PREFIX):
         raise ValueError(
             f"Seed {s!r} must use the strict EXIT_TRAIN namespace "
-            f"({EXIT_TRAIN_PREFIX}0..{EXIT_TRAIN_MAX_INDEX})"
+            f"({EXIT_TRAIN_PREFIX}0..{max_idx})"
         )
     suffix = s[len(EXIT_TRAIN_PREFIX) :]
     if not suffix or not suffix.isdigit():
@@ -195,16 +232,19 @@ def validate_exit_train_seed(seed: str) -> str:
     if len(suffix) > 1 and suffix.startswith("0"):
         raise ValueError(f"Seed {s!r} must use canonical integer formatting")
     idx = int(suffix)
-    if not (EXIT_TRAIN_MIN_INDEX <= idx <= EXIT_TRAIN_MAX_INDEX):
+    if not (EXIT_TRAIN_MIN_INDEX <= idx <= max_idx):
         raise ValueError(
             f"Seed {s!r} index {idx} is outside EXIT_TRAIN range "
-            f"{EXIT_TRAIN_MIN_INDEX}..{EXIT_TRAIN_MAX_INDEX}"
+            f"{EXIT_TRAIN_MIN_INDEX}..{max_idx}"
         )
     return s
 
 
-def validate_exit_train_seed_range(seeds_start: int, num_seeds: int) -> tuple[int, int]:
+def validate_exit_train_seed_range(
+    seeds_start: int, num_seeds: int, *, max_index: int = EXIT_TRAIN_MAX_INDEX
+) -> tuple[int, int]:
     """Validate a contiguous EXIT_TRAIN seed range and return `(start, count)`."""
+    max_idx = _validate_exit_seed_max_index(max_index)
     try:
         start = int(seeds_start)
         count = int(num_seeds)
@@ -219,20 +259,24 @@ def validate_exit_train_seed_range(seeds_start: int, num_seeds: int) -> tuple[in
     if count <= 0:
         raise ValueError(f"num_seeds must be > 0, got {count}")
     end = start + count - 1
-    if end > EXIT_TRAIN_MAX_INDEX:
+    if end > max_idx:
         raise ValueError(
             f"Requested EXIT_TRAIN range {start}..{end} exceeds max index "
-            f"{EXIT_TRAIN_MAX_INDEX}; benchmark/sealed seeds are never allowed"
+            f"{max_idx}; benchmark/sealed seeds are never allowed"
         )
     return start, count
 
 
-def exit_train_seeds(seeds_start: int, num_seeds: int) -> list[str]:
+def exit_train_seeds(
+    seeds_start: int, num_seeds: int, *, max_index: int = EXIT_TRAIN_MAX_INDEX
+) -> list[str]:
     """Return validated contiguous EXIT_TRAIN seed IDs."""
-    start, count = validate_exit_train_seed_range(seeds_start, num_seeds)
+    start, count = validate_exit_train_seed_range(
+        seeds_start, num_seeds, max_index=max_index
+    )
     seeds = [f"{EXIT_TRAIN_PREFIX}{idx}" for idx in range(start, start + count)]
     for seed in seeds:
-        validate_exit_train_seed(seed)
+        validate_exit_train_seed(seed, max_index=max_index)
     return seeds
 
 
@@ -496,9 +540,12 @@ def decode_shop_items(public_obs: PublicObs) -> list[dict[str, Any]]:
 def _has_legal_entity_buy(public_obs: PublicObs) -> bool:
     em = np.asarray(public_obs.entity_mask, dtype=np.uint64)
     for action_type in POINTER_BUY_ACTION_TYPES:
-        if int(public_obs.action_type_mask) & (1 << action_type):
-            if action_type < em.size and int(em[action_type]) != 0:
-                return True
+        if (
+            int(public_obs.action_type_mask) & (1 << action_type)
+            and action_type < em.size
+            and int(em[action_type]) != 0
+        ):
+            return True
     return False
 
 
@@ -587,10 +634,22 @@ class InflectionClassification:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
-def classify_inflection(view: DecisionView) -> InflectionClassification | None:
-    """Return inflection classification if this decision is high-leverage."""
+def classify_inflection(
+    view: DecisionView, *, categories: Sequence[str] | None = None
+) -> InflectionClassification | None:
+    """Return inflection classification if this decision is high-leverage.
+
+    Legacy/default behavior is unchanged. Phase-specific Shop/PackOpening/BlindSelect
+    categories are opt-in: they only trigger when explicitly present in
+    ``categories`` (i.e. ``--categories shop_decision,pack_opening,blind_select``).
+    """
     if np is None:
         raise RuntimeError("numpy is required for inflection detection")
+    active_categories = (
+        {str(c).strip() for c in categories if str(c).strip()}
+        if categories is not None
+        else set()
+    )
     obs = view.public_obs
     meta = decode_global_features(obs.global_obs)
     phase_idx = int(view.phase_idx)
@@ -616,6 +675,12 @@ def classify_inflection(view: DecisionView) -> InflectionClassification | None:
         buyable_shop = has_buyable_joker_pack_voucher(obs, dollars)
         if buyable_shop:
             triggers.append("shop_high_leverage")
+        if CATEGORY_SHOP_DECISION in active_categories:
+            triggers.append("shop_decision")
+    elif phase_idx == 4 and CATEGORY_PACK_OPENING in active_categories:
+        triggers.append("pack_opening")
+    elif phase_idx == 0 and CATEGORY_BLIND_SELECT in active_categories:
+        triggers.append("blind_select")
     if not triggers:
         return None
     lethal_play = has_lethal_play_candidate(obs)
@@ -629,7 +694,14 @@ def classify_inflection(view: DecisionView) -> InflectionClassification | None:
         else:
             category = CATEGORY_COMBAT_CRITICAL
     elif phase_idx == 3:
-        category = CATEGORY_SHOP_SKIP
+        if CATEGORY_SHOP_DECISION in active_categories:
+            category = CATEGORY_SHOP_DECISION
+        else:
+            category = CATEGORY_SHOP_SKIP
+    elif phase_idx == 4 and CATEGORY_PACK_OPENING in active_categories:
+        category = CATEGORY_PACK_OPENING
+    elif phase_idx == 0 and CATEGORY_BLIND_SELECT in active_categories:
+        category = CATEGORY_BLIND_SELECT
     else:
         category = CATEGORY_OTHER
     meta = dict(meta)
@@ -644,6 +716,7 @@ def classify_inflection(view: DecisionView) -> InflectionClassification | None:
             ),
             "phase": phase,
             "orig_action_type": orig_type,
+            "opt_in_category": category in OPT_IN_CATEGORIES,
         }
     )
     return InflectionClassification(
@@ -654,9 +727,11 @@ def classify_inflection(view: DecisionView) -> InflectionClassification | None:
     )
 
 
-def detect_inflection(view: DecisionView) -> InflectionClassification | None:
+def detect_inflection(
+    view: DecisionView, *, categories: Sequence[str] | None = None
+) -> InflectionClassification | None:
     """Alias of `classify_inflection` used by the review runner."""
-    return classify_inflection(view)
+    return classify_inflection(view, categories=categories)
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +804,8 @@ def _action_policy_logp(
     play_masks: Any,
     disc_lp: Any,
     disc_masks: Any,
+    card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
+    card_logp_override: float | None = None,
 ) -> float | None:
     t = int(action.action_type)
     if t < 0 or t >= NUM_POINTER_ACTION_TYPES:
@@ -761,7 +838,21 @@ def _action_policy_logp(
         if slot < 0 or slot >= lp_ent.shape[1]:
             return None
         ent = float(lp_ent[t, slot])
-        return base + ent if math.isfinite(ent) else None
+        if not math.isfinite(ent):
+            return None
+        card_lp = 0.0
+        if t in POINTER_CARD_TARGET_ACTION_TYPES:
+            if card_logp_override is not None:
+                card_lp = float(card_logp_override)
+            elif card_target_lookup is not None:
+                entry = card_target_lookup.get((t, slot))
+                if entry is not None and (int(entry[0]) & 0xFFFF) == (
+                    int(action.target_mask) & 0xFFFF
+                ):
+                    card_lp = float(entry[1])
+        if not math.isfinite(card_lp):
+            return None
+        return base + ent + card_lp
     return base
 
 
@@ -779,8 +870,17 @@ def build_policy_candidates(
     action_type_mask: int,
     entity_mask: Any,
     candidates_m: int = 4,
+    card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
+    orig_card_logp: float | None = None,
 ) -> list[CandidateSpec]:
-    """Select top-M legal policy candidates, forcing PlayHand for Sell/Discard."""
+    """Select top-M legal policy candidates, forcing PlayHand for Sell/Discard.
+
+    ``card_target_lookup`` maps ``(action_type, entity_slot)`` to the model's
+    greedy legal ``(target_mask, card_target_logp)`` for PickPackItem and
+    UseConsumable actions. The resulting candidate logp is the exact factorized
+    total log-probability (type + entity + card-target + subset), matching
+    ``ExitDistillationDataset`` / GISE total logp.
+    """
     if np is None:
         raise RuntimeError("numpy is required for candidate selection")
     m = int(candidates_m)
@@ -814,6 +914,8 @@ def build_policy_candidates(
         play_masks=play_masks_arr,
         disc_lp=disc_lp,
         disc_masks=disc_masks_arr,
+        card_target_lookup=card_target_lookup,
+        card_logp_override=orig_card_logp,
     )
     orig = CandidateSpec(
         action=PointerAction(*orig_action.as_tuple()),
@@ -860,29 +962,38 @@ def build_policy_candidates(
         for slot in range(POINTER_ENTITY_SEQ_LEN):
             if not bool(ent_legal[t, slot]):
                 continue
-            score = base + float(lp_ent[t, slot])
-            _add(PointerAction(t, slot, 0, 0), score)
+            target_mask = 0
+            card_lp = 0.0
+            if t in POINTER_CARD_TARGET_ACTION_TYPES and card_target_lookup is not None:
+                entry = card_target_lookup.get((t, slot))
+                if entry is not None:
+                    target_mask = int(entry[0]) & 0xFFFF
+                    card_lp = float(entry[1])
+            score = base + float(lp_ent[t, slot]) + card_lp
+            _add(PointerAction(t, slot, 0, target_mask), score)
     ranked.sort(key=lambda item: (-item[0], item[1].as_tuple()))
     chosen: list[CandidateSpec] = [orig]
     for score, action in ranked:
         if len(chosen) >= m:
             break
         chosen.append(CandidateSpec(action=action, policy_logp=score, is_original=False))
-    if orig.action.action_type in (POINTER_SELL_JOKER, POINTER_DISCARD):
-        if not any(c.action.action_type == POINTER_PLAY for c in chosen):
-            best_play: CandidateSpec | None = next(
-                (
-                    CandidateSpec(action=action, policy_logp=score, is_original=False)
-                    for score, action in ranked
-                    if action.action_type == POINTER_PLAY
-                ),
-                None,
-            )
-            if best_play is not None:
-                if len(chosen) < m:
-                    chosen.append(best_play)
-                elif len(chosen) >= 2:
-                    chosen[-1] = best_play
+    if orig.action.action_type in (
+        POINTER_SELL_JOKER,
+        POINTER_DISCARD,
+    ) and not any(c.action.action_type == POINTER_PLAY for c in chosen):
+        best_play: CandidateSpec | None = next(
+            (
+                CandidateSpec(action=action, policy_logp=score, is_original=False)
+                for score, action in ranked
+                if action.action_type == POINTER_PLAY
+            ),
+            None,
+        )
+        if best_play is not None:
+            if len(chosen) < m:
+                chosen.append(best_play)
+            elif len(chosen) >= 2:
+                chosen[-1] = best_play
     return chosen[:m]
 
 
@@ -1079,6 +1190,7 @@ class CandidateStat:
     is_original: bool = False
     valid: bool = True
     scores: tuple[float, ...] = ()
+    aborted_frac: float = 0.0
 
 
 @dataclass
@@ -1153,9 +1265,22 @@ class ReviewConfig:
     rayon_threads: int = 4
     pool_obs_check_finite: bool = True
     save_all_candidates: bool = False
+    max_aborted_frac: float | None = None
+    exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX
 
     def validate(self) -> None:
-        validate_exit_train_seed_range(self.seeds_start, self.num_seeds)
+        _validate_exit_seed_max_index(self.exit_seed_max_index)
+        validate_exit_train_seed_range(
+            self.seeds_start, self.num_seeds, max_index=self.exit_seed_max_index
+        )
+        if self.max_aborted_frac is not None and (
+            not math.isfinite(float(self.max_aborted_frac))
+            or float(self.max_aborted_frac) < 0.0
+            or float(self.max_aborted_frac) > 1.0
+        ):
+            raise ValueError(
+                f"max_aborted_frac must be in [0, 1], got {self.max_aborted_frac}"
+            )
         if not (1 <= int(self.stake) <= 8):
             raise ValueError(f"stake must be in 1..8, got {self.stake}")
         if int(self.max_inflections) < 1:
@@ -1238,7 +1363,11 @@ class CounterfactualSimulator:
     ) -> InflectionReview:
         if not candidates:
             raise ValueError("candidates must be non-empty")
-        cls = classification if classification is not None else classify_inflection(view)
+        cls = (
+            classification
+            if classification is not None
+            else classify_inflection(view, categories=self.config.categories)
+        )
         if cls is None:
             raise ValueError("decision view is not an inflection point")
         digest = public_obs_digest(view.public_obs)
@@ -1279,7 +1408,11 @@ class CounterfactualSimulator:
         classification: InflectionClassification | None = None,
     ) -> InflectionReview:
         """Compute candidate statistics/significance from completed rollout results."""
-        cls = classification if classification is not None else classify_inflection(view)
+        cls = (
+            classification
+            if classification is not None
+            else classify_inflection(view, categories=self.config.categories)
+        )
         if cls is None:
             raise ValueError("decision view is not an inflection point")
         digest = public_obs_digest(view.public_obs)
@@ -1318,6 +1451,9 @@ class CounterfactualSimulator:
                 np.sum((statuses == CL_ABORTED) | (statuses == CL_RUNNING))
             )
             n_invalid = int(np.sum(statuses == CL_INVALID))
+            aborted_frac = (
+                float(n_aborted) / float(scores.size) if int(scores.size) > 0 else 0.0
+            )
             seed_ids = tuple(result.rollout_seed_ids or schedule[idx])
             validate_fresh_rollout_seeds(view.seed_id, seed_ids)
             stats.append(
@@ -1335,6 +1471,7 @@ class CounterfactualSimulator:
                     is_original=bool(spec.is_original),
                     valid=valid,
                     scores=tuple(float(x) for x in scores),
+                    aborted_frac=float(aborted_frac),
                 )
             )
         orig_idx = next((i for i, c in enumerate(stats) if c.is_original), 0)
@@ -1378,6 +1515,22 @@ class CounterfactualSimulator:
                 )
         orig_stat = stats[orig_idx]
         best_stat = stats[best_idx]
+        max_aborted_frac = self.config.max_aborted_frac
+        if max_aborted_frac is not None and (
+            float(orig_stat.aborted_frac) > float(max_aborted_frac)
+            or float(best_stat.aborted_frac) > float(max_aborted_frac)
+        ):
+            sig = SignificanceResult(
+                orig_mean_pwin=sig.orig_mean_pwin,
+                orig_se_pwin=sig.orig_se_pwin,
+                best_mean_pwin=sig.best_mean_pwin,
+                best_se_pwin=sig.best_se_pwin,
+                delta_pwin=sig.delta_pwin,
+                combined_se=sig.combined_se,
+                z_score=sig.z_score,
+                accepted=False,
+                reason="aborted_frac_exceeded",
+            )
         return InflectionReview(
             seed_id=str(view.seed_id),
             stake=int(view.stake),
@@ -1460,6 +1613,167 @@ def _forward_public_tokens(
     if subset_kwargs:
         kwargs.update(subset_kwargs)
     return model(g, grp, c, p, **kwargs)
+
+
+def _card_entity_meta_index(entity_slot: int) -> int | None:
+    """Map absolute pointer token slot to the 9-entry card-target metadata index."""
+    slot = int(entity_slot)
+    if 27 <= slot <= 30:
+        return slot - 27
+    if 39 <= slot <= 43:
+        return (slot - 39) + 4
+    return None
+
+
+def _card_target_candidates_for_row(
+    model: Any,
+    out_batch: Any,
+    buffers: dict[str, Any],
+    row: int,
+    public_obs: PublicObs,
+    orig_action: PointerAction,
+    *,
+    device: Any,
+) -> tuple[dict[tuple[int, int], tuple[int, float]], float]:
+    """Return legal greedy card-target mask/logp per entity action and orig logp.
+
+    This mirrors the model's autoregressive card-target decoder used by
+    ``ExitDistillationDataset`` / GISE total logp: for every legal
+    PickPackItem/UseConsumable entity action with an active card entity, run the
+    same argmax decoder to obtain a legal ``target_mask`` and its total card logp.
+    Non-card-target actions (and inactive card entities) map to ``(0, 0.0)``.
+    """
+    lookup: dict[tuple[int, int], tuple[int, float]] = {}
+    if np is None or torch is None or model is None or not isinstance(out_batch, dict):
+        return lookup, 0.0
+    encoded_all = out_batch.get("pointer_encoded")
+    hand_all = out_batch.get("hand_out")
+    if hand_all is None:
+        hand_all = out_batch.get("pointer_hand_out")
+    if encoded_all is None or hand_all is None or not hasattr(
+        model, "sample_pointer_card_targets"
+    ):
+        return lookup, 0.0
+    action_type_mask = int(public_obs.action_type_mask)
+    entity_mask = np.asarray(public_obs.entity_mask, dtype=np.uint64).reshape(-1)
+    card_active = np.asarray(public_obs.card_active, dtype=np.int64).reshape(-1)
+    pairs: list[tuple[int, int]] = []
+    for at in POINTER_CARD_TARGET_ACTION_TYPES:
+        if not bool((action_type_mask >> at) & 1):
+            continue
+        em = int(entity_mask[at]) if at < entity_mask.size else 0
+        for slot in range(POINTER_ENTITY_SEQ_LEN):
+            if not bool((em >> slot) & 1):
+                continue
+            meta = _card_entity_meta_index(slot)
+            if meta is None or meta >= card_active.size or int(card_active[meta]) == 0:
+                lookup[(at, slot)] = (0, 0.0)
+            else:
+                pairs.append((at, slot))
+
+    if pairs:
+        try:
+            k = len(pairs)
+            encoded = encoded_all[row : row + 1]
+            hand = hand_all[row : row + 1]
+            enc_rep = encoded.repeat((k,) + (1,) * (encoded.ndim - 1))
+            hand_rep = hand.repeat((k,) + (1,) * (hand.ndim - 1))
+            pad_row = np.asarray(buffers["pad"][row], dtype=bool).reshape(1, -1)
+            pad_rep = torch.from_numpy(
+                np.ascontiguousarray(np.repeat(pad_row, k, axis=0))
+            ).to(device=device, dtype=torch.bool)
+
+            def _meta_row(name: str) -> Any:
+                arr = np.asarray(buffers[name][row], dtype=np.int64).reshape(1, -1)
+                return torch.from_numpy(
+                    np.ascontiguousarray(np.repeat(arr, k, axis=0))
+                ).to(device=device, dtype=torch.long)
+
+            at_t = torch.tensor(
+                [p[0] for p in pairs], dtype=torch.long, device=device
+            )
+            slot_t = torch.tensor(
+                [p[1] for p in pairs], dtype=torch.long, device=device
+            )
+            with torch.no_grad():
+                targets, logps, _ent = model.sample_pointer_card_targets(
+                    enc_rep,
+                    hand_rep,
+                    pad_rep,
+                    at_t,
+                    slot_t,
+                    _meta_row("card_active"),
+                    _meta_row("card_min"),
+                    _meta_row("card_max"),
+                    _meta_row("card_allowed"),
+                    _meta_row("card_forced"),
+                    action_mode="argmax",
+                    need_entropy=False,
+                )
+            targets_np = targets.detach().to("cpu").numpy().reshape(-1)
+            logps_np = logps.detach().float().to("cpu").numpy().reshape(-1)
+            for i, pair in enumerate(pairs):
+                lookup[pair] = (
+                    int(targets_np[i]) & 0xFFFF,
+                    float(logps_np[i]),
+                )
+        except Exception:
+            # Keep legacy behavior (no card-target candidate lookup) if an older
+            # custom model lacks the card-target API; never fail review extraction.
+            lookup = {}
+
+    orig_card_logp = 0.0
+    orig_at = int(orig_action.action_type)
+    if orig_at in POINTER_CARD_TARGET_ACTION_TYPES:
+        meta = _card_entity_meta_index(int(orig_action.entity_slot))
+        if meta is not None and meta < card_active.size and int(card_active[meta]) != 0:
+            key = (orig_at, int(orig_action.entity_slot))
+            entry = lookup.get(key)
+            if entry is not None and (int(entry[0]) & 0xFFFF) == (
+                int(orig_action.target_mask) & 0xFFFF
+            ):
+                orig_card_logp = float(entry[1])
+            elif hasattr(model, "_pointer_card_target_terms"):
+                try:
+                    encoded = encoded_all[row : row + 1]
+                    hand = hand_all[row : row + 1]
+                    pad_row = np.asarray(buffers["pad"][row], dtype=bool).reshape(1, -1)
+                    pad_t = torch.from_numpy(np.ascontiguousarray(pad_row)).to(
+                        device=device, dtype=torch.bool
+                    )
+
+                    def _single(name: str) -> Any:
+                        arr = np.asarray(buffers[name][row], dtype=np.int64).reshape(1, -1)
+                        return torch.from_numpy(np.ascontiguousarray(arr)).to(
+                            device=device, dtype=torch.long
+                        )
+
+                    with torch.no_grad():
+                        logp_t, _ent = model._pointer_card_target_terms(
+                            encoded,
+                            hand,
+                            pad_t,
+                            torch.tensor([orig_at], dtype=torch.long, device=device),
+                            torch.tensor(
+                                [int(orig_action.entity_slot)],
+                                dtype=torch.long,
+                                device=device,
+                            ),
+                            torch.tensor(
+                                [int(orig_action.target_mask) & 0xFFFF],
+                                dtype=torch.long,
+                                device=device,
+                            ),
+                            _single("card_active"),
+                            _single("card_min"),
+                            _single("card_max"),
+                            _single("card_allowed"),
+                            _single("card_forced"),
+                        )
+                    orig_card_logp = float(logp_t.detach().float().reshape(-1)[0].item())
+                except Exception:
+                    orig_card_logp = 0.0
+    return lookup, float(orig_card_logp)
 
 
 def _rollout_obs_buffers(n_worlds: int, obs_version: str) -> dict[str, Any]:
@@ -1622,6 +1936,12 @@ class NativeClosedLoopBackend:
             else:
                 mode = "combat"
                 effective_horizon_steps = int(horizon_steps)
+        elif int(view.phase_idx) == 4:
+            mode = "pack"
+            effective_horizon_steps = int(horizon_steps)
+        elif int(view.phase_idx) == 0:
+            mode = "blind"
+            effective_horizon_steps = int(horizon_steps)
         else:
             mode = "shop"
             effective_horizon_steps = int(horizon_steps)
@@ -1944,6 +2264,10 @@ def _select_rollout_mode_and_steps(
                 ),
             )
         return "combat", int(cfg.horizon_steps)
+    if int(phase_idx) == 4:
+        return "pack", int(cfg.horizon_steps)
+    if int(phase_idx) == 0:
+        return "blind", int(cfg.horizon_steps)
     return "shop", int(cfg.horizon_steps)
 
 
@@ -1956,6 +2280,8 @@ def _build_review_candidates_for_row(
     phase_idx: int,
     phase: str,
     cfg: ReviewConfig,
+    card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
+    orig_card_logp: float | None = None,
 ) -> list[CandidateSpec]:
     """Build top-M candidates + top-physics PlayHand injection for one row."""
     at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
@@ -1987,6 +2313,8 @@ def _build_review_candidates_for_row(
         action_type_mask=int(public_obs.action_type_mask),
         entity_mask=public_obs.entity_mask,
         candidates_m=int(cfg.candidates_m),
+        card_target_lookup=card_target_lookup,
+        orig_card_logp=orig_card_logp,
     )
     play_cnt_now = int(public_obs.play_counts)
     if (
@@ -2040,7 +2368,7 @@ class _SubPoolState:
             capacity=self.capacity,
             obs_version=obs_version,
             rayon_threads=int(cfg.rayon_threads),
-            seed_max_index=EXIT_TRAIN_MAX_INDEX,
+            seed_max_index=int(cfg.exit_seed_max_index),
         )
         self.obs_buffers = _allocate_pool_obs_buffers(
             self.capacity, obs_version, pin_memory=pin_memory
@@ -2115,6 +2443,7 @@ class PooledClosedLoopBackend:
             "pool_steps": 0,
             "pool_initialized_slots": 0,
             "pool_stale_actions": 0,
+            "pool_guard_overrides": 0,
             "pool_tasks_completed": 0,
         }
         self.last_active_slots = 0
@@ -2154,6 +2483,9 @@ class PooledClosedLoopBackend:
         )
         self.metrics["pool_min_slot_occupancy_pct"] = (
             float(self._occ_min_pct) if self._occ_samples > 0 else 0.0
+        )
+        self.metrics["pool_guard_overrides"] = float(
+            self.stats.get("pool_guard_overrides", 0)
         )
         for idx, sub in enumerate(self.subpools):
             self.metrics[f"pool_{idx}_assigned_tasks"] = float(sub.assigned_tasks)
@@ -2257,6 +2589,9 @@ class PooledClosedLoopBackend:
         sub.active_slots = int(report.active_slots)
         self.last_active_slots = sum(s.active_slots for s in self.subpools)
         self.stats["pool_stale_actions"] += int(report.stale_actions)
+        self.stats["pool_guard_overrides"] += int(
+            getattr(report, "guard_overrides", 0)
+        )
         self.stats["pool_initialized_slots"] += int(report.initialized)
         for item in report.completed:
             task_id, cand, r, status, score = (
@@ -2928,7 +3263,9 @@ def _replay_lost_seeds_pooled(
         chunk = ordered[chunk_start : chunk_start + replay_slots]
         chunk_specs: list[tuple[str, int]] = []
         for row in chunk:
-            seed = validate_exit_train_seed(str(row.get("seed", "")))
+            seed = validate_exit_train_seed(
+                str(row.get("seed", "")), max_index=int(cfg.exit_seed_max_index)
+            )
             seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
             chunk_specs.append((seed, seed_index))
         hard_seeds = [seed for seed, _ in chunk_specs]
@@ -2970,7 +3307,9 @@ def _replay_lost_seeds_pooled(
                     f"batched replay active seed mismatch: {len(active)} != {k}"
                 )
             for seed_id in active:
-                validate_exit_train_seed(seed_id)
+                validate_exit_train_seed(
+                    seed_id, max_index=int(cfg.exit_seed_max_index)
+                )
                 if seed_id not in states:
                     raise RuntimeError(
                         f"batched replay returned unexpected seed {seed_id!r}"
@@ -3013,7 +3352,7 @@ def _replay_lost_seeds_pooled(
             )
             if kp != k:
                 raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
-            _out, decoded = _eval_batch(
+            out_batch, decoded = _eval_batch(
                 model,
                 buffers=buffers,
                 k=k,
@@ -3056,7 +3395,9 @@ def _replay_lost_seeds_pooled(
                     prev_p_win_prob=st["prev_pwin"],
                     public_obs=public_obs,
                 )
-                classification = detect_inflection(view)
+                classification = detect_inflection(
+                    view, categories=cfg.categories
+                )
                 winnable_ok = _passes_min_orig_pwin(
                     pwin,
                     st["prev_pwin"],
@@ -3070,6 +3411,17 @@ def _replay_lost_seeds_pooled(
                     and (cfg.categories is None or classification.category in cfg.categories)
                     and int(st["enqueued"]) < int(cfg.max_inflections_per_seed)
                 ):
+                    card_target_lookup, orig_card_logp = (
+                        _card_target_candidates_for_row(
+                            model,
+                            out_batch,
+                            buffers,
+                            row,
+                            public_obs,
+                            orig_action,
+                            device=device,
+                        )
+                    )
                     candidates = _build_review_candidates_for_row(
                         public_obs,
                         orig_action,
@@ -3078,6 +3430,8 @@ def _replay_lost_seeds_pooled(
                         phase_idx=phase_idx,
                         phase=phase,
                         cfg=cfg,
+                        card_target_lookup=card_target_lookup,
+                        orig_card_logp=orig_card_logp,
                     )
                     if candidates:
                         mode_str, eff_steps = _select_rollout_mode_and_steps(
@@ -3406,7 +3760,9 @@ def _run_seed_outcomes(
     from balatro_fsd._native import NativeEvalArena
     from balatro_fsd.training.encoder import HYBRID_OBS_DIM
 
-    seeds = exit_train_seeds(cfg.seeds_start, cfg.num_seeds)
+    seeds = exit_train_seeds(
+        cfg.seeds_start, cfg.num_seeds, max_index=int(cfg.exit_seed_max_index)
+    )
     n_games = len(seeds)
     n_slots = max(1, min(int(cfg.n_slots), n_games))
     n_threads = max(1, min(int(cfg.n_threads), n_slots))
@@ -3432,7 +3788,9 @@ def _run_seed_outcomes(
         if k <= 0:
             break
         for seed in arena.active_seeds():
-            validate_exit_train_seed(seed)
+            validate_exit_train_seed(
+                seed, max_index=int(cfg.exit_seed_max_index)
+            )
         kt = int(
             arena.write_token_batch_into(
                 buffers["global"][:k],
@@ -3471,7 +3829,7 @@ def _run_seed_outcomes(
         )
         if kp != k:
             raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
-        _out, decoded = _eval_batch(
+        out_batch, decoded = _eval_batch(
             model,
             buffers=buffers,
             k=k,
@@ -3490,7 +3848,9 @@ def _run_seed_outcomes(
     summary = json.loads(arena.summary_json())
     outcomes = list(summary.get("outcomes") or [])
     for row in outcomes:
-        validate_exit_train_seed(str(row.get("seed", "")))
+        validate_exit_train_seed(
+            str(row.get("seed", "")), max_index=int(cfg.exit_seed_max_index)
+        )
     return outcomes
 
 
@@ -3556,7 +3916,9 @@ def _replay_lost_seed(
         active = arena.active_seeds()
         if not active:
             break
-        seed_id = validate_exit_train_seed(active[0])
+        seed_id = validate_exit_train_seed(
+            active[0], max_index=int(cfg.exit_seed_max_index)
+        )
         if seed_id != expected_seed:
             raise RuntimeError(
                 f"active seed mismatch during replay: {seed_id!r} != {expected_seed!r}"
@@ -3599,7 +3961,7 @@ def _replay_lost_seed(
         )
         if kp != k:
             raise RuntimeError(f"pointer mask mismatch {kp} != {k}")
-        out, decoded = _eval_batch(
+        out_batch, decoded = _eval_batch(
             model,
             buffers=buffers,
             k=k,
@@ -3632,7 +3994,7 @@ def _replay_lost_seed(
             prev_p_win_prob=prev_pwin,
             public_obs=public_obs,
         )
-        classification = detect_inflection(view)
+        classification = detect_inflection(view, categories=cfg.categories)
         winnable_ok = _passes_min_orig_pwin(
             pwin,
             prev_pwin,
@@ -3645,59 +4007,26 @@ def _replay_lost_seed(
             and winnable_ok
             and (cfg.categories is None or classification.category in cfg.categories)
         ):
-            at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
-            ent_mask_bool = _decode_entity_masks(public_obs.entity_mask)
-            lp_type = _masked_log_softmax_1d(
-                decoded["logits"][0], at_mask_bool
+            card_target_lookup, orig_card_logp = _card_target_candidates_for_row(
+                model,
+                out_batch,
+                buffers,
+                0,
+                public_obs,
+                orig_action,
+                device=device,
             )
-            if decoded["entity_logits"] is not None:
-                lp_ent = _masked_log_softmax_rows(
-                    decoded["entity_logits"][0], ent_mask_bool
-                )
-            else:
-                lp_ent = np.full(
-                    (NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN),
-                    -math.inf,
-                    dtype=np.float64,
-                )
-            candidates = build_policy_candidates(
-                orig_action=orig_action,
-                lp_type=lp_type,
-                lp_ent=lp_ent,
-                play_logits=decoded["play_logits"][0],
-                play_masks=public_obs.play_masks,
-                play_count=int(public_obs.play_counts),
-                disc_logits=decoded["disc_logits"][0],
-                disc_masks=public_obs.disc_masks,
-                disc_count=int(public_obs.disc_counts),
-                action_type_mask=int(public_obs.action_type_mask),
-                entity_mask=public_obs.entity_mask,
-                candidates_m=int(cfg.candidates_m),
+            candidates = _build_review_candidates_for_row(
+                public_obs,
+                orig_action,
+                decoded,
+                0,
+                phase_idx=phase_idx,
+                phase=phase,
+                cfg=cfg,
+                card_target_lookup=card_target_lookup,
+                orig_card_logp=orig_card_logp,
             )
-            # Inject the highest-scoring legal PlayHand subset (pure physics) if absent.
-            play_cnt_now = int(public_obs.play_counts)
-            if phase == "selecting_hand" and play_cnt_now > 0 and int(public_obs.action_type_mask) & (1 << POINTER_PLAY):
-                top_play_slot = int(np.argmax(public_obs.play_feats[:play_cnt_now, 0]))
-                top_play_mask = int(public_obs.play_masks[top_play_slot]) & 0xFFFF
-                top_play_action = PointerAction(
-                    action_type=POINTER_PLAY,
-                    entity_slot=0,
-                    card_mask=top_play_mask,
-                    target_mask=0,
-                )
-                if not any(c.action.as_tuple() == top_play_action.as_tuple() for c in candidates):
-                    top_spec = CandidateSpec(
-                        action=top_play_action, policy_logp=None, is_original=False
-                    )
-                    if len(candidates) < int(cfg.candidates_m):
-                        candidates.append(top_spec)
-                    else:
-                        replace_idx = next(
-                            (i for i in range(len(candidates) - 1, -1, -1) if not candidates[i].is_original),
-                            None,
-                        )
-                        if replace_idx is not None:
-                            candidates[replace_idx] = top_spec
             backend = NativeClosedLoopBackend(
                 arena=arena,
                 row_index=0,
@@ -3801,7 +4130,9 @@ def build_autopsy_report(
     obs_version: str,
 ) -> dict[str, Any]:
     """Aggregate lost episodes + inflection reviews into Failure Autopsy report."""
-    seeds_requested = exit_train_seeds(config.seeds_start, config.num_seeds)
+    seeds_requested = exit_train_seeds(
+        config.seeds_start, config.num_seeds, max_index=int(config.exit_seed_max_index)
+    )
     outcomes_list = list(outcomes)
     lost_rows = [row for row in outcomes_list if not bool(row.get("won", False))]
     won_rows = [row for row in outcomes_list if bool(row.get("won", False))]
@@ -3849,6 +4180,15 @@ def build_autopsy_report(
     rejected_count = len([r for r in reviews if not r.accepted])
     summaries = []
     for review in reviews:
+        orig_cand = next(
+            (c for c in review.candidates if c.is_original),
+            review.candidates[0] if review.candidates else None,
+        )
+        best_cand = (
+            review.candidates[review.best_index]
+            if 0 <= int(review.best_index) < len(review.candidates)
+            else None
+        )
         summaries.append(
             {
                 "seed_id": review.seed_id,
@@ -3864,6 +4204,17 @@ def build_autopsy_report(
                 "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
                 "best_mean_pwin": _round_or_none(review.best_mean_pwin),
                 "combined_se": _round_or_none(review.combined_se),
+                "orig_aborted_frac": (
+                    _round_or_none(orig_cand.aborted_frac) if orig_cand is not None else None
+                ),
+                "best_aborted_frac": (
+                    _round_or_none(best_cand.aborted_frac) if best_cand is not None else None
+                ),
+                "max_aborted_frac": (
+                    None
+                    if config.max_aborted_frac is None
+                    else float(config.max_aborted_frac)
+                ),
                 "accepted": bool(review.accepted),
                 "reject_reason": review.reject_reason,
                 "n_candidates": len(review.candidates),
@@ -3902,13 +4253,17 @@ def build_autopsy_report(
             "cuda_copy_stream": bool(config.cuda_copy_stream),
             "rayon_threads": int(config.rayon_threads),
             "save_all_candidates": bool(config.save_all_candidates),
+            "max_aborted_frac": (
+                None if config.max_aborted_frac is None else float(config.max_aborted_frac)
+            ),
+            "exit_seed_max_index": int(config.exit_seed_max_index),
             "n_slots": int(config.n_slots),
             "n_threads": int(config.n_threads),
         },
         "seed_isolation": {
             "namespace": "EXIT_TRAIN",
             "min_index": EXIT_TRAIN_MIN_INDEX,
-            "max_index": EXIT_TRAIN_MAX_INDEX,
+            "max_index": int(config.exit_seed_max_index),
             "requested_seed_ids": seeds_requested,
             "rejected_benchmark_prefixes": list(FORBIDDEN_BENCHMARK_PREFIXES),
             "rejected_sealed_prefixes": list(FORBIDDEN_SEALED_PREFIXES),
@@ -3959,6 +4314,7 @@ def _record_from_review(
     rollouts_k: int,
     *,
     include_candidate_meta: bool = False,
+    exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
 ) -> dict[str, Any]:
     if np is None:
         raise RuntimeError("numpy is required to serialize ExIt records")
@@ -3967,28 +4323,39 @@ def _record_from_review(
     obs = review.public_obs
     digest = public_obs_digest(obs)
     legal_type_mask = _decode_action_type_mask(obs.action_type_mask)
-    candidates_json = []
-    for cand in review.candidates:
-        candidates_json.append(
-            {
-                "action": cand.action.to_dict(),
-                "mean_pwin": _round_or_none(cand.mean_pwin),
-                "se_pwin": _round_or_none(cand.se_pwin),
-                "policy_logp": _round_or_none(cand.policy_logp),
-                "is_original": bool(cand.is_original),
-                "valid": bool(cand.valid),
-                "n_rollouts": int(cand.n_rollouts),
-                "n_cleared": int(cand.n_cleared),
-                "n_lost": int(cand.n_lost),
-                "n_aborted": int(cand.n_aborted),
-                "n_invalid": int(cand.n_invalid),
-                "rollout_seed_ids": list(cand.rollout_seed_ids),
-            }
-        )
+    candidates_json = [
+        {
+            "action": cand.action.to_dict(),
+            "mean_pwin": _round_or_none(cand.mean_pwin),
+            "se_pwin": _round_or_none(cand.se_pwin),
+            "policy_logp": _round_or_none(cand.policy_logp),
+            "is_original": bool(cand.is_original),
+            "valid": bool(cand.valid),
+            "n_rollouts": int(cand.n_rollouts),
+            "n_cleared": int(cand.n_cleared),
+            "n_lost": int(cand.n_lost),
+            "n_aborted": int(cand.n_aborted),
+            "aborted_frac": _round_or_none(cand.aborted_frac),
+            "n_invalid": int(cand.n_invalid),
+            "rollout_seed_ids": list(cand.rollout_seed_ids),
+        }
+        for cand in review.candidates
+    ]
+    orig_cand = next(
+        (c for c in review.candidates if c.is_original),
+        review.candidates[0] if review.candidates else None,
+    )
+    best_cand = (
+        review.candidates[review.best_index]
+        if 0 <= int(review.best_index) < len(review.candidates)
+        else None
+    )
     record = {
         "schema": SCHEMA_EXIT_RECORD,
         "index": int(index),
-        "seed_id": validate_exit_train_seed(review.seed_id),
+        "seed_id": validate_exit_train_seed(
+            review.seed_id, max_index=int(exit_seed_max_index)
+        ),
         "stake": int(review.stake),
         "decision_index": int(review.decision_index),
         "phase": str(review.phase),
@@ -4023,6 +4390,12 @@ def _record_from_review(
         "best_mean_pwin": _round_or_none(review.best_mean_pwin),
         "best_se_pwin": _round_or_none(review.best_se_pwin),
         "combined_se": _round_or_none(review.combined_se),
+        "orig_aborted_frac": (
+            _round_or_none(orig_cand.aborted_frac) if orig_cand is not None else None
+        ),
+        "best_aborted_frac": (
+            _round_or_none(best_cand.aborted_frac) if best_cand is not None else None
+        ),
         "reject_reason": review.reject_reason,
         "rollouts_k": int(rollouts_k),
         "candidates": candidates_json,
@@ -4049,6 +4422,7 @@ def write_exit_dataset(
     *,
     include_rejected: bool = False,
     save_all_candidates: bool = False,
+    exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
 ) -> dict[str, Path]:
     """Write verified ExIt dataset JSONL metadata + NPZ public arrays.
 
@@ -4077,6 +4451,7 @@ def write_exit_dataset(
         "candidate_mean_pwin": [],
         "candidate_se_pwin": [],
         "candidate_prior_logp": [],
+        "candidate_aborted_frac": [],
         "candidate_valid_mask": [],
         "candidate_count": [],
         "is_accepted": [],
@@ -4132,6 +4507,7 @@ def write_exit_dataset(
             review,
             rollouts_k,
             include_candidate_meta=bool(save_all_candidates),
+            exit_seed_max_index=int(exit_seed_max_index),
         )
         records.append(record)
         if save_all_candidates:
@@ -4143,6 +4519,7 @@ def write_exit_dataset(
             mean_row = np.zeros((candidate_max_m,), dtype=np.float32)
             se_row = np.zeros((candidate_max_m,), dtype=np.float32)
             prior_row = np.full((candidate_max_m,), np.nan, dtype=np.float32)
+            aborted_row = np.zeros((candidate_max_m,), dtype=np.float32)
             valid_row = np.zeros((candidate_max_m,), dtype=np.uint8)
             for ci, cand in enumerate(review.candidates):
                 at_row[ci] = np.uint8(int(cand.action.action_type))
@@ -4157,6 +4534,11 @@ def write_exit_dataset(
                 )
                 if cand.policy_logp is not None and math.isfinite(float(cand.policy_logp)):
                     prior_row[ci] = np.float32(float(cand.policy_logp))
+                aborted_row[ci] = np.float32(
+                    float(cand.aborted_frac)
+                    if math.isfinite(float(cand.aborted_frac))
+                    else 0.0
+                )
                 valid_row[ci] = np.uint8(1 if bool(cand.valid) else 0)
             candidate_arrays["candidate_action_types"].append(at_row)
             candidate_arrays["candidate_entity_slots"].append(es_row)
@@ -4165,6 +4547,7 @@ def write_exit_dataset(
             candidate_arrays["candidate_mean_pwin"].append(mean_row)
             candidate_arrays["candidate_se_pwin"].append(se_row)
             candidate_arrays["candidate_prior_logp"].append(prior_row)
+            candidate_arrays["candidate_aborted_frac"].append(aborted_row)
             candidate_arrays["candidate_valid_mask"].append(valid_row)
             candidate_arrays["candidate_count"].append(np.int32(m))
             candidate_arrays["is_accepted"].append(np.uint8(1 if review.accepted else 0))
@@ -4243,15 +4626,22 @@ def write_exit_dataset(
             elif key == "macro_action_mask":
                 npz_payload[key] = np.zeros((0, NUM_MACRO_ACTIONS), dtype=np.uint8)
             elif key.startswith("candidate_"):
-                if key in ("candidate_mean_pwin", "candidate_se_pwin", "candidate_prior_logp"):
+                if key in (
+                    "candidate_mean_pwin",
+                    "candidate_se_pwin",
+                    "candidate_prior_logp",
+                    "candidate_aborted_frac",
+                ):
                     npz_payload[key] = np.zeros((0, 0), dtype=np.float32)
                 elif key == "candidate_count":
                     npz_payload[key] = np.zeros((0,), dtype=np.int32)
-                elif key == "candidate_valid_mask":
+                elif key in (
+                    "candidate_valid_mask",
+                    "candidate_action_types",
+                    "candidate_entity_slots",
+                ):
                     npz_payload[key] = np.zeros((0, 0), dtype=np.uint8)
-                elif key == "candidate_action_types" or key == "candidate_entity_slots":
-                    npz_payload[key] = np.zeros((0, 0), dtype=np.uint8)
-                elif key == "candidate_card_masks" or key == "candidate_target_masks":
+                elif key in ("candidate_card_masks", "candidate_target_masks"):
                     npz_payload[key] = np.zeros((0, 0), dtype=np.uint32)
                 elif key == "best_z_score":
                     npz_payload[key] = np.zeros((0,), dtype=np.float32)
@@ -4274,9 +4664,11 @@ def load_exit_dataset(
     jsonl_path, npz_path = _dataset_paths(out_path)
     records: list[dict[str, Any]] = []
     if jsonl_path.exists():
-        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                records.append(json.loads(line))
+        records = [
+            json.loads(line)
+            for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
     arrays: dict[str, Any] = {}
     if npz_path.exists():
         with np.load(npz_path, allow_pickle=False) as payload:
@@ -4313,6 +4705,7 @@ def run_postgame_review(
             "pool_peak_active_slots",
             "pool_peak_slot_occupancy_pct",
             "pool_min_slot_occupancy_pct",
+            "pool_guard_overrides",
         ):
             metrics_out[key] = 0.0
     if timing_out is not None:
@@ -4367,7 +4760,9 @@ def run_postgame_review(
         for row in lost_rows:
             if len(reviews) >= int(config.max_inflections):
                 break
-            seed = validate_exit_train_seed(str(row.get("seed", "")))
+            seed = validate_exit_train_seed(
+                str(row.get("seed", "")), max_index=int(config.exit_seed_max_index)
+            )
             seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
             per_seed_cap = min(
                 int(config.max_inflections_per_seed),
@@ -4391,6 +4786,7 @@ def run_postgame_review(
         reviews,
         out_dataset,
         save_all_candidates=bool(config.save_all_candidates),
+        exit_seed_max_index=int(config.exit_seed_max_index),
     )
     report = build_autopsy_report(
         config=config,

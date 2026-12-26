@@ -2,8 +2,14 @@
 
 from balatro_fsd.review.postgame_review import (
     CATEGORIES,
+    CATEGORY_BLIND_SELECT,
+    CATEGORY_PACK_OPENING,
+    CATEGORY_SHOP_DECISION,
+    DEFAULT_EXIT_TRAIN_MAX_INDEX,
+    EXIT_TRAIN_INDEX_CEILING,
     EXIT_TRAIN_MAX_INDEX,
     EXIT_TRAIN_PREFIX,
+    OPT_IN_CATEGORIES,
     CandidateRolloutResult,
     CandidateSpec,
     CandidateStat,
@@ -37,8 +43,14 @@ from balatro_fsd.review.postgame_review import (
 
 __all__ = [
     "CATEGORIES",
+    "CATEGORY_BLIND_SELECT",
+    "CATEGORY_PACK_OPENING",
+    "CATEGORY_SHOP_DECISION",
+    "DEFAULT_EXIT_TRAIN_MAX_INDEX",
+    "EXIT_TRAIN_INDEX_CEILING",
     "EXIT_TRAIN_MAX_INDEX",
     "EXIT_TRAIN_PREFIX",
+    "OPT_IN_CATEGORIES",
     "CandidateRolloutResult",
     "CandidateSpec",
     "CandidateStat",

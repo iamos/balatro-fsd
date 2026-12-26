@@ -102,6 +102,8 @@ pub enum ClosedLoopMode {
     Combat,
     CombatMulti(u32),
     Shop,
+    Pack,
+    Blind,
 }
 
 impl ClosedLoopMode {
@@ -110,6 +112,8 @@ impl ClosedLoopMode {
         match normalized.as_str() {
             "combat" => Some(Self::Combat),
             "shop" => Some(Self::Shop),
+            "pack" => Some(Self::Pack),
+            "blind" => Some(Self::Blind),
             "combat_multi" => Some(Self::CombatMulti(2)),
             _ => normalized
                 .strip_prefix("combat_multi:")
@@ -145,6 +149,8 @@ pub(crate) struct RolloutWorld {
     pub(crate) rerolls_this_shop: usize,
     pub(crate) entered_target_blind: bool,
     pub(crate) in_blind_phase: bool,
+    pub(crate) guard_overrides: u32,
+    pub(crate) last_guard_overridden: bool,
     pub(crate) solver_scratch: SolverScratch,
     pub(crate) physics_cache: PhysicsProbeCache,
 }
@@ -169,6 +175,8 @@ impl RolloutWorld {
             rerolls_this_shop: 0,
             entered_target_blind: false,
             in_blind_phase: false,
+            guard_overrides: 0,
+            last_guard_overridden: false,
             solver_scratch: SolverScratch::default(),
             physics_cache: PhysicsProbeCache::default(),
         }
@@ -202,6 +210,10 @@ impl ClosedLoopRollout {
 
     pub fn n_rows(&self) -> usize {
         self.n_rows
+    }
+
+    pub fn guard_override_count(&self) -> usize {
+        self.worlds.iter().map(|w| w.guard_overrides as usize).sum()
     }
 
     fn deadline_hit(&self) -> bool {
@@ -455,17 +467,6 @@ pub(crate) fn update_world_status(
         return;
     };
     let phase = game.gs.phase;
-    if mode == ClosedLoopMode::Shop {
-        if phase == Phase::BlindSelect || phase == Phase::SelectingHand {
-            world.entered_target_blind = true;
-            world.in_blind_phase = true;
-        }
-        if phase == Phase::Shop && world.in_blind_phase {
-            world.in_blind_phase = false;
-            world.status = CL_STATUS_CLEARED;
-            return;
-        }
-    }
     if game.gs.won {
         world.status = CL_STATUS_CLEARED;
         return;
@@ -474,21 +475,60 @@ pub(crate) fn update_world_status(
         world.status = CL_STATUS_LOST;
         return;
     }
-    if mode == ClosedLoopMode::Combat
-        && prev_phase == Phase::SelectingHand
-        && phase != Phase::SelectingHand
-    {
-        world.status = CL_STATUS_CLEARED;
-        return;
-    }
-    if let ClosedLoopMode::CombatMulti(target_blinds) = mode
-        && prev_phase == Phase::SelectingHand
-        && phase != Phase::SelectingHand
-    {
-        world.blinds_cleared = world.blinds_cleared.saturating_add(1);
-        if world.blinds_cleared >= target_blinds {
-            world.status = CL_STATUS_CLEARED;
-            return;
+    match mode {
+        ClosedLoopMode::Shop => {
+            // A Shop episode starts in Shop and ends when the policy leaves the
+            // current shop for the next blind. Buying/rerolling/pack-opening keeps
+            // the world RUNNING until the policy chooses NextRound; the legacy
+            // post-blind return-to-shop check is kept only for compatibility when
+            // a world somehow enters from a blind phase.
+            if prev_phase == Phase::Shop
+                && matches!(phase, Phase::BlindSelect | Phase::SelectingHand)
+            {
+                world.status = CL_STATUS_CLEARED;
+                return;
+            }
+            if phase == Phase::BlindSelect || phase == Phase::SelectingHand {
+                world.entered_target_blind = true;
+                world.in_blind_phase = true;
+            }
+            if phase == Phase::Shop && world.in_blind_phase {
+                world.in_blind_phase = false;
+                world.status = CL_STATUS_CLEARED;
+                return;
+            }
+        }
+        ClosedLoopMode::Pack => {
+            // A Pack episode ends as soon as the pack phase is left (picked card
+            // or SkipPack returning to Shop / next phase).
+            if prev_phase == Phase::PackOpening && phase != Phase::PackOpening {
+                world.status = CL_STATUS_CLEARED;
+                return;
+            }
+        }
+        ClosedLoopMode::Blind => {
+            // A BlindSelect decision is evaluated at its immediate post-action
+            // public state (SelectBlind -> SelectingHand, SkipBlind -> next
+            // BlindSelect, RerollBoss -> refreshed BlindSelect).
+            if prev_phase == Phase::BlindSelect {
+                world.status = CL_STATUS_CLEARED;
+                return;
+            }
+        }
+        ClosedLoopMode::Combat => {
+            if prev_phase == Phase::SelectingHand && phase != Phase::SelectingHand {
+                world.status = CL_STATUS_CLEARED;
+                return;
+            }
+        }
+        ClosedLoopMode::CombatMulti(target_blinds) => {
+            if prev_phase == Phase::SelectingHand && phase != Phase::SelectingHand {
+                world.blinds_cleared = world.blinds_cleared.saturating_add(1);
+                if world.blinds_cleared >= target_blinds {
+                    world.status = CL_STATUS_CLEARED;
+                    return;
+                }
+            }
         }
     }
     if world.steps_done >= max_steps
@@ -621,15 +661,19 @@ pub(crate) fn step_world_pointer(
             &policy,
             &mut rerolls,
         ) {
-            Ok(res) => (res.action, rerolls),
+            Ok(res) => (res.action, res.guard_overridden, rerolls),
             Err(_) => {
                 world.status = CL_STATUS_ABORTED;
                 return false;
             }
         }
     };
-    let (action, new_rerolls) = resolved;
+    let (action, guard_overridden, new_rerolls) = resolved;
     world.rerolls_this_shop = new_rerolls;
+    world.last_guard_overridden = guard_overridden;
+    if guard_overridden {
+        world.guard_overrides = world.guard_overrides.saturating_add(1);
+    }
     let prev_phase = world
         .game
         .as_ref()
@@ -748,6 +792,7 @@ pub(crate) fn init_rollout_world(
         world.status = CL_STATUS_INVALID;
         return world;
     };
+    let guard_overridden = resolution.guard_overridden;
     let prev_phase = game.gs.phase;
     let action = resolution.action;
     let is_play = matches!(action, Action::PlayHand(_));
@@ -757,6 +802,10 @@ pub(crate) fn init_rollout_world(
     }
     world.game = Some(game);
     world.rerolls_this_shop = rerolls;
+    world.last_guard_overridden = guard_overridden;
+    if guard_overridden {
+        world.guard_overrides = world.guard_overrides.saturating_add(1);
+    }
     world.steps_done = 1;
     world.plays_done = u32::from(is_play);
     advance_auto_steps(&mut world);
@@ -916,6 +965,7 @@ pub fn start_closed_loop_rollout(
                         world.status = CL_STATUS_INVALID;
                         return;
                     };
+                    let guard_overridden = resolution.guard_overridden;
                     let prev_phase = game.gs.phase;
                     let action = resolution.action;
                     let is_play = matches!(action, Action::PlayHand(_));
@@ -925,6 +975,10 @@ pub fn start_closed_loop_rollout(
                     }
                     world.game = Some(game);
                     world.rerolls_this_shop = rerolls;
+                    world.last_guard_overridden = guard_overridden;
+                    if guard_overridden {
+                        world.guard_overrides = world.guard_overrides.saturating_add(1);
+                    }
                     world.steps_done = 1;
                     world.plays_done = u32::from(is_play);
                     advance_auto_steps(&mut world);
@@ -1544,6 +1598,8 @@ mod tests {
             Some(ClosedLoopMode::Combat)
         );
         assert_eq!(ClosedLoopMode::parse("shop"), Some(ClosedLoopMode::Shop));
+        assert_eq!(ClosedLoopMode::parse("pack"), Some(ClosedLoopMode::Pack));
+        assert_eq!(ClosedLoopMode::parse("blind"), Some(ClosedLoopMode::Blind));
         assert_eq!(
             ClosedLoopMode::parse("combat_multi"),
             Some(ClosedLoopMode::CombatMulti(2))
@@ -1627,5 +1683,125 @@ mod tests {
             96,
         );
         assert_eq!(steps_world.status, CL_STATUS_RUNNING);
+    }
+
+    #[test]
+    fn closed_loop_shop_pack_blind_modes_have_bounded_terminal_conditions() {
+        let mut game = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_SHOP_PACK_BLIND_TEST".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+
+        // Shop stays RUNNING while still Shop, then clears on leaving Shop.
+        game.gs.phase = Phase::Shop;
+        let mut shop_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        shop_world.game = Some(game.clone());
+        update_world_status(&mut shop_world, ClosedLoopMode::Shop, Phase::Shop, 4, 96);
+        assert_eq!(shop_world.status, CL_STATUS_RUNNING);
+        game.gs.phase = Phase::BlindSelect;
+        shop_world.game = Some(game.clone());
+        update_world_status(&mut shop_world, ClosedLoopMode::Shop, Phase::Shop, 4, 96);
+        assert_eq!(shop_world.status, CL_STATUS_CLEARED);
+
+        // Pack stays RUNNING while still PackOpening, then clears when pack exits.
+        game.gs.phase = Phase::PackOpening;
+        let mut pack_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        pack_world.game = Some(game.clone());
+        update_world_status(
+            &mut pack_world,
+            ClosedLoopMode::Pack,
+            Phase::PackOpening,
+            4,
+            96,
+        );
+        assert_eq!(pack_world.status, CL_STATUS_RUNNING);
+        game.gs.phase = Phase::Shop;
+        pack_world.game = Some(game.clone());
+        update_world_status(
+            &mut pack_world,
+            ClosedLoopMode::Pack,
+            Phase::PackOpening,
+            4,
+            96,
+        );
+        assert_eq!(pack_world.status, CL_STATUS_CLEARED);
+
+        // BlindSelect candidate resolves on its immediate post-action state.
+        game.gs.phase = Phase::SelectingHand;
+        let mut blind_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        blind_world.game = Some(game.clone());
+        update_world_status(
+            &mut blind_world,
+            ClosedLoopMode::Blind,
+            Phase::BlindSelect,
+            4,
+            96,
+        );
+        assert_eq!(blind_world.status, CL_STATUS_CLEARED);
+
+        // Horizon still aborts non-terminal worlds in the new modes.
+        game.gs.phase = Phase::PackOpening;
+        let mut timeout_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        timeout_world.game = Some(game);
+        timeout_world.steps_done = 96;
+        update_world_status(
+            &mut timeout_world,
+            ClosedLoopMode::Pack,
+            Phase::PackOpening,
+            4,
+            96,
+        );
+        assert_eq!(timeout_world.status, CL_STATUS_ABORTED);
+    }
+
+    #[test]
+    fn closed_loop_records_guard_override_count() {
+        let arena = arena_at_phase(Phase::Shop);
+        let mut at_mask = vec![0u32; 1];
+        let mut ent_mask = vec![0u64; NUM_POINTER_ACTION_TYPES];
+        let mut ca = vec![0u8; POINTER_NUM_CARD_ENTITIES];
+        let mut cmin = vec![0u8; POINTER_NUM_CARD_ENTITIES];
+        let mut cmax = vec![0u8; POINTER_NUM_CARD_ENTITIES];
+        let mut call = vec![0u32; POINTER_NUM_CARD_ENTITIES];
+        let mut cfor = vec![0u32; POINTER_NUM_CARD_ENTITIES];
+        arena
+            .write_pointer_mask_batch_into(
+                &mut at_mask,
+                &mut ent_mask,
+                &mut ca,
+                &mut cmin,
+                &mut cmax,
+                &mut call,
+                &mut cfor,
+            )
+            .expect("pointer masks");
+        assert_ne!(at_mask[0] & (1 << 9), 0, "Reroll must be legal in Shop");
+        let mut rollout = arena
+            .start_closed_loop_rollout(
+                ClosedLoopMode::Shop,
+                &[0],
+                &[9u8],
+                &[0u8],
+                &[0u32],
+                &[0u32],
+                &[1u8],
+                1,
+                1,
+                4,
+                32,
+                60000.0,
+            )
+            .expect("shop reroll rollout");
+        assert_eq!(rollout.world_count(), 1);
+        assert_eq!(rollout.guard_override_count(), 0);
+        rollout.worlds[0].rerolls_this_shop = 3;
+        rollout
+            .step_pointer(&[9u8], &[0u8], &[0u32], &[0u32])
+            .expect("guard-overridden reroll step");
+        assert!(rollout.worlds[0].last_guard_overridden);
+        assert_eq!(rollout.guard_override_count(), 1);
     }
 }

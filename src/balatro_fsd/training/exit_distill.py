@@ -11,9 +11,11 @@ import torch
 import torch.nn.functional as F
 
 from balatro_fsd.review.postgame_review import (
+    EXIT_TRAIN_MAX_INDEX,
     EXIT_TRAIN_PREFIX,
     FORBIDDEN_SEED_MARKERS,
     POINTER_ENTITY_ACTION_TYPES,
+    validate_exit_train_seed,
 )
 from balatro_fsd.training.policy_math import (
     masked_distribution,
@@ -101,14 +103,106 @@ def _match_subset_slot(masks: np.ndarray, counts: np.ndarray, target_mask: int) 
     return -1
 
 
-class ExitDistillationDataset:
-    """In-memory public-state-only ExIt counterfactual dataset loaded from NPZ."""
+def _parse_dataset_weights(weights: Any) -> list[float] | None:
+    if weights is None:
+        return None
+    if isinstance(weights, str):
+        raw = [part.strip() for part in weights.split(",") if part.strip()]
+        try:
+            out = [float(x) for x in raw]
+        except ValueError as exc:
+            raise ValueError(f"invalid --exit-dataset-weights: {weights!r}") from exc
+    elif isinstance(weights, (list, tuple)):
+        out = [float(x) for x in weights]
+    else:
+        raise ValueError(f"invalid exit dataset weights: {weights!r}")
+    if not out:
+        raise ValueError("exit dataset weights must be non-empty")
+    if any((not math.isfinite(x)) or x < 0.0 for x in out):
+        raise ValueError("exit dataset weights must be finite and >= 0")
+    if sum(out) <= 0.0:
+        raise ValueError("exit dataset weights must have a positive sum")
+    return out
 
-    def __init__(self, path: str | Path) -> None:
+
+class ExitDistillationDataset:
+    """In-memory public-state-only ExIt counterfactual dataset loaded from NPZ.
+
+    Supports a single path (legacy exact behavior), comma-separated paths, or a
+    sequence of paths. Multi-generation datasets can be weighted with
+    ``weights`` and/or restricted to the most recent ``recent_k`` sources.
+    Opt-in ``balanced_sampling`` balances phase/category groups.
+    """
+
+    def __init__(
+        self,
+        path: str | Path | list[str | Path] | tuple[str | Path, ...],
+        *,
+        weights: str | list[float] | tuple[float, ...] | None = None,
+        recent_k: int | None = None,
+        balanced_sampling: bool = False,
+        exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
+    ) -> None:
+        if isinstance(path, (list, tuple)):
+            raw_paths = [str(p).strip() for p in path if str(p).strip()]
+        else:
+            text = str(path)
+            raw_paths = [p.strip() for p in text.split(",") if p.strip()] if "," in text else [text]
+        if not raw_paths:
+            raise ValueError("at least one ExIt dataset path is required")
+        weights_list = _parse_dataset_weights(weights)
+        rk: int | None = None
+        if recent_k is not None:
+            try:
+                rk = int(recent_k)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"recent_k must be an integer, got {recent_k!r}") from exc
+            if rk <= 0:
+                raise ValueError(f"recent_k must be >= 1, got {rk}")
+        if weights_list is not None:
+            n_full = len(raw_paths)
+            n_kept = (
+                min(rk, n_full)
+                if (rk is not None and rk < n_full)
+                else n_full
+            )
+            if len(weights_list) not in (n_full, n_kept):
+                raise ValueError(
+                    "exit dataset weights length must match the number of dataset paths "
+                    f"({len(weights_list)} not in {{{n_kept}, {n_full}}})"
+                )
+        if rk is not None and rk < len(raw_paths):
+            raw_paths = raw_paths[-rk:]
+            if weights_list is not None and len(weights_list) > len(raw_paths):
+                weights_list = weights_list[-len(raw_paths) :]
+        self.source_paths = list(raw_paths)
+        self.balanced_sampling = bool(balanced_sampling)
+        self.exit_seed_max_index = int(exit_seed_max_index)
+        self.recent_k = None if recent_k is None else int(recent_k)
+        self._source_weights = (
+            list(weights_list)
+            if weights_list is not None
+            else [1.0 / float(len(raw_paths))] * len(raw_paths)
+        )
+        if len(raw_paths) == 1:
+            self._init_single(raw_paths[0], exit_seed_max_index=self.exit_seed_max_index)
+            self.source_sizes = [int(self.size)]
+        else:
+            self._init_multi(
+                raw_paths,
+                self._source_weights,
+                exit_seed_max_index=self.exit_seed_max_index,
+            )
+        self._finish_sampling_weights(
+            weights_list=weights_list if len(raw_paths) > 1 else None
+        )
+
+    def _init_single(self, path: str | Path, *, exit_seed_max_index: int) -> None:
         npz_path = _resolve_npz_path(path)
         if not npz_path.exists():
             raise FileNotFoundError(f"ExIt dataset NPZ not found: {npz_path}")
         self.npz_path = npz_path
+        self.npz_paths = [npz_path]
         with np.load(npz_path, allow_pickle=False) as payload:
             data = {k: payload[k] for k in payload.files}
         n = int(data["n_records"]) if "n_records" in data else int(data["global_obs"].shape[0])
@@ -120,6 +214,7 @@ class ExitDistillationDataset:
         if "seed_ids" in data:
             for sid_raw in data["seed_ids"]:
                 sid = str(sid_raw)
+                validate_exit_train_seed(sid, max_index=int(exit_seed_max_index))
                 if any(marker in sid for marker in FORBIDDEN_SEED_MARKERS):
                     raise ValueError(
                         f"Forbidden benchmark/holdout seed in ExIt dataset: {sid!r}"
@@ -179,6 +274,10 @@ class ExitDistillationDataset:
                 )
         self.best_play_slot = best_play_slot
         self.best_disc_slot = best_disc_slot
+        self.seed_ids = (
+            [str(c) for c in data["seed_ids"]] if "seed_ids" in data else []
+        )
+        self.phases = [str(c) for c in data["phases"]] if "phases" in data else []
         self.categories = (
             [str(c) for c in data["categories"]] if "categories" in data else []
         )
@@ -272,6 +371,218 @@ class ExitDistillationDataset:
             self.is_accepted = None
             self.best_z_score = None
 
+    def _init_multi(
+        self,
+        paths: list[str],
+        weights: list[float],
+        *,
+        exit_seed_max_index: int,
+    ) -> None:
+        sources = [
+            ExitDistillationDataset(p, exit_seed_max_index=exit_seed_max_index)
+            for p in paths
+        ]
+        self.npz_path = sources[0].npz_path
+        self.npz_paths = [s.npz_path for s in sources]
+        self.source_sizes = [int(s.size) for s in sources]
+        self.size = int(sum(self.source_sizes))
+        if len(weights) != len(sources):
+            raise ValueError("source weight count mismatch")
+        self._source_weights = [float(w) for w in weights]
+
+        array_names = (
+            "global_obs",
+            "group_obs",
+            "cat_ids",
+            "pad_mask",
+            "physics_summary",
+            "action_type_mask",
+            "entity_mask",
+            "card_active",
+            "card_min",
+            "card_max",
+            "card_allowed",
+            "card_forced",
+            "play_masks",
+            "play_feats",
+            "play_counts",
+            "disc_masks",
+            "disc_feats",
+            "disc_counts",
+            "best_action_type",
+            "best_entity_slot",
+            "best_card_mask",
+            "best_target_mask",
+            "best_play_slot",
+            "best_disc_slot",
+        )
+        for name in array_names:
+            vals = [getattr(s, name) for s in sources]
+            if all(v is None for v in vals):
+                setattr(self, name, None)
+            elif any(v is None for v in vals):
+                raise ValueError(
+                    f"Cannot mix ExIt datasets with inconsistent optional array {name!r}"
+                )
+            else:
+                setattr(
+                    self,
+                    name,
+                    np.ascontiguousarray(
+                        np.concatenate([np.asarray(v) for v in vals], axis=0)
+                    ),
+                )
+
+        def _concat_str(name: str) -> list[str]:
+            out: list[str] = []
+            for s in sources:
+                vals_s = getattr(s, name)
+                if len(vals_s) == int(s.size):
+                    out.extend(str(x) for x in vals_s)
+                else:
+                    out.extend("" for _ in range(int(s.size)))
+            return out
+
+        self.seed_ids = _concat_str("seed_ids")
+        self.phases = _concat_str("phases")
+        self.categories = _concat_str("categories")
+
+        self.has_gise_candidates = any(bool(s.has_gise_candidates) for s in sources)
+        if self.has_gise_candidates:
+            m = max(
+                (int(s.candidate_m) for s in sources if s.has_gise_candidates),
+                default=0,
+            )
+            self.candidate_m = int(m)
+
+            def _pad_cand(
+                attr: str, *, fill: Any, dtype: Any, sources_list: list[Any] = sources
+            ) -> np.ndarray:
+                rows: list[np.ndarray] = []
+                for s in sources_list:
+                    n_s = int(s.size)
+                    arr = getattr(s, attr) if s.has_gise_candidates else None
+                    if arr is None:
+                        rows.append(np.full((n_s, m), fill, dtype=dtype))
+                    else:
+                        a = np.asarray(arr, dtype=dtype)
+                        if a.shape[1] == m:
+                            rows.append(a)
+                        else:
+                            pad = np.full((n_s, m), fill, dtype=dtype)
+                            pad[:, : min(m, a.shape[1])] = a[:, : min(m, a.shape[1])]
+                            rows.append(pad)
+                return np.ascontiguousarray(np.concatenate(rows, axis=0))
+
+            self.candidate_action_types = _pad_cand(
+                "candidate_action_types", fill=0, dtype=np.int64
+            )
+            self.candidate_entity_slots = _pad_cand(
+                "candidate_entity_slots", fill=0, dtype=np.int64
+            )
+            self.candidate_card_masks = _pad_cand(
+                "candidate_card_masks", fill=0, dtype=np.int64
+            )
+            self.candidate_target_masks = _pad_cand(
+                "candidate_target_masks", fill=0, dtype=np.int64
+            )
+            self.candidate_mean_pwin = _pad_cand(
+                "candidate_mean_pwin", fill=0.0, dtype=np.float32
+            )
+            self.candidate_se_pwin = _pad_cand(
+                "candidate_se_pwin", fill=0.0, dtype=np.float32
+            )
+            self.candidate_prior_logp = _pad_cand(
+                "candidate_prior_logp", fill=0.0, dtype=np.float32
+            )
+            self.candidate_valid_mask = _pad_cand(
+                "candidate_valid_mask", fill=False, dtype=np.bool_
+            )
+            self.candidate_play_slot = _pad_cand(
+                "candidate_play_slot", fill=-1, dtype=np.int64
+            )
+            self.candidate_disc_slot = _pad_cand(
+                "candidate_disc_slot", fill=-1, dtype=np.int64
+            )
+
+            def _concat_1d(attr: str, fill: Any, dtype: Any) -> np.ndarray:
+                vals: list[np.ndarray] = []
+                for s in sources:
+                    arr = getattr(s, attr) if s.has_gise_candidates else None
+                    if arr is None:
+                        vals.append(np.full((int(s.size),), fill, dtype=dtype))
+                    else:
+                        vals.append(np.asarray(arr, dtype=dtype).reshape(-1))
+                return np.ascontiguousarray(np.concatenate(vals, axis=0))
+
+            self.is_accepted = _concat_1d("is_accepted", False, np.bool_)
+            self.best_z_score = _concat_1d("best_z_score", 0.0, np.float32)
+            counts: list[np.ndarray] = []
+            for s in sources:
+                if s.has_gise_candidates and s.candidate_count is not None:
+                    counts.append(np.asarray(s.candidate_count, dtype=np.int64))
+                else:
+                    counts.append(np.zeros((int(s.size),), dtype=np.int64))
+            self.candidate_count = np.ascontiguousarray(np.concatenate(counts, axis=0))
+        else:
+            self.candidate_action_types = None
+            self.candidate_entity_slots = None
+            self.candidate_card_masks = None
+            self.candidate_target_masks = None
+            self.candidate_mean_pwin = None
+            self.candidate_se_pwin = None
+            self.candidate_prior_logp = None
+            self.candidate_valid_mask = None
+            self.candidate_count = None
+            self.candidate_play_slot = None
+            self.candidate_disc_slot = None
+            self.is_accepted = None
+            self.best_z_score = None
+
+    def _finish_sampling_weights(self, *, weights_list: list[float] | None) -> None:
+        if (
+            len(self.source_paths) == 1
+            and not self.balanced_sampling
+            and weights_list is None
+        ):
+            self._sampling_weights = None
+            self.sample_weights = None
+            return
+        sw = np.asarray(self._source_weights, dtype=np.float64).reshape(-1)
+        if sw.size != len(self.source_sizes) or not bool(np.isfinite(sw).all()):
+            raise ValueError("invalid source weights")
+        total_w = float(sw.sum())
+        if total_w <= 0.0:
+            raise ValueError("source weights must have a positive sum")
+        sw = sw / total_w
+        parts: list[np.ndarray] = []
+        for size, w in zip(self.source_sizes, sw, strict=True):
+            if int(size) <= 0:
+                continue
+            parts.append(
+                np.full((int(size),), float(w) / float(size), dtype=np.float64)
+            )
+        row_w = np.concatenate(parts) if parts else np.zeros((self.size,), dtype=np.float64)
+        if self.balanced_sampling:
+            counts: dict[str, int] = {}
+            keys: list[str] = []
+            for i in range(self.size):
+                ph = self.phases[i] if i < len(self.phases) else ""
+                cat = self.categories[i] if i < len(self.categories) else ""
+                key = f"{ph}\x1f{cat}"
+                keys.append(key)
+                counts[key] = counts.get(key, 0) + 1
+            inv = np.asarray(
+                [1.0 / float(max(1, counts[k])) for k in keys], dtype=np.float64
+            )
+            row_w = row_w * inv
+        denom = float(row_w.sum())
+        if not math.isfinite(denom) or denom <= 0.0:
+            raise ValueError("sampling weights must have a positive finite sum")
+        row_w = row_w / denom
+        self._sampling_weights = row_w
+        self.sample_weights = row_w
+
     def _slice_groups(
         self, idx: np.ndarray, device: torch.device, model: Any
     ) -> list[torch.Tensor]:
@@ -305,6 +616,12 @@ class ExitDistillationDataset:
         bsz = min(max(1, int(batch_size)), self.size)
         if bsz == self.size:
             idx = np.arange(self.size, dtype=np.int64)
+        elif self._sampling_weights is not None:
+            probs = np.asarray(self._sampling_weights, dtype=np.float64)
+            probs = probs / probs.sum()
+            idx = rng.choice(
+                self.size, size=bsz, replace=False, p=probs
+            ).astype(np.int64)
         else:
             idx = rng.choice(self.size, size=bsz, replace=False).astype(np.int64)
         batch: dict[str, torch.Tensor] = {

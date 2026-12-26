@@ -71,6 +71,7 @@ from balatro_fsd.training.token_model import (
     model_kwargs_from_config,
     model_uses_privileged_inputs,
 )
+from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
 from balatro_fsd.training.exit_distill import (
     ExitDistillationDataset,
     compute_exit_beta,
@@ -3791,9 +3792,32 @@ def run_ppo(
         else None
     )
     if exit_dataset_path and exit_coef_0 > 0.0:
-        exit_dataset = ExitDistillationDataset(exit_dataset_path)
+        exit_seed_max_raw = getattr(
+            args, "exit_seed_max_index", EXIT_TRAIN_MAX_INDEX
+        )
+        exit_seed_max_index = (
+            EXIT_TRAIN_MAX_INDEX
+            if exit_seed_max_raw is None
+            else int(exit_seed_max_raw)
+        )
+        exit_dataset = ExitDistillationDataset(
+            exit_dataset_path,
+            weights=getattr(args, "exit_dataset_weights", None),
+            recent_k=getattr(args, "exit_dataset_recent_k", None),
+            balanced_sampling=bool(
+                getattr(args, "exit_balanced_sampling", False)
+            ),
+            exit_seed_max_index=exit_seed_max_index,
+        )
+        source_label = (
+            ",".join(p.name for p in exit_dataset.npz_paths)
+            if len(exit_dataset.npz_paths) > 1
+            else exit_dataset.npz_path.name
+        )
         print(
-            f"[exit-distill] loaded n={exit_dataset.size} path={exit_dataset.npz_path.name} "
+            f"[exit-distill] loaded n={exit_dataset.size} path={source_label} "
+            f"sources={len(exit_dataset.npz_paths)} "
+            f"balanced={bool(exit_dataset.balanced_sampling)} "
             f"beta={exit_coef_0:g}->{exit_coef_final:g} warmup={exit_warmup_cycles} "
             f"anneal={exit_anneal_cycles} batch={int(getattr(args, 'exit_batch_size', 256) or 256)} "
             f"resume_cycle={exit_cycle_idx}",

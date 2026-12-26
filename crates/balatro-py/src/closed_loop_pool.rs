@@ -33,6 +33,8 @@ pub(super) struct NativePoolStepReport {
     #[pyo3(get)]
     pub(super) stale_actions: usize,
     #[pyo3(get)]
+    pub(super) guard_overrides: usize,
+    #[pyo3(get)]
     pub(super) initialized: usize,
     #[pyo3(get)]
     pub(super) active_slots: usize,
@@ -47,6 +49,7 @@ impl From<StepReport> for NativePoolStepReport {
                 .map(|c| (c.task_id, c.candidate_idx, c.rollout_k, c.status, c.score))
                 .collect(),
             stale_actions: report.stale_actions,
+            guard_overrides: report.guard_overrides,
             initialized: report.initialized,
             active_slots: report.active_slots,
         }
@@ -283,7 +286,7 @@ impl NativeClosedLoopPool {
         capacity: usize,
         obs_version: String,
         rayon_threads: usize,
-        seed_max_index: u16,
+        seed_max_index: u32,
     ) -> PyResult<Self> {
         let version = TokenVersion::parse(&obs_version)
             .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
