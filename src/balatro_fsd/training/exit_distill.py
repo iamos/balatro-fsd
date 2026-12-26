@@ -157,7 +157,6 @@ class ExitDistillationDataset:
 
         self.best_action_type = np.ascontiguousarray(data["best_action_type"], dtype=np.int64)
         self.best_entity_slot = np.ascontiguousarray(data["best_entity_slot"], dtype=np.int64)
-        self.best_card_mask = np.ascontiguousarray(data["best_card_mask"], dtype=np.int64)
         self.best_target_mask = np.ascontiguousarray(data["best_target_mask"], dtype=np.int64)
         self.best_card_mask = (
             np.ascontiguousarray(data["best_card_mask"], dtype=np.int64)
@@ -613,7 +612,15 @@ def compute_gise_soft_target(
     legal = legal & at_mask[row_idx, safe_at]
     with torch.no_grad():
         prior = batch["candidate_prior_logp"].to(device=device, dtype=torch.float32)
-        prior = torch.where(torch.isfinite(prior), prior, torch.zeros_like(prior))
+        finite_legal = torch.isfinite(prior) & legal
+        has_finite = finite_legal.any(dim=-1, keepdim=True)
+        row_min_prior = torch.where(
+            finite_legal, prior, torch.full_like(prior, float("inf"))
+        ).amin(dim=-1, keepdim=True)
+        fallback_prior = torch.where(
+            has_finite, row_min_prior, torch.zeros_like(row_min_prior)
+        )
+        prior = torch.where(torch.isfinite(prior), prior, fallback_prior)
         prior_masked = prior.masked_fill(~legal, -1.0e9)
         log_prior = F.log_softmax(prior_masked, dim=-1)
         pi_prior = torch.exp(log_prior) * legal.float()
@@ -867,6 +874,8 @@ def compute_exit_ce_loss_and_acc(
     total_lp = type_lp + ent_lp + card_lp + sub_lp
     # Guard against any illegal masked rows while keeping gradients intact on valid rows.
     valid_row = safe_at_mask[row_idx, safe_at] & torch.isfinite(total_lp)
+    if "is_accepted" in batch:
+        valid_row = valid_row & batch["is_accepted"].to(device=device, dtype=torch.bool)
     safe_lp = torch.where(valid_row, total_lp, torch.zeros_like(total_lp))
     exit_ce = -safe_lp.sum() / valid_row.float().sum().clamp(min=1.0)
     exit_acc = (correct & valid_row).float().sum() / valid_row.float().sum().clamp(min=1.0)

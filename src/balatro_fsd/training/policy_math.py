@@ -1328,13 +1328,23 @@ def compute_aux_survival_targets_2d(
 def compute_undiscounted_win_targets_2d(
     dones_2d: np.ndarray,
     rewards_2d: np.ndarray,
+    truncated_2d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute undiscounted (`gamma=1.0`) binary episode win labels `[n_envs, steps]`.
 
     Truncated rollout tails whose episode outcome is unknown receive ``valid = 0.0``.
+    If ``truncated_2d`` is provided (e.g. max_steps TimeLimit), truncated steps clear
+    ``ep_ended`` so they are masked out (``valid = 0.0``) instead of labeled as losses.
     """
     dones = np.asarray(dones_2d, dtype=bool)
     rewards = np.asarray(rewards_2d, dtype=np.float32)
+    truncated = (
+        np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
+    )
+    if truncated is not None and truncated.shape != dones.shape:
+        raise ValueError(
+            f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}"
+        )
     n_envs, steps = dones.shape
     targets = np.zeros((n_envs, steps), dtype=np.float32)
     valid = np.zeros((n_envs, steps), dtype=np.float32)
@@ -1343,8 +1353,19 @@ def compute_undiscounted_win_targets_2d(
     for t in range(steps - 1, -1, -1):
         d_t = dones[:, t]
         if np.any(d_t):
-            ep_ended[d_t] = True
-            ep_won[d_t] = rewards[d_t, t] > 0.5
+            if truncated is not None:
+                tr_t = truncated[:, t]
+                real_done = d_t & ~tr_t
+                trunc_done = d_t & tr_t
+                if np.any(trunc_done):
+                    ep_ended[trunc_done] = False
+                    ep_won[trunc_done] = False
+                if np.any(real_done):
+                    ep_ended[real_done] = True
+                    ep_won[real_done] = rewards[real_done, t] > 0.5
+            else:
+                ep_ended[d_t] = True
+                ep_won[d_t] = rewards[d_t, t] > 0.5
         targets[:, t] = ep_won.astype(np.float32)
         valid[:, t] = ep_ended.astype(np.float32)
     return targets, valid

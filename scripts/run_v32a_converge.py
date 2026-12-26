@@ -795,7 +795,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
             "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F cSell clsE90 polE90 valE90 clsR  bsCos "
-            "| dorm%  evB   evS   valECE valECW | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
+            "| dorm%  evB   evS   valECE valECEp | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
         ),
         "-" * 258,
     ]
@@ -988,6 +988,14 @@ def build_v32a_segment_spec(
             ["--init-from-ema"]
             if (
                 bool(getattr(args, "start_checkpoint_use_ema", False))
+                and seg_num == int(args.start_segment)
+            )
+            else []
+        )
+        + (
+            ["--reset-exit-schedule"]
+            if (
+                bool(getattr(args, "reset_exit_schedule_on_start", False))
                 and seg_num == int(args.start_segment)
             )
             else []
@@ -1294,6 +1302,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ema-decay", type=float, default=0.0)
     p.add_argument("--use-ema-eval", action="store_true", default=False)
     p.add_argument("--start-checkpoint-use-ema", action="store_true", default=False)
+    p.add_argument("--reset-exit-schedule-on-start", action="store_true", default=False)
     p.add_argument("--extra-train-flag", action="append", default=[])
     p.add_argument("--dry-run", action="store_true")
     return p

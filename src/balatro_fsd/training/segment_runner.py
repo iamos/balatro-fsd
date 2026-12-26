@@ -621,7 +621,12 @@ def build_train_cmd(
         cmd.extend(["--play-score-prior-init", repr(float(spec.play_score_prior_init))])
     if spec.checkpoint_in is not None:
         cmd.extend(["--checkpoint", rel_path(spec.checkpoint_in, root_p)])
-    cmd.extend(str(x) for x in spec.extra_train_flags)
+    extra_flags = [str(x) for x in spec.extra_train_flags]
+    if (
+        str(spec.reward_mode) == "pure_win" or "--use-p-win-head" in extra_flags
+    ) and "--stop-on-win" not in extra_flags:
+        cmd.append("--stop-on-win")
+    cmd.extend(extra_flags)
     return cmd
 
 

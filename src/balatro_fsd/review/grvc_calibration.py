@@ -193,10 +193,7 @@ def collect_greedy_calibration(
         for row, seed_id in enumerate(active):
             st = _state(seed_id)
             di = int(st["decision_index"])
-            if di % sample_every == 0 and (
-                max_samples_per_seed == 0 or st["seen"] < max_samples_per_seed
-                or max_samples_per_seed > 0
-            ):
+            if di % sample_every == 0:
                 sample = {
                     "global": buffers["global"][row].copy(),
                     "group": buffers["group"][row].copy(),
@@ -214,7 +211,7 @@ def collect_greedy_calibration(
                     idx = int(st["rng"].integers(0, j + 1))
                     if idx < max_samples_per_seed:
                         st["samples"][idx] = sample
-            st["seen"] = int(st["seen"]) + 1
+                st["seen"] = int(st["seen"]) + 1
             st["decision_index"] = di + 1
         arena.step_batch_pointer(
             step_at, step_slot, step_cm, step_tm, batch_latency_ms=0.0
@@ -600,6 +597,14 @@ def calibrate_pwin_head(
         return_features=False,
     )
     after = calibration_metrics(val_probs_after, val_labels)
+    with torch.no_grad():
+        train_probs_after = torch.sigmoid(
+            head(x_train).squeeze(-1).float()
+        ).detach().cpu().numpy()
+    train_after = calibration_metrics(train_probs_after, train_labels)
+    train_ece = float(train_after["valECE"])
+    val_ece = float(after["valECE"])
+    abs_train_val_ece_gap = round(abs(train_ece - val_ece), 6)
     if val_logits_before is not None and val_logits_after is not None:
         max_logit_diff = float(
             np.max(np.abs(val_logits_after.astype(np.float64) - val_logits_before.astype(np.float64)))
@@ -644,6 +649,8 @@ def calibrate_pwin_head(
             "seed_min_max": [int(min(int(s[len(EXIT_TRAIN_PREFIX):]) for s in train_seeds)),
                              int(max(int(s[len(EXIT_TRAIN_PREFIX):]) for s in train_seeds))],
             "final_train_bce": round(float(train_losses[-1]) if train_losses else 0.0, 6),
+            "train_ece": round(train_ece, 6),
+            "after": train_after,
         },
         "val": {
             "n_samples": int(val_labels.size),
@@ -652,10 +659,12 @@ def calibrate_pwin_head(
                              int(max(int(s[len(EXIT_TRAIN_PREFIX):]) for s in val_seeds))],
             "before": before,
             "after": after,
+            "val_ece": round(val_ece, 6),
             "delta_valECE": round(after["valECE"] - before["valECE"], 6),
             "delta_valECW": round(after["valECW"] - before["valECW"], 6),
             "delta_brier": round(after["brier"] - before["brier"], 6),
         },
+        "abs_train_val_ece_gap": abs_train_val_ece_gap,
         "best_epoch": int(best_epoch),
         "best_val_bce": round(float(best_val_loss), 6),
         "policy_logits_max_abs_diff": float(max_logit_diff),

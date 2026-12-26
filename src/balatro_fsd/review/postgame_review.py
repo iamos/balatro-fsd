@@ -2004,8 +2004,18 @@ def _build_review_candidates_for_row(
             target_mask=0,
         )
         if not any(c.action.as_tuple() == top_play_action.as_tuple() for c in candidates):
+            play_masks_arr = np.asarray(public_obs.play_masks, dtype=np.int64).reshape(-1)
+            play_lp_arr = _masked_log_softmax_1d(
+                decoded["play_logits"][row][:play_cnt_now],
+                play_masks_arr[:play_cnt_now] != 0,
+            )
+            top_play_logp: float | None = float(lp_type[POINTER_PLAY]) + float(
+                play_lp_arr[top_play_slot]
+            )
+            if not math.isfinite(top_play_logp):
+                top_play_logp = None
             top_spec = CandidateSpec(
-                action=top_play_action, policy_logp=None, is_original=False
+                action=top_play_action, policy_logp=top_play_logp, is_original=False
             )
             if len(candidates) < int(cfg.candidates_m):
                 candidates.append(top_spec)
@@ -3686,8 +3696,18 @@ def _replay_lost_seed(
                     target_mask=0,
                 )
                 if not any(c.action.as_tuple() == top_play_action.as_tuple() for c in candidates):
+                    play_masks_arr = np.asarray(public_obs.play_masks, dtype=np.int64).reshape(-1)
+                    play_lp_arr = _masked_log_softmax_1d(
+                        decoded["play_logits"][0][:play_cnt_now],
+                        play_masks_arr[:play_cnt_now] != 0,
+                    )
+                    top_play_logp: float | None = float(lp_type[POINTER_PLAY]) + float(
+                        play_lp_arr[top_play_slot]
+                    )
+                    if not math.isfinite(top_play_logp):
+                        top_play_logp = None
                     top_spec = CandidateSpec(
-                        action=top_play_action, policy_logp=None, is_original=False
+                        action=top_play_action, policy_logp=top_play_logp, is_original=False
                     )
                     if len(candidates) < int(cfg.candidates_m):
                         candidates.append(top_spec)
@@ -3938,8 +3958,14 @@ def build_autopsy_report(
         },
         "exit_distillation_contract": {
             "schema": SCHEMA_EXIT_RECORD,
-            "accepted_only": True,
+            "accepted_only": not bool(config.save_all_candidates),
             "records": len(accepted_reviews),
+            "total_records": (
+                len(reviews)
+                if bool(config.save_all_candidates)
+                else len(accepted_reviews)
+            ),
+            "accepted_records": len(accepted_reviews),
             "public_obs_included": True,
             "legal_masks_included": True,
         },

@@ -786,7 +786,8 @@ def ppo_update(
     )
     if exit_active and exit_rng is None:
         exit_rng = np.random.default_rng(38001)
-    exit_batch_size = int(getattr(args, "exit_batch_size", 256) or 256)
+    _exit_bs_raw = getattr(args, "exit_batch_size", None)
+    exit_batch_size = int(256 if _exit_bs_raw is None else _exit_bs_raw)
     entropy_losses: list[float] = []
     macro_entropies: list[float] = []
     shop_ent_weighted_sum = 0.0
@@ -1493,7 +1494,7 @@ def ppo_update(
                 )
                 mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
                 exit_acc_val = float(exit_acc_t.detach().item())
-                eff_exit_beta = float(exit_beta) * (0.5 if exit_acc_val > 0.95 else 1.0)
+                eff_exit_beta = float(exit_beta)
                 (eff_exit_beta * exit_ce_t).backward()
                 exit_ce_losses.append(float(exit_ce_t.detach().item()))
                 exit_accs.append(exit_acc_val)
@@ -3176,6 +3177,21 @@ def run_ppo(
     )
     want_aux_surv = bool(getattr(args, "use_aux_survival_head", False))
     want_p_win_head = bool(getattr(args, "use_p_win_head", False))
+    if (
+        want_p_win_head
+        and float(getattr(args, "p_win_coef", 0.0) or 0.0) > 0.0
+        and not bool(getattr(args, "stop_on_win", False))
+        and not bool(getattr(args, "allow_endless_pwin_label", False))
+    ):
+        raise ValueError(
+            "--use-p-win-head with --p-win-coef > 0 requires --stop-on-win "
+            "(to prevent Endless deaths from mislabeling Ante-8 wins as 0); "
+            "pass --allow-endless-pwin-label to override explicitly."
+        )
+    if bool(getattr(args, "init_from_ema", False)) and bool(
+        getattr(args, "resume_partial", False)
+    ):
+        raise ValueError("--init-from-ema and --resume-partial cannot be used together.")
     want_p_win_grad_scale = float(
         getattr(args, "p_win_trunk_grad_scale", 1.0)
         if getattr(args, "p_win_trunk_grad_scale", None) is not None
@@ -3773,30 +3789,55 @@ def run_ppo(
         if not ema_warmup_keys and isinstance(prev_warm_keys, list) and ema_warmup_step < 5000:
             ema_warmup_keys = {str(k) for k in prev_warm_keys if str(k) in ema_state_dict}
     exit_dataset_path = getattr(args, "exit_dataset", None)
-    exit_coef_0 = float(getattr(args, "exit_coef", 0.0) or 0.0)
-    exit_coef_final = float(getattr(args, "exit_coef_final", 0.04) or 0.04)
-    exit_warmup_cycles = int(getattr(args, "exit_warmup_cycles", 10) or 10)
-    exit_anneal_cycles = int(getattr(args, "exit_anneal_cycles", 1200) or 1200)
+    _exit_c0_raw = getattr(args, "exit_coef", None)
+    _exit_cf_raw = getattr(args, "exit_coef_final", None)
+    _exit_wu_raw = getattr(args, "exit_warmup_cycles", None)
+    _exit_an_raw = getattr(args, "exit_anneal_cycles", None)
+    _exit_bs_raw = getattr(args, "exit_batch_size", None)
+    exit_coef_0 = float(0.0 if _exit_c0_raw is None else _exit_c0_raw)
+    exit_coef_final = float(0.04 if _exit_cf_raw is None else _exit_cf_raw)
+    exit_warmup_cycles = int(10 if _exit_wu_raw is None else _exit_wu_raw)
+    exit_anneal_cycles = int(1200 if _exit_an_raw is None else _exit_an_raw)
+    exit_batch_cfg = int(256 if _exit_bs_raw is None else _exit_bs_raw)
     exit_dataset: ExitDistillationDataset | None = None
-    exit_rng = np.random.default_rng(int(getattr(args, "seed", 0) or 0) + 38001)
-    exit_cycle_idx = int(online_state.get("exit_cycle_idx", 0) or 0)
-    prev_exit_acc: float | None = (
-        float(online_state["prev_exit_acc"])
-        if online_state.get("prev_exit_acc") is not None
-        else None
+    if bool(getattr(args, "reset_exit_schedule", False)):
+        exit_cycle_idx = 0
+        prev_exit_acc = 0.0
+        prev_sub_ent = None
+        print(
+            "[exit-distill] reset_exit_schedule=True (exit_cycle_idx=0, prev_exit_acc=0.0, prev_sub_ent=None)",
+            flush=True,
+        )
+    else:
+        exit_cycle_idx = int(
+            0
+            if online_state.get("exit_cycle_idx") is None
+            else online_state["exit_cycle_idx"]
+        )
+        prev_exit_acc = (
+            float(online_state["prev_exit_acc"])
+            if online_state.get("prev_exit_acc") is not None
+            else None
+        )
+        prev_sub_ent = (
+            float(online_state["prev_sub_ent"])
+            if online_state.get("prev_sub_ent") is not None
+            else None
+        )
+    _exit_rng_seed = (
+        int(getattr(args, "seed", 0) or 0)
+        + 38001
+        + int(online_state.get("ppo_cycle", 0) or 0) * 997
+        + int(exit_cycle_idx) * 31
     )
-    prev_sub_ent: float | None = (
-        float(online_state["prev_sub_ent"])
-        if online_state.get("prev_sub_ent") is not None
-        else None
-    )
+    exit_rng = np.random.default_rng(_exit_rng_seed)
     if exit_dataset_path and exit_coef_0 > 0.0:
         exit_dataset = ExitDistillationDataset(exit_dataset_path)
         print(
             f"[exit-distill] loaded n={exit_dataset.size} path={exit_dataset.npz_path.name} "
             f"beta={exit_coef_0:g}->{exit_coef_final:g} warmup={exit_warmup_cycles} "
-            f"anneal={exit_anneal_cycles} batch={int(getattr(args, 'exit_batch_size', 256) or 256)} "
-            f"resume_cycle={exit_cycle_idx}",
+            f"anneal={exit_anneal_cycles} batch={exit_batch_cfg} "
+            f"resume_cycle={exit_cycle_idx} rng_seed={_exit_rng_seed}",
             flush=True,
         )
     gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
@@ -4296,6 +4337,21 @@ def run_ppo(
                 torch.cuda.reset_peak_memory_stats(device)
             cycle_global = ppo_cycle + local_cycle
             total_cycles = max(1, int(args.ppo_total_cycles))
+            if (
+                local_cycle == 0
+                and cycle_global >= total_cycles
+                and (
+                    float(getattr(args, "lr_min_frac", 1.0)) < 1.0
+                    or float(getattr(args, "kl_beta0", 0.0)) > 0.0
+                )
+            ):
+                print(
+                    f"[warn] global_cycle={cycle_global} >= ppo_total_cycles={total_cycles}; "
+                    f"LR/KL schedule is clamped at final value "
+                    f"(lr_min_frac={float(getattr(args, 'lr_min_frac', 1.0)):g}, "
+                    f"kl_beta0={float(getattr(args, 'kl_beta0', 0.0)):g}).",
+                    flush=True,
+                )
             progress = float(cycle_global) / float(total_cycles)
             prev_approx = (
                 float(ppo_last_metrics["approx_kl"])

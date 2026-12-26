@@ -260,6 +260,12 @@ def main(argv: list[str] | None = None) -> int:
         "dataset": {
             "jsonl": _display_path(dataset_jsonl),
             "records": report["exit_distillation_contract"]["records"],
+            "total_records": report["exit_distillation_contract"].get(
+                "total_records", report["exit_distillation_contract"]["records"]
+            ),
+            "accepted_records": report["exit_distillation_contract"].get(
+                "accepted_records", report["exit_distillation_contract"]["records"]
+            ),
         },
         "report": _display_path(args.out_report),
         "seed_namespace": f"EXIT_TRAIN_0..{EXIT_TRAIN_MAX_INDEX}",

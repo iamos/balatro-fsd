@@ -169,6 +169,14 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--allow-endless-pwin-label",
+        action="store_true",
+        help=(
+            "Opt-in override allowing --use-p-win-head without --stop-on-win "
+            "(by default fail-fast to prevent Endless deaths mislabeling Ante-8 wins as 0)."
+        ),
+    )
+    parser.add_argument(
         "--optimize-order",
         action="store_true",
         help=(
@@ -320,6 +328,14 @@ def main() -> None:
         type=int,
         default=256,
         help="ExIt batch size sampled per PPO minibatch (default 256).",
+    )
+    parser.add_argument(
+        "--reset-exit-schedule",
+        action="store_true",
+        help=(
+            "Reset only ExIt schedule state (exit_cycle_idx=0, prev_exit_acc=0.0, "
+            "prev_sub_ent=None) on start without clearing other online_state keys."
+        ),
     )
     parser.add_argument(
         "--exit-loss-mode",
@@ -1017,6 +1033,21 @@ def main() -> None:
     parser.add_argument("--ppo-total-cycles", type=int, default=6)
 
     args = parser.parse_args()
+    if (
+        bool(getattr(args, "use_p_win_head", False))
+        and float(getattr(args, "p_win_coef", 0.0) or 0.0) > 0.0
+        and not bool(getattr(args, "stop_on_win", False))
+        and not bool(getattr(args, "allow_endless_pwin_label", False))
+    ):
+        raise ValueError(
+            "--use-p-win-head with --p-win-coef > 0 requires --stop-on-win "
+            "(to prevent Endless deaths from mislabeling Ante-8 wins as 0); "
+            "pass --allow-endless-pwin-label to override explicitly."
+        )
+    if bool(getattr(args, "init_from_ema", False)) and bool(
+        getattr(args, "resume_partial", False)
+    ):
+        raise ValueError("--init-from-ema and --resume-partial cannot be used together.")
     auto_hw_record = finalize_hardware_args(args)
     if auto_hw_record.get("enabled"):
         detected = auto_hw_record.get("detected") or {}
