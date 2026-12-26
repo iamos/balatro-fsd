@@ -65,11 +65,15 @@ from balatro_fsd.training.token_model import (
     BalatroEntityTokenTransformer,
     PHYSICS_SKIP_PARAM_PREFIXES,
     compute_mlp_l2_ratios,
+    compute_readout_skip_l2_ratios,
     compute_skip_l2_ratios,
     model_kwargs_from_config,
     model_uses_privileged_inputs,
 )
-from balatro_fsd.training.policy_math import compute_aux_survival_targets_2d
+from balatro_fsd.training.policy_math import (
+    compute_aux_survival_targets_2d,
+    compute_undiscounted_win_targets_2d,
+)
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
     RolloutRingStorage,
@@ -177,6 +181,7 @@ CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
     "value_skip_mlp_shop.",
     "value_priv_skip_mlp_combat.",
     "value_priv_skip_mlp_shop.",
+    "p_win_calib_head.",
     "critic_mlp.",
 )
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
@@ -288,6 +293,27 @@ def lr_warmup_factor(
     c = max(0, int(local_cycle))
     lo = float(min_frac)
     return lo + (1.0 - lo) * (float(c) / float(wc - 1))
+
+
+def apply_subset_ent_floor_boost(
+    current_coef: float,
+    subset_entropy: float | None,
+    *,
+    floor: float,
+    base_coef: float,
+    max_coef: float,
+    boost: float = 2.0,
+) -> float:
+    """Smooth bounded boost when batch subset entropy dips below `floor`."""
+    cur = float(current_coef)
+    if subset_entropy is None or float(floor) <= 0.0 or float(boost) <= 1.0:
+        return min(float(max_coef), max(0.0, cur))
+    ent_val = float(subset_entropy)
+    if not math.isfinite(ent_val) or ent_val >= float(floor):
+        return min(float(max_coef), max(0.0, cur))
+    mult = 1.0 + 0.5 * (float(boost) - 1.0)
+    boosted = max(cur, max(0.0, float(base_coef))) * mult
+    return min(float(max_coef), max(0.0, boosted))
 
 
 def update_ema_state_dict(
@@ -653,6 +679,7 @@ def ppo_update(
     value_losses: list[float] = []
     val_calib_losses: list[float] = []
     aux_surv_losses: list[float] = []
+    p_win_losses: list[float] = []
     entropy_losses: list[float] = []
     macro_entropies: list[float] = []
     shop_ent_weighted_sum = 0.0
@@ -703,6 +730,31 @@ def ppo_update(
             ).to(device=device, dtype=torch.float32)
         else:
             aux_surv_active = False
+
+    p_win_coef = float(getattr(args, "p_win_coef", 0.0) or 0.0)
+    p_win_active = bool(
+        (not critic_only)
+        and p_win_coef > 0.0
+        and getattr(model, "p_win_calib_head", None) is not None
+    )
+    p_win_targets_t: torch.Tensor | None = None
+    p_win_valid_t: torch.Tensor | None = None
+    if p_win_active:
+        n_envs_pw = int(getattr(args, "n_envs", 0) or 0)
+        if n_envs_pw > 0 and n % n_envs_pw == 0:
+            steps_pw = n // n_envs_pw
+            pw_t_np, pw_v_np = compute_undiscounted_win_targets_2d(
+                buffer.dones[:n].reshape(n_envs_pw, steps_pw),
+                buffer.rewards[:n].reshape(n_envs_pw, steps_pw),
+            )
+            p_win_targets_t = torch.from_numpy(
+                pw_t_np.reshape(n)
+            ).to(device=device, dtype=torch.float32)
+            p_win_valid_t = torch.from_numpy(
+                pw_v_np.reshape(n)
+            ).to(device=device, dtype=torch.float32)
+        else:
+            p_win_active = False
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -1178,6 +1230,22 @@ def ppo_update(
                     v_mask = aux_surv_valid_t[sub_idx]
                     aux_surv_loss = (bce_raw * v_mask).sum() / v_mask.sum().clamp(min=1.0)
                     loss_raw = loss_raw + aux_surv_coef * aux_surv_loss
+                p_win_loss = logits.new_zeros(())
+                if (
+                    p_win_active
+                    and p_win_targets_t is not None
+                    and p_win_valid_t is not None
+                    and "p_win_calib_logit" in out
+                ):
+                    pw_logits_f = out["p_win_calib_logit"].float().reshape(-1)
+                    pw_bce = F.binary_cross_entropy_with_logits(
+                        pw_logits_f,
+                        p_win_targets_t[sub_idx],
+                        reduction="none",
+                    )
+                    pw_mask = p_win_valid_t[sub_idx]
+                    p_win_loss = (pw_bce * pw_mask).sum() / pw_mask.sum().clamp(min=1.0)
+                    loss_raw = loss_raw + p_win_coef * p_win_loss
                 # Track finiteness on device and raise at epoch sync to avoid per-microbatch stalls.
                 mb_finite = mb_finite & torch.isfinite(loss_raw.detach())
 
@@ -1190,6 +1258,7 @@ def ppo_update(
                     "value": value_loss.detach(),
                     "val_calib": val_calib_loss.detach(),
                     "aux_surv": aux_surv_loss.detach(),
+                    "p_win": p_win_loss.detach(),
                     "entropy": entropy_loss.detach(),
                     "kl_t1": kl_t1.detach(),
                     "kl_temp": kl_temp_samples.mean().detach(),
@@ -1276,6 +1345,7 @@ def ppo_update(
                     stat_sums.get("pack_ent_cnt", zero_s).float(),
                     stat_sums.get("val_calib", zero_s).float(),
                     stat_sums.get("aux_surv", zero_s).float(),
+                    stat_sums.get("p_win", zero_s).float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
@@ -1321,6 +1391,7 @@ def ppo_update(
                     pack_ent_weighted_cnt += float(r[15])
                 val_calib_losses.append(float(r[16]))
                 aux_surv_losses.append(float(r[17]))
+                p_win_losses.append(float(r[18]))
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -1366,6 +1437,7 @@ def ppo_update(
         "value_loss": _mean(value_losses),
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
+        "p_win_loss": _mean(p_win_losses),
         "entropy_loss": _mean(entropy_losses),
         "macro_entropy": _mean(macro_entropies),
         "shop_entropy": (
@@ -2610,6 +2682,8 @@ def fresh_token_config(
     use_nonlinear_physics_skip: bool = False,
     use_context_conditioned_physics_skip: bool = False,
     use_aux_survival_head: bool = False,
+    use_p_win_head: bool = False,
+    use_mean_pool_readout_skip: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
@@ -2671,6 +2745,8 @@ def fresh_token_config(
             use_context_conditioned_physics_skip
         ),
         "use_aux_survival_head": bool(use_aux_survival_head),
+        "use_p_win_head": bool(use_p_win_head),
+        "use_mean_pool_readout_skip": bool(use_mean_pool_readout_skip),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
     }
 
@@ -2697,6 +2773,8 @@ def init_fresh_token_model(
     use_nonlinear_physics_skip: bool = False,
     use_context_conditioned_physics_skip: bool = False,
     use_aux_survival_head: bool = False,
+    use_p_win_head: bool = False,
+    use_mean_pool_readout_skip: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
@@ -2722,6 +2800,8 @@ def init_fresh_token_model(
         use_nonlinear_physics_skip=use_nonlinear_physics_skip,
         use_context_conditioned_physics_skip=use_context_conditioned_physics_skip,
         use_aux_survival_head=use_aux_survival_head,
+        use_p_win_head=use_p_win_head,
+        use_mean_pool_readout_skip=use_mean_pool_readout_skip,
         use_dual_privileged_critic=use_dual_privileged_critic,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
@@ -2862,6 +2942,8 @@ def run_ppo(
         getattr(args, "use_context_conditioned_physics_skip", False)
     )
     want_aux_surv = bool(getattr(args, "use_aux_survival_head", False))
+    want_p_win_head = bool(getattr(args, "use_p_win_head", False))
+    want_mean_pool_skip = bool(getattr(args, "use_mean_pool_readout_skip", False))
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
@@ -2893,6 +2975,8 @@ def run_ppo(
             use_nonlinear_physics_skip=want_nonlinear_skip,
             use_context_conditioned_physics_skip=want_ctx_cond_skip,
             use_aux_survival_head=want_aux_surv,
+            use_p_win_head=want_p_win_head,
+            use_mean_pool_readout_skip=want_mean_pool_skip,
             use_dual_privileged_critic=want_dual_priv,
         )
         print(
@@ -2934,6 +3018,8 @@ def run_ppo(
                 True if want_ctx_cond_skip else None
             ),
             use_aux_survival_head=True if want_aux_surv else None,
+            use_p_win_head=True if want_p_win_head else None,
+            use_mean_pool_readout_skip=True if want_mean_pool_skip else None,
             use_dual_privileged_critic=True if want_dual_priv else None,
             use_ema=bool(getattr(args, "init_from_ema", False)),
         )
@@ -2956,6 +3042,10 @@ def run_ppo(
     )
     cfg["use_aux_survival_head"] = bool(
         getattr(model, "use_aux_survival_head", False)
+    )
+    cfg["use_p_win_head"] = bool(getattr(model, "use_p_win_head", False))
+    cfg["use_mean_pool_readout_skip"] = bool(
+        getattr(model, "use_mean_pool_readout_skip", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
@@ -3321,16 +3411,21 @@ def run_ppo(
         if shop_ent_target > 0.0
         else base_shop_ent_mult
     )
-    sub_ent_target_floor = float(getattr(args, "sub_ent_target_floor", 0.0) or 0.0)
+    sub_ent_target_floor = max(
+        float(getattr(args, "sub_ent_target_floor", 0.0) or 0.0),
+        float(getattr(args, "subset_ent_floor", 0.0) or 0.0),
+    )
+    sub_ent_boost = float(getattr(args, "subset_ent_boost", 1.0) or 1.0)
     sub_ent_target_ceil = float(getattr(args, "sub_ent_target_ceil", 0.0) or 0.0)
     sub_ent_lr = float(getattr(args, "sub_ent_lr", 0.15) or 0.15)
     base_sub_ent_coef = float(getattr(args, "subset_ent_coef", 0.002))
     sub_ent_band_active = sub_ent_target_floor > 0.0 or sub_ent_target_ceil > 0.0
     if sub_ent_target_ceil > 0.0:
         sub_ent_coef_min = max(0.0, 0.05 * base_sub_ent_coef)
+        boost_scale = 15.0 * (sub_ent_boost / 2.0) if sub_ent_boost > 1.0 else 3.0
         sub_ent_coef_max = min(
             float(getattr(args, "sub_ent_coef_max", 0.02) or 0.02),
-            max(base_sub_ent_coef, 3.0 * base_sub_ent_coef),
+            max(base_sub_ent_coef, boost_scale * base_sub_ent_coef),
         )
     else:
         sub_ent_coef_min = base_sub_ent_coef
@@ -3718,6 +3813,12 @@ def run_ppo(
                 ),
                 "use_aux_survival_head": bool(
                     getattr(model, "use_aux_survival_head", False)
+                ),
+                "use_p_win_head": bool(
+                    getattr(model, "use_p_win_head", False)
+                ),
+                "use_mean_pool_readout_skip": bool(
+                    getattr(model, "use_mean_pool_readout_skip", False)
                 ),
                 "use_dual_privileged_critic": bool(
                     getattr(model, "use_dual_privileged_critic", False)
@@ -4209,6 +4310,15 @@ def run_ppo(
                     max_coef=sub_ent_coef_max,
                     ent_lr=sub_ent_lr,
                 )
+                if sub_ent_boost > 1.0 and sub_ent_target_floor > 0.0:
+                    effective_subset_ent_coef = apply_subset_ent_floor_boost(
+                        effective_subset_ent_coef,
+                        ppo_stats.get("subset_entropy"),
+                        floor=sub_ent_target_floor,
+                        base_coef=base_sub_ent_coef,
+                        max_coef=sub_ent_coef_max,
+                        boost=sub_ent_boost,
+                    )
             post_eval_interval = max(1, int(getattr(args, "post_eval_interval", 1)))
             run_post_eval = (
                 post_eval_interval == 1
@@ -4392,6 +4502,11 @@ def run_ppo(
                     if float(getattr(args, "aux_survival_coef", 0.0) or 0.0) > 0.0
                     else ""
                 )
+                + (
+                    f"p_win={ppo_stats.get('p_win_loss', 0.0):.4f} "
+                    if float(getattr(args, "p_win_coef", 0.0) or 0.0) > 0.0
+                    else ""
+                )
                 + f"kl_t1={ppo_stats['teacher_kl_t1']:.4f} "
                 f"kl_t15={ppo_stats['teacher_kl_temp']:.4f} epochs={ppo_stats['epochs_run']} "
                 f"macro_ent={ppo_stats.get('macro_entropy', 0.0):.4f}"
@@ -4547,6 +4662,7 @@ def run_ppo(
             mod_gn_now = ppo_stats.get("module_grad_norms") or {}
             skip_l2_now = compute_skip_l2_ratios(model)
             mlp_l2_now = compute_mlp_l2_ratios(model)
+            ro_skip_l2_now = compute_readout_skip_l2_ratios(model)
             def _opt_round(v: Any) -> float | None:
                 if v is None:
                     return None
@@ -4580,6 +4696,12 @@ def run_ppo(
                 + "]"
                 if mlp_l2_now
                 else ""
+            ) + (
+                " ro_skip_l2=["
+                + " ".join(f"{k}={v:.4f}" for k, v in ro_skip_l2_now.items())
+                + "]"
+                if ro_skip_l2_now
+                else ""
             )
             print(
                 "  mod_upd: "
@@ -4612,8 +4734,10 @@ def run_ppo(
                 "pre_ev_shop_pub": pre_ev_shop_pub,
                 "skip_l2_ratios": skip_l2_now or None,
                 "mlp_l2_ratios": mlp_l2_now or None,
+                "ro_skip_l2_ratios": ro_skip_l2_now or None,
                 "val_calib_loss": ppo_stats.get("val_calib_loss", 0.0),
                 "aux_survival_loss": ppo_stats.get("aux_survival_loss", 0.0),
+                "p_win_loss": ppo_stats.get("p_win_loss", 0.0),
                 "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
                 "beta": beta,
                 "progress": progress,

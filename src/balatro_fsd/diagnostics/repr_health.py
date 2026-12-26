@@ -218,11 +218,17 @@ class ReprHealthCollector:
             )
             pol_t = self._tmp_hook.get("policy_head_in")
             val_t = self._tmp_hook.get("value_head_in")
+            pol_fb = out.get("pol_head_in")
+            val_fb = out.get("val_head_in")
             head_in_fb = out.get("head_in")
-            if pol_t is None and head_in_fb is not None and hasattr(head_in_fb, "detach"):
-                pol_t = head_in_fb.detach().float()
-            if val_t is None and head_in_fb is not None and hasattr(head_in_fb, "detach"):
-                val_t = head_in_fb.detach().float()
+            if pol_t is None:
+                cand = pol_fb if pol_fb is not None else head_in_fb
+                if cand is not None and hasattr(cand, "detach"):
+                    pol_t = cand.detach().float()
+            if val_t is None:
+                cand = val_fb if val_fb is not None else head_in_fb
+                if cand is not None and hasattr(cand, "detach"):
+                    val_t = cand.detach().float()
             qro_t = out.get("query_readout")
             qro_f = qro_t.detach().float() if qro_t is not None else None
 

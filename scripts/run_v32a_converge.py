@@ -98,7 +98,7 @@ DEFAULT_WHITE_GUARD_PCT = 82.0
 _PPO_LINE_RE = re.compile(
     r"\[ppo\]\s+cycle=(\d+)\s+beta=([-\deE.+]+)\s+pre_ev=([-\deE.+]+)"
     r".*?val_mean=([-\deE.+]+)\s+approx_kl=([-\deE.+]+)"
-    r".*?vf=([-\deE.+]+)(?:\s+val_calib=[-\deE.+]+)?(?:\s+aux_surv=[-\deE.+]+)?\s+kl_t1=([-\deE.+]+)\s+kl_t15=([-\deE.+]+)"
+    r".*?vf=([-\deE.+]+)(?:\s+val_calib=[-\deE.+]+)?(?:\s+aux_surv=[-\deE.+]+)?(?:\s+p_win=[-\deE.+]+)?\s+kl_t1=([-\deE.+]+)\s+kl_t15=([-\deE.+]+)"
     r".*?macro_ent=([-\deE.+]+)\s+ptr_ent=([-\deE.+]+)"
     r".*?sub_ent=([-\deE.+]+)"
 )
@@ -627,6 +627,7 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "dormant_pct_per_layer": None,
         "dormant_pct_mean": None,
         "val_ece": None,
+        "val_ece_pwin": None,
         "skip_l2_ratios": None,
     }
     if eval_gold_json is None:
@@ -669,6 +670,8 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         out["dormant_pct_mean"] = rh.get("dormant_pct_mean")
         if rh.get("val_ece") is not None:
             out["val_ece"] = rh.get("val_ece")
+        if rh.get("val_ece_pwin") is not None:
+            out["val_ece_pwin"] = rh.get("val_ece_pwin")
     if out["val_ece"] is None and student.get("val_ece") is not None:
         out["val_ece"] = student.get("val_ece")
     if isinstance(student.get("skip_l2_ratios"), dict):
@@ -784,7 +787,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
             "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F clsE90 polE90 valE90 clsR  bsCos "
-            "| dorm%  evB   evS   valECE | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
+            "| dorm%  evB   evS   valECE valECW | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
         ),
         "-" * 252,
     ]
@@ -833,6 +836,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('pre_ev_blind'), '5.3f')} "
             f"{_fmt_num(h.get('pre_ev_shop'), '5.3f')} "
             f"{_fmt_num(h.get('val_ece'), '6.4f')} "
+            f"{_fmt_num(h.get('val_ece_pwin'), '6.4f')} "
             f"| {_fmt_num(h.get('fdr_ep_total'), '5.0f')} "
             f"{_fmt_num(h.get('fdr_win_rate_pct'), '5.1f')} "
             f"| {_fmt_num(h.get('kl_beta'), '6.4f')} "

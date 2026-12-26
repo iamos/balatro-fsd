@@ -434,6 +434,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_nonlinear_physics_skip: bool = False,
         use_context_conditioned_physics_skip: bool = False,
         use_aux_survival_head: bool = False,
+        use_p_win_head: bool = False,
+        use_mean_pool_readout_skip: bool = False,
         use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
@@ -676,6 +678,8 @@ class BalatroEntityTokenTransformer(nn.Module):
                 "use_nonlinear_physics_skip=True"
             )
         self.use_aux_survival_head = bool(use_aux_survival_head)
+        self.use_p_win_head = bool(use_p_win_head)
+        self.use_mean_pool_readout_skip = bool(use_mean_pool_readout_skip)
         self.base_head_in_dim = (
             d_model * 2
             if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
@@ -1009,6 +1013,33 @@ class BalatroEntityTokenTransformer(nn.Module):
             nn.init.zeros_(self.aux_survival_head.bias)
         else:
             self.aux_survival_head = None
+
+        if self.use_mean_pool_readout_skip:
+            self.mean_pool_ln: nn.LayerNorm | None = nn.LayerNorm(d_model)
+            self.mean_pool_pol_skip: nn.Linear | None = nn.Linear(
+                d_model, self.base_head_in_dim, bias=False
+            )
+            self.mean_pool_val_skip: nn.Linear | None = nn.Linear(
+                d_model, self.base_head_in_dim, bias=False
+            )
+            nn.init.zeros_(self.mean_pool_pol_skip.weight)
+            nn.init.zeros_(self.mean_pool_val_skip.weight)
+        else:
+            self.mean_pool_ln = None
+            self.mean_pool_pol_skip = None
+            self.mean_pool_val_skip = None
+
+        if self.use_p_win_head:
+            self.p_win_calib_head: nn.Sequential | None = nn.Sequential(
+                nn.LayerNorm(self.head_in_dim),
+                nn.Linear(self.head_in_dim, 128),
+                nn.GELU(),
+                nn.Linear(128, 1),
+            )
+            nn.init.zeros_(self.p_win_calib_head[-1].weight)
+            nn.init.zeros_(self.p_win_calib_head[-1].bias)
+        else:
+            self.p_win_calib_head = None
 
         self.enable_subset_scorer = bool(enable_subset_scorer)
         if "hand" in self.token_groups:
@@ -2085,6 +2116,23 @@ class BalatroEntityTokenTransformer(nn.Module):
                 global_feats, group_feats, cat_ids, pad_mask
             )
         )
+        if self.use_mean_pool_readout_skip:
+            assert (
+                self.mean_pool_ln is not None
+                and self.mean_pool_pol_skip is not None
+                and self.mean_pool_val_skip is not None
+            )
+            ent_tok = encoded[:, 1:, :]
+            valid_tok = (~full_pad_mask[:, 1:]).to(dtype=ent_tok.dtype).unsqueeze(-1)
+            mean_pool_tok = (ent_tok * valid_tok).sum(dim=1) / valid_tok.sum(
+                dim=1
+            ).clamp(min=1.0)
+            mp_ln = self.mean_pool_ln(mean_pool_tok)
+            pol_base = head_in + self.mean_pool_pol_skip(mp_ln)
+            val_base = head_in + self.mean_pool_val_skip(mp_ln)
+        else:
+            pol_base = head_in
+            val_base = head_in
         if self.use_physics_skip:
             if physics_summary is None:
                 raise ValueError("use_physics_skip=True requires physics_summary")
@@ -2098,10 +2146,16 @@ class BalatroEntityTokenTransformer(nn.Module):
                 nan=0.0,
                 posinf=10.0,
                 neginf=-10.0,
-            ).clamp(-10.0, 10.0)
-            head_in = torch.cat([head_in, ps.to(dtype=head_in.dtype)], dim=-1)
+            ).clamp(-10.0, 10.0).to(dtype=head_in.dtype)
+            pol_head_in = torch.cat([pol_base, ps], dim=-1)
+            val_head_in = torch.cat([val_base, ps], dim=-1)
+            head_in = val_head_in
+        else:
+            pol_head_in = pol_base
+            val_head_in = val_base
+            head_in = val_head_in
         # Actor/policy logits depend solely on public tokens; `privileged` is never read here.
-        policy_logits = self._policy_logits(global_feats, head_in, cls_ctx=cls_out)
+        policy_logits = self._policy_logits(global_feats, pol_head_in, cls_ctx=cls_out)
         ent_logits: torch.Tensor | None = None
         ent_selected_logits: torch.Tensor | None = None
         if self.policy_head_mode == "pointer_v1" and compute_pointer_entity:
@@ -2358,7 +2412,13 @@ class BalatroEntityTokenTransformer(nn.Module):
             "value": value,
             "features": cls_out,
             "head_in": head_in,
+            "pol_head_in": pol_head_in,
+            "val_head_in": val_head_in,
         }
+        if self.p_win_calib_head is not None:
+            pw_logit = self.p_win_calib_head(val_head_in).squeeze(-1)
+            out["p_win_calib_logit"] = pw_logit
+            out["p_win_prob"] = torch.sigmoid(pw_logit.float())
         if value_pub_out is not None:
             out["value_pub"] = value_pub_out
         if value_logits_pub_out is not None:
@@ -2511,6 +2571,10 @@ def model_kwargs_from_config(
         "use_aux_survival_head": bool(
             cfg.get("use_aux_survival_head", False)
         ),
+        "use_p_win_head": bool(cfg.get("use_p_win_head", False)),
+        "use_mean_pool_readout_skip": bool(
+            cfg.get("use_mean_pool_readout_skip", False)
+        ),
         "use_dual_privileged_critic": bool(
             cfg.get("use_dual_privileged_critic", False)
         ),
@@ -2556,7 +2620,28 @@ PHYSICS_SKIP_PARAM_PREFIXES: tuple[str, ...] = (
     "value_skip_mlp_shop.",
     "value_priv_skip_mlp_combat.",
     "value_priv_skip_mlp_shop.",
+    "mean_pool_ln.",
+    "mean_pool_pol_skip.",
+    "mean_pool_val_skip.",
+    "p_win_calib_head.",
 )
+
+
+def compute_readout_skip_l2_ratios(model: object) -> dict[str, float]:
+    """Return L2 norm of zero-init `mean_pool` readout-skip projections."""
+    if not bool(getattr(model, "use_mean_pool_readout_skip", False)):
+        return {}
+    out: dict[str, float] = {}
+    with torch.no_grad():
+        for label, attr in (
+            ("pol", "mean_pool_pol_skip"),
+            ("val", "mean_pool_val_skip"),
+        ):
+            mod = getattr(model, attr, None)
+            if mod is None:
+                continue
+            out[label] = round(float(mod.weight.detach().float().norm().item()), 6)
+    return out
 
 
 def compute_mlp_l2_ratios(model: object) -> dict[str, float]:

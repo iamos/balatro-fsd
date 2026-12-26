@@ -218,6 +218,49 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--use-p-win-head",
+        action="store_true",
+        help=(
+            "Enable v37a decoupled undiscounted (gamma=1.0) p_win_calib_head "
+            "for true calibrated win-probability prediction (val_ece_pwin)."
+        ),
+    )
+    parser.add_argument(
+        "--p-win-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight for fp32 masked BCE undiscounted p_win loss "
+            "(default 0.0 = OFF; v37a uses 0.25)."
+        ),
+    )
+    parser.add_argument(
+        "--use-mean-pool-readout-skip",
+        action="store_true",
+        help=(
+            "Enable v37a zero-init LayerNorm + Linear masked mean_pool readout skip "
+            "into policy and value head inputs (0-ULP warm-start)."
+        ),
+    )
+    parser.add_argument(
+        "--subset-ent-floor",
+        type=float,
+        default=0.0,
+        help=(
+            "Hard floor triggering subset_ent_coef boost when batch sub_ent drops "
+            "below threshold (default 0.0 = OFF; v37a uses 0.85)."
+        ),
+    )
+    parser.add_argument(
+        "--subset-ent-boost",
+        type=float,
+        default=1.0,
+        help=(
+            "Boost multiplier factor for adaptive subset entropy floor defense "
+            "(default 1.0 = OFF; v37a uses 2.0)."
+        ),
+    )
+    parser.add_argument(
         "--val-calib-coef",
         type=float,
         default=0.0,

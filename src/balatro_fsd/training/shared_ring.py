@@ -585,6 +585,12 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             )
         if "use_aux_survival_head" in flags:
             kwargs["use_aux_survival_head"] = bool(flags["use_aux_survival_head"])
+        if "use_p_win_head" in flags:
+            kwargs["use_p_win_head"] = bool(flags["use_p_win_head"])
+        if "use_mean_pool_readout_skip" in flags:
+            kwargs["use_mean_pool_readout_skip"] = bool(
+                flags["use_mean_pool_readout_skip"]
+            )
         if "use_dual_privileged_critic" in flags:
             kwargs["use_dual_privileged_critic"] = bool(
                 flags["use_dual_privileged_critic"]

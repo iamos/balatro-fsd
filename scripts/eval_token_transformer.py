@@ -645,6 +645,11 @@ def _run_student_pointer_native(
 
     oneshot_tracker = MissedOneshotTracker()
     val_cal_tracker = ValueCalibrationTracker(num_bins=10)
+    pwin_cal_tracker = (
+        ValueCalibrationTracker(num_bins=10)
+        if bool(getattr(model, "use_p_win_head", False))
+        else None
+    )
     want_repr_health = bool(getattr(args, "repr_health", True))
     repr_collector = (
         ReprHealthCollector(model, max_blind=512, max_shop=512)
@@ -884,6 +889,11 @@ def _run_student_pointer_native(
                 active_seeds_k,
                 out["value"].detach().float().cpu().numpy(),
             )
+            if pwin_cal_tracker is not None and "p_win_prob" in out:
+                pwin_cal_tracker.record_batch(
+                    active_seeds_k,
+                    out["p_win_prob"].detach().float().cpu().numpy(),
+                )
             if repr_collector is not None and not repr_collector.is_full():
                 repr_collector.record_batch(out, pad_t, phases_k)
         batch_ms = (time.perf_counter() - t_dec) * 1000.0
@@ -907,10 +917,17 @@ def _run_student_pointer_native(
     outcomes_list = summary.get("outcomes") or []
     missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
     val_ece = val_cal_tracker.finalize(outcomes_list)
+    val_ece_pwin = (
+        pwin_cal_tracker.finalize(outcomes_list)
+        if pwin_cal_tracker is not None
+        else None
+    )
     skip_l2_ratios = compute_skip_l2_ratios(model)
     repr_health = repr_collector.finalize() if repr_collector is not None else None
     if repr_health is not None:
         repr_health["val_ece"] = val_ece
+        if val_ece_pwin is not None:
+            repr_health["val_ece_pwin"] = val_ece_pwin
         if skip_l2_ratios:
             repr_health["skip_l2_ratios"] = skip_l2_ratios
     diagnostic_flags = compute_eval_diagnostic_flags(

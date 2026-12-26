@@ -285,6 +285,8 @@ class TokenTransformerPolicy:
         use_nonlinear_physics_skip: bool | None = None,
         use_context_conditioned_physics_skip: bool | None = None,
         use_aux_survival_head: bool | None = None,
+        use_p_win_head: bool | None = None,
+        use_mean_pool_readout_skip: bool | None = None,
         use_dual_privileged_critic: bool | None = None,
         disable_bf16_autocast: bool = True,
     ) -> None:
@@ -298,6 +300,8 @@ class TokenTransformerPolicy:
             "use_nonlinear_physics_skip": use_nonlinear_physics_skip,
             "use_context_conditioned_physics_skip": use_context_conditioned_physics_skip,
             "use_aux_survival_head": use_aux_survival_head,
+            "use_p_win_head": use_p_win_head,
+            "use_mean_pool_readout_skip": use_mean_pool_readout_skip,
             "use_dual_privileged_critic": use_dual_privileged_critic,
         }
         used_ema = False
@@ -341,15 +345,21 @@ class TokenTransformerPolicy:
         self.use_aux_survival_head = bool(
             getattr(model, "use_aux_survival_head", False)
         )
+        self.use_p_win_head = bool(getattr(model, "use_p_win_head", False))
+        self.use_mean_pool_readout_skip = bool(
+            getattr(model, "use_mean_pool_readout_skip", False)
+        )
         self.use_dual_privileged_critic = bool(
             getattr(model, "use_dual_privileged_critic", False)
         )
-        # Guard against config/model flag drift for v34/v35a/v36a/v36b checkpoints.
+        # Guard against config/model flag drift for v34/v35a/v36a/v36b/v37a checkpoints.
         for flag in (
             "use_physics_skip",
             "use_nonlinear_physics_skip",
             "use_context_conditioned_physics_skip",
             "use_aux_survival_head",
+            "use_p_win_head",
+            "use_mean_pool_readout_skip",
             "use_dual_privileged_critic",
             "use_split_phase_heads",
             "enable_subset_scorer",
@@ -366,6 +376,10 @@ class TokenTransformerPolicy:
         return "entity-token-transformer"
 
     def _p_win_from_out(self, out: dict[str, torch.Tensor]) -> float:
+        if "p_win_prob" in out:
+            return float(torch.clamp(out["p_win_prob"][0].float(), 0.0, 1.0).item())
+        if "p_win_calib_logit" in out:
+            return float(torch.sigmoid(out["p_win_calib_logit"][0].float()).item())
         if self.critic_mode == "hl_gauss":
             # Trained PPO critic outputs HL-Gauss expected win probability in [0, 1].
             # With privileged=None, value_pub equals value.

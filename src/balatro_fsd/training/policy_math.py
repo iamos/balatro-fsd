@@ -1325,6 +1325,31 @@ def compute_aux_survival_targets_2d(
     return targets, valid
 
 
+def compute_undiscounted_win_targets_2d(
+    dones_2d: np.ndarray,
+    rewards_2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute undiscounted (`gamma=1.0`) binary episode win labels `[n_envs, steps]`.
+
+    Truncated rollout tails whose episode outcome is unknown receive ``valid = 0.0``.
+    """
+    dones = np.asarray(dones_2d, dtype=bool)
+    rewards = np.asarray(rewards_2d, dtype=np.float32)
+    n_envs, steps = dones.shape
+    targets = np.zeros((n_envs, steps), dtype=np.float32)
+    valid = np.zeros((n_envs, steps), dtype=np.float32)
+    ep_ended = np.zeros(n_envs, dtype=bool)
+    ep_won = np.zeros(n_envs, dtype=bool)
+    for t in range(steps - 1, -1, -1):
+        d_t = dones[:, t]
+        if np.any(d_t):
+            ep_ended[d_t] = True
+            ep_won[d_t] = rewards[d_t, t] > 0.5
+        targets[:, t] = ep_won.astype(np.float32)
+        valid[:, t] = ep_ended.astype(np.float32)
+    return targets, valid
+
+
 @dataclass
 class TeacherKlSchedule:
     """Stability-gated cosine decay for the online teacher KL penalty.
