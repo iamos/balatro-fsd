@@ -121,3 +121,15 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 4. **Mandatory Report Format for All Training, Eval, and Architecture Audits**:
    - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown, (c) Representation/Layer/Plasticity Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine, `L0..L3 E90`, `dorm%`, `evB/evS`, `valECE`), (d) Active Flags and root-cause verdict.
    - Never conclude "model capacity ceiling" from Win% plateau alone without citing Weight Rank, Activation Effective Rank / `E90`, and `dormant_pct`.
+
+## 9. Checkpoint Distribution Policy (GitHub Releases)
+- **No Checkpoints in Git History**: Large `.pt` checkpoints and `artifacts/` MUST NEVER be committed to Git history; keep them untracked via `.gitignore`.
+- **Release Asset Distribution**: Milestone checkpoints (for Windows 11 live inference, backup, or sharing) are distributed as GitHub Releases assets via:
+  ```bash
+  gh release create <tag> <checkpoint.pt>
+  ```
+- **Required Release Note Fields**: Every checkpoint release note MUST record:
+  1. `main` commit hash
+  2. File SHA-256 and size (MB)
+  3. `GOLD_BENCH_0..499` and `WHITE_100` win rates, mean Ante, and key flags
+  4. Public-State-Only / EMA inference compatibility (`privileged=None` at inference)
