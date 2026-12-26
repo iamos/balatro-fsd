@@ -259,7 +259,7 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
         self.assertEqual(len(set(flat)), 8)
         self.assertNotIn("EXIT_TRAIN_0", flat)
 
-    def test_sell_joker_clear_gain_gate_rejects_equal_clear_cash_illusion(self) -> None:
+    def test_simulator_is_pure_significance_with_no_sell_heuristic(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator, DecisionView
 
         obs = self._public_obs()
@@ -296,36 +296,22 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
             CandidateSpec(action=view.orig_action, is_original=True),
             CandidateSpec(action=PointerAction(13, 18, 0, 0)),
         ]
-        cfg_strict = ReviewConfig(
+        cfg = ReviewConfig(
             candidates_m=2,
             rollouts_k=4,
             min_delta_pwin=0.05,
             z_thresh=1.645,
-            require_sell_clear_gain=True,
+            sell_multi_round_blinds=2,
         )
-        review = CounterfactualSimulator(EqualClearSellBackend(), cfg_strict).evaluate(
+        review = CounterfactualSimulator(EqualClearSellBackend(), cfg).evaluate(
             view, cands
         )
-        self.assertFalse(review.accepted)
-        self.assertEqual(review.reject_reason, "sell_joker_no_clear_gain")
-        self.assertEqual(review.best_action.action_type, 3)
+        self.assertTrue(review.accepted)
+        self.assertEqual(review.reject_reason, "accepted")
+        self.assertEqual(review.best_action.action_type, 13)
 
-        # Legacy mode (require_sell_clear_gain=False) still accepts equal-clear SellJoker.
-        cfg_legacy = ReviewConfig(
-            candidates_m=2,
-            rollouts_k=4,
-            min_delta_pwin=0.05,
-            z_thresh=1.645,
-            require_sell_clear_gain=False,
-        )
-        review_legacy = CounterfactualSimulator(
-            EqualClearSellBackend(), cfg_legacy
-        ).evaluate(view, cands)
-        self.assertTrue(review_legacy.accepted)
-        self.assertEqual(review_legacy.best_action.action_type, 13)
-
-    def test_blocked_sell_joker_does_not_shadow_valid_play_candidate(self) -> None:
-        from balatro_fsd.review.postgame_review import CounterfactualSimulator, DecisionView
+    def test_native_backend_uses_combat_multi_only_for_sell_joker_candidates(self) -> None:
+        from balatro_fsd.review.postgame_review import DecisionView, NativeClosedLoopBackend
 
         obs = self._public_obs()
         view = DecisionView(
@@ -340,97 +326,85 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
             public_obs=obs,
         )
 
-        class ShadowBackend:
-            def simulate(self, view, candidates, rollout_seed_ids, **kwargs):
-                return [
-                    CandidateRolloutResult(
-                        action=candidates[0].action,
-                        scores=np.asarray([0.20, 0.21, 0.19, 0.20]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
-                        rollout_seed_ids=tuple(rollout_seed_ids[0]),
-                    ),
-                    CandidateRolloutResult(
-                        action=candidates[1].action,
-                        scores=np.asarray([0.44, 0.46, 0.45, 0.45]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
-                        rollout_seed_ids=tuple(rollout_seed_ids[1]),
-                    ),
-                    CandidateRolloutResult(
-                        action=candidates[2].action,
-                        scores=np.asarray([0.34, 0.36, 0.35, 0.35]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
-                        rollout_seed_ids=tuple(rollout_seed_ids[2]),
-                    ),
-                ]
+        calls: list[tuple[str, int]] = []
 
-        cands = [
-            CandidateSpec(action=view.orig_action, is_original=True),
-            CandidateSpec(action=PointerAction(13, 18, 0, 0)),
-            CandidateSpec(action=PointerAction(3, 0, 5, 0)),
-        ]
-        cfg = ReviewConfig(
-            candidates_m=3,
-            rollouts_k=4,
-            min_delta_pwin=0.05,
-            z_thresh=1.645,
-            require_sell_clear_gain=True,
-        )
-        review = CounterfactualSimulator(ShadowBackend(), cfg).evaluate(view, cands)
-        self.assertTrue(review.accepted)
-        self.assertEqual(review.reject_reason, "accepted")
-        self.assertEqual(review.best_action.action_type, 3)
-        self.assertEqual(review.best_action.card_mask, 5)
+        class FakeRollout:
+            def __init__(self, world_count: int) -> None:
+                self.world_count = world_count
 
-    def test_sell_joker_clear_gain_gate_accepts_strict_clear_increase(self) -> None:
-        from balatro_fsd.review.postgame_review import CounterfactualSimulator, DecisionView
+            def write_obs(self, status, *rest) -> None:
+                status[:] = 2  # CL_LOST: stops loop immediately without model call
 
-        obs = self._public_obs()
-        view = DecisionView(
-            seed_id="EXIT_TRAIN_0",
-            stake=8,
-            decision_index=11,
-            phase_idx=1,
-            phase="selecting_hand",
-            orig_action=PointerAction(3, 0, 3, 0),
-            p_win_prob=0.02,
-            prev_p_win_prob=0.05,
-            public_obs=obs,
-        )
+            def abort_running(self) -> None:
+                pass
 
-        class ClearGainSellBackend:
-            def simulate(self, view, candidates, rollout_seed_ids, **kwargs):
-                return [
-                    CandidateRolloutResult(
-                        action=candidates[0].action,
-                        scores=np.asarray([0.00, 0.00, 0.00, 0.00]),
-                        statuses=np.asarray([2, 2, 2, 2], dtype=np.uint8),
-                        rollout_seed_ids=tuple(rollout_seed_ids[0]),
-                    ),
-                    CandidateRolloutResult(
-                        action=candidates[1].action,
-                        scores=np.asarray([0.20, 0.22, 0.18, 0.20]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
-                        rollout_seed_ids=tuple(rollout_seed_ids[1]),
-                    ),
-                ]
+        class FakeArena:
+            def start_closed_loop_rollout(
+                self,
+                mode,
+                row_indices,
+                at_arr,
+                slot_arr,
+                cm_arr,
+                tm_arr,
+                counts,
+                n_candidates,
+                k_rollouts,
+                horizon_play_actions,
+                horizon_steps,
+                budget_ms,
+            ):
+                calls.append((str(mode), int(horizon_steps)))
+                return FakeRollout(int(n_candidates) * int(k_rollouts))
 
-        cands = [
-            CandidateSpec(action=view.orig_action, is_original=True),
+        def _run(cands: list[CandidateSpec], blinds: int, horizon_steps: int = 32) -> tuple[str, int]:
+            calls.clear()
+            backend = NativeClosedLoopBackend(
+                arena=FakeArena(),
+                row_index=0,
+                model=None,
+                device=torch.device("cpu"),
+                obs_version="v9_all_deck",
+                physics_skip=False,
+                physics_skip_dim=0,
+                sell_multi_round_blinds=blinds,
+            )
+            seeds = [[f"FRESH_{c}_{r}" for r in range(2)] for c in range(len(cands))]
+            backend.simulate(
+                view,
+                cands,
+                seeds,
+                horizon_play_actions=8,
+                horizon_steps=horizon_steps,
+                budget_ms=1000.0,
+            )
+            self.assertEqual(len(calls), 1)
+            return calls[0]
+
+        cands_with_sell = [
+            CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
             CandidateSpec(action=PointerAction(13, 18, 0, 0)),
         ]
-        cfg = ReviewConfig(
-            candidates_m=2,
-            rollouts_k=4,
-            min_delta_pwin=0.05,
-            z_thresh=1.645,
-            require_sell_clear_gain=True,
-        )
-        review = CounterfactualSimulator(ClearGainSellBackend(), cfg).evaluate(
-            view, cands
-        )
-        self.assertTrue(review.accepted)
-        self.assertEqual(review.best_action.action_type, 13)
-        self.assertEqual(review.best_action.entity_slot, 18)
+        cands_no_sell = [
+            CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
+            CandidateSpec(action=PointerAction(4, 0, 5, 0)),
+        ]
+
+        mode, steps = _run(cands_with_sell, blinds=2, horizon_steps=32)
+        self.assertEqual(mode, "combat_multi:2")
+        self.assertGreaterEqual(steps, 96)
+
+        mode, steps = _run(cands_with_sell, blinds=3, horizon_steps=32)
+        self.assertEqual(mode, "combat_multi:3")
+        self.assertGreaterEqual(steps, 144)
+
+        mode, steps = _run(cands_no_sell, blinds=2, horizon_steps=32)
+        self.assertEqual(mode, "combat")
+        self.assertEqual(steps, 32)
+
+        mode, steps = _run(cands_with_sell, blinds=1, horizon_steps=32)
+        self.assertEqual(mode, "combat")
+        self.assertEqual(steps, 32)
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
@@ -1138,8 +1112,16 @@ class TestV38SmokeCLI(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("bogus_cat", proc.stderr)
 
-    def test_exempt_panic_sell_min_pwin_and_cli_flags(self) -> None:
+    def test_sell_multi_round_blinds_validation_and_cli_flags(self) -> None:
         from balatro_fsd.review.postgame_review import _passes_min_orig_pwin
+
+        for bad in (0, -1, 9):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ReviewConfig(sell_multi_round_blinds=bad).validate()
+        for ok in (1, 2, 3, 8):
+            with self.subTest(ok=ok):
+                ReviewConfig(sell_multi_round_blinds=ok).validate()
 
         self.assertTrue(
             _passes_min_orig_pwin(
@@ -1178,7 +1160,7 @@ class TestV38SmokeCLI(unittest.TestCase):
             )
         )
 
-        # CLI BooleanOptionalAction wiring (defaults True, --no-* flips False).
+        # CLI wiring (defaults: sell_multi_round_blinds=2, exempt_panic_sell_min_pwin=True).
         if str(REPO / "scripts") not in sys.path:
             sys.path.insert(0, str(REPO / "scripts"))
         import review_lost_games  # type: ignore[import-not-found]
@@ -1187,21 +1169,22 @@ class TestV38SmokeCLI(unittest.TestCase):
         cfg_default = review_lost_games.args_to_config(
             parser.parse_args(["--checkpoint", "artifacts/dummy.pt"])
         )
-        self.assertTrue(cfg_default.require_sell_clear_gain)
+        self.assertEqual(cfg_default.sell_multi_round_blinds, 2)
         self.assertTrue(cfg_default.exempt_panic_sell_min_pwin)
 
-        cfg_off = review_lost_games.args_to_config(
+        cfg_custom = review_lost_games.args_to_config(
             parser.parse_args(
                 [
                     "--checkpoint",
                     "artifacts/dummy.pt",
-                    "--no-require-sell-clear-gain",
+                    "--sell-multi-round-blinds",
+                    "3",
                     "--no-exempt-panic-sell-min-pwin",
                 ]
             )
         )
-        self.assertFalse(cfg_off.require_sell_clear_gain)
-        self.assertFalse(cfg_off.exempt_panic_sell_min_pwin)
+        self.assertEqual(cfg_custom.sell_multi_round_blinds, 3)
+        self.assertFalse(cfg_custom.exempt_panic_sell_min_pwin)
 
 
 if __name__ == "__main__":

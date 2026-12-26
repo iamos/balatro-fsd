@@ -75,10 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip already-doomed states where max(p_win, prev_p_win) < threshold",
     )
     parser.add_argument(
-        "--require-sell-clear-gain",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="in combat, accept SellJoker counterfactual only when blind clear count strictly increases",
+        "--sell-multi-round-blinds",
+        type=int,
+        default=2,
+        help="blinds to simulate via pure multi-round rollout when SellJoker is among combat candidates (1=single blind)",
     )
     parser.add_argument(
         "--exempt-panic-sell-min-pwin",
@@ -151,7 +151,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         rollouts_k=rollouts_k,
         min_delta_pwin=float(args.min_delta_pwin),
         min_orig_pwin=float(args.min_orig_pwin),
-        require_sell_clear_gain=bool(args.require_sell_clear_gain),
+        sell_multi_round_blinds=int(args.sell_multi_round_blinds),
         exempt_panic_sell_min_pwin=bool(args.exempt_panic_sell_min_pwin),
         z_thresh=float(args.z_thresh),
         device=str(args.device),

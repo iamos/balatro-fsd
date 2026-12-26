@@ -146,6 +146,9 @@ impl NativeClosedLoopRollout {
 }
 
 pub(super) fn parse_closed_loop_mode(mode: &str) -> PyResult<ClosedLoopMode> {
-    ClosedLoopMode::parse(mode)
-        .ok_or_else(|| value_error(format!("unknown closed-loop mode: {mode}")))
+    ClosedLoopMode::parse(mode).ok_or_else(|| {
+        value_error(format!(
+            "unknown closed-loop mode: {mode} (expected 'combat', 'shop', 'combat_multi', or 'combat_multi:1..8')"
+        ))
+    })
 }

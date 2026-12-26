@@ -1127,7 +1127,7 @@ class ReviewConfig:
     max_inflections_per_seed: int = 8
     categories: tuple[str, ...] | None = None
     min_orig_pwin: float = 0.0
-    require_sell_clear_gain: bool = True
+    sell_multi_round_blinds: int = 2
     exempt_panic_sell_min_pwin: bool = True
     candidates_m: int = 4
     rollouts_k: int = 16
@@ -1171,6 +1171,10 @@ class ReviewConfig:
             raise ValueError("min_delta_pwin must be finite and >= 0")
         if not math.isfinite(float(self.min_orig_pwin)) or self.min_orig_pwin < 0.0:
             raise ValueError("min_orig_pwin must be finite and >= 0")
+        if not (1 <= int(self.sell_multi_round_blinds) <= 8):
+            raise ValueError(
+                f"sell_multi_round_blinds must be in 1..8, got {self.sell_multi_round_blinds}"
+            )
         if not math.isfinite(float(self.z_thresh)) or self.z_thresh < 0.0:
             raise ValueError("z_thresh must be finite and >= 0")
         dev = str(self.device).strip().lower()
@@ -1292,26 +1296,8 @@ class CounterfactualSimulator:
             )
             best_idx = orig_idx
         else:
+            best_idx = max(valid_indices, key=lambda i: (stats[i].mean_pwin, -i))
             orig_stat = stats[orig_idx]
-            blocked_sell_better = False
-            if bool(self.config.require_sell_clear_gain) and int(view.phase_idx) == 1:
-                eligible_indices: list[int] = []
-                for i in valid_indices:
-                    cand = stats[i]
-                    if (
-                        i != orig_idx
-                        and int(cand.action.action_type) == POINTER_SELL_JOKER
-                        and int(cand.n_cleared) <= int(orig_stat.n_cleared)
-                    ):
-                        if float(cand.mean_pwin) > float(orig_stat.mean_pwin):
-                            blocked_sell_better = True
-                        continue
-                    eligible_indices.append(i)
-            else:
-                eligible_indices = valid_indices
-            if not eligible_indices:
-                eligible_indices = [orig_idx]
-            best_idx = max(eligible_indices, key=lambda i: (stats[i].mean_pwin, -i))
             best_stat = stats[best_idx]
             sig = evaluate_significance(
                 orig_stat.scores,
@@ -1319,31 +1305,18 @@ class CounterfactualSimulator:
                 min_delta_pwin=float(self.config.min_delta_pwin),
                 z_thresh=float(self.config.z_thresh),
             )
-            if best_idx == orig_idx:
-                if sig.accepted:
-                    sig = SignificanceResult(
-                        orig_mean_pwin=sig.orig_mean_pwin,
-                        orig_se_pwin=sig.orig_se_pwin,
-                        best_mean_pwin=sig.best_mean_pwin,
-                        best_se_pwin=sig.best_se_pwin,
-                        delta_pwin=sig.delta_pwin,
-                        combined_se=sig.combined_se,
-                        z_score=sig.z_score,
-                        accepted=False,
-                        reason="best_is_original",
-                    )
-                elif blocked_sell_better:
-                    sig = SignificanceResult(
-                        orig_mean_pwin=sig.orig_mean_pwin,
-                        orig_se_pwin=sig.orig_se_pwin,
-                        best_mean_pwin=sig.best_mean_pwin,
-                        best_se_pwin=sig.best_se_pwin,
-                        delta_pwin=sig.delta_pwin,
-                        combined_se=sig.combined_se,
-                        z_score=sig.z_score,
-                        accepted=False,
-                        reason="sell_joker_no_clear_gain",
-                    )
+            if best_idx == orig_idx and sig.accepted:
+                sig = SignificanceResult(
+                    orig_mean_pwin=sig.orig_mean_pwin,
+                    orig_se_pwin=sig.orig_se_pwin,
+                    best_mean_pwin=sig.best_mean_pwin,
+                    best_se_pwin=sig.best_se_pwin,
+                    delta_pwin=sig.delta_pwin,
+                    combined_se=sig.combined_se,
+                    z_score=sig.z_score,
+                    accepted=False,
+                    reason="best_is_original",
+                )
         orig_stat = stats[orig_idx]
         best_stat = stats[best_idx]
         return InflectionReview(
@@ -1548,6 +1521,7 @@ class NativeClosedLoopBackend:
         obs_version: str,
         physics_skip: bool,
         physics_skip_dim: int,
+        sell_multi_round_blinds: int = 2,
     ) -> None:
         _require_torch_deps()
         self.arena = arena
@@ -1557,6 +1531,7 @@ class NativeClosedLoopBackend:
         self.obs_version = normalize_obs_version(obs_version)
         self.physics_skip = bool(physics_skip)
         self.physics_skip_dim = int(physics_skip_dim)
+        self.sell_multi_round_blinds = int(sell_multi_round_blinds)
 
     def simulate(
         self,
@@ -1577,7 +1552,20 @@ class NativeClosedLoopBackend:
             raise ValueError("candidates and rollout seeds must be non-empty")
         if any(len(ids) != k_rollouts for ids in rollout_seed_ids):
             raise ValueError("rollout seed schedule must have uniform K")
-        mode = "combat" if int(view.phase_idx) == 1 else "shop"
+        if int(view.phase_idx) == 1:
+            if int(self.sell_multi_round_blinds) > 1 and any(
+                int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+            ):
+                mode = f"combat_multi:{int(self.sell_multi_round_blinds)}"
+                effective_horizon_steps = max(
+                    int(horizon_steps), int(self.sell_multi_round_blinds) * 48
+                )
+            else:
+                mode = "combat"
+                effective_horizon_steps = int(horizon_steps)
+        else:
+            mode = "shop"
+            effective_horizon_steps = int(horizon_steps)
         at_arr = np.asarray(
             [c.action.action_type for c in candidates], dtype=np.uint8
         )
@@ -1603,7 +1591,7 @@ class NativeClosedLoopBackend:
             n_candidates,
             k_rollouts,
             int(horizon_play_actions),
-            int(horizon_steps),
+            int(effective_horizon_steps),
             float(budget_ms),
         )
         n_worlds = int(rollout.world_count)
@@ -1626,7 +1614,7 @@ class NativeClosedLoopBackend:
             last_cat[init_idx] = buffers["cat"][init_idx]
             last_pad[init_idx] = buffers["pad"][init_idx]
             last_physics[init_idx] = buffers["physics"][init_idx]
-        max_iters = int(horizon_steps) + 1
+        max_iters = int(effective_horizon_steps) + 1
         iters = 0
         while iters < max_iters:
             if (time.monotonic() - t0) * 1000.0 >= float(budget_ms):
@@ -2411,6 +2399,7 @@ def _replay_lost_seed(
                 obs_version=obs_version,
                 physics_skip=physics_skip,
                 physics_skip_dim=physics_skip_dim,
+                sell_multi_round_blinds=int(cfg.sell_multi_round_blinds),
             )
             simulator = CounterfactualSimulator(backend, cfg)
             review = simulator.evaluate(
@@ -2588,7 +2577,7 @@ def build_autopsy_report(
             "max_inflections_per_seed": int(config.max_inflections_per_seed),
             "categories": list(config.categories) if config.categories is not None else None,
             "min_orig_pwin": float(config.min_orig_pwin),
-            "require_sell_clear_gain": bool(config.require_sell_clear_gain),
+            "sell_multi_round_blinds": int(config.sell_multi_round_blinds),
             "exempt_panic_sell_min_pwin": bool(config.exempt_panic_sell_min_pwin),
             "candidates_m": int(config.candidates_m),
             "rollouts_k": int(config.rollouts_k),
