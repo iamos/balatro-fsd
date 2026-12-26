@@ -119,6 +119,7 @@ pub(super) struct ArenaMetrics {
     pub(super) order_joker_rearranged_hands: usize,
     pub(super) order_card_rearranged_hands: usize,
     pub(super) order_score_gain_ratio_sum: f64,
+    pub(super) upstream_panic_resets: usize,
 }
 
 pub(super) fn is_card_telemetry_key(key: &str) -> bool {
@@ -321,6 +322,7 @@ impl ArenaMetrics {
         self.order_joker_rearranged_hands += o.order_joker_rearranged_hands;
         self.order_card_rearranged_hands += o.order_card_rearranged_hands;
         self.order_score_gain_ratio_sum += o.order_score_gain_ratio_sum;
+        self.upstream_panic_resets += o.upstream_panic_resets;
         self.outcomes.extend(o.outcomes);
     }
 }

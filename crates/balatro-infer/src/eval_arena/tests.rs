@@ -1135,3 +1135,47 @@ fn combat_lookahead_p1_9_recomputes_successor_physics_hint() {
         out_b.1.as_ref().map(|(t, _)| t),
     );
 }
+
+#[test]
+fn test_eval_arena_isolate_panicked_episode_and_summary_counter() {
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        4,
+        0,
+        "ARENA_PANIC_CHAOS_".to_string(),
+        8,
+        2,
+        1,
+        200,
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    let cfg = ArenaCfg {
+        n_games: arena.n_games,
+        seed_offset: arena.seed_offset,
+        seed_prefix: arena.seed_prefix.as_str(),
+        stake: arena.stake,
+        back: arena.back,
+        max_steps: arena.max_steps,
+        num_macro_actions: arena.num_macro_actions,
+        stop_on_win: arena.stop_on_win,
+    };
+    let panicked_seed = arena.slots[0].current_seed.clone();
+    arena.slots[0]
+        .isolate_panicked_episode(&arena.next_seed_idx, cfg)
+        .expect("isolate panicked episode");
+    assert!(arena.slots[0].active, "slot should advance to next seed");
+    assert_ne!(arena.slots[0].current_seed, panicked_seed);
+
+    let summary: Value = serde_json::from_str(&arena.summary_json()).expect("summary json");
+    assert_eq!(summary["upstream_panic_resets"], 1);
+    assert_eq!(summary["completed"], 1);
+    let outcomes = summary["outcomes"].as_array().expect("outcomes");
+    let p_out = outcomes
+        .iter()
+        .find(|o| o["seed"].as_str() == Some(panicked_seed.as_str()))
+        .expect("panicked seed recorded");
+    assert_eq!(p_out["won"], false);
+}

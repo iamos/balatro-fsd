@@ -622,6 +622,16 @@ impl HybridEnvCore {
         self.run_missed_oneshot_clears = 0;
     }
 
+    pub(super) fn clear_state_for_panic_recovery(&mut self) {
+        self.game = None;
+        self.physics_cache.clear();
+        self.play_subsets.clear();
+        self.play_candidates = CombatCandidates::default();
+        if let Some(fdr) = self.fdr.as_mut() {
+            fdr.clear_pending();
+        }
+    }
+
     pub fn reset(&mut self, seed: Option<u64>) -> Result<(), String> {
         self.reset_inner(seed, true)
     }
@@ -632,7 +642,7 @@ impl HybridEnvCore {
         compute_obs_v4: bool,
     ) -> Result<(), String> {
         let queued = if seed.is_none() {
-            self.reset_queue.lock().unwrap().pop_front()
+            lock_unpoisoned(&self.reset_queue).pop_front()
         } else {
             None
         };
@@ -807,7 +817,7 @@ impl HybridEnvCore {
     pub(super) fn fdr_ring_len(&self) -> usize {
         self.fdr
             .as_ref()
-            .map_or(0, |fdr| fdr.ring.lock().unwrap().len())
+            .map_or(0, |fdr| lock_unpoisoned(&fdr.ring).len())
     }
 
     #[cfg(test)]

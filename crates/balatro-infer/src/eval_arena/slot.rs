@@ -1056,6 +1056,38 @@ impl EvalSlot {
         self.start_next_game(next_idx, cfg)
     }
 
+    /// Safely isolate an episode that triggered an upstream panic: record it as a loss
+    /// (`won = false`, `upstream_panic_resets += 1`), clear `game`, and advance to the next seed.
+    pub(super) fn isolate_panicked_episode(
+        &mut self,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        self.metrics.upstream_panic_resets += 1;
+        self.metrics.completed += 1;
+        self.metrics.outcomes.push(GameOutcome {
+            seed: self.current_seed.clone(),
+            won: false,
+            ante: self
+                .game
+                .as_ref()
+                .map_or(1, |g| g.gs.round_resets.ante.max(1.0) as u32),
+            ..GameOutcome::default()
+        });
+        self.game = None;
+        self.active = false;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.start_next_game(next_idx, cfg)
+        })) {
+            Ok(res) => res,
+            Err(_) => {
+                self.game = None;
+                self.active = false;
+                Ok(false)
+            }
+        }
+    }
+
     pub(super) fn finish_current_game(&mut self, max_steps: u64, refused: bool, stop_on_win: bool) {
         let Some(ref game) = self.game else {
             return;

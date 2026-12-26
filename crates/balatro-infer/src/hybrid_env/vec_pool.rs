@@ -152,6 +152,7 @@ pub(super) struct PoolShared {
     pub(super) done_cv: Condvar,
     pub(super) n_bg: usize,
     pub(super) shutting_down: AtomicBool,
+    pub(super) upstream_panic_resets_atomic: AtomicU64,
 }
 
 /// Persistent worker-pool batch environment executing `n_envs` `HybridEnvCore` instances in
@@ -283,24 +284,56 @@ impl HybridVecEnvCore {
         };
 
         let mut all_envs = Vec::with_capacity(n_envs);
+        let mut init_panics = 0u64;
         for rank in 0..n_envs {
-            let mut env = HybridEnvCore::new_with_back_fdr_shared(
-                stake,
-                stake_mixture.clone(),
-                format!("{seed_prefix}W{rank}_"),
-                max_steps,
-                reward_mode,
-                reward_config.clone(),
-                hard_seeds.clone(),
-                num_macro_actions,
-                stop_on_win,
-                optimize_order,
-                token_version,
-                Some(back),
-                fdr_config,
-                fdr_ring.clone(),
-            )?;
-            env.hard_seed_offset = rank;
+            let mut env = None;
+            let mut last_err = String::new();
+            for attempt in 0..8u64 {
+                let seed_pfx = if attempt == 0 {
+                    format!("{seed_prefix}W{rank}_")
+                } else {
+                    format!("{seed_prefix}W{rank}_R{attempt}_")
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    HybridEnvCore::new_with_back_fdr_shared(
+                        stake,
+                        stake_mixture.clone(),
+                        seed_pfx,
+                        max_steps,
+                        reward_mode,
+                        reward_config.clone(),
+                        hard_seeds.clone(),
+                        num_macro_actions,
+                        stop_on_win,
+                        optimize_order,
+                        token_version,
+                        Some(back),
+                        fdr_config,
+                        fdr_ring.clone(),
+                    )
+                })) {
+                    Ok(Ok(mut e)) => {
+                        e.hard_seed_offset = rank;
+                        env = Some(e);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = e;
+                        break;
+                    }
+                    Err(payload) => {
+                        init_panics += 1;
+                        let msg = format_panic_payload(payload.as_ref());
+                        eprintln!(
+                            "[balatro-vec-pool] caught init panic for env {rank} attempt {attempt}: {msg}"
+                        );
+                        last_err = format!("init panic: {msg}");
+                    }
+                }
+            }
+            let Some(env) = env else {
+                return Err(last_err);
+            };
             all_envs.push(env);
         }
 
@@ -333,6 +366,7 @@ impl HybridVecEnvCore {
             done_cv: Condvar::new(),
             n_bg,
             shutting_down: AtomicBool::new(false),
+            upstream_panic_resets_atomic: AtomicU64::new(init_panics),
         });
 
         let mut workers = Vec::with_capacity(n_bg);
@@ -378,9 +412,9 @@ impl HybridVecEnvCore {
         if n_bg > 0 {
             self.shared.next_idx.0.store(0, Ordering::Release);
             self.shared.done_count.0.store(0, Ordering::Release);
-            *self.shared.done_err.lock().unwrap() = None;
+            *lock_unpoisoned(&self.shared.done_err) = None;
             {
-                let mut guard = self.shared.cmd_state.lock().unwrap();
+                let mut guard = lock_unpoisoned(&self.shared.cmd_state);
                 *guard = cmd;
             }
             self.shared.cmd_cv.notify_all();
@@ -401,6 +435,7 @@ impl HybridVecEnvCore {
                 cmd,
                 &mut self.disc_buf,
                 &mut self.disc_scratch,
+                Some(&self.shared.upstream_panic_resets_atomic),
             )
         }
     }
@@ -496,7 +531,7 @@ impl HybridVecEnvCore {
         if !(1..=8).contains(&stake) {
             return Err(format!("reset stake must be in 1..=8, got {stake}"));
         }
-        let mut queue = self.reset_queues[env_idx].lock().unwrap();
+        let mut queue = lock_unpoisoned(&self.reset_queues[env_idx]);
         queue.push_back((seed, stake));
         Ok(queue.len())
     }
@@ -504,7 +539,7 @@ impl HybridVecEnvCore {
     pub fn pending_reset_counts(&self) -> Vec<usize> {
         self.reset_queues
             .iter()
-            .map(|q| q.lock().unwrap().len())
+            .map(|q| lock_unpoisoned(q).len())
             .collect()
     }
 
@@ -529,7 +564,9 @@ impl HybridVecEnvCore {
     }
 
     pub fn steering_metrics_json(&self) -> String {
-        self.steering.to_json().to_string()
+        self.steering
+            .to_json_with_panic_resets(self.upstream_panic_resets())
+            .to_string()
     }
 
     pub fn card_mask_fallbacks(&self) -> u64 {
@@ -542,6 +579,10 @@ impl HybridVecEnvCore {
 
     pub fn upstream_panic_resets(&self) -> u64 {
         self.steering.upstream_panic_resets
+            + self
+                .shared
+                .upstream_panic_resets_atomic
+                .load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -552,12 +593,14 @@ impl HybridVecEnvCore {
     pub fn fdr_ring_len(&self) -> usize {
         self.fdr_ring
             .as_ref()
-            .map_or(0, |ring| ring.lock().unwrap().len())
+            .map_or(0, |ring| lock_unpoisoned(ring).len())
     }
 
     pub fn fdr_stats_json(&self) -> String {
         match self.fdr_ring.as_ref() {
-            Some(ring) => ring.lock().unwrap().stats_json(self.fdr_config).to_string(),
+            Some(ring) => lock_unpoisoned(ring)
+                .stats_json(self.fdr_config)
+                .to_string(),
             None => fdr_disabled_stats_json(self.fdr_config).to_string(),
         }
     }
@@ -1338,10 +1381,14 @@ impl Drop for HybridVecEnvCore {
         }
         self.shared.shutting_down.store(true, Ordering::Release);
         {
-            let mut cmd = self.shared.cmd_state.lock().unwrap();
+            let mut cmd = lock_unpoisoned(&self.shared.cmd_state);
             *cmd = WorkerCommand::Shutdown;
         }
         self.shared.cmd_cv.notify_all();
+        {
+            let _g = lock_unpoisoned(&self.shared.done_mu);
+            self.shared.done_cv.notify_all();
+        }
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -1545,6 +1592,73 @@ fn format_panic_payload(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+const MAX_PANIC_RECOVERY_ATTEMPTS: u64 = 8;
+
+/// Panic-proof reset wrapper for `HybridEnvCore::reset_inner(None, compute_obs_v4)`.
+///
+/// Returns `Ok(true)` if an upstream panic occurred and the env recovered cleanly via a
+/// fresh non-FDR seed retry, `Ok(false)` on normal reset, or `Err(...)` if all retries fail.
+pub(super) fn reset_env_guarded(
+    env: &mut HybridEnvCore,
+    compute_obs_v4: bool,
+) -> Result<bool, String> {
+    reset_env_guarded_with(env, compute_obs_v4, |e, seed| {
+        e.reset_inner(seed, compute_obs_v4)
+    })
+}
+
+pub(super) fn reset_env_guarded_with<F>(
+    env: &mut HybridEnvCore,
+    _compute_obs_v4: bool,
+    mut reset_fn: F,
+) -> Result<bool, String>
+where
+    F: FnMut(&mut HybridEnvCore, Option<u64>) -> Result<(), String>,
+{
+    let queued_before = !lock_unpoisoned(&env.reset_queue).is_empty();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reset_fn(env, None))) {
+        Ok(Ok(())) => return Ok(false),
+        Ok(Err(e)) => {
+            if queued_before {
+                return Err(e);
+            }
+            eprintln!("[balatro-vec-pool] reset error (retrying fresh seed): {e}");
+        }
+        Err(payload) => {
+            let msg = format_panic_payload(payload.as_ref());
+            eprintln!("[balatro-vec-pool] caught upstream env reset panic: {msg}");
+            if queued_before {
+                env.clear_state_for_panic_recovery();
+                return Err(format!("reset panic: {msg}"));
+            }
+        }
+    }
+    env.clear_state_for_panic_recovery();
+    let mut last_err: Option<String> = None;
+    for attempt in 1..=MAX_PANIC_RECOVERY_ATTEMPTS {
+        let fresh_seed = (env.episode_counter as u64)
+            .wrapping_add(0x9E37_79B9)
+            .wrapping_add(attempt);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            reset_fn(env, Some(fresh_seed))
+        })) {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(e)) => {
+                last_err = Some(e);
+            }
+            Err(reset_payload) => {
+                let rmsg = format_panic_payload(reset_payload.as_ref());
+                eprintln!(
+                    "[balatro-vec-pool] caught panic during fresh reset retry {attempt}: {rmsg}"
+                );
+                last_err = Some(format!("reset panic: {rmsg}"));
+            }
+        }
+        env.clear_state_for_panic_recovery();
+    }
+    Err(last_err.unwrap_or_else(|| "panic recovery reset failed".to_string()))
+}
+
 pub(super) fn step_env_guarded<F>(env: &mut HybridEnvCore, f: F) -> Result<StepOutcome, String>
 where
     F: FnOnce(&mut HybridEnvCore) -> Result<StepOutcome, String>,
@@ -1564,15 +1678,16 @@ where
         Err(payload) => {
             let msg = format_panic_payload(payload.as_ref());
             eprintln!("[balatro-vec-pool] caught upstream env panic (resetting env): {msg}");
-            let queued_before = !env.reset_queue.lock().unwrap().is_empty();
+            let queued_before = !lock_unpoisoned(&env.reset_queue).is_empty();
             let mut last_err: Option<String> = None;
             let mut recovered = false;
-            for attempt in 0..4u64 {
+            for attempt in 0..MAX_PANIC_RECOVERY_ATTEMPTS {
                 let reset_result = if attempt == 0 || queued_before {
                     // Normal auto-reset path: consumes a pending PLR/FDR reset task (or
                     // advances the deterministic seed stream) exactly like `step()` does.
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.reset(None)))
                 } else {
+                    env.clear_state_for_panic_recovery();
                     let fresh_seed = (env.episode_counter as u64)
                         .wrapping_add(0x9E37_79B9)
                         .wrapping_add(attempt);
@@ -1622,6 +1737,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_range(
     arena: &EnvArena,
     start: usize,
@@ -1630,6 +1746,7 @@ fn execute_range(
     cmd: WorkerCommand,
     disc_buf: &mut Vec<DiscardSubset>,
     disc_scratch: &mut crate::discard_subsets::DiscardScratch,
+    reset_panics: Option<&AtomicU64>,
 ) -> Result<(), String> {
     let end = end.min(arena.len());
     // SAFETY: Caller guarantees exclusive claim to indices `start..end` in the current epoch,
@@ -1644,9 +1761,13 @@ fn execute_range(
                 summary,
                 ..
             } => {
+                let compute_obs_v4 = obs_ptr != 0 && mask_ptr != 0;
                 for i in start..end {
                     let env = arena.env_mut(i);
-                    env.reset(None)?;
+                    let panicked = reset_env_guarded(env, compute_obs_v4)?;
+                    if panicked && let Some(counter) = reset_panics {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                    }
                     let obs_dst = std::slice::from_raw_parts_mut(
                         (obs_ptr as *mut f32).add(i * HYBRID_OBS_DIM),
                         HYBRID_OBS_DIM,
@@ -1970,6 +2091,9 @@ fn steal_loop(
     let n = shared.n_envs;
     let chunk = shared.steal_chunk;
     loop {
+        if shared.shutting_down.load(Ordering::Acquire) {
+            break;
+        }
         let start = shared.next_idx.0.fetch_add(chunk, Ordering::Relaxed);
         if start >= n {
             break;
@@ -1983,9 +2107,24 @@ fn steal_loop(
             cmd,
             disc_buf,
             disc_scratch,
+            Some(&shared.upstream_panic_resets_atomic),
         )?;
     }
     Ok(())
+}
+
+struct DoneGuard<'a> {
+    shared: &'a PoolShared,
+}
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.shared.done_count.0.fetch_add(1, Ordering::AcqRel);
+        if prev + 1 >= self.shared.n_bg {
+            let _g = lock_unpoisoned(&self.shared.done_mu);
+            self.shared.done_cv.notify_all();
+        }
+    }
 }
 
 fn worker_loop(shared: Arc<PoolShared>) {
@@ -1995,7 +2134,7 @@ fn worker_loop(shared: Arc<PoolShared>) {
 
     loop {
         let cmd = {
-            let mut guard = shared.cmd_state.lock().unwrap();
+            let mut guard = lock_unpoisoned(&shared.cmd_state);
             loop {
                 if shared.shutting_down.load(Ordering::Acquire) {
                     return;
@@ -2016,10 +2155,11 @@ fn worker_loop(shared: Arc<PoolShared>) {
                         }
                     }
                 }
-                guard = shared.cmd_cv.wait(guard).unwrap();
+                guard = wait_unpoisoned(&shared.cmd_cv, guard);
             }
         };
 
+        let _done_guard = DoneGuard { shared: &shared };
         let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             steal_loop(&shared, cmd, &mut disc_buf, &mut disc_scratch)
         })) {
@@ -2030,15 +2170,10 @@ fn worker_loop(shared: Arc<PoolShared>) {
             )),
         };
         if let Err(err) = res {
-            let mut err_guard = shared.done_err.lock().unwrap();
+            let mut err_guard = lock_unpoisoned(&shared.done_err);
             if err_guard.is_none() {
                 *err_guard = Some(err);
             }
-        }
-        let prev = shared.done_count.0.fetch_add(1, Ordering::AcqRel);
-        if prev + 1 == shared.n_bg {
-            let _g = shared.done_mu.lock().unwrap();
-            shared.done_cv.notify_one();
         }
     }
 }
@@ -2046,18 +2181,24 @@ fn worker_loop(shared: Arc<PoolShared>) {
 #[inline]
 pub(super) fn wait_pool_barrier(shared: &PoolShared, n_bg: usize) -> Result<(), String> {
     for _ in 0..200 {
-        if shared.done_count.0.load(Ordering::Acquire) >= n_bg {
+        if shared.done_count.0.load(Ordering::Acquire) >= n_bg
+            || shared.shutting_down.load(Ordering::Acquire)
+        {
             break;
         }
         std::hint::spin_loop();
     }
-    if shared.done_count.0.load(Ordering::Acquire) < n_bg {
-        let mut guard = shared.done_mu.lock().unwrap();
-        while shared.done_count.0.load(Ordering::Acquire) < n_bg {
-            guard = shared.done_cv.wait(guard).unwrap();
+    if shared.done_count.0.load(Ordering::Acquire) < n_bg
+        && !shared.shutting_down.load(Ordering::Acquire)
+    {
+        let mut guard = lock_unpoisoned(&shared.done_mu);
+        while shared.done_count.0.load(Ordering::Acquire) < n_bg
+            && !shared.shutting_down.load(Ordering::Acquire)
+        {
+            guard = wait_unpoisoned(&shared.done_cv, guard);
         }
     }
-    if let Some(err) = shared.done_err.lock().unwrap().take() {
+    if let Some(err) = lock_unpoisoned(&shared.done_err).take() {
         return Err(err);
     }
     Ok(())

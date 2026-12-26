@@ -398,7 +398,10 @@ fn export_trajectories(
         "max_ante": max_ante,
         "elapsed_s": t0.elapsed().as_secs_f64(),
     });
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    );
     Ok(())
 }
 
@@ -781,7 +784,10 @@ fn export_oracle(
         "total_steps": total_steps,
         "elapsed_s": t0.elapsed().as_secs_f64(),
     });
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    );
     Ok(())
 }
 
@@ -1154,7 +1160,10 @@ fn run_arena(
         },
         "elapsed_s": elapsed,
     });
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&summary).unwrap_or_else(|_| "{}".to_string())
+    );
     Ok(())
 }
 

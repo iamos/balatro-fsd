@@ -11,6 +11,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
+use super::lock_unpoisoned;
+
 use balatro_core::PhaseKind;
 use jackdaw_core::area::AreaId;
 use jackdaw_core::game::Game;
@@ -143,6 +145,8 @@ impl FdrSnapshotRing {
         if self.cap == 0 {
             return;
         }
+        let mut game = game;
+        sanitize_game_sort_ids(&mut game);
         if self.entries.len() >= self.cap {
             self.entries.pop_front();
             self.stats.evicted += 1;
@@ -182,6 +186,7 @@ impl FdrSnapshotRing {
         let (source_ante, replays) = {
             let entry = self.entries.get_mut(idx)?;
             dst.clone_from(&entry.game);
+            sanitize_game_sort_ids(dst);
             entry.replays += 1;
             (entry.source_ante, entry.replays)
         };
@@ -261,7 +266,7 @@ impl FdrRuntime {
     }
 
     pub(super) fn stats_json(&self) -> Value {
-        let mut value = self.ring.lock().unwrap().stats_json(self.config);
+        let mut value = lock_unpoisoned(&self.ring).stats_json(self.config);
         let pending_ante = self.pending_source_ante();
         if let Some(obj) = value.as_object_mut() {
             obj.insert("pending".to_string(), Value::Bool(pending_ante.is_some()));
@@ -284,7 +289,7 @@ impl FdrRuntime {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        let mut ring = self.ring.lock().unwrap();
+        let mut ring = lock_unpoisoned(&self.ring);
         if done && !won {
             ring.push(pending.game, pending.source_ante);
         } else if truncated {
@@ -314,6 +319,28 @@ pub(super) fn should_capture_fdr_snapshot(
     shop_entry || blind_first_turn
 }
 
+/// Ensure `game.gs.sim.next_sort_id` stays strictly above every card `sort_id` across ALL
+/// areas (playing + non-playing) and `pending_deck_bottom`, preventing upstream unchecked
+/// bitmap indexing panics such as `jackdaw-core/src/round.rs:275:17`.
+pub(super) fn sanitize_game_sort_ids(game: &mut Game) {
+    let mut max_sort_id = 0u32;
+    for area in AreaId::ALL {
+        for c in game.gs.areas.get(area).iter() {
+            if c.sort_id > max_sort_id {
+                max_sort_id = c.sort_id;
+            }
+        }
+    }
+    for c in &game.gs.sim.pending_deck_bottom {
+        if c.sort_id > max_sort_id {
+            max_sort_id = c.sort_id;
+        }
+    }
+    if game.gs.sim.next_sort_id <= max_sort_id {
+        game.gs.sim.next_sort_id = max_sort_id.saturating_add(1);
+    }
+}
+
 /// Public-State-Only fairness reseed for a restored snapshot: replace every prior RNG stream
 /// with a fresh stream keyed by the new episode seed, then re-shuffle only the hidden remaining
 /// draw pile (`AreaId::Deck`) using that fresh seed. Card sets and all visible/public areas
@@ -323,10 +350,7 @@ pub(super) fn reseed_fdr_restored_game(game: &mut Game, episode_seed: &str) {
     game.gs
         .areas
         .shuffle(AreaId::Deck, &mut game.gs.rng, "shuffle");
-    let max_sort_id = game.playing_cards().map(|c| c.sort_id).max().unwrap_or(0);
-    if game.gs.sim.next_sort_id <= max_sort_id {
-        game.gs.sim.next_sort_id = max_sort_id.saturating_add(1);
-    }
+    sanitize_game_sort_ids(game);
 }
 
 pub(super) fn fdr_disabled_stats_json(config: FdrConfig) -> Value {
@@ -363,7 +387,7 @@ pub(super) fn try_restore_fdr_snapshot(
     let mut state = fdr.rng_state;
     let mut restored: Option<(Game, FdrRestoreMeta)> = None;
     {
-        let mut ring = fdr.ring.lock().unwrap();
+        let mut ring = lock_unpoisoned(&fdr.ring);
         if ring.is_empty() {
             return Ok(None);
         }

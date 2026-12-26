@@ -62,7 +62,7 @@ fn handle_client(mut stream: TcpStream, engine: Arc<Mutex<DecisionEngine>>) -> s
         ("POST", "/decide") => match serde_json::from_slice::<DecideRequest>(&body_bytes) {
             Ok(req) => {
                 let decision = {
-                    let mut guard = engine.lock().expect("decision engine lock");
+                    let mut guard = engine.lock().unwrap_or_else(|e| e.into_inner());
                     guard.decide_request(&req)
                 };
                 let body = serde_json::to_string(&decision).unwrap_or_else(|_| "{}".to_string());

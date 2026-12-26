@@ -522,17 +522,25 @@ fn lookahead_pre_row_zero_copy(
         } else {
             None
         };
-        let first = lookahead_eval_one_with_scratch(
-            &base,
-            public_seed,
-            0,
-            action_type,
-            &idxs,
-            order_plan.as_ref(),
-            version,
-            scratch,
-            leaf,
-        );
+        let first = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lookahead_eval_one_with_scratch(
+                &base,
+                public_seed,
+                0,
+                action_type,
+                &idxs,
+                order_plan.as_ref(),
+                version,
+                scratch,
+                leaf,
+            )
+        })) {
+            Ok(res) => res,
+            Err(_) => {
+                row_flags[c].store(LA_FLAG_INVALID, Ordering::Relaxed);
+                continue;
+            }
+        };
         let (t0, tok0) = match first {
             Ok(v) => v,
             Err(_) => {
@@ -612,17 +620,22 @@ fn lookahead_finish_task_zero_copy(
             complete = false;
             break;
         }
-        let out = lookahead_eval_one_with_scratch(
-            &task.base,
-            task.public_seed,
-            kk,
-            task.action_type,
-            &task.indices,
-            task.order_plan.as_ref(),
-            version,
-            scratch,
-            leaf,
-        );
+        let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lookahead_eval_one_with_scratch(
+                &task.base,
+                task.public_seed,
+                kk,
+                task.action_type,
+                &task.indices,
+                task.order_plan.as_ref(),
+                version,
+                scratch,
+                leaf,
+            )
+        })) {
+            Ok(res) => res,
+            Err(_) => Err("lookahead leaf panicked".to_string()),
+        };
         match out {
             Ok((t, tok)) => {
                 // SAFETY: leaf (flat_cand, kk) is exclusively owned by this task.
@@ -1344,15 +1357,21 @@ pub(crate) fn write_shop_lookahead_into(
                     flags[job.flat_cand].store(SHOP_LA_FLAG_INVALID, Ordering::Relaxed);
                     continue;
                 };
-                let (flag, maybe_tokens) = evaluate_shop_candidate(
-                    row_info,
-                    job,
-                    version,
-                    &mut scratch,
-                    &mut game_work,
-                    &mut seed_buf,
-                    &mut physics_cache,
-                );
+                let (flag, maybe_tokens) =
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        evaluate_shop_candidate(
+                            row_info,
+                            job,
+                            version,
+                            &mut scratch,
+                            &mut game_work,
+                            &mut seed_buf,
+                            &mut physics_cache,
+                        )
+                    })) {
+                        Ok(res) => res,
+                        Err(_) => (SHOP_LA_FLAG_INVALID, None),
+                    };
                 if flag & SHOP_LA_FLAG_VALID == 0 {
                     flags[job.flat_cand].store(flag, Ordering::Relaxed);
                     continue;
@@ -1412,15 +1431,21 @@ pub(crate) fn write_shop_lookahead_into(
                                     .store(SHOP_LA_FLAG_INVALID, Ordering::Relaxed);
                                 continue;
                             };
-                            let (flag, maybe_tokens) = evaluate_shop_candidate(
-                                row_info,
-                                job,
-                                version,
-                                &mut scratch,
-                                &mut game_work,
-                                &mut seed_buf,
-                                &mut physics_cache,
-                            );
+                            let (flag, maybe_tokens) =
+                                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    evaluate_shop_candidate(
+                                        row_info,
+                                        job,
+                                        version,
+                                        &mut scratch,
+                                        &mut game_work,
+                                        &mut seed_buf,
+                                        &mut physics_cache,
+                                    )
+                                })) {
+                                    Ok(res) => res,
+                                    Err(_) => (SHOP_LA_FLAG_INVALID, None),
+                                };
                             if flag & SHOP_LA_FLAG_VALID == 0 {
                                 flags_ref[job.flat_cand].store(flag, Ordering::Relaxed);
                                 continue;

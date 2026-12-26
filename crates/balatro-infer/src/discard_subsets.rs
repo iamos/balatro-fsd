@@ -52,11 +52,9 @@ fn suit_id(card: &balatro_core::CardView) -> u8 {
 }
 
 fn kept_straight_span(mut ranks: Vec<u8>) -> u8 {
-    if ranks.is_empty() {
+    let (Some(&hi_min), Some(&hi_max)) = (ranks.iter().min(), ranks.iter().max()) else {
         return 0;
-    }
-    let hi_min = *ranks.iter().min().unwrap();
-    let hi_max = *ranks.iter().max().unwrap();
+    };
     let hi_span = hi_max - hi_min;
     if ranks.contains(&14) {
         for r in ranks.iter_mut() {
@@ -64,9 +62,11 @@ fn kept_straight_span(mut ranks: Vec<u8>) -> u8 {
                 *r = 1;
             }
         }
-        let lo_min = *ranks.iter().min().unwrap();
-        let lo_max = *ranks.iter().max().unwrap();
-        hi_span.min(lo_max - lo_min)
+        if let (Some(&lo_min), Some(&lo_max)) = (ranks.iter().min(), ranks.iter().max()) {
+            hi_span.min(lo_max - lo_min)
+        } else {
+            hi_span
+        }
     } else {
         hi_span
     }

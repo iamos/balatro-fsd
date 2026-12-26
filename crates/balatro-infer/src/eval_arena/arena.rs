@@ -162,7 +162,17 @@ impl NativeEvalArenaCore {
             for chunk in arena.slots.chunks_mut(chunk_size) {
                 handles.push(s.spawn(move || -> Result<(), String> {
                     for slot in chunk {
-                        slot.start_next_game(next_idx, cfg)?;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            slot.start_next_game(next_idx, cfg)
+                        })) {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(err)) => return Err(err),
+                            Err(_) => {
+                                slot.metrics.upstream_panic_resets += 1;
+                                slot.active = false;
+                                slot.game = None;
+                            }
+                        }
                     }
                     Ok(())
                 }));
@@ -685,9 +695,17 @@ impl NativeEvalArenaCore {
                 handles.push(s.spawn(move || -> Result<(), String> {
                     for (slot, maybe_act) in slot_chunk.iter_mut().zip(act_chunk.iter()) {
                         if let Some((at, slot_idx, cm, tm)) = maybe_act {
-                            slot.step_pointer_action_internal(
-                                *at, *slot_idx, *cm, *tm, next_idx, cfg,
-                            )?;
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                slot.step_pointer_action_internal(
+                                    *at, *slot_idx, *cm, *tm, next_idx, cfg,
+                                )
+                            })) {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => return Err(err),
+                                Err(_) => {
+                                    slot.isolate_panicked_episode(next_idx, cfg)?;
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -815,7 +833,15 @@ impl NativeEvalArenaCore {
                                 Some(f) if *f >= 0 => Some(*f as usize),
                                 _ => None,
                             };
-                            slot.step_action_internal(*act, *maybe_card, follow, next_idx, cfg)?;
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                slot.step_action_internal(*act, *maybe_card, follow, next_idx, cfg)
+                            })) {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(err)) => return Err(err),
+                                Err(_) => {
+                                    slot.isolate_panicked_episode(next_idx, cfg)?;
+                                }
+                            }
                         }
                     }
                     Ok(())
@@ -1137,6 +1163,7 @@ impl NativeEvalArenaCore {
             "card_mask_attempts": agg.card_mask_attempts,
             "card_mask_fallbacks": agg.card_mask_fallbacks,
             "guard_overrides": agg.guard_overrides,
+            "upstream_panic_resets": agg.upstream_panic_resets,
             "wins": agg.wins,
             "win_rate": agg.wins as f64 / n_games_f,
             "mean_ante": agg.total_ante as f64 / n_games_f,

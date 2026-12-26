@@ -2183,3 +2183,184 @@ fn physics_summary_env_reset_and_step_are_finite_snapshot_coupled_and_reserved_z
     assert!(s2.values.iter().all(|v| v.is_finite()));
     assert!(s2.values[50..].iter().all(|&v| v == 0.0));
 }
+
+#[test]
+fn test_round_275_sort_id_violation_sanitized_on_fdr_restore() {
+    let mut game = Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 8,
+        seed: "ROUND275_SORTID_REPRO".to_string(),
+        challenge: None,
+    })
+    .expect("new_run");
+    game.step(&Action::SelectBlind).expect("select blind");
+
+    // Simulate a card in hand carrying sort_id >= 64 while next_sort_id <= 64 (the exact
+    // condition that panics at jackdaw-core/src/round.rs:275:17 with "len is 1, index is 1").
+    let hand_card_id = game.gs.areas.hand().get(0).expect("hand card").sort_id;
+    let mut hand_card = game.gs.areas.remove(AreaId::Hand, 0);
+    hand_card.sort_id = 77;
+    game.gs.areas.push(AreaId::Hand, hand_card);
+    // Also place a non-playing joker card with an even higher sort_id (95).
+    let ctx = game.cost_context(AreaId::Jokers);
+    let mut joker = jackdaw_core::card::Card::new(95, centers::J_JOKER, None, 0.0, &ctx);
+    joker.sort_id = 95;
+    game.gs.areas.emplace(AreaId::Jokers, joker, false, false);
+    let _ = hand_card_id;
+    game.gs.sim.next_sort_id = 53;
+
+    // Verify sanitize_game_sort_ids repairs next_sort_id strictly above ALL cards (95 -> 96).
+    sanitize_game_sort_ids(&mut game);
+    assert!(game.gs.sim.next_sort_id > 95);
+
+    // Re-corrupt playing card + next_sort_id and verify reseed_fdr_restored_game also repairs it.
+    game.gs.sim.next_sort_id = 53;
+    reseed_fdr_restored_game(&mut game, "ROUND275_RESEEDED");
+    assert!(game.gs.sim.next_sort_id > 95);
+
+    // Verify the repaired game completes steps without hitting round.rs:275:17.
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "ROUND275_ENV_".to_string(),
+        50,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(123)).expect("reset");
+    env.game = Some(game);
+    let mut obs = vec![0.0f32; HYBRID_OBS_DIM];
+    let mut mask = vec![0u8; NUM_MACRO_ACTIONS];
+    env.write_into(&mut obs, &mut mask, NUM_MACRO_ACTIONS);
+    assert!(obs.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_reset_env_guarded_recovers_after_repeated_panics() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "RESET_CHAOS_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(1)).expect("initial reset");
+
+    let mut calls = 0usize;
+    let panicked = vec_pool::reset_env_guarded_with(&mut env, true, |e, seed| {
+        calls += 1;
+        if calls <= 4 {
+            panic!("synthetic reset panic #{calls}");
+        }
+        assert!(seed.is_some(), "retry must pass fresh non-FDR seed");
+        e.reset_inner(seed, true)
+    })
+    .expect("reset_env_guarded must recover after repeated panics");
+
+    assert!(panicked);
+    assert_eq!(calls, 5);
+    assert!(env.game.is_some());
+    assert!(env.physics_summary.values.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_step_env_guarded_recovers_with_cleared_state() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "STEP_CHAOS_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(99)).expect("initial reset");
+    let ended_seed = env.current_run_seed.clone();
+    let ended_stake = env.current_stake;
+    let ended_ante = env.snapshot.ante;
+
+    let out = vec_pool::step_env_guarded(&mut env, |e| {
+        // Corrupt env.game right before panicking to verify recovery resets cleanly.
+        if let Some(g) = e.game.as_mut() {
+            g.gs.sim.next_sort_id = 1;
+        }
+        panic!("synthetic step panic with corrupted state");
+    })
+    .expect("step_env_guarded must recover");
+
+    assert!(out.upstream_panic_reset);
+    assert!(out.truncated);
+    assert!(!out.done);
+    assert_eq!(out.episode_seed.as_deref(), Some(ended_seed.as_str()));
+    assert_eq!(out.episode_stake, ended_stake);
+    assert_eq!(out.ante, ended_ante);
+    assert!(env.game.is_some());
+}
+
+#[test]
+fn test_vec_pool_poisoned_mutex_and_early_drop_no_deadlock() {
+    let mut pool = HybridVecEnvCore::new_with_back_fdr(
+        8,
+        4,
+        8,
+        Vec::new(),
+        "POISON_CHAOS_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+        Some(centers::B_RED),
+        FdrConfig::default(),
+    )
+    .expect("pool init");
+
+    // Deliberately poison cmd_state and done_err mutexes via caught unwinds on a helper thread.
+    let shared_clone = Arc::clone(&pool.shared);
+    let _ = thread::spawn(move || {
+        let _g = shared_clone.cmd_state.lock().unwrap();
+        panic!("poison cmd_state");
+    })
+    .join();
+    let shared_clone2 = Arc::clone(&pool.shared);
+    let _ = thread::spawn(move || {
+        let _g = shared_clone2.done_err.lock().unwrap();
+        panic!("poison done_err");
+    })
+    .join();
+    assert!(pool.shared.cmd_state.is_poisoned());
+    assert!(pool.shared.done_err.is_poisoned());
+
+    // Pool must still reset, step, report steering JSON, and Drop cleanly with zero hang.
+    let mut obs = vec![0.0f32; 8 * HYBRID_OBS_DIM];
+    let mut mask = vec![0u8; 8 * NUM_MACRO_ACTIONS];
+    pool.reset_all_into(&mut obs, &mut mask)
+        .expect("reset after mutex poison");
+    let acts = vec![0usize; 8];
+    pool.step_batch_into(&acts, &mut obs, &mut mask)
+        .expect("step after mutex poison");
+    let s: Value = serde_json::from_str(&pool.steering_metrics_json()).expect("steering json");
+    assert_eq!(s["upstream_panic_resets"], 0);
+    drop(pool);
+}

@@ -222,7 +222,12 @@ impl SteeringMetrics {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn to_json(&self) -> Value {
+        self.to_json_with_panic_resets(self.upstream_panic_resets)
+    }
+
+    pub(super) fn to_json_with_panic_resets(&self, total_panics: u64) -> Value {
         let losses_f = self.losses.max(1) as f64;
         let episodes_f = self.episodes_finished.max(1) as f64;
         let available_dec_f = self.reroll_boss_available_decisions.max(1) as f64;
@@ -247,7 +252,7 @@ impl SteeringMetrics {
             "wins": self.wins,
             "losses": self.losses,
             "truncated": self.truncated,
-            "upstream_panic_resets": self.upstream_panic_resets,
+            "upstream_panic_resets": total_panics,
             "win_rate_pct": (self.wins as f64 / episodes_f) * 100.0,
             "death_ante_buckets": {
                 "ante_1_3": self.deaths_ante_1_3,

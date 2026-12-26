@@ -23,20 +23,17 @@ impl Hasher for FxHasher {
     }
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
-        while bytes.len() >= 8 {
-            let chunk = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
-            self.add_to_hash(chunk);
-            bytes = &bytes[8..];
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.add_to_hash(u64::from_ne_bytes(*chunk));
+            bytes = rest;
         }
-        if bytes.len() >= 4 {
-            let chunk = u32::from_ne_bytes(bytes[..4].try_into().unwrap());
-            self.add_to_hash(u64::from(chunk));
-            bytes = &bytes[4..];
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.add_to_hash(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
         }
-        if bytes.len() >= 2 {
-            let chunk = u16::from_ne_bytes(bytes[..2].try_into().unwrap());
-            self.add_to_hash(u64::from(chunk));
-            bytes = &bytes[2..];
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            self.add_to_hash(u64::from(u16::from_ne_bytes(*chunk)));
+            bytes = rest;
         }
         if let Some(&b) = bytes.first() {
             self.add_to_hash(u64::from(b));
@@ -1422,15 +1419,13 @@ pub fn compute_physics_hint_cached_with_detail(
         cache.sorted_deck_key = Some(deck_key);
         cache.sorted_deck = Some(Arc::new(sorted_deck_vec));
     }
-    let full_deck_hash = cache
-        .full_deck_hash
-        .expect("sorted deck cache always sets full_deck_hash");
-    let sorted_deck = Arc::clone(
-        cache
-            .sorted_deck
-            .as_ref()
-            .expect("sorted deck cache always sets sorted_deck"),
-    );
+    let (Some(full_deck_hash), Some(sorted_deck)) = (
+        cache.full_deck_hash,
+        cache.sorted_deck.as_ref().map(Arc::clone),
+    ) else {
+        cache.clear();
+        return (PhysicsHint::default(), default_detail);
+    };
     let key = PhysicsProbeKey {
         ante,
         round,

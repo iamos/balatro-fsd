@@ -421,32 +421,42 @@ impl ClosedLoopRollout {
                 .map(|g| g.gs.phase)
                 .unwrap_or(Phase::GameOver);
             let is_play = matches!(action, Action::PlayHand(_));
-            let step_ok = world
-                .game
-                .as_mut()
-                .is_some_and(|g| g.step_in_place(&action).is_ok());
-            if !step_ok {
-                world.status = CL_STATUS_ABORTED;
-                continue;
-            }
-            world.steps_done = world.steps_done.saturating_add(1);
-            if is_play {
-                world.plays_done = world.plays_done.saturating_add(1);
-            }
-            advance_auto_steps(world);
-            update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
-            if world.status != CL_STATUS_RUNNING {
-                if world.status == CL_STATUS_CLEARED {
-                    prepare_observation(world, version);
+            let step_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let step_ok = world
+                    .game
+                    .as_mut()
+                    .is_some_and(|g| g.step_in_place(&action).is_ok());
+                if !step_ok {
+                    world.status = CL_STATUS_ABORTED;
+                    return false;
                 }
-                continue;
+                world.steps_done = world.steps_done.saturating_add(1);
+                if is_play {
+                    world.plays_done = world.plays_done.saturating_add(1);
+                }
+                advance_auto_steps(world);
+                update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
+                if world.status != CL_STATUS_RUNNING {
+                    if world.status == CL_STATUS_CLEARED {
+                        prepare_observation(world, version);
+                    }
+                    return false;
+                }
+                if Instant::now() >= self.deadline {
+                    world.status = CL_STATUS_ABORTED;
+                    return false;
+                }
+                prepare_observation(world, version);
+                true
+            }));
+            match step_outcome {
+                Ok(true) => running += 1,
+                Ok(false) => {}
+                Err(_) => {
+                    world.game = None;
+                    world.status = CL_STATUS_ABORTED;
+                }
             }
-            if Instant::now() >= self.deadline {
-                world.status = CL_STATUS_ABORTED;
-                continue;
-            }
-            prepare_observation(world, version);
-            running += 1;
         }
         Ok(running)
     }
@@ -676,52 +686,56 @@ pub fn start_closed_loop_rollout(
                 }
                 let mut game = base.clone();
                 let k = cand * worlds_per_candidate + w_idx;
-                reseed_and_shuffle_remaining_deck_with_scratch(
-                    &mut game,
-                    public_seed,
-                    k,
-                    &mut leaf,
-                );
-                let snap0 = extract_snapshot(&game);
-                let (mask0, pm0) = extract_action_mask_and_pointer_mask(&game);
-                let policy = ClosedLoopActionPolicy;
-                let mut rerolls = 0usize;
-                let resolution = resolve_pointer_action(
-                    at as usize,
-                    slot as usize,
-                    cm,
-                    tm,
-                    game.gs.phase,
-                    &snap0,
-                    &mask0,
-                    &pm0,
-                    &policy,
-                    &mut rerolls,
-                );
-                let Ok(resolution) = resolution else {
-                    world.status = CL_STATUS_INVALID;
-                    worlds.push(world);
-                    continue;
-                };
-                let prev_phase = game.gs.phase;
-                let action = resolution.action;
-                let is_play = matches!(action, Action::PlayHand(_));
-                if game.step_in_place(&action).is_err() {
-                    world.status = CL_STATUS_INVALID;
-                    worlds.push(world);
-                    continue;
-                }
-                world.game = Some(game);
-                world.rerolls_this_shop = rerolls;
-                world.steps_done = 1;
-                world.plays_done = u32::from(is_play);
-                advance_auto_steps(&mut world);
-                update_world_status(&mut world, mode, prev_phase, max_play_actions, max_steps);
-                if world.status == CL_STATUS_RUNNING && Instant::now() >= deadline {
+                let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    reseed_and_shuffle_remaining_deck_with_scratch(
+                        &mut game,
+                        public_seed,
+                        k,
+                        &mut leaf,
+                    );
+                    let snap0 = extract_snapshot(&game);
+                    let (mask0, pm0) = extract_action_mask_and_pointer_mask(&game);
+                    let policy = ClosedLoopActionPolicy;
+                    let mut rerolls = 0usize;
+                    let resolution = resolve_pointer_action(
+                        at as usize,
+                        slot as usize,
+                        cm,
+                        tm,
+                        game.gs.phase,
+                        &snap0,
+                        &mask0,
+                        &pm0,
+                        &policy,
+                        &mut rerolls,
+                    );
+                    let Ok(resolution) = resolution else {
+                        world.status = CL_STATUS_INVALID;
+                        return;
+                    };
+                    let prev_phase = game.gs.phase;
+                    let action = resolution.action;
+                    let is_play = matches!(action, Action::PlayHand(_));
+                    if game.step_in_place(&action).is_err() {
+                        world.status = CL_STATUS_INVALID;
+                        return;
+                    }
+                    world.game = Some(game);
+                    world.rerolls_this_shop = rerolls;
+                    world.steps_done = 1;
+                    world.plays_done = u32::from(is_play);
+                    advance_auto_steps(&mut world);
+                    update_world_status(&mut world, mode, prev_phase, max_play_actions, max_steps);
+                    if world.status == CL_STATUS_RUNNING && Instant::now() >= deadline {
+                        world.status = CL_STATUS_ABORTED;
+                    }
+                    if world.status == CL_STATUS_RUNNING || world.status == CL_STATUS_CLEARED {
+                        prepare_observation(&mut world, version);
+                    }
+                }));
+                if init_res.is_err() {
+                    world.game = None;
                     world.status = CL_STATUS_ABORTED;
-                }
-                if world.status == CL_STATUS_RUNNING || world.status == CL_STATUS_CLEARED {
-                    prepare_observation(&mut world, version);
                 }
                 worlds.push(world);
             }
