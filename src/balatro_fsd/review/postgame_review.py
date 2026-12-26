@@ -1152,6 +1152,7 @@ class ReviewConfig:
     cuda_copy_stream: bool = False
     rayon_threads: int = 4
     pool_obs_check_finite: bool = True
+    save_all_candidates: bool = False
 
     def validate(self) -> None:
         validate_exit_train_seed_range(self.seeds_start, self.num_seeds)
@@ -2122,6 +2123,7 @@ class PooledClosedLoopBackend:
         self._occ_pct_sum = 0.0
         self._occ_samples = 0
         self._occ_peak_active = 0
+        self._occ_min_pct = 100.0
 
     def _add_timing(self, key: str, elapsed_s: float) -> None:
         if self.timing is not None:
@@ -2131,7 +2133,9 @@ class PooledClosedLoopBackend:
         active = sum(s.active_slots for s in self.subpools)
         total_capacity = max(1, self.num_subpools * self.capacity)
         self._occ_peak_active = max(self._occ_peak_active, active)
-        self._occ_pct_sum += 100.0 * float(active) / float(total_capacity)
+        pct = 100.0 * float(active) / float(total_capacity)
+        self._occ_min_pct = min(self._occ_min_pct, pct)
+        self._occ_pct_sum += pct
         self._occ_samples += 1
 
     def _write_metrics(self) -> None:
@@ -2147,6 +2151,9 @@ class PooledClosedLoopBackend:
         self.metrics["pool_peak_active_slots"] = float(self._occ_peak_active)
         self.metrics["pool_peak_slot_occupancy_pct"] = (
             100.0 * float(self._occ_peak_active) / float(total_capacity)
+        )
+        self.metrics["pool_min_slot_occupancy_pct"] = (
+            float(self._occ_min_pct) if self._occ_samples > 0 else 0.0
         )
         for idx, sub in enumerate(self.subpools):
             self.metrics[f"pool_{idx}_assigned_tasks"] = float(sub.assigned_tasks)
@@ -3894,6 +3901,7 @@ def build_autopsy_report(
             "pool_subpools": int(config.pool_subpools),
             "cuda_copy_stream": bool(config.cuda_copy_stream),
             "rayon_threads": int(config.rayon_threads),
+            "save_all_candidates": bool(config.save_all_candidates),
             "n_slots": int(config.n_slots),
             "n_threads": int(config.n_threads),
         },
@@ -3945,7 +3953,13 @@ def _public_obs_b64(arr: Any) -> str:
     ).decode("ascii")
 
 
-def _record_from_review(index: int, review: InflectionReview, rollouts_k: int) -> dict[str, Any]:
+def _record_from_review(
+    index: int,
+    review: InflectionReview,
+    rollouts_k: int,
+    *,
+    include_candidate_meta: bool = False,
+) -> dict[str, Any]:
     if np is None:
         raise RuntimeError("numpy is required to serialize ExIt records")
     if review.public_obs is None:
@@ -4013,6 +4027,10 @@ def _record_from_review(index: int, review: InflectionReview, rollouts_k: int) -
         "rollouts_k": int(rollouts_k),
         "candidates": candidates_json,
     }
+    if include_candidate_meta:
+        record["is_accepted"] = bool(review.accepted)
+        record["best_z_score"] = _round_or_none(review.z_score)
+        record["candidate_count"] = int(len(review.candidates))
     return _json_safe(record)
 
 
@@ -4030,16 +4048,40 @@ def write_exit_dataset(
     out_path: str | Path,
     *,
     include_rejected: bool = False,
+    save_all_candidates: bool = False,
 ) -> dict[str, Path]:
-    """Write verified ExIt dataset JSONL metadata + NPZ public arrays."""
+    """Write verified ExIt dataset JSONL metadata + NPZ public arrays.
+
+    ``save_all_candidates=True`` opts into the GISE schema: all analyzed
+    inflections (accepted and rejected) are saved with the full M-candidate
+    action/value/uncertainty/prior arrays. Default False preserves the legacy
+    accepted-only hard-CE dataset schema exactly.
+    """
     if np is None:
         raise RuntimeError("numpy is required to write the ExIt dataset")
     jsonl_path, npz_path = _dataset_paths(out_path)
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     npz_path.parent.mkdir(parents=True, exist_ok=True)
-    selected = [
-        r for r in reviews if bool(r.accepted) or (include_rejected and r.public_obs)
-    ]
+    if save_all_candidates:
+        selected = [r for r in reviews if r.public_obs is not None]
+    else:
+        selected = [
+            r for r in reviews if bool(r.accepted) or (include_rejected and r.public_obs)
+        ]
+    candidate_max_m = max((len(r.candidates) for r in selected), default=0)
+    candidate_arrays: dict[str, list[Any]] = {
+        "candidate_action_types": [],
+        "candidate_entity_slots": [],
+        "candidate_card_masks": [],
+        "candidate_target_masks": [],
+        "candidate_mean_pwin": [],
+        "candidate_se_pwin": [],
+        "candidate_prior_logp": [],
+        "candidate_valid_mask": [],
+        "candidate_count": [],
+        "is_accepted": [],
+        "best_z_score": [],
+    }
     records: list[dict[str, Any]] = []
     arrays: dict[str, list[Any]] = {
         "global_obs": [],
@@ -4085,8 +4127,50 @@ def write_exit_dataset(
     }
     for idx, review in enumerate(selected):
         rollouts_k = int(review.candidates[0].n_rollouts) if review.candidates else 0
-        record = _record_from_review(idx, review, rollouts_k)
+        record = _record_from_review(
+            idx,
+            review,
+            rollouts_k,
+            include_candidate_meta=bool(save_all_candidates),
+        )
         records.append(record)
+        if save_all_candidates:
+            m = len(review.candidates)
+            at_row = np.zeros((candidate_max_m,), dtype=np.uint8)
+            es_row = np.zeros((candidate_max_m,), dtype=np.uint8)
+            cm_row = np.zeros((candidate_max_m,), dtype=np.uint32)
+            tm_row = np.zeros((candidate_max_m,), dtype=np.uint32)
+            mean_row = np.zeros((candidate_max_m,), dtype=np.float32)
+            se_row = np.zeros((candidate_max_m,), dtype=np.float32)
+            prior_row = np.full((candidate_max_m,), np.nan, dtype=np.float32)
+            valid_row = np.zeros((candidate_max_m,), dtype=np.uint8)
+            for ci, cand in enumerate(review.candidates):
+                at_row[ci] = np.uint8(int(cand.action.action_type))
+                es_row[ci] = np.uint8(int(cand.action.entity_slot))
+                cm_row[ci] = np.uint32(int(cand.action.card_mask))
+                tm_row[ci] = np.uint32(int(cand.action.target_mask))
+                mean_row[ci] = np.float32(
+                    float(cand.mean_pwin) if math.isfinite(float(cand.mean_pwin)) else 0.0
+                )
+                se_row[ci] = np.float32(
+                    float(cand.se_pwin) if math.isfinite(float(cand.se_pwin)) else 0.0
+                )
+                if cand.policy_logp is not None and math.isfinite(float(cand.policy_logp)):
+                    prior_row[ci] = np.float32(float(cand.policy_logp))
+                valid_row[ci] = np.uint8(1 if bool(cand.valid) else 0)
+            candidate_arrays["candidate_action_types"].append(at_row)
+            candidate_arrays["candidate_entity_slots"].append(es_row)
+            candidate_arrays["candidate_card_masks"].append(cm_row)
+            candidate_arrays["candidate_target_masks"].append(tm_row)
+            candidate_arrays["candidate_mean_pwin"].append(mean_row)
+            candidate_arrays["candidate_se_pwin"].append(se_row)
+            candidate_arrays["candidate_prior_logp"].append(prior_row)
+            candidate_arrays["candidate_valid_mask"].append(valid_row)
+            candidate_arrays["candidate_count"].append(np.int32(m))
+            candidate_arrays["is_accepted"].append(np.uint8(1 if review.accepted else 0))
+            candidate_arrays["best_z_score"].append(
+                np.float32(float(review.z_score) if math.isfinite(float(review.z_score)) else 0.0)
+            )
         obs = review.public_obs
         assert obs is not None
         arrays["global_obs"].append(np.asarray(obs.global_obs, dtype=np.float32))
@@ -4142,6 +4226,8 @@ def write_exit_dataset(
         "schema": np.asarray(SCHEMA_EXIT_DATASET),
         "n_records": np.asarray(len(records), dtype=np.int64),
     }
+    if save_all_candidates:
+        arrays.update(candidate_arrays)
     for key, values in arrays.items():
         if not values:
             if key in ("seed_ids", "phases", "categories"):
@@ -4156,6 +4242,21 @@ def write_exit_dataset(
                 )
             elif key == "macro_action_mask":
                 npz_payload[key] = np.zeros((0, NUM_MACRO_ACTIONS), dtype=np.uint8)
+            elif key.startswith("candidate_"):
+                if key in ("candidate_mean_pwin", "candidate_se_pwin", "candidate_prior_logp"):
+                    npz_payload[key] = np.zeros((0, 0), dtype=np.float32)
+                elif key == "candidate_count":
+                    npz_payload[key] = np.zeros((0,), dtype=np.int32)
+                elif key == "candidate_valid_mask":
+                    npz_payload[key] = np.zeros((0, 0), dtype=np.uint8)
+                elif key == "candidate_action_types" or key == "candidate_entity_slots":
+                    npz_payload[key] = np.zeros((0, 0), dtype=np.uint8)
+                elif key == "candidate_card_masks" or key == "candidate_target_masks":
+                    npz_payload[key] = np.zeros((0, 0), dtype=np.uint32)
+                elif key == "best_z_score":
+                    npz_payload[key] = np.zeros((0,), dtype=np.float32)
+                else:
+                    npz_payload[key] = np.zeros((0,), dtype=np.uint8)
             else:
                 npz_payload[key] = np.asarray([], dtype=np.float64)
         else:
@@ -4211,6 +4312,7 @@ def run_postgame_review(
             "pool_avg_slot_occupancy_pct",
             "pool_peak_active_slots",
             "pool_peak_slot_occupancy_pct",
+            "pool_min_slot_occupancy_pct",
         ):
             metrics_out[key] = 0.0
     if timing_out is not None:
@@ -4285,7 +4387,11 @@ def run_postgame_review(
             reviews.extend(seed_reviews)
     if timing_out is not None:
         timing_out["phase2_total_s"] = time.perf_counter() - t_phase2
-    dataset_paths = write_exit_dataset(reviews, out_dataset)
+    dataset_paths = write_exit_dataset(
+        reviews,
+        out_dataset,
+        save_all_candidates=bool(config.save_all_candidates),
+    )
     report = build_autopsy_report(
         config=config,
         outcomes=outcomes,

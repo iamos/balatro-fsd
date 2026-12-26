@@ -322,6 +322,29 @@ def main() -> None:
         help="ExIt batch size sampled per PPO minibatch (default 256).",
     )
     parser.add_argument(
+        "--exit-loss-mode",
+        choices=["hard_ce", "gise_soft_kl"],
+        default="hard_ce",
+        help="ExIt loss: legacy hard top-1 CE (default) or Gumbel-improved soft KL.",
+    )
+    parser.add_argument(
+        "--gise-tau",
+        type=float,
+        default=0.15,
+        help="GISE soft-policy temperature for (Q - V_mix) / tau (default 0.15).",
+    )
+    parser.add_argument(
+        "--gise-hard-anchor-coef",
+        type=float,
+        default=0.25,
+        help="GISE accepted-row hard-CE anchor coefficient (default 0.25).",
+    )
+    parser.add_argument(
+        "--gise-se-weight",
+        action="store_true",
+        help="GISE opt-in: downweight rows with high candidate SE uncertainty.",
+    )
+    parser.add_argument(
         "--subset-ent-floor",
         type=float,
         default=0.0,
@@ -364,6 +387,24 @@ def main() -> None:
             "Load ema_state_dict weights instead of online state_dict when warm-starting "
             "from --checkpoint / --init-checkpoint."
         ),
+    )
+    parser.add_argument(
+        "--warmstart-shrink-alpha",
+        type=float,
+        default=1.0,
+        help="Warm-start Shrink-and-Perturb multiply factor (default 1.0 = OFF).",
+    )
+    parser.add_argument(
+        "--warmstart-perturb-std",
+        type=float,
+        default=0.0,
+        help="Warm-start Shrink-and-Perturb Gaussian std (default 0.0 = OFF).",
+    )
+    parser.add_argument(
+        "--warmstart-perturb-seed",
+        type=int,
+        default=0,
+        help="Deterministic CPU seed for warm-start perturbation noise.",
     )
     parser.add_argument(
         "--physics-skip-dim",

@@ -264,6 +264,9 @@ def main(argv: list[str] | None = None) -> int:
             "avg_slot_occupancy_pct": round(
                 float(metrics.get("pool_avg_slot_occupancy_pct", 0.0)), 3
             ),
+            "min_slot_occupancy_pct": round(
+                float(metrics.get("pool_min_slot_occupancy_pct", 0.0)), 3
+            ),
             "peak_active_slots": int(metrics.get("pool_peak_active_slots", 0.0)),
             "peak_slot_occupancy_pct": round(
                 float(metrics.get("pool_peak_slot_occupancy_pct", 0.0)), 3
@@ -292,6 +295,28 @@ def main(argv: list[str] | None = None) -> int:
         if wall_s > 0
         else 0.0,
     }
+    lines = [
+        "[bench] section                      seconds       %wall",
+        *[
+            f"[bench] {key:<28} {timing_s[key]:>10.4f} {timing_pct[key]:>9.2f}%"
+            for key in TIMING_KEYS
+        ],
+        f"[bench] occupancy avg={summary['occupancy']['avg_slot_occupancy_pct']:.2f}% "
+        f"min={summary['occupancy']['min_slot_occupancy_pct']:.2f}% "
+        f"peak={summary['occupancy']['peak_slot_occupancy_pct']:.2f}% "
+        f"slots={summary['occupancy']['total_slots']}",
+        f"[bench] memory peak_rss={memory['peak_rss_mb']:.2f} MiB"
+        + (
+            f" cuda_max_alloc={memory['device_max_memory_allocated_mb']:.2f} MiB"
+            if "device_max_memory_allocated_mb" in memory
+            else (
+                f" mps_driver={memory['device_driver_allocated_mb']:.2f} MiB"
+                if "device_driver_allocated_mb" in memory
+                else ""
+            )
+        ),
+    ]
+    print("\n".join(lines))
     rendered = json.dumps(summary, indent=2, ensure_ascii=False)
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)

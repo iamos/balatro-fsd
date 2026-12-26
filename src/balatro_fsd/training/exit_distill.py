@@ -159,6 +159,11 @@ class ExitDistillationDataset:
         self.best_entity_slot = np.ascontiguousarray(data["best_entity_slot"], dtype=np.int64)
         self.best_card_mask = np.ascontiguousarray(data["best_card_mask"], dtype=np.int64)
         self.best_target_mask = np.ascontiguousarray(data["best_target_mask"], dtype=np.int64)
+        self.best_card_mask = (
+            np.ascontiguousarray(data["best_card_mask"], dtype=np.int64)
+            if "best_card_mask" in data
+            else np.zeros(n, dtype=np.int64)
+        )
 
         best_play_slot = np.full(n, -1, dtype=np.int64)
         best_disc_slot = np.full(n, -1, dtype=np.int64)
@@ -177,6 +182,95 @@ class ExitDistillationDataset:
         self.categories = (
             [str(c) for c in data["categories"]] if "categories" in data else []
         )
+
+        # Optional GISE candidate arrays (absent in legacy hard-only v38a/v38b NPZ).
+        candidate_required = (
+            "candidate_action_types",
+            "candidate_entity_slots",
+            "candidate_card_masks",
+            "candidate_target_masks",
+            "candidate_mean_pwin",
+            "candidate_se_pwin",
+            "candidate_prior_logp",
+            "candidate_valid_mask",
+            "candidate_count",
+        )
+        self.has_gise_candidates = all(k in data for k in candidate_required)
+        self.candidate_m = 0
+        if self.has_gise_candidates:
+            cand_at = np.ascontiguousarray(data["candidate_action_types"], dtype=np.int64)
+            cand_es = np.ascontiguousarray(data["candidate_entity_slots"], dtype=np.int64)
+            cand_cm = np.ascontiguousarray(data["candidate_card_masks"], dtype=np.int64)
+            cand_tm = np.ascontiguousarray(data["candidate_target_masks"], dtype=np.int64)
+            cand_mean = np.ascontiguousarray(data["candidate_mean_pwin"], dtype=np.float32)
+            cand_se = np.ascontiguousarray(data["candidate_se_pwin"], dtype=np.float32)
+            cand_prior = np.ascontiguousarray(data["candidate_prior_logp"], dtype=np.float32)
+            cand_valid = np.ascontiguousarray(data["candidate_valid_mask"], dtype=np.bool_)
+            cand_count = np.ascontiguousarray(data["candidate_count"], dtype=np.int64).reshape(-1)
+            if cand_at.ndim != 2 or cand_at.shape[0] != n:
+                raise ValueError("GISE candidate arrays must have shape [N, M]")
+            self.candidate_m = int(cand_at.shape[1])
+            expected_shapes = (
+                cand_es.shape == cand_at.shape,
+                cand_cm.shape == cand_at.shape,
+                cand_tm.shape == cand_at.shape,
+                cand_mean.shape == cand_at.shape,
+                cand_se.shape == cand_at.shape,
+                cand_prior.shape == cand_at.shape,
+                cand_valid.shape == cand_at.shape,
+                cand_count.shape == (n,),
+            )
+            if not all(expected_shapes):
+                raise ValueError("GISE candidate array shape mismatch")
+            play_slot = np.full((n, self.candidate_m), -1, dtype=np.int64)
+            disc_slot = np.full((n, self.candidate_m), -1, dtype=np.int64)
+            for i in range(n):
+                for j in range(min(int(cand_count[i]), self.candidate_m)):
+                    at = int(cand_at[i, j])
+                    if at == _PTR_PLAY:
+                        play_slot[i, j] = _match_subset_slot(
+                            self.play_masks[i],
+                            self.play_counts[i],
+                            int(cand_cm[i, j]),
+                        )
+                    elif at == _PTR_DISCARD:
+                        disc_slot[i, j] = _match_subset_slot(
+                            self.disc_masks[i],
+                            self.disc_counts[i],
+                            int(cand_cm[i, j]),
+                        )
+            self.candidate_action_types = cand_at
+            self.candidate_entity_slots = cand_es
+            self.candidate_card_masks = cand_cm
+            self.candidate_target_masks = cand_tm
+            self.candidate_mean_pwin = cand_mean
+            self.candidate_se_pwin = cand_se
+            self.candidate_prior_logp = cand_prior
+            self.candidate_valid_mask = cand_valid
+            self.candidate_count = cand_count
+            self.candidate_play_slot = play_slot
+            self.candidate_disc_slot = disc_slot
+            self.is_accepted = np.ascontiguousarray(
+                data["is_accepted"] if "is_accepted" in data else data.get("accepted", np.zeros(n)),
+                dtype=np.bool_,
+            ).reshape(-1)
+            self.best_z_score = np.ascontiguousarray(
+                data.get("best_z_score", np.zeros(n)), dtype=np.float32
+            ).reshape(-1)
+        else:
+            self.candidate_action_types = None
+            self.candidate_entity_slots = None
+            self.candidate_card_masks = None
+            self.candidate_target_masks = None
+            self.candidate_mean_pwin = None
+            self.candidate_se_pwin = None
+            self.candidate_prior_logp = None
+            self.candidate_valid_mask = None
+            self.candidate_count = None
+            self.candidate_play_slot = None
+            self.candidate_disc_slot = None
+            self.is_accepted = None
+            self.best_z_score = None
 
     def _slice_groups(
         self, idx: np.ndarray, device: torch.device, model: Any
@@ -271,6 +365,9 @@ class ExitDistillationDataset:
             "best_target_mask": torch.from_numpy(
                 np.ascontiguousarray(self.best_target_mask[idx])
             ).to(device=device, dtype=torch.long),
+            "best_card_mask": torch.from_numpy(
+                np.ascontiguousarray(self.best_card_mask[idx])
+            ).to(device=device, dtype=torch.long),
             "best_play_slot": torch.from_numpy(
                 np.ascontiguousarray(self.best_play_slot[idx])
             ).to(device=device, dtype=torch.long),
@@ -284,7 +381,325 @@ class ExitDistillationDataset:
             batch["physics_summary"] = torch.from_numpy(
                 np.ascontiguousarray(self.physics_summary[idx, :ps_dim])
             ).to(device=device, dtype=torch.float32)
+        if self.has_gise_candidates:
+            batch.update(
+                {
+                    "candidate_action_types": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_action_types[idx])
+                    ).to(device=device, dtype=torch.long),
+                    "candidate_entity_slots": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_entity_slots[idx])
+                    ).to(device=device, dtype=torch.long),
+                    "candidate_card_masks": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_card_masks[idx])
+                    ).to(device=device, dtype=torch.long),
+                    "candidate_target_masks": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_target_masks[idx])
+                    ).to(device=device, dtype=torch.long),
+                    "candidate_mean_pwin": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_mean_pwin[idx])
+                    ).to(device=device, dtype=torch.float32),
+                    "candidate_se_pwin": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_se_pwin[idx])
+                    ).to(device=device, dtype=torch.float32),
+                    "candidate_prior_logp": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_prior_logp[idx])
+                    ).to(device=device, dtype=torch.float32),
+                    "candidate_valid_mask": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_valid_mask[idx])
+                    ).to(device=device, dtype=torch.bool),
+                    "candidate_count": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_count[idx])
+                    ).to(device=device, dtype=torch.long),
+                    "is_accepted": torch.from_numpy(
+                        np.ascontiguousarray(self.is_accepted[idx])
+                    ).to(device=device, dtype=torch.bool),
+                    "best_z_score": torch.from_numpy(
+                        np.ascontiguousarray(self.best_z_score[idx])
+                    ).to(device=device, dtype=torch.float32),
+                    "candidate_play_slot": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_play_slot[idx])
+                    ).to(device=device, dtype=torch.long),
+                    "candidate_disc_slot": torch.from_numpy(
+                        np.ascontiguousarray(self.candidate_disc_slot[idx])
+                    ).to(device=device, dtype=torch.long),
+                }
+            )
         return batch
+
+
+def _gise_candidate_total_logprobs(
+    model: Any,
+    batch: dict[str, Any],
+    *,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute fp32 factorized total log π_θ(a_i|s) for all M candidates in a batch.
+
+    Returns (total_logp [B,M], legal_mask [B,M], valid_row_any [B]).
+    Uses one dense backbone forward and one teacher-forced card/subset scoring
+    pass over flattened candidates; all math is fp32 and Public-State-Only.
+    """
+    cand_at = batch["candidate_action_types"].to(device=device, dtype=torch.long)
+    cand_es = batch["candidate_entity_slots"].to(device=device, dtype=torch.long)
+    cand_tm = batch["candidate_target_masks"].to(device=device, dtype=torch.long)
+    bsz, m = int(cand_at.shape[0]), int(cand_at.shape[1])
+    at_mask = batch["action_type_mask"].to(device=device, dtype=torch.bool)
+    ent_mask = batch["entity_mask"].to(device=device, dtype=torch.bool)
+    fw_kwargs: dict[str, Any] = {
+        "entity_mask": ent_mask,
+        "compute_pointer_entity": True,
+        "compute_aux_heads": False,
+    }
+    if bool(getattr(model, "use_physics_skip", False)) and "physics_summary" in batch:
+        fw_kwargs["physics_summary"] = batch["physics_summary"]
+    out = model(
+        batch["global"],
+        batch["groups"],
+        batch["cat_ids"],
+        batch["pad_mask"],
+        privileged=None,
+        **fw_kwargs,
+    )
+    policy_logits = out["policy_logits"].float()
+    n_types = int(policy_logits.shape[-1])
+    safe_at = cand_at.clamp(0, max(0, n_types - 1))
+    row_idx = torch.arange(bsz, device=device).unsqueeze(1).expand(bsz, m)
+    logp_type_all = F.log_softmax(
+        policy_logits.masked_fill(~at_mask, -1.0e9), dim=-1
+    )
+    type_lp = logp_type_all[row_idx, safe_at].float()
+
+    ent_lp = torch.zeros((bsz, m), dtype=torch.float32, device=device)
+    ent_logits_in = out.get("pointer_entity_logits")
+    if ent_logits_in is None:
+        raise RuntimeError("GISE requires dense pointer_entity_logits")
+    if ent_logits_in.ndim == 3:
+        n_at = int(ent_logits_in.shape[1])
+        safe_at_e = cand_at.clamp(0, max(0, n_at - 1))
+        ent_sel = ent_logits_in.float()[row_idx, safe_at_e]  # [B,M,49]
+        if ent_mask.ndim == 3:
+            n_at_m = int(ent_mask.shape[1])
+            em_sel = ent_mask[:, :n_at_m, : ent_sel.shape[-1]]
+            em_sel = em_sel[row_idx, safe_at_e.clamp(0, n_at_m - 1)]
+        else:
+            em_sel = ent_mask[:, None, : ent_sel.shape[-1]].expand(bsz, m, -1)
+        safe_slot = cand_es.clamp(0, ent_sel.shape[-1] - 1)
+        logp_ent_all = F.log_softmax(ent_sel.masked_fill(~em_sel, -1.0e9), dim=-1)
+        gathered = logp_ent_all.gather(-1, safe_slot.unsqueeze(-1)).squeeze(-1)
+        use_ent = torch.zeros((bsz, m), dtype=torch.bool, device=device)
+        for t_id in _ENTITY_ACTION_SET:
+            use_ent = use_ent | (cand_at == int(t_id))
+        slot_legal = em_sel.gather(-1, safe_slot.unsqueeze(-1)).squeeze(-1)
+        ent_lp = torch.where(use_ent & slot_legal, gathered.float(), torch.zeros_like(gathered))
+    else:
+        raise RuntimeError("GISE requires dense [B,17,49] pointer_entity_logits")
+
+    # Teacher-forced card-target log-prob over flattened candidates.
+    card_lp = torch.zeros((bsz, m), dtype=torch.float32, device=device)
+    if (
+        hasattr(model, "_pointer_card_target_terms")
+        and out.get("pointer_encoded") is not None
+        and out.get("hand_out") is not None
+        and out.get("hand_pad_mask") is not None
+        and "card_active" in batch
+    ):
+        def _rep(x: torch.Tensor, width: int | None = None) -> torch.Tensor:
+            t = x.reshape(bsz, width).long() if width is not None else x
+            return t.repeat_interleave(m, dim=0)
+
+        encoded_rep = _rep(out["pointer_encoded"])
+        hand_rep = _rep(out["hand_out"])
+        pad_rep = _rep(batch["pad_mask"])
+        card_logp_flat, _ = model._pointer_card_target_terms(
+            encoded_rep,
+            hand_rep,
+            pad_rep,
+            cand_at.reshape(-1),
+            cand_es.reshape(-1),
+            cand_tm.reshape(-1),
+            _rep(batch["card_active"]),
+            _rep(batch["card_min"]),
+            _rep(batch["card_max"]),
+            _rep(batch["card_allowed"]),
+            _rep(batch["card_forced"]),
+        )
+        card_lp = card_logp_flat.float().reshape(bsz, m)
+
+    # Subset log-prob over flattened candidates.
+    sub_lp = torch.zeros((bsz, m), dtype=torch.float32, device=device)
+    if (
+        bool(getattr(model, "enable_subset_scorer", False))
+        and out.get("hand_out") is not None
+        and "candidate_play_slot" in batch
+        and "candidate_disc_slot" in batch
+    ):
+        flat_at = cand_at.reshape(-1)
+        hand_valid = ~out["hand_pad_mask"]
+        cls_rep = out["features"].repeat_interleave(m, dim=0)
+        hand_rep = out["hand_out"].repeat_interleave(m, dim=0)
+        hvalid_rep = hand_valid.repeat_interleave(m, dim=0)
+        flat_sub = torch.zeros((bsz * m,), dtype=torch.float32, device=device)
+        for at_const, scorer, masks_key, feats_key, counts_key, slot_key in (
+            (_PTR_PLAY, model.play_scorer, "play_masks", "play_feats", "play_counts", "candidate_play_slot"),
+            (_PTR_DISCARD, model.disc_scorer, "disc_masks", "disc_feats", "disc_counts", "candidate_disc_slot"),
+        ):
+            masks_rep = batch[masks_key].repeat_interleave(m, dim=0)
+            feats_rep = batch[feats_key].repeat_interleave(m, dim=0)
+            counts_rep = batch[counts_key].repeat_interleave(m, dim=0)
+            slots_flat = batch[slot_key].reshape(-1)
+            act_mask = (flat_at == at_const) & (slots_flat >= 0) & (counts_rep > 0)
+            idx_a = torch.nonzero(act_mask, as_tuple=False).squeeze(1)
+            if idx_a.numel() == 0:
+                continue
+            s_logits = scorer(
+                cls_rep.index_select(0, idx_a),
+                hand_rep.index_select(0, idx_a),
+                hvalid_rep.index_select(0, idx_a),
+                masks_rep.index_select(0, idx_a),
+                feats_rep.index_select(0, idx_a),
+                counts_rep.index_select(0, idx_a),
+            ).float()
+            cnt_a = counts_rep.index_select(0, idx_a)
+            tgt_a = slots_flat.index_select(0, idx_a)
+            s_valid = (
+                torch.arange(s_logits.shape[1], device=device).unsqueeze(0)
+                < cnt_a.unsqueeze(1)
+            )
+            s_logp = F.log_softmax(s_logits.masked_fill(~s_valid, -1.0e9), dim=-1)
+            chosen_lp = s_logp.gather(1, tgt_a.unsqueeze(1)).squeeze(1)
+            flat_sub.index_copy_(0, idx_a, chosen_lp)
+        sub_lp = flat_sub.reshape(bsz, m)
+
+    total_lp = (type_lp + ent_lp + card_lp + sub_lp).float()
+    legal = batch["candidate_valid_mask"].to(device=device, dtype=torch.bool)
+    if "candidate_count" in batch:
+        cnt = batch["candidate_count"].to(device=device, dtype=torch.long).reshape(-1)
+        cols = torch.arange(m, device=device).unsqueeze(0)
+        legal = legal & (cols < cnt.unsqueeze(1))
+    at_legal = at_mask[row_idx, safe_at]
+    legal = legal & at_legal
+    total_lp = torch.where(
+        legal, total_lp, torch.full_like(total_lp, -1.0e9)
+    )
+    return total_lp.float(), legal, legal.any(dim=-1)
+
+
+def compute_gise_soft_target(
+    batch: dict[str, Any],
+    *,
+    device: torch.device,
+    gise_tau: float = 0.15,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute fp32 Gumbel-improved candidate target distribution.
+
+    Returns (pi_imp, log_pi_imp, q_values, v_mix):
+      pi_prior = softmax(prior_logp over legal candidates)
+      V_mix = sum_i pi_prior_i * Q_i
+      pi_imp = softmax(prior_logp + clip((Q - V_mix)/tau, -5, 5))
+    """
+    if not float(gise_tau) > 0.0:
+        raise ValueError(f"gise_tau must be > 0, got {gise_tau}")
+    cand_at = batch["candidate_action_types"].to(device=device, dtype=torch.long)
+    bsz, m = int(cand_at.shape[0]), int(cand_at.shape[1])
+    at_mask = batch["action_type_mask"].to(device=device, dtype=torch.bool)
+    legal = batch["candidate_valid_mask"].to(device=device, dtype=torch.bool)
+    if "candidate_count" in batch:
+        cnt = batch["candidate_count"].to(device=device, dtype=torch.long).reshape(-1)
+        legal = legal & (torch.arange(m, device=device).unsqueeze(0) < cnt.unsqueeze(1))
+    n_types = int(at_mask.shape[-1])
+    safe_at = cand_at.clamp(0, max(0, n_types - 1))
+    row_idx = torch.arange(bsz, device=device).unsqueeze(1).expand(bsz, m)
+    legal = legal & at_mask[row_idx, safe_at]
+    with torch.no_grad():
+        prior = batch["candidate_prior_logp"].to(device=device, dtype=torch.float32)
+        prior = torch.where(torch.isfinite(prior), prior, torch.zeros_like(prior))
+        prior_masked = prior.masked_fill(~legal, -1.0e9)
+        log_prior = F.log_softmax(prior_masked, dim=-1)
+        pi_prior = torch.exp(log_prior) * legal.float()
+        pi_prior = pi_prior / pi_prior.sum(dim=-1, keepdim=True).clamp(min=1.0e-12)
+        q_vals = batch["candidate_mean_pwin"].to(device=device, dtype=torch.float32)
+        q_vals = torch.where(torch.isfinite(q_vals), q_vals, torch.zeros_like(q_vals))
+        v_mix = (pi_prior * q_vals).sum(dim=-1, keepdim=True)
+        adv = ((q_vals - v_mix) / float(gise_tau)).clamp(-5.0, 5.0)
+        imp_logits = torch.where(
+            legal, log_prior + adv, torch.full_like(log_prior, -1.0e9)
+        )
+        log_imp = F.log_softmax(imp_logits, dim=-1)
+        pi_imp = torch.exp(log_imp) * legal.float()
+        pi_imp = pi_imp / pi_imp.sum(dim=-1, keepdim=True).clamp(min=1.0e-12)
+        log_imp = torch.log(pi_imp.clamp(min=1.0e-12))
+    return pi_imp.float(), log_imp.float(), q_vals.float(), v_mix.float()
+
+
+def _compute_gise_soft_kl_loss_and_acc(
+    model: Any,
+    batch: dict[str, Any],
+    *,
+    device: torch.device,
+    gise_tau: float = 0.15,
+    gise_hard_anchor_coef: float = 0.25,
+    gise_se_weight: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """fp32 Gumbel-improved soft-policy KL + accepted hard-CE anchor."""
+    total_lp, legal, row_has_valid = _gise_candidate_total_logprobs(
+        model, batch, device=device
+    )
+    bsz = int(total_lp.shape[0])
+    pi_imp, log_imp, _q_vals, _v_mix = compute_gise_soft_target(
+        batch, device=device, gise_tau=float(gise_tau)
+    )
+
+    logp_theta = F.log_softmax(
+        total_lp.masked_fill(~legal, -1.0e9), dim=-1
+    ).float()
+    kl_terms = torch.where(
+        legal,
+        pi_imp * (log_imp - logp_theta),
+        torch.zeros_like(logp_theta),
+    )
+    kl_rows = kl_terms.sum(dim=-1)
+    row_valid = row_has_valid.float()
+    if bool(gise_se_weight):
+        se = batch["candidate_se_pwin"].to(device=device, dtype=torch.float32)
+        se = torch.where(torch.isfinite(se) & legal, se.abs(), torch.zeros_like(se))
+        mean_se = (se * legal.float()).sum(dim=-1) / legal.float().sum(dim=-1).clamp(min=1.0)
+        row_w = (1.0 / (1.0 + (mean_se / 0.1) ** 2)).clamp(0.05, 1.0)
+    else:
+        row_w = torch.ones((bsz,), dtype=torch.float32, device=device)
+    denom = (row_w * row_valid).sum().clamp(min=1.0)
+    kl_loss = (row_w * row_valid * kl_rows).sum() / denom
+
+    anchor_loss = total_lp.new_zeros(())
+    exit_acc = total_lp.new_zeros(())
+    if gise_hard_anchor_coef > 0.0 or "is_accepted" in batch:
+        cand_at = batch["candidate_action_types"].to(device=device, dtype=torch.long)
+        cand_es = batch["candidate_entity_slots"].to(device=device, dtype=torch.long)
+        cand_cm = batch["candidate_card_masks"].to(device=device, dtype=torch.long)
+        cand_tm = batch["candidate_target_masks"].to(device=device, dtype=torch.long)
+        best_at = batch["best_action_type"].to(device=device, dtype=torch.long).unsqueeze(1)
+        best_slot = batch["best_entity_slot"].to(device=device, dtype=torch.long).unsqueeze(1)
+        best_cm = batch["best_card_mask"].to(device=device, dtype=torch.long).unsqueeze(1)
+        best_tm = batch["best_target_mask"].to(device=device, dtype=torch.long).unsqueeze(1)
+        match = (
+            legal
+            & (cand_at == best_at)
+            & (cand_es == best_slot)
+            & (cand_cm == best_cm)
+            & (cand_tm == best_tm)
+        )
+        has_match = match.any(dim=-1)
+        best_idx = match.float().argmax(dim=-1)
+        accepted = batch["is_accepted"].to(device=device, dtype=torch.bool)
+        anchor_mask = accepted & has_match & row_has_valid
+        hard_rows = -total_lp.gather(1, best_idx.unsqueeze(1)).squeeze(1)
+        hard_rows = torch.where(anchor_mask, hard_rows, torch.zeros_like(hard_rows))
+        anchor_loss = hard_rows.sum() / anchor_mask.float().sum().clamp(min=1.0)
+        pred_idx = total_lp.argmax(dim=-1)
+        correct = (pred_idx == best_idx) & anchor_mask
+        exit_acc = correct.float().sum() / anchor_mask.float().sum().clamp(min=1.0)
+    loss = kl_loss + float(gise_hard_anchor_coef) * anchor_loss
+    return loss.float(), exit_acc.float()
 
 
 def compute_exit_ce_loss_and_acc(
@@ -292,11 +707,32 @@ def compute_exit_ce_loss_and_acc(
     batch: dict[str, Any],
     *,
     device: torch.device,
+    loss_mode: str = "hard_ce",
+    gise_tau: float = 0.15,
+    gise_hard_anchor_coef: float = 0.25,
+    gise_se_weight: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Public-State-Only fp32 masked CE loss and greedy accuracy on ExIt batch.
 
     Strictly passes ``privileged=None`` so privileged critic heads receive zero signal.
     """
+    mode = str(loss_mode or "hard_ce").strip().lower()
+    if mode not in ("hard_ce", "gise_soft_kl"):
+        raise ValueError(f"unknown exit loss_mode: {loss_mode!r}")
+    if mode == "gise_soft_kl":
+        if "candidate_action_types" not in batch:
+            raise ValueError(
+                "gise_soft_kl requires a --save-all-candidates ExIt dataset; "
+                "legacy hard-only NPZ supports only hard_ce"
+            )
+        return _compute_gise_soft_kl_loss_and_acc(
+            model,
+            batch,
+            device=device,
+            gise_tau=float(gise_tau),
+            gise_hard_anchor_coef=float(gise_hard_anchor_coef),
+            gise_se_weight=bool(gise_se_weight),
+        )
     best_at = batch["best_action_type"].to(device=device, dtype=torch.long)
     best_slot = batch["best_entity_slot"].to(device=device, dtype=torch.long)
     best_target = batch["best_target_mask"].to(device=device, dtype=torch.long)

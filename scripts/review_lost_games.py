@@ -129,6 +129,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--rayon-threads", type=int, default=4)
     parser.add_argument("--no-pool-finite-check", action="store_true")
+    parser.add_argument(
+        "--save-all-candidates",
+        action="store_true",
+        help="GISE opt-in: save all analyzed inflections and M-candidate arrays to ExIt NPZ",
+    )
     parser.add_argument("--deck", default="b_red")
     parser.add_argument(
         "--smoke",
@@ -208,6 +213,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         cuda_copy_stream=bool(args.cuda_copy_stream),
         rayon_threads=int(args.rayon_threads),
         pool_obs_check_finite=not bool(args.no_pool_finite_check),
+        save_all_candidates=bool(args.save_all_candidates),
     )
 
 
