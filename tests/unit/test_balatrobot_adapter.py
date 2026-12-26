@@ -2736,9 +2736,10 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         # Launch log & immediate visual feedback
         self.assertIn("fsd_hud_launch.log", lua)
         self.assertIn("LAUNCHING...", lua)
-        # Dynamic width calculation via font:getWidth
+        # Dynamic width & height calculation via font:getWidth / getHeight
         self.assertIn("getWidth", lua)
-        self.assertIn("[F8] Pause/Run  [F9] AutoRun  [F10] Launch", lua)
+        self.assertIn("getHeight", lua)
+        self.assertIn("[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run", lua)
         # Pure-Lua JSON string unescape handles backslashes, quotes, \r, \n, \t
         self.assertIn('nxt == "\\\\"', lua)
         self.assertIn('nxt == \'"\'', lua)
@@ -2747,6 +2748,222 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         self.assertIn('nxt == "t"', lua)
         # Dead helper removed
         self.assertNotIn("unescape_json_str", lua)
+
+    def test_unusable_consumables_masked_including_fool_without_prior_tarot(self) -> None:
+        translator = StateTranslator()
+        fool = _bcard("c_fool", sort_id=501, set_name="TAROT", label="The Fool")
+        wheel = _bcard("c_wheel_of_fortune", sort_id=502, set_name="TAROT", label="Wheel")
+        gs_empty = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        _snap, mask = translator.translate(gs_empty)
+        self.assertEqual(mask["usable_consumable_indices"], [])
+
+        # c_fool pointing to itself is also unusable
+        gs_self = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_self["last_tarot_planet"] = "c_fool"
+        _snap2, mask2 = translator.translate(gs_self)
+        self.assertEqual(mask2["usable_consumable_indices"], [])
+
+        # c_fool with a valid prior Tarot/Planet IS usable
+        gs_ok = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_ok["last_tarot_planet"] = "c_magician"
+        _snap3, mask3 = translator.translate(gs_ok)
+        self.assertEqual(mask3["usable_consumable_indices"], [0])
+
+        # Wheel of Fortune requires at least one non-editioned joker
+        gs_no_joker = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[], consumables=[wheel])
+        _snap4, mask4 = translator.translate(gs_no_joker)
+        self.assertEqual(mask4["usable_consumable_indices"], [])
+
+        foil_joker = _joker_blueprint()
+        foil_joker["modifier"] = {"edition": "FOIL"}
+        gs_all_ed = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[foil_joker], consumables=[wheel])
+        _snap5, mask5 = translator.translate(gs_all_ed)
+        self.assertEqual(mask5["usable_consumable_indices"], [])
+
+        gs_plain_joker = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[_joker_blueprint()], consumables=[wheel])
+        _snap6, mask6 = translator.translate(gs_plain_joker)
+        self.assertEqual(mask6["usable_consumable_indices"], [0])
+
+        # Explicit unusable/debuffed flags mask consumable out
+        debuffed = _bcard("c_pluto", sort_id=503, set_name="PLANET", label="Pluto", state={"debuff": True})
+        gs_deb = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[debuffed])
+        _snap7, mask7 = translator.translate(gs_deb)
+        self.assertEqual(mask7["usable_consumable_indices"], [])
+
+    def test_rpc_action_refusal_is_non_fatal_and_picks_next_legal_action(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.schema import ActionDecision, ActionProposal, OperationMode
+
+        cli = _load_cli_module()
+        fool = _bcard("c_fool", sort_id=501, set_name="TAROT", label="The Fool")
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            consumables=[fool],
+        )
+        gs["last_tarot_planet"] = "c_magician"
+        rpc_calls: list[str] = []
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            rpc_calls.append(method)
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(gs)
+            if method == "use":
+                raise _MockRPCError(-32003, "cannot use The Fool", "NOT_ALLOWED")
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+
+        class _StubPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def decide(self, _snap: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["UseConsumable", 0, None],
+                    proposals=[
+                        ActionProposal(action=["UseConsumable", 0, None], score=0.5, prob=0.72, label="Use"),
+                        ActionProposal(action=["Discard", [0, 1]], score=0.5, prob=0.28, label="Discard"),
+                    ],
+                    p_win=0.61,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            with (
+                mock.patch("balatro_fsd.strategy.rl_policy.TokenTransformerPolicy", _StubPolicy),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--exit-on-disconnect",
+                        "--disconnect-threshold",
+                        "1",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "1",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("use", rpc_calls)
+            self.assertIn("discard", rpc_calls)
+            self.assertLess(rpc_calls.index("use"), rpc_calls.index("discard"))
+
+            hud_state = json.loads((hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(hud_state["step"], 1)
+            self.assertEqual(hud_state["action_kind"], "discard")
+            self.assertTrue(hud_state["action_label"].startswith("Discard "))
+            self.assertEqual(hud_state["target_area"], "hand")
+            self.assertEqual(hud_state["target_indices"], [0, 1])
+
+    def test_hud_state_contains_human_readable_diegetic_fields(self) -> None:
+        cli = _load_cli_module()
+        gs, _exp_snap, _exp_mask = _selecting_hand_case()
+        snap, _mask = StateTranslator().translate(gs)
+        desc_play = cli.describe_action(["PlayHand", [0, 1]], snap)
+        self.assertEqual(desc_play["action_kind"], "play")
+        self.assertEqual(desc_play["target_area"], "hand")
+        self.assertEqual(desc_play["target_indices"], [0, 1])
+        self.assertTrue(desc_play["action_label"].startswith("Play "))
+
+        shop_gs, _s2, _m2 = _shop_case()
+        shop_snap, _ = StateTranslator().translate(shop_gs)
+        desc_buy = cli.describe_action(["BuyCard", 0], shop_snap)
+        self.assertEqual(desc_buy["action_kind"], "buy")
+        self.assertEqual(desc_buy["target_area"], "shop")
+        self.assertEqual(desc_buy["target_indices"], [0])
+        self.assertEqual(desc_buy["action_label"], "Buy Blueprint")
+
+        desc_sel = cli.describe_action(["SelectBlind"], shop_snap)
+        self.assertEqual(desc_sel["action_kind"], "select")
+        self.assertEqual(desc_sel["action_label"], "Select Small Blind")
+
+        server = MockBalatrobotServer(
+            lambda method, _p: {"status": "ok"} if method == "health" else (copy.deepcopy(gs) if method == "gamestate" else {"ok": True})
+        )
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "2",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            st = json.loads((hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["step"], 2)
+            self.assertIn(st["action_kind"], ("play", "discard", "use", "sell", "other"))
+            self.assertIsInstance(st["action_label"], str)
+            self.assertIsInstance(st["target_indices"], list)
+            self.assertIsInstance(st["top_candidates"], list)
+            self.assertLessEqual(len(st["top_candidates"]), 2)
+            for cand in st["top_candidates"]:
+                self.assertIn("label", cand)
+                self.assertIn("prob", cand)
+            self.assertIsInstance(st["recent_actions"], list)
+            self.assertEqual(len(st["recent_actions"]), 2)
+            self.assertEqual(st["recent_actions"][0], st["action_label"])
+
+    def test_hud_lua_diegetic_ui_autolaunch_and_f7_compact(self) -> None:
+        lua_path = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        lua = lua_path.read_text(encoding="utf-8")
+        # Reliable love.update auto-launch hook
+        self.assertIn("love.update", lua)
+        self.assertIn("maybe_auto_launch", lua)
+        self.assertIn("AUTO_LAUNCH_DELAY_S", lua)
+        # Diegetic in-world card feedback (pcall guarded)
+        self.assertIn("card_eval_status_text", lua)
+        self.assertIn("juice_up", lua)
+        for tag in ("AI PLAY", "AI DISCARD", "AI BUY", "AI USE", "AI SELL"):
+            self.assertIn(tag, lua)
+        # F7 compact/full toggle + mouse drag repositioning + rich array parsing
+        self.assertIn('key == "f7"', lua)
+        self.assertIn("HUD.ui.compact", lua)
+        self.assertIn("love.mousepressed", lua)
+        self.assertIn("love.mousemoved", lua)
+        self.assertIn("love.mousereleased", lua)
+        self.assertIn("top_candidates", lua)
+        self.assertIn("recent_actions", lua)
+        self.assertIn("target_indices", lua)
+        self.assertIn("pcall(", lua)
 
 
 if __name__ == "__main__":

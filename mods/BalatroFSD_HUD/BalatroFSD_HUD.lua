@@ -1,9 +1,11 @@
--- BalatroFSD_HUD: Lightweight, crash-safe Steamodded companion overlay
+-- BalatroFSD_HUD: Balatro-native diegetic companion overlay & Zero-Shell launcher
 -- Works alongside coder/balatrobot with zero RPC/hook conflict.
 -- Controls:
+--   F7  : Toggle Compact / Full panel (persisted in fsd_hud_control.json)
 --   F8  : Toggle AI pause/resume (writes fsd_hud_control.json)
 --   F9  : Toggle Auto-Restart ON/OFF (writes fsd_hud_control.json)
---   F10 : Launch Zero-Shell background agent (Windows only, duplicate-guarded)
+--   F10 : Manual relaunch Zero-Shell background agent (Windows only)
+--   Drag panel header with mouse to reposition (persisted in fsd_hud_control.json)
 
 BalatroFSD_HUD = BalatroFSD_HUD or {}
 local HUD = BalatroFSD_HUD
@@ -14,17 +16,25 @@ HUD.CONFIG_FILE = "fsd_hud_config.json"
 HUD.LOCK_FILE = "fsd_agent.lock"
 HUD.VBS_FILE = "launch_agent.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
-HUD.POLL_INTERVAL_S = 0.25
+HUD.POLL_INTERVAL_S = 0.20
 HUD.STALE_TIMEOUT_S = 10.0
 HUD.HEARTBEAT_FRESH_S = 12.0
 HUD.LOCK_FRESH_S = 8.0
 HUD.AUTO_LAUNCH_DELAY_S = 1.5
 HUD.LAUNCHING_DISPLAY_S = 8.0
+HUD.CARD_HIGHLIGHT_S = 1.5
 
 HUD.state = HUD.state or {
     status = "DISCONNECTED",
+    step = 0,
     p_win = nil,
     last_action = "-",
+    action_kind = "other",
+    action_label = "-",
+    target_area = "none",
+    target_indices = {},
+    top_candidates = {},
+    recent_actions = {},
     phase = "-",
     ante = 1,
     round = 0,
@@ -39,14 +49,38 @@ HUD.state = HUD.state or {
 HUD.control = HUD.control or {
     paused = false,
     auto_restart = false,
+    compact = false,
+    hud_x = nil,
+    hud_y = nil,
     seq = 0,
+}
+
+HUD.ui = HUD.ui or {
+    compact = false,
+    x = nil,
+    y = nil,
+    w = 340,
+    h = 160,
+    header_h = 28,
+    dragging = false,
+    drag_dx = 0,
+    drag_dy = 0,
+    prefs_loaded = false,
+}
+
+HUD.highlight = HUD.highlight or {
+    until_t = 0,
+    area = "none",
+    indices = {},
+    kind = "other",
 }
 
 HUD.config = HUD.config or nil
 HUD._last_poll_t = -1
-HUD._init_t = nil
+HUD._update_elapsed_s = 0
 HUD._auto_launched = false
 HUD._launching_until_t = 0
+HUD._last_seen_step = -1
 HUD._mod_dir = nil
 
 local function resolve_mod_dir()
@@ -127,7 +161,94 @@ local function append_launch_log(msg)
     end)
 end
 
--- Minimal, safe JSON parser for flat HUD state/config objects (no external deps).
+local function scan_json_string(text, start_pos)
+    local j = start_pos
+    local buf = {}
+    while j <= #text do
+        local ch = text:sub(j, j)
+        if ch == "\\" and j < #text then
+            local nxt = text:sub(j + 1, j + 1)
+            if nxt == "\\" or nxt == '"' or nxt == "/" then
+                buf[#buf + 1] = nxt
+            elseif nxt == "n" then
+                buf[#buf + 1] = "\n"
+            elseif nxt == "r" then
+                buf[#buf + 1] = "\r"
+            elseif nxt == "t" then
+                buf[#buf + 1] = "\t"
+            elseif nxt == "b" then
+                buf[#buf + 1] = "\b"
+            elseif nxt == "f" then
+                buf[#buf + 1] = "\f"
+            else
+                buf[#buf + 1] = nxt
+            end
+            j = j + 2
+        elseif ch == '"' then
+            return table.concat(buf), j + 1
+        else
+            buf[#buf + 1] = ch
+            j = j + 1
+        end
+    end
+    return table.concat(buf), j
+end
+
+local function parse_int_array(text, key)
+    local body = text:match('"' .. key .. '"%s*:%s*%[([^%]]*)%]')
+    if not body then
+        return {}
+    end
+    local out = {}
+    for num_s in body:gmatch("%-?[0-9]+") do
+        local n = tonumber(num_s)
+        if n ~= nil then
+            out[#out + 1] = n
+        end
+    end
+    return out
+end
+
+local function parse_string_array(text, key)
+    local body = text:match('"' .. key .. '"%s*:%s*%[(.-)%]')
+    if not body then
+        return {}
+    end
+    local out = {}
+    local i = 1
+    while i <= #body do
+        local q = body:find('"', i, true)
+        if not q then
+            break
+        end
+        local val, next_i = scan_json_string(body, q + 1)
+        out[#out + 1] = val
+        i = next_i
+    end
+    return out
+end
+
+local function parse_candidates_array(text)
+    local body = text:match('"top_candidates"%s*:%s*%[(.-)%]')
+    if not body then
+        return {}
+    end
+    local out = {}
+    for obj in body:gmatch("%b{}") do
+        local label = nil
+        local _, le = obj:find('"label"%s*:%s*"')
+        if le then
+            label = scan_json_string(obj, le + 1)
+        end
+        local prob = tonumber(obj:match('"prob"%s*:%s*([%-0-9%.eE]+)')) or 0
+        if label then
+            out[#out + 1] = { label = label, prob = prob }
+        end
+    end
+    return out
+end
+
+-- Safe JSON parser supporting flat keys plus rich HUD arrays (no external deps).
 local function parse_json_flat(text)
     if type(text) ~= "string" or #text == 0 then
         return nil
@@ -140,46 +261,16 @@ local function parse_json_flat(text)
         end
     end
     local out = {}
-    -- Match "key": "string" (handles escaped backslashes, quotes, slashes, \r, \n, \t, \b, \f)
     local i = 1
     while i <= #text do
         local ks, ke, key = text:find('"([%w_]+)"%s*:%s*"', i)
         if not ks then
             break
         end
-        local j = ke + 1
-        local buf = {}
-        while j <= #text do
-            local ch = text:sub(j, j)
-            if ch == "\\" and j < #text then
-                local nxt = text:sub(j + 1, j + 1)
-                if nxt == "\\" or nxt == '"' or nxt == "/" then
-                    buf[#buf + 1] = nxt
-                elseif nxt == "n" then
-                    buf[#buf + 1] = "\n"
-                elseif nxt == "r" then
-                    buf[#buf + 1] = "\r"
-                elseif nxt == "t" then
-                    buf[#buf + 1] = "\t"
-                elseif nxt == "b" then
-                    buf[#buf + 1] = "\b"
-                elseif nxt == "f" then
-                    buf[#buf + 1] = "\f"
-                else
-                    buf[#buf + 1] = nxt
-                end
-                j = j + 2
-            elseif ch == '"' then
-                break
-            else
-                buf[#buf + 1] = ch
-                j = j + 1
-            end
-        end
-        out[key] = table.concat(buf)
-        i = j + 1
+        local val, next_i = scan_json_string(text, ke + 1)
+        out[key] = val
+        i = next_i
     end
-    -- Match "key": number / bool / null (only if not already matched as a string)
     for k, raw in text:gmatch('"([%w_]+)"%s*:%s*([%-0-9%.eE]+)') do
         if out[k] == nil then
             local num = tonumber(raw)
@@ -203,6 +294,9 @@ local function parse_json_flat(text)
             out[k] = nil
         end
     end
+    out.target_indices = parse_int_array(text, "target_indices")
+    out.recent_actions = parse_string_array(text, "recent_actions")
+    out.top_candidates = parse_candidates_array(text)
     return out
 end
 
@@ -234,19 +328,48 @@ local function load_config()
     return HUD.config
 end
 
+local function load_ui_prefs()
+    if HUD.ui.prefs_loaded then
+        return
+    end
+    HUD.ui.prefs_loaded = true
+    local ctrl = read_json_file(HUD.CONTROL_FILE)
+    if type(ctrl) == "table" then
+        if type(ctrl.compact) == "boolean" then
+            HUD.ui.compact = ctrl.compact
+            HUD.control.compact = ctrl.compact
+        end
+        if type(ctrl.hud_x) == "number" then
+            HUD.ui.x = ctrl.hud_x
+            HUD.control.hud_x = ctrl.hud_x
+        end
+        if type(ctrl.hud_y) == "number" then
+            HUD.ui.y = ctrl.hud_y
+            HUD.control.hud_y = ctrl.hud_y
+        end
+        if type(ctrl.paused) == "boolean" then
+            HUD.control.paused = ctrl.paused
+        end
+        if type(ctrl.auto_restart) == "boolean" then
+            HUD.control.auto_restart = ctrl.auto_restart
+        end
+        if type(ctrl.seq) == "number" then
+            HUD.control.seq = ctrl.seq
+        end
+    end
+end
+
 local function is_agent_active()
     local wall_now = 0
     pcall(function()
         wall_now = os.time and os.time() or 0
     end)
-    -- 1. Check fresh HUD heartbeat
-    if HUD.state and HUD.state.status and HUD.state.status ~= "DISCONNECTED" then
+    if HUD.state and HUD.state.status and HUD.state.status ~= "DISCONNECTED" and HUD.state.status ~= "LAUNCHING..." then
         local upd = tonumber(HUD.state.updated_at) or 0
         if upd > 0 and wall_now > 0 and (wall_now - upd) < HUD.HEARTBEAT_FRESH_S then
             return true
         end
     end
-    -- 2. Check recent lock file creation (SingleInstanceLock also checks PID liveness)
     local lock = read_json_file(HUD.LOCK_FILE)
     if type(lock) == "table" then
         local started = tonumber(lock.started_at) or 0
@@ -395,10 +518,15 @@ local function write_control_file()
     local ok = pcall(function()
         HUD.control.seq = (HUD.control.seq or 0) + 1
         local ts = os.time and os.time() or 0
+        local x_str = (type(HUD.ui.x) == "number") and tostring(math.floor(HUD.ui.x)) or "null"
+        local y_str = (type(HUD.ui.y) == "number") and tostring(math.floor(HUD.ui.y)) or "null"
         local payload = string.format(
-            '{"paused":%s,"auto_restart":%s,"seq":%d,"updated_at":%d}',
+            '{"paused":%s,"auto_restart":%s,"compact":%s,"hud_x":%s,"hud_y":%s,"seq":%d,"updated_at":%d}',
             HUD.control.paused and "true" or "false",
             HUD.control.auto_restart and "true" or "false",
+            HUD.ui.compact and "true" or "false",
+            x_str,
+            y_str,
             HUD.control.seq,
             ts
         )
@@ -426,15 +554,87 @@ local function write_control_file()
     return ok
 end
 
+-- Diegetic in-world card feedback (fully pcall-protected)
+local function action_style(kind)
+    if kind == "play" then
+        return "AI PLAY", { 0.28, 0.68, 1.0, 1.0 } -- BLUE
+    elseif kind == "discard" then
+        return "AI DISCARD", { 0.96, 0.34, 0.34, 1.0 } -- RED
+    elseif kind == "sell" then
+        return "AI SELL", { 0.96, 0.34, 0.34, 1.0 } -- RED
+    elseif kind == "buy" then
+        return "AI BUY", { 0.98, 0.80, 0.24, 1.0 } -- GOLD
+    elseif kind == "use" then
+        return "AI USE", { 0.98, 0.80, 0.24, 1.0 } -- GOLD
+    elseif kind == "pack" then
+        return "AI PICK", { 0.98, 0.80, 0.24, 1.0 } -- GOLD
+    end
+    return nil, { 0.72, 0.82, 0.95, 1.0 }
+end
+
+local function resolve_card_area(area_name)
+    if not G then
+        return nil
+    end
+    if area_name == "hand" then
+        return G.hand
+    elseif area_name == "jokers" then
+        return G.jokers
+    elseif area_name == "consumables" then
+        return G.consumeables
+    elseif area_name == "shop" then
+        return G.shop_jokers or G.shop_vouchers or G.shop_booster
+    elseif area_name == "pack" then
+        return G.pack_cards
+    end
+    return nil
+end
+
+local function trigger_diegetic_feedback(kind, area_name, indices)
+    pcall(function()
+        if not indices or #indices == 0 then
+            return
+        end
+        local tag, col = action_style(kind)
+        if not tag then
+            return
+        end
+        HUD.highlight.until_t = get_time_s() + HUD.CARD_HIGHLIGHT_S
+        HUD.highlight.area = area_name
+        HUD.highlight.indices = indices
+        HUD.highlight.kind = kind
+
+        local area = resolve_card_area(area_name)
+        if not (area and area.cards) then
+            return
+        end
+        local first_card = nil
+        for _, idx0 in ipairs(indices) do
+            local card = area.cards[idx0 + 1]
+            if card then
+                if not first_card then
+                    first_card = card
+                end
+                pcall(function()
+                    if type(card.juice_up) == "function" then
+                        card:juice_up(0.25, 0.25)
+                    end
+                end)
+            end
+        end
+        if first_card and type(card_eval_status_text) == "function" then
+            pcall(function()
+                card_eval_status_text(first_card, "extra", nil, nil, nil, {
+                    message = tag,
+                    colour = col,
+                })
+            end)
+        end
+    end)
+end
+
 local function poll_state_file()
     local now = get_time_s()
-    if HUD._init_t == nil then
-        HUD._init_t = now
-    end
-    if not HUD._auto_launched and (now - HUD._init_t) >= HUD.AUTO_LAUNCH_DELAY_S then
-        HUD._auto_launched = true
-        pcall(launch_agent, false)
-    end
     if HUD._last_poll_t >= 0 and (now - HUD._last_poll_t) < HUD.POLL_INTERVAL_S then
         return
     end
@@ -459,9 +659,17 @@ local function poll_state_file()
         if status == "DISCONNECTED" and now < (HUD._launching_until_t or 0) then
             status = "LAUNCHING..."
         end
+        local new_step = tonumber(parsed.step) or 0
         HUD.state.status = status
+        HUD.state.step = new_step
         HUD.state.p_win = tonumber(parsed.p_win)
         HUD.state.last_action = tostring(parsed.last_action or "-")
+        HUD.state.action_kind = tostring(parsed.action_kind or "other")
+        HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or "-")
+        HUD.state.target_area = tostring(parsed.target_area or "none")
+        HUD.state.target_indices = type(parsed.target_indices) == "table" and parsed.target_indices or {}
+        HUD.state.top_candidates = type(parsed.top_candidates) == "table" and parsed.top_candidates or {}
+        HUD.state.recent_actions = type(parsed.recent_actions) == "table" and parsed.recent_actions or {}
         HUD.state.phase = tostring(parsed.phase or "-")
         HUD.state.ante = tonumber(parsed.ante) or HUD.state.ante
         HUD.state.round = tonumber(parsed.round) or HUD.state.round
@@ -475,10 +683,55 @@ local function poll_state_file()
         if type(parsed.paused) == "boolean" then
             HUD.state.paused = parsed.paused
         end
+
+        if HUD._last_seen_step < 0 then
+            HUD._last_seen_step = new_step
+        elseif new_step > HUD._last_seen_step then
+            HUD._last_seen_step = new_step
+            trigger_diegetic_feedback(
+                HUD.state.action_kind,
+                HUD.state.target_area,
+                HUD.state.target_indices
+            )
+        end
     end)
     if not ok then
         HUD.state.status = "DISCONNECTED"
     end
+end
+
+local function maybe_auto_launch(dt)
+    pcall(function()
+        if HUD._auto_launched then
+            return
+        end
+        HUD._update_elapsed_s = (HUD._update_elapsed_s or 0) + (tonumber(dt) or 0)
+        if HUD._update_elapsed_s < HUD.AUTO_LAUNCH_DELAY_S then
+            return
+        end
+        poll_state_file()
+        HUD.config = nil
+        local cfg = load_config()
+        if type(cfg) ~= "table" then
+            return
+        end
+        if cfg.auto_launch == false then
+            HUD._auto_launched = true
+            append_launch_log("auto_launch skipped: auto_launch=false")
+            return
+        end
+        if HUD.state.status == "DISCONNECTED" and not is_agent_active() then
+            HUD._auto_launched = true
+            append_launch_log(
+                string.format("auto_launch triggered at t=%.2fs", HUD._update_elapsed_s)
+            )
+            HUD.state.status = "LAUNCHING..."
+            launch_agent(false)
+        else
+            HUD._auto_launched = true
+            append_launch_log("auto_launch skipped: already active")
+        end
+    end)
 end
 
 local function text_width(font, s)
@@ -495,6 +748,19 @@ local function text_width(font, s)
     return #str * 8
 end
 
+local function text_height(font)
+    local h = nil
+    pcall(function()
+        if font and type(font.getHeight) == "function" then
+            h = font:getHeight()
+        end
+    end)
+    if type(h) == "number" and h > 0 then
+        return h
+    end
+    return 15
+end
+
 local function truncate(s, max_len)
     s = tostring(s or "-")
     if #s <= max_len then
@@ -503,94 +769,222 @@ local function truncate(s, max_len)
     return s:sub(1, max_len - 3) .. "..."
 end
 
+local function win_bar_color(p_win)
+    if type(p_win) ~= "number" then
+        return 0.45, 0.52, 0.62
+    end
+    if p_win >= 0.65 then
+        return 0.25, 0.86, 0.50 -- emerald
+    elseif p_win >= 0.35 then
+        return 0.96, 0.76, 0.24 -- amber
+    end
+    return 0.94, 0.34, 0.34 -- crimson
+end
+
+local function status_color(status)
+    if status == "RUNNING" then
+        return 0.24, 0.84, 0.48
+    elseif status == "PAUSED" then
+        return 0.96, 0.76, 0.22
+    elseif status == "LAUNCHING..." then
+        return 0.34, 0.78, 0.98
+    end
+    return 0.92, 0.32, 0.32
+end
+
 local function draw_hud()
     pcall(function()
         if not (love and love.graphics) then
             return
         end
+        load_ui_prefs()
         poll_state_file()
 
         local lg = love.graphics
-        local sw, _sh = lg.getDimensions()
+        local sw, sh = lg.getDimensions()
         local r, g, b, a = lg.getColor()
         local prev_font = lg.getFont()
+        local lh = text_height(prev_font) + 4
+        local pad_x = 12
+        local pad_y = 9
 
         local status = tostring(HUD.state.status or "DISCONNECTED")
         if HUD.control.paused and status == "RUNNING" then
             status = "PAUSED"
         end
-        local sr, sg, sb = 0.92, 0.34, 0.34 -- DISCONNECTED red
-        if status == "RUNNING" then
-            sr, sg, sb = 0.30, 0.90, 0.52 -- green
-        elseif status == "PAUSED" then
-            sr, sg, sb = 0.98, 0.80, 0.25 -- yellow
-        elseif status == "LAUNCHING..." then
-            sr, sg, sb = 0.40, 0.82, 0.98 -- cyan
-        end
-
-        local pwin_str = "--"
-        if type(HUD.state.p_win) == "number" then
-            pwin_str = string.format("%.1f%%", HUD.state.p_win * 100.0)
-        end
-        local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
+        local sr, sg, sb = status_color(status)
+        local p_win = HUD.state.p_win
+        local pwin_str = (type(p_win) == "number") and string.format("%.0f%%", p_win * 100.0) or "--"
         local auto_flag = (HUD.control.auto_restart or HUD.state.auto_restart) and "ON" or "OFF"
-        local wl_str = string.format("W:%d  L:%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
-        local act_str = truncate(HUD.state.last_action, 34)
+        local wl_str = string.format("W%d/L%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
+        local act_label = truncate(HUD.state.action_label or HUD.state.last_action, 32)
+        local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
 
-        local header_left = "FSD AI: " .. status
-        local auto_text = "Auto:" .. auto_flag
-        local pwin_line = string.format("p_win: %s   lat: %s", pwin_str, infer_str)
-        local act_line = "Act: " .. act_str
-        local wl_line = string.format(
-            "%s   A%d R%d",
-            wl_str,
-            tonumber(HUD.state.ante) or 1,
-            tonumber(HUD.state.round) or 0
-        )
-        local footer_line = "[F8] Pause/Run  [F9] AutoRun  [F10] Launch"
+        local w, h
+        if HUD.ui.compact then
+            local compact_txt = string.format("%s  |  %s  |  %s", status, pwin_str, truncate(act_label, 24))
+            local pill_w = text_width(prev_font, compact_txt) + pad_x * 2 + 12
+            w = math.min(math.max(220, pill_w), math.max(220, sw - 20))
+            h = lh + pad_y * 2
+        else
+            local cand_parts = {}
+            for i = 1, math.min(2, #(HUD.state.top_candidates or {})) do
+                local c = HUD.state.top_candidates[i]
+                if type(c) == "table" and c.label then
+                    cand_parts[#cand_parts + 1] = string.format(
+                        "%s %.0f%%",
+                        truncate(c.label, 18),
+                        (tonumber(c.prob) or 0) * 100.0
+                    )
+                end
+            end
+            local cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
+            local footer_line = "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
+            local meta_line = string.format(
+                "%s  ·  A%d R%d  ·  %s  ·  Auto:%s",
+                wl_str,
+                tonumber(HUD.state.ante) or 1,
+                tonumber(HUD.state.round) or 0,
+                infer_str,
+                auto_flag
+            )
+            local act_line = "Now: " .. act_label
+            local header_w = text_width(prev_font, status) + 28 + text_width(prev_font, "Win " .. pwin_str) + 18
 
-        local header_w = text_width(prev_font, header_left) + 20 + text_width(prev_font, auto_text)
-        local content_w = math.max(
-            header_w,
-            text_width(prev_font, pwin_line),
-            text_width(prev_font, act_line),
-            text_width(prev_font, wl_line),
-            text_width(prev_font, footer_line)
-        )
-        local pad_x = 14
-        local w = math.min(math.max(360, content_w + pad_x * 2), math.max(360, sw - 20))
-        local h = 112
-        local x = math.max(10, sw - w - 12)
-        local y = 12
+            local max_w = math.max(
+                header_w,
+                text_width(prev_font, act_line),
+                text_width(prev_font, cand_line),
+                text_width(prev_font, meta_line),
+                text_width(prev_font, footer_line)
+            )
+            for i = 1, math.min(3, #(HUD.state.recent_actions or {})) do
+                local rl = "  • " .. truncate(HUD.state.recent_actions[i], 34)
+                max_w = math.max(max_w, text_width(prev_font, rl))
+            end
 
-        -- Semi-transparent background panel
-        lg.setColor(0.06, 0.08, 0.11, 0.78)
-        lg.rectangle("fill", x, y, w, h, 8, 8)
-        lg.setColor(0.28, 0.42, 0.56, 0.65)
-        lg.setLineWidth(1.5)
-        lg.rectangle("line", x, y, w, h, 8, 8)
+            w = math.min(math.max(300, max_w + pad_x * 2 + 8), math.max(300, sw - 20))
+            local feed_rows = math.max(1, math.min(3, #(HUD.state.recent_actions or {})))
+            -- header + bar + act + cand + feed + meta + footer
+            h = pad_y * 2 + lh + 10 + lh + lh + (lh * feed_rows) + lh + lh + 10
+        end
 
-        -- Header line
-        lg.setColor(sr, sg, sb, 1.0)
-        lg.print(header_left, x + pad_x, y + 8)
-        lg.setColor(0.82, 0.88, 0.95, 0.95)
-        lg.print(auto_text, x + w - text_width(prev_font, auto_text) - pad_x, y + 8)
+        if type(HUD.ui.x) ~= "number" then
+            HUD.ui.x = math.max(10, sw - w - 14)
+        end
+        if type(HUD.ui.y) ~= "number" then
+            HUD.ui.y = 12
+        end
+        local x = math.min(math.max(6, HUD.ui.x), math.max(6, sw - w - 6))
+        local y = math.min(math.max(6, HUD.ui.y), math.max(6, sh - h - 6))
+        HUD.ui.x = x
+        HUD.ui.y = y
+        HUD.ui.w = w
+        HUD.ui.h = h
+        HUD.ui.header_h = lh + pad_y
 
-        -- p_win + latency
-        lg.setColor(0.95, 0.97, 1.0, 1.0)
-        lg.print(pwin_line, x + pad_x, y + 29)
+        -- Drop shadow
+        lg.setColor(0.0, 0.0, 0.0, 0.42)
+        lg.rectangle("fill", x + 3, y + 4, w, h, 10, 10)
 
-        -- Last action
-        lg.setColor(0.76, 0.88, 1.0, 0.95)
-        lg.print(act_line, x + pad_x, y + 49)
+        -- Balatro-native slate-navy card body + 2px rounded border
+        lg.setColor(0.10, 0.13, 0.19, 0.90)
+        lg.rectangle("fill", x, y, w, h, 10, 10)
+        lg.setColor(0.34, 0.48, 0.66, 0.85)
+        lg.setLineWidth(2.0)
+        lg.rectangle("line", x, y, w, h, 10, 10)
 
-        -- Session W/L + Ante/Round
-        lg.setColor(0.90, 0.92, 0.95, 0.92)
-        lg.print(wl_line, x + pad_x, y + 69)
+        if HUD.ui.compact then
+            -- Slim single-line pill: status dot + status + Win% + latest action
+            lg.setColor(sr, sg, sb, 1.0)
+            lg.circle("fill", x + pad_x + 4, y + h * 0.5, 4.5)
+            local compact_txt = string.format("%s  |  %s  |  %s", status, pwin_str, truncate(act_label, 24))
+            lg.setColor(0.95, 0.97, 1.0, 1.0)
+            lg.print(compact_txt, x + pad_x + 14, y + pad_y)
+        else
+            local cy = y + pad_y
+            -- Header status pill
+            local pill_w = text_width(prev_font, status) + 18
+            local pill_h = lh
+            lg.setColor(sr, sg, sb, 0.24)
+            lg.rectangle("fill", x + pad_x, cy - 1, pill_w, pill_h, 6, 6)
+            lg.setColor(sr, sg, sb, 0.95)
+            lg.setLineWidth(1.2)
+            lg.rectangle("line", x + pad_x, cy - 1, pill_w, pill_h, 6, 6)
+            lg.print(status, x + pad_x + 9, cy)
 
-        -- Hotkey hint (dynamically sized panel ensures no clipping)
-        lg.setColor(0.62, 0.70, 0.78, 0.88)
-        lg.print(footer_line, x + pad_x, y + 89)
+            local win_txt = "Win " .. pwin_str
+            local wr, wg, wb = win_bar_color(p_win)
+            lg.setColor(wr, wg, wb, 1.0)
+            lg.print(win_txt, x + w - text_width(prev_font, win_txt) - pad_x, cy)
+            cy = cy + lh + 2
+
+            -- Win% progress bar
+            local bar_w = w - pad_x * 2
+            local bar_h = 6
+            lg.setColor(0.18, 0.23, 0.31, 0.95)
+            lg.rectangle("fill", x + pad_x, cy, bar_w, bar_h, 3, 3)
+            if type(p_win) == "number" then
+                local frac = math.max(0, math.min(1, p_win))
+                lg.setColor(wr, wg, wb, 0.95)
+                lg.rectangle("fill", x + pad_x, cy, bar_w * frac, bar_h, 3, 3)
+            end
+            cy = cy + bar_h + 6
+
+            -- Current action
+            lg.setColor(0.96, 0.98, 1.0, 1.0)
+            lg.print("Now: " .. act_label, x + pad_x, cy)
+            cy = cy + lh
+
+            -- Top-2 candidates
+            local cand_parts = {}
+            for i = 1, math.min(2, #(HUD.state.top_candidates or {})) do
+                local c = HUD.state.top_candidates[i]
+                if type(c) == "table" and c.label then
+                    cand_parts[#cand_parts + 1] = string.format(
+                        "%s %.0f%%",
+                        truncate(c.label, 18),
+                        (tonumber(c.prob) or 0) * 100.0
+                    )
+                end
+            end
+            local cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
+            lg.setColor(0.74, 0.85, 0.98, 0.95)
+            lg.print(cand_line, x + pad_x, cy)
+            cy = cy + lh
+
+            -- 3-line human-readable recent action feed
+            local rec = HUD.state.recent_actions or {}
+            if #rec == 0 then
+                lg.setColor(0.58, 0.66, 0.76, 0.85)
+                lg.print("  • waiting for first decision", x + pad_x, cy)
+                cy = cy + lh
+            else
+                for i = 1, math.min(3, #rec) do
+                    local alpha = (i == 1) and 0.92 or ((i == 2) and 0.72 or 0.56)
+                    lg.setColor(0.84, 0.89, 0.96, alpha)
+                    lg.print("  • " .. truncate(rec[i], 34), x + pad_x, cy)
+                    cy = cy + lh
+                end
+            end
+
+            -- Meta line
+            local meta_line = string.format(
+                "%s  ·  A%d R%d  ·  %s  ·  Auto:%s",
+                wl_str,
+                tonumber(HUD.state.ante) or 1,
+                tonumber(HUD.state.round) or 0,
+                infer_str,
+                auto_flag
+            )
+            lg.setColor(0.78, 0.84, 0.92, 0.88)
+            lg.print(meta_line, x + pad_x, cy + 2)
+            cy = cy + lh + 2
+
+            -- Footer hint
+            lg.setColor(0.60, 0.68, 0.78, 0.86)
+            lg.print("[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run", x + pad_x, cy)
+        end
 
         if prev_font then
             lg.setFont(prev_font)
@@ -601,7 +995,11 @@ end
 
 local function handle_keypressed(key)
     pcall(function()
-        if key == "f8" then
+        if key == "f7" then
+            HUD.ui.compact = not HUD.ui.compact
+            HUD.control.compact = HUD.ui.compact
+            write_control_file()
+        elseif key == "f8" then
             HUD.control.paused = not HUD.control.paused
             HUD.state.paused = HUD.control.paused
             write_control_file()
@@ -620,7 +1018,48 @@ local function handle_keypressed(key)
     end)
 end
 
--- Chain love.draw and love.keypressed safely without clobbering balatrobot or SMODS.
+local function handle_mousepressed(mx, my, button)
+    local consumed = false
+    pcall(function()
+        if button ~= 1 then
+            return
+        end
+        if type(HUD.ui.x) ~= "number" or type(HUD.ui.y) ~= "number" then
+            return
+        end
+        local drag_h = HUD.ui.compact and HUD.ui.h or HUD.ui.header_h
+        if mx >= HUD.ui.x and mx <= (HUD.ui.x + HUD.ui.w) and my >= HUD.ui.y and my <= (HUD.ui.y + drag_h) then
+            HUD.ui.dragging = true
+            HUD.ui.drag_dx = mx - HUD.ui.x
+            HUD.ui.drag_dy = my - HUD.ui.y
+            consumed = true
+        end
+    end)
+    return consumed
+end
+
+local function handle_mousemoved(mx, my)
+    pcall(function()
+        if not HUD.ui.dragging then
+            return
+        end
+        HUD.ui.x = mx - HUD.ui.drag_dx
+        HUD.ui.y = my - HUD.ui.drag_dy
+    end)
+end
+
+local function handle_mousereleased(_mx, _my, button)
+    pcall(function()
+        if button == 1 and HUD.ui.dragging then
+            HUD.ui.dragging = false
+            HUD.control.hud_x = HUD.ui.x
+            HUD.control.hud_y = HUD.ui.y
+            write_control_file()
+        end
+    end)
+end
+
+-- Chain love callbacks safely without clobbering balatrobot or SMODS.
 local function install_hooks()
     if HUD._hooks_installed then
         return
@@ -630,6 +1069,14 @@ local function install_hooks()
         if not love then
             return
         end
+        local prev_update = love.update
+        love.update = function(dt, ...)
+            maybe_auto_launch(dt)
+            if prev_update then
+                return prev_update(dt, ...)
+            end
+        end
+
         local prev_draw = love.draw
         love.draw = function(...)
             if prev_draw then
@@ -643,6 +1090,32 @@ local function install_hooks()
             handle_keypressed(key)
             if prev_keypressed then
                 return prev_keypressed(key, ...)
+            end
+        end
+
+        local prev_mousepressed = love.mousepressed
+        love.mousepressed = function(mx, my, button, ...)
+            if handle_mousepressed(mx, my, button) then
+                return
+            end
+            if prev_mousepressed then
+                return prev_mousepressed(mx, my, button, ...)
+            end
+        end
+
+        local prev_mousemoved = love.mousemoved
+        love.mousemoved = function(mx, my, ...)
+            handle_mousemoved(mx, my)
+            if prev_mousemoved then
+                return prev_mousemoved(mx, my, ...)
+            end
+        end
+
+        local prev_mousereleased = love.mousereleased
+        love.mousereleased = function(mx, my, button, ...)
+            handle_mousereleased(mx, my, button)
+            if prev_mousereleased then
+                return prev_mousereleased(mx, my, button, ...)
             end
         end
     end)

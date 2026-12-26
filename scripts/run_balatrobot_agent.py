@@ -498,17 +498,275 @@ def _restart_run(
     client.start(deck=deck, stake=stake, seed=seed)
 
 
+_RANK_SHORT: dict[str, str] = {
+    "2": "2",
+    "3": "3",
+    "4": "4",
+    "5": "5",
+    "6": "6",
+    "7": "7",
+    "8": "8",
+    "9": "9",
+    "10": "10",
+    "Jack": "J",
+    "Queen": "Q",
+    "King": "K",
+    "Ace": "A",
+}
+_SUIT_SHORT: dict[str, str] = {
+    "Hearts": "H",
+    "Diamonds": "D",
+    "Clubs": "C",
+    "Spades": "S",
+}
+
+
+def _short_card_label(card: dict[str, Any], fallback_idx: int) -> str:
+    rank = str(card.get("rank") or "")
+    suit = str(card.get("suit") or "")
+    r = _RANK_SHORT.get(rank, "")
+    s = _SUIT_SHORT.get(suit, "")
+    if r and s:
+        return f"{r}{s}"
+    name = str(card.get("name") or card.get("key") or f"#{fallback_idx}")
+    return name
+
+
+def _item_display_name(items: list[dict[str, Any]], idx: int, fallback: str) -> str:
+    if 0 <= idx < len(items):
+        item = items[idx]
+        name = str(item.get("name") or "").strip()
+        if name:
+            return name
+        key = str(item.get("key") or "").strip()
+        if key:
+            return key
+    return fallback
+
+
+def describe_action(
+    action: list[Any] | None,
+    snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Return human-readable diegetic UI metadata for a canonical action."""
+    if not action:
+        return {
+            "action_kind": "other",
+            "action_label": "-",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    op = str(action[0])
+    hand = list(snapshot.get("hand") or [])
+    jokers = list(snapshot.get("jokers") or [])
+    consumables = list(snapshot.get("consumables") or [])
+    shop_items = list(snapshot.get("shop_items") or [])
+    vouchers = list(snapshot.get("shop_vouchers") or [])
+    boosters = list(snapshot.get("shop_boosters") or [])
+    pack_cards = list(snapshot.get("pack_cards") or [])
+
+    if op in ("PlayHand", "Discard"):
+        indices = [int(i) for i in (action[1] if len(action) > 1 and isinstance(action[1], list) else [])]
+        cards_txt = " ".join(
+            _short_card_label(hand[i], i) if 0 <= i < len(hand) else f"#{i}"
+            for i in indices
+        )
+        prefix = "Play" if op == "PlayHand" else "Discard"
+        kind = "play" if op == "PlayHand" else "discard"
+        return {
+            "action_kind": kind,
+            "action_label": f"{prefix} {cards_txt}".strip(),
+            "target_area": "hand",
+            "target_indices": indices,
+        }
+    if op == "SelectBlind":
+        slot = str(snapshot.get("blind_on_deck") or "").strip()
+        label = f"Select {slot} Blind" if slot else "Select Blind"
+        return {
+            "action_kind": "select",
+            "action_label": label,
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "SkipBlind":
+        return {
+            "action_kind": "skip",
+            "action_label": "Skip Blind",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "CashOut":
+        return {
+            "action_kind": "cash_out",
+            "action_label": "Cash Out",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "Reroll":
+        return {
+            "action_kind": "reroll",
+            "action_label": "Reroll Shop",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "NextRound":
+        return {
+            "action_kind": "next_round",
+            "action_label": "Next Round",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "SkipPack":
+        return {
+            "action_kind": "skip",
+            "action_label": "Skip Pack",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op in ("BuyCard", "BuyAndUse") and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(shop_items, idx, f"Item #{idx}")
+        verb = "Buy & Use" if op == "BuyAndUse" else "Buy"
+        return {
+            "action_kind": "buy",
+            "action_label": f"{verb} {name}",
+            "target_area": "shop",
+            "target_indices": [idx],
+        }
+    if op == "RedeemVoucher" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(vouchers, idx, f"Voucher #{idx}")
+        return {
+            "action_kind": "buy",
+            "action_label": f"Redeem {name}",
+            "target_area": "shop",
+            "target_indices": [idx],
+        }
+    if op == "OpenBooster" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(boosters, idx, f"Booster #{idx}")
+        return {
+            "action_kind": "buy",
+            "action_label": f"Open {name}",
+            "target_area": "shop",
+            "target_indices": [idx],
+        }
+    if op == "UseConsumable" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(consumables, idx, f"Consumable #{idx}")
+        return {
+            "action_kind": "use",
+            "action_label": f"Use {name}",
+            "target_area": "consumables",
+            "target_indices": [idx],
+        }
+    if op == "SellCard" and len(action) >= 3:
+        area = str(action[1])
+        idx = int(action[2])
+        items = jokers if area == "jokers" else consumables
+        name = _item_display_name(items, idx, f"{area[:-1].title()} #{idx}")
+        return {
+            "action_kind": "sell",
+            "action_label": f"Sell {name}",
+            "target_area": area if area in ("jokers", "consumables") else "none",
+            "target_indices": [idx],
+        }
+    if op == "PickPackCard" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(pack_cards, idx, f"Pack #{idx}")
+        return {
+            "action_kind": "pack",
+            "action_label": f"Pick {name}",
+            "target_area": "pack",
+            "target_indices": [idx],
+        }
+    return {
+        "action_kind": "other",
+        "action_label": _action_label(action),
+        "target_area": "none",
+        "target_indices": [],
+    }
+
+
+def _action_key(action: list[Any]) -> str:
+    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
+
+
+def _gamestate_fingerprint(snapshot: dict[str, Any]) -> str:
+    payload = {
+        "phase": snapshot.get("phase"),
+        "ante": snapshot.get("ante"),
+        "round": snapshot.get("round"),
+        "dollars": snapshot.get("dollars"),
+        "hands_left": snapshot.get("hands_left"),
+        "discards_left": snapshot.get("discards_left"),
+        "chips": snapshot.get("chips"),
+        "blind_chips": snapshot.get("blind_chips"),
+        "hand": [
+            (c.get("sort_id"), c.get("rank"), c.get("suit"))
+            for c in (snapshot.get("hand") or [])
+        ],
+        "jokers": [j.get("key") for j in (snapshot.get("jokers") or [])],
+        "consumables": [c.get("key") for c in (snapshot.get("consumables") or [])],
+        "shop": [s.get("key") for s in (snapshot.get("shop_items") or [])],
+        "pack": [p.get("key") for p in (snapshot.get("pack_cards") or [])],
+    }
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def _enumerate_mask_fallbacks(
+    snapshot: dict[str, Any], mask: dict[str, Any]
+) -> list[list[Any]]:
+    """Return ordered legal fallback actions from the canonical mask."""
+    out: list[list[Any]] = []
+    if mask.get("can_play_hand") and (snapshot.get("hand") or []):
+        forced = list(mask.get("forced_hand_indices") or [])
+        picks = forced[:5] if forced else [0]
+        out.append(["PlayHand", picks])
+    if mask.get("can_discard") and (snapshot.get("hand") or []):
+        forced = list(mask.get("forced_hand_indices") or [])
+        picks = list(forced)
+        for i in range(len(snapshot.get("hand") or [])):
+            if len(picks) >= 5:
+                break
+            if i not in picks:
+                picks.append(i)
+        if picks:
+            out.append(["Discard", picks[:5]])
+    if mask.get("can_select_blind"):
+        out.append(["SelectBlind"])
+    if mask.get("can_skip_blind"):
+        out.append(["SkipBlind"])
+    if mask.get("can_cash_out"):
+        out.append(["CashOut"])
+    if mask.get("can_next_round"):
+        out.append(["NextRound"])
+    if mask.get("can_skip_pack"):
+        out.append(["SkipPack"])
+    for idx in mask.get("buyable_shop_indices") or []:
+        out.append(["BuyCard", int(idx)])
+    if mask.get("can_reroll"):
+        out.append(["Reroll"])
+    for choice in mask.get("pickable_pack_choices") or []:
+        if isinstance(choice, dict) and "index" in choice:
+            out.append(["PickPackCard", int(choice["index"]), choice.get("targets")])
+    return out
+
+
 def select_safe_plan(
     decision: ActionDecision,
     snapshot: dict[str, Any],
     mask: dict[str, Any],
     translator: ActionTranslator,
+    *,
+    rejected_actions: set[str] | None = None,
 ) -> tuple[list[Any] | None, list[RPCCommand] | None, bool, str | None]:
-    """Pick the model action if valid, else a validated proposal/fallback action.
+    """Pick the model action if valid & not rejected, else next legal non-rejected action.
 
     Returns ``(action, commands, used_fallback, note)``. The translator validates every
     candidate before any RPC command can be returned; illegal candidates are never sent.
     """
+    rejected = rejected_actions or set()
     notes: list[str] = []
     candidates: list[list[Any]] = []
     if decision.action is not None:
@@ -518,6 +776,9 @@ def select_safe_plan(
         if act not in candidates:
             candidates.append(act)
     for idx, candidate in enumerate(candidates):
+        if _action_key(candidate) in rejected:
+            notes.append(f"candidate[{idx}] previously refused")
+            continue
         try:
             commands = translator.translate(candidate, snapshot=snapshot, mask=mask)
         except Exception as exc:  # ActionTranslationError subclasses
@@ -526,12 +787,21 @@ def select_safe_plan(
         used_fallback = candidate != decision.action
         note = "; ".join(notes) if notes else None
         return candidate, commands, used_fallback, note
-    fallback = translator.fallback_action(snapshot, mask)
-    if fallback is not None:
+
+    fallback_pool: list[list[Any]] = []
+    fb = translator.fallback_action(snapshot, mask)
+    if fb is not None:
+        fallback_pool.append(list(fb))
+    for act in _enumerate_mask_fallbacks(snapshot, mask):
+        if act not in fallback_pool:
+            fallback_pool.append(act)
+    for candidate in fallback_pool:
+        if _action_key(candidate) in rejected:
+            continue
         try:
-            commands = translator.translate(fallback, snapshot=snapshot, mask=mask)
+            commands = translator.translate(candidate, snapshot=snapshot, mask=mask)
             notes.append("using deterministic mask fallback")
-            return fallback, commands, True, "; ".join(notes)
+            return candidate, commands, True, "; ".join(notes)
         except Exception as exc:
             notes.append(f"fallback refused: {type(exc).__name__}: {exc}")
     return None, None, False, "; ".join(notes) if notes else "no legal action available"
@@ -669,6 +939,7 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     state_translator = StateTranslator()
     action_translator = ActionTranslator()
     step = 0
+    hud_step = 0
     wins = 0
     losses = 0
     auto_restart = bool(args.auto_restart)
@@ -676,9 +947,17 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     consecutive_disconnects = 0
     disconnect_threshold = int(args.disconnect_threshold)
     exit_on_disconnect = bool(args.exit_on_disconnect)
+    last_state_fp: str | None = None
+    rejected_actions: set[str] = set()
     last_control_token: Any = None
     last_p_win: float | None = None
     last_action = "-"
+    last_action_kind = "other"
+    last_action_label = "-"
+    last_target_area = "none"
+    last_target_indices: list[int] = []
+    top_candidates: list[dict[str, Any]] = []
+    recent_actions: list[str] = []
     last_inference_ms = 0.0
     last_phase = "-"
     last_ante = 1
@@ -691,8 +970,15 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
             hud_state_path,
             {
                 "status": status,
+                "step": hud_step,
                 "p_win": round(float(last_p_win), 4) if last_p_win is not None else None,
                 "last_action": last_action,
+                "action_kind": last_action_kind,
+                "action_label": last_action_label,
+                "target_area": last_target_area,
+                "target_indices": list(last_target_indices),
+                "top_candidates": list(top_candidates),
+                "recent_actions": list(recent_actions),
                 "phase": last_phase,
                 "ante": last_ante,
                 "round": last_round,
@@ -850,6 +1136,10 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 break
 
             run_active = True
+            state_fp = _gamestate_fingerprint(snapshot)
+            if state_fp != last_state_fp:
+                last_state_fp = state_fp
+                rejected_actions.clear()
 
             try:
                 t_inf0 = time.perf_counter()
@@ -877,50 +1167,132 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 exit_code = 1
                 break
 
-            chosen_action, commands, used_fallback, note = select_safe_plan(
-                decision, snapshot, mask, action_translator
-            )
-            if chosen_action is None or commands is None:
-                print(
-                    f"[balatrobot] no safe action available (step={step}): {note}",
-                    file=sys.stderr,
+            top_candidates = [
+                {
+                    "label": describe_action(list(prop.action), snapshot)["action_label"],
+                    "prob": round(float(prop.prob), 4),
+                }
+                for prop in (decision.proposals or [])[:2]
+            ]
+
+            action_succeeded = False
+            transport_failed = False
+            max_attempts = 8
+            for _attempt in range(max_attempts):
+                chosen_action, commands, used_fallback, note = select_safe_plan(
+                    decision,
+                    snapshot,
+                    mask,
+                    action_translator,
+                    rejected_actions=rejected_actions,
                 )
-                _append_jsonl(
-                    args.log_jsonl,
-                    {
-                        "timestamp": _utc_now(),
-                        "step": step,
-                        "state": summary,
-                        "model_action": decision.action,
-                        "action": None,
-                        "inference_ms": round(inference_ms, 3),
-                        "rpc_ms": round(gamestate_rpc_ms, 3),
-                        "dry_run": bool(args.dry_run),
-                        "error": note,
-                    },
+                if chosen_action is None or commands is None:
+                    print(
+                        f"[balatrobot] no safe non-rejected action available (step={step}): {note}",
+                        file=sys.stderr,
+                    )
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "model_action": decision.action,
+                            "action": None,
+                            "inference_ms": round(inference_ms, 3),
+                            "rpc_ms": round(gamestate_rpc_ms, 3),
+                            "dry_run": bool(args.dry_run),
+                            "error": note,
+                        },
+                    )
+                    break
+
+                desc = describe_action(chosen_action, snapshot)
+                action_desc = _format_commands(commands)
+                p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
+                line = (
+                    f"[step {step}] {summary['phase']} ante={summary['ante']} "
+                    f"round={summary['round']} $={summary['dollars']} "
+                    f"hand={summary['hand_size']} p_win={p_win_pct:.1f}% "
+                    f"action={json.dumps(chosen_action)} label={desc['action_label']!r} "
+                    f"rpc={action_desc} infer={inference_ms:.1f}ms "
+                    f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
                 )
-                exit_code = 1
-                break
+                if used_fallback:
+                    line += f" fallback=({note})"
+                print(line, flush=True)
 
-            last_p_win = decision.p_win
-            last_action = _action_label(chosen_action)
-            last_inference_ms = inference_ms
-            _emit_hud("PAUSED" if paused else "RUNNING")
+                if args.dry_run:
+                    hud_step += 1
+                    last_p_win = decision.p_win
+                    last_action = _action_label(chosen_action)
+                    last_action_kind = desc["action_kind"]
+                    last_action_label = desc["action_label"]
+                    last_target_area = desc["target_area"]
+                    last_target_indices = desc["target_indices"]
+                    last_inference_ms = inference_ms
+                    recent_actions = [last_action_label, *recent_actions][:3]
+                    _emit_hud("PAUSED" if paused else "RUNNING")
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "model_action": decision.action,
+                            "action": chosen_action,
+                            "method": commands[0].method,
+                            "params": commands[0].params,
+                            "commands": [{"method": c.method, "params": c.params} for c in commands],
+                            "p_win": decision.p_win,
+                            "inference_ms": round(inference_ms, 3),
+                            "rpc_ms": round(gamestate_rpc_ms, 3),
+                            "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
+                            "action_rpc_ms": 0.0,
+                            "dry_run": True,
+                            "fallback": used_fallback,
+                            "fallback_note": note,
+                        },
+                    )
+                    print("[balatrobot] dry-run complete; no action RPC sent.")
+                    action_succeeded = True
+                    break
 
-            action_desc = _format_commands(commands)
-            p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
-            line = (
-                f"[step {step}] {summary['phase']} ante={summary['ante']} "
-                f"round={summary['round']} $={summary['dollars']} "
-                f"hand={summary['hand_size']} p_win={p_win_pct:.1f}% "
-                f"action={json.dumps(chosen_action)} rpc={action_desc} "
-                f"infer={inference_ms:.1f}ms gamestate_rpc={gamestate_rpc_ms:.1f}ms"
-            )
-            if used_fallback:
-                line += f" fallback=({note})"
-            print(line, flush=True)
+                if args.mode == "step":
+                    try:
+                        answer = input("Press Enter to execute (q + Enter to quit): ")
+                    except (EOFError, KeyboardInterrupt):
+                        print("\n[balatrobot] step aborted; exiting safely.")
+                        return exit_code
+                    if answer.strip().lower() in ("q", "quit", "exit"):
+                        print("[balatrobot] quit requested; exiting safely.")
+                        return exit_code
 
-            if args.dry_run:
+                t_act0 = time.perf_counter()
+                refusal_error: str | None = None
+                transport_error: str | None = None
+                for cmd in commands:
+                    try:
+                        client.call(cmd.method, cmd.params)
+                    except BalatroBotRPCError as exc:
+                        refusal_error = f"{type(exc).__name__}: {exc}"
+                        print(
+                            f"[balatrobot] action refused (non-fatal): "
+                            f"{json.dumps(chosen_action)} -> {refusal_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                    except (BalatroBotTransportError, BalatroBotProtocolError) as exc:
+                        transport_error = f"{type(exc).__name__}: {exc}"
+                        print(
+                            f"[balatrobot] action transport failed: {transport_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
+                total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -929,80 +1301,55 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         "state": summary,
                         "model_action": decision.action,
                         "action": chosen_action,
+                        "action_label": desc["action_label"],
                         "method": commands[0].method,
                         "params": commands[0].params,
                         "commands": [{"method": c.method, "params": c.params} for c in commands],
                         "p_win": decision.p_win,
                         "inference_ms": round(inference_ms, 3),
-                        "rpc_ms": round(gamestate_rpc_ms, 3),
+                        "rpc_ms": round(total_rpc_ms, 3),
                         "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
-                        "action_rpc_ms": 0.0,
-                        "dry_run": True,
+                        "action_rpc_ms": round(action_rpc_ms, 3),
+                        "dry_run": False,
                         "fallback": used_fallback,
                         "fallback_note": note,
+                        "error": refusal_error or transport_error,
+                        "wins": wins,
+                        "losses": losses,
                     },
                 )
-                print("[balatrobot] dry-run complete; no action RPC sent.")
+                if refusal_error is not None:
+                    # Non-fatal RPC refusal: remember for this state and try next legal action.
+                    rejected_actions.add(_action_key(chosen_action))
+                    continue
+                if transport_error is not None:
+                    transport_failed = True
+                    break
+
+                # Action succeeded: update diegetic HUD state.
+                hud_step += 1
+                last_p_win = decision.p_win
+                last_action = _action_label(chosen_action)
+                last_action_kind = desc["action_kind"]
+                last_action_label = desc["action_label"]
+                last_target_area = desc["target_area"]
+                last_target_indices = desc["target_indices"]
+                last_inference_ms = inference_ms
+                recent_actions = [last_action_label, *recent_actions][:3]
+                _emit_hud("PAUSED" if paused else "RUNNING")
+                action_succeeded = True
                 break
 
-            if args.mode == "step":
-                try:
-                    answer = input("Press Enter to execute (q + Enter to quit): ")
-                except (EOFError, KeyboardInterrupt):
-                    print("\n[balatrobot] step aborted; exiting safely.")
-                    break
-                if answer.strip().lower() in ("q", "quit", "exit"):
-                    print("[balatrobot] quit requested; exiting safely.")
-                    break
-
-            t_act0 = time.perf_counter()
-            action_rpc_ms = 0.0
-            rpc_error: str | None = None
-            for cmd in commands:
-                try:
-                    client.call(cmd.method, cmd.params)
-                except (
-                    BalatroBotRPCError,
-                    BalatroBotTransportError,
-                    BalatroBotProtocolError,
-                ) as exc:
-                    rpc_error = f"{type(exc).__name__}: {exc}"
-                    print(f"[balatrobot] action RPC failed: {rpc_error}", file=sys.stderr)
-                    break
-            action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
-            total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
-            _append_jsonl(
-                args.log_jsonl,
-                {
-                    "timestamp": _utc_now(),
-                    "step": step,
-                    "state": summary,
-                    "model_action": decision.action,
-                    "action": chosen_action,
-                    "method": commands[0].method,
-                    "params": commands[0].params,
-                    "commands": [{"method": c.method, "params": c.params} for c in commands],
-                    "p_win": decision.p_win,
-                    "inference_ms": round(inference_ms, 3),
-                    "rpc_ms": round(total_rpc_ms, 3),
-                    "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
-                    "action_rpc_ms": round(action_rpc_ms, 3),
-                    "dry_run": False,
-                    "fallback": used_fallback,
-                    "fallback_note": note,
-                    "error": rpc_error,
-                    "wins": wins,
-                    "losses": losses,
-                },
-            )
-            if rpc_error is not None:
+            if args.dry_run and action_succeeded:
+                break
+            if transport_failed:
                 if exit_on_disconnect:
                     consecutive_disconnects += 1
                     _emit_hud("DISCONNECTED")
                     if consecutive_disconnects >= disconnect_threshold:
                         print(
-                            f"[balatrobot] action RPC failed {consecutive_disconnects} consecutive "
-                            "times; exiting cleanly.",
+                            f"[balatrobot] action transport failed {consecutive_disconnects} "
+                            "consecutive times; exiting cleanly.",
                             flush=True,
                         )
                         exit_code = 0
@@ -1013,6 +1360,12 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     continue
                 exit_code = 1
                 break
+            if not action_succeeded:
+                # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
+                rejected_actions.clear()
+                if args.mode == "auto" and args.delay_ms > 0:
+                    time.sleep(args.delay_ms / 1000.0)
+                continue
             if args.mode == "auto" and args.delay_ms > 0:
                 time.sleep(args.delay_ms / 1000.0)
     except KeyboardInterrupt:
