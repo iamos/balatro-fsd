@@ -101,6 +101,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 10. Blind d_model scaling (d=256 -> 384+) while L0..L3 E90 << 160 and dorm% < 5%: Rejected; fix readout/credit assignment/search first (cf. SpireNet 4L d=224 79.7% vs 8L d=384 81.6%).
 11. 1~2-ply Shop Lookahead default ON while valECE > 0.12: Tested on v32b_seg16 (24.6% -> 23.0~24.2%) and v33b_seg6 (28.0% -> 27.4~27.8%); keep OFF by default until valECE < 0.08 or multi-turn Closed-loop Rollout is built.
 12. v35b 1-round shop_combat closed-loop rollout (v34_seg6 GOLD_BENCH_0..499: 28.80% -> 23.20%, -5.60%p): 미교정 Value Head(valECE 0.14~0.18) + 1라운드 근시안 편향으로 장기 스케일링·이자 과소평가.
+   - combat_hl1_only 핀포인트 롤아웃 추가 검증 (v35a_ext_seg6 GOLD_BENCH_0..499: 29.60% -> 29.20%, -0.40%p, hl1F 235 -> 220, Arena p95 9.85ms -> 215.96ms): 미교정 valECE 0.1638 하에서는 핀포인트 롤아웃도 기본 OFF 유지.
 
 ## 8. RL Training Diagnostics, Telemetry & Report Standard (Mandatory)
 1. **Mandatory Per-Segment & Eval Telemetry**:
