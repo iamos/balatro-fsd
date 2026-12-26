@@ -287,6 +287,8 @@ pub struct HybridEnvCore {
     pub(super) episode_fdr_source_ante: u8,
 
     pub(super) game: Option<Game>,
+    #[cfg(test)]
+    pub(super) panic_after_queue_peek: bool,
     pub(super) episode_counter: usize,
     pub(super) steps: usize,
     pub(super) blinds_beaten: u64,
@@ -452,6 +454,14 @@ impl HybridEnvCore {
         fdr_ring: Option<Arc<Mutex<FdrSnapshotRing>>>,
     ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
+        if fdr_config.ring_cap > crate::MAX_FDR_RING_CAP {
+            return Err(format!(
+                "fdr_ring_cap must be <= {}, got {}",
+                crate::MAX_FDR_RING_CAP,
+                fdr_config.ring_cap
+            ));
+        }
+        let num_macro_actions = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
         let stake_mixture: Vec<(u8, f64)> = stake_mixture
             .into_iter()
             .filter(|&(_, weight)| weight.is_finite() && weight > 0.0)
@@ -515,6 +525,8 @@ impl HybridEnvCore {
             episode_fdr_restart: false,
             episode_fdr_source_ante: 0,
             game: Some(dummy_game),
+            #[cfg(test)]
+            panic_after_queue_peek: false,
             episode_counter: 0,
             steps: 0,
             blinds_beaten: 0,
@@ -627,6 +639,40 @@ impl HybridEnvCore {
         self.physics_cache.clear();
         self.play_subsets.clear();
         self.play_candidates = CombatCandidates::default();
+        self.solver_scratch = SolverScratch::default();
+        self.token = EntityTokens::zeroed_for(self.token_version);
+        self.obs = [0.0; HYBRID_OBS_DIM];
+        self.action_mask = [false; NUM_MACRO_ACTIONS];
+        self.privileged = [0.0; PRIV_DIM];
+        self.physics_summary = PhysicsSummary::default();
+        self.snapshot = StateSnapshot::default();
+        self.snapshot_prev = StateSnapshot::default();
+        self.mask = ActionMask::default();
+        self.pointer_mask = PointerMask::default();
+        self.combat = None;
+        self.prev_subset_ptrs = (0, 0);
+        self.prev_play_count = SUBSET_MAX;
+        self.prev_disc_count = SUBSET_MAX;
+        self.boss_impact_cache_key = None;
+        self.boss_impact_cache_val = balatro_core::encoder::BossImpactHint::default();
+        self.boss_impact_detail_cache_val = BossImpactDetail::default();
+        self.current_run_seed.clear();
+        self.current_stake = self.stake;
+        self.steps = 0;
+        self.blinds_beaten = 0;
+        self.prev_blinds = 0;
+        self.prev_ante = 1;
+        self.prev_planet_levels = 0;
+        self.prev_chip_ratio = 0.0;
+        self.prev_won = false;
+        self.swaps_this_hand = 0;
+        self.rerolls_this_shop = 0;
+        self.sells_this_shop = 0;
+        self.last_sold_joker_score = None;
+        self.last_phase = None;
+        self.episode_fdr_restart = false;
+        self.episode_fdr_source_ante = 0;
+        self.reset_run_telemetry();
         if let Some(fdr) = self.fdr.as_mut() {
             fdr.clear_pending();
         }
@@ -641,11 +687,18 @@ impl HybridEnvCore {
         seed: Option<u64>,
         compute_obs_v4: bool,
     ) -> Result<(), String> {
+        // Peek the queued task and commit its removal only after the reset succeeds. A panic
+        // during reset must not consume/lose a PLR task.
         let queued = if seed.is_none() {
-            lock_unpoisoned(&self.reset_queue).pop_front()
+            lock_unpoisoned(&self.reset_queue).front().cloned()
         } else {
             None
         };
+        #[cfg(test)]
+        if self.panic_after_queue_peek {
+            self.panic_after_queue_peek = false;
+            panic!("synthetic reset panic after queue peek");
+        }
         let from_queue = queued.is_some();
         let (run_seed, stake) = match queued {
             Some((queued_seed, queued_stake)) => (queued_seed, queued_stake),
@@ -797,6 +850,16 @@ impl HybridEnvCore {
         self.combat = combat;
         self.play_candidates = play_candidates;
         self.play_subsets = play_subsets;
+        if from_queue {
+            let commit_seed = self.current_run_seed.clone();
+            let commit_stake = self.current_stake;
+            let mut queue = lock_unpoisoned(&self.reset_queue);
+            if queue.front().is_some_and(|(queued_seed, queued_stake)| {
+                queued_seed == &commit_seed && *queued_stake == commit_stake
+            }) {
+                queue.pop_front();
+            }
+        }
         self.game = Some(g);
         Ok(())
     }
@@ -1758,11 +1821,12 @@ impl HybridEnvCore {
 
     #[inline]
     pub fn write_into(&self, obs_dst: &mut [f32], mask_dst: &mut [u8], num_macro_actions: usize) {
-        obs_dst.copy_from_slice(&self.obs);
-        for (dst, &val) in mask_dst
-            .iter_mut()
-            .zip(self.action_mask[..num_macro_actions].iter())
-        {
+        let obs_len = obs_dst.len().min(self.obs.len());
+        obs_dst[..obs_len].copy_from_slice(&self.obs[..obs_len]);
+        let n = num_macro_actions
+            .min(self.action_mask.len())
+            .min(mask_dst.len());
+        for (dst, &val) in mask_dst[..n].iter_mut().zip(self.action_mask[..n].iter()) {
             *dst = u8::from(val);
         }
     }

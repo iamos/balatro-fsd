@@ -6,6 +6,19 @@ pub mod hybrid_env;
 pub mod lookahead;
 pub mod server;
 
+/// Upper bounds for Python-callable native entry points. These are intentionally well above
+/// normal training/eval configurations (n_envs=512, n_threads<=24, ring_cap=512, lookahead
+/// candidates<=64) while preventing unbounded allocations or overflowing FFI length math.
+pub const MAX_ENV_COUNT: usize = 8192;
+pub const MAX_THREAD_COUNT: usize = 128;
+pub const MAX_FDR_RING_CAP: usize = 4096;
+pub const MAX_LOOKAHEAD_CANDIDATES: usize = 256;
+pub const MAX_LOOKAHEAD_SHUFFLES: usize = 64;
+pub const MAX_LOOKAHEAD_TOTAL_CANDS: usize = 1 << 20;
+pub const MAX_LOOKAHEAD_TOTAL_ROWS: usize = 1 << 23;
+pub const MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE: usize = 1024;
+pub const MAX_CLOSED_LOOP_WORLDS: usize = 65536;
+
 #[inline]
 pub(crate) fn total_planet_levels_gained(game: &jackdaw_core::game::Game) -> u64 {
     jackdaw_core::hand_eval::HandType::ALL

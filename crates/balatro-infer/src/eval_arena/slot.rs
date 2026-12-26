@@ -53,6 +53,8 @@ pub(super) struct EvalSlot {
     pub(super) physics_cache: PhysicsProbeCache,
     pub(super) token_truncation_total: [u64; TOKEN_GROUPS],
     pub(super) metrics: ArenaMetrics,
+    #[cfg(test)]
+    pub(super) panic_seed_indices: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -119,6 +121,8 @@ impl EvalSlot {
             physics_cache: PhysicsProbeCache::default(),
             token_truncation_total: [0; TOKEN_GROUPS],
             metrics: ArenaMetrics::default(),
+            #[cfg(test)]
+            panic_seed_indices: Vec::new(),
         }
     }
 
@@ -136,6 +140,10 @@ impl EvalSlot {
             }
             let seed = format!("{}{}", cfg.seed_prefix, cfg.seed_offset + idx);
             self.current_seed = seed.clone();
+            #[cfg(test)]
+            if self.panic_seed_indices.contains(&idx) {
+                panic!("synthetic eval slot init panic for seed index {idx}");
+            }
             let game = Game::new_run(&RunSpec {
                 back: cfg.back,
                 stake: cfg.stake,
@@ -1053,16 +1061,10 @@ impl EvalSlot {
         }
 
         self.finish_current_game(cfg.max_steps, refused, cfg.stop_on_win);
-        self.start_next_game(next_idx, cfg)
+        self.start_next_game_guarded(next_idx, cfg)
     }
 
-    /// Safely isolate an episode that triggered an upstream panic: record it as a loss
-    /// (`won = false`, `upstream_panic_resets += 1`), clear `game`, and advance to the next seed.
-    pub(super) fn isolate_panicked_episode(
-        &mut self,
-        next_idx: &AtomicUsize,
-        cfg: ArenaCfg<'_>,
-    ) -> Result<bool, String> {
+    fn record_panicked_episode(&mut self) {
         self.metrics.upstream_panic_resets += 1;
         self.metrics.completed += 1;
         self.metrics.outcomes.push(GameOutcome {
@@ -1074,18 +1076,56 @@ impl EvalSlot {
                 .map_or(1, |g| g.gs.round_resets.ante.max(1.0) as u32),
             ..GameOutcome::default()
         });
+    }
+
+    fn clear_panicked_episode_state(&mut self) {
         self.game = None;
         self.active = false;
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.start_next_game(next_idx, cfg)
-        })) {
-            Ok(res) => res,
-            Err(_) => {
-                self.game = None;
-                self.active = false;
-                Ok(false)
+        self.snap = None;
+        self.mask = None;
+        self.pointer_mask = None;
+        self.combat = None;
+        self.play_subsets.clear();
+        self.play_candidates = CombatCandidates::default();
+        self.solver_scratch = SolverScratch::default();
+        self.physics_cache.clear();
+        self.obs = [0.0; HYBRID_OBS_DIM];
+        self.action_mask = [false; NUM_MACRO_ACTIONS];
+        self.token = EntityTokens::zeroed_for(self.token_version);
+        self.physics_summary = PhysicsSummary::default();
+    }
+
+    /// Advance to the next seed while isolating any panic during seed initialization. Each
+    /// panicked seed consumes one `next_idx` slot and is recorded, then the loop continues to
+    /// the following seed instead of silently deactivating the slot.
+    pub(super) fn start_next_game_guarded(
+        &mut self,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        loop {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.start_next_game(next_idx, cfg)
+            })) {
+                Ok(res) => return res,
+                Err(_) => {
+                    self.record_panicked_episode();
+                    self.clear_panicked_episode_state();
+                }
             }
         }
+    }
+
+    /// Safely isolate an episode that triggered an upstream panic: record it as a loss
+    /// (`won = false`, `upstream_panic_resets += 1`), clear state, and advance to the next seed.
+    pub(super) fn isolate_panicked_episode(
+        &mut self,
+        next_idx: &AtomicUsize,
+        cfg: ArenaCfg<'_>,
+    ) -> Result<bool, String> {
+        self.record_panicked_episode();
+        self.clear_panicked_episode_state();
+        self.start_next_game_guarded(next_idx, cfg)
     }
 
     pub(super) fn finish_current_game(&mut self, max_steps: u64, refused: bool, stop_on_win: bool) {

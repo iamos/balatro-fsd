@@ -19,7 +19,7 @@ use balatro_core::token_encoder::{
 };
 use balatro_core::{
     ActionMask, StateSnapshot, extract_action_mask, extract_action_mask_from_legal_ref,
-    extract_snapshot,
+    extract_snapshot, sanitize_game_sort_ids,
 };
 use balatro_solver::{
     PhysicsProbeCache, PlaySubsets, SolverScratch, compute_physics_hint_cached_with_detail,
@@ -33,7 +33,11 @@ use jackdaw_core::rng::{Rng, shuffle};
 use jackdaw_core::state::Phase;
 
 use crate::hybrid_env::build_physics_summary;
-use crate::{choose_consumable_targets, choose_pack_card_targets, enrich_combat_features};
+use crate::{
+    MAX_LOOKAHEAD_CANDIDATES, MAX_LOOKAHEAD_SHUFFLES, MAX_LOOKAHEAD_TOTAL_CANDS,
+    MAX_LOOKAHEAD_TOTAL_ROWS, MAX_THREAD_COUNT, choose_consumable_targets,
+    choose_pack_card_targets, enrich_combat_features,
+};
 
 /// Combat lookahead Phase 0 (public-state-only) candidate flag bits returned to Python.
 pub const LA_FLAG_VALID: u8 = 1 << 0;
@@ -46,6 +50,11 @@ pub const LA_FLAG_INVALID: u8 = 1 << 5;
 const LA_TERMINAL_NONE: u8 = 0;
 const LA_TERMINAL_WIN: u8 = 1;
 const LA_TERMINAL_LOSS: u8 = 2;
+
+pub(crate) fn checked_mul_len(a: usize, b: usize, what: &str) -> Result<usize, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("integer overflow while computing {what}"))
+}
 
 fn la_mix_u64(h: &mut u64, value: u64) {
     *h ^= value;
@@ -280,6 +289,7 @@ fn lookahead_eval_one_with_scratch(
     leaf: &mut LookaheadLeafScratch,
 ) -> Result<(u8, Option<(EntityTokens, PhysicsSummary)>), String> {
     let mut g = base.clone();
+    sanitize_game_sort_ids(&mut g);
     reseed_and_shuffle_remaining_deck_with_scratch(&mut g, public_seed, k, leaf);
     lookahead_apply_action(&mut g, action_type, indices, order_plan, leaf)?;
     let phase = g.gs.phase;
@@ -483,12 +493,25 @@ fn lookahead_pre_row_zero_copy(
         }
         return tasks;
     }
-    let mut base = base_game.clone();
-    balatro_solver::sanitize_hidden_public_cards_in_place(&mut base);
-    if debug_hidden_deck_salt != 0 {
-        debug_permute_hidden_deck(&mut base, debug_hidden_deck_salt);
-    }
-    let public_seed = lookahead_public_seed(snap);
+    let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut base = base_game.clone();
+        sanitize_game_sort_ids(&mut base);
+        balatro_solver::sanitize_hidden_public_cards_in_place(&mut base);
+        if debug_hidden_deck_salt != 0 {
+            debug_permute_hidden_deck(&mut base, debug_hidden_deck_salt);
+        }
+        let public_seed = lookahead_public_seed(snap);
+        (base, public_seed)
+    }));
+    let (base, public_seed) = match setup {
+        Ok(v) => v,
+        Err(_) => {
+            for flag in row_flags.iter().take(n_cand) {
+                flag.store(LA_FLAG_INVALID, Ordering::Relaxed);
+            }
+            return tasks;
+        }
+    };
     let hand_len = snap.hand.len();
     let hands_left = snap.hands_left;
 
@@ -515,10 +538,19 @@ fn lookahead_pre_row_zero_copy(
             continue;
         }
         let order_plan = if action_type == 3 && optimize_order {
-            let mut opt_base = base.clone();
-            reseed_and_shuffle_remaining_deck_with_scratch(&mut opt_base, public_seed, 0, leaf);
-            optimize_hand_order_with_scratch(&opt_base, &idxs, scratch)
-                .map(|o| (o.joker_swaps, o.hand_swaps))
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut opt_base = base.clone();
+                sanitize_game_sort_ids(&mut opt_base);
+                reseed_and_shuffle_remaining_deck_with_scratch(&mut opt_base, public_seed, 0, leaf);
+                optimize_hand_order_with_scratch(&opt_base, &idxs, scratch)
+                    .map(|o| (o.joker_swaps, o.hand_swaps))
+            })) {
+                Ok(plan) => plan,
+                Err(_) => {
+                    row_flags[c].store(LA_FLAG_INVALID, Ordering::Relaxed);
+                    continue;
+                }
+            }
         } else {
             None
         };
@@ -575,9 +607,20 @@ fn lookahead_pre_row_zero_copy(
             Some((tok, summary)) => (Some(Box::new(tok)), Some(Box::new(summary))),
             None => (None, None),
         };
+        let task_base = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cloned = base.clone();
+            sanitize_game_sort_ids(&mut cloned);
+            cloned
+        })) {
+            Ok(cloned) => cloned,
+            Err(_) => {
+                row_flags[c].store(LA_FLAG_INVALID, Ordering::Relaxed);
+                continue;
+            }
+        };
         tasks.push(LookaheadPendingTask {
             flat_cand,
-            base: base.clone(),
+            base: task_base,
             public_seed,
             action_type,
             indices: idxs,
@@ -684,30 +727,59 @@ pub(crate) fn write_combat_lookahead_into(
     if max_candidates == 0 || k_shuffles == 0 {
         return Err("lookahead max_candidates and k_shuffles must be > 0".to_string());
     }
-    if action_types.len() < k_active * max_candidates
-        || card_masks.len() < k_active * max_candidates
-        || counts.len() < k_active
+    if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+        return Err(format!(
+            "lookahead max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+        ));
+    }
+    if k_shuffles > MAX_LOOKAHEAD_SHUFFLES {
+        return Err(format!(
+            "lookahead k_shuffles must be <= {MAX_LOOKAHEAD_SHUFFLES}, got {k_shuffles}"
+        ));
+    }
+    if n_threads > MAX_THREAD_COUNT {
+        return Err(format!(
+            "lookahead n_threads must be <= {MAX_THREAD_COUNT}, got {n_threads}"
+        ));
+    }
+    let total_cands = checked_mul_len(k_active, max_candidates, "total_candidates")?;
+    if total_cands > MAX_LOOKAHEAD_TOTAL_CANDS {
+        return Err(format!(
+            "lookahead total candidates must be <= {MAX_LOOKAHEAD_TOTAL_CANDS}, got {total_cands}"
+        ));
+    }
+    if action_types.len() < total_cands || card_masks.len() < total_cands || counts.len() < k_active
     {
         return Err("lookahead input buffers too small for active batch".to_string());
     }
-    let total_cands = k_active * max_candidates;
-    let total_rows = total_cands * k_shuffles;
+    let total_rows = checked_mul_len(total_cands, k_shuffles, "total_rows")?;
+    if total_rows > MAX_LOOKAHEAD_TOTAL_ROWS {
+        return Err(format!(
+            "lookahead total rows must be <= {MAX_LOOKAHEAD_TOTAL_ROWS}, got {total_rows}"
+        ));
+    }
     let g_dim = version.global_dim();
     let grp_dim = version.group_flat_dim();
     let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+    let global_len = checked_mul_len(total_rows, g_dim, "global_out length")?;
+    let group_len = checked_mul_len(total_rows, grp_dim, "group_out length")?;
+    let cat_len = checked_mul_len(total_rows, cat_stride, "cat_out length")?;
+    let pad_len = checked_mul_len(total_rows, TOKEN_SEQ_LEN, "pad_out length")?;
     if cand_flags_out.len() < total_cands
         || terminal_out.len() < total_rows
-        || global_out.len() < total_rows * g_dim
-        || group_out.len() < total_rows * grp_dim
-        || cat_out.len() < total_rows * cat_stride
-        || pad_out.len() < total_rows * TOKEN_SEQ_LEN
+        || global_out.len() < global_len
+        || group_out.len() < group_len
+        || cat_out.len() < cat_len
+        || pad_out.len() < pad_len
     {
         return Err("lookahead output buffers too small for active batch".to_string());
     }
-    if let Some(ref s) = summary_out
-        && s.len() < total_rows * PHYSICS_SUMMARY_DIM
-    {
-        return Err("lookahead summary output buffer too small for active batch".to_string());
+    if let Some(ref s) = summary_out {
+        let summary_len =
+            checked_mul_len(total_rows, PHYSICS_SUMMARY_DIM, "physics_summary length")?;
+        if s.len() < summary_len {
+            return Err("lookahead summary output buffer too small for active batch".to_string());
+        }
     }
     for v in cand_flags_out[..total_cands].iter_mut() {
         *v = 0;
@@ -774,24 +846,36 @@ pub(crate) fn write_combat_lookahead_into(
                             }
                             continue;
                         };
-                        let tasks = lookahead_pre_row_zero_copy(
-                            cand_start,
-                            game,
-                            snap,
-                            version,
-                            row_state.optimize_order,
-                            &action_types[cand_start..cand_start + n_cand],
-                            &card_masks[cand_start..cand_start + n_cand],
-                            n_cand,
-                            k_shuffles,
-                            debug_hidden_deck_salt,
-                            deadline,
-                            aborted_ref,
-                            &flags_ref[cand_start..cand_start + n_cand],
-                            ptrs,
-                            &mut scratch,
-                            &mut leaf,
-                        );
+                        let tasks =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                lookahead_pre_row_zero_copy(
+                                    cand_start,
+                                    game,
+                                    snap,
+                                    version,
+                                    row_state.optimize_order,
+                                    &action_types[cand_start..cand_start + n_cand],
+                                    &card_masks[cand_start..cand_start + n_cand],
+                                    n_cand,
+                                    k_shuffles,
+                                    debug_hidden_deck_salt,
+                                    deadline,
+                                    aborted_ref,
+                                    &flags_ref[cand_start..cand_start + n_cand],
+                                    ptrs,
+                                    &mut scratch,
+                                    &mut leaf,
+                                )
+                            })) {
+                                Ok(tasks) => tasks,
+                                Err(_) => {
+                                    for c in 0..n_cand {
+                                        flags_ref[cand_start + c]
+                                            .store(LA_FLAG_INVALID, Ordering::Relaxed);
+                                    }
+                                    continue;
+                                }
+                            };
                         out.extend(tasks);
                     }
                     Ok(out)
@@ -814,7 +898,7 @@ pub(crate) fn write_combat_lookahead_into(
     if !pending_tasks.is_empty() {
         let tasks = pending_tasks;
         let next_task = AtomicUsize::new(0);
-        let n_task_workers = n_threads.max(1).min(k_active * max_candidates).max(1);
+        let n_task_workers = n_threads.max(1).min(total_cands).max(1);
         std::thread::scope(|s| -> Result<(), String> {
             let mut handles = Vec::with_capacity(n_task_workers);
             for _ in 0..n_task_workers {
@@ -1122,8 +1206,13 @@ fn evaluate_shop_candidate(
     if !action_is_legal(&row.legal, &action1) {
         return (SHOP_LA_FLAG_INVALID, None);
     }
-    let game = game_work.get_or_insert_with(|| (*row.base).clone());
+    let game = game_work.get_or_insert_with(|| {
+        let mut cloned = (*row.base).clone();
+        sanitize_game_sort_ids(&mut cloned);
+        cloned
+    });
     game.clone_from(&row.base);
+    sanitize_game_sort_ids(game);
     reseed_shop_rng(game, seed_buf, row.public_seed, job.flat_cand, 0);
     if game.step_in_place(&action1).is_err() {
         return (SHOP_LA_FLAG_INVALID, None);
@@ -1221,29 +1310,53 @@ pub(crate) fn write_shop_lookahead_into(
     if max_candidates == 0 {
         return Err("shop lookahead max_candidates must be > 0".to_string());
     }
+    if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+        return Err(format!(
+            "shop lookahead max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+        ));
+    }
+    if n_threads > MAX_THREAD_COUNT {
+        return Err(format!(
+            "shop lookahead n_threads must be <= {MAX_THREAD_COUNT}, got {n_threads}"
+        ));
+    }
     if counts.len() < k_active {
         return Err("shop lookahead counts buffer too small for active batch".to_string());
     }
-    let needed_actions = k_active * max_candidates * 2;
+    let total_cands = checked_mul_len(k_active, max_candidates, "shop total_candidates")?;
+    if total_cands > MAX_LOOKAHEAD_TOTAL_CANDS {
+        return Err(format!(
+            "shop lookahead total candidates must be <= {MAX_LOOKAHEAD_TOTAL_CANDS}, got {total_cands}"
+        ));
+    }
+    let needed_actions = checked_mul_len(total_cands, 2, "shop actions length")?;
     if actions_flat.len() < needed_actions {
         return Err("shop lookahead action buffer too small for active batch".to_string());
     }
-    let total_cands = k_active * max_candidates;
     let g_dim = version.global_dim();
     let grp_dim = version.group_flat_dim();
     let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+    let global_len = checked_mul_len(total_cands, g_dim, "shop global_out length")?;
+    let group_len = checked_mul_len(total_cands, grp_dim, "shop group_out length")?;
+    let cat_len = checked_mul_len(total_cands, cat_stride, "shop cat_out length")?;
+    let pad_len = checked_mul_len(total_cands, TOKEN_SEQ_LEN, "shop pad_out length")?;
     if valid_out.len() < total_cands
-        || global_out.len() < total_cands * g_dim
-        || group_out.len() < total_cands * grp_dim
-        || cat_out.len() < total_cands * cat_stride
-        || pad_out.len() < total_cands * TOKEN_SEQ_LEN
+        || global_out.len() < global_len
+        || group_out.len() < group_len
+        || cat_out.len() < cat_len
+        || pad_out.len() < pad_len
     {
         return Err("shop lookahead output buffer too small for active batch".to_string());
     }
-    if let Some(ref s) = summary_out
-        && s.len() < total_cands * PHYSICS_SUMMARY_DIM
-    {
-        return Err("shop lookahead summary buffer too small for active batch".to_string());
+    if let Some(ref s) = summary_out {
+        let summary_len = checked_mul_len(
+            total_cands,
+            PHYSICS_SUMMARY_DIM,
+            "shop physics_summary length",
+        )?;
+        if s.len() < summary_len {
+            return Err("shop lookahead summary buffer too small for active batch".to_string());
+        }
     }
     if let Some(f) = flags_out.as_deref()
         && f.len() < total_cands
@@ -1305,33 +1418,50 @@ pub(crate) fn write_shop_lookahead_into(
             }
             continue;
         }
-        let mut base = game.clone();
-        canonicalize_hidden_deck(&mut base);
-        base.gs.rng = Rng::new("FSD_SHOP_LOOKAHEAD_BASE");
-        let legal = base.legal_actions();
-        let public_seed = lookahead_public_seed(snap);
-        row_infos[row] = Some(ShopRowInfo {
-            base: Arc::new(base),
-            snap,
-            mask,
-            physics_cache,
-            legal,
-            public_seed,
-        });
-        for c in 0..n_cand {
-            let pos = (flat_start + c) * 2;
-            let a1 = actions_flat[pos];
-            let a2 = actions_flat[pos + 1];
-            if a1 < 0 {
-                flags[flat_start + c].store(SHOP_LA_FLAG_INVALID, Ordering::Relaxed);
-                continue;
+        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> (Game, Vec<Action>, u64, Vec<ShopJob>) {
+                let mut base = game.clone();
+                sanitize_game_sort_ids(&mut base);
+                canonicalize_hidden_deck(&mut base);
+                base.gs.rng = Rng::new("FSD_SHOP_LOOKAHEAD_BASE");
+                let legal = base.legal_actions();
+                let public_seed = lookahead_public_seed(snap);
+                let mut row_jobs = Vec::new();
+                for c in 0..n_cand {
+                    let pos = (flat_start + c) * 2;
+                    let a1 = actions_flat[pos];
+                    let a2 = actions_flat[pos + 1];
+                    if a1 < 0 {
+                        flags[flat_start + c].store(SHOP_LA_FLAG_INVALID, Ordering::Relaxed);
+                        continue;
+                    }
+                    row_jobs.push(ShopJob {
+                        row,
+                        flat_cand: flat_start + c,
+                        a1,
+                        a2,
+                    });
+                }
+                (base, legal, public_seed, row_jobs)
+            },
+        ));
+        match setup {
+            Ok((base, legal, public_seed, row_jobs)) => {
+                row_infos[row] = Some(ShopRowInfo {
+                    base: Arc::new(base),
+                    snap,
+                    mask,
+                    physics_cache,
+                    legal,
+                    public_seed,
+                });
+                jobs.extend(row_jobs);
             }
-            jobs.push(ShopJob {
-                row,
-                flat_cand: flat_start + c,
-                a1,
-                a2,
-            });
+            Err(_) => {
+                for c in 0..n_cand {
+                    flags[flat_start + c].store(SHOP_LA_FLAG_INVALID, Ordering::Relaxed);
+                }
+            }
         }
     }
 

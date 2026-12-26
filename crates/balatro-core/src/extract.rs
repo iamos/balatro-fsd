@@ -891,6 +891,31 @@ pub fn extract_action_mask_from_legal(game: &Game, legal: Vec<Action>) -> Action
     mask
 }
 
+/// Ensure `game.gs.sim.next_sort_id` stays strictly above every card `sort_id` across all
+/// areas and `pending_deck_bottom`.
+///
+/// The upstream engine derives some bitmap sizes from `next_sort_id` while indexing cards by
+/// their `sort_id`; a restored/cloned game with `next_sort_id <= max(sort_id)` can therefore
+/// panic in upstream `non_stone_pick`. For a normal live game this is a no-op.
+pub fn sanitize_game_sort_ids(game: &mut Game) {
+    let mut max_sort_id = 0u32;
+    for area in AreaId::ALL {
+        for c in game.gs.areas.get(area).iter() {
+            if c.sort_id > max_sort_id {
+                max_sort_id = c.sort_id;
+            }
+        }
+    }
+    for c in &game.gs.sim.pending_deck_bottom {
+        if c.sort_id > max_sort_id {
+            max_sort_id = c.sort_id;
+        }
+    }
+    if game.gs.sim.next_sort_id <= max_sort_id {
+        game.gs.sim.next_sort_id = max_sort_id.saturating_add(1);
+    }
+}
+
 /// Close a deadlocked Arcana/Spectral pack that exposes no macro-representable action.
 ///
 /// A Tarot/Spectral pack deals a hand and only permits skipping while that hand is non-empty

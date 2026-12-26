@@ -1179,3 +1179,222 @@ fn test_eval_arena_isolate_panicked_episode_and_summary_counter() {
         .expect("panicked seed recorded");
     assert_eq!(p_out["won"], false);
 }
+
+#[test]
+fn test_eval_slot_isolate_skips_consecutive_setup_panics_and_advances() {
+    let mut slot = EvalSlot::new();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let cfg = ArenaCfg {
+        n_games: 6,
+        seed_offset: 0,
+        seed_prefix: "SLOT_PANIC_CHAIN_",
+        stake: 1,
+        back: centers::B_RED,
+        max_steps: 2000,
+        num_macro_actions: NUM_MACRO_ACTIONS,
+        stop_on_win: false,
+    };
+
+    assert!(
+        slot.start_next_game_guarded(&next_idx, cfg)
+            .expect("guarded initial start")
+    );
+    assert!(slot.active);
+    assert_eq!(slot.current_seed, "SLOT_PANIC_CHAIN_0");
+
+    slot.panic_seed_indices = vec![1, 2];
+    assert!(
+        slot.isolate_panicked_episode(&next_idx, cfg)
+            .expect("isolate consecutive panics")
+    );
+    assert!(slot.active, "slot must survive consecutive setup panics");
+    assert_eq!(slot.current_seed, "SLOT_PANIC_CHAIN_3");
+    assert_eq!(slot.metrics.upstream_panic_resets, 3);
+    assert_eq!(slot.metrics.completed, 3);
+    let seeds: Vec<&str> = slot
+        .metrics
+        .outcomes
+        .iter()
+        .map(|o| o.seed.as_str())
+        .collect();
+    assert_eq!(
+        seeds,
+        vec![
+            "SLOT_PANIC_CHAIN_0",
+            "SLOT_PANIC_CHAIN_1",
+            "SLOT_PANIC_CHAIN_2",
+        ]
+    );
+    assert!(slot.metrics.outcomes.iter().all(|o| !o.won));
+    assert!(slot.game.is_some());
+}
+
+#[test]
+fn test_native_lookahead_bounds_and_checked_mul_reject_unbounded_inputs() {
+    use crate::lookahead::{
+        LookaheadRowState, ShopLookaheadRowState, checked_mul_len, write_combat_lookahead_into,
+        write_shop_lookahead_into,
+    };
+
+    assert!(checked_mul_len(usize::MAX, 2, "test overflow").is_err());
+    assert!(
+        NativeEvalArenaCore::new_with_order(
+            crate::MAX_ENV_COUNT + 1,
+            0,
+            "BOUNDS_ARENA_".to_string(),
+            1,
+            1,
+            1,
+            100,
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V7,
+        )
+        .is_err()
+    );
+    assert!(
+        NativeEvalArenaCore::new_with_order(
+            1,
+            0,
+            "BOUNDS_ARENA_".to_string(),
+            1,
+            crate::MAX_ENV_COUNT + 1,
+            1,
+            100,
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V7,
+        )
+        .is_err()
+    );
+    assert!(
+        NativeEvalArenaCore::new_with_order(
+            1,
+            0,
+            "BOUNDS_ARENA_".to_string(),
+            1,
+            1,
+            crate::MAX_THREAD_COUNT + 1,
+            100,
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V7,
+        )
+        .is_err()
+    );
+
+    let rows: [LookaheadRowState<'_>; 0] = [];
+    let mut flags = Vec::<u8>::new();
+    let mut term = Vec::<u8>::new();
+    let mut g = Vec::<f32>::new();
+    let mut grp = Vec::<f32>::new();
+    let mut cat = Vec::<i64>::new();
+    let mut pad = Vec::<u8>::new();
+    for max_candidates in [crate::MAX_LOOKAHEAD_CANDIDATES + 1, usize::MAX] {
+        let err = write_combat_lookahead_into(
+            &rows,
+            TokenVersion::V8Physics,
+            1,
+            &[],
+            &[],
+            &[],
+            max_candidates,
+            1,
+            10.0,
+            0,
+            &mut flags,
+            &mut term,
+            &mut g,
+            &mut grp,
+            &mut cat,
+            &mut pad,
+            None,
+        )
+        .expect_err("oversized max_candidates must be rejected");
+        assert!(err.contains("max_candidates"), "{err}");
+    }
+    let err = write_combat_lookahead_into(
+        &rows,
+        TokenVersion::V8Physics,
+        1,
+        &[],
+        &[],
+        &[],
+        1,
+        crate::MAX_LOOKAHEAD_SHUFFLES + 1,
+        10.0,
+        0,
+        &mut flags,
+        &mut term,
+        &mut g,
+        &mut grp,
+        &mut cat,
+        &mut pad,
+        None,
+    )
+    .expect_err("oversized k_shuffles must be rejected");
+    assert!(err.contains("k_shuffles"), "{err}");
+    let err = write_combat_lookahead_into(
+        &rows,
+        TokenVersion::V8Physics,
+        crate::MAX_THREAD_COUNT + 1,
+        &[],
+        &[],
+        &[],
+        1,
+        1,
+        10.0,
+        0,
+        &mut flags,
+        &mut term,
+        &mut g,
+        &mut grp,
+        &mut cat,
+        &mut pad,
+        None,
+    )
+    .expect_err("oversized n_threads must be rejected");
+    assert!(err.contains("n_threads"), "{err}");
+
+    let shop_rows: [ShopLookaheadRowState<'_>; 0] = [];
+    let mut valid = Vec::<u8>::new();
+    let err = write_shop_lookahead_into(
+        &shop_rows,
+        TokenVersion::V8Physics,
+        1,
+        &[],
+        &[],
+        usize::MAX,
+        10.0,
+        &mut valid,
+        None,
+        &mut g,
+        &mut grp,
+        &mut cat,
+        &mut pad,
+        None,
+    )
+    .expect_err("oversized shop max_candidates must be rejected");
+    assert!(err.contains("max_candidates"), "{err}");
+    let err = write_shop_lookahead_into(
+        &shop_rows,
+        TokenVersion::V8Physics,
+        crate::MAX_THREAD_COUNT + 1,
+        &[],
+        &[],
+        1,
+        10.0,
+        &mut valid,
+        None,
+        &mut g,
+        &mut grp,
+        &mut cat,
+        &mut pad,
+        None,
+    )
+    .expect_err("oversized shop n_threads must be rejected");
+    assert!(err.contains("n_threads"), "{err}");
+}
