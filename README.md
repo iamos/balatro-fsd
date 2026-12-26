@@ -144,3 +144,39 @@ PYTHONPATH=src <torch-venv>/bin/python scripts/eval_shop_search.py \
   --mode both \
   --games 500 --seed-prefix GOLD_BENCH_ --stake 8
 ```
+
+## Windows 11 Quick Start
+
+Windows 11에서는 멱등(idempotent) PowerShell 설치 스크립트 하나로 CLI 도구, 저장소 동기화, Balatro 모드(Lovely Injector / Steamodded / BalatroBot), Python 3.14 `.venv`, PyTorch(CUDA/CPU 자동), `_native.pyd`, GitHub Release 체크포인트 SHA-256 검증, Zero-Shell HUD까지 구성합니다. 자세한 어댑터/트러블슈팅은 [`docs/WINDOWS11_BALATROBOT_ADAPTER.md`](docs/WINDOWS11_BALATROBOT_ADAPTER.md)를 참고하세요.
+
+```powershell
+# 비공개 저장소: 먼저 clone한 뒤 저장소 루트에서 실행
+git clone https://github.com/<owner>/balatro-fsd.git
+cd balatro-fsd
+powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1
+
+# 공개 저장소 one-liner 템플릿 (<owner>를 실제 소유자로 교체)
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/<owner>/balatro-fsd/main/scripts/win11/install.ps1 | iex"
+
+# 변경 없이 실행 계획만 확인 (-DryRun)
+powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
+```
+
+- 옵션: `-Repo <git-url>`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`, `-SkipMods`, `-RebuildNative`.
+- 체크아웃 밖에서 실행할 때는 `-Repo https://github.com/<owner>/balatro-fsd.git`를 함께 전달하세요(기본 클론 경로 `C:\dev\balatro-fsd`).
+- 모든 설치 레이어는 이미 유효한 설치가 존재하면 건너뛰며, `git pull --ff-only`는 작업 트리가 깨끗할 때만 수행합니다.
+
+| 확인/설치 항목 | 동작 |
+|---|---|
+| CLI 도구 | `git`, `uv`, `cargo`/`rustc`, `gh` 누락 시 `winget install` 실행 (`-DryRun`에서는 정확한 명령만 출력) |
+| 저장소 | `balatro-fsd` 체크아웃 내부면 clean 시 `git pull --ff-only`, 아니면 `-Repo`를 `-InstallDir`로 clone |
+| Balatro 경로 감지 | `HKCU:\Software\Valve\Steam` + `libraryfolders.vdf` 스캔, fallback `C:\Program Files (x86)\Steam\steamapps\common\Balatro` |
+| Lovely Injector | Balatro 폴더에 `winmm.dll`이 없을 때만 `ethangreen-dev/lovely-injector` 최신 Windows 릴리스 zip에서 추출 |
+| Steamodded | `%APPDATA%\Balatro\Mods\smods`가 없을 때만 `Steamodded/smods` clone |
+| BalatroBot | `%APPDATA%\Balatro\Mods\balatrobot\balatrobot.lua`가 없을 때만 `coder/balatrobot` clone |
+| Python / PyTorch | `scripts/win11/bootstrap_win11.py`가 `uv venv --python 3.14` + `uv pip install` 수행, `nvidia-smi` 감지 시 CUDA PyTorch / 아니면 CPU PyTorch |
+| `_native.pyd` | 누락 시 또는 `-RebuildNative` 지정 시에만 `PYO3_PYTHON=<venv_python> cargo build --release -p balatro-py` 후 `target/release/*.dll` 복사 |
+| Release SHA-256 | 최신(또는 `-ReleaseTag`) 릴리스를 `gh release view --json tagName,body,assets`(API fallback)로 조회해 본문/`.sha256` 자산의 해시를 `artifacts/<asset>`과 비교, 일치 시 다운로드 생략, 불일치/누락 시 다운로드 후 재검증(불일치 시 즉시 실패) |
+| Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 (`BalatroFSD_HUD` + 자동 실행 설정) |
+
+게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개, `F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를 마우스로 드래그해 위치 이동.

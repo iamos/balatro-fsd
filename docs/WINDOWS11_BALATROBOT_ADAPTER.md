@@ -20,11 +20,61 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
 - `src/balatro_fsd/bridge/balatrobot_adapter.py`
   (`BalatroBotRPCClient`, `StateTranslator`, `ActionTranslator`)
 - `scripts/run_balatrobot_agent.py` (실행 CLI)
+- `scripts/win11/install.ps1` (Windows 11 멱등 원라인 설치 스크립트)
+- `scripts/win11/bootstrap_win11.py` (Python 3.14 `.venv` / PyTorch / `_native.pyd` / Release SHA-256 / Zero-Shell HUD 부트스트랩)
 - `scripts/win11/start_balatrobot_agent.ps1` (Windows 11 PowerShell 래퍼)
 - `scripts/win11/install_hud_mod.ps1` (`BalatroFSD_HUD` 동반 모드 원클릭 설치)
+- `scripts/win11/setup_zero_shell.py` (Zero-Shell HUD 설정 생성)
 - `mods/BalatroFSD_HUD/` (`BalatroFSD_HUD.json`, `BalatroFSD_HUD.lua` — 게임 내부 통합 HUD)
 - `tests/unit/test_balatrobot_adapter.py` (CPU-only 단위/Mock E2E/한국어 로케일/HUD/auto-restart 테스트)
 - `tests/unit/test_rl_policy_parity.py` (CPU-only 0-ULP 패리티 및 Red Deck White Stake 롤아웃 테스트)
+- `tests/unit/test_win11_bootstrap.py` (설치 스크립트 정적 검증 / SHA-256 동기화 / dry-run·check-only 테스트)
+
+---
+
+## Windows 11 Quick Start
+
+Windows 11에서는 멱등 PowerShell 설치 스크립트 하나로 CLI 도구, 저장소 동기화,
+Balatro 모드(Lovely Injector / Steamodded / BalatroBot), Python 3.14 `.venv`,
+PyTorch(CUDA/CPU 자동), `_native.pyd`, GitHub Release 체크포인트 SHA-256 검증,
+Zero-Shell HUD까지 구성합니다.
+
+```powershell
+# 비공개 저장소: 먼저 clone한 뒤 저장소 루트에서 실행
+git clone https://github.com/<owner>/balatro-fsd.git
+cd balatro-fsd
+powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1
+
+# 공개 저장소 one-liner 템플릿 (<owner>를 실제 소유자로 교체)
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/<owner>/balatro-fsd/main/scripts/win11/install.ps1 | iex"
+
+# 변경 없이 실행 계획만 확인 (-DryRun)
+powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
+```
+
+- 옵션: `-Repo <git-url>`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`,
+  `-SkipMods`, `-RebuildNative`.
+- 체크아웃 밖에서 실행할 때는 `-Repo https://github.com/<owner>/balatro-fsd.git`를
+  함께 전달하세요(기본 클론 경로 `C:\dev\balatro-fsd`).
+- 이미 유효한 설치가 존재하는 레이어는 `if` 가드로 건너뛰며, `git pull --ff-only`는
+  작업 트리가 깨끗할 때만 수행합니다.
+
+| 확인/설치 항목 | 동작 |
+|---|---|
+| CLI 도구 | `git`, `uv`, `cargo`/`rustc`, `gh` 누락 시 `winget install` 실행 (`-DryRun`은 명령만 출력) |
+| 저장소 | 체크아웃 내부면 clean 시 `git pull --ff-only`, 아니면 `-Repo`를 `-InstallDir`로 clone |
+| Balatro 경로 | `HKCU:\Software\Valve\Steam` + `libraryfolders.vdf` 스캔, fallback `C:\Program Files (x86)\Steam\steamapps\common\Balatro` |
+| Lovely Injector | `winmm.dll`이 없을 때만 `ethangreen-dev/lovely-injector` 최신 Windows 릴리스 zip에서 추출 |
+| Steamodded | `%APPDATA%\Balatro\Mods\smods`가 없을 때만 `Steamodded/smods` clone |
+| BalatroBot | `%APPDATA%\Balatro\Mods\balatrobot\balatrobot.lua`가 없을 때만 `coder/balatrobot` clone |
+| Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + `uv pip install` 수행, `nvidia-smi` 감지 시 CUDA / 아니면 CPU PyTorch |
+| `_native.pyd` | 누락 시 또는 `-RebuildNative` 시에만 `PYO3_PYTHON=<venv_python> cargo build --release -p balatro-py` 후 `target/release/*.dll` 복사 |
+| Release SHA-256 | `gh release view --json tagName,body,assets`(API fallback)로 본문/`.sha256` 자산 해시를 `artifacts/<asset>`과 비교, 일치 시 다운로드 생략, 누락/불일치 시 다운로드 후 재검증(불일치 즉시 실패) |
+| Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 |
+
+게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개,
+`F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를
+마우스로 드래그해 위치 이동.
 
 ---
 
@@ -34,7 +84,7 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
 
 1. Steam에서 Balatro(1.0.1+)를 설치합니다.
 2. [Lovely Injector](https://github.com/ethangreen-dev/lovely-injector)를 설치하고
-   `version.dll`을 Balatro 설치 폴더(예: `C:\Program Files (x86)\Steam\steamapps\common\Balatro\`)
+   최신 Windows 릴리스의 `winmm.dll`을 Balatro 설치 폴더(예: `C:\Program Files (x86)\Steam\steamapps\common\Balatro\`)
    에 둡니다.
 3. [Steamodded](https://github.com/Steamodded/smods)을 설치합니다.
    Balatro 모드 폴더는 `%APPDATA%\Balatro\Mods\` 이며, 그 안에 `smods\`가 있어야 합니다.
@@ -76,8 +126,9 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:12346/ `
 
 `coder/balatrobot`과 충돌 없이 함께 로드되어 게임 화면 우상단에 AI 상태
 (`RUNNING` / `PAUSED` / `DISCONNECTED`), 실시간 예상 승률(`p_win %`), 마지막
-선택 액션, 세션 전적(`W/L`), 추론 지연(`ms`)을 표시하고 핫키(`F8` 일시정지/재개,
-`F9` 자동 새 런 ON/OFF)를 지원합니다.
+선택 액션, 세션 전적(`W/L`), 추론 지연(`ms`)을 표시하고 핫키(`F7` Compact/Full
+전환, `F8` 일시정지/재개, `F9` 자동 새 런 ON/OFF, `F10` 수동 재기동)와 헤더
+마우스 드래그 이동을 지원합니다.
 
 ```powershell
 # PowerShell 실행 정책 무관 원클릭 Zero-Shell 설정 (모드 복사 + fsd_hud_config.json 자동 생성)
@@ -91,7 +142,8 @@ python scripts\win11\setup_zero_shell.py
 설치 후 Balatro를 재시작하면 자동 로드됩니다. `fsd_hud_config.json`의
 `auto_launch: true`(기본)면 게임 로드 후 콘솔 창 없이 `scripts/run_balatrobot_agent.py`가
 백그라운드(`--wait-for-server --exit-on-disconnect --single-instance-lock`)로 자동 실행됩니다.
-`F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF), `F10`(수동 재기동) 핫키를 지원합니다.
+`F7`(Compact/Full 전환), `F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF),
+`F10`(수동 재기동) 핫키와 헤더 드래그 이동을 지원합니다.
 
 ### 3. Python + PyTorch + 저장소/체크포인트
 
