@@ -91,12 +91,91 @@ def build_hud_config(
     }
 
 
+def _to_win_path(value: str | Path) -> str:
+    s = str(value).replace("/", "\\")
+    while len(s) > 3 and s.endswith("\\"):
+        s = s[:-1]
+    return s
+
+
+def _vbs_escape(value: str) -> str:
+    """Escape double quotes for VBScript string literals."""
+    return str(value).replace('"', '""')
+
+
+def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
+    """Generate a windowless VBScript launcher (``launch_agent.vbs``) for Windows 11.
+
+    Using ``WScript.Shell`` eliminates ``cmd.exe`` quote-stripping, console flashes,
+    and PowerShell ExecutionPolicy issues.
+    """
+    repo_win = _to_win_path(config["repo_dir"])
+    mod_win = _to_win_path(target_dir)
+    pythonw_win = _to_win_path(config["pythonw_exe"])
+    ckpt_win = _to_win_path(config["checkpoint"])
+    script_win = f"{repo_win}\\scripts\\run_balatrobot_agent.py"
+    src_win = f"{repo_win}\\src"
+    log_win = f"{mod_win}\\fsd_agent.log"
+    lock_win = f"{mod_win}\\fsd_agent.lock"
+    url = str(config.get("url", "http://127.0.0.1:12346"))
+    device = str(config.get("device", "auto"))
+    delay_ms = int(config.get("delay_ms", 400))
+    deck = str(config.get("deck", "RED"))
+    stake = str(config.get("stake", "WHITE"))
+
+    args = [
+        f'"{pythonw_win}"',
+        "-u",
+        f'"{script_win}"',
+        "--checkpoint",
+        f'"{ckpt_win}"',
+        "--url",
+        f'"{url}"',
+        "--device",
+        f'"{device}"',
+        "--mode",
+        "auto",
+        "--delay-ms",
+        str(delay_ms),
+        "--deck",
+        f'"{deck}"',
+        "--stake",
+        f'"{stake}"',
+        "--hud-dir",
+        f'"{mod_win}"',
+        "--log-file",
+        f'"{log_win}"',
+        "--wait-for-server",
+        "--exit-on-disconnect",
+        "--single-instance-lock",
+        f'"{lock_win}"',
+    ]
+    if config.get("auto_restart", True):
+        args.append("--auto-restart")
+    if config.get("start_paused", False):
+        args.append("--start-paused")
+
+    cmd_line = _vbs_escape(" ".join(args))
+    lines = [
+        "Option Explicit",
+        'Dim shell, env, cmd',
+        'Set shell = CreateObject("WScript.Shell")',
+        f'shell.CurrentDirectory = "{_vbs_escape(repo_win)}"',
+        'Set env = shell.Environment("PROCESS")',
+        f'env("PYTHONPATH") = "{_vbs_escape(src_win)}"',
+        'env("PYTHONUTF8") = "1"',
+        f'cmd = "{cmd_line}"',
+        "shell.Run cmd, 0, False",
+    ]
+    return "\r\n".join(lines) + "\r\n"
+
+
 def install_zero_shell(
     repo_dir: Path | str,
     target_dir: Path | str,
     config: dict[str, Any],
 ) -> Path:
-    """Copy ``mods/BalatroFSD_HUD`` into ``target_dir`` and write ``fsd_hud_config.json``."""
+    """Copy ``mods/BalatroFSD_HUD`` into ``target_dir`` and write config + VBS launcher."""
     repo = Path(repo_dir).resolve()
     src_dir = repo / "mods" / "BalatroFSD_HUD"
     if not src_dir.is_dir():
@@ -114,6 +193,8 @@ def install_zero_shell(
         json.dumps(config, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    vbs_path = dst_dir / "launch_agent.vbs"
+    vbs_path.write_bytes(build_launch_vbs(config, dst_dir).encode("utf-8"))
     return config_path
 
 
@@ -184,6 +265,7 @@ def main(argv: list[str] | None = None) -> int:
     config_path = install_zero_shell(repo_dir, target_dir, config)
     print(f"[zero-shell] Installed BalatroFSD_HUD to {target_dir}")
     print(f"[zero-shell] Wrote config: {config_path}")
+    print(f"[zero-shell] Wrote launcher: {Path(target_dir) / 'launch_agent.vbs'}")
     print(
         "[zero-shell] Launch Balatro from Steam to auto-start "
         "(F8: Pause/Run, F9: AutoRun, F10: Launch)."

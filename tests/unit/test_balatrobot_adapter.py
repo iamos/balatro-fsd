@@ -2616,6 +2616,138 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             self.assertFalse(cfg["start_paused"])
             self.assertTrue(cfg["auto_restart"])
 
+            vbs_path = dst / "launch_agent.vbs"
+            self.assertTrue(vbs_path.exists())
+            vbs_text = vbs_path.read_text(encoding="utf-8")
+            self.assertIn('CreateObject("WScript.Shell")', vbs_text)
+            self.assertIn("shell.CurrentDirectory =", vbs_text)
+            self.assertIn("shell.Run cmd, 0, False", vbs_text)
+            self.assertIn("--log-file", vbs_text)
+            self.assertIn("fsd_agent.log", vbs_text)
+            self.assertIn('env("PYTHONPATH") =', vbs_text)
+            self.assertIn('env("PYTHONUTF8") = "1"', vbs_text)
+            self.assertIn("--wait-for-server", vbs_text)
+            self.assertIn("--exit-on-disconnect", vbs_text)
+            self.assertIn("--single-instance-lock", vbs_text)
+            self.assertIn("--auto-restart", vbs_text)
+
+            # Verify Windows path + space + quote escaping in build_launch_vbs
+            win_cfg = {
+                "repo_dir": "C:/My Repo/balatro-fsd",
+                "pythonw_exe": "C:/My Repo/balatro-fsd/.venv/Scripts/pythonw.exe",
+                "checkpoint": "C:/My Repo/balatro-fsd/artifacts/entity_token_v36a_seg6.pt",
+                "url": "http://127.0.0.1:12346",
+                "device": "cuda",
+                "delay_ms": 400,
+                "deck": "RED",
+                "stake": "WHITE",
+                "auto_launch": True,
+                "start_paused": True,
+                "auto_restart": True,
+            }
+            win_vbs = mod.build_launch_vbs(
+                win_cfg, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD"
+            )
+            self.assertIn(r'shell.CurrentDirectory = "C:\My Repo\balatro-fsd"', win_vbs)
+            self.assertIn(r'""C:\My Repo\balatro-fsd\.venv\Scripts\pythonw.exe""', win_vbs)
+            self.assertIn(r'""C:\My Repo\balatro-fsd\scripts\run_balatrobot_agent.py""', win_vbs)
+            self.assertIn(
+                r'""C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD\fsd_agent.log""',
+                win_vbs,
+            )
+            self.assertIn("--start-paused", win_vbs)
+
+    def test_run_agent_log_file_and_none_stdio_pythonw_safe(self) -> None:
+        from unittest import mock
+
+        cli = _load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "logs" / "fsd_agent.log"
+            orig_out, orig_err = sys.stdout, sys.stderr
+            try:
+                sys.stdout = None  # type: ignore[assignment]
+                sys.stderr = None  # type: ignore[assignment]
+                # 1. --log-file captures output and survives None stdout/stderr
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        "http://127.0.0.1:1",
+                        "--device",
+                        "cpu",
+                        "--log-file",
+                        str(log_path),
+                    ]
+                )
+                self.assertEqual(code, 1)
+                self.assertIsNone(sys.stdout)
+                self.assertIsNone(sys.stderr)
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertIn("health check failed", log_text)
+
+                # 2. Uncaught startup/runtime exception writes full traceback to --log-file
+                crash_log = Path(tmp) / "crash.log"
+                with mock.patch.object(
+                    cli, "_run_agent_locked", side_effect=RuntimeError("synthetic_boom")
+                ):
+                    code2 = cli.run_agent(
+                        [
+                            "--checkpoint",
+                            str(self.ckpt_path),
+                            "--url",
+                            "http://127.0.0.1:1",
+                            "--device",
+                            "cpu",
+                            "--log-file",
+                            str(crash_log),
+                        ]
+                    )
+                self.assertEqual(code2, 1)
+                crash_text = crash_log.read_text(encoding="utf-8")
+                self.assertIn("Traceback", crash_text)
+                self.assertIn("RuntimeError: synthetic_boom", crash_text)
+
+                # 3. Without --log-file and with None stdout/stderr, no AttributeError occurs
+                code3 = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        "http://127.0.0.1:1",
+                        "--device",
+                        "cpu",
+                    ]
+                )
+                self.assertEqual(code3, 1)
+                self.assertIsNone(sys.stdout)
+                self.assertIsNone(sys.stderr)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+
+    def test_hud_lua_wscript_launch_unescape_and_dynamic_width(self) -> None:
+        lua_path = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        lua = lua_path.read_text(encoding="utf-8")
+        # Uses wscript.exe //B //Nologo launch_agent.vbs without nested cmd /c quote stripping
+        self.assertIn("wscript.exe //B //Nologo", lua)
+        self.assertIn("launch_agent.vbs", lua)
+        self.assertNotIn("cmd /c set", lua)
+        # Launch log & immediate visual feedback
+        self.assertIn("fsd_hud_launch.log", lua)
+        self.assertIn("LAUNCHING...", lua)
+        # Dynamic width calculation via font:getWidth
+        self.assertIn("getWidth", lua)
+        self.assertIn("[F8] Pause/Run  [F9] AutoRun  [F10] Launch", lua)
+        # Pure-Lua JSON string unescape handles backslashes, quotes, \r, \n, \t
+        self.assertIn('nxt == "\\\\"', lua)
+        self.assertIn('nxt == \'"\'', lua)
+        self.assertIn('nxt == "r"', lua)
+        self.assertIn('nxt == "n"', lua)
+        self.assertIn('nxt == "t"', lua)
+        # Dead helper removed
+        self.assertNotIn("unescape_json_str", lua)
+
 
 if __name__ == "__main__":
     unittest.main()

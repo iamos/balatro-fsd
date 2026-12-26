@@ -12,11 +12,14 @@ HUD.STATE_FILE = "fsd_hud_state.json"
 HUD.CONTROL_FILE = "fsd_hud_control.json"
 HUD.CONFIG_FILE = "fsd_hud_config.json"
 HUD.LOCK_FILE = "fsd_agent.lock"
+HUD.VBS_FILE = "launch_agent.vbs"
+HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
 HUD.POLL_INTERVAL_S = 0.25
 HUD.STALE_TIMEOUT_S = 10.0
 HUD.HEARTBEAT_FRESH_S = 12.0
 HUD.LOCK_FRESH_S = 8.0
 HUD.AUTO_LAUNCH_DELAY_S = 1.5
+HUD.LAUNCHING_DISPLAY_S = 8.0
 
 HUD.state = HUD.state or {
     status = "DISCONNECTED",
@@ -43,6 +46,7 @@ HUD.config = HUD.config or nil
 HUD._last_poll_t = -1
 HUD._init_t = nil
 HUD._auto_launched = false
+HUD._launching_until_t = 0
 HUD._mod_dir = nil
 
 local function resolve_mod_dir()
@@ -97,11 +101,30 @@ local function is_windows()
     return appdata ~= nil and #appdata > 0
 end
 
-local function unescape_json_str(s)
-    if type(s) ~= "string" then
-        return s
+local function get_time_s()
+    local now = 0
+    local ok_t, t_val = pcall(function()
+        return love and love.timer and love.timer.getTime and love.timer.getTime() or os.time()
+    end)
+    if ok_t and type(t_val) == "number" then
+        now = t_val
     end
-    return (s:gsub("\\\\", "\0"):gsub('\\"', '"'):gsub("\\/", "/"):gsub("\0", "\\"))
+    return now
+end
+
+local function append_launch_log(msg)
+    pcall(function()
+        local fh = io.open(file_path(HUD.LAUNCH_LOG_FILE), "ab")
+        if not fh then
+            return
+        end
+        local ts = 0
+        pcall(function()
+            ts = os.time and os.time() or 0
+        end)
+        fh:write(string.format("[%d] %s\n", ts, tostring(msg or "")))
+        fh:close()
+    end)
 end
 
 -- Minimal, safe JSON parser for flat HUD state/config objects (no external deps).
@@ -117,7 +140,7 @@ local function parse_json_flat(text)
         end
     end
     local out = {}
-    -- Match "key": "string" (handles escaped backslashes and quotes in pure Lua)
+    -- Match "key": "string" (handles escaped backslashes, quotes, slashes, \r, \n, \t, \b, \f)
     local i = 1
     while i <= #text do
         local ks, ke, key = text:find('"([%w_]+)"%s*:%s*"', i)
@@ -134,8 +157,14 @@ local function parse_json_flat(text)
                     buf[#buf + 1] = nxt
                 elseif nxt == "n" then
                     buf[#buf + 1] = "\n"
+                elseif nxt == "r" then
+                    buf[#buf + 1] = "\r"
                 elseif nxt == "t" then
                     buf[#buf + 1] = "\t"
+                elseif nxt == "b" then
+                    buf[#buf + 1] = "\b"
+                elseif nxt == "f" then
+                    buf[#buf + 1] = "\f"
                 else
                     buf[#buf + 1] = nxt
                 end
@@ -243,27 +272,62 @@ local function normalize_win_dir(p)
     return s
 end
 
+local function file_exists(path)
+    local exists = false
+    pcall(function()
+        local fh = io.open(path, "rb")
+        if fh then
+            fh:close()
+            exists = true
+        end
+    end)
+    return exists
+end
+
 local function launch_agent(manual)
-    local ok = pcall(function()
+    local ok, err = pcall(function()
         if not is_windows() then
+            append_launch_log("skip: non-Windows environment")
             return
         end
         if is_agent_active() then
+            append_launch_log("skip: agent already active (fresh heartbeat or lock)")
             return
         end
         local cfg = load_config()
         if type(cfg) ~= "table" then
+            append_launch_log("skip: fsd_hud_config.json missing or invalid")
             return
         end
         if not manual and cfg.auto_launch == false then
+            append_launch_log("skip: auto_launch=false")
             return
         end
+
+        HUD._launching_until_t = get_time_s() + HUD.LAUNCHING_DISPLAY_S
+        HUD.state.status = "LAUNCHING..."
+
+        local mod_win = normalize_win_dir(resolve_mod_dir() or "")
+        local vbs_path = mod_win .. "\\" .. HUD.VBS_FILE
+        if file_exists(vbs_path) then
+            local cmd = "wscript.exe //B //Nologo " .. win_quote(vbs_path)
+            append_launch_log(
+                string.format("launch(%s) via wscript: %s", manual and "manual" or "auto", cmd)
+            )
+            if os.execute then
+                local rc = os.execute(cmd)
+                append_launch_log("wscript return=" .. tostring(rc))
+            end
+            return
+        end
+
+        -- Safe fallback if launch_agent.vbs was not generated yet.
         local repo_dir = cfg.repo_dir
         if type(repo_dir) ~= "string" or #repo_dir == 0 then
+            append_launch_log("error: repo_dir missing and launch_agent.vbs not found")
             return
         end
         local repo_win = normalize_win_dir(repo_dir)
-        local mod_win = normalize_win_dir(resolve_mod_dir() or "")
         local pythonw = cfg.pythonw_exe
         if type(pythonw) ~= "string" or #pythonw == 0 then
             pythonw = repo_win .. "\\.venv\\Scripts\\pythonw.exe"
@@ -278,6 +342,7 @@ local function launch_agent(manual)
         end
         local script_path = repo_win .. "\\scripts\\run_balatrobot_agent.py"
         local lock_path = mod_win .. "\\" .. HUD.LOCK_FILE
+        local log_path = mod_win .. "\\fsd_agent.log"
         local url = tostring(cfg.url or "http://127.0.0.1:12346")
         local device = tostring(cfg.device or "auto")
         local delay_ms = tonumber(cfg.delay_ms) or 400
@@ -292,13 +357,11 @@ local function launch_agent(manual)
             extra = extra .. " --start-paused"
         end
 
-        local py_path = repo_win .. "\\src"
         local cmd = string.format(
-            'cmd /c set "PYTHONPATH=%s" && set "PYTHONUTF8=1" && start "" /b /min %s -u %s'
+            'start "" /b /min %s -u %s'
                 .. " --checkpoint %s --url %s --device %s --mode auto --delay-ms %d"
-                .. " --deck %s --stake %s --hud-dir %s"
+                .. " --deck %s --stake %s --hud-dir %s --log-file %s"
                 .. " --wait-for-server --exit-on-disconnect --single-instance-lock %s%s",
-            py_path,
             win_quote(pythonw),
             win_quote(script_path),
             win_quote(ckpt),
@@ -308,13 +371,21 @@ local function launch_agent(manual)
             win_quote(deck),
             win_quote(stake),
             win_quote(mod_win),
+            win_quote(log_path),
             win_quote(lock_path),
             extra
         )
+        append_launch_log(
+            string.format("launch(%s) fallback start: %s", manual and "manual" or "auto", cmd)
+        )
         if os.execute then
-            os.execute(cmd)
+            local rc = os.execute(cmd)
+            append_launch_log("fallback return=" .. tostring(rc))
         end
     end)
+    if not ok then
+        append_launch_log("error: launch_agent exception: " .. tostring(err))
+    end
     return ok
 end
 
@@ -356,13 +427,7 @@ local function write_control_file()
 end
 
 local function poll_state_file()
-    local now = 0
-    local ok_t, t_val = pcall(function()
-        return love and love.timer and love.timer.getTime and love.timer.getTime() or os.time()
-    end)
-    if ok_t and type(t_val) == "number" then
-        now = t_val
-    end
+    local now = get_time_s()
     if HUD._init_t == nil then
         HUD._init_t = now
     end
@@ -378,7 +443,11 @@ local function poll_state_file()
     local ok = pcall(function()
         local parsed = read_json_file(HUD.STATE_FILE)
         if type(parsed) ~= "table" then
-            HUD.state.status = "DISCONNECTED"
+            if now < (HUD._launching_until_t or 0) then
+                HUD.state.status = "LAUNCHING..."
+            else
+                HUD.state.status = "DISCONNECTED"
+            end
             return
         end
         local status = tostring(parsed.status or "DISCONNECTED")
@@ -386,6 +455,9 @@ local function poll_state_file()
         local wall_now = os.time and os.time() or 0
         if updated_at > 0 and wall_now > 0 and (wall_now - updated_at) > HUD.STALE_TIMEOUT_S then
             status = "DISCONNECTED"
+        end
+        if status == "DISCONNECTED" and now < (HUD._launching_until_t or 0) then
+            status = "LAUNCHING..."
         end
         HUD.state.status = status
         HUD.state.p_win = tonumber(parsed.p_win)
@@ -409,6 +481,20 @@ local function poll_state_file()
     end
 end
 
+local function text_width(font, s)
+    local str = tostring(s or "")
+    local w = nil
+    pcall(function()
+        if font and type(font.getWidth) == "function" then
+            w = font:getWidth(str)
+        end
+    end)
+    if type(w) == "number" and w > 0 then
+        return w
+    end
+    return #str * 8
+end
+
 local function truncate(s, max_len)
     s = tostring(s or "-")
     if #s <= max_len then
@@ -426,19 +512,8 @@ local function draw_hud()
 
         local lg = love.graphics
         local sw, _sh = lg.getDimensions()
-        local w, h = 340, 112
-        local x = math.max(10, sw - w - 12)
-        local y = 12
-
         local r, g, b, a = lg.getColor()
         local prev_font = lg.getFont()
-
-        -- Semi-transparent background panel
-        lg.setColor(0.06, 0.08, 0.11, 0.78)
-        lg.rectangle("fill", x, y, w, h, 8, 8)
-        lg.setColor(0.28, 0.42, 0.56, 0.65)
-        lg.setLineWidth(1.5)
-        lg.rectangle("line", x, y, w, h, 8, 8)
 
         local status = tostring(HUD.state.status or "DISCONNECTED")
         if HUD.control.paused and status == "RUNNING" then
@@ -449,6 +524,8 @@ local function draw_hud()
             sr, sg, sb = 0.30, 0.90, 0.52 -- green
         elseif status == "PAUSED" then
             sr, sg, sb = 0.98, 0.80, 0.25 -- yellow
+        elseif status == "LAUNCHING..." then
+            sr, sg, sb = 0.40, 0.82, 0.98 -- cyan
         end
 
         local pwin_str = "--"
@@ -460,31 +537,60 @@ local function draw_hud()
         local wl_str = string.format("W:%d  L:%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
         local act_str = truncate(HUD.state.last_action, 34)
 
+        local header_left = "FSD AI: " .. status
+        local auto_text = "Auto:" .. auto_flag
+        local pwin_line = string.format("p_win: %s   lat: %s", pwin_str, infer_str)
+        local act_line = "Act: " .. act_str
+        local wl_line = string.format(
+            "%s   A%d R%d",
+            wl_str,
+            tonumber(HUD.state.ante) or 1,
+            tonumber(HUD.state.round) or 0
+        )
+        local footer_line = "[F8] Pause/Run  [F9] AutoRun  [F10] Launch"
+
+        local header_w = text_width(prev_font, header_left) + 20 + text_width(prev_font, auto_text)
+        local content_w = math.max(
+            header_w,
+            text_width(prev_font, pwin_line),
+            text_width(prev_font, act_line),
+            text_width(prev_font, wl_line),
+            text_width(prev_font, footer_line)
+        )
+        local pad_x = 14
+        local w = math.min(math.max(360, content_w + pad_x * 2), math.max(360, sw - 20))
+        local h = 112
+        local x = math.max(10, sw - w - 12)
+        local y = 12
+
+        -- Semi-transparent background panel
+        lg.setColor(0.06, 0.08, 0.11, 0.78)
+        lg.rectangle("fill", x, y, w, h, 8, 8)
+        lg.setColor(0.28, 0.42, 0.56, 0.65)
+        lg.setLineWidth(1.5)
+        lg.rectangle("line", x, y, w, h, 8, 8)
+
         -- Header line
         lg.setColor(sr, sg, sb, 1.0)
-        lg.print("FSD AI: " .. status, x + 12, y + 8)
+        lg.print(header_left, x + pad_x, y + 8)
         lg.setColor(0.82, 0.88, 0.95, 0.95)
-        lg.print("Auto:" .. auto_flag, x + w - 76, y + 8)
+        lg.print(auto_text, x + w - text_width(prev_font, auto_text) - pad_x, y + 8)
 
         -- p_win + latency
         lg.setColor(0.95, 0.97, 1.0, 1.0)
-        lg.print(string.format("p_win: %s   lat: %s", pwin_str, infer_str), x + 12, y + 29)
+        lg.print(pwin_line, x + pad_x, y + 29)
 
         -- Last action
         lg.setColor(0.76, 0.88, 1.0, 0.95)
-        lg.print("Act: " .. act_str, x + 12, y + 49)
+        lg.print(act_line, x + pad_x, y + 49)
 
         -- Session W/L + Ante/Round
         lg.setColor(0.90, 0.92, 0.95, 0.92)
-        lg.print(
-            string.format("%s   A%d R%d", wl_str, tonumber(HUD.state.ante) or 1, tonumber(HUD.state.round) or 0),
-            x + 12,
-            y + 69
-        )
+        lg.print(wl_line, x + pad_x, y + 69)
 
-        -- Hotkey hint (concise labels to fit cleanly inside w=340)
+        -- Hotkey hint (dynamically sized panel ensures no clipping)
         lg.setColor(0.62, 0.70, 0.78, 0.88)
-        lg.print("[F8] Pause/Run  [F9] AutoRun  [F10] Launch", x + 12, y + 89)
+        lg.print(footer_line, x + pad_x, y + 89)
 
         if prev_font then
             lg.setFont(prev_font)

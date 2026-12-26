@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -197,7 +198,56 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append one JSON line per step (timestamp, state summary, action, timings).",
     )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        metavar="PATH",
+        help="Redirect stdout/stderr to a UTF-8 line-buffered log file (for pythonw.exe).",
+    )
     return parser
+
+
+def _configure_stdio_logging(log_file: str | None) -> tuple[Any, Any, list[Any]]:
+    """Safely redirect ``sys.stdout``/``sys.stderr`` for ``pythonw.exe`` and ``--log-file``.
+
+    Returns ``(orig_stdout, orig_stderr, handles_to_close)`` for restoration in ``finally``.
+    """
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+    handles: list[Any] = []
+    if log_file:
+        path = Path(log_file)
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        fh = path.open("a", encoding="utf-8", errors="replace", buffering=1)
+        handles.append(fh)
+        sys.stdout = fh
+        sys.stderr = fh
+    else:
+        if sys.stdout is None or sys.stderr is None:
+            devnull = open(os.devnull, "w", encoding="utf-8")
+            handles.append(devnull)
+            if sys.stdout is None:
+                sys.stdout = devnull
+            if sys.stderr is None:
+                sys.stderr = devnull
+    return orig_stdout, orig_stderr, handles
+
+
+def _restore_stdio_logging(orig_stdout: Any, orig_stderr: Any, handles: list[Any]) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "flush"):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+    sys.stdout = orig_stdout
+    sys.stderr = orig_stderr
+    for fh in handles:
+        try:
+            fh.close()
+        except Exception:
+            pass
 
 
 def resolve_device(device: str) -> str:
@@ -509,40 +559,59 @@ def _dump_gamestate(client: BalatroBotRPCClient, out_path: str) -> int:
 
 
 def run_agent(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.max_steps < 0:
-        parser.error("--max-steps must be >= 0")
-    if args.delay_ms < 0:
-        parser.error("--delay-ms must be >= 0")
-    if args.timeout_s <= 0:
-        parser.error("--timeout-s must be > 0")
-    if args.restart_delay_s < 0:
-        parser.error("--restart-delay-s must be >= 0")
-    if args.menu_wait_s < 0:
-        parser.error("--menu-wait-s must be >= 0")
-    if args.menu_poll_s < 0:
-        parser.error("--menu-poll-s must be >= 0")
-    if args.wait_for_server_timeout_s < 0:
-        parser.error("--wait-for-server-timeout-s must be >= 0")
-    if args.disconnect_threshold < 1:
-        parser.error("--disconnect-threshold must be >= 1")
-
-    lock: SingleInstanceLock | None = None
-    if args.single_instance_lock:
-        lock = SingleInstanceLock(args.single_instance_lock)
-        if not lock.acquire():
-            print(
-                f"[balatrobot] another instance holds lock {args.single_instance_lock}; exiting.",
-                flush=True,
-            )
-            return 0
-
+    # Ensure argparse never crashes with AttributeError when stdout/stderr are None (pythonw.exe).
+    guard_orig_out, guard_orig_err, guard_handles = _configure_stdio_logging(None)
+    log_orig_out: Any = None
+    log_orig_err: Any = None
+    log_handles: list[Any] = []
     try:
-        return _run_agent_locked(args)
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if args.log_file:
+            log_orig_out, log_orig_err, log_handles = _configure_stdio_logging(args.log_file)
+        if args.max_steps < 0:
+            parser.error("--max-steps must be >= 0")
+        if args.delay_ms < 0:
+            parser.error("--delay-ms must be >= 0")
+        if args.timeout_s <= 0:
+            parser.error("--timeout-s must be > 0")
+        if args.restart_delay_s < 0:
+            parser.error("--restart-delay-s must be >= 0")
+        if args.menu_wait_s < 0:
+            parser.error("--menu-wait-s must be >= 0")
+        if args.menu_poll_s < 0:
+            parser.error("--menu-poll-s must be >= 0")
+        if args.wait_for_server_timeout_s < 0:
+            parser.error("--wait-for-server-timeout-s must be >= 0")
+        if args.disconnect_threshold < 1:
+            parser.error("--disconnect-threshold must be >= 1")
+
+        lock: SingleInstanceLock | None = None
+        if args.single_instance_lock:
+            lock = SingleInstanceLock(args.single_instance_lock)
+            if not lock.acquire():
+                print(
+                    f"[balatrobot] another instance holds lock {args.single_instance_lock}; exiting.",
+                    flush=True,
+                )
+                return 0
+
+        try:
+            return _run_agent_locked(args)
+        finally:
+            if lock is not None:
+                lock.release()
+    except SystemExit:
+        raise
+    except Exception:
+        if sys.stderr is not None:
+            sys.stderr.write(traceback.format_exc())
+            sys.stderr.flush()
+        return 1
     finally:
-        if lock is not None:
-            lock.release()
+        if log_handles:
+            _restore_stdio_logging(log_orig_out, log_orig_err, log_handles)
+        _restore_stdio_logging(guard_orig_out, guard_orig_err, guard_handles)
 
 
 def _run_agent_locked(args: argparse.Namespace) -> int:
@@ -955,7 +1024,19 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
-    raise SystemExit(run_agent())
+    try:
+        code = run_agent()
+    except SystemExit:
+        raise
+    except Exception:
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(traceback.format_exc())
+                sys.stderr.flush()
+            except Exception:
+                pass
+        code = 1
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":
