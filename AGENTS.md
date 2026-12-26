@@ -24,7 +24,10 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
 - **Pure Physics vs. Neural Strategy**:
   - `jackdaw-balatro` (pinned upstream git dependency): read-only game engine & scoring calculator (**0 lines modified**).
   - Rust (`crates/`): 100% pure physics (218-subset scoring, `optimize_order`, `K=4` deck probe, Combat Phase 0 & 1–2-ply Shop Lookahead, PLR reset queues). **0 strategy heuristics** (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`).
-  - Neural model: **`4L d=256 EntityTokenTransformer + pointer_v1 + SubsetScorerHead`** (`state_dict` keys invariant: `165` when `play_score_prior_init=0.0`, `166` when `>0.0`; constant buffers `persistent=False`).
+  - Neural model: **`4L d=256 EntityTokenTransformer + pointer_v1 + SubsetScorerHead`** (`state_dict` keys invariant for legacy v31/v32: `165` when `play_score_prior_init=0.0`, `166` when `>0.0`; constant buffers `persistent=False`).
+- **Current Milestone & Active Run**:
+  - Verified Release: **`v36a-seg6`** (`GOLD_BENCH_0..499` EMA **`30.4%`, `152/500`**, Ante `5.132`, White-100 `89.0%` / `8.09`; `64d` nonlinear physics-skip residual MLP).
+  - Active `v36b` (`d5852aa`): Context-Conditioned Physics-Skip FiLM MLP + training-only Auxiliary Survival Head (`clear_blind`, `survive_next_ante`) + `val_calib_coef=8.0` (Public-State-Only, `privileged=None` at inference).
 - **Observation Versions**:
   - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)` — all kept 1:1 Rust↔Python bit-exact (`max_abs_diff == 0.0`).
 - **Sealed Holdout Hygiene**:
@@ -121,6 +124,10 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 4. **Mandatory Report Format for All Training, Eval, and Architecture Audits**:
    - Every training milestone, eval summary, or architecture recommendation report MUST include: (a) Win & Death-Bucket table, (b) Macro vs Subset `missed_oneshot` + `hl1_fatal` breakdown, (c) Representation/Layer/Plasticity Health metrics (`final_cls` `E90`, `cls/pool` ratio, Blind-Shop cosine, `L0..L3 E90`, `dorm%`, `evB/evS`, `valECE`), (d) Active Flags and root-cause verdict.
    - Never conclude "model capacity ceiling" from Win% plateau alone without citing Weight Rank, Activation Effective Rank / `E90`, and `dormant_pct`.
+5. **Discounted `V(s)` vs. Undiscounted `val_ece` Structural Gap (Critical Interpretation Rule)**:
+   - `ValueCalibrationTracker` compares `gamma=0.996` discounted HL-Gauss `V(s)` (`E[gamma^(T-t) * win]`, typically `0.25–0.35` on mid-run winning trajectories) against **undiscounted** binary `{0, 1}` episode win outcomes.
+   - This creates an irreducible **`~0.12–0.16` `val_ece` floor** even when `pre_ev >= 0.93`. Do **not** keep inflating `val_calib_coef` blindly on the discounted critic to chase `val_ece < 0.08`.
+   - **Textbook Resolution (`v37a`)**: Keep `gamma=0.996` HL-Gauss `value_head` strictly for PPO GAE, and train the existing **`p_win_head` as an undiscounted (`gamma=1.0`) calibrated win-probability predictor** (masked binary MC win BCE, Public-State-Only) for true `val_ece < 0.08` and Tier-2/3 Search evaluation.
 
 ## 9. Checkpoint Distribution Policy (GitHub Releases)
 - **No Checkpoints in Git History**: Large `.pt` checkpoints and `artifacts/` MUST NEVER be committed to Git history; keep them untracked via `.gitignore`.

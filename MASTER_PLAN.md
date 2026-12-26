@@ -141,3 +141,42 @@
   - 사망 Ante 분포(`A1–A8`), `A7 도달 → 승리 전환율`, Lookahead 3-way 비교(`OFF` / `Combat ON` / `Combat + 2-ply Shop ON`).
   - 경제·전투 감사: `xMult0`, `mean_dollars_at_death`, `mean_rerolls_per_run`, `clear_miss`, `Steel NP`, `Blue Seal NP`.
   - 안전성·SLA: `nan_count`, `inf_count`, `refused_actions`, `softlocks`, `truncated_games`, `max_logit_diff`, `latency_p50_ms`, `latency_p95_ms`.
+
+## 6. 현행 마일스톤(v31c → v36b) 및 30.4% → 50%+ 연구 로드맵 (2026-12-26)
+
+### 6.1 검증된 Red Deck Gold-500 (`GOLD_BENCH_0..499`) 진화표
+
+| 버전 | 주요 변경 | Gold-500 (승/500) | 평균 Ante | White-100 | 비고 |
+|:---|:---|---:|---:|---:|:---|
+| `v31c` | `v9_all_deck` 스칼라 Critic + KL Kickstart | 18.6% | — | ~88–90% | Stage B 초기 기준선 |
+| `v32b` | 51-bin HL-Gauss + 128-step + `sub_ent` 안정화 | 24.6% (123/500) | — | 90.0% | `+6.0%p` |
+| `v33b` | Post-readout Queries + Split Heads + Two-timescale GAE + Rust FDR | 28.0% (140/500) | — | — | `+3.4%p` |
+| `v34` | Rust `64d physics_summary` Skip 직결 | 28.8% (144/500) | — | — | `+0.8%p` |
+| `v35a_ext` | 5x Skip LR(`wd=0`) + Dual Privileged Critic | 29.6% (148/500) | 5.198 | 89.0% | `+0.8%p` |
+| **`v36a_seg6`** | **`64d` Nonlinear Physics-Skip Residual MLP + LR Warmup** | **30.4% (152/500)** | **5.132** | **89.0% (8.09)** | **GitHub Release `v36a-seg6`** (`A7->W 84.9%`, `D6-7 14.2%`) |
+| `v36b` *(진행 중)* | Context-Conditioned FiLM MLP + Aux Survival Head + `val_calib_coef=8.0` | Seg 1: **30.4%** | **5.192** | **91.0% (8.15)** | `L3 E90 9→10`, `qro_e90 23→25`, `aux_surv 0.66→0.18` |
+
+### 6.2 완료된 핵심 인프라 마일스톤
+- **Rust 4-경계 패닉/데드락 하드닝 + PGO `_native.abi3.so`** (`b7e69d5`, SHA-256 `2ec9a330...`): 프로덕션 Rust `unwrap`/`expect`/`panic!` **0건**, 10개 전 게이트 PASS, `cargo test` **152/152**, 21-버퍼 SHA-256 **0-ULP 일치**.
+- **Windows 11 실게임 BalatroBot JSON-RPC 어댑터** (`cde59ec`): `src/balatro_fsd/bridge/balatrobot_adapter.py`, `scripts/run_balatrobot_agent.py`, 단위 테스트 33개 포함 총 **272/272 OK**.
+- **GitHub Releases 체크포인트 배포 정책** (`fc03af4`, `AGENTS.md` §9): `.pt` Git 미커밋, `v36a-seg6` Release 자산(`78.94 MiB`) 업로드 완료.
+
+### 6.3 문헌 교차검증 기반 핵심 진단 (2024–2026)
+1. **Discounted `V(s)` vs. Undiscounted `val_ece` 구조적 불일치 (최우선 발견)**:
+   - 현행 `ValueCalibrationTracker`는 `gamma=0.996` 할인된 `V(s)`를 비할인 이진 승패 `{0, 1}`과 직접 비교한다. 따라서 `pre_ev >= 0.93`으로 완벽히 수렴하더라도 **`val_ece ~ 0.12–0.16`의 하한선**이 물리적으로 남는다.
+   - `val_calib_coef`를 할인된 Critic에 과도하게 올리면 오히려 PPO GAE 부트스트랩을 왜곡할 수 있으므로, **비할인 `gamma=1.0` 승률 전용 헤드 분리**가 정석 해법이다.
+2. **Readout Rank Collapse (`CLS_COLLAPSE`: `clsE90=9`, `polE90/valE90=12`, `cls/pool=0.45`)**:
+   - 최근 Transformer 표현 붕괴 문헌과 일치하게, `L1/L2` 내부 표현(`eff_rank ~96`)이 단일 `[CLS]` readout에서 정보 절반 이상을 잃고 있다. **`mean_pool` zero-init skip 결합**이 가장 안전한 Collapse-Free Readout 해법이다.
+3. **장기 크레딧 / 희소 보상 (`D1-3 30.6%`, `Macro Discard ~95%`)**:
+   - AlphaDefect / SpireNet (2026) 및 Transformer RL 문헌 기준, 밀집 보조 태스크(`clear_blind`, `survive_next_ante`), 교정된 Value 기반 **PIMC / 다중 라운드 탐색**, 그리고 **`ExIt`(Expert Iteration) 증류**가 30% → 50%+ 도약의 검증된 표준 경로다.
+4. **현재 `v36b` 스티어링 판정: `[HEALTHY_CONTINUE]`**:
+   - `Seg 1`부터 `30.4%` 타이(Ante **`5.192`**, `White 91.0%`), `L3 E90` `9→10`·`qro_e90` `23→25` 상승, `aux_surv` `0.66→0.18` 급감, `pre_ev=0.927~0.934`, `gnorm=1.0~1.38`, `s/cyc=7.75s`, `NaN/Error=0`. **`v36b`는 중단 없이 자연 완주/수렴까지 유지한다.**
+
+### 6.4 후속 3단계 돌파 로드맵 (`v37a → v37b → v38`, `v36b` 종료 후 순차 실행)
+- **`v37a` — 비할인 `p_win_head` (`gamma=1.0`) + Collapse-Free `mean_pool` Readout Skip** *(100% Python, 0-ULP warm-start)*:
+  - 기존 `p_win_head`를 `gamma=1.0` 비할인 이진 MC 승패 BCE(Public-State-Only, truncated-tail 마스킹)로 학습해 **진짜 `val_ece(p_win) < 0.08`**을 달성하고, `value_head`(`gamma=0.996`)는 PPO GAE 전용으로 역할 분리.
+  - `head_in`에 `mean_pool` **zero-init projection**을 추가해 `polE90/valE90`을 `12 → 30+`, `cls/pool`을 `0.45 → 0.70+`로 끌어올림.
+- **`v37b` — `6L × d=256` 깊이 확장 A/B + Gradient Accum `2×` 선택 적용** *(`AGENTS.md` §8.3 충족 직후)*:
+  - `v37a`에서 `cls/pool >= 0.70`, `polE90 >= 30`, `val_ece(p_win) < 0.08`, `dorm% < 5%` 충족 시 `6L × d=256` 깊이 확장 A/B 수행 (`minibatch_size=4096` 유지 + 필요 시 Grad Accum `2×`로 실효 배치 분산 완화).
+- **`v38` — 교정 `p_win_head` 기반 Search 해금 + ExIt 증류 (`EXIT_TRAIN_0..1999`)**:
+  - `val_ece(p_win) < 0.08` 확보 후 Tier-2 `Shop Lookahead` / 다중 라운드 `Combat Rollout` 재평가(`GOLD_BENCH_0..499`, `p95 <= 300~500ms`) 및 탐색 오버라이드 턴 ExIt 증류(`GOLD_BENCH`/Sealed 완전 격리)로 Greedy와 Search 동반 상승.
