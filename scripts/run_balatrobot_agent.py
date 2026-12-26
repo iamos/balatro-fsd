@@ -7,14 +7,18 @@ Usage examples:
     python scripts/run_balatrobot_agent.py --checkpoint <CKPT> \
         --dump-gamestate gamestate.json
     python scripts/run_balatrobot_agent.py --checkpoint <CKPT> --dry-run
+    python scripts/run_balatrobot_agent.py --checkpoint <CKPT> --mode auto \
+        --auto-restart --deck RED --stake WHITE
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
+import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +33,9 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     StateTranslator,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
+
+HUD_STATE_FILENAME = "fsd_hud_state.json"
+HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -72,14 +79,107 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout-s",
         type=float,
-        default=2.0,
-        help="JSON-RPC connection/read timeout in seconds (default: 2.0).",
+        default=30.0,
+        help="JSON-RPC connection/read timeout in seconds (default: 30.0).",
     )
     parser.add_argument(
         "--max-steps",
         type=int,
         default=0,
         help="Maximum steps to execute (0 = unlimited).",
+    )
+    parser.add_argument(
+        "--auto-restart",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Automatically start a new run via balatrobot 'start' RPC on game_over/win.",
+    )
+    parser.add_argument(
+        "--restart-delay-s",
+        type=float,
+        default=2.0,
+        help="Delay in seconds before calling 'start' RPC on auto-restart (default: 2.0).",
+    )
+    parser.add_argument(
+        "--menu-wait-s",
+        type=float,
+        default=10.0,
+        help="Max seconds to poll gamestate for MENU after menu() RPC on auto-restart (default: 10.0).",
+    )
+    parser.add_argument(
+        "--menu-poll-s",
+        type=float,
+        default=0.2,
+        help="Poll interval in seconds while waiting for MENU state (default: 0.2).",
+    )
+    parser.add_argument(
+        "--wait-for-server",
+        action="store_true",
+        help="Poll health endpoint until BalatroBot server is ready (up to --wait-for-server-timeout-s).",
+    )
+    parser.add_argument(
+        "--wait-for-server-timeout-s",
+        type=float,
+        default=30.0,
+        help="Max seconds to wait for server health when --wait-for-server is set (default: 30.0).",
+    )
+    parser.add_argument(
+        "--wait-for-server-poll-s",
+        type=float,
+        default=0.5,
+        help="Poll interval in seconds when waiting for server health (default: 0.5).",
+    )
+    parser.add_argument(
+        "--exit-on-disconnect",
+        action="store_true",
+        help="Exit cleanly (code 0) after --disconnect-threshold consecutive RPC failures.",
+    )
+    parser.add_argument(
+        "--disconnect-threshold",
+        type=int,
+        default=5,
+        help="Consecutive RPC failures before exiting when --exit-on-disconnect is set (default: 5).",
+    )
+    parser.add_argument(
+        "--single-instance-lock",
+        default=None,
+        metavar="PATH",
+        help="PID lock file path to prevent duplicate agent processes (removed on exit).",
+    )
+    parser.add_argument(
+        "--start-paused",
+        action="store_true",
+        help="Start in PAUSED state waiting for HUD F8 resume signal.",
+    )
+    parser.add_argument(
+        "--deck",
+        default="RED",
+        help="Deck name for --auto-restart 'start' RPC (default: RED).",
+    )
+    parser.add_argument(
+        "--stake",
+        default="WHITE",
+        help="Stake name for --auto-restart 'start' RPC (default: WHITE).",
+    )
+    parser.add_argument(
+        "--seed",
+        default=None,
+        help="Optional fixed seed for --auto-restart 'start' RPC (default: random).",
+    )
+    parser.add_argument(
+        "--hud-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory for BalatroFSD_HUD state/control JSON files "
+            "(auto-detects %%APPDATA%%\\Balatro\\Mods\\BalatroFSD_HUD on Windows)."
+        ),
+    )
+    parser.add_argument(
+        "--hud-state-path",
+        default=None,
+        metavar="JSON_PATH",
+        help="Explicit path for fsd_hud_state.json (control file defaults to sibling).",
     )
     parser.add_argument(
         "--dump-gamestate",
@@ -98,7 +198,56 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Append one JSON line per step (timestamp, state summary, action, timings).",
     )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        metavar="PATH",
+        help="Redirect stdout/stderr to a UTF-8 line-buffered log file (for pythonw.exe).",
+    )
     return parser
+
+
+def _configure_stdio_logging(log_file: str | None) -> tuple[Any, Any, list[Any]]:
+    """Safely redirect ``sys.stdout``/``sys.stderr`` for ``pythonw.exe`` and ``--log-file``.
+
+    Returns ``(orig_stdout, orig_stderr, handles_to_close)`` for restoration in ``finally``.
+    """
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
+    handles: list[Any] = []
+    if log_file:
+        path = Path(log_file)
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        fh = path.open("a", encoding="utf-8", errors="replace", buffering=1)
+        handles.append(fh)
+        sys.stdout = fh
+        sys.stderr = fh
+    else:
+        if sys.stdout is None or sys.stderr is None:
+            devnull = open(os.devnull, "w", encoding="utf-8")
+            handles.append(devnull)
+            if sys.stdout is None:
+                sys.stdout = devnull
+            if sys.stderr is None:
+                sys.stderr = devnull
+    return orig_stdout, orig_stderr, handles
+
+
+def _restore_stdio_logging(orig_stdout: Any, orig_stderr: Any, handles: list[Any]) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "flush"):
+            try:
+                stream.flush()
+            except Exception:
+                pass
+    sys.stdout = orig_stdout
+    sys.stderr = orig_stderr
+    for fh in handles:
+        try:
+            fh.close()
+        except Exception:
+            pass
 
 
 def resolve_device(device: str) -> str:
@@ -116,6 +265,56 @@ def resolve_device(device: str) -> str:
     except Exception:
         pass
     return "cpu"
+
+
+def resolve_hud_paths(
+    hud_dir: str | None = None,
+    hud_state_path: str | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve ``(state_path, control_path)`` for BalatroFSD_HUD integration."""
+    if hud_state_path:
+        state_path = Path(hud_state_path)
+        control_path = state_path.parent / HUD_CONTROL_FILENAME
+        return state_path, control_path
+    if hud_dir:
+        d = Path(hud_dir)
+        return d / HUD_STATE_FILENAME, d / HUD_CONTROL_FILENAME
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidate = Path(appdata) / "Balatro" / "Mods" / "BalatroFSD_HUD"
+        if candidate.is_dir():
+            return candidate / HUD_STATE_FILENAME, candidate / HUD_CONTROL_FILENAME
+    return None, None
+
+
+def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
+    """Atomically write HUD state JSON; never crashes the agent loop on I/O errors."""
+    if path is None:
+        return
+    try:
+        if path.parent and not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        tmp_path.write_text(data, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except OSError:
+        return
+
+
+def read_hud_control(path: Path | None) -> dict[str, Any] | None:
+    """Safely read HUD control JSON written by F8/F9 hotkeys inside Balatro."""
+    if path is None:
+        return None
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return None
 
 
 def _utc_now() -> str:
@@ -148,17 +347,426 @@ def _state_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _action_label(action: list[Any] | None) -> str:
+    if not action:
+        return "-"
+    op = str(action[0])
+    if len(action) == 1:
+        return op
+    if op in ("PlayHand", "Discard") and isinstance(action[1], list):
+        return f"{op} {action[1]}"
+    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class SingleInstanceLock:
+    """PID-backed single-instance lock file that reclaims stale/dead locks cleanly."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        self.pid = os.getpid()
+        self._acquired = False
+
+    def acquire(self) -> bool:
+        try:
+            if self.path.exists():
+                try:
+                    existing = json.loads(self.path.read_text(encoding="utf-8"))
+                    old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    old_pid = 0
+                if old_pid and old_pid != self.pid and _is_pid_alive(old_pid):
+                    return False
+            if self.path.parent and not self.path.parent.exists():
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.path.with_name(f".{self.path.name}.tmp.{self.pid}")
+            payload = json.dumps(
+                {"pid": self.pid, "started_at": time.time()},
+                separators=(",", ":"),
+            )
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, self.path)
+            self._acquired = True
+            return True
+        except OSError:
+            return False
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        try:
+            if self.path.exists():
+                try:
+                    existing = json.loads(self.path.read_text(encoding="utf-8"))
+                    owner = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    owner = self.pid
+                if owner == self.pid:
+                    self.path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._acquired = False
+
+
+def wait_for_server(
+    client: BalatroBotRPCClient,
+    *,
+    timeout_s: float = 30.0,
+    poll_s: float = 0.5,
+) -> bool:
+    """Poll ``health`` endpoint until ready or ``timeout_s`` elapses."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            client.check_health()
+            return True
+        except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError):
+            if time.monotonic() >= deadline:
+                return False
+            if poll_s > 0:
+                time.sleep(min(poll_s, max(0.0, deadline - time.monotonic())))
+
+
+def _restart_run(
+    client: BalatroBotRPCClient,
+    *,
+    deck: str,
+    stake: str,
+    seed: str | None = None,
+    menu_timeout_s: float = 10.0,
+    menu_poll_s: float = 0.2,
+) -> None:
+    """Safely restart via ``menu()`` -> poll ``state == MENU`` -> ``start()``.
+
+    Calling ``start()`` directly from ``GAME_OVER`` triggers a ``viewed_back`` nil
+    index error inside coder/balatrobot ``endpoints/start.lua``.
+    """
+    try:
+        client.menu()
+    except BalatroBotRPCError as exc:
+        err_name = (exc.error_name or "").upper()
+        if "INVALID_STATE" not in err_name and exc.code != -32002:
+            raise
+
+    deadline = time.monotonic() + max(0.0, float(menu_timeout_s))
+    in_menu = False
+    while True:
+        gs = client.gamestate()
+        cur_state = str(gs.get("state") or gs.get("phase") or "").upper()
+        if cur_state == "MENU":
+            in_menu = True
+            break
+        if time.monotonic() >= deadline:
+            break
+        if menu_poll_s > 0:
+            time.sleep(min(menu_poll_s, max(0.0, deadline - time.monotonic())))
+
+    if not in_menu:
+        raise BalatroBotTransportError(
+            f"timed out waiting for MENU state after {menu_timeout_s:.1f}s before start()"
+        )
+    client.start(deck=deck, stake=stake, seed=seed)
+
+
+_RANK_SHORT: dict[str, str] = {
+    "2": "2",
+    "3": "3",
+    "4": "4",
+    "5": "5",
+    "6": "6",
+    "7": "7",
+    "8": "8",
+    "9": "9",
+    "10": "10",
+    "Jack": "J",
+    "Queen": "Q",
+    "King": "K",
+    "Ace": "A",
+}
+_SUIT_SHORT: dict[str, str] = {
+    "Hearts": "H",
+    "Diamonds": "D",
+    "Clubs": "C",
+    "Spades": "S",
+}
+
+
+def _short_card_label(card: dict[str, Any], fallback_idx: int) -> str:
+    rank = str(card.get("rank") or "")
+    suit = str(card.get("suit") or "")
+    r = _RANK_SHORT.get(rank, "")
+    s = _SUIT_SHORT.get(suit, "")
+    if r and s:
+        return f"{r}{s}"
+    name = str(card.get("name") or card.get("key") or f"#{fallback_idx}")
+    return name
+
+
+def _item_display_name(items: list[dict[str, Any]], idx: int, fallback: str) -> str:
+    if 0 <= idx < len(items):
+        item = items[idx]
+        name = str(item.get("name") or "").strip()
+        if name:
+            return name
+        key = str(item.get("key") or "").strip()
+        if key:
+            return key
+    return fallback
+
+
+def describe_action(
+    action: list[Any] | None,
+    snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Return human-readable diegetic UI metadata for a canonical action."""
+    if not action:
+        return {
+            "action_kind": "other",
+            "action_label": "-",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    op = str(action[0])
+    hand = list(snapshot.get("hand") or [])
+    jokers = list(snapshot.get("jokers") or [])
+    consumables = list(snapshot.get("consumables") or [])
+    shop_items = list(snapshot.get("shop_items") or [])
+    vouchers = list(snapshot.get("shop_vouchers") or [])
+    boosters = list(snapshot.get("shop_boosters") or [])
+    pack_cards = list(snapshot.get("pack_cards") or [])
+
+    if op in ("PlayHand", "Discard"):
+        indices = [int(i) for i in (action[1] if len(action) > 1 and isinstance(action[1], list) else [])]
+        cards_txt = " ".join(
+            _short_card_label(hand[i], i) if 0 <= i < len(hand) else f"#{i}"
+            for i in indices
+        )
+        prefix = "Play" if op == "PlayHand" else "Discard"
+        kind = "play" if op == "PlayHand" else "discard"
+        return {
+            "action_kind": kind,
+            "action_label": f"{prefix} {cards_txt}".strip(),
+            "target_area": "hand",
+            "target_indices": indices,
+        }
+    if op == "SelectBlind":
+        slot = str(snapshot.get("blind_on_deck") or "").strip()
+        label = f"Select {slot} Blind" if slot else "Select Blind"
+        return {
+            "action_kind": "select",
+            "action_label": label,
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "SkipBlind":
+        return {
+            "action_kind": "skip",
+            "action_label": "Skip Blind",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "CashOut":
+        return {
+            "action_kind": "cash_out",
+            "action_label": "Cash Out",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "Reroll":
+        return {
+            "action_kind": "reroll",
+            "action_label": "Reroll Shop",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "NextRound":
+        return {
+            "action_kind": "next_round",
+            "action_label": "Next Round",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op == "SkipPack":
+        return {
+            "action_kind": "skip",
+            "action_label": "Skip Pack",
+            "target_area": "none",
+            "target_indices": [],
+        }
+    if op in ("BuyCard", "BuyAndUse") and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(shop_items, idx, f"Item #{idx}")
+        verb = "Buy & Use" if op == "BuyAndUse" else "Buy"
+        return {
+            "action_kind": "buy",
+            "action_label": f"{verb} {name}",
+            "target_area": "shop",
+            "target_indices": [idx],
+        }
+    if op == "RedeemVoucher" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(vouchers, idx, f"Voucher #{idx}")
+        return {
+            "action_kind": "buy",
+            "action_label": f"Redeem {name}",
+            "target_area": "shop",
+            "target_indices": [idx],
+        }
+    if op == "OpenBooster" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(boosters, idx, f"Booster #{idx}")
+        return {
+            "action_kind": "buy",
+            "action_label": f"Open {name}",
+            "target_area": "shop",
+            "target_indices": [idx],
+        }
+    if op == "UseConsumable" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(consumables, idx, f"Consumable #{idx}")
+        return {
+            "action_kind": "use",
+            "action_label": f"Use {name}",
+            "target_area": "consumables",
+            "target_indices": [idx],
+        }
+    if op == "SellCard" and len(action) >= 3:
+        area = str(action[1])
+        idx = int(action[2])
+        items = jokers if area == "jokers" else consumables
+        name = _item_display_name(items, idx, f"{area[:-1].title()} #{idx}")
+        return {
+            "action_kind": "sell",
+            "action_label": f"Sell {name}",
+            "target_area": area if area in ("jokers", "consumables") else "none",
+            "target_indices": [idx],
+        }
+    if op == "PickPackCard" and len(action) >= 2:
+        idx = int(action[1])
+        name = _item_display_name(pack_cards, idx, f"Pack #{idx}")
+        return {
+            "action_kind": "pack",
+            "action_label": f"Pick {name}",
+            "target_area": "pack",
+            "target_indices": [idx],
+        }
+    return {
+        "action_kind": "other",
+        "action_label": _action_label(action),
+        "target_area": "none",
+        "target_indices": [],
+    }
+
+
+def _action_key(action: list[Any]) -> str:
+    return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
+
+
+def _gamestate_fingerprint(snapshot: dict[str, Any]) -> str:
+    payload = {
+        "phase": snapshot.get("phase"),
+        "ante": snapshot.get("ante"),
+        "round": snapshot.get("round"),
+        "dollars": snapshot.get("dollars"),
+        "hands_left": snapshot.get("hands_left"),
+        "discards_left": snapshot.get("discards_left"),
+        "chips": snapshot.get("chips"),
+        "blind_chips": snapshot.get("blind_chips"),
+        "hand": [
+            (c.get("sort_id"), c.get("rank"), c.get("suit"))
+            for c in (snapshot.get("hand") or [])
+        ],
+        "jokers": [j.get("key") for j in (snapshot.get("jokers") or [])],
+        "consumables": [c.get("key") for c in (snapshot.get("consumables") or [])],
+        "shop": [s.get("key") for s in (snapshot.get("shop_items") or [])],
+        "pack": [p.get("key") for p in (snapshot.get("pack_cards") or [])],
+    }
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
+
+
+def _enumerate_mask_fallbacks(
+    snapshot: dict[str, Any], mask: dict[str, Any]
+) -> list[list[Any]]:
+    """Return ordered legal fallback actions from the canonical mask."""
+    out: list[list[Any]] = []
+    if mask.get("can_play_hand") and (snapshot.get("hand") or []):
+        forced = list(mask.get("forced_hand_indices") or [])
+        picks = forced[:5] if forced else [0]
+        out.append(["PlayHand", picks])
+    if mask.get("can_discard") and (snapshot.get("hand") or []):
+        forced = list(mask.get("forced_hand_indices") or [])
+        picks = list(forced)
+        for i in range(len(snapshot.get("hand") or [])):
+            if len(picks) >= 5:
+                break
+            if i not in picks:
+                picks.append(i)
+        if picks:
+            out.append(["Discard", picks[:5]])
+    if mask.get("can_select_blind"):
+        out.append(["SelectBlind"])
+    if mask.get("can_skip_blind"):
+        out.append(["SkipBlind"])
+    if mask.get("can_cash_out"):
+        out.append(["CashOut"])
+    if mask.get("can_next_round"):
+        out.append(["NextRound"])
+    if mask.get("can_skip_pack"):
+        out.append(["SkipPack"])
+    for idx in mask.get("buyable_shop_indices") or []:
+        out.append(["BuyCard", int(idx)])
+    if mask.get("can_reroll"):
+        out.append(["Reroll"])
+    for choice in mask.get("pickable_pack_choices") or []:
+        if isinstance(choice, dict) and "index" in choice:
+            out.append(["PickPackCard", int(choice["index"]), choice.get("targets")])
+    return out
+
+
 def select_safe_plan(
     decision: ActionDecision,
     snapshot: dict[str, Any],
     mask: dict[str, Any],
     translator: ActionTranslator,
+    *,
+    rejected_actions: set[str] | None = None,
 ) -> tuple[list[Any] | None, list[RPCCommand] | None, bool, str | None]:
-    """Pick the model action if valid, else a validated proposal/fallback action.
+    """Pick the model action if valid & not rejected, else next legal non-rejected action.
 
     Returns ``(action, commands, used_fallback, note)``. The translator validates every
     candidate before any RPC command can be returned; illegal candidates are never sent.
     """
+    rejected = rejected_actions or set()
     notes: list[str] = []
     candidates: list[list[Any]] = []
     if decision.action is not None:
@@ -168,6 +776,9 @@ def select_safe_plan(
         if act not in candidates:
             candidates.append(act)
     for idx, candidate in enumerate(candidates):
+        if _action_key(candidate) in rejected:
+            notes.append(f"candidate[{idx}] previously refused")
+            continue
         try:
             commands = translator.translate(candidate, snapshot=snapshot, mask=mask)
         except Exception as exc:  # ActionTranslationError subclasses
@@ -176,12 +787,21 @@ def select_safe_plan(
         used_fallback = candidate != decision.action
         note = "; ".join(notes) if notes else None
         return candidate, commands, used_fallback, note
-    fallback = translator.fallback_action(snapshot, mask)
-    if fallback is not None:
+
+    fallback_pool: list[list[Any]] = []
+    fb = translator.fallback_action(snapshot, mask)
+    if fb is not None:
+        fallback_pool.append(list(fb))
+    for act in _enumerate_mask_fallbacks(snapshot, mask):
+        if act not in fallback_pool:
+            fallback_pool.append(act)
+    for candidate in fallback_pool:
+        if _action_key(candidate) in rejected:
+            continue
         try:
-            commands = translator.translate(fallback, snapshot=snapshot, mask=mask)
+            commands = translator.translate(candidate, snapshot=snapshot, mask=mask)
             notes.append("using deterministic mask fallback")
-            return fallback, commands, True, "; ".join(notes)
+            return candidate, commands, True, "; ".join(notes)
         except Exception as exc:
             notes.append(f"fallback refused: {type(exc).__name__}: {exc}")
     return None, None, False, "; ".join(notes) if notes else "no legal action available"
@@ -209,25 +829,89 @@ def _dump_gamestate(client: BalatroBotRPCClient, out_path: str) -> int:
 
 
 def run_agent(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    if args.max_steps < 0:
-        parser.error("--max-steps must be >= 0")
-    if args.delay_ms < 0:
-        parser.error("--delay-ms must be >= 0")
-    if args.timeout_s <= 0:
-        parser.error("--timeout-s must be > 0")
+    # Ensure argparse never crashes with AttributeError when stdout/stderr are None (pythonw.exe).
+    guard_orig_out, guard_orig_err, guard_handles = _configure_stdio_logging(None)
+    log_orig_out: Any = None
+    log_orig_err: Any = None
+    log_handles: list[Any] = []
+    try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        if args.log_file:
+            log_orig_out, log_orig_err, log_handles = _configure_stdio_logging(args.log_file)
+        if args.max_steps < 0:
+            parser.error("--max-steps must be >= 0")
+        if args.delay_ms < 0:
+            parser.error("--delay-ms must be >= 0")
+        if args.timeout_s <= 0:
+            parser.error("--timeout-s must be > 0")
+        if args.restart_delay_s < 0:
+            parser.error("--restart-delay-s must be >= 0")
+        if args.menu_wait_s < 0:
+            parser.error("--menu-wait-s must be >= 0")
+        if args.menu_poll_s < 0:
+            parser.error("--menu-poll-s must be >= 0")
+        if args.wait_for_server_timeout_s < 0:
+            parser.error("--wait-for-server-timeout-s must be >= 0")
+        if args.disconnect_threshold < 1:
+            parser.error("--disconnect-threshold must be >= 1")
 
+        lock: SingleInstanceLock | None = None
+        if args.single_instance_lock:
+            lock = SingleInstanceLock(args.single_instance_lock)
+            if not lock.acquire():
+                print(
+                    f"[balatrobot] another instance holds lock {args.single_instance_lock}; exiting.",
+                    flush=True,
+                )
+                return 0
+
+        try:
+            return _run_agent_locked(args)
+        finally:
+            if lock is not None:
+                lock.release()
+    except SystemExit:
+        raise
+    except Exception:
+        if sys.stderr is not None:
+            sys.stderr.write(traceback.format_exc())
+            sys.stderr.flush()
+        return 1
+    finally:
+        if log_handles:
+            _restore_stdio_logging(log_orig_out, log_orig_err, log_handles)
+        _restore_stdio_logging(guard_orig_out, guard_orig_err, guard_handles)
+
+
+def _run_agent_locked(args: argparse.Namespace) -> int:
     client = BalatroBotRPCClient(base_url=args.url, timeout=args.timeout_s)
 
     if args.dump_gamestate:
         return _dump_gamestate(client, args.dump_gamestate)
 
-    try:
-        client.check_health()
-    except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
-        print(f"[balatrobot] health check failed: {exc}", file=sys.stderr)
-        return 1
+    hud_state_path, hud_control_path = resolve_hud_paths(
+        hud_dir=args.hud_dir, hud_state_path=args.hud_state_path
+    )
+
+    if args.wait_for_server:
+        ready = wait_for_server(
+            client,
+            timeout_s=args.wait_for_server_timeout_s,
+            poll_s=args.wait_for_server_poll_s,
+        )
+        if not ready:
+            print(
+                f"[balatrobot] server not ready within {args.wait_for_server_timeout_s:.1f}s.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        try:
+            client.check_health()
+        except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
+            print(f"[balatrobot] health check failed: {exc}", file=sys.stderr)
+            return 1
 
     resolved_device = resolve_device(args.device)
     try:
@@ -246,19 +930,96 @@ def run_agent(argv: list[str] | None = None) -> int:
     ema_note = "ema" if getattr(policy, "used_ema", False) else "weights"
     print(
         f"[balatrobot] connected url={args.url} device={resolved_device} "
-        f"obs_version={policy.obs_version} weights={ema_note}"
+        f"obs_version={policy.obs_version} weights={ema_note} "
+        f"timeout_s={args.timeout_s} auto_restart={bool(args.auto_restart)}"
     )
+    if hud_state_path is not None:
+        print(f"[balatrobot] hud state={hud_state_path} control={hud_control_path}")
 
     state_translator = StateTranslator()
     action_translator = ActionTranslator()
     step = 0
+    hud_step = 0
+    wins = 0
+    losses = 0
+    auto_restart = bool(args.auto_restart)
+    paused = bool(args.start_paused)
+    consecutive_disconnects = 0
+    disconnect_threshold = int(args.disconnect_threshold)
+    exit_on_disconnect = bool(args.exit_on_disconnect)
+    last_state_fp: str | None = None
+    rejected_actions: set[str] = set()
+    last_control_token: Any = None
+    last_p_win: float | None = None
+    last_action = "-"
+    last_action_kind = "other"
+    last_action_label = "-"
+    last_target_area = "none"
+    last_target_indices: list[int] = []
+    top_candidates: list[dict[str, Any]] = []
+    recent_actions: list[str] = []
+    last_inference_ms = 0.0
+    last_phase = "-"
+    last_ante = 1
+    last_round = 0
+    run_active = False
     exit_code = 0
+
+    def _emit_hud(status: str) -> None:
+        write_hud_state(
+            hud_state_path,
+            {
+                "status": status,
+                "step": hud_step,
+                "p_win": round(float(last_p_win), 4) if last_p_win is not None else None,
+                "last_action": last_action,
+                "action_kind": last_action_kind,
+                "action_label": last_action_label,
+                "target_area": last_target_area,
+                "target_indices": list(last_target_indices),
+                "top_candidates": list(top_candidates),
+                "recent_actions": list(recent_actions),
+                "phase": last_phase,
+                "ante": last_ante,
+                "round": last_round,
+                "wins": wins,
+                "losses": losses,
+                "auto_restart": auto_restart,
+                "paused": paused,
+                "inference_ms": round(float(last_inference_ms), 2),
+                "deck": str(args.deck),
+                "stake": str(args.stake),
+                "updated_at": time.time(),
+            },
+        )
+
+    def _sync_hud_control() -> None:
+        nonlocal paused, auto_restart, last_control_token
+        ctrl = read_hud_control(hud_control_path)
+        if not ctrl:
+            return
+        token = ctrl.get("seq", ctrl.get("updated_at"))
+        if "paused" in ctrl and isinstance(ctrl["paused"], bool):
+            paused = bool(ctrl["paused"])
+        if token != last_control_token:
+            last_control_token = token
+            if "auto_restart" in ctrl and isinstance(ctrl["auto_restart"], bool):
+                auto_restart = bool(ctrl["auto_restart"])
+
+    _emit_hud("PAUSED" if paused else "RUNNING")
     try:
         while args.max_steps == 0 or step < args.max_steps:
+            _sync_hud_control()
+            while paused:
+                _emit_hud("PAUSED")
+                time.sleep(0.2)
+                _sync_hud_control()
+
             step += 1
             t_gs0 = time.perf_counter()
             try:
                 gamestate = client.gamestate()
+                consecutive_disconnects = 0
             except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
                 print(f"[balatrobot] gamestate failed: {exc}", file=sys.stderr)
                 _append_jsonl(
@@ -269,7 +1030,23 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
-                return 1
+                if exit_on_disconnect:
+                    consecutive_disconnects += 1
+                    _emit_hud("DISCONNECTED")
+                    if consecutive_disconnects >= disconnect_threshold:
+                        print(
+                            f"[balatrobot] disconnected {consecutive_disconnects} consecutive times; "
+                            "exiting cleanly.",
+                            flush=True,
+                        )
+                        exit_code = 0
+                        break
+                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    if retry_s > 0:
+                        time.sleep(retry_s)
+                    continue
+                exit_code = 1
+                break
             gamestate_rpc_ms = (time.perf_counter() - t_gs0) * 1000.0
             try:
                 snapshot, mask = state_translator.translate(gamestate)
@@ -286,11 +1063,33 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"state_translation: {type(exc).__name__}: {exc}",
                     },
                 )
-                return 1
+                exit_code = 1
+                break
 
             summary = _state_summary(snapshot)
-            if snapshot.get("phase") == "game_over":
-                print(f"[balatrobot] game_over/menu detected (step={step}); stopping safely.")
+            last_phase = str(summary.get("phase") or "-")
+            last_ante = int(summary.get("ante") or 1)
+            last_round = int(summary.get("round") or 0)
+            raw_state = str(gamestate.get("state") or gamestate.get("phase") or "").upper()
+            is_won = bool(snapshot.get("won")) or raw_state == "GAME_WON"
+            is_terminal = snapshot.get("phase") == "game_over" or is_won
+
+            if is_terminal:
+                if is_won:
+                    wins += 1
+                    run_outcome = "win"
+                elif raw_state == "GAME_OVER" or run_active:
+                    losses += 1
+                    run_outcome = "loss"
+                else:
+                    run_outcome = "menu"
+                run_active = False
+                last_action = f"RUN_{run_outcome.upper()}"
+                print(
+                    f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
+                    f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
+                    flush=True,
+                )
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -302,9 +1101,45 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "rpc_ms": round(gamestate_rpc_ms, 3),
                         "dry_run": bool(args.dry_run),
                         "terminal": True,
+                        "outcome": run_outcome,
+                        "wins": wins,
+                        "losses": losses,
                     },
                 )
+                _emit_hud("RUNNING" if auto_restart else "DISCONNECTED")
+                if auto_restart and not args.dry_run:
+                    if args.restart_delay_s > 0:
+                        time.sleep(args.restart_delay_s)
+                    try:
+                        _restart_run(
+                            client,
+                            deck=str(args.deck),
+                            stake=str(args.stake),
+                            seed=args.seed,
+                            menu_timeout_s=float(args.menu_wait_s),
+                            menu_poll_s=float(args.menu_poll_s),
+                        )
+                        print(
+                            f"[balatrobot] auto-restarted run deck={args.deck} "
+                            f"stake={args.stake} (W={wins}/L={losses}).",
+                            flush=True,
+                        )
+                    except (
+                        BalatroBotRPCError,
+                        BalatroBotTransportError,
+                        BalatroBotProtocolError,
+                    ) as exc:
+                        print(f"[balatrobot] auto-restart failed: {exc}", file=sys.stderr)
+                        exit_code = 1
+                        break
+                    continue
                 break
+
+            run_active = True
+            state_fp = _gamestate_fingerprint(snapshot)
+            if state_fp != last_state_fp:
+                last_state_fp = state_fp
+                rejected_actions.clear()
 
             try:
                 t_inf0 = time.perf_counter()
@@ -329,45 +1164,135 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "error": f"inference: {type(exc).__name__}: {exc}",
                     },
                 )
-                return 1
+                exit_code = 1
+                break
 
-            chosen_action, commands, used_fallback, note = select_safe_plan(
-                decision, snapshot, mask, action_translator
-            )
-            if chosen_action is None or commands is None:
-                print(
-                    f"[balatrobot] no safe action available (step={step}): {note}",
-                    file=sys.stderr,
+            top_candidates = [
+                {
+                    "label": describe_action(list(prop.action), snapshot)["action_label"],
+                    "prob": round(float(prop.prob), 4),
+                }
+                for prop in (decision.proposals or [])[:2]
+            ]
+
+            action_succeeded = False
+            transport_failed = False
+            max_attempts = 8
+            for _attempt in range(max_attempts):
+                chosen_action, commands, used_fallback, note = select_safe_plan(
+                    decision,
+                    snapshot,
+                    mask,
+                    action_translator,
+                    rejected_actions=rejected_actions,
                 )
-                _append_jsonl(
-                    args.log_jsonl,
-                    {
-                        "timestamp": _utc_now(),
-                        "step": step,
-                        "state": summary,
-                        "model_action": decision.action,
-                        "action": None,
-                        "inference_ms": round(inference_ms, 3),
-                        "rpc_ms": round(gamestate_rpc_ms, 3),
-                        "dry_run": bool(args.dry_run),
-                        "error": note,
-                    },
+                if chosen_action is None or commands is None:
+                    print(
+                        f"[balatrobot] no safe non-rejected action available (step={step}): {note}",
+                        file=sys.stderr,
+                    )
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "model_action": decision.action,
+                            "action": None,
+                            "inference_ms": round(inference_ms, 3),
+                            "rpc_ms": round(gamestate_rpc_ms, 3),
+                            "dry_run": bool(args.dry_run),
+                            "error": note,
+                        },
+                    )
+                    break
+
+                desc = describe_action(chosen_action, snapshot)
+                action_desc = _format_commands(commands)
+                p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
+                line = (
+                    f"[step {step}] {summary['phase']} ante={summary['ante']} "
+                    f"round={summary['round']} $={summary['dollars']} "
+                    f"hand={summary['hand_size']} p_win={p_win_pct:.1f}% "
+                    f"action={json.dumps(chosen_action)} label={desc['action_label']!r} "
+                    f"rpc={action_desc} infer={inference_ms:.1f}ms "
+                    f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
                 )
-                return 1
+                if used_fallback:
+                    line += f" fallback=({note})"
+                print(line, flush=True)
 
-            action_desc = _format_commands(commands)
-            line = (
-                f"[step {step}] {summary['phase']} ante={summary['ante']} "
-                f"round={summary['round']} $={summary['dollars']} "
-                f"hand={summary['hand_size']} action={json.dumps(chosen_action)} "
-                f"rpc={action_desc} infer={inference_ms:.1f}ms "
-                f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
-            )
-            if used_fallback:
-                line += f" fallback=({note})"
-            print(line, flush=True)
+                if args.dry_run:
+                    hud_step += 1
+                    last_p_win = decision.p_win
+                    last_action = _action_label(chosen_action)
+                    last_action_kind = desc["action_kind"]
+                    last_action_label = desc["action_label"]
+                    last_target_area = desc["target_area"]
+                    last_target_indices = desc["target_indices"]
+                    last_inference_ms = inference_ms
+                    recent_actions = [last_action_label, *recent_actions][:3]
+                    _emit_hud("PAUSED" if paused else "RUNNING")
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "model_action": decision.action,
+                            "action": chosen_action,
+                            "method": commands[0].method,
+                            "params": commands[0].params,
+                            "commands": [{"method": c.method, "params": c.params} for c in commands],
+                            "p_win": decision.p_win,
+                            "inference_ms": round(inference_ms, 3),
+                            "rpc_ms": round(gamestate_rpc_ms, 3),
+                            "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
+                            "action_rpc_ms": 0.0,
+                            "dry_run": True,
+                            "fallback": used_fallback,
+                            "fallback_note": note,
+                        },
+                    )
+                    print("[balatrobot] dry-run complete; no action RPC sent.")
+                    action_succeeded = True
+                    break
 
-            if args.dry_run:
+                if args.mode == "step":
+                    try:
+                        answer = input("Press Enter to execute (q + Enter to quit): ")
+                    except (EOFError, KeyboardInterrupt):
+                        print("\n[balatrobot] step aborted; exiting safely.")
+                        return exit_code
+                    if answer.strip().lower() in ("q", "quit", "exit"):
+                        print("[balatrobot] quit requested; exiting safely.")
+                        return exit_code
+
+                t_act0 = time.perf_counter()
+                refusal_error: str | None = None
+                transport_error: str | None = None
+                for cmd in commands:
+                    try:
+                        client.call(cmd.method, cmd.params)
+                    except BalatroBotRPCError as exc:
+                        refusal_error = f"{type(exc).__name__}: {exc}"
+                        print(
+                            f"[balatrobot] action refused (non-fatal): "
+                            f"{json.dumps(chosen_action)} -> {refusal_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                    except (BalatroBotTransportError, BalatroBotProtocolError) as exc:
+                        transport_error = f"{type(exc).__name__}: {exc}"
+                        print(
+                            f"[balatrobot] action transport failed: {transport_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
+                total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -376,83 +1301,95 @@ def run_agent(argv: list[str] | None = None) -> int:
                         "state": summary,
                         "model_action": decision.action,
                         "action": chosen_action,
+                        "action_label": desc["action_label"],
                         "method": commands[0].method,
                         "params": commands[0].params,
                         "commands": [{"method": c.method, "params": c.params} for c in commands],
                         "p_win": decision.p_win,
                         "inference_ms": round(inference_ms, 3),
-                        "rpc_ms": round(gamestate_rpc_ms, 3),
+                        "rpc_ms": round(total_rpc_ms, 3),
                         "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
-                        "action_rpc_ms": 0.0,
-                        "dry_run": True,
+                        "action_rpc_ms": round(action_rpc_ms, 3),
+                        "dry_run": False,
                         "fallback": used_fallback,
                         "fallback_note": note,
+                        "error": refusal_error or transport_error,
+                        "wins": wins,
+                        "losses": losses,
                     },
                 )
-                print("[balatrobot] dry-run complete; no action RPC sent.")
+                if refusal_error is not None:
+                    # Non-fatal RPC refusal: remember for this state and try next legal action.
+                    rejected_actions.add(_action_key(chosen_action))
+                    continue
+                if transport_error is not None:
+                    transport_failed = True
+                    break
+
+                # Action succeeded: update diegetic HUD state.
+                hud_step += 1
+                last_p_win = decision.p_win
+                last_action = _action_label(chosen_action)
+                last_action_kind = desc["action_kind"]
+                last_action_label = desc["action_label"]
+                last_target_area = desc["target_area"]
+                last_target_indices = desc["target_indices"]
+                last_inference_ms = inference_ms
+                recent_actions = [last_action_label, *recent_actions][:3]
+                _emit_hud("PAUSED" if paused else "RUNNING")
+                action_succeeded = True
                 break
 
-            if args.mode == "step":
-                try:
-                    answer = input("Press Enter to execute (q + Enter to quit): ")
-                except EOFError, KeyboardInterrupt:
-                    print("\n[balatrobot] step aborted; exiting safely.")
-                    break
-                if answer.strip().lower() in ("q", "quit", "exit"):
-                    print("[balatrobot] quit requested; exiting safely.")
-                    break
-
-            t_act0 = time.perf_counter()
-            action_rpc_ms = 0.0
-            rpc_error: str | None = None
-            for cmd in commands:
-                try:
-                    client.call(cmd.method, cmd.params)
-                except (
-                    BalatroBotRPCError,
-                    BalatroBotTransportError,
-                    BalatroBotProtocolError,
-                ) as exc:
-                    rpc_error = f"{type(exc).__name__}: {exc}"
-                    print(f"[balatrobot] action RPC failed: {rpc_error}", file=sys.stderr)
-                    break
-            action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
-            total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
-            _append_jsonl(
-                args.log_jsonl,
-                {
-                    "timestamp": _utc_now(),
-                    "step": step,
-                    "state": summary,
-                    "model_action": decision.action,
-                    "action": chosen_action,
-                    "method": commands[0].method,
-                    "params": commands[0].params,
-                    "commands": [{"method": c.method, "params": c.params} for c in commands],
-                    "p_win": decision.p_win,
-                    "inference_ms": round(inference_ms, 3),
-                    "rpc_ms": round(total_rpc_ms, 3),
-                    "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
-                    "action_rpc_ms": round(action_rpc_ms, 3),
-                    "dry_run": False,
-                    "fallback": used_fallback,
-                    "fallback_note": note,
-                    "error": rpc_error,
-                },
-            )
-            if rpc_error is not None:
+            if args.dry_run and action_succeeded:
+                break
+            if transport_failed:
+                if exit_on_disconnect:
+                    consecutive_disconnects += 1
+                    _emit_hud("DISCONNECTED")
+                    if consecutive_disconnects >= disconnect_threshold:
+                        print(
+                            f"[balatrobot] action transport failed {consecutive_disconnects} "
+                            "consecutive times; exiting cleanly.",
+                            flush=True,
+                        )
+                        exit_code = 0
+                        break
+                    retry_s = min(1.0, max(0.05, args.delay_ms / 1000.0)) if args.delay_ms > 0 else 0.0
+                    if retry_s > 0:
+                        time.sleep(retry_s)
+                    continue
                 exit_code = 1
                 break
+            if not action_succeeded:
+                # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
+                rejected_actions.clear()
+                if args.mode == "auto" and args.delay_ms > 0:
+                    time.sleep(args.delay_ms / 1000.0)
+                continue
             if args.mode == "auto" and args.delay_ms > 0:
                 time.sleep(args.delay_ms / 1000.0)
     except KeyboardInterrupt:
         print("\n[balatrobot] interrupted; exiting safely.")
-        return 130
+        exit_code = 130
+    finally:
+        _emit_hud("DISCONNECTED")
     return exit_code
 
 
 def main() -> None:
-    raise SystemExit(run_agent())
+    try:
+        code = run_agent()
+    except SystemExit:
+        raise
+    except Exception:
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(traceback.format_exc())
+                sys.stderr.flush()
+            except Exception:
+                pass
+        code = 1
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":

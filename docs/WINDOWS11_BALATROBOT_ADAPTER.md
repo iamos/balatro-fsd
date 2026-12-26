@@ -21,7 +21,10 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
   (`BalatroBotRPCClient`, `StateTranslator`, `ActionTranslator`)
 - `scripts/run_balatrobot_agent.py` (실행 CLI)
 - `scripts/win11/start_balatrobot_agent.ps1` (Windows 11 PowerShell 래퍼)
-- `tests/unit/test_balatrobot_adapter.py` (CPU-only 단위/Mock E2E/0-ULP 패리티 테스트)
+- `scripts/win11/install_hud_mod.ps1` (`BalatroFSD_HUD` 동반 모드 원클릭 설치)
+- `mods/BalatroFSD_HUD/` (`BalatroFSD_HUD.json`, `BalatroFSD_HUD.lua` — 게임 내부 통합 HUD)
+- `tests/unit/test_balatrobot_adapter.py` (CPU-only 단위/Mock E2E/한국어 로케일/HUD/auto-restart 테스트)
+- `tests/unit/test_rl_policy_parity.py` (CPU-only 0-ULP 패리티 및 Red Deck White Stake 롤아웃 테스트)
 
 ---
 
@@ -69,6 +72,27 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:12346/ `
 # 기대 결과: status = ok
 ```
 
+### 2.5 BalatroFSD_HUD 동반 모드 설치 (선택, 권장)
+
+`coder/balatrobot`과 충돌 없이 함께 로드되어 게임 화면 우상단에 AI 상태
+(`RUNNING` / `PAUSED` / `DISCONNECTED`), 실시간 예상 승률(`p_win %`), 마지막
+선택 액션, 세션 전적(`W/L`), 추론 지연(`ms`)을 표시하고 핫키(`F8` 일시정지/재개,
+`F9` 자동 새 런 ON/OFF)를 지원합니다.
+
+```powershell
+# PowerShell 실행 정책 무관 원클릭 Zero-Shell 설정 (모드 복사 + fsd_hud_config.json 자동 생성)
+python scripts\win11\setup_zero_shell.py
+
+# 또는 수동 PowerShell 설치 스크립트 (HUD 파일만 복사)
+.\scripts\win11\install_hud_mod.ps1
+# -> %APPDATA%\Balatro\Mods\BalatroFSD_HUD\ 로 복사됨
+```
+
+설치 후 Balatro를 재시작하면 자동 로드됩니다. `fsd_hud_config.json`의
+`auto_launch: true`(기본)면 게임 로드 후 콘솔 창 없이 `scripts/run_balatrobot_agent.py`가
+백그라운드(`--wait-for-server --exit-on-disconnect --single-instance-lock`)로 자동 실행됩니다.
+`F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF), `F10`(수동 재기동) 핫키를 지원합니다.
+
 ### 3. Python + PyTorch + 저장소/체크포인트
 
 - Windows 11 CUDA 추론: CUDA 지원 PyTorch wheel이 설치된 Python 가상환경을 준비합니다.
@@ -111,7 +135,7 @@ uvx balatrobot serve --fast
 .\scripts\win11\start_balatrobot_agent.ps1 `
   -Checkpoint artifacts\entity_token_v36a_seg6.pt `
   -Url http://127.0.0.1:12346 `
-  -Mode auto -DelayMs 300 -LogJsonl logs\v36a_live.jsonl
+  -Mode auto -DelayMs 300 -AutoRestart -Deck RED -Stake WHITE -LogJsonl logs\v36a_live.jsonl
 ```
 
 ### 모드 B — Windows 11 Balatro + Mac Studio LAN 원격 추론
@@ -140,7 +164,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
   --device mps \
   --use-ema \
   --mode step \
-  --timeout-s 2.0
+  --timeout-s 30.0
 ```
 
 자동 모드 + JSONL 로그:
@@ -164,8 +188,15 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--use-ema` / `--no-use-ema` | `--use-ema` | EMA 가중치 우선(없으면 `state_dict`로 안전 폴백) |
 | `--mode {auto,step}` | `step` | `step`: Enter마다 1수 실행, `auto`: 연속 실행 |
 | `--delay-ms <ms>` | `300` | `auto` 모드 스텝 간격 |
-| `--timeout-s <s>` | `2.0` | RPC 연결/읽기 타임아웃 |
+| `--timeout-s <s>` | `30.0` | RPC 연결/읽기 타임아웃 (점수 애니메이션 대응) |
 | `--max-steps <n>` | `0` | 최대 스텝 수(0=무제한) |
+| `--auto-restart` / `--no-auto-restart` | 꺼짐 | `game_over`/승리 시 세션 W/L 갱신 후 `start` RPC로 새 런 자동 시작 |
+| `--restart-delay-s <s>` | `2.0` | 자동 새 런 대기 시간(초) |
+| `--deck <name>` | `RED` | `--auto-restart` 시 사용할 덱 이름 |
+| `--stake <name>` | `WHITE` | `--auto-restart` 시 사용할 스테이크 이름 |
+| `--seed <seed>` | 없음 | `--auto-restart` 시 선택적 고정 시드 |
+| `--hud-dir <dir>` | 자동 감지 | `BalatroFSD_HUD` JSON 디렉터리(기본 `%APPDATA%\Balatro\Mods\BalatroFSD_HUD`) |
+| `--hud-state-path <json>` | 없음 | `fsd_hud_state.json` 명시 경로 |
 | `--dump-gamestate <json>` | 없음 | 원본 `gamestate` JSON 1회 저장 후 종료 |
 | `--dry-run` | 꺼짐 | 실제 액션 RPC 없이 선택 액션/지연시간(ms)만 출력 |
 | `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 |

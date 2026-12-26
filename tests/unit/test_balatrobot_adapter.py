@@ -1547,16 +1547,22 @@ class ActionTranslatorUnitTest(unittest.TestCase):
 
     def test_phase_gate_blocks_balatrobot_invalid_sell_in_round_eval(self) -> None:
         joker = _joker_blueprint()
+        cons = _consumable_pluto()
         gs = _base_gamestate(
             state="ROUND_EVAL",
             hand=[],
             jokers=[joker],
+            consumables=[cons],
             blinds=_blinds(small_status="DEFEATED"),
         )
         snapshot, mask = StateTranslator().translate(gs)
-        self.assertEqual(mask["sellable_joker_indices"], [0])
+        self.assertEqual(mask["sellable_joker_indices"], [])
+        self.assertEqual(mask["sellable_consumable_indices"], [])
+        # Even with a forged mask, ActionTranslator still blocks invalid SellCard in round_eval.
+        forged = dict(mask)
+        forged["sellable_joker_indices"] = [0]
         with self.assertRaises(IllegalActionError):
-            self.translator.translate(["SellCard", "jokers", 0], snapshot=snapshot, mask=mask)
+            self.translator.translate(["SellCard", "jokers", 0], snapshot=snapshot, mask=forged)
 
     def test_eternal_joker_and_targeted_buy_and_use_guards(self) -> None:
         eternal = _joker_blueprint()
@@ -2131,6 +2137,833 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         from balatro_fsd.strategy.rl_policy import TokenTransformerPolicy
 
         return TokenTransformerPolicy(self.ckpt_path, device="cpu", use_ema=True)
+
+    def test_cli_default_timeout_is_30s(self) -> None:
+        cli = _load_cli_module()
+        parser = cli.build_parser()
+        args = parser.parse_args(["--checkpoint", "dummy.pt"])
+        self.assertEqual(args.timeout_s, 30.0)
+        self.assertFalse(args.auto_restart)
+        self.assertEqual(args.restart_delay_s, 2.0)
+        self.assertEqual(args.deck, "RED")
+        self.assertEqual(args.stake, "WHITE")
+        self.assertEqual(BalatroBotRPCClient().timeout, 30.0)
+
+    def test_korean_locale_gamestate_translates_cleanly(self) -> None:
+        kr_hand = [
+            {
+                "id": 1,
+                "key": "D_A",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "D", "rank": "A", "effect": "다이아몬드 에이스 (+11 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 2,
+                "key": "C_K",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "K", "effect": "클로버 킹 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 3,
+                "key": "C_Q",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "Q", "effect": "클로버 퀸 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 4,
+                "key": "C_J",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "J", "effect": "클로버 잭 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 5,
+                "key": "C_T",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "T", "effect": "클로버 10 (+10 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+            {
+                "id": 6,
+                "key": "C_9",
+                "set": "DEFAULT",
+                "label": "기본 카드",
+                "value": {"suit": "C", "rank": "9", "effect": "클로버 9 (+9 칩)"},
+                "modifier": [],
+                "state": [],
+                "cost": {"sell": 1, "buy": 1},
+            },
+        ]
+        kr_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=kr_hand,
+            blinds=_blinds(small_status="CURRENT"),
+            deck="RED",
+            stake="WHITE",
+        )
+        snapshot, mask = StateTranslator().translate(kr_gs)
+        validate_snapshot_dict(snapshot)
+        validate_mask_dict(mask)
+        self.assertEqual(snapshot["stake"], 1)
+        self.assertEqual(snapshot["back"], "b_red")
+        self.assertEqual(snapshot["hand"][0]["rank"], "Ace")
+        self.assertEqual(snapshot["hand"][0]["suit"], "Diamonds")
+        self.assertEqual(snapshot["hand"][1]["rank"], "King")
+        self.assertEqual(snapshot["hand"][1]["suit"], "Clubs")
+
+        # Verify CPU policy inference handles Korean locale snapshot without fallback to [0]
+        from balatro_fsd.schema import OperationMode
+
+        policy = self.policy_for_edge_case()
+        decision = policy.decide(snapshot, mask, mode=OperationMode.FSD, combat=None)
+        self.assertIsNotNone(decision.action)
+        self.assertNotEqual(decision.action, ["PlayHand", [0]])
+        cmds = ActionTranslator().translate(decision.action, snapshot=snapshot, mask=mask)
+        self.assertTrue(len(cmds) >= 1)
+
+    def test_cli_auto_restart_and_hud_state_and_controls(self) -> None:
+        cli = _load_cli_module()
+        states = [
+            _base_gamestate(state="BLIND_SELECT", blinds=_blinds(small_status="SELECT")),
+            _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
+            _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
+        ]
+        states[2]["won"] = True
+        idx_box = {"i": 0, "in_menu": False}
+        start_calls: list[dict[str, Any]] = []
+        rpc_seq: list[str] = []
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            rpc_seq.append(method)
+            if method == "health":
+                return {"status": "ok"}
+            if method == "menu":
+                idx_box["in_menu"] = True
+                return {"ok": True}
+            if method == "gamestate":
+                if idx_box["in_menu"]:
+                    idx_box["in_menu"] = False
+                    return {"state": "MENU"}
+                i = min(idx_box["i"], len(states) - 1)
+                idx_box["i"] += 1
+                return copy.deepcopy(states[i])
+            if method == "start":
+                start_calls.append(dict(params))
+                return {"ok": True}
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            jsonl_path = Path(tmp) / "auto_restart.jsonl"
+            stdout = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--auto-restart",
+                        "--restart-delay-s",
+                        "0",
+                        "--menu-wait-s",
+                        "2",
+                        "--menu-poll-s",
+                        "0",
+                        "--deck",
+                        "RED",
+                        "--stake",
+                        "WHITE",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "3",
+                        "--log-jsonl",
+                        str(jsonl_path),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(len(start_calls), 2)
+            self.assertEqual(start_calls[0], {"deck": "RED", "stake": "WHITE"})
+            self.assertEqual(start_calls[1], {"deck": "RED", "stake": "WHITE"})
+            # Verify menu() -> gamestate(MENU) -> start() sequence every restart.
+            self.assertEqual(rpc_seq.count("menu"), 2)
+            for i, m in enumerate(rpc_seq):
+                if m == "start":
+                    self.assertGreaterEqual(i, 2)
+                    self.assertEqual(rpc_seq[i - 2], "menu")
+                    self.assertEqual(rpc_seq[i - 1], "gamestate")
+
+            records = [
+                json.loads(line)
+                for line in jsonl_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            # Step 1 active, step 2 loss (L=1), step 3 win (W=1)
+            self.assertEqual(records[1]["outcome"], "loss")
+            self.assertEqual(records[1]["wins"], 0)
+            self.assertEqual(records[1]["losses"], 1)
+            self.assertEqual(records[2]["outcome"], "win")
+            self.assertEqual(records[2]["wins"], 1)
+            self.assertEqual(records[2]["losses"], 1)
+
+            hud_state_path = hud_dir / "fsd_hud_state.json"
+            self.assertTrue(hud_state_path.exists())
+            hud_state = json.loads(hud_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(hud_state["status"], "DISCONNECTED")
+            self.assertEqual(hud_state["wins"], 1)
+            self.assertEqual(hud_state["losses"], 1)
+
+            # Verify F8/F9 control JSON read helper
+            ctrl_path = hud_dir / "fsd_hud_control.json"
+            ctrl_path.write_text(
+                json.dumps({"paused": True, "auto_restart": False, "seq": 5}),
+                encoding="utf-8",
+            )
+            ctrl = cli.read_hud_control(ctrl_path)
+            self.assertIsNotNone(ctrl)
+            assert ctrl is not None
+            self.assertTrue(ctrl["paused"])
+            self.assertFalse(ctrl["auto_restart"])
+            self.assertEqual(ctrl["seq"], 5)
+
+            # Verify atomic HUD state write
+            cli.write_hud_state(hud_state_path, {"status": "PAUSED", "p_win": 0.85})
+            updated = json.loads(hud_state_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["status"], "PAUSED")
+            self.assertAlmostEqual(updated["p_win"], 0.85)
+
+    def test_auto_restart_calls_menu_polls_until_menu_then_starts(self) -> None:
+        cli = _load_cli_module()
+        calls: list[str] = []
+        poll_states = ["GAME_OVER", "GAME_OVER", "MENU"]
+        idx = {"i": 0}
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            calls.append(method)
+            if method == "menu":
+                return {"ok": True}
+            if method == "gamestate":
+                st = poll_states[min(idx["i"], len(poll_states) - 1)]
+                idx["i"] += 1
+                return {"state": st}
+            if method == "start":
+                self.assertEqual(params, {"deck": "RED", "stake": "WHITE"})
+                return {"ok": True}
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=5.0)
+        cli._restart_run(
+            client,
+            deck="RED",
+            stake="WHITE",
+            menu_timeout_s=2.0,
+            menu_poll_s=0.0,
+        )
+        self.assertEqual(calls, ["menu", "gamestate", "gamestate", "gamestate", "start"])
+
+    def test_sellable_masked_empty_in_non_sell_phases(self) -> None:
+        translator = StateTranslator()
+        joker = _joker_blueprint()
+        cons = _consumable_pluto()
+        for st in ("BLIND_SELECT", "ROUND_EVAL", "SMODS_BOOSTER_OPENED", "GAME_OVER"):
+            gs = _base_gamestate(state=st, hand=[], jokers=[joker], consumables=[cons])
+            _snap, mask = translator.translate(gs)
+            self.assertEqual(mask["sellable_joker_indices"], [], f"state={st}")
+            self.assertEqual(mask["sellable_consumable_indices"], [], f"state={st}")
+        for st in ("SELECTING_HAND", "SHOP"):
+            gs = _base_gamestate(state=st, hand=[], jokers=[joker], consumables=[cons])
+            _snap, mask = translator.translate(gs)
+            self.assertEqual(mask["sellable_joker_indices"], [0], f"state={st}")
+            self.assertEqual(mask["sellable_consumable_indices"], [0], f"state={st}")
+
+    def test_wait_for_server_polls_until_healthy_and_times_out(self) -> None:
+        cli = _load_cli_module()
+        attempts = {"n": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                attempts["n"] += 1
+                if attempts["n"] < 3:
+                    raise _MockRPCError(-32000, "starting", "NOT_READY")
+                return {"status": "ok"}
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        client = BalatroBotRPCClient(server.url, timeout=5.0)
+        self.assertTrue(cli.wait_for_server(client, timeout_s=2.0, poll_s=0.01))
+        self.assertEqual(attempts["n"], 3)
+
+        def fail_handler(_method: str, _params: dict[str, Any]) -> Any:
+            raise _MockRPCError(-32000, "down", "NOT_READY")
+
+        down = MockBalatrobotServer(fail_handler)
+        self.addCleanup(down.close)
+        self.assertFalse(
+            cli.wait_for_server(
+                BalatroBotRPCClient(down.url, timeout=2.0),
+                timeout_s=0.05,
+                poll_s=0.01,
+            )
+        )
+
+    def test_exit_on_disconnect_exits_cleanly_after_threshold(self) -> None:
+        cli = _load_cli_module()
+        gs_calls = {"n": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                gs_calls["n"] += 1
+                raise _MockRPCError(-32000, "gone", "INTERNAL_ERROR")
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--exit-on-disconnect",
+                    "--disconnect-threshold",
+                    "3",
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(gs_calls["n"], 3)
+
+    def test_single_instance_lock_prevents_duplicate_and_cleans_up(self) -> None:
+        cli = _load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "fsd_agent.lock"
+            # Live lock held by current PID? Simulate another live PID using os.getppid()
+            # (or current PID is ignored by same-process acquire, so use ppid which is alive).
+            live_pid = os.getppid()
+            if live_pid > 0 and live_pid != os.getpid():
+                lock_path.write_text(
+                    json.dumps({"pid": live_pid, "started_at": time.time()}),
+                    encoding="utf-8",
+                )
+                lock = cli.SingleInstanceLock(lock_path)
+                self.assertFalse(lock.acquire())
+            # Stale dead PID lock must be reclaimed and deleted on release.
+            lock_path.write_text(
+                json.dumps({"pid": 999999, "started_at": 1.0}),
+                encoding="utf-8",
+            )
+            lock2 = cli.SingleInstanceLock(lock_path)
+            self.assertTrue(lock2.acquire())
+            self.assertTrue(lock_path.exists())
+            lock2.release()
+            self.assertFalse(lock_path.exists())
+
+    def test_start_paused_waits_for_f8_resume(self) -> None:
+        cli = _load_cli_module()
+        gs = _base_gamestate(state="BLIND_SELECT", blinds=_blinds(small_status="SELECT"))
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(gs)
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            ctrl_path = hud_dir / "fsd_hud_control.json"
+            state_path = hud_dir / "fsd_hud_state.json"
+
+            saw_paused = threading.Event()
+
+            def _resume_later() -> None:
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if state_path.exists():
+                        try:
+                            st = json.loads(state_path.read_text(encoding="utf-8"))
+                            if st.get("status") == "PAUSED":
+                                saw_paused.set()
+                                ctrl_path.write_text(
+                                    json.dumps({"paused": False, "seq": 1}),
+                                    encoding="utf-8",
+                                )
+                                return
+                        except Exception:
+                            pass
+                    time.sleep(0.05)
+
+            t = threading.Thread(target=_resume_later, daemon=True)
+            t.start()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--start-paused",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "1",
+                    ]
+                )
+            t.join(timeout=2.0)
+            self.assertEqual(code, 0)
+            self.assertTrue(saw_paused.is_set())
+
+    def test_setup_zero_shell_copies_mod_and_generates_config(self) -> None:
+        setup_path = REPO / "scripts" / "win11" / "setup_zero_shell.py"
+        spec = importlib.util.spec_from_file_location("setup_zero_shell", setup_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "BalatroFSD_HUD"
+            with redirect_stdout(io.StringIO()):
+                rc = mod.main(
+                    [
+                        "--repo-dir",
+                        str(REPO),
+                        "--target-dir",
+                        str(dst),
+                        "--device",
+                        "cpu",
+                        "--delay-ms",
+                        "400",
+                        "--deck",
+                        "RED",
+                        "--stake",
+                        "WHITE",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertTrue((dst / "BalatroFSD_HUD.json").exists())
+            self.assertTrue((dst / "BalatroFSD_HUD.lua").exists())
+            cfg_path = dst / "fsd_hud_config.json"
+            self.assertTrue(cfg_path.exists())
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for key in (
+                "repo_dir",
+                "pythonw_exe",
+                "checkpoint",
+                "url",
+                "device",
+                "delay_ms",
+                "deck",
+                "stake",
+                "auto_launch",
+                "start_paused",
+                "auto_restart",
+            ):
+                self.assertIn(key, cfg)
+            self.assertEqual(cfg["device"], "cpu")
+            self.assertEqual(cfg["delay_ms"], 400)
+            self.assertEqual(cfg["deck"], "RED")
+            self.assertEqual(cfg["stake"], "WHITE")
+            self.assertTrue(cfg["auto_launch"])
+            self.assertFalse(cfg["start_paused"])
+            self.assertTrue(cfg["auto_restart"])
+
+            vbs_path = dst / "launch_agent.vbs"
+            self.assertTrue(vbs_path.exists())
+            vbs_text = vbs_path.read_text(encoding="utf-8")
+            self.assertIn('CreateObject("WScript.Shell")', vbs_text)
+            self.assertIn("shell.CurrentDirectory =", vbs_text)
+            self.assertIn("shell.Run cmd, 0, False", vbs_text)
+            self.assertIn("--log-file", vbs_text)
+            self.assertIn("fsd_agent.log", vbs_text)
+            self.assertIn('env("PYTHONPATH") =', vbs_text)
+            self.assertIn('env("PYTHONUTF8") = "1"', vbs_text)
+            self.assertIn("--wait-for-server", vbs_text)
+            self.assertIn("--exit-on-disconnect", vbs_text)
+            self.assertIn("--single-instance-lock", vbs_text)
+            self.assertIn("--auto-restart", vbs_text)
+
+            # Verify Windows path + space + quote escaping in build_launch_vbs
+            win_cfg = {
+                "repo_dir": "C:/My Repo/balatro-fsd",
+                "pythonw_exe": "C:/My Repo/balatro-fsd/.venv/Scripts/pythonw.exe",
+                "checkpoint": "C:/My Repo/balatro-fsd/artifacts/entity_token_v36a_seg6.pt",
+                "url": "http://127.0.0.1:12346",
+                "device": "cuda",
+                "delay_ms": 400,
+                "deck": "RED",
+                "stake": "WHITE",
+                "auto_launch": True,
+                "start_paused": True,
+                "auto_restart": True,
+            }
+            win_vbs = mod.build_launch_vbs(
+                win_cfg, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD"
+            )
+            self.assertIn(r'shell.CurrentDirectory = "C:\My Repo\balatro-fsd"', win_vbs)
+            self.assertIn(r'""C:\My Repo\balatro-fsd\.venv\Scripts\pythonw.exe""', win_vbs)
+            self.assertIn(r'""C:\My Repo\balatro-fsd\scripts\run_balatrobot_agent.py""', win_vbs)
+            self.assertIn(
+                r'""C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD\fsd_agent.log""',
+                win_vbs,
+            )
+            self.assertIn("--start-paused", win_vbs)
+
+    def test_run_agent_log_file_and_none_stdio_pythonw_safe(self) -> None:
+        from unittest import mock
+
+        cli = _load_cli_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "logs" / "fsd_agent.log"
+            orig_out, orig_err = sys.stdout, sys.stderr
+            try:
+                sys.stdout = None  # type: ignore[assignment]
+                sys.stderr = None  # type: ignore[assignment]
+                # 1. --log-file captures output and survives None stdout/stderr
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        "http://127.0.0.1:1",
+                        "--device",
+                        "cpu",
+                        "--log-file",
+                        str(log_path),
+                    ]
+                )
+                self.assertEqual(code, 1)
+                self.assertIsNone(sys.stdout)
+                self.assertIsNone(sys.stderr)
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertIn("health check failed", log_text)
+
+                # 2. Uncaught startup/runtime exception writes full traceback to --log-file
+                crash_log = Path(tmp) / "crash.log"
+                with mock.patch.object(
+                    cli, "_run_agent_locked", side_effect=RuntimeError("synthetic_boom")
+                ):
+                    code2 = cli.run_agent(
+                        [
+                            "--checkpoint",
+                            str(self.ckpt_path),
+                            "--url",
+                            "http://127.0.0.1:1",
+                            "--device",
+                            "cpu",
+                            "--log-file",
+                            str(crash_log),
+                        ]
+                    )
+                self.assertEqual(code2, 1)
+                crash_text = crash_log.read_text(encoding="utf-8")
+                self.assertIn("Traceback", crash_text)
+                self.assertIn("RuntimeError: synthetic_boom", crash_text)
+
+                # 3. Without --log-file and with None stdout/stderr, no AttributeError occurs
+                code3 = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        "http://127.0.0.1:1",
+                        "--device",
+                        "cpu",
+                    ]
+                )
+                self.assertEqual(code3, 1)
+                self.assertIsNone(sys.stdout)
+                self.assertIsNone(sys.stderr)
+            finally:
+                sys.stdout = orig_out
+                sys.stderr = orig_err
+
+    def test_hud_lua_wscript_launch_unescape_and_dynamic_width(self) -> None:
+        lua_path = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        lua = lua_path.read_text(encoding="utf-8")
+        # Uses wscript.exe //B //Nologo launch_agent.vbs without nested cmd /c quote stripping
+        self.assertIn("wscript.exe //B //Nologo", lua)
+        self.assertIn("launch_agent.vbs", lua)
+        self.assertNotIn("cmd /c set", lua)
+        # Launch log & immediate visual feedback
+        self.assertIn("fsd_hud_launch.log", lua)
+        self.assertIn("LAUNCHING...", lua)
+        # Dynamic width & height calculation via font:getWidth / getHeight
+        self.assertIn("getWidth", lua)
+        self.assertIn("getHeight", lua)
+        self.assertIn("[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run", lua)
+        # Pure-Lua JSON string unescape handles backslashes, quotes, \r, \n, \t
+        self.assertIn('nxt == "\\\\"', lua)
+        self.assertIn('nxt == \'"\'', lua)
+        self.assertIn('nxt == "r"', lua)
+        self.assertIn('nxt == "n"', lua)
+        self.assertIn('nxt == "t"', lua)
+        # Dead helper removed
+        self.assertNotIn("unescape_json_str", lua)
+
+    def test_unusable_consumables_masked_including_fool_without_prior_tarot(self) -> None:
+        translator = StateTranslator()
+        fool = _bcard("c_fool", sort_id=501, set_name="TAROT", label="The Fool")
+        wheel = _bcard("c_wheel_of_fortune", sort_id=502, set_name="TAROT", label="Wheel")
+        gs_empty = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        _snap, mask = translator.translate(gs_empty)
+        self.assertEqual(mask["usable_consumable_indices"], [])
+
+        # c_fool pointing to itself is also unusable
+        gs_self = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_self["last_tarot_planet"] = "c_fool"
+        _snap2, mask2 = translator.translate(gs_self)
+        self.assertEqual(mask2["usable_consumable_indices"], [])
+
+        # c_fool with a valid prior Tarot/Planet IS usable
+        gs_ok = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[fool])
+        gs_ok["last_tarot_planet"] = "c_magician"
+        _snap3, mask3 = translator.translate(gs_ok)
+        self.assertEqual(mask3["usable_consumable_indices"], [0])
+
+        # Wheel of Fortune requires at least one non-editioned joker
+        gs_no_joker = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[], consumables=[wheel])
+        _snap4, mask4 = translator.translate(gs_no_joker)
+        self.assertEqual(mask4["usable_consumable_indices"], [])
+
+        foil_joker = _joker_blueprint()
+        foil_joker["modifier"] = {"edition": "FOIL"}
+        gs_all_ed = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[foil_joker], consumables=[wheel])
+        _snap5, mask5 = translator.translate(gs_all_ed)
+        self.assertEqual(mask5["usable_consumable_indices"], [])
+
+        gs_plain_joker = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), jokers=[_joker_blueprint()], consumables=[wheel])
+        _snap6, mask6 = translator.translate(gs_plain_joker)
+        self.assertEqual(mask6["usable_consumable_indices"], [0])
+
+        # Explicit unusable/debuffed flags mask consumable out
+        debuffed = _bcard("c_pluto", sort_id=503, set_name="PLANET", label="Pluto", state={"debuff": True})
+        gs_deb = _base_gamestate(state="SELECTING_HAND", hand=_hand_cards_from_fixture(), consumables=[debuffed])
+        _snap7, mask7 = translator.translate(gs_deb)
+        self.assertEqual(mask7["usable_consumable_indices"], [])
+
+    def test_rpc_action_refusal_is_non_fatal_and_picks_next_legal_action(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.schema import ActionDecision, ActionProposal, OperationMode
+
+        cli = _load_cli_module()
+        fool = _bcard("c_fool", sort_id=501, set_name="TAROT", label="The Fool")
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            consumables=[fool],
+        )
+        gs["last_tarot_planet"] = "c_magician"
+        rpc_calls: list[str] = []
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            rpc_calls.append(method)
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(gs)
+            if method == "use":
+                raise _MockRPCError(-32003, "cannot use The Fool", "NOT_ALLOWED")
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+
+        class _StubPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def decide(self, _snap: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["UseConsumable", 0, None],
+                    proposals=[
+                        ActionProposal(action=["UseConsumable", 0, None], score=0.5, prob=0.72, label="Use"),
+                        ActionProposal(action=["Discard", [0, 1]], score=0.5, prob=0.28, label="Discard"),
+                    ],
+                    p_win=0.61,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            with (
+                mock.patch("balatro_fsd.strategy.rl_policy.TokenTransformerPolicy", _StubPolicy),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--exit-on-disconnect",
+                        "--disconnect-threshold",
+                        "1",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "1",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("use", rpc_calls)
+            self.assertIn("discard", rpc_calls)
+            self.assertLess(rpc_calls.index("use"), rpc_calls.index("discard"))
+
+            hud_state = json.loads((hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(hud_state["step"], 1)
+            self.assertEqual(hud_state["action_kind"], "discard")
+            self.assertTrue(hud_state["action_label"].startswith("Discard "))
+            self.assertEqual(hud_state["target_area"], "hand")
+            self.assertEqual(hud_state["target_indices"], [0, 1])
+
+    def test_hud_state_contains_human_readable_diegetic_fields(self) -> None:
+        cli = _load_cli_module()
+        gs, _exp_snap, _exp_mask = _selecting_hand_case()
+        snap, _mask = StateTranslator().translate(gs)
+        desc_play = cli.describe_action(["PlayHand", [0, 1]], snap)
+        self.assertEqual(desc_play["action_kind"], "play")
+        self.assertEqual(desc_play["target_area"], "hand")
+        self.assertEqual(desc_play["target_indices"], [0, 1])
+        self.assertTrue(desc_play["action_label"].startswith("Play "))
+
+        shop_gs, _s2, _m2 = _shop_case()
+        shop_snap, _ = StateTranslator().translate(shop_gs)
+        desc_buy = cli.describe_action(["BuyCard", 0], shop_snap)
+        self.assertEqual(desc_buy["action_kind"], "buy")
+        self.assertEqual(desc_buy["target_area"], "shop")
+        self.assertEqual(desc_buy["target_indices"], [0])
+        self.assertEqual(desc_buy["action_label"], "Buy Blueprint")
+
+        desc_sel = cli.describe_action(["SelectBlind"], shop_snap)
+        self.assertEqual(desc_sel["action_kind"], "select")
+        self.assertEqual(desc_sel["action_label"], "Select Small Blind")
+
+        server = MockBalatrobotServer(
+            lambda method, _p: {"status": "ok"} if method == "health" else (copy.deepcopy(gs) if method == "gamestate" else {"ok": True})
+        )
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--max-steps",
+                        "2",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            st = json.loads((hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(st["step"], 2)
+            self.assertIn(st["action_kind"], ("play", "discard", "use", "sell", "other"))
+            self.assertIsInstance(st["action_label"], str)
+            self.assertIsInstance(st["target_indices"], list)
+            self.assertIsInstance(st["top_candidates"], list)
+            self.assertLessEqual(len(st["top_candidates"]), 2)
+            for cand in st["top_candidates"]:
+                self.assertIn("label", cand)
+                self.assertIn("prob", cand)
+            self.assertIsInstance(st["recent_actions"], list)
+            self.assertEqual(len(st["recent_actions"]), 2)
+            self.assertEqual(st["recent_actions"][0], st["action_label"])
+
+    def test_hud_lua_diegetic_ui_autolaunch_and_f7_compact(self) -> None:
+        lua_path = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+        lua = lua_path.read_text(encoding="utf-8")
+        # Reliable love.update auto-launch hook
+        self.assertIn("love.update", lua)
+        self.assertIn("maybe_auto_launch", lua)
+        self.assertIn("AUTO_LAUNCH_DELAY_S", lua)
+        # Diegetic in-world card feedback (pcall guarded)
+        self.assertIn("card_eval_status_text", lua)
+        self.assertIn("juice_up", lua)
+        for tag in ("AI PLAY", "AI DISCARD", "AI BUY", "AI USE", "AI SELL"):
+            self.assertIn(tag, lua)
+        # F7 compact/full toggle + mouse drag repositioning + rich array parsing
+        self.assertIn('key == "f7"', lua)
+        self.assertIn("HUD.ui.compact", lua)
+        self.assertIn("love.mousepressed", lua)
+        self.assertIn("love.mousemoved", lua)
+        self.assertIn("love.mousereleased", lua)
+        self.assertIn("top_candidates", lua)
+        self.assertIn("recent_actions", lua)
+        self.assertIn("target_indices", lua)
+        self.assertIn("pcall(", lua)
 
 
 if __name__ == "__main__":

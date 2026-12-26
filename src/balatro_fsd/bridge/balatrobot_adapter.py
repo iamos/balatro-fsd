@@ -549,7 +549,7 @@ class BalatroBotRPCClient:
     def __init__(
         self,
         base_url: str = "http://127.0.0.1:12346",
-        timeout: float = 2.0,
+        timeout: float = 30.0,
         *,
         max_body_bytes: int = MAX_RPC_BODY_BYTES,
     ) -> None:
@@ -1969,16 +1969,46 @@ class StateTranslator:
         phase: str,
         *,
         for_pack: bool = False,
+        raw_card: Mapping[str, Any] | None = None,
     ) -> list[int] | None | bool:
         """Return False if unusable, True/None if no targets needed, or target list."""
+        if (
+            cons.get("debuffed") is True
+            or cons.get("usable") is False
+            or cons.get("can_use") is False
+        ):
+            return False
+        if raw_card is not None:
+            raw_state = _as_mapping(raw_card.get("state"))
+            raw_fsd = _as_mapping(raw_card.get("fsd"))
+            if (
+                raw_state.get("debuff") is True
+                or raw_state.get("debuffed") is True
+                or raw_card.get("usable") is False
+                or raw_card.get("can_use") is False
+                or raw_fsd.get("usable") is False
+                or raw_fsd.get("can_use") is False
+            ):
+                return False
         key = _to_str(cons.get("key", ""))
+        jokers = snapshot.get("jokers") or []
+        if key == "c_fool":
+            last_tp = _to_str(snapshot.get("last_tarot_planet") or "")
+            if not last_tp or last_tp == "c_fool":
+                return False
+        if key in ("c_ankh", "c_hex") or key in CONSUMABLE_REQUIRES_JOKER:
+            if len(jokers) < 1:
+                return False
+        if key in ("c_wheel_of_fortune", "c_ectoplasm"):
+            if not any(not j.get("edition") for j in jokers):
+                return False
         requirements = PACK_TARGET_REQUIREMENTS if for_pack else CONSUMABLE_TARGET_REQUIREMENTS
-        if key == "c_ankh" or key in CONSUMABLE_REQUIRES_JOKER:
-            return len(snapshot.get("jokers") or []) >= 1
         if key in requirements:
             if phase != "selecting_hand" and not for_pack:
                 return False
             min_cards, max_cards = requirements[key]
+            if len(snapshot.get("hand") or []) < min_cards:
+                return False
             if key == "c_aura" and for_pack:
                 targets = self._aura_target(snapshot)
                 if targets is None:
@@ -2047,15 +2077,25 @@ class StateTranslator:
                 if int(item["cost"]) <= spendable
             ]
 
-        sellable_joker_indices = [int(j["index"]) for j in jokers if not j.get("eternal")]
-        sellable_consumable_indices = [int(c["index"]) for c in consumables]
+        if phase in ("selecting_hand", "shop"):
+            sellable_joker_indices = [int(j["index"]) for j in jokers if not j.get("eternal")]
+            sellable_consumable_indices = [int(c["index"]) for c in consumables]
+        else:
+            sellable_joker_indices = []
+            sellable_consumable_indices = []
 
         usable_consumable_indices: list[int] = []
         usable_consumable_choices: list[dict[str, Any]] = []
         if phase in ("selecting_hand", "shop"):
-            for cons in consumables:
+            raw_cons_list = _as_list(
+                _as_mapping(
+                    _lookup(gamestate, "consumables", default=_lookup(gamestate, "consumeables"))
+                ).get("cards")
+            )
+            for pos, cons in enumerate(consumables):
                 idx = int(cons["index"])
-                usable = self._consumable_usable(cons, snapshot, phase)
+                raw_c = _as_mapping(raw_cons_list[pos]) if pos < len(raw_cons_list) else None
+                usable = self._consumable_usable(cons, snapshot, phase, raw_card=raw_c)
                 if usable is False:
                     continue
                 targets = usable if isinstance(usable, list) else None
