@@ -1127,6 +1127,8 @@ class ReviewConfig:
     max_inflections_per_seed: int = 8
     categories: tuple[str, ...] | None = None
     min_orig_pwin: float = 0.0
+    sell_multi_round_blinds: int = 2
+    exempt_panic_sell_min_pwin: bool = True
     candidates_m: int = 4
     rollouts_k: int = 16
     min_delta_pwin: float = 0.05
@@ -1169,6 +1171,10 @@ class ReviewConfig:
             raise ValueError("min_delta_pwin must be finite and >= 0")
         if not math.isfinite(float(self.min_orig_pwin)) or self.min_orig_pwin < 0.0:
             raise ValueError("min_orig_pwin must be finite and >= 0")
+        if not (1 <= int(self.sell_multi_round_blinds) <= 8):
+            raise ValueError(
+                f"sell_multi_round_blinds must be in 1..8, got {self.sell_multi_round_blinds}"
+            )
         if not math.isfinite(float(self.z_thresh)) or self.z_thresh < 0.0:
             raise ValueError("z_thresh must be finite and >= 0")
         dev = str(self.device).strip().lower()
@@ -1515,6 +1521,7 @@ class NativeClosedLoopBackend:
         obs_version: str,
         physics_skip: bool,
         physics_skip_dim: int,
+        sell_multi_round_blinds: int = 2,
     ) -> None:
         _require_torch_deps()
         self.arena = arena
@@ -1524,6 +1531,7 @@ class NativeClosedLoopBackend:
         self.obs_version = normalize_obs_version(obs_version)
         self.physics_skip = bool(physics_skip)
         self.physics_skip_dim = int(physics_skip_dim)
+        self.sell_multi_round_blinds = int(sell_multi_round_blinds)
 
     def simulate(
         self,
@@ -1544,7 +1552,20 @@ class NativeClosedLoopBackend:
             raise ValueError("candidates and rollout seeds must be non-empty")
         if any(len(ids) != k_rollouts for ids in rollout_seed_ids):
             raise ValueError("rollout seed schedule must have uniform K")
-        mode = "combat" if int(view.phase_idx) == 1 else "shop"
+        if int(view.phase_idx) == 1:
+            if int(self.sell_multi_round_blinds) > 1 and any(
+                int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+            ):
+                mode = f"combat_multi:{int(self.sell_multi_round_blinds)}"
+                effective_horizon_steps = max(
+                    int(horizon_steps), int(self.sell_multi_round_blinds) * 48
+                )
+            else:
+                mode = "combat"
+                effective_horizon_steps = int(horizon_steps)
+        else:
+            mode = "shop"
+            effective_horizon_steps = int(horizon_steps)
         at_arr = np.asarray(
             [c.action.action_type for c in candidates], dtype=np.uint8
         )
@@ -1570,7 +1591,7 @@ class NativeClosedLoopBackend:
             n_candidates,
             k_rollouts,
             int(horizon_play_actions),
-            int(horizon_steps),
+            int(effective_horizon_steps),
             float(budget_ms),
         )
         n_worlds = int(rollout.world_count)
@@ -1593,7 +1614,7 @@ class NativeClosedLoopBackend:
             last_cat[init_idx] = buffers["cat"][init_idx]
             last_pad[init_idx] = buffers["pad"][init_idx]
             last_physics[init_idx] = buffers["physics"][init_idx]
-        max_iters = int(horizon_steps) + 1
+        max_iters = int(effective_horizon_steps) + 1
         iters = 0
         while iters < max_iters:
             if (time.monotonic() - t0) * 1000.0 >= float(budget_ms):
@@ -2166,6 +2187,23 @@ def _run_seed_outcomes(
     return outcomes
 
 
+def _passes_min_orig_pwin(
+    pwin: float,
+    prev_pwin: float | None,
+    category: str | None,
+    *,
+    min_orig_pwin: float,
+    exempt_panic_sell_min_pwin: bool = True,
+) -> bool:
+    """Return True if an inflection clears the min_orig_pwin floor (with panic-sell exemption)."""
+    if float(min_orig_pwin) <= 0.0:
+        return True
+    if bool(exempt_panic_sell_min_pwin) and category == CATEGORY_COMBAT_PANIC_SELL:
+        return True
+    peak = max(float(pwin), float(prev_pwin) if prev_pwin is not None else 0.0)
+    return peak >= float(min_orig_pwin)
+
+
 def _replay_lost_seed(
     *,
     model: Any,
@@ -2288,10 +2326,12 @@ def _replay_lost_seed(
             public_obs=public_obs,
         )
         classification = detect_inflection(view)
-        winnable_ok = (
-            float(cfg.min_orig_pwin) <= 0.0
-            or max(float(pwin), float(prev_pwin) if prev_pwin is not None else 0.0)
-            >= float(cfg.min_orig_pwin)
+        winnable_ok = _passes_min_orig_pwin(
+            pwin,
+            prev_pwin,
+            classification.category if classification is not None else None,
+            min_orig_pwin=float(cfg.min_orig_pwin),
+            exempt_panic_sell_min_pwin=bool(cfg.exempt_panic_sell_min_pwin),
         )
         if (
             classification is not None
@@ -2359,6 +2399,7 @@ def _replay_lost_seed(
                 obs_version=obs_version,
                 physics_skip=physics_skip,
                 physics_skip_dim=physics_skip_dim,
+                sell_multi_round_blinds=int(cfg.sell_multi_round_blinds),
             )
             simulator = CounterfactualSimulator(backend, cfg)
             review = simulator.evaluate(
@@ -2536,6 +2577,8 @@ def build_autopsy_report(
             "max_inflections_per_seed": int(config.max_inflections_per_seed),
             "categories": list(config.categories) if config.categories is not None else None,
             "min_orig_pwin": float(config.min_orig_pwin),
+            "sell_multi_round_blinds": int(config.sell_multi_round_blinds),
+            "exempt_panic_sell_min_pwin": bool(config.exempt_panic_sell_min_pwin),
             "candidates_m": int(config.candidates_m),
             "rollouts_k": int(config.rollouts_k),
             "min_delta_pwin": float(config.min_delta_pwin),

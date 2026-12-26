@@ -90,15 +90,22 @@ pub const CL_STATUS_INVALID: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClosedLoopMode {
     Combat,
+    CombatMulti(u32),
     Shop,
 }
 
 impl ClosedLoopMode {
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
+        let normalized = value.trim().to_ascii_lowercase();
+        match normalized.as_str() {
             "combat" => Some(Self::Combat),
             "shop" => Some(Self::Shop),
-            _ => None,
+            "combat_multi" => Some(Self::CombatMulti(2)),
+            _ => normalized
+                .strip_prefix("combat_multi:")
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| (1..=8).contains(n))
+                .map(Self::CombatMulti),
         }
     }
 }
@@ -124,6 +131,7 @@ struct RolloutWorld {
     status: u8,
     steps_done: u32,
     plays_done: u32,
+    blinds_cleared: u32,
     rerolls_this_shop: usize,
     entered_target_blind: bool,
     in_blind_phase: bool,
@@ -147,6 +155,7 @@ impl RolloutWorld {
             status,
             steps_done: 0,
             plays_done: 0,
+            blinds_cleared: 0,
             rerolls_this_shop: 0,
             entered_target_blind: false,
             in_blind_phase: false,
@@ -535,6 +544,16 @@ fn update_world_status(
     {
         world.status = CL_STATUS_CLEARED;
         return;
+    }
+    if let ClosedLoopMode::CombatMulti(target_blinds) = mode
+        && prev_phase == Phase::SelectingHand
+        && phase != Phase::SelectingHand
+    {
+        world.blinds_cleared = world.blinds_cleared.saturating_add(1);
+        if world.blinds_cleared >= target_blinds {
+            world.status = CL_STATUS_CLEARED;
+            return;
+        }
     }
     if world.steps_done >= max_steps
         || (mode == ClosedLoopMode::Combat && world.plays_done >= max_play_actions)
@@ -1378,5 +1397,97 @@ mod tests {
             Err(err) => err,
         };
         assert!(err.contains("worlds_per_candidate"), "{err}");
+    }
+
+    #[test]
+    fn closed_loop_mode_parse_supports_combat_multi() {
+        assert_eq!(
+            ClosedLoopMode::parse("combat"),
+            Some(ClosedLoopMode::Combat)
+        );
+        assert_eq!(ClosedLoopMode::parse("shop"), Some(ClosedLoopMode::Shop));
+        assert_eq!(
+            ClosedLoopMode::parse("combat_multi"),
+            Some(ClosedLoopMode::CombatMulti(2))
+        );
+        assert_eq!(
+            ClosedLoopMode::parse("combat_multi:2"),
+            Some(ClosedLoopMode::CombatMulti(2))
+        );
+        assert_eq!(
+            ClosedLoopMode::parse("COMBAT_MULTI:3"),
+            Some(ClosedLoopMode::CombatMulti(3))
+        );
+        assert_eq!(
+            ClosedLoopMode::parse("combat_multi:8"),
+            Some(ClosedLoopMode::CombatMulti(8))
+        );
+        assert_eq!(ClosedLoopMode::parse("combat_multi:0"), None);
+        assert_eq!(ClosedLoopMode::parse("combat_multi:9"), None);
+        assert_eq!(ClosedLoopMode::parse("combat_multi:abc"), None);
+        assert_eq!(ClosedLoopMode::parse("unknown"), None);
+    }
+
+    #[test]
+    fn closed_loop_combat_multi_continues_after_first_blind_clear() {
+        let mut shop_game = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_MULTI_TEST".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        shop_game.gs.phase = Phase::Shop;
+
+        let mut world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        world.game = Some(shop_game);
+
+        // Clearing Blind 1 (SelectingHand -> Shop) in CombatMulti(2) keeps running.
+        update_world_status(
+            &mut world,
+            ClosedLoopMode::CombatMulti(2),
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(world.blinds_cleared, 1);
+        assert_eq!(world.status, CL_STATUS_RUNNING);
+
+        // Same transition in single-blind Combat stops immediately as cleared.
+        let mut single = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        single.game = world.game.clone();
+        update_world_status(
+            &mut single,
+            ClosedLoopMode::Combat,
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(single.status, CL_STATUS_CLEARED);
+
+        // Clearing Blind 2 reaches target_blinds and marks CL_STATUS_CLEARED.
+        update_world_status(
+            &mut world,
+            ClosedLoopMode::CombatMulti(2),
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(world.blinds_cleared, 2);
+        assert_eq!(world.status, CL_STATUS_CLEARED);
+
+        // CombatMulti ignores max_play_actions and relies on max_steps instead.
+        let mut steps_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        steps_world.game = world.game.clone();
+        steps_world.plays_done = 99;
+        steps_world.steps_done = 10;
+        update_world_status(
+            &mut steps_world,
+            ClosedLoopMode::CombatMulti(2),
+            Phase::Shop,
+            4,
+            96,
+        );
+        assert_eq!(steps_world.status, CL_STATUS_RUNNING);
     }
 }
