@@ -1127,6 +1127,8 @@ class ReviewConfig:
     max_inflections_per_seed: int = 8
     categories: tuple[str, ...] | None = None
     min_orig_pwin: float = 0.0
+    require_sell_clear_gain: bool = True
+    exempt_panic_sell_min_pwin: bool = True
     candidates_m: int = 4
     rollouts_k: int = 16
     min_delta_pwin: float = 0.05
@@ -1290,8 +1292,26 @@ class CounterfactualSimulator:
             )
             best_idx = orig_idx
         else:
-            best_idx = max(valid_indices, key=lambda i: (stats[i].mean_pwin, -i))
             orig_stat = stats[orig_idx]
+            blocked_sell_better = False
+            if bool(self.config.require_sell_clear_gain) and int(view.phase_idx) == 1:
+                eligible_indices: list[int] = []
+                for i in valid_indices:
+                    cand = stats[i]
+                    if (
+                        i != orig_idx
+                        and int(cand.action.action_type) == POINTER_SELL_JOKER
+                        and int(cand.n_cleared) <= int(orig_stat.n_cleared)
+                    ):
+                        if float(cand.mean_pwin) > float(orig_stat.mean_pwin):
+                            blocked_sell_better = True
+                        continue
+                    eligible_indices.append(i)
+            else:
+                eligible_indices = valid_indices
+            if not eligible_indices:
+                eligible_indices = [orig_idx]
+            best_idx = max(eligible_indices, key=lambda i: (stats[i].mean_pwin, -i))
             best_stat = stats[best_idx]
             sig = evaluate_significance(
                 orig_stat.scores,
@@ -1299,18 +1319,31 @@ class CounterfactualSimulator:
                 min_delta_pwin=float(self.config.min_delta_pwin),
                 z_thresh=float(self.config.z_thresh),
             )
-            if best_idx == orig_idx and sig.accepted:
-                sig = SignificanceResult(
-                    orig_mean_pwin=sig.orig_mean_pwin,
-                    orig_se_pwin=sig.orig_se_pwin,
-                    best_mean_pwin=sig.best_mean_pwin,
-                    best_se_pwin=sig.best_se_pwin,
-                    delta_pwin=sig.delta_pwin,
-                    combined_se=sig.combined_se,
-                    z_score=sig.z_score,
-                    accepted=False,
-                    reason="best_is_original",
-                )
+            if best_idx == orig_idx:
+                if sig.accepted:
+                    sig = SignificanceResult(
+                        orig_mean_pwin=sig.orig_mean_pwin,
+                        orig_se_pwin=sig.orig_se_pwin,
+                        best_mean_pwin=sig.best_mean_pwin,
+                        best_se_pwin=sig.best_se_pwin,
+                        delta_pwin=sig.delta_pwin,
+                        combined_se=sig.combined_se,
+                        z_score=sig.z_score,
+                        accepted=False,
+                        reason="best_is_original",
+                    )
+                elif blocked_sell_better:
+                    sig = SignificanceResult(
+                        orig_mean_pwin=sig.orig_mean_pwin,
+                        orig_se_pwin=sig.orig_se_pwin,
+                        best_mean_pwin=sig.best_mean_pwin,
+                        best_se_pwin=sig.best_se_pwin,
+                        delta_pwin=sig.delta_pwin,
+                        combined_se=sig.combined_se,
+                        z_score=sig.z_score,
+                        accepted=False,
+                        reason="sell_joker_no_clear_gain",
+                    )
         orig_stat = stats[orig_idx]
         best_stat = stats[best_idx]
         return InflectionReview(
@@ -2166,6 +2199,23 @@ def _run_seed_outcomes(
     return outcomes
 
 
+def _passes_min_orig_pwin(
+    pwin: float,
+    prev_pwin: float | None,
+    category: str | None,
+    *,
+    min_orig_pwin: float,
+    exempt_panic_sell_min_pwin: bool = True,
+) -> bool:
+    """Return True if an inflection clears the min_orig_pwin floor (with panic-sell exemption)."""
+    if float(min_orig_pwin) <= 0.0:
+        return True
+    if bool(exempt_panic_sell_min_pwin) and category == CATEGORY_COMBAT_PANIC_SELL:
+        return True
+    peak = max(float(pwin), float(prev_pwin) if prev_pwin is not None else 0.0)
+    return peak >= float(min_orig_pwin)
+
+
 def _replay_lost_seed(
     *,
     model: Any,
@@ -2288,10 +2338,12 @@ def _replay_lost_seed(
             public_obs=public_obs,
         )
         classification = detect_inflection(view)
-        winnable_ok = (
-            float(cfg.min_orig_pwin) <= 0.0
-            or max(float(pwin), float(prev_pwin) if prev_pwin is not None else 0.0)
-            >= float(cfg.min_orig_pwin)
+        winnable_ok = _passes_min_orig_pwin(
+            pwin,
+            prev_pwin,
+            classification.category if classification is not None else None,
+            min_orig_pwin=float(cfg.min_orig_pwin),
+            exempt_panic_sell_min_pwin=bool(cfg.exempt_panic_sell_min_pwin),
         )
         if (
             classification is not None
@@ -2536,6 +2588,8 @@ def build_autopsy_report(
             "max_inflections_per_seed": int(config.max_inflections_per_seed),
             "categories": list(config.categories) if config.categories is not None else None,
             "min_orig_pwin": float(config.min_orig_pwin),
+            "require_sell_clear_gain": bool(config.require_sell_clear_gain),
+            "exempt_panic_sell_min_pwin": bool(config.exempt_panic_sell_min_pwin),
             "candidates_m": int(config.candidates_m),
             "rollouts_k": int(config.rollouts_k),
             "min_delta_pwin": float(config.min_delta_pwin),

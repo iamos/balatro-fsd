@@ -74,6 +74,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="skip already-doomed states where max(p_win, prev_p_win) < threshold",
     )
+    parser.add_argument(
+        "--require-sell-clear-gain",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="in combat, accept SellJoker counterfactual only when blind clear count strictly increases",
+    )
+    parser.add_argument(
+        "--exempt-panic-sell-min-pwin",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="exempt combat_panic_sell inflections from --min-orig-pwin floor",
+    )
     parser.add_argument("--z-thresh", type=float, default=1.645)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--out-dataset", default="artifacts/v38_exit_review.jsonl")
@@ -139,6 +151,8 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         rollouts_k=rollouts_k,
         min_delta_pwin=float(args.min_delta_pwin),
         min_orig_pwin=float(args.min_orig_pwin),
+        require_sell_clear_gain=bool(args.require_sell_clear_gain),
+        exempt_panic_sell_min_pwin=bool(args.exempt_panic_sell_min_pwin),
         z_thresh=float(args.z_thresh),
         device=str(args.device),
         max_steps=max_steps,
