@@ -1,0 +1,2916 @@
+"""Pure-Python adapter for the coder/balatrobot JSON-RPC 2.0 HTTP API.
+
+The adapter is intentionally limited to the Python standard library. It provides:
+
+* :class:`BalatroBotRPCClient` -- HTTP/1.1 JSON-RPC 2.0 client using ``urllib``;
+* :class:`StateTranslator` -- defensive ``gamestate`` -> canonical ``StateSnapshot`` /
+  ``ActionMask`` converter following the public-state-only contract;
+* :class:`ActionTranslator` -- validated canonical action -> balatrobot JSON-RPC call
+  translator (never emits an action outside the supplied ``ActionMask``).
+
+BalatroBot's ``gamestate`` view is a simplified public view (v1.5.2). Fields that the
+view does not expose are documented in ``docs/WINDOWS11_BALATROBOT_ADAPTER.md`` and are
+reconstructed from deterministic public rules where possible (deck/stake modifiers) or
+left at canonical defaults. Optional ``fsd``/``extra`` aliases are accepted when present
+so a future companion bridge can provide richer per-card data without changing the API.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import socket
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+SCHEMA_VERSION = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Canonical public constants (mirrors src/balatro_fsd/schema.py / training vocab)
+# ---------------------------------------------------------------------------
+
+POKER_HAND_NAMES: tuple[str, ...] = (
+    "Flush Five",
+    "Flush House",
+    "Five of a Kind",
+    "Straight Flush",
+    "Four of a Kind",
+    "Full House",
+    "Flush",
+    "Straight",
+    "Three of a Kind",
+    "Two Pair",
+    "Pair",
+    "High Card",
+)
+
+DECK_NAME_TO_KEY: dict[str, str] = {
+    "RED": "b_red",
+    "BLUE": "b_blue",
+    "YELLOW": "b_yellow",
+    "GREEN": "b_green",
+    "BLACK": "b_black",
+    "MAGIC": "b_magic",
+    "NEBULA": "b_nebula",
+    "GHOST": "b_ghost",
+    "ABANDONED": "b_abandoned",
+    "CHECKERED": "b_checkered",
+    "ZODIAC": "b_zodiac",
+    "PAINTED": "b_painted",
+    "ANAGLYPH": "b_anaglyph",
+    "PLASMA": "b_plasma",
+    "ERRATIC": "b_erratic",
+}
+DECK_KEY_TO_NAME: dict[str, str] = {v: k for k, v in DECK_NAME_TO_KEY.items()}
+
+STAKE_NAME_TO_LEVEL: dict[str, int] = {
+    "WHITE": 1,
+    "RED": 2,
+    "GREEN": 3,
+    "BLACK": 4,
+    "BLUE": 5,
+    "PURPLE": 6,
+    "ORANGE": 7,
+    "GOLD": 8,
+}
+
+PHASE_ALIASES: dict[str, str] = {
+    "BLIND_SELECT": "blind_select",
+    "SELECTING_HAND": "selecting_hand",
+    "ROUND_EVAL": "round_eval",
+    "SHOP": "shop",
+    "SMODS_BOOSTER_OPENED": "pack_opening",
+    "BOOSTER_OPENED": "pack_opening",
+    "PACK_OPENING": "pack_opening",
+    "TAROT_PACK": "pack_opening",
+    "PLANET_PACK": "pack_opening",
+    "SPECTRAL_PACK": "pack_opening",
+    "STANDARD_PACK": "pack_opening",
+    "BUFFOON_PACK": "pack_opening",
+    "GAME_OVER": "game_over",
+    "GAME_WON": "game_over",
+    "MENU": "game_over",
+    "UNKNOWN": "game_over",
+    "blind_select": "blind_select",
+    "selecting_hand": "selecting_hand",
+    "round_eval": "round_eval",
+    "shop": "shop",
+    "pack_opening": "pack_opening",
+    "game_over": "game_over",
+}
+
+SET_ALIASES: dict[str, str] = {
+    "JOKER": "Joker",
+    "TAROT": "Tarot",
+    "PLANET": "Planet",
+    "SPECTRAL": "Spectral",
+    "VOUCHER": "Voucher",
+    "BOOSTER": "Booster",
+    "EDITION": "Edition",
+    "DEFAULT": "Default",
+    "ENHANCED": "Enhanced",
+    "Joker": "Joker",
+    "Tarot": "Tarot",
+    "Planet": "Planet",
+    "Spectral": "Spectral",
+    "Voucher": "Voucher",
+    "Booster": "Booster",
+    "Edition": "Edition",
+    "Default": "Default",
+    "Enhanced": "Enhanced",
+}
+
+_RANK_LETTER_TO_NAME: dict[str, str] = {
+    "2": "2",
+    "3": "3",
+    "4": "4",
+    "5": "5",
+    "6": "6",
+    "7": "7",
+    "8": "8",
+    "9": "9",
+    "10": "10",
+    "T": "10",
+    "J": "Jack",
+    "Q": "Queen",
+    "K": "King",
+    "A": "Ace",
+    "Jack": "Jack",
+    "Queen": "Queen",
+    "King": "King",
+    "Ace": "Ace",
+}
+_RANK_INDEX: dict[str, int] = {
+    "2": 0,
+    "3": 1,
+    "4": 2,
+    "5": 3,
+    "6": 4,
+    "7": 5,
+    "8": 6,
+    "9": 7,
+    "10": 8,
+    "Jack": 9,
+    "Queen": 10,
+    "King": 11,
+    "Ace": 12,
+}
+_RANK_NOMINAL_CHIPS: dict[str, float] = {
+    "2": 2.0,
+    "3": 3.0,
+    "4": 4.0,
+    "5": 5.0,
+    "6": 6.0,
+    "7": 7.0,
+    "8": 8.0,
+    "9": 9.0,
+    "10": 10.0,
+    "Jack": 10.0,
+    "Queen": 10.0,
+    "King": 10.0,
+    "Ace": 11.0,
+}
+_SUIT_LETTER_TO_NAME: dict[str, str] = {
+    "H": "Hearts",
+    "D": "Diamonds",
+    "C": "Clubs",
+    "S": "Spades",
+    "Hearts": "Hearts",
+    "Diamonds": "Diamonds",
+    "Clubs": "Clubs",
+    "Spades": "Spades",
+}
+_SUIT_NAME_TO_INDEX: dict[str, int] = {
+    "Hearts": 0,
+    "Diamonds": 1,
+    "Clubs": 2,
+    "Spades": 3,
+}
+_ENHANCEMENT_FIELD_ORDER: tuple[str, ...] = (
+    "m_bonus",
+    "m_mult",
+    "m_wild",
+    "m_glass",
+    "m_steel",
+    "m_stone",
+    "m_gold",
+    "m_lucky",
+)
+_ENHANCEMENT_ALIASES: dict[str, str] = {
+    "BONUS": "m_bonus",
+    "MULT": "m_mult",
+    "WILD": "m_wild",
+    "GLASS": "m_glass",
+    "STEEL": "m_steel",
+    "STONE": "m_stone",
+    "GOLD": "m_gold",
+    "LUCKY": "m_lucky",
+    "m_bonus": "m_bonus",
+    "m_mult": "m_mult",
+    "m_wild": "m_wild",
+    "m_glass": "m_glass",
+    "m_steel": "m_steel",
+    "m_stone": "m_stone",
+    "m_gold": "m_gold",
+    "m_lucky": "m_lucky",
+}
+_EDITION_ORDER: tuple[str, ...] = ("foil", "holo", "polychrome", "negative")
+_EDITION_ALIASES: dict[str, str] = {
+    "FOIL": "foil",
+    "HOLO": "holo",
+    "HOLOGRAPHIC": "holo",
+    "POLYCHROME": "polychrome",
+    "NEGATIVE": "negative",
+    "foil": "foil",
+    "holo": "holo",
+    "holographic": "holo",
+    "polychrome": "polychrome",
+    "negative": "negative",
+}
+_SEAL_ORDER: tuple[str, ...] = ("red", "blue", "purple", "gold")
+_SEAL_ALIASES: dict[str, str] = {
+    "RED": "red",
+    "BLUE": "blue",
+    "PURPLE": "purple",
+    "GOLD": "gold",
+    "red": "red",
+    "blue": "blue",
+    "purple": "purple",
+    "gold": "gold",
+}
+
+BLIND_NAME_TO_KEY: dict[str, str] = {
+    "The Arm": "bl_arm",
+    "Big Blind": "bl_big",
+    "The Club": "bl_club",
+    "The Eye": "bl_eye",
+    "Amber Acorn": "bl_final_acorn",
+    "Cerulean Bell": "bl_final_bell",
+    "Crimson Heart": "bl_final_heart",
+    "Verdant Leaf": "bl_final_leaf",
+    "Violet Vessel": "bl_final_vessel",
+    "The Fish": "bl_fish",
+    "The Flint": "bl_flint",
+    "The Goad": "bl_goad",
+    "The Head": "bl_head",
+    "The Hook": "bl_hook",
+    "The House": "bl_house",
+    "The Manacle": "bl_manacle",
+    "The Mark": "bl_mark",
+    "The Mouth": "bl_mouth",
+    "The Needle": "bl_needle",
+    "The Ox": "bl_ox",
+    "The Pillar": "bl_pillar",
+    "The Plant": "bl_plant",
+    "The Psychic": "bl_psychic",
+    "The Serpent": "bl_serpent",
+    "Small Blind": "bl_small",
+    "The Tooth": "bl_tooth",
+    "The Wall": "bl_wall",
+    "The Water": "bl_water",
+    "The Wheel": "bl_wheel",
+    "The Window": "bl_window",
+    "bl_arm": "bl_arm",
+    "bl_big": "bl_big",
+    "bl_club": "bl_club",
+    "bl_eye": "bl_eye",
+    "bl_final_acorn": "bl_final_acorn",
+    "bl_final_bell": "bl_final_bell",
+    "bl_final_heart": "bl_final_heart",
+    "bl_final_leaf": "bl_final_leaf",
+    "bl_final_vessel": "bl_final_vessel",
+    "bl_fish": "bl_fish",
+    "bl_flint": "bl_flint",
+    "bl_goad": "bl_goad",
+    "bl_head": "bl_head",
+    "bl_hook": "bl_hook",
+    "bl_house": "bl_house",
+    "bl_manacle": "bl_manacle",
+    "bl_mark": "bl_mark",
+    "bl_mouth": "bl_mouth",
+    "bl_needle": "bl_needle",
+    "bl_ox": "bl_ox",
+    "bl_pillar": "bl_pillar",
+    "bl_plant": "bl_plant",
+    "bl_psychic": "bl_psychic",
+    "bl_serpent": "bl_serpent",
+    "bl_small": "bl_small",
+    "bl_tooth": "bl_tooth",
+    "bl_wall": "bl_wall",
+    "bl_water": "bl_water",
+    "bl_wheel": "bl_wheel",
+    "bl_window": "bl_window",
+}
+
+TAG_NAME_TO_KEY: dict[str, str] = {
+    "Boss Tag": "tag_boss",
+    "Buffoon Tag": "tag_buffoon",
+    "Charm Tag": "tag_charm",
+    "Coupon Tag": "tag_coupon",
+    "D6 Tag": "tag_d_six",
+    "Double Tag": "tag_double",
+    "Economy Tag": "tag_economy",
+    "Ethereal Tag": "tag_ethereal",
+    "Foil Tag": "tag_foil",
+    "Garbage Tag": "tag_garbage",
+    "Handy Tag": "tag_handy",
+    "Holographic Tag": "tag_holo",
+    "Investment Tag": "tag_investment",
+    "Juggle Tag": "tag_juggle",
+    "Meteor Tag": "tag_meteor",
+    "Negative Tag": "tag_negative",
+    "Orbital Tag": "tag_orbital",
+    "Polychrome Tag": "tag_polychrome",
+    "Rare Tag": "tag_rare",
+    "Skip Tag": "tag_skip",
+    "Standard Tag": "tag_standard",
+    "Top-up Tag": "tag_top_up",
+    "Uncommon Tag": "tag_uncommon",
+    "Voucher Tag": "tag_voucher",
+    "tag_boss": "tag_boss",
+    "tag_buffoon": "tag_buffoon",
+    "tag_charm": "tag_charm",
+    "tag_coupon": "tag_coupon",
+    "tag_d_six": "tag_d_six",
+    "tag_double": "tag_double",
+    "tag_economy": "tag_economy",
+    "tag_ethereal": "tag_ethereal",
+    "tag_foil": "tag_foil",
+    "tag_garbage": "tag_garbage",
+    "tag_handy": "tag_handy",
+    "tag_holo": "tag_holo",
+    "tag_investment": "tag_investment",
+    "tag_juggle": "tag_juggle",
+    "tag_meteor": "tag_meteor",
+    "tag_negative": "tag_negative",
+    "tag_orbital": "tag_orbital",
+    "tag_polychrome": "tag_polychrome",
+    "tag_rare": "tag_rare",
+    "tag_skip": "tag_skip",
+    "tag_standard": "tag_standard",
+    "tag_top_up": "tag_top_up",
+    "tag_uncommon": "tag_uncommon",
+    "tag_voucher": "tag_voucher",
+}
+
+# Hand-selection requirements for balatrobot `use` (`max_highlighted` in card config).
+# Aura is intentionally absent: its config has no `max_highlighted`, so balatrobot's
+# `use` endpoint cannot highlight a target for it (documented in jackdaw's live notes).
+CONSUMABLE_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = {
+    "c_magician": (1, 2),
+    "c_empress": (1, 2),
+    "c_heirophant": (1, 2),
+    "c_lovers": (1, 1),
+    "c_chariot": (1, 1),
+    "c_justice": (1, 1),
+    "c_strength": (1, 2),
+    "c_hanged_man": (1, 2),
+    "c_death": (2, 2),
+    "c_devil": (1, 1),
+    "c_tower": (1, 1),
+    "c_star": (1, 3),
+    "c_moon": (1, 3),
+    "c_sun": (1, 3),
+    "c_world": (1, 3),
+    "c_talisman": (1, 1),
+    "c_deja_vu": (1, 1),
+    "c_trance": (1, 1),
+    "c_medium": (1, 1),
+    "c_cryptid": (1, 1),
+}
+# Pack selection uses the same targets plus Aura's special case and Ankh's joker check.
+PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = {
+    **CONSUMABLE_TARGET_REQUIREMENTS,
+    "c_aura": (1, 1),
+}
+# Consumables with no max_highlighted that still fail `can_use_consumeable` without a
+# needed resource (mirrors pack.lua's `requires_joker` special case for Ankh).
+CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
+
+_GHOST_SPECTRAL_KEYS: frozenset[str] = frozenset(
+    {
+        "c_familiar",
+        "c_grim",
+        "c_incantation",
+        "c_talisman",
+        "c_aura",
+        "c_wraith",
+        "c_sigil",
+        "c_ouija",
+        "c_ectoplasm",
+        "c_immolate",
+        "c_ankh",
+        "c_deja_vu",
+        "c_hex",
+        "c_trance",
+        "c_medium",
+        "c_cryptid",
+        "c_soul",
+        "c_black_hole",
+    }
+)
+
+
+def _normalize_key(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).strip().lower()) if value is not None else ""
+
+
+_TAG_NORM_TO_KEY: dict[str, str] = {}
+for _raw, _key in TAG_NAME_TO_KEY.items():
+    _TAG_NORM_TO_KEY[_normalize_key(_raw)] = _key
+    if _raw.lower().startswith("tag_"):
+        _TAG_NORM_TO_KEY[_raw.lower()] = _key
+for _key, _name in {
+    "tag_boss": "Boss",
+    "tag_buffoon": "Buffoon",
+    "tag_charm": "Charm",
+    "tag_coupon": "Coupon",
+    "tag_d_six": "D6",
+    "tag_double": "Double",
+    "tag_economy": "Economy",
+    "tag_ethereal": "Ethereal",
+    "tag_foil": "Foil",
+    "tag_garbage": "Garbage",
+    "tag_handy": "Handy",
+    "tag_holo": "Holographic",
+    "tag_investment": "Investment",
+    "tag_juggle": "Juggle",
+    "tag_meteor": "Meteor",
+    "tag_negative": "Negative",
+    "tag_orbital": "Orbital",
+    "tag_polychrome": "Polychrome",
+    "tag_rare": "Rare",
+    "tag_skip": "Skip",
+    "tag_standard": "Standard",
+    "tag_top_up": "Topup",
+    "tag_top_up_alt": "Top-up",
+    "tag_uncommon": "Uncommon",
+    "tag_voucher": "Voucher",
+}.items():
+    if _key != "tag_top_up_alt":
+        _TAG_NORM_TO_KEY[_normalize_key(_name)] = _key
+        _TAG_NORM_TO_KEY[_normalize_key(_name + " Tag")] = _key
+
+_BLIND_NORM_TO_KEY: dict[str, str] = {}
+for _raw, _key in BLIND_NAME_TO_KEY.items():
+    _BLIND_NORM_TO_KEY[_normalize_key(_raw)] = _key
+    if _raw.lower().startswith("bl_"):
+        _BLIND_NORM_TO_KEY[_raw.lower()] = _key
+for _raw in list(BLIND_NAME_TO_KEY):
+    if _raw.startswith("The "):
+        _BLIND_NORM_TO_KEY.setdefault(_normalize_key(_raw[4:]), BLIND_NAME_TO_KEY[_raw])
+_BLIND_NORM_TO_KEY.setdefault(_normalize_key("Small"), "bl_small")
+_BLIND_NORM_TO_KEY.setdefault(_normalize_key("Big"), "bl_big")
+
+
+# ---------------------------------------------------------------------------
+# Exceptions
+# ---------------------------------------------------------------------------
+
+
+class BalatroBotError(RuntimeError):
+    """Base exception for adapter errors."""
+
+
+class BalatroBotTransportError(BalatroBotError):
+    """Connection refused, timeout, socket reset, or HTTP transport failure."""
+
+
+class BalatroBotProtocolError(BalatroBotError):
+    """Malformed HTTP/JSON/JSON-RPC envelope or mismatched response id."""
+
+
+class BalatroBotRPCError(BalatroBotError):
+    """A JSON-RPC 2.0 ``error`` object returned by the BalatroBot server."""
+
+    def __init__(
+        self,
+        code: int,
+        message: str,
+        data: dict[str, Any] | None = None,
+    ) -> None:
+        self.code = int(code)
+        self.message = str(message)
+        self.data = dict(data) if isinstance(data, Mapping) else {}
+        name = self.data.get("name")
+        self.error_name = str(name) if name is not None else ""
+        super().__init__(f"JSON-RPC error {self.code}: {self.message}")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "data": self.data,
+            "name": self.error_name,
+        }
+
+
+class StateTranslationError(BalatroBotError):
+    """Raised when balatrobot ``gamestate`` cannot be translated safely."""
+
+
+class ActionTranslationError(BalatroBotError):
+    """Base exception for canonical-action -> RPC translation failures."""
+
+
+class IllegalActionError(ActionTranslationError):
+    """Action is not legal under the supplied ``ActionMask`` / current phase."""
+
+
+class UnsupportedActionError(ActionTranslationError):
+    """Canonical action has no safe BalatroBot endpoint equivalent."""
+
+
+# ---------------------------------------------------------------------------
+# JSON-RPC 2.0 HTTP client
+# ---------------------------------------------------------------------------
+
+MAX_RPC_BODY_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class RPCCommand:
+    """One validated JSON-RPC call (``method`` + ``params``)."""
+
+    method: str
+    params: dict[str, Any] = field(default_factory=dict)
+
+    def as_tuple(self) -> tuple[str, dict[str, Any]]:
+        return self.method, self.params
+
+
+class BalatroBotRPCClient:
+    """Minimal stdlib HTTP/1.1 JSON-RPC 2.0 client for the balatrobot mod."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:12346",
+        timeout: float = 2.0,
+        *,
+        max_body_bytes: int = MAX_RPC_BODY_BYTES,
+    ) -> None:
+        if not base_url or not isinstance(base_url, str):
+            raise ValueError("base_url must be a non-empty string")
+        self.base_url = base_url.rstrip("/")
+        self.timeout = float(timeout)
+        if not math.isfinite(self.timeout) or self.timeout <= 0.0:
+            raise ValueError("timeout must be a positive finite number")
+        self.max_body_bytes = int(max_body_bytes)
+        self._next_id = 0
+
+    def _allocate_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    def call(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+        request_id: int | None = None,
+    ) -> Any:
+        if not isinstance(method, str) or not method:
+            raise ValueError("JSON-RPC method must be a non-empty string")
+        request_id = self._allocate_id() if request_id is None else int(request_id)
+        request_params = dict(params) if isinstance(params, Mapping) else {}
+        payload = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": request_params,
+            "id": request_id,
+        }
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(body) > self.max_body_bytes:
+            raise BalatroBotProtocolError(
+                f"request body exceeds {self.max_body_bytes} bytes "
+                f"({len(body)} bytes) for method {method!r}"
+            )
+        url = f"{self.base_url}/"
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Content-Length": str(len(body)),
+            },
+            method="POST",
+        )
+        effective_timeout = self.timeout if timeout is None else float(timeout)
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                raw = resp.read(self.max_body_bytes + 1)
+                status = int(getattr(resp, "status", resp.getcode()))
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail_bytes = exc.read(512)
+                detail = detail_bytes.decode("utf-8", errors="replace")
+            except Exception:
+                detail = ""
+            raise BalatroBotTransportError(
+                f"HTTP {exc.code} from balatrobot method {method!r}"
+                + (f": {detail}" if detail else "")
+            ) from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                raise BalatroBotTransportError(
+                    f"timeout calling balatrobot method {method!r} at {url}"
+                ) from exc
+            raise BalatroBotTransportError(
+                f"cannot reach balatrobot at {url} for method {method!r}: {reason}"
+            ) from exc
+        except TimeoutError as exc:
+            raise BalatroBotTransportError(
+                f"timeout calling balatrobot method {method!r} at {url}"
+            ) from exc
+        except OSError as exc:
+            raise BalatroBotTransportError(
+                f"transport error calling balatrobot method {method!r}: {exc}"
+            ) from exc
+        if status < 200 or status >= 300:
+            raise BalatroBotTransportError(
+                f"unexpected HTTP status {status} from balatrobot method {method!r}"
+            )
+        if len(raw) > self.max_body_bytes:
+            raise BalatroBotProtocolError(
+                f"response body exceeds {self.max_body_bytes} bytes for method {method!r}"
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BalatroBotProtocolError(
+                f"non-UTF-8 response from balatrobot method {method!r}"
+            ) from exc
+        try:
+            response = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise BalatroBotProtocolError(
+                f"invalid JSON response from balatrobot method {method!r}: {exc.msg}"
+            ) from exc
+        if not isinstance(response, Mapping):
+            raise BalatroBotProtocolError(
+                f"JSON-RPC response must be an object, got {type(response).__name__}"
+            )
+        if response.get("jsonrpc") != "2.0":
+            raise BalatroBotProtocolError(
+                f"unsupported JSON-RPC version: {response.get('jsonrpc')!r}"
+            )
+        resp_id = response.get("id")
+        if resp_id != request_id:
+            raise BalatroBotProtocolError(
+                f"JSON-RPC id mismatch: sent {request_id!r}, got {resp_id!r}"
+            )
+        if "error" in response and response.get("error") is not None:
+            err = response["error"]
+            if not isinstance(err, Mapping):
+                raise BalatroBotProtocolError("JSON-RPC error must be an object")
+            code = err.get("code")
+            message = err.get("message")
+            if not isinstance(code, (int, float)) or isinstance(code, bool):
+                raise BalatroBotProtocolError("JSON-RPC error.code must be numeric")
+            if not isinstance(message, str):
+                raise BalatroBotProtocolError("JSON-RPC error.message must be a string")
+            data = err.get("data")
+            raise BalatroBotRPCError(
+                int(code),
+                message,
+                dict(data) if isinstance(data, Mapping) else None,
+            )
+        if "result" not in response:
+            raise BalatroBotProtocolError("JSON-RPC response missing result/error")
+        return response["result"]
+
+    def health(self) -> dict[str, Any]:
+        result = self.call("health", {})
+        if not isinstance(result, Mapping):
+            raise BalatroBotProtocolError("health result must be an object")
+        return dict(result)
+
+    def check_health(self) -> None:
+        result = self.health()
+        if result.get("status") != "ok":
+            raise BalatroBotProtocolError(f"balatrobot health is not ok: {result!r}")
+
+    def gamestate(self) -> dict[str, Any]:
+        result = self.call("gamestate", {})
+        if not isinstance(result, Mapping):
+            raise BalatroBotProtocolError("gamestate result must be an object")
+        return dict(result)
+
+    def start(self, deck: str, stake: str, seed: str | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"deck": deck, "stake": stake}
+        if seed is not None:
+            params["seed"] = seed
+        return dict(self.call("start", params))
+
+    def select(self) -> dict[str, Any]:
+        return dict(self.call("select", {}))
+
+    def skip(self) -> dict[str, Any]:
+        return dict(self.call("skip", {}))
+
+    def play(self, cards: list[int]) -> dict[str, Any]:
+        return dict(self.call("play", {"cards": list(cards)}))
+
+    def discard(self, cards: list[int]) -> dict[str, Any]:
+        return dict(self.call("discard", {"cards": list(cards)}))
+
+    def cash_out(self) -> dict[str, Any]:
+        return dict(self.call("cash_out", {}))
+
+    def buy(
+        self,
+        *,
+        card: int | None = None,
+        voucher: int | None = None,
+        pack: int | None = None,
+    ) -> dict[str, Any]:
+        return dict(self.call("buy", self._buy_params(card=card, voucher=voucher, pack=pack)))
+
+    @staticmethod
+    def _buy_params(
+        *, card: int | None = None, voucher: int | None = None, pack: int | None = None
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if card is not None:
+            params["card"] = int(card)
+        if voucher is not None:
+            params["voucher"] = int(voucher)
+        if pack is not None:
+            params["pack"] = int(pack)
+        return params
+
+    def reroll(self) -> dict[str, Any]:
+        return dict(self.call("reroll", {}))
+
+    def next_round(self) -> dict[str, Any]:
+        return dict(self.call("next_round", {}))
+
+    def sell(
+        self,
+        *,
+        joker: int | None = None,
+        consumable: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if joker is not None:
+            params["joker"] = int(joker)
+        if consumable is not None:
+            params["consumable"] = int(consumable)
+        return dict(self.call("sell", params))
+
+    def use(self, consumable: int, cards: list[int] | None = None) -> dict[str, Any]:
+        params: dict[str, Any] = {"consumable": int(consumable)}
+        if cards:
+            params["cards"] = [int(c) for c in cards]
+        return dict(self.call("use", params))
+
+    def pack(
+        self,
+        *,
+        card: int | None = None,
+        targets: list[int] | None = None,
+        skip: bool | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if card is not None:
+            params["card"] = int(card)
+        if targets:
+            params["targets"] = [int(t) for t in targets]
+        if skip:
+            params["skip"] = True
+        return dict(self.call("pack", params))
+
+    def rearrange(self, kind: str, indices: list[int]) -> dict[str, Any]:
+        if kind not in ("hand", "jokers", "consumables"):
+            raise ValueError(f"unsupported rearrange kind: {kind!r}")
+        return dict(self.call("rearrange", {kind: [int(i) for i in indices]}))
+
+    def menu(self) -> dict[str, Any]:
+        return dict(self.call("menu", {}))
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> BalatroBotRPCClient:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+# ---------------------------------------------------------------------------
+# Defensive value helpers for StateTranslator
+# ---------------------------------------------------------------------------
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def _lookup(mapping: Any, *keys: str, default: Any = None) -> Any:
+    if not isinstance(mapping, Mapping):
+        return default
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return mapping[key]
+    return default
+
+
+def _extra_lookup(obj: Any, *keys: str, default: Any = None) -> Any:
+    found = _lookup(obj, *keys, default=_SENTINEL)
+    if found is not _SENTINEL:
+        return found
+    if isinstance(obj, Mapping):
+        for container_key in ("fsd", "extra", "ability"):
+            container = obj.get(container_key)
+            if isinstance(container, Mapping):
+                found = _lookup(container, *keys, default=_SENTINEL)
+                if found is not _SENTINEL:
+                    return found
+    return default
+
+
+_SENTINEL = object()
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return float(default)
+    try:
+        out = float(value)
+    except TypeError, ValueError:
+        return float(default)
+    return out if math.isfinite(out) else float(default)
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return int(default)
+    try:
+        out = float(value)
+    except TypeError, ValueError:
+        return int(default)
+    if not math.isfinite(out):
+        return int(default)
+    return int(round(out))
+
+
+def _to_bool(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return bool(default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off", "", "none", "null"):
+            return False
+    return bool(default)
+
+
+def _to_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+class StateTranslator:
+    """Translate balatrobot ``gamestate`` JSON to canonical snapshot/mask dicts."""
+
+    def __init__(self, *, strict: bool = False) -> None:
+        self.strict = bool(strict)
+
+    # -- public API ---------------------------------------------------------
+
+    def translate(self, gamestate: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        if not isinstance(gamestate, Mapping):
+            raise StateTranslationError(
+                f"gamestate must be a JSON object, got {type(gamestate).__name__}"
+            )
+        phase = self._phase(gamestate)
+        snapshot = self._snapshot(gamestate, phase)
+        mask = self._action_mask(gamestate, snapshot, phase)
+        return snapshot, mask
+
+    def translate_snapshot(self, gamestate: Mapping[str, Any]) -> dict[str, Any]:
+        return self.translate(gamestate)[0]
+
+    def translate_mask(self, gamestate: Mapping[str, Any]) -> dict[str, Any]:
+        return self.translate(gamestate)[1]
+
+    # -- field mapping helpers ---------------------------------------------
+
+    def _phase(self, gamestate: Mapping[str, Any]) -> str:
+        raw = _lookup(gamestate, "state", "phase")
+        if raw is None:
+            return "game_over"
+        if not isinstance(raw, str):
+            raise StateTranslationError(f"gamestate.state must be a string, got {raw!r}")
+        mapped = PHASE_ALIASES.get(raw.strip())
+        if mapped is None:
+            mapped = PHASE_ALIASES.get(raw.strip().upper())
+        if mapped is None:
+            raise StateTranslationError(f"unsupported balatrobot state: {raw!r}")
+        return mapped
+
+    @staticmethod
+    def _deck_key(gamestate: Mapping[str, Any]) -> str:
+        raw = _lookup(gamestate, "back", "deck_key", "deck")
+        if isinstance(raw, Mapping):
+            raw = _lookup(raw, "key", "name", "back")
+        if raw is None:
+            return ""
+        text = str(raw).strip()
+        if text in DECK_NAME_TO_KEY:
+            return DECK_NAME_TO_KEY[text]
+        upper = text.upper()
+        if upper in DECK_NAME_TO_KEY:
+            return DECK_NAME_TO_KEY[upper]
+        lower = text.lower()
+        if lower in DECK_KEY_TO_NAME:
+            return lower
+        normalized = re.sub(r"\s+deck$", "", upper.strip())
+        if normalized in DECK_NAME_TO_KEY:
+            return DECK_NAME_TO_KEY[normalized]
+        return lower if lower.startswith("b_") else ""
+
+    @staticmethod
+    def _stake_level(gamestate: Mapping[str, Any]) -> int:
+        raw = _lookup(gamestate, "stake")
+        if raw is None:
+            return 1
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return min(8, max(1, int(round(float(raw)))))
+        text = str(raw).strip()
+        if text.upper() in STAKE_NAME_TO_LEVEL:
+            return STAKE_NAME_TO_LEVEL[text.upper()]
+        try:
+            return min(8, max(1, int(round(float(text)))))
+        except ValueError:
+            return 1
+
+    @staticmethod
+    def _round_info(gamestate: Mapping[str, Any]) -> Mapping[str, Any]:
+        round_obj = gamestate.get("round")
+        if isinstance(round_obj, Mapping):
+            return round_obj
+        round_nested = gamestate.get("round_info")
+        return round_nested if isinstance(round_nested, Mapping) else {}
+
+    def _area(
+        self, gamestate: Mapping[str, Any], *keys: str
+    ) -> tuple[Mapping[str, Any], list[Any]]:
+        value = _lookup(gamestate, *keys)
+        if isinstance(value, list):
+            return {}, list(value)
+        if isinstance(value, Mapping):
+            cards = value.get("cards")
+            return value, list(cards) if isinstance(cards, (list, tuple)) else []
+        return {}, []
+
+    @staticmethod
+    def _parse_rank(raw: Any) -> str | None:
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        if text in _RANK_LETTER_TO_NAME:
+            return _RANK_LETTER_TO_NAME[text]
+        if text.upper() in _RANK_LETTER_TO_NAME:
+            return _RANK_LETTER_TO_NAME[text.upper()]
+        low = text.lower()
+        for name in ("jack", "queen", "king", "ace"):
+            if low == name:
+                return name.capitalize()
+        return None
+
+    @staticmethod
+    def _parse_suit(raw: Any) -> str | None:
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        if text in _SUIT_LETTER_TO_NAME:
+            return _SUIT_LETTER_TO_NAME[text]
+        if text.upper() in _SUIT_LETTER_TO_NAME:
+            return _SUIT_LETTER_TO_NAME[text.upper()]
+        if text.capitalize() in _SUIT_NAME_TO_INDEX:
+            return text.capitalize()
+        return None
+
+    def _rank_suit_from_card(self, card: Mapping[str, Any]) -> tuple[str | None, str | None]:
+        value = _as_mapping(card.get("value"))
+        rank = self._parse_rank(
+            _lookup(value, "rank", "value", default=_extra_lookup(card, "rank"))
+        )
+        suit = self._parse_suit(_lookup(value, "suit", default=_extra_lookup(card, "suit")))
+        key = _to_str(_lookup(card, "key", default=""))
+        match = re.match(r"^([HDCS])_([2-9TJQKA])$", key.strip().upper())
+        if match:
+            if suit is None:
+                suit = self._parse_suit(match.group(1))
+            if rank is None:
+                rank = self._parse_rank(match.group(2))
+        return rank, suit
+
+    @staticmethod
+    def _card_key(card: Mapping[str, Any]) -> str:
+        return _to_str(_extra_lookup(card, "key", default="")).strip()
+
+    @staticmethod
+    def _is_playing_card_key(key: str) -> bool:
+        return bool(re.match(r"^[HDCS]_[2-9TJQKA]$", key.strip().upper()))
+
+    def _map_set(self, card: Mapping[str, Any], key: str) -> str:
+        raw = _extra_lookup(card, "set")
+        if raw is not None:
+            text = _to_str(raw).strip()
+            if text in SET_ALIASES:
+                return SET_ALIASES[text]
+            mapped = SET_ALIASES.get(text.upper())
+            if mapped is not None:
+                return mapped
+        if self._is_playing_card_key(key):
+            return "Enhanced" if _extra_lookup(card, "enhancement") else "Default"
+        if key.startswith("j_"):
+            return "Joker"
+        if key.startswith("c_"):
+            return "Spectral" if key in _GHOST_SPECTRAL_KEYS else "Tarot"
+        if key.startswith("v_"):
+            return "Voucher"
+        if key.startswith("p_"):
+            return "Booster"
+        return "Default"
+
+    @staticmethod
+    def _map_edition(raw: Any) -> str | None:
+        if raw is None:
+            return None
+        text = _to_str(raw).strip()
+        if not text:
+            return None
+        return _EDITION_ALIASES.get(text) or _EDITION_ALIASES.get(text.upper())
+
+    @staticmethod
+    def _map_seal(raw: Any) -> str | None:
+        if raw is None:
+            return None
+        text = _to_str(raw).strip()
+        if not text:
+            return None
+        return _SEAL_ALIASES.get(text) or _SEAL_ALIASES.get(text.upper())
+
+    @staticmethod
+    def _map_enhancement(raw: Any, set_name: str, key: str) -> str | None:
+        if raw is None:
+            return None
+        if set_name not in ("Default", "Enhanced") and not re.match(
+            r"^[HDCS]_[2-9TJQKA]$", key.strip().upper()
+        ):
+            return None
+        text = _to_str(raw).strip()
+        if not text:
+            return None
+        return _ENHANCEMENT_ALIASES.get(text) or _ENHANCEMENT_ALIASES.get(text.upper())
+
+    def _edition_from_card(self, card: Mapping[str, Any]) -> str | None:
+        modifier = _as_mapping(card.get("modifier"))
+        return self._map_edition(
+            _extra_lookup(card, "edition", default=_lookup(modifier, "edition"))
+        )
+
+    def _seal_from_card(self, card: Mapping[str, Any]) -> str | None:
+        modifier = _as_mapping(card.get("modifier"))
+        return self._map_seal(_extra_lookup(card, "seal", default=_lookup(modifier, "seal")))
+
+    def _enhancement_from_card(self, card: Mapping[str, Any], set_name: str) -> str | None:
+        modifier = _as_mapping(card.get("modifier"))
+        return self._map_enhancement(
+            _extra_lookup(card, "enhancement", default=_lookup(modifier, "enhancement")),
+            set_name,
+            self._card_key(card),
+        )
+
+    @staticmethod
+    def _sort_id(card: Mapping[str, Any], fallback: int) -> int:
+        raw = _extra_lookup(card, "sort_id", "id")
+        return _to_int(raw, fallback) if raw is not None else int(fallback)
+
+    @staticmethod
+    def _index(card: Mapping[str, Any], fallback: int) -> int:
+        raw = _extra_lookup(card, "index")
+        return _to_int(raw, fallback) if raw is not None else int(fallback)
+
+    @staticmethod
+    def _buy_cost(card: Mapping[str, Any]) -> int:
+        cost = _as_mapping(card.get("cost"))
+        extra = _extra_lookup(card, "cost")
+        if isinstance(extra, (int, float)) and not isinstance(extra, bool):
+            return _to_int(extra, 0)
+        buy = _lookup(cost, "buy")
+        if buy is not None:
+            return _to_int(buy, 0)
+        sell = _lookup(cost, "sell")
+        if sell is not None:
+            return _to_int(sell, 0)
+        return _to_int(_extra_lookup(card, "cost_buy", "cost"), 0)
+
+    @staticmethod
+    def _sell_cost(card: Mapping[str, Any]) -> int:
+        cost = _as_mapping(card.get("cost"))
+        extra = _extra_lookup(card, "sell_cost")
+        if extra is not None:
+            return _to_int(extra, 0)
+        sell = _lookup(cost, "sell")
+        if sell is not None:
+            return _to_int(sell, 0)
+        return 0
+
+    def _translate_hand_card(self, card: Any, index: int) -> dict[str, Any]:
+        card_map = _as_mapping(card)
+        state = _as_mapping(card_map.get("state"))
+        hidden = _to_bool(_lookup(state, "hidden", default=_extra_lookup(card_map, "hidden")))
+        forced = _to_bool(_extra_lookup(card_map, "forced_selection"))
+        if hidden:
+            return {
+                "index": self._index(card_map, index),
+                "sort_id": 0,
+                "rank": None,
+                "suit": None,
+                "enhancement": None,
+                "edition": None,
+                "seal": None,
+                "debuffed": False,
+                "forced_selection": forced,
+                "base_chips": 0.0,
+            }
+        key = self._card_key(card_map)
+        set_name = self._map_set(card_map, key)
+        rank, suit = self._rank_suit_from_card(card_map)
+        enhancement = self._enhancement_from_card(card_map, set_name)
+        if enhancement == "m_stone":
+            rank = None
+            suit = None
+        extra_chips = _extra_lookup(card_map, "base_chips")
+        if extra_chips is not None:
+            base_chips = _to_float(extra_chips, 0.0)
+        elif enhancement == "m_stone":
+            base_chips = 0.0
+        else:
+            base_chips = _RANK_NOMINAL_CHIPS.get(rank or "", 0.0)
+        return {
+            "index": self._index(card_map, index),
+            "sort_id": self._sort_id(card_map, index),
+            "rank": rank,
+            "suit": suit,
+            "enhancement": enhancement,
+            "edition": self._edition_from_card(card_map),
+            "seal": self._seal_from_card(card_map),
+            "debuffed": _to_bool(
+                _lookup(state, "debuff", "debuffed", default=_extra_lookup(card_map, "debuffed"))
+            ),
+            "forced_selection": forced,
+            "base_chips": base_chips,
+        }
+
+    def _sticker_fields(self, card: Mapping[str, Any]) -> dict[str, Any]:
+        modifier = _as_mapping(card.get("modifier"))
+        eternal = _to_bool(_extra_lookup(card, "eternal", default=_lookup(modifier, "eternal")))
+        rental = _to_bool(_extra_lookup(card, "rental", default=_lookup(modifier, "rental")))
+        perish_raw = _extra_lookup(
+            card, "perish_tally", default=_lookup(modifier, "perishable", "perish_tally")
+        )
+        perishable_extra = _extra_lookup(card, "perishable")
+        if perishable_extra is not None:
+            perishable = _to_bool(perishable_extra)
+            perish_tally = _to_float(_extra_lookup(card, "perish_tally"), 0.0)
+        elif isinstance(perish_raw, bool):
+            perishable = perish_raw
+            perish_tally = _to_float(_extra_lookup(card, "perish_tally"), 0.0)
+        elif perish_raw is not None:
+            tally = _to_float(perish_raw, 0.0)
+            perishable = tally > 0.0
+            perish_tally = tally
+        else:
+            perishable = False
+            perish_tally = 0.0
+        return {
+            "eternal": eternal,
+            "perishable": perishable,
+            "rental": rental,
+            "perish_tally": perish_tally,
+        }
+
+    def _joker_functional_fields(self, card: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "chips_val": _to_float(_extra_lookup(card, "chips_val"), 0.0),
+            "mult_val": _to_float(_extra_lookup(card, "mult_val"), 0.0),
+            "x_mult_val": _to_float(_extra_lookup(card, "x_mult_val"), 1.0),
+            "is_scaling": _to_bool(_extra_lookup(card, "is_scaling"), False),
+            "scaling_counter": _to_float(_extra_lookup(card, "scaling_counter"), 0.0),
+        }
+
+    @staticmethod
+    def _card_name(card: Mapping[str, Any], key: str) -> str:
+        value = _as_mapping(card.get("value"))
+        return _to_str(
+            _extra_lookup(
+                card,
+                "name",
+                "label",
+                default=_lookup(value, "effect", default=key),
+            ),
+            key,
+        )
+
+    def _translate_joker(self, card: Any, index: int) -> dict[str, Any]:
+        card_map = _as_mapping(card)
+        state = _as_mapping(card_map.get("state"))
+        hidden = _to_bool(_lookup(state, "hidden", default=_extra_lookup(card_map, "hidden")))
+        if hidden:
+            return {
+                "index": self._index(card_map, index),
+                "sort_id": 0,
+                "key": "hidden",
+                "name": "Hidden Joker",
+                "edition": None,
+                "sell_cost": 0,
+                "eternal": False,
+                "perishable": False,
+                "rental": False,
+                "debuffed": False,
+                "chips_val": 0.0,
+                "mult_val": 0.0,
+                "x_mult_val": 1.0,
+                "is_scaling": False,
+                "scaling_counter": 0.0,
+                "perish_tally": 0.0,
+            }
+        key = self._card_key(card_map)
+        stickers = self._sticker_fields(card_map)
+        return {
+            "index": self._index(card_map, index),
+            "sort_id": self._sort_id(card_map, index),
+            "key": key,
+            "name": self._card_name(card_map, key),
+            "edition": self._edition_from_card(card_map),
+            "sell_cost": self._sell_cost(card_map),
+            "eternal": stickers["eternal"],
+            "perishable": stickers["perishable"],
+            "rental": stickers["rental"],
+            "debuffed": _to_bool(
+                _lookup(state, "debuff", "debuffed", default=_extra_lookup(card_map, "debuffed"))
+            ),
+            **self._joker_functional_fields(card_map),
+            "perish_tally": stickers["perish_tally"],
+        }
+
+    def _translate_consumable(self, card: Any, index: int) -> dict[str, Any]:
+        card_map = _as_mapping(card)
+        key = self._card_key(card_map)
+        return {
+            "index": self._index(card_map, index),
+            "sort_id": self._sort_id(card_map, index),
+            "key": key,
+            "name": self._card_name(card_map, key),
+            "set": self._map_set(card_map, key),
+            "sell_cost": self._sell_cost(card_map),
+        }
+
+    def _translate_shop_item(self, card: Any, index: int) -> dict[str, Any]:
+        card_map = _as_mapping(card)
+        key = self._card_key(card_map)
+        set_name = self._map_set(card_map, key)
+        rank, suit = self._rank_suit_from_card(card_map)
+        is_playing_card = set_name in ("Default", "Enhanced") or self._is_playing_card_key(key)
+        enhancement = self._enhancement_from_card(card_map, set_name)
+        if is_playing_card and enhancement == "m_stone":
+            rank = None
+            suit = None
+        if not is_playing_card:
+            rank = None
+            suit = None
+            enhancement = None
+        extra_chips = _extra_lookup(card_map, "base_chips")
+        if extra_chips is not None:
+            base_chips = _to_float(extra_chips, 0.0)
+        elif is_playing_card and enhancement != "m_stone":
+            base_chips = _RANK_NOMINAL_CHIPS.get(rank or "", 0.0)
+        else:
+            base_chips = 0.0
+        stickers = self._sticker_fields(card_map)
+        functional = (
+            self._joker_functional_fields(card_map)
+            if set_name == "Joker"
+            else {
+                "chips_val": 0.0,
+                "mult_val": 0.0,
+                "x_mult_val": _to_float(_extra_lookup(card_map, "x_mult_val"), 0.0),
+                "is_scaling": False,
+                "scaling_counter": 0.0,
+            }
+        )
+        return {
+            "index": self._index(card_map, index),
+            "key": key,
+            "name": self._card_name(card_map, key),
+            "set": set_name,
+            "cost": self._buy_cost(card_map),
+            "edition": self._edition_from_card(card_map),
+            **functional,
+            "eternal": stickers["eternal"],
+            "perishable": stickers["perishable"],
+            "rental": stickers["rental"],
+            "perish_tally": stickers["perish_tally"],
+            "rank": rank,
+            "suit": suit,
+            "base_chips": base_chips,
+            "is_playing_card": is_playing_card,
+            "enhancement": enhancement,
+            "seal": self._seal_from_card(card_map),
+        }
+
+    @staticmethod
+    def _empty_deck_summary() -> dict[str, Any]:
+        return {
+            "suit_counts": [0, 0, 0, 0],
+            "face_cards": 0,
+            "aces": 0,
+            "enhanced_cards": 0,
+            "steel_cards": 0,
+            "glass_cards": 0,
+            "gold_cards": 0,
+            "edition_cards": 0,
+            "seal_cards": 0,
+            "full_deck_rank_counts": [0] * 13,
+            "remaining_suit_counts": [0, 0, 0, 0],
+            "remaining_rank_counts": [0] * 13,
+            "full_enhancement_counts": [0] * 8,
+            "full_seal_counts": [0] * 4,
+            "full_edition_counts": [0] * 4,
+            "remaining_enhancement_counts": [0] * 8,
+            "remaining_seal_counts": [0] * 4,
+            "remaining_edition_counts": [0] * 4,
+        }
+
+    def _card_deck_attributes(self, card: Any) -> dict[str, Any]:
+        card_map = _as_mapping(card)
+        key = self._card_key(card_map)
+        set_name = self._map_set(card_map, key)
+        # Deck composition is public summary information; balatrobot marks draw-pile cards
+        # hidden but still exposes their rank/suit/modifiers. Only aggregate counts are used.
+        rank, suit = self._rank_suit_from_card(card_map)
+        return {
+            "set": set_name,
+            "key": key,
+            "rank": rank,
+            "suit": suit,
+            "enhancement": self._enhancement_from_card(card_map, set_name),
+            "edition": self._edition_from_card(card_map),
+            "seal": self._seal_from_card(card_map),
+        }
+
+    def _apply_deck_counts(self, cards: list[Any], summary: dict[str, Any], *, full: bool) -> None:
+        suit_key = "suit_counts" if full else "remaining_suit_counts"
+        rank_key = "full_deck_rank_counts" if full else "remaining_rank_counts"
+        enh_key = "full_enhancement_counts" if full else "remaining_enhancement_counts"
+        seal_key = "full_seal_counts" if full else "remaining_seal_counts"
+        edition_key = "full_edition_counts" if full else "remaining_edition_counts"
+        for card in cards:
+            attrs = self._card_deck_attributes(card)
+            enhancement = attrs["enhancement"]
+            edition = attrs["edition"]
+            seal = attrs["seal"]
+            if full:
+                if enhancement is not None:
+                    summary["enhanced_cards"] = int(summary["enhanced_cards"]) + 1
+                    if enhancement == "m_steel":
+                        summary["steel_cards"] = int(summary["steel_cards"]) + 1
+                    elif enhancement == "m_glass":
+                        summary["glass_cards"] = int(summary["glass_cards"]) + 1
+                    elif enhancement == "m_gold":
+                        summary["gold_cards"] = int(summary["gold_cards"]) + 1
+                if edition is not None:
+                    summary["edition_cards"] = int(summary["edition_cards"]) + 1
+                if seal is not None:
+                    summary["seal_cards"] = int(summary["seal_cards"]) + 1
+            if enhancement in _ENHANCEMENT_FIELD_ORDER:
+                summary[enh_key][_ENHANCEMENT_FIELD_ORDER.index(enhancement)] += 1
+            if edition in _EDITION_ORDER:
+                summary[edition_key][_EDITION_ORDER.index(edition)] += 1
+            if seal in _SEAL_ORDER:
+                summary[seal_key][_SEAL_ORDER.index(seal)] += 1
+            if enhancement != "m_stone":
+                rank = attrs["rank"]
+                suit = attrs["suit"]
+                if suit in _SUIT_NAME_TO_INDEX:
+                    summary[suit_key][_SUIT_NAME_TO_INDEX[suit]] += 1
+                if rank in _RANK_INDEX:
+                    summary[rank_key][_RANK_INDEX[rank]] += 1
+                    if full:
+                        if rank in ("Jack", "Queen", "King"):
+                            summary["face_cards"] = int(summary["face_cards"]) + 1
+                        elif rank == "Ace":
+                            summary["aces"] = int(summary["aces"]) + 1
+
+    def _deck_summary(
+        self,
+        gamestate: Mapping[str, Any],
+        cards: list[Any],
+    ) -> dict[str, Any]:
+        summary = self._empty_deck_summary()
+        provided = _lookup(gamestate, "deck_summary")
+        if isinstance(provided, Mapping):
+            for key in summary:
+                if key in provided and isinstance(provided[key], (list, tuple)):
+                    values = [int(_to_int(v, 0)) for v in provided[key]]
+                    if len(values) >= len(summary[key]):
+                        summary[key] = values[: len(summary[key])]
+                elif key in provided and isinstance(provided[key], (int, float)):
+                    summary[key] = int(_to_int(provided[key], 0))
+        full_cards = _lookup(gamestate, "full_deck_cards", "playing_cards")
+        if isinstance(full_cards, (list, tuple)) and full_cards:
+            self._apply_deck_counts(list(full_cards), summary, full=True)
+        if cards:
+            summary["remaining_suit_counts"] = [0, 0, 0, 0]
+            summary["remaining_rank_counts"] = [0] * 13
+            summary["remaining_enhancement_counts"] = [0] * 8
+            summary["remaining_seal_counts"] = [0] * 4
+            summary["remaining_edition_counts"] = [0] * 4
+            self._apply_deck_counts(cards, summary, full=False)
+        return summary
+
+    def _blind_slot_and_view(
+        self, gamestate: Mapping[str, Any], phase: str
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        blinds = _as_mapping(gamestate.get("blinds"))
+        ordered = (
+            ("Small", "small"),
+            ("Big", "big"),
+            ("Boss", "boss"),
+        )
+        active_slot: str | None = None
+        active_obj: Mapping[str, Any] = {}
+        # Prefer CURRENT (active round), then SELECT (blind selection screen).
+        for wanted in ("CURRENT", "SELECT"):
+            for slot_name, key in ordered:
+                obj = _as_mapping(blinds.get(key))
+                if _to_str(obj.get("status", "")).strip().upper() == wanted:
+                    active_slot, active_obj = slot_name, obj
+                    break
+            if active_slot is not None:
+                break
+        if active_slot is None:
+            # No active blind: preserve the last decided slot mirroring G.GAME.blind_on_deck.
+            for slot_name, key in ordered:
+                obj = _as_mapping(blinds.get(key))
+                status = _to_str(obj.get("status", "")).strip().upper()
+                if status in ("DEFEATED", "SKIPPED"):
+                    active_slot = slot_name
+            active_obj = {}
+        blind_view: dict[str, Any] | None = None
+        if phase == "selecting_hand" and active_slot is not None:
+            slot_key = {"Small": "small", "Big": "big", "Boss": "boss"}[active_slot]
+            obj = _as_mapping(blinds.get(slot_key))
+            if not obj:
+                obj = active_obj
+            raw_name = _to_str(obj.get("name", ""))
+            raw_key = _lookup(obj, "key")
+            mapped_key = BLIND_NAME_TO_KEY.get(_to_str(raw_key)) if raw_key is not None else None
+            if mapped_key is None:
+                mapped_key = _blind_key_from_name(raw_name)
+            if mapped_key is None and active_slot in ("Small", "Big"):
+                mapped_key = "bl_small" if active_slot == "Small" else "bl_big"
+            is_boss = (
+                _to_str(obj.get("type", "")).strip().upper() == "BOSS" or active_slot == "Boss"
+            )
+            extra_blind = _as_mapping(gamestate.get("blind"))
+            disabled = _to_bool(
+                _lookup(obj, "disabled", default=_lookup(extra_blind, "disabled")),
+                False,
+            )
+            mouth_hand = _lookup(obj, "mouth_hand", default=_lookup(extra_blind, "mouth_hand"))
+            eye_raw = _lookup(obj, "eye_hands", default=_lookup(extra_blind, "eye_hands"))
+            eye_hands = [_to_str(v) for v in _as_list(eye_raw) if v is not None]
+            blind_view = {
+                "key": mapped_key,
+                "name": raw_name or (active_slot + " Blind"),
+                "slot": active_slot,
+                "chips_required": _to_float(obj.get("score"), 0.0),
+                "is_boss": is_boss,
+                "disabled": disabled,
+                "mouth_hand": _to_str(mouth_hand) if mouth_hand is not None else None,
+                "eye_hands": eye_hands,
+            }
+        return active_slot, blind_view
+
+    def _blind_tags(self, gamestate: Mapping[str, Any]) -> list[str | None]:
+        provided = gamestate.get("blind_tags")
+        if isinstance(provided, (list, tuple)):
+            out: list[str | None] = []
+            for item in provided[:2]:
+                if item is None:
+                    out.append(None)
+                else:
+                    out.append(_tag_key_from_name(item))
+            while len(out) < 2:
+                out.append(None)
+            return out
+        blinds = _as_mapping(gamestate.get("blinds"))
+        out = []
+        for slot_key in ("small", "big"):
+            obj = _as_mapping(blinds.get(slot_key))
+            raw = _lookup(obj, "tag_key", "tag")
+            if raw is None:
+                raw = obj.get("tag_name")
+            tag_key = _tag_key_from_name(raw) if raw else None
+            out.append(tag_key)
+        return out
+
+    @staticmethod
+    def _poker_hands(gamestate: Mapping[str, Any]) -> list[dict[str, Any]]:
+        hands = _as_mapping(gamestate.get("hands"))
+        if not hands:
+            return []
+        lower_map = {str(k).strip().lower(): v for k, v in hands.items()}
+        out: list[dict[str, Any]] = []
+        for name in POKER_HAND_NAMES:
+            raw = hands.get(name)
+            if raw is None:
+                raw = lower_map.get(name.lower())
+            if raw is None:
+                continue
+            row = _as_mapping(raw)
+            out.append(
+                {
+                    "name": name,
+                    "level": max(1, _to_int(row.get("level"), 1)),
+                    "chips": _to_float(row.get("chips"), 0.0),
+                    "mult": _to_float(row.get("mult"), 0.0),
+                    "played": max(0, _to_int(row.get("played"), 0)),
+                }
+            )
+        return out
+
+    @staticmethod
+    def _round_played_hands(gamestate: Mapping[str, Any]) -> list[bool]:
+        provided = gamestate.get("round_played_hands")
+        if isinstance(provided, (list, tuple)):
+            vals = [_to_bool(v) for v in provided[:12]]
+            while len(vals) < 12:
+                vals.append(False)
+            return vals
+        hands = _as_mapping(gamestate.get("hands"))
+        if not hands:
+            return []
+        lower_map = {str(k).strip().lower(): v for k, v in hands.items()}
+        output: list[bool] = []
+        for name in POKER_HAND_NAMES:
+            raw = hands.get(name)
+            if raw is None:
+                raw = lower_map.get(name.lower())
+            row = _as_mapping(raw)
+            output.append(_to_int(row.get("played_this_round"), 0) > 0)
+        return output
+
+    @staticmethod
+    def _most_played_hand(gamestate: Mapping[str, Any]) -> str | None:
+        provided = _lookup(gamestate, "most_played_hand")
+        if provided is not None:
+            return _to_str(provided)
+        hands = _as_mapping(gamestate.get("hands"))
+        if not hands:
+            return None
+        lower_map = {str(k).strip().lower(): v for k, v in hands.items()}
+        best_name = "High Card"
+        best_count = 0
+        found_any = False
+        for name in POKER_HAND_NAMES:
+            raw = hands.get(name)
+            if raw is None:
+                raw = lower_map.get(name.lower())
+            if raw is None:
+                continue
+            found_any = True
+            count = max(0, _to_int(_as_mapping(raw).get("played"), 0))
+            if count > best_count:
+                best_count = count
+                best_name = name
+        return best_name if found_any else None
+
+    @staticmethod
+    def _used_vouchers(gamestate: Mapping[str, Any]) -> list[str]:
+        raw = gamestate.get("used_vouchers")
+        if isinstance(raw, Mapping):
+            return sorted(_to_str(k) for k in raw if _to_str(k))
+        if isinstance(raw, (list, tuple)):
+            out = []
+            for item in raw:
+                if isinstance(item, Mapping):
+                    item = _lookup(item, "key", "name")
+                if item is not None and _to_str(item):
+                    out.append(_to_str(item))
+            return out
+        return []
+
+    def _snapshot(self, gamestate: Mapping[str, Any], phase: str) -> dict[str, Any]:
+        round_info = self._round_info(gamestate)
+        back = self._deck_key(gamestate)
+        stake = self._stake_level(gamestate)
+        ante = max(
+            1,
+            _to_int(
+                _lookup(
+                    gamestate, "ante_num", "ante", default=_lookup(round_info, "ante", default=1)
+                ),
+                1,
+            ),
+        )
+        round_raw = gamestate.get("round")
+        if isinstance(round_raw, Mapping):
+            round_num = _to_int(
+                _lookup(gamestate, "round_num", default=_lookup(round_raw, "round_num", default=0)),
+                0,
+            )
+        else:
+            round_num = _to_int(
+                _lookup(gamestate, "round_num", default=_lookup(gamestate, "round", default=0)),
+                0,
+            )
+        dollars = _to_int(_lookup(gamestate, "money", "dollars"), 0)
+
+        jokers_area, jokers_raw = self._area(gamestate, "jokers")
+        consumables_area, consumables_raw = self._area(gamestate, "consumables", "consumeables")
+        hand_area, hand_raw = self._area(gamestate, "hand")
+        cards_area, cards_raw = self._area(gamestate, "cards", "deck_area", "draw_pile", "deck")
+        shop_area, shop_raw = self._area(gamestate, "shop", "shop_jokers", "shop_cards")
+        vouchers_area, vouchers_raw = self._area(gamestate, "vouchers", "shop_vouchers")
+        boosters_area, boosters_raw = self._area(gamestate, "packs", "shop_boosters", "boosters")
+        pack_area, pack_raw = self._area(gamestate, "pack", "pack_cards")
+
+        jokers = [self._translate_joker(card, i) for i, card in enumerate(jokers_raw)]
+        consumables = [
+            self._translate_consumable(card, i) for i, card in enumerate(consumables_raw)
+        ]
+        hand = [self._translate_hand_card(card, i) for i, card in enumerate(hand_raw)]
+        shop_items = [self._translate_shop_item(card, i) for i, card in enumerate(shop_raw)]
+        shop_vouchers = [self._translate_shop_item(card, i) for i, card in enumerate(vouchers_raw)]
+        shop_boosters = [self._translate_shop_item(card, i) for i, card in enumerate(boosters_raw)]
+        pack_cards = [self._translate_shop_item(card, i) for i, card in enumerate(pack_raw)]
+
+        if cards_raw:
+            deck_remaining = len(cards_raw)
+        else:
+            deck_remaining = max(
+                0,
+                _to_int(
+                    _lookup(cards_area, "count", default=_lookup(gamestate, "deck_remaining")),
+                    0,
+                ),
+            )
+        deck_total_raw = _lookup(gamestate, "deck_total")
+        if deck_total_raw is not None:
+            deck_total = max(0, _to_int(deck_total_raw, 0))
+        else:
+            deck_limit = _to_int(_lookup(cards_area, "limit"), 0)
+            if deck_limit > 0:
+                deck_total = deck_limit
+            elif phase in ("blind_select", "selecting_hand", "shop", "pack_opening"):
+                deck_total = max(deck_remaining, 52)
+            else:
+                deck_total = deck_remaining
+        deck_summary = self._deck_summary(gamestate, cards_raw)
+
+        active_slot, blind_view = self._blind_slot_and_view(gamestate, phase)
+        blind_on_deck_provided = _lookup(gamestate, "blind_on_deck")
+        if blind_on_deck_provided is not None:
+            blind_on_deck = _to_str(blind_on_deck_provided) or None
+        else:
+            blind_on_deck = active_slot
+        upcoming_raw = _lookup(gamestate, "upcoming_boss_key")
+        if upcoming_raw is not None:
+            upcoming_boss_key = _to_str(upcoming_raw) or None
+        else:
+            blinds = _as_mapping(gamestate.get("blinds"))
+            boss = _as_mapping(blinds.get("boss"))
+            raw_key = _lookup(boss, "key")
+            if raw_key is not None:
+                upcoming_boss_key = _to_str(raw_key) or None
+            else:
+                upcoming_boss_key = _blind_key_from_name(_to_str(boss.get("name", "")))
+                if upcoming_boss_key in ("bl_small", "bl_big"):
+                    upcoming_boss_key = None
+
+        joker_limit = _to_int(
+            _lookup(gamestate, "joker_limit", default=_lookup(jokers_area, "limit", default=5)),
+            5,
+        )
+        consumable_limit = _to_int(
+            _lookup(
+                gamestate,
+                "consumable_limit",
+                default=_lookup(consumables_area, "limit", default=2),
+            ),
+            2,
+        )
+        hand_size = _to_int(
+            _lookup(gamestate, "hand_size", default=_lookup(hand_area, "limit", default=8)),
+            8,
+        )
+
+        poker_hands = self._poker_hands(gamestate)
+        round_played_hands = self._round_played_hands(gamestate)
+        used_vouchers = self._used_vouchers(gamestate)
+        blind_tags = self._blind_tags(gamestate)
+        held_tags_raw = _lookup(gamestate, "held_tags")
+        held_tags = (
+            [_to_str(t) for t in _as_list(held_tags_raw) if t is not None]
+            if held_tags_raw is not None
+            else []
+        )
+
+        # Deterministic public deck/stake modifiers (mirrors balatro-core extract defaults).
+        derived_no_interest = back == "b_green"
+        derived_ante_scaling = 2.0 if back == "b_plasma" else 1.0
+        derived_spectral_rate = 2.0 if back == "b_ghost" else 0.0
+        derived_money_per_hand = 2 if back == "b_green" else 1
+        derived_money_per_discard = 1 if back == "b_green" else 0
+        derived_stake_scaling = 3.0 if stake >= 6 else (2.0 if stake >= 3 else 0.0)
+        derived_interest_cap = (
+            100
+            if "v_money_tree" in used_vouchers
+            else (50 if "v_seed_money" in used_vouchers else 25)
+        )
+        joker_keys = [j["key"] for j in jokers]
+        derived_interest_amount = 1 + joker_keys.count("j_to_the_moon")
+        derived_bankrupt_at = -20 * joker_keys.count("j_credit_card")
+
+        def pick(key: str, derived: Any) -> Any:
+            value = gamestate.get(key)
+            return value if value is not None else derived
+
+        round_idol_suit = _lookup(gamestate, "round_idol_suit")
+        round_idol_rank = _lookup(gamestate, "round_idol_rank")
+        round_mail_rank = _lookup(gamestate, "round_mail_rank")
+        round_ancient_suit = _lookup(gamestate, "round_ancient_suit")
+        round_castle_suit = _lookup(gamestate, "round_castle_suit")
+        round_played = _lookup(gamestate, "round_played_hands")
+        if round_played is not None:
+            round_played_hands = self._round_played_hands(gamestate)
+
+        snapshot: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "phase": phase,
+            "ante": ante,
+            "round": max(0, round_num),
+            "stake": stake,
+            "won": _to_bool(_lookup(gamestate, "won"), False),
+            "dollars": dollars,
+            "interest_cap": _to_int(pick("interest_cap", derived_interest_cap), 25),
+            "reroll_cost": _to_int(
+                _lookup(
+                    round_info, "reroll_cost", default=_lookup(gamestate, "reroll_cost", default=5)
+                ),
+                5,
+            ),
+            "hands_left": max(
+                0,
+                _to_int(
+                    _lookup(
+                        round_info,
+                        "hands_left",
+                        default=_lookup(gamestate, "hands_left", default=0),
+                    ),
+                    0,
+                ),
+            ),
+            "discards_left": max(
+                0,
+                _to_int(
+                    _lookup(
+                        round_info,
+                        "discards_left",
+                        default=_lookup(gamestate, "discards_left", default=0),
+                    ),
+                    0,
+                ),
+            ),
+            "chips": _to_float(
+                _lookup(round_info, "chips", default=_lookup(gamestate, "chips")),
+                0.0,
+            ),
+            "blind_chips": (
+                _to_float(blind_view.get("chips_required"), 0.0) if blind_view else 0.0
+            ),
+            "blind": blind_view,
+            "hand": hand,
+            "jokers": jokers,
+            "joker_limit": max(0, joker_limit),
+            "consumables": consumables,
+            "consumable_limit": max(0, consumable_limit),
+            "shop_items": shop_items,
+            "shop_vouchers": shop_vouchers,
+            "shop_boosters": shop_boosters,
+            "pack_cards": pack_cards,
+            "deck_remaining": deck_remaining,
+            "deck_total": deck_total,
+            "poker_hands": poker_hands,
+            "deck_summary": deck_summary,
+            "upcoming_boss_key": upcoming_boss_key,
+            "blind_tags": blind_tags,
+            "used_vouchers": used_vouchers,
+            "free_rerolls": max(0, _to_int(pick("free_rerolls", 0), 0)),
+            "held_tags": held_tags,
+            "blind_on_deck": blind_on_deck,
+            "pack_choices_left": max(0, _to_int(pick("pack_choices_left", 0), 0)),
+            "last_tarot_planet": (
+                _to_str(_lookup(gamestate, "last_tarot_planet"))
+                if _lookup(gamestate, "last_tarot_planet") is not None
+                else None
+            ),
+            "round_played_hands": round_played_hands,
+            "most_played_hand": self._most_played_hand(gamestate),
+            "round_idol_suit": _to_str(round_idol_suit) if round_idol_suit is not None else None,
+            "round_idol_rank": _to_str(round_idol_rank) if round_idol_rank is not None else None,
+            "round_mail_rank": _to_str(round_mail_rank) if round_mail_rank is not None else None,
+            "round_ancient_suit": (
+                _to_str(round_ancient_suit) if round_ancient_suit is not None else None
+            ),
+            "round_castle_suit": (
+                _to_str(round_castle_suit) if round_castle_suit is not None else None
+            ),
+            "skips": max(
+                0,
+                _to_int(
+                    pick(
+                        "skips",
+                        sum(
+                            1
+                            for key in ("small", "big", "boss")
+                            if _to_str(
+                                _as_mapping(_as_mapping(gamestate.get("blinds")).get(key)).get(
+                                    "status", ""
+                                )
+                            )
+                            .strip()
+                            .upper()
+                            == "SKIPPED"
+                        ),
+                    ),
+                    0,
+                ),
+            ),
+            "hands_played": max(
+                0,
+                _to_int(
+                    pick(
+                        "hands_played",
+                        sum(int(h.get("played", 0)) for h in poker_hands),
+                    ),
+                    0,
+                ),
+            ),
+            "unused_discards": max(0, _to_int(pick("unused_discards", 0), 0)),
+            "hand_size": max(0, hand_size),
+            "bankrupt_at": _to_int(pick("bankrupt_at", derived_bankrupt_at), 0),
+            "shop_free": _to_bool(pick("shop_free", False), False),
+            "back": back,
+            "no_blind_reward_small": _to_bool(
+                pick("no_blind_reward_small", stake >= 2), stake >= 2
+            ),
+            "stake_scaling": _to_float(
+                pick("stake_scaling", derived_stake_scaling), derived_stake_scaling
+            ),
+            "enable_eternals_in_shop": _to_bool(
+                pick("enable_eternals_in_shop", stake >= 4), stake >= 4
+            ),
+            "enable_perishables_in_shop": _to_bool(
+                pick("enable_perishables_in_shop", stake >= 7), stake >= 7
+            ),
+            "enable_rentals_in_shop": _to_bool(
+                pick("enable_rentals_in_shop", stake >= 8), stake >= 8
+            ),
+            "no_interest": _to_bool(pick("no_interest", derived_no_interest), derived_no_interest),
+            "interest_amount": _to_int(
+                pick("interest_amount", derived_interest_amount), derived_interest_amount
+            ),
+            "rental_rate": _to_int(pick("rental_rate", 3), 3),
+            "ante_scaling": _to_float(
+                pick("ante_scaling", derived_ante_scaling), derived_ante_scaling
+            ),
+            "money_per_hand": _to_int(
+                pick("money_per_hand", derived_money_per_hand), derived_money_per_hand
+            ),
+            "money_per_discard": _to_int(
+                pick("money_per_discard", derived_money_per_discard),
+                derived_money_per_discard,
+            ),
+            "spectral_rate": _to_float(
+                pick("spectral_rate", derived_spectral_rate), derived_spectral_rate
+            ),
+        }
+        return snapshot
+
+    # -- ActionMask ---------------------------------------------------------
+
+    @staticmethod
+    def _default_targets(
+        snapshot: Mapping[str, Any], min_cards: int, max_cards: int
+    ) -> list[int] | None:
+        hand = snapshot.get("hand") or []
+        if len(hand) < min_cards:
+            return None
+        forced = [int(c["index"]) for c in hand if c.get("forced_selection")]
+        if len(forced) > max_cards:
+            return None
+        targets = list(forced[:max_cards])
+        for card in hand:
+            if len(targets) >= min_cards:
+                break
+            idx = int(card["index"])
+            if idx not in targets:
+                targets.append(idx)
+        return targets[:max_cards] if len(targets) >= min_cards else None
+
+    @staticmethod
+    def _aura_target(snapshot: Mapping[str, Any]) -> list[int] | None:
+        hand = snapshot.get("hand") or []
+        forced = [int(c["index"]) for c in hand if c.get("forced_selection")]
+        if len(forced) == 1:
+            return forced
+        for card in hand:
+            if not card.get("edition"):
+                return [int(card["index"])]
+        return None
+
+    def _consumable_usable(
+        self,
+        cons: Mapping[str, Any],
+        snapshot: Mapping[str, Any],
+        phase: str,
+        *,
+        for_pack: bool = False,
+    ) -> list[int] | None | bool:
+        """Return False if unusable, True/None if no targets needed, or target list."""
+        key = _to_str(cons.get("key", ""))
+        requirements = PACK_TARGET_REQUIREMENTS if for_pack else CONSUMABLE_TARGET_REQUIREMENTS
+        if key == "c_ankh" or key in CONSUMABLE_REQUIRES_JOKER:
+            return len(snapshot.get("jokers") or []) >= 1
+        if key in requirements:
+            if phase != "selecting_hand" and not for_pack:
+                return False
+            min_cards, max_cards = requirements[key]
+            if key == "c_aura" and for_pack:
+                targets = self._aura_target(snapshot)
+                if targets is None:
+                    return False
+                return targets
+            targets = self._default_targets(snapshot, min_cards, max_cards)
+            if targets is None:
+                return False
+            return targets
+        if for_pack:
+            return True
+        # Non-targeted consumables are only usable through balatrobot in use-allowed states.
+        return phase in ("selecting_hand", "shop")
+
+    def _action_mask(
+        self,
+        gamestate: Mapping[str, Any],
+        snapshot: dict[str, Any],
+        phase: str,
+    ) -> dict[str, Any]:
+        hand = snapshot["hand"]
+        jokers = snapshot["jokers"]
+        consumables = snapshot["consumables"]
+        shop_items = snapshot["shop_items"]
+        spendable = int(snapshot["dollars"]) - int(snapshot["bankrupt_at"])
+
+        forced_hand_indices = [int(card["index"]) for card in hand if card.get("forced_selection")]
+        can_play_hand = phase == "selecting_hand" and len(hand) > 0 and snapshot["hands_left"] > 0
+        can_discard = phase == "selecting_hand" and len(hand) > 0 and snapshot["discards_left"] > 0
+
+        joker_limit = int(snapshot["joker_limit"])
+        consumable_limit = int(snapshot["consumable_limit"])
+
+        buyable_shop_indices: list[int] = []
+        buy_and_use_choices: list[dict[str, Any]] = []
+        if phase == "shop":
+            for item in shop_items:
+                idx = int(item["index"])
+                if int(item["cost"]) > spendable:
+                    continue
+                item_set = item.get("set")
+                if item_set == "Joker" and len(jokers) >= joker_limit:
+                    continue
+                if (
+                    item_set in ("Tarot", "Planet", "Spectral")
+                    and len(consumables) >= consumable_limit
+                ):
+                    continue
+                buyable_shop_indices.append(idx)
+                if item_set in ("Tarot", "Planet", "Spectral"):
+                    usable = self._consumable_usable(item, snapshot, "shop")
+                    if usable is True:
+                        buy_and_use_choices.append({"index": idx, "targets": None})
+
+        redeemable_voucher_indices: list[int] = []
+        openable_booster_indices: list[int] = []
+        if phase == "shop":
+            redeemable_voucher_indices = [
+                int(item["index"])
+                for item in snapshot["shop_vouchers"]
+                if int(item["cost"]) <= spendable
+            ]
+            openable_booster_indices = [
+                int(item["index"])
+                for item in snapshot["shop_boosters"]
+                if int(item["cost"]) <= spendable
+            ]
+
+        sellable_joker_indices = [int(j["index"]) for j in jokers if not j.get("eternal")]
+        sellable_consumable_indices = [int(c["index"]) for c in consumables]
+
+        usable_consumable_indices: list[int] = []
+        usable_consumable_choices: list[dict[str, Any]] = []
+        if phase in ("selecting_hand", "shop"):
+            for cons in consumables:
+                idx = int(cons["index"])
+                usable = self._consumable_usable(cons, snapshot, phase)
+                if usable is False:
+                    continue
+                targets = usable if isinstance(usable, list) else None
+                usable_consumable_indices.append(idx)
+                usable_consumable_choices.append({"index": idx, "targets": targets})
+
+        pickable_pack_indices: list[int] = []
+        pickable_pack_choices: list[dict[str, Any]] = []
+        if phase == "pack_opening":
+            for card in snapshot["pack_cards"]:
+                idx = int(card["index"])
+                # balatrobot's pack endpoint refuses any Joker pick at full slots
+                # (no Negative exception in v1.5.2).
+                if card.get("set") == "Joker" and len(jokers) >= joker_limit:
+                    continue
+                usable = self._consumable_usable(card, snapshot, phase, for_pack=True)
+                if usable is False:
+                    continue
+                targets = usable if isinstance(usable, list) else None
+                pickable_pack_indices.append(idx)
+                pickable_pack_choices.append({"index": idx, "targets": targets})
+
+        can_select_blind = phase == "blind_select"
+        can_skip_blind = phase == "blind_select" and snapshot.get("blind_on_deck") != "Boss"
+        can_cash_out = phase == "round_eval"
+        can_reroll = phase == "shop" and int(snapshot["reroll_cost"]) <= spendable
+        can_next_round = phase == "shop"
+        can_skip_pack = phase == "pack_opening"
+
+        # Match balatro-core `extract_action_mask` legal count conventions where feasible
+        # (includes SortHand/hand swaps/joker swaps; metadata only, not encoded in tensors).
+        legal_count = 0
+        if can_select_blind:
+            legal_count += 1
+        if can_skip_blind:
+            legal_count += 1
+        if phase == "blind_select" and _to_bool(_lookup(gamestate, "can_reroll_boss"), False):
+            legal_count += 1
+        if can_play_hand:
+            legal_count += 1
+        if can_discard:
+            legal_count += 1
+        if phase == "selecting_hand" and len(hand) > 1:
+            legal_count += 2  # SortHand(Desc), SortHand(SuitDesc)
+            legal_count += 2 * (len(hand) - 1)  # SwapHandLeft/Right
+        if can_cash_out:
+            legal_count += 1
+        if can_reroll:
+            legal_count += 1
+        if can_next_round:
+            legal_count += 1
+        if can_skip_pack:
+            legal_count += 1
+        legal_count += len(buyable_shop_indices)
+        legal_count += len(buy_and_use_choices)
+        legal_count += len(redeemable_voucher_indices)
+        legal_count += len(openable_booster_indices)
+        legal_count += len(pickable_pack_indices)
+        legal_count += len(sellable_joker_indices)
+        legal_count += len(sellable_consumable_indices)
+        legal_count += len(usable_consumable_choices)
+        joker_swaps = 2 * max(0, len(jokers) - 1)
+        if phase in (
+            "blind_select",
+            "selecting_hand",
+            "round_eval",
+            "shop",
+            "pack_opening",
+        ):
+            legal_count += joker_swaps
+
+        return {
+            "phase": phase,
+            "can_select_blind": can_select_blind,
+            "can_skip_blind": can_skip_blind,
+            "can_reroll_boss": _to_bool(_lookup(gamestate, "can_reroll_boss"), False),
+            "can_play_hand": can_play_hand,
+            "can_discard": can_discard,
+            "hand_size": len(hand),
+            "forced_hand_indices": forced_hand_indices,
+            "can_cash_out": can_cash_out,
+            "can_reroll": can_reroll,
+            "can_next_round": can_next_round,
+            "buyable_shop_indices": buyable_shop_indices,
+            "redeemable_voucher_indices": redeemable_voucher_indices,
+            "openable_booster_indices": openable_booster_indices,
+            "sellable_joker_indices": sellable_joker_indices,
+            "sellable_consumable_indices": sellable_consumable_indices,
+            "usable_consumable_indices": usable_consumable_indices,
+            "usable_consumable_choices": usable_consumable_choices,
+            "buy_and_use_choices": buy_and_use_choices,
+            "pickable_pack_indices": pickable_pack_indices,
+            "pickable_pack_choices": pickable_pack_choices,
+            "can_skip_pack": can_skip_pack,
+            "legal_action_count": legal_count,
+        }
+
+
+def _blind_key_from_name(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text in BLIND_NAME_TO_KEY:
+        return BLIND_NAME_TO_KEY[text]
+    upper = text.upper()
+    if upper in BLIND_NAME_TO_KEY:
+        return BLIND_NAME_TO_KEY[upper]
+    return _BLIND_NORM_TO_KEY.get(_normalize_key(text))
+
+
+def _tag_key_from_name(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    if text in TAG_NAME_TO_KEY:
+        return TAG_NAME_TO_KEY[text]
+    if text.lower() in TAG_NAME_TO_KEY:
+        return TAG_NAME_TO_KEY[text.lower()]
+    norm = _normalize_key(text)
+    if norm in _TAG_NORM_TO_KEY:
+        return _TAG_NORM_TO_KEY[norm]
+    if norm.startswith("tag") and norm in _TAG_NORM_TO_KEY:
+        return _TAG_NORM_TO_KEY[norm]
+    return None
+
+
+# ---------------------------------------------------------------------------
+# ActionTranslator
+# ---------------------------------------------------------------------------
+
+
+class ActionTranslator:
+    """Translate canonical actions / model outputs into validated RPC commands."""
+
+    _RPC_STATE_GATES: dict[str, frozenset[str]] = {
+        "SelectBlind": frozenset({"blind_select"}),
+        "SkipBlind": frozenset({"blind_select"}),
+        "PlayHand": frozenset({"selecting_hand"}),
+        "Discard": frozenset({"selecting_hand"}),
+        "CashOut": frozenset({"round_eval"}),
+        "BuyCard": frozenset({"shop"}),
+        "BuyAndUse": frozenset({"shop"}),
+        "RedeemVoucher": frozenset({"shop"}),
+        "OpenBooster": frozenset({"shop"}),
+        "Reroll": frozenset({"shop"}),
+        "NextRound": frozenset({"shop"}),
+        "PickPackCard": frozenset({"pack_opening"}),
+        "SkipPack": frozenset({"pack_opening"}),
+        "SellCard": frozenset({"selecting_hand", "shop"}),
+        "UseConsumable": frozenset({"selecting_hand", "shop"}),
+        "SwapJokersRight": frozenset({"selecting_hand", "shop", "pack_opening"}),
+        "SwapJokersLeft": frozenset({"selecting_hand", "shop", "pack_opening"}),
+    }
+
+    # -- normalization ------------------------------------------------------
+
+    def _action_from_macro_id(
+        self,
+        macro_id: int,
+        snapshot: Mapping[str, Any] | None,
+        mask: Mapping[str, Any] | None,
+    ) -> list[Any]:
+        if macro_id == 0:
+            return ["SelectBlind"]
+        if macro_id == 1:
+            return ["SkipBlind"]
+        if macro_id == 2:
+            return ["CashOut"]
+        if macro_id == 3:
+            hand = list((snapshot or {}).get("hand") or [])
+            forced = list((mask or {}).get("forced_hand_indices") or [])
+            if forced:
+                cards = [int(i) for i in forced[:5]]
+            elif hand:
+                cards = [int(hand[0].get("index", 0))]
+            else:
+                cards = []
+            return ["PlayHand", cards]
+        if macro_id == 4:
+            hand = list((snapshot or {}).get("hand") or [])
+            forced = list((mask or {}).get("forced_hand_indices") or [])
+            picks = [int(i) for i in forced]
+            for card in hand:
+                idx = int(card.get("index", 0))
+                if len(picks) >= 5:
+                    break
+                if idx not in picks:
+                    picks.append(idx)
+            return ["Discard", picks[:5]]
+        if 6 <= macro_id <= 9:
+            return ["BuyCard", macro_id - 6]
+        if 10 <= macro_id <= 13:
+            idx = macro_id - 10
+            return ["BuyAndUse", idx, self._choice_targets(mask, "buy_and_use_choices", idx)]
+        if 14 <= macro_id <= 15:
+            return ["RedeemVoucher", macro_id - 14]
+        if 16 <= macro_id <= 17:
+            return ["OpenBooster", macro_id - 16]
+        if macro_id == 18:
+            return ["Reroll"]
+        if macro_id == 19:
+            return ["NextRound"]
+        if 20 <= macro_id <= 24:
+            idx = macro_id - 20
+            return ["PickPackCard", idx, self._choice_targets(mask, "pickable_pack_choices", idx)]
+        if macro_id == 25:
+            return ["SkipPack"]
+        if 26 <= macro_id <= 30:
+            return ["SellCard", "jokers", macro_id - 26]
+        if 31 <= macro_id <= 33:
+            if macro_id == 33:
+                return ["RerollBoss"]
+            idx = macro_id - 31
+            return [
+                "UseConsumable",
+                idx,
+                self._choice_targets(mask, "usable_consumable_choices", idx),
+            ]
+        if 34 <= macro_id <= 35:
+            return ["SellCard", "consumables", macro_id - 34]
+        raise IllegalActionError(f"unknown macro action id: {macro_id}")
+
+    @staticmethod
+    def _choice_targets(mask: Mapping[str, Any] | None, key: str, index: int) -> list[int] | None:
+        if not isinstance(mask, Mapping):
+            return None
+        for choice in mask.get(key) or []:
+            if isinstance(choice, Mapping) and _to_int(choice.get("index"), -1) == int(index):
+                targets = choice.get("targets")
+                if isinstance(targets, (list, tuple)):
+                    return [int(t) for t in targets]
+                return None
+        return None
+
+    @staticmethod
+    def _cards_from_subset_value(value: Any, hand_size: int) -> list[int] | None:
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return [int(v) for v in value]
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            # Subset masks are bitmasks over hand indices.
+            limit = max(hand_size, 16)
+            if value < 0 or value >= (1 << limit):
+                # Still allow arbitrary positive masks; validate against hand size later.
+                pass
+            return [i for i in range(limit) if (value >> i) & 1]
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return []
+            if text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError:
+                    return None
+                if isinstance(parsed, list):
+                    return [int(v) for v in parsed]
+        return None
+
+    def normalize_action(
+        self,
+        action: Any,
+        *,
+        snapshot: Mapping[str, Any] | None = None,
+        mask: Mapping[str, Any] | None = None,
+    ) -> list[Any]:
+        """Normalize a canonical action list or model output dict to canonical list form."""
+        hand_size = 0
+        if isinstance(snapshot, Mapping):
+            hand_size = len(snapshot.get("hand") or [])
+        if isinstance(mask, Mapping):
+            hand_size = max(hand_size, _to_int(mask.get("hand_size"), 0))
+
+        card_override: list[int] | None = None
+        target_override: list[int] | None = None
+        base: list[Any] | None = None
+
+        if isinstance(action, Mapping):
+            raw_cards = None
+            for key in (
+                "cards",
+                "subset_cards",
+                "subset_card_indices",
+                "pointer_cards",
+                "pointer_card_indices",
+                "card_indices",
+                "card_override",
+            ):
+                if action.get(key) is not None:
+                    raw_cards = action.get(key)
+                    break
+            if raw_cards is None:
+                for key in ("subset_mask", "card_mask", "pointer_card_mask"):
+                    if action.get(key) is not None:
+                        card_override = self._cards_from_subset_value(action.get(key), hand_size)
+                        if card_override is None:
+                            raise ActionTranslationError(
+                                f"invalid subset mask field: {action.get(key)!r}"
+                            )
+                        break
+            else:
+                card_override = self._cards_from_subset_value(raw_cards, hand_size)
+                if card_override is None and raw_cards is not None:
+                    raise ActionTranslationError(f"invalid card index field: {raw_cards!r}")
+            raw_targets = None
+            for key in ("targets", "card_targets", "target_indices"):
+                if action.get(key) is not None:
+                    raw_targets = action.get(key)
+                    break
+            if raw_targets is not None:
+                target_override = self._cards_from_subset_value(raw_targets, hand_size)
+                if target_override is None:
+                    raise ActionTranslationError(f"invalid target index field: {raw_targets!r}")
+
+            source = None
+            for key in ("action", "macro_action", "macro", "operation", "op"):
+                if action.get(key) is not None:
+                    source = action.get(key)
+                    break
+            if source is None:
+                for key in ("macro_id", "macro_index", "action_id"):
+                    if action.get(key) is not None:
+                        source = int(action[key])
+                        break
+            if source is None and action.get("macro") is None:
+                raise ActionTranslationError("action dict missing macro/action field")
+            if isinstance(source, Mapping):
+                base = self.normalize_action(source, snapshot=snapshot, mask=mask)
+            elif isinstance(source, (list, tuple)):
+                base = list(source)
+            elif isinstance(source, bool):
+                raise ActionTranslationError("invalid action macro value: bool")
+            elif isinstance(source, int):
+                base = self._action_from_macro_id(source, snapshot, mask)
+            elif isinstance(source, str):
+                text = source.strip()
+                if text in self._RPC_STATE_GATES or text == "RerollBoss":
+                    base = [text]
+                elif text.isdigit():
+                    base = self._action_from_macro_id(int(text), snapshot, mask)
+                else:
+                    raise ActionTranslationError(f"unknown macro action: {text!r}")
+            else:
+                raise ActionTranslationError(f"unsupported action spec: {action!r}")
+        elif isinstance(action, (list, tuple)):
+            base = list(action)
+        elif isinstance(action, bool):
+            raise ActionTranslationError("action cannot be a bool")
+        elif isinstance(action, int):
+            base = self._action_from_macro_id(int(action), snapshot, mask)
+        elif isinstance(action, str):
+            text = action.strip()
+            if text in self._RPC_STATE_GATES or text == "RerollBoss":
+                base = [text]
+            else:
+                raise ActionTranslationError(f"unknown macro action: {text!r}")
+        else:
+            raise ActionTranslationError(f"unsupported action type: {type(action).__name__}")
+        if not base or not isinstance(base[0], str):
+            raise ActionTranslationError(f"action must start with an operation string: {action!r}")
+
+        op = base[0]
+        if op in ("PlayHand", "Discard") and card_override is not None:
+            base = [op, list(card_override)]
+        elif op in ("PlayHand", "Discard") and len(base) == 1:
+            base = [op, []]
+        if op in ("UseConsumable", "PickPackCard") and target_override is not None:
+            if op == "UseConsumable":
+                idx = base[1] if len(base) > 1 else 0
+                base = [op, idx, list(target_override)]
+            else:
+                idx = base[1] if len(base) > 1 else 0
+                base = [op, idx, list(target_override)]
+        if op == "PickPackCard" and len(base) == 2:
+            base.append(self._choice_targets(mask, "pickable_pack_choices", int(base[1])))
+        if op == "UseConsumable" and len(base) == 2:
+            base.append(self._choice_targets(mask, "usable_consumable_choices", int(base[1])))
+        if op == "BuyAndUse" and len(base) == 2:
+            base.append(self._choice_targets(mask, "buy_and_use_choices", int(base[1])))
+        return base
+
+    # -- validation ---------------------------------------------------------
+
+    @staticmethod
+    def _require_index(value: Any, name: str) -> int:
+        if isinstance(value, bool):
+            raise IllegalActionError(f"{name} must be an integer index, got bool")
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        raise IllegalActionError(f"{name} must be an integer index, got {value!r}")
+
+    @staticmethod
+    def _validate_cards(
+        cards_raw: Any,
+        *,
+        snapshot: Mapping[str, Any] | None,
+        mask: Mapping[str, Any] | None,
+        max_cards: int = 5,
+        min_cards: int = 1,
+    ) -> list[int]:
+        if not isinstance(cards_raw, (list, tuple)):
+            raise IllegalActionError(f"card indices must be a list, got {cards_raw!r}")
+        cards: list[int] = []
+        for item in cards_raw:
+            if isinstance(item, bool) or not isinstance(item, (int, float)):
+                raise IllegalActionError(f"invalid card index: {item!r}")
+            if isinstance(item, float) and not item.is_integer():
+                raise IllegalActionError(f"invalid card index: {item!r}")
+            cards.append(int(item))
+        if len(cards) < min_cards:
+            raise IllegalActionError("card selection cannot be empty")
+        if len(cards) > max_cards:
+            raise IllegalActionError(f"card selection has {len(cards)} cards (max {max_cards})")
+        if len(set(cards)) != len(cards):
+            raise IllegalActionError(f"duplicate card indices: {cards!r}")
+        hand_len = None
+        if isinstance(snapshot, Mapping) and snapshot.get("hand") is not None:
+            hand_len = len(snapshot.get("hand") or [])
+        elif isinstance(mask, Mapping):
+            hand_len = _to_int(mask.get("hand_size"), 0)
+        for idx in cards:
+            if idx < 0:
+                raise IllegalActionError(f"negative card index: {idx}")
+            if hand_len is not None and idx >= hand_len:
+                raise IllegalActionError(f"card index {idx} out of range for hand size {hand_len}")
+        forced = []
+        if isinstance(mask, Mapping):
+            forced = [int(i) for i in (mask.get("forced_hand_indices") or [])]
+        if isinstance(snapshot, Mapping):
+            forced_from_snapshot = [
+                int(c["index"])
+                for c in (snapshot.get("hand") or [])
+                if isinstance(c, Mapping) and c.get("forced_selection")
+            ]
+            if forced_from_snapshot:
+                forced = forced_from_snapshot
+        if forced:
+            missing = [idx for idx in forced if idx not in cards]
+            if missing:
+                raise IllegalActionError(
+                    f"forced hand card(s) {missing} must be included in selection {cards}"
+                )
+        return cards
+
+    @staticmethod
+    def _require_mask(mask: Mapping[str, Any] | None, key: str) -> Any:
+        if mask is None:
+            return None
+        return mask.get(key)
+
+    def _validate_macro_against_mask(
+        self,
+        canonical: list[Any],
+        *,
+        snapshot: Mapping[str, Any] | None,
+        mask: Mapping[str, Any] | None,
+        cards: list[int] | None = None,
+    ) -> None:
+        if mask is None:
+            return
+        op = canonical[0]
+        if op == "SelectBlind":
+            if not _to_bool(mask.get("can_select_blind")):
+                raise IllegalActionError("SelectBlind is not legal in the current ActionMask")
+        elif op == "SkipBlind":
+            if not _to_bool(mask.get("can_skip_blind")):
+                raise IllegalActionError("SkipBlind is not legal in the current ActionMask")
+        elif op == "CashOut":
+            if not _to_bool(mask.get("can_cash_out")):
+                raise IllegalActionError("CashOut is not legal in the current ActionMask")
+        elif op == "PlayHand":
+            if not _to_bool(mask.get("can_play_hand")):
+                raise IllegalActionError("PlayHand is not legal in the current ActionMask")
+        elif op == "Discard":
+            if not _to_bool(mask.get("can_discard")):
+                raise IllegalActionError("Discard is not legal in the current ActionMask")
+        elif op == "BuyCard":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "card")
+            if idx not in [int(i) for i in (mask.get("buyable_shop_indices") or [])]:
+                raise IllegalActionError(f"BuyCard index {idx} is not buyable in ActionMask")
+        elif op == "BuyAndUse":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "card")
+            allowed = {
+                int(c.get("index"))
+                for c in (mask.get("buy_and_use_choices") or [])
+                if isinstance(c, Mapping)
+            }
+            if idx not in allowed:
+                raise IllegalActionError(f"BuyAndUse index {idx} is not in ActionMask")
+        elif op == "RedeemVoucher":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "voucher")
+            if idx not in [int(i) for i in (mask.get("redeemable_voucher_indices") or [])]:
+                raise IllegalActionError(f"RedeemVoucher index {idx} is not in ActionMask")
+        elif op == "OpenBooster":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "pack")
+            if idx not in [int(i) for i in (mask.get("openable_booster_indices") or [])]:
+                raise IllegalActionError(f"OpenBooster index {idx} is not in ActionMask")
+        elif op == "Reroll":
+            if not _to_bool(mask.get("can_reroll")):
+                raise IllegalActionError("Reroll is not legal in the current ActionMask")
+        elif op == "NextRound":
+            if not _to_bool(mask.get("can_next_round")):
+                raise IllegalActionError("NextRound is not legal in the current ActionMask")
+        elif op == "PickPackCard":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "pack card")
+            if idx not in [int(i) for i in (mask.get("pickable_pack_indices") or [])]:
+                raise IllegalActionError(f"PickPackCard index {idx} is not in ActionMask")
+        elif op == "SkipPack":
+            if not _to_bool(mask.get("can_skip_pack")):
+                raise IllegalActionError("SkipPack is not legal in the current ActionMask")
+        elif op == "SellCard":
+            area = canonical[1] if len(canonical) > 1 else None
+            idx = self._require_index(canonical[2] if len(canonical) > 2 else None, "sell")
+            if area == "jokers":
+                allowed = mask.get("sellable_joker_indices") or []
+            elif area == "consumables":
+                allowed = mask.get("sellable_consumable_indices") or []
+            else:
+                raise IllegalActionError(f"invalid SellCard area: {area!r}")
+            if idx not in [int(i) for i in allowed]:
+                raise IllegalActionError(f"SellCard index {idx} is not in ActionMask")
+        elif op == "UseConsumable":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "consumable")
+            allowed = {
+                int(c.get("index"))
+                for c in (mask.get("usable_consumable_choices") or [])
+                if isinstance(c, Mapping)
+            }
+            if not allowed:
+                allowed = {int(i) for i in (mask.get("usable_consumable_indices") or [])}
+            if idx not in allowed:
+                raise IllegalActionError(f"UseConsumable index {idx} is not usable in ActionMask")
+        elif op in ("SwapJokersRight", "SwapJokersLeft"):
+            if snapshot is None:
+                raise ActionTranslationError(
+                    f"{op} translation requires a snapshot to build a joker permutation"
+                )
+            if len(snapshot.get("jokers") or []) < 2:
+                raise IllegalActionError(f"{op} requires at least two jokers")
+        elif op == "RerollBoss":
+            raise UnsupportedActionError("RerollBoss has no balatrobot JSON-RPC endpoint")
+        else:
+            raise UnsupportedActionError(f"unsupported canonical action: {op!r}")
+
+    def _validate_phase(self, op: str, snapshot: Mapping[str, Any] | None) -> None:
+        if snapshot is None:
+            return
+        allowed_phases = self._RPC_STATE_GATES.get(op)
+        if allowed_phases is None:
+            return
+        phase = _to_str(snapshot.get("phase", ""))
+        if phase not in allowed_phases:
+            raise IllegalActionError(
+                f"balatrobot {op} is not allowed in phase {phase!r} "
+                f"(allowed: {sorted(allowed_phases)})"
+            )
+
+    # -- translation --------------------------------------------------------
+
+    def translate(
+        self,
+        action: Any,
+        *,
+        snapshot: Mapping[str, Any] | None = None,
+        mask: Mapping[str, Any] | None = None,
+    ) -> list[RPCCommand]:
+        """Translate a canonical action/model output to one or more RPC commands.
+
+        Validation happens before any command is returned, so callers never send an
+        action that failed the ActionMask or endpoint-state guard.
+        """
+        canonical = self.normalize_action(action, snapshot=snapshot, mask=mask)
+        op = canonical[0]
+        if op == "RerollBoss":
+            self._validate_macro_against_mask(canonical, snapshot=snapshot, mask=mask)
+            raise UnsupportedActionError("RerollBoss has no balatrobot JSON-RPC endpoint")
+        self._validate_macro_against_mask(canonical, snapshot=snapshot, mask=mask)
+        self._validate_phase(op, snapshot)
+
+        if op == "SelectBlind":
+            return [RPCCommand("select", {})]
+        if op == "SkipBlind":
+            if snapshot is not None and snapshot.get("blind_on_deck") == "Boss":
+                raise IllegalActionError("cannot SkipBlind a Boss blind")
+            return [RPCCommand("skip", {})]
+        if op == "CashOut":
+            return [RPCCommand("cash_out", {})]
+        if op in ("PlayHand", "Discard"):
+            cards_raw = canonical[1] if len(canonical) > 1 else []
+            cards = self._validate_cards(cards_raw, snapshot=snapshot, mask=mask)
+            method = "play" if op == "PlayHand" else "discard"
+            return [RPCCommand(method, {"cards": cards})]
+        if op == "BuyCard":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "card")
+            if snapshot is not None and idx >= len(snapshot.get("shop_items") or []):
+                raise IllegalActionError(f"BuyCard index {idx} out of range for shop items")
+            return [RPCCommand("buy", {"card": idx})]
+        if op == "BuyAndUse":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "card")
+            if snapshot is None:
+                raise ActionTranslationError(
+                    "BuyAndUse translation requires a snapshot (consumable slot index)"
+                )
+            shop_items = list(snapshot.get("shop_items") or [])
+            if idx < 0 or idx >= len(shop_items):
+                raise IllegalActionError(f"BuyAndUse index {idx} out of range")
+            item = shop_items[idx]
+            key = _to_str(item.get("key", ""))
+            if key in CONSUMABLE_TARGET_REQUIREMENTS or key == "c_aura":
+                raise UnsupportedActionError(
+                    f"balatrobot cannot target hand cards for BuyAndUse({key}) "
+                    "in the shop (use endpoint rejects targeted consumables in SHOP)"
+                )
+            consumables = list(snapshot.get("consumables") or [])
+            consumable_limit = int(snapshot.get("consumable_limit", 2))
+            if len(consumables) >= consumable_limit:
+                raise IllegalActionError("consumables are full; cannot BuyAndUse")
+            targets_raw = canonical[2] if len(canonical) > 2 else None
+            targets: list[int] | None = None
+            if targets_raw is not None:
+                targets = self._validate_cards(
+                    targets_raw, snapshot=snapshot, mask=mask, max_cards=5
+                )
+            commands = [RPCCommand("buy", {"card": idx})]
+            use_params: dict[str, Any] = {"consumable": len(consumables)}
+            if targets:
+                use_params["cards"] = targets
+            commands.append(RPCCommand("use", use_params))
+            return commands
+        if op == "RedeemVoucher":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "voucher")
+            if snapshot is not None and idx >= len(snapshot.get("shop_vouchers") or []):
+                raise IllegalActionError(
+                    f"RedeemVoucher index {idx} out of range for shop vouchers"
+                )
+            return [RPCCommand("buy", {"voucher": idx})]
+        if op == "OpenBooster":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "pack")
+            if snapshot is not None and idx >= len(snapshot.get("shop_boosters") or []):
+                raise IllegalActionError(f"OpenBooster index {idx} out of range for shop boosters")
+            return [RPCCommand("buy", {"pack": idx})]
+        if op == "Reroll":
+            return [RPCCommand("reroll", {})]
+        if op == "NextRound":
+            return [RPCCommand("next_round", {})]
+        if op == "PickPackCard":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "pack card")
+            pack_cards = list((snapshot or {}).get("pack_cards") or [])
+            card: Mapping[str, Any] = {}
+            if snapshot is not None:
+                if idx < 0 or idx >= len(pack_cards):
+                    raise IllegalActionError(
+                        f"PickPackCard index {idx} out of range for pack cards"
+                    )
+                card = pack_cards[idx]
+            key = _to_str(card.get("key", ""))
+            if (
+                snapshot is not None
+                and card.get("set") == "Joker"
+                and len(snapshot.get("jokers") or []) >= int(snapshot.get("joker_limit", 5))
+            ):
+                raise IllegalActionError("joker slots are full; cannot pick a Joker from a pack")
+            targets_raw = canonical[2] if len(canonical) > 2 else None
+            requirements = PACK_TARGET_REQUIREMENTS.get(key)
+            requires_joker = key in CONSUMABLE_REQUIRES_JOKER
+            params: dict[str, Any] = {"card": idx}
+            if requires_joker:
+                if snapshot is not None and len(snapshot.get("jokers") or []) < 1:
+                    raise IllegalActionError(f"pack card {key} requires at least one joker")
+            elif requirements is not None:
+                min_cards, max_cards = requirements
+                targets = (
+                    self._validate_cards(
+                        targets_raw,
+                        snapshot=snapshot,
+                        mask=mask,
+                        max_cards=max_cards,
+                        min_cards=min_cards,
+                    )
+                    if targets_raw is not None
+                    else None
+                )
+                if targets is None:
+                    if snapshot is None:
+                        raise IllegalActionError(
+                            f"pack card {key} requires target cards but none were provided"
+                        )
+                    if key == "c_aura":
+                        aura = StateTranslator._aura_target(snapshot)
+                        targets = aura
+                    else:
+                        targets = StateTranslator._default_targets(snapshot, min_cards, max_cards)
+                    if targets is None or len(targets) < min_cards or len(targets) > max_cards:
+                        raise IllegalActionError(
+                            f"pack card {key} requires {min_cards}..{max_cards} hand targets"
+                        )
+                params["targets"] = targets
+            return [RPCCommand("pack", params)]
+        if op == "SkipPack":
+            return [RPCCommand("pack", {"skip": True})]
+        if op == "SellCard":
+            area = _to_str(canonical[1] if len(canonical) > 1 else "")
+            idx = self._require_index(canonical[2] if len(canonical) > 2 else None, "sell")
+            if snapshot is not None:
+                list_key = "jokers" if area == "jokers" else "consumables"
+                items = list(snapshot.get(list_key) or [])
+                if idx < 0 or idx >= len(items):
+                    raise IllegalActionError(f"SellCard {area} index {idx} out of range")
+                if area == "jokers" and items[idx].get("eternal"):
+                    raise IllegalActionError("cannot sell an eternal joker")
+            param = "joker" if area == "jokers" else "consumable"
+            return [RPCCommand("sell", {param: idx})]
+        if op == "UseConsumable":
+            idx = self._require_index(canonical[1] if len(canonical) > 1 else None, "consumable")
+            consumables = list((snapshot or {}).get("consumables") or [])
+            if snapshot is not None and (idx < 0 or idx >= len(consumables)):
+                raise IllegalActionError(f"UseConsumable index {idx} out of range for consumables")
+            key = _to_str(consumables[idx].get("key", "")) if snapshot is not None else ""
+            if (
+                snapshot is not None
+                and key in CONSUMABLE_REQUIRES_JOKER
+                and len(snapshot.get("jokers") or []) < 1
+            ):
+                raise IllegalActionError(f"consumable {key} requires at least one joker")
+            targets_raw = canonical[2] if len(canonical) > 2 else None
+            params: dict[str, Any] = {"consumable": idx}
+            requirements = CONSUMABLE_TARGET_REQUIREMENTS.get(key)
+            if snapshot is not None and key == "c_aura":
+                raise UnsupportedActionError(
+                    "balatrobot use endpoint cannot target cards for Aura "
+                    "(no max_highlighted in config)"
+                )
+            if requirements is not None:
+                min_cards, max_cards = requirements
+                targets = (
+                    self._validate_cards(
+                        targets_raw,
+                        snapshot=snapshot,
+                        mask=mask,
+                        max_cards=max_cards,
+                        min_cards=min_cards,
+                    )
+                    if targets_raw is not None
+                    else None
+                )
+                if targets is None:
+                    if snapshot is None:
+                        raise IllegalActionError(
+                            f"consumable {key} requires target cards but none were provided"
+                        )
+                    targets = StateTranslator._default_targets(snapshot, min_cards, max_cards)
+                    if targets is None:
+                        raise IllegalActionError(
+                            f"consumable {key} requires {min_cards}..{max_cards} hand targets"
+                        )
+                params["cards"] = targets
+            elif targets_raw:
+                targets = self._validate_cards(
+                    targets_raw, snapshot=snapshot, mask=mask, max_cards=5
+                )
+                params["cards"] = targets
+            return [RPCCommand("use", params)]
+        if op in ("SwapJokersRight", "SwapJokersLeft"):
+            if snapshot is None:
+                raise ActionTranslationError(f"{op} translation requires a snapshot")
+            jokers = list(snapshot.get("jokers") or [])
+            n = len(jokers)
+            if n < 2:
+                raise IllegalActionError(f"{op} requires at least two jokers")
+            raw_idx = canonical[1] if len(canonical) > 1 else 0
+            idx = self._require_index(raw_idx, "joker swap")
+            if op == "SwapJokersRight":
+                if idx < 0 or idx >= n - 1:
+                    raise IllegalActionError(f"SwapJokersRight index {idx} out of range")
+                other = idx + 1
+            else:
+                if idx < 1 or idx >= n:
+                    raise IllegalActionError(f"SwapJokersLeft index {idx} out of range")
+                other = idx - 1
+            order = list(range(n))
+            order[idx], order[other] = order[other], order[idx]
+            return [RPCCommand("rearrange", {"jokers": order})]
+        raise UnsupportedActionError(f"unsupported canonical action: {op!r}")
+
+    def translate_one(
+        self,
+        action: Any,
+        *,
+        snapshot: Mapping[str, Any] | None = None,
+        mask: Mapping[str, Any] | None = None,
+    ) -> RPCCommand:
+        commands = self.translate(action, snapshot=snapshot, mask=mask)
+        if len(commands) != 1:
+            raise ActionTranslationError(
+                f"action requires {len(commands)} RPC calls; use translate()"
+            )
+        return commands[0]
+
+    # -- safe fallback ------------------------------------------------------
+
+    def fallback_action(
+        self,
+        snapshot: Mapping[str, Any],
+        mask: Mapping[str, Any],
+    ) -> list[Any] | None:
+        """Deterministic safe action derived solely from the current mask/state."""
+        phase = _to_str(snapshot.get("phase", ""))
+        if phase == "blind_select":
+            if _to_bool(mask.get("can_select_blind")):
+                return ["SelectBlind"]
+            if _to_bool(mask.get("can_skip_blind")):
+                return ["SkipBlind"]
+            return None
+        if phase == "selecting_hand":
+            hand = list(snapshot.get("hand") or [])
+            forced = [int(i) for i in (mask.get("forced_hand_indices") or [])]
+            if _to_bool(mask.get("can_play_hand")) and hand:
+                cards = forced[:5] if forced else [int(hand[0].get("index", 0))]
+                return ["PlayHand", cards]
+            if _to_bool(mask.get("can_discard")) and hand:
+                picks = list(forced[:5])
+                for card in hand:
+                    idx = int(card.get("index", 0))
+                    if len(picks) >= 5:
+                        break
+                    if idx not in picks:
+                        picks.append(idx)
+                return ["Discard", picks]
+            return None
+        if phase == "round_eval":
+            if _to_bool(mask.get("can_cash_out")):
+                return ["CashOut"]
+            return None
+        if phase == "shop":
+            if _to_bool(mask.get("can_next_round")):
+                return ["NextRound"]
+            if _to_bool(mask.get("can_reroll")):
+                return ["Reroll"]
+            return None
+        if phase == "pack_opening":
+            pickable = [int(i) for i in (mask.get("pickable_pack_indices") or [])]
+            if pickable:
+                idx = pickable[0]
+                targets = self._choice_targets(mask, "pickable_pack_choices", idx)
+                return ["PickPackCard", idx, targets]
+            if _to_bool(mask.get("can_skip_pack")):
+                return ["SkipPack"]
+            return None
+        return None

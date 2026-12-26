@@ -1,0 +1,115 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Launch the Balatro FSD BalatroBot adapter on Windows 11.
+
+.DESCRIPTION
+    Resolves the repository root from this script location, detects whether PyTorch
+    sees a CUDA device when -Device auto is used (falling back to CPU), and runs
+    scripts/run_balatrobot_agent.py with the selected checkpoint/URL/mode.
+
+.EXAMPLE
+    .\scripts\win11\start_balatrobot_agent.ps1 `
+        -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+        -Url http://127.0.0.1:12346 -Mode step
+
+.EXAMPLE
+    .\scripts\win11\start_balatrobot_agent.ps1 `
+        -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+        -Url http://<WIN11_HOST>:12346 -Mode auto -LogJsonl logs\live.jsonl
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Checkpoint,
+
+    [string]$Url = "http://127.0.0.1:12346",
+
+    [ValidateSet("auto", "step")]
+    [string]$Mode = "step",
+
+    [ValidateSet("auto", "cpu", "cuda", "mps")]
+    [string]$Device = "auto",
+
+    [double]$DelayMs = 300,
+
+    [double]$TimeoutS = 2.0,
+
+    [int]$MaxSteps = 0,
+
+    [switch]$NoUseEma,
+
+    [switch]$DryRun,
+
+    [string]$DumpGamestate = "",
+
+    [string]$LogJsonl = "",
+
+    [string]$Python = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+Set-Location $RepoRoot
+
+if (-not $Python) {
+    $VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    if (Test-Path $VenvPython) {
+        $Python = $VenvPython
+    } else {
+        $Python = "python"
+    }
+}
+
+if (-not [System.IO.Path]::IsPathRooted($Checkpoint)) {
+    $Candidate = Join-Path $RepoRoot $Checkpoint
+    if (Test-Path $Candidate) {
+        $Checkpoint = $Candidate
+    }
+}
+
+$ResolvedDevice = $Device
+if ($Device -eq "auto") {
+    $ResolvedDevice = "cpu"
+    try {
+        $Probe = & $Python -c "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')" 2>$null
+        if (($LASTEXITCODE -eq 0) -and $Probe -and ($Probe.Trim() -eq "cuda")) {
+            $ResolvedDevice = "cuda"
+        }
+    } catch {
+        $ResolvedDevice = "cpu"
+    }
+}
+
+$env:PYTHONPATH = Join-Path $RepoRoot "src"
+$env:PYTHONUTF8 = "1"
+
+$AgentArgs = @(
+    "scripts\run_balatrobot_agent.py",
+    "--checkpoint", $Checkpoint,
+    "--url", $Url,
+    "--device", $ResolvedDevice,
+    "--mode", $Mode,
+    "--delay-ms", "$DelayMs",
+    "--timeout-s", "$TimeoutS",
+    "--max-steps", "$MaxSteps"
+)
+if ($NoUseEma) {
+    $AgentArgs += "--no-use-ema"
+} else {
+    $AgentArgs += "--use-ema"
+}
+if ($DryRun) {
+    $AgentArgs += "--dry-run"
+}
+if ($DumpGamestate) {
+    $AgentArgs += @("--dump-gamestate", $DumpGamestate)
+}
+if ($LogJsonl) {
+    $AgentArgs += @("--log-jsonl", $LogJsonl)
+}
+
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode checkpoint=$Checkpoint"
+& $Python -u @AgentArgs
+exit $LASTEXITCODE

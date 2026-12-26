@@ -208,15 +208,49 @@ class TokenTransformerPolicy:
 
     SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 
-    def __init__(self, checkpoint_path: str | Path, device: str | None = None) -> None:
+    def __init__(
+        self,
+        checkpoint_path: str | Path,
+        device: str | None = None,
+        *,
+        use_ema: bool = True,
+        use_nonlinear_physics_skip: bool | None = None,
+        use_dual_privileged_critic: bool | None = None,
+        disable_bf16_autocast: bool = True,
+    ) -> None:
         if device is None:
             device = "cpu"
         self.device = torch.device(device)
-        model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
-            Path(checkpoint_path), device=self.device, dropout=0.0
-        )
+        ckpt_path = Path(checkpoint_path)
+        load_kwargs: dict[str, Any] = {
+            "device": self.device,
+            "dropout": 0.0,
+            "use_nonlinear_physics_skip": use_nonlinear_physics_skip,
+            "use_dual_privileged_critic": use_dual_privileged_critic,
+        }
+        used_ema = False
+        model = cfg = None
+        if use_ema:
+            try:
+                model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+                    ckpt_path, use_ema=True, **load_kwargs
+                )
+                used_ema = True
+            except ValueError as exc:
+                if "does not contain ema_state_dict" not in str(exc):
+                    raise
+        if not used_ema:
+            model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+                ckpt_path, use_ema=False, **load_kwargs
+            )
+        assert model is not None and cfg is not None
+        if disable_bf16_autocast and hasattr(model, "use_bf16_autocast"):
+            # Inference keeps fp32 parity across CPU / CUDA / MPS (matching eval paths).
+            model.use_bf16_autocast = False
         self.model = model
         self.config = dict(cfg)
+        self.used_ema = used_ema
+        self.use_ema_requested = bool(use_ema)
         self.obs_version = checkpoint_obs_version(cfg)
         self.global_token_dim = int(getattr(model, "global_token_dim", 186))
         self.policy_head_mode = str(getattr(model, "policy_head_mode", "phase_multi"))
@@ -224,6 +258,25 @@ class TokenTransformerPolicy:
         self.physics_skip_dim = int(
             getattr(model, "physics_skip_dim", 0) if self.use_physics_skip else 0
         )
+        self.use_nonlinear_physics_skip = bool(
+            getattr(model, "use_nonlinear_physics_skip", False)
+        )
+        self.use_dual_privileged_critic = bool(
+            getattr(model, "use_dual_privileged_critic", False)
+        )
+        # Guard against config/model flag drift for v34/v35a/v36a checkpoints.
+        for flag in (
+            "use_physics_skip",
+            "use_nonlinear_physics_skip",
+            "use_dual_privileged_critic",
+            "use_split_phase_heads",
+            "enable_subset_scorer",
+        ):
+            if flag in cfg and bool(getattr(model, flag, False)) != bool(cfg[flag]):
+                raise RuntimeError(
+                    f"checkpoint config flag {flag}={cfg[flag]!r} does not match model "
+                    f"({getattr(model, flag, None)!r})"
+                )
         self.model.eval()
 
     @property
@@ -293,6 +346,8 @@ class TokenTransformerPolicy:
                     [ent_mask_np], dtype=torch.bool, device=self.device
                 )
                 fwd_kwargs["entity_mask"] = ent_mask_t
+                # Public-state-only contract: privileged stays None at inference time.
+                fwd_kwargs["privileged"] = None
                 out = self.model(g_t, groups_t, cat_t, pad_t, **fwd_kwargs)
                 type_logits = out["policy_logits"].float()
                 masked_type = type_logits.masked_fill(~at_mask_t, -1e9)
@@ -307,6 +362,7 @@ class TokenTransformerPolicy:
                 ante_pred = float(out["ante_pred"][0].item())
             else:
                 m_t = torch.tensor([amask], dtype=torch.bool, device=self.device)
+                fwd_kwargs["privileged"] = None
                 out = self.model(g_t, groups_t, cat_t, pad_t, **fwd_kwargs)
                 logits = out["policy_logits"].masked_fill(~m_t, -1e9)
                 probs = torch.softmax(logits, dim=-1)[0]
