@@ -427,6 +427,9 @@ class MissedOneshotTracker:
     def __init__(self) -> None:
         # Per-seed list of (miss_kind, hl1) where miss_kind is None if cleared.
         self._by_seed: dict[str, list[tuple[str | None, bool]]] = defaultdict(list)
+        # Combat panic-sell telemetry: SellJoker during SELECTING_HAND when boss != Verdant Leaf.
+        self._combat_sell_joker_count: int = 0
+        self._combat_sell_joker_seeds: set[str] = set()
 
     def record_batch(
         self,
@@ -438,6 +441,7 @@ class MissedOneshotTracker:
         chosen_play_slot_by_row: dict[int, int],
         hands_left_np: Any,
         *,
+        is_verdant_leaf: Any = None,
         play_action_id: int = _PTR_PLAY,
         discard_action_id: int = _PTR_DISCARD,
         sell_joker_action_id: int = _PTR_SELL_JOKER,
@@ -446,6 +450,12 @@ class MissedOneshotTracker:
         for row in range(k):
             if int(phases_np[row]) != 1:
                 continue
+            act = int(actions_np[row])
+            if act == sell_joker_action_id and not (
+                is_verdant_leaf is not None and bool(is_verdant_leaf[row])
+            ):
+                self._combat_sell_joker_count += 1
+                self._combat_sell_joker_seeds.add(str(seeds[row]))
             pc = int(play_counts_np[row])
             if pc <= 0:
                 continue
@@ -453,7 +463,6 @@ class MissedOneshotTracker:
             if not bool(clears.any()):
                 continue
             hl1 = int(hands_left_np[row]) <= 1
-            act = int(actions_np[row])
             miss_kind: str | None
             if act == play_action_id:
                 si = chosen_play_slot_by_row.get(row, -1)
@@ -501,6 +510,8 @@ class MissedOneshotTracker:
             "missed_oneshot_hl1_fatal": int(hl1_fatal),
             "macro_miss_share": round(macro_total / total, 4) if total > 0 else 0.0,
             "hl1_fatal_rate": round(hl1_fatal / total, 4) if total > 0 else 0.0,
+            "combat_sell_joker_count": int(self._combat_sell_joker_count),
+            "combat_sell_joker_runs": int(len(self._combat_sell_joker_seeds)),
         }
 
 

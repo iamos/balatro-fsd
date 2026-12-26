@@ -45,6 +45,7 @@ from balatro_fsd.training.token_encoder import (
     encode_entity_tokens,
     normalize_obs_version,
 )
+from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
 from balatro_fsd.training.token_model import (
     POINTER_CARD_MAX_STEPS,
     POINTER_ENTITY_SEQ_LEN,
@@ -606,6 +607,19 @@ def _run_student_pointer_native(
         else None
     )
     c_cards = POINTER_NUM_CARD_ENTITIES
+    boss_group_offset = (
+        sum(
+            GROUP_MAX_SLOTS[name] * int(model_group_dims[name])
+            for name in TOKEN_GROUPS[: TOKEN_GROUPS.index("boss")]
+        )
+        if "boss" in TOKEN_GROUPS
+        else -1
+    )
+    verdant_leaf_feat_idx = (
+        BOSS_BLIND_KEYS.index("bl_final_leaf")
+        if "bl_final_leaf" in BOSS_BLIND_KEYS
+        else -1
+    )
     action_type_mask_buf = np.empty((max_slots,), dtype=np.uint32)
     entity_mask_buf = np.empty(
         (max_slots, POINTER_NUM_ACTION_TYPES), dtype=np.uint64
@@ -876,6 +890,11 @@ def _run_student_pointer_native(
                     pointer_card_max_selected, int(counts.max())
                 )
             active_seeds_k = arena.active_seeds()
+            is_verdant_leaf_k = None
+            if boss_group_offset >= 0 and verdant_leaf_feat_idx >= 0:
+                is_verdant_leaf_k = (
+                    group_f[:k, boss_group_offset + verdant_leaf_feat_idx] >= 0.5
+                ) & (group_f[:k, boss_group_offset + 57] < 0.5)
             oneshot_tracker.record_batch(
                 active_seeds_k,
                 phases_k,
@@ -884,6 +903,7 @@ def _run_student_pointer_native(
                 actions_np,
                 chosen_play_slot_by_row,
                 hands_left_k,
+                is_verdant_leaf=is_verdant_leaf_k,
             )
             val_cal_tracker.record_batch(
                 active_seeds_k,
@@ -994,6 +1014,9 @@ def _run_student_pointer_native(
         "nan_count": int(nan_count),
         "inf_count": int(inf_count),
         "missed_oneshot_audit": missed_oneshot_audit,
+        "combat_sell_joker_count": int(
+            missed_oneshot_audit.get("combat_sell_joker_count", 0)
+        ),
         "val_ece": val_ece,
         "skip_l2_ratios": skip_l2_ratios or None,
         "repr_health": repr_health,

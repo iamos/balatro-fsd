@@ -64,6 +64,7 @@ from balatro_fsd.training.token_model import (
     SUBSET_MAX,
     BalatroEntityTokenTransformer,
     PHYSICS_SKIP_PARAM_PREFIXES,
+    compute_l2_readout_skip_l2_ratios,
     compute_mlp_l2_ratios,
     compute_readout_skip_l2_ratios,
     compute_skip_l2_ratios,
@@ -201,11 +202,14 @@ def build_ppo_optimizer(
     device: torch.device,
     skip_lr_mult: float = 1.0,
     skip_weight_decay: float | None = None,
+    p_win_lr_mult: float = 1.0,
     base_weight_decay: float = 0.0,
 ) -> torch.optim.AdamW:
-    """Create AdamW with an optional separated physics-skip LR/weight-decay group."""
+    """Create AdamW with optional physics-skip and p_win_calib_head LR/WD groups."""
     use_split = (
-        abs(float(skip_lr_mult) - 1.0) > 1e-12 or skip_weight_decay is not None
+        abs(float(skip_lr_mult) - 1.0) > 1e-12
+        or skip_weight_decay is not None
+        or abs(float(p_win_lr_mult) - 1.0) > 1e-12
     )
     fused = device.type in ("mps", "cuda")
     if not use_split:
@@ -217,10 +221,14 @@ def build_ppo_optimizer(
         )
     base_params: list[torch.nn.Parameter] = []
     skip_params: list[torch.nn.Parameter] = []
+    pwin_params: list[torch.nn.Parameter] = []
+    split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
-        if name.startswith(PHYSICS_SKIP_PARAM_PREFIXES):
+        if split_pwin and name.startswith("p_win_calib_head."):
+            pwin_params.append(param)
+        elif name.startswith(PHYSICS_SKIP_PARAM_PREFIXES):
             skip_params.append(param)
         else:
             base_params.append(param)
@@ -244,6 +252,15 @@ def build_ppo_optimizer(
                 "lr": float(lr) * float(skip_lr_mult),
                 "weight_decay": eff_skip_wd,
                 "lr_mult": float(skip_lr_mult),
+            }
+        )
+    if pwin_params:
+        groups.append(
+            {
+                "params": pwin_params,
+                "lr": float(lr) * float(p_win_lr_mult),
+                "weight_decay": 0.0,
+                "lr_mult": float(p_win_lr_mult),
             }
         )
     return torch.optim.AdamW(groups, fused=fused)
@@ -320,11 +337,25 @@ def update_ema_state_dict(
     ema_state_dict: dict[str, torch.Tensor],
     model: torch.nn.Module,
     decay: float,
+    *,
+    warmup_keys: set[str] | frozenset[str] | None = None,
+    warmup_step: int | None = None,
 ) -> None:
-    """In-place exponential moving average update of shadow eval weights."""
+    """In-place exponential moving average update of shadow eval weights.
+
+    When ``warmup_keys`` and ``warmup_step`` are supplied, newly initialized
+    parameters use the standard warmup ramp ``min(decay, (1 + step) / (10 + step))``
+    to eliminate cold-start lag while preserving ``decay`` for pretrained weights.
+    """
     d = float(decay)
     if d <= 0.0:
         return
+    use_warmup = bool(warmup_keys) and warmup_step is not None
+    d_warm = (
+        min(d, (1.0 + float(warmup_step)) / (10.0 + float(warmup_step)))
+        if use_warmup and warmup_step is not None
+        else d
+    )
     with torch.no_grad():
         for key, param in model.state_dict().items():
             ema_t = ema_state_dict.get(key)
@@ -335,7 +366,8 @@ def update_ema_state_dict(
             if src.device != ema_t.device:
                 src = src.to(device=ema_t.device)
             if ema_t.is_floating_point():
-                ema_t.mul_(d).add_(src, alpha=1.0 - d)
+                eff_d = d_warm if (use_warmup and warmup_keys and key in warmup_keys) else d
+                ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
             else:
                 ema_t.copy_(src)
 
@@ -558,9 +590,12 @@ def ppo_update(
     subset_ent_coef_override: float | None = None,
     ema_state_dict: dict[str, torch.Tensor] | None = None,
     ema_decay: float = 0.0,
+    ema_warmup_keys: set[str] | frozenset[str] | None = None,
+    ema_warmup_step: int = 0,
     has_teacher: bool = True,
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
+    pre_p_win_probs: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -732,14 +767,18 @@ def ppo_update(
             aux_surv_active = False
 
     p_win_coef = float(getattr(args, "p_win_coef", 0.0) or 0.0)
+    p_win_head_present = getattr(model, "p_win_calib_head", None) is not None
     p_win_active = bool(
+        (not critic_only) and p_win_coef > 0.0 and p_win_head_present
+    )
+    use_mc_pwin_adv = bool(
         (not critic_only)
-        and p_win_coef > 0.0
-        and getattr(model, "p_win_calib_head", None) is not None
+        and bool(getattr(args, "use_mc_pwin_advantage", False))
+        and p_win_head_present
     )
     p_win_targets_t: torch.Tensor | None = None
     p_win_valid_t: torch.Tensor | None = None
-    if p_win_active:
+    if p_win_active or use_mc_pwin_adv:
         n_envs_pw = int(getattr(args, "n_envs", 0) or 0)
         if n_envs_pw > 0 and n % n_envs_pw == 0:
             steps_pw = n // n_envs_pw
@@ -755,6 +794,63 @@ def ppo_update(
             ).to(device=device, dtype=torch.float32)
         else:
             p_win_active = False
+            use_mc_pwin_adv = False
+
+    mc_adv_valid_t: torch.Tensor | None = None
+    if use_mc_pwin_adv and p_win_targets_t is not None and p_win_valid_t is not None:
+        if (
+            pre_p_win_probs is not None
+            and int(pre_p_win_probs.numel()) == int(n)
+        ):
+            p_win_probs_t = pre_p_win_probs.detach().to(
+                device=device, dtype=torch.float32
+            ).reshape(n)
+        else:
+            pw_parts: list[torch.Tensor] = []
+            was_train_pw = bool(model.training)
+            model.eval()
+            bs_pw = max(1, int(getattr(args, "eval_batch_size", 4096) or 4096))
+            try:
+                with torch.inference_mode():
+                    for s_pw in range(0, n, bs_pw):
+                        e_pw = min(n, s_pw + bs_pw)
+                        if staged is not None:
+                            b_pw = slice_staged_batch_contiguous(staged, s_pw, e_pw)
+                        else:
+                            idx_pw = np.arange(s_pw, e_pw, dtype=np.int64)
+                            b_pw = buffer.batch_tensors(
+                                idx_pw,
+                                device=device,
+                                include_subsets=False,
+                                include_pointer=False,
+                                include_privileged=False,
+                                include_action_mask=False,
+                            )
+                        fw_kw_pw: dict[str, Any] = {
+                            "compute_pointer_entity": False,
+                            "compute_aux_heads": False,
+                        }
+                        if bool(getattr(model, "use_physics_skip", False)):
+                            fw_kw_pw["physics_summary"] = b_pw["physics_summary"]
+                        out_pw = model(
+                            b_pw["global"],
+                            b_pw["groups"],
+                            b_pw["cat_ids"],
+                            b_pw["pad_mask"],
+                            privileged=None,
+                            **fw_kw_pw,
+                        )
+                        pw_parts.append(out_pw["p_win_prob"].detach().float().reshape(-1))
+            finally:
+                if was_train_pw:
+                    model.train()
+            p_win_probs_t = torch.cat(pw_parts, dim=0)
+        mc_adv_valid_t = p_win_valid_t.float()
+        # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on tails.
+        adv_t = (
+            p_win_targets_t.float() - p_win_probs_t.detach().float().clamp(0.0, 1.0)
+        ) * mc_adv_valid_t
+    cur_ema_warmup_step = int(ema_warmup_step)
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -773,7 +869,15 @@ def ppo_update(
             # Advantage normalization is defined over the full logical minibatch so
             # splitting it into gradient-accumulation microbatches keeps the same math.
             adv_mb = adv_t[mb_idx]
-            if mb_count > 1:
+            valid_mb: torch.Tensor | None = None
+            if mc_adv_valid_t is not None:
+                valid_mb = mc_adv_valid_t[mb_idx]
+                valid_cnt = valid_mb.sum()
+                rms = (
+                    (adv_mb * adv_mb * valid_mb).sum() / valid_cnt.clamp(min=1.0)
+                ).sqrt().clamp(min=1e-4)
+                adv_mb = (adv_mb / rms) * valid_mb
+            elif mb_count > 1:
                 adv_mb = (adv_mb - adv_mb.mean()) / (adv_mb.std() + 1e-8)
 
             optimizer.zero_grad(set_to_none=True)
@@ -980,12 +1084,17 @@ def ppo_update(
                 ratio = torch.exp(logp_act - old_lp)
 
                 adv = adv_mb[micro_start:micro_end]
-                policy_loss = -torch.min(
+                surr = torch.min(
                     adv * ratio,
                     adv * torch.clamp(
                         ratio, 1.0 - args.clip_range, 1.0 + args.clip_range
                     ),
-                ).mean()
+                )
+                if valid_mb is not None:
+                    v_micro = valid_mb[micro_start:micro_end]
+                    policy_loss = -(surr * v_micro).sum() / v_micro.sum().clamp(min=1.0)
+                else:
+                    policy_loss = -surr.mean()
 
                 values = out["value"].float().reshape(-1)
                 val_calib_coef = float(getattr(args, "val_calib_coef", 0.0) or 0.0)
@@ -1307,7 +1416,14 @@ def ppo_update(
                     last_mod_grad_sq = g_sq
             optimizer.step()
             if ema_state_dict is not None and float(ema_decay) > 0.0:
-                update_ema_state_dict(ema_state_dict, model, float(ema_decay))
+                update_ema_state_dict(
+                    ema_state_dict,
+                    model,
+                    float(ema_decay),
+                    warmup_keys=ema_warmup_keys,
+                    warmup_step=cur_ema_warmup_step,
+                )
+                cur_ema_warmup_step += 1
 
             kl_temp_all = (
                 kl_temp_parts[0] if len(kl_temp_parts) == 1 else torch.cat(kl_temp_parts)
@@ -1464,6 +1580,7 @@ def ppo_update(
         "freeze_macro_trunk": freeze_macro_trunk,
         "macro_entropy_in_loss": not bool(freeze_macro_trunk),
         "kl_scope": "macro_only",
+        "ema_warmup_step": int(cur_ema_warmup_step),
     }
     if pointer_mode:
         result["type_entropy"] = _mean(macro_entropies)
@@ -1522,6 +1639,8 @@ def eval_pre_and_staleness(
     use_dual_priv_eval = bool(
         getattr(model, "use_dual_privileged_critic", False) and use_priv
     )
+    collect_pwin_eval = getattr(model, "p_win_calib_head", None) is not None
+    pwin_parts: list[torch.Tensor] = []
     stacked_pub_parts: list[torch.Tensor] = []
     buckets = ValueBucketMetrics()
     logp_parts: list[torch.Tensor] = []
@@ -1763,6 +1882,10 @@ def eval_pre_and_staleness(
                     stacked_pub_parts.append(
                         out["value_pub"].reshape(-1).detach().float()
                     )
+                if collect_pwin_eval and "p_win_prob" in out:
+                    pwin_parts.append(
+                        out["p_win_prob"].reshape(-1).detach().float()
+                    )
     finally:
         if was_training:
             model.train()
@@ -1819,6 +1942,8 @@ def eval_pre_and_staleness(
         result["pre_ev_shop_priv"] = _ev_masked(shop_mask, pred_priv_np)
         result["pre_ev_blind_pub"] = _ev_masked(blind_mask, pred_pub_np)
         result["pre_ev_shop_pub"] = _ev_masked(shop_mask, pred_pub_np)
+    if collect_pwin_eval and pwin_parts:
+        result["pre_p_win_probs"] = torch.cat(pwin_parts, dim=0)
     staleness = {
         "staleness_kl": float(staleness_stacked[0].item()),
         "staleness_max_abs_logp_diff": float(staleness_stacked[1].item()),
@@ -2683,7 +2808,9 @@ def fresh_token_config(
     use_context_conditioned_physics_skip: bool = False,
     use_aux_survival_head: bool = False,
     use_p_win_head: bool = False,
+    p_win_trunk_grad_scale: float = 1.0,
     use_mean_pool_readout_skip: bool = False,
+    use_l2_readout_skip: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
@@ -2746,7 +2873,9 @@ def fresh_token_config(
         ),
         "use_aux_survival_head": bool(use_aux_survival_head),
         "use_p_win_head": bool(use_p_win_head),
+        "p_win_trunk_grad_scale": float(p_win_trunk_grad_scale),
         "use_mean_pool_readout_skip": bool(use_mean_pool_readout_skip),
+        "use_l2_readout_skip": bool(use_l2_readout_skip),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
     }
 
@@ -2774,7 +2903,9 @@ def init_fresh_token_model(
     use_context_conditioned_physics_skip: bool = False,
     use_aux_survival_head: bool = False,
     use_p_win_head: bool = False,
+    p_win_trunk_grad_scale: float = 1.0,
     use_mean_pool_readout_skip: bool = False,
+    use_l2_readout_skip: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
@@ -2801,7 +2932,9 @@ def init_fresh_token_model(
         use_context_conditioned_physics_skip=use_context_conditioned_physics_skip,
         use_aux_survival_head=use_aux_survival_head,
         use_p_win_head=use_p_win_head,
+        p_win_trunk_grad_scale=p_win_trunk_grad_scale,
         use_mean_pool_readout_skip=use_mean_pool_readout_skip,
+        use_l2_readout_skip=use_l2_readout_skip,
         use_dual_privileged_critic=use_dual_privileged_critic,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
@@ -2943,7 +3076,14 @@ def run_ppo(
     )
     want_aux_surv = bool(getattr(args, "use_aux_survival_head", False))
     want_p_win_head = bool(getattr(args, "use_p_win_head", False))
+    want_p_win_grad_scale = float(
+        getattr(args, "p_win_trunk_grad_scale", 1.0)
+        if getattr(args, "p_win_trunk_grad_scale", None) is not None
+        else 1.0
+    )
     want_mean_pool_skip = bool(getattr(args, "use_mean_pool_readout_skip", False))
+    want_l2_skip = bool(getattr(args, "use_l2_readout_skip", False))
+    p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
@@ -2976,7 +3116,9 @@ def run_ppo(
             use_context_conditioned_physics_skip=want_ctx_cond_skip,
             use_aux_survival_head=want_aux_surv,
             use_p_win_head=want_p_win_head,
+            p_win_trunk_grad_scale=want_p_win_grad_scale,
             use_mean_pool_readout_skip=want_mean_pool_skip,
+            use_l2_readout_skip=want_l2_skip,
             use_dual_privileged_critic=want_dual_priv,
         )
         print(
@@ -3019,7 +3161,13 @@ def run_ppo(
             ),
             use_aux_survival_head=True if want_aux_surv else None,
             use_p_win_head=True if want_p_win_head else None,
+            p_win_trunk_grad_scale=(
+                want_p_win_grad_scale
+                if getattr(args, "p_win_trunk_grad_scale", None) is not None
+                else None
+            ),
             use_mean_pool_readout_skip=True if want_mean_pool_skip else None,
+            use_l2_readout_skip=True if want_l2_skip else None,
             use_dual_privileged_critic=True if want_dual_priv else None,
             use_ema=bool(getattr(args, "init_from_ema", False)),
         )
@@ -3044,8 +3192,14 @@ def run_ppo(
         getattr(model, "use_aux_survival_head", False)
     )
     cfg["use_p_win_head"] = bool(getattr(model, "use_p_win_head", False))
+    cfg["p_win_trunk_grad_scale"] = float(
+        getattr(model, "p_win_trunk_grad_scale", 1.0)
+    )
     cfg["use_mean_pool_readout_skip"] = bool(
         getattr(model, "use_mean_pool_readout_skip", False)
+    )
+    cfg["use_l2_readout_skip"] = bool(
+        getattr(model, "use_l2_readout_skip", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
@@ -3163,15 +3317,16 @@ def run_ppo(
         device=device,
         skip_lr_mult=skip_lr_mult,
         skip_weight_decay=skip_weight_decay_arg,
+        p_win_lr_mult=p_win_lr_mult,
         base_weight_decay=0.0,
     )
     if len(optimizer.param_groups) > 1:
+        grp_desc = " ".join(
+            f"g{gi}(lr={g['lr']:.3e},mult={float(g.get('lr_mult', 1.0)):g},wd={float(g['weight_decay']):g},n={len(g['params'])})"
+            for gi, g in enumerate(optimizer.param_groups)
+        )
         print(
-            f"[optimizer] split param_groups=2 base_lr={float(args.lr):.3e} "
-            f"skip_lr_mult={skip_lr_mult:g} "
-            f"skip_lr={float(args.lr) * skip_lr_mult:.3e} "
-            f"skip_wd={float(optimizer.param_groups[1]['weight_decay']):g} "
-            f"skip_tensors={len(optimizer.param_groups[1]['params'])}",
+            f"[optimizer] split param_groups={len(optimizer.param_groups)} {grp_desc}",
             flush=True,
         )
     resume_cycle_base = 0
@@ -3447,32 +3602,48 @@ def run_ppo(
     if not (0.0 <= ema_decay < 1.0):
         raise ValueError(f"--ema-decay must be in [0.0, 1.0), got {ema_decay}")
     ema_state_dict: dict[str, torch.Tensor] | None = None
+    ema_warmup_keys: set[str] = set()
+    ema_warmup_step = int(online_state.get("ema_warmup_step", 0) or 0)
     if ema_decay > 0.0:
         loaded_ema: dict[str, torch.Tensor] | None = None
-        if (
-            input_checkpoint is not None
-            and input_checkpoint.exists()
-            and not bool(getattr(args, "reset_online_state", False))
-            and not bool(getattr(args, "init_from_ema", False))
-        ):
+        if input_checkpoint is not None and input_checkpoint.exists():
             raw_ckpt_ema = torch.load(
                 input_checkpoint, map_location="cpu", weights_only=True
             )
-            cand_ema = raw_ckpt_ema.get("ema_state_dict")
             model_sd = model.state_dict()
+            ref_sd = (
+                raw_ckpt_ema.get("ema_state_dict")
+                if bool(getattr(args, "init_from_ema", False))
+                and isinstance(raw_ckpt_ema.get("ema_state_dict"), dict)
+                else raw_ckpt_ema.get("state_dict")
+            )
+            if isinstance(ref_sd, dict):
+                ema_warmup_keys = {k for k in model_sd.keys() if k not in ref_sd}
+                if ema_warmup_keys:
+                    ema_warmup_step = 0
+                    print(
+                        f"[ema-warmup] detected {len(ema_warmup_keys)} newly initialized "
+                        f"tensors (fast warmup ramp active): {sorted(ema_warmup_keys)[:6]}",
+                        flush=True,
+                    )
             if (
-                isinstance(cand_ema, dict)
-                and set(cand_ema.keys()) == set(model_sd.keys())
-                and all(
-                    isinstance(cand_ema[k], torch.Tensor)
-                    and tuple(cand_ema[k].shape) == tuple(model_sd[k].shape)
-                    for k in model_sd
-                )
+                not bool(getattr(args, "reset_online_state", False))
+                and not bool(getattr(args, "init_from_ema", False))
             ):
-                loaded_ema = {
-                    k: cand_ema[k].detach().to(device=device, dtype=model_sd[k].dtype).clone()
-                    for k in model_sd
-                }
+                cand_ema = raw_ckpt_ema.get("ema_state_dict")
+                if (
+                    isinstance(cand_ema, dict)
+                    and set(cand_ema.keys()) == set(model_sd.keys())
+                    and all(
+                        isinstance(cand_ema[k], torch.Tensor)
+                        and tuple(cand_ema[k].shape) == tuple(model_sd[k].shape)
+                        for k in model_sd
+                    )
+                ):
+                    loaded_ema = {
+                        k: cand_ema[k].detach().to(device=device, dtype=model_sd[k].dtype).clone()
+                        for k in model_sd
+                    }
             del raw_ckpt_ema
         if loaded_ema is not None:
             ema_state_dict = loaded_ema
@@ -3481,6 +3652,9 @@ def run_ppo(
                 k: v.detach().to(device=device).clone()
                 for k, v in model.state_dict().items()
             }
+        prev_warm_keys = online_state.get("ema_warmup_keys")
+        if not ema_warmup_keys and isinstance(prev_warm_keys, list) and ema_warmup_step < 5000:
+            ema_warmup_keys = {str(k) for k in prev_warm_keys if str(k) in ema_state_dict}
     gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
     gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
     ppo_last_metrics = online_state.get("ppo_last_metrics")
@@ -3817,8 +3991,14 @@ def run_ppo(
                 "use_p_win_head": bool(
                     getattr(model, "use_p_win_head", False)
                 ),
+                "p_win_trunk_grad_scale": float(
+                    getattr(model, "p_win_trunk_grad_scale", 1.0)
+                ),
                 "use_mean_pool_readout_skip": bool(
                     getattr(model, "use_mean_pool_readout_skip", False)
+                ),
+                "use_l2_readout_skip": bool(
+                    getattr(model, "use_l2_readout_skip", False)
                 ),
                 "use_dual_privileged_critic": bool(
                     getattr(model, "use_dual_privileged_critic", False)
@@ -4263,6 +4443,7 @@ def run_ppo(
                     batch_size=args.eval_batch_size,
                     staged=staged_cycle,
                 )
+            pre_p_win_probs_cycle = metrics_pre.pop("pre_p_win_probs", None)
             ppo_stats = ppo_update(
                 model=model,
                 optimizer=optimizer,
@@ -4284,10 +4465,14 @@ def run_ppo(
                 ),
                 ema_state_dict=ema_state_dict,
                 ema_decay=ema_decay,
+                ema_warmup_keys=ema_warmup_keys,
+                ema_warmup_step=ema_warmup_step,
                 has_teacher=has_teacher_cycle,
                 returns_t=returns_t_cycle,
                 old_log_probs_t=old_lp_t_cycle,
+                pre_p_win_probs=pre_p_win_probs_cycle,
             )
+            ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
             if kl_kickstart_steps > 0:
                 kl_kickstart_steps_done += int(buffer.size)
             if shop_ent_target > 0.0:
@@ -4663,6 +4848,7 @@ def run_ppo(
             skip_l2_now = compute_skip_l2_ratios(model)
             mlp_l2_now = compute_mlp_l2_ratios(model)
             ro_skip_l2_now = compute_readout_skip_l2_ratios(model)
+            l2_skip_l2_now = compute_l2_readout_skip_l2_ratios(model)
             def _opt_round(v: Any) -> float | None:
                 if v is None:
                     return None
@@ -4702,6 +4888,12 @@ def run_ppo(
                 + "]"
                 if ro_skip_l2_now
                 else ""
+            ) + (
+                " l2_skip_l2=["
+                + " ".join(f"{k}={v:.4f}" for k, v in l2_skip_l2_now.items())
+                + "]"
+                if l2_skip_l2_now
+                else ""
             )
             print(
                 "  mod_upd: "
@@ -4735,6 +4927,7 @@ def run_ppo(
                 "skip_l2_ratios": skip_l2_now or None,
                 "mlp_l2_ratios": mlp_l2_now or None,
                 "ro_skip_l2_ratios": ro_skip_l2_now or None,
+                "l2_skip_l2_ratios": l2_skip_l2_now or None,
                 "val_calib_loss": ppo_stats.get("val_calib_loss", 0.0),
                 "aux_survival_loss": ppo_stats.get("aux_survival_loss", 0.0),
                 "p_win_loss": ppo_stats.get("p_win_loss", 0.0),
@@ -4783,6 +4976,9 @@ def run_ppo(
                 )
             if ema_decay > 0.0:
                 online_state["ema_decay"] = float(ema_decay)
+                online_state["ema_warmup_step"] = int(ema_warmup_step)
+                if ema_warmup_keys and ema_warmup_step < 5000:
+                    online_state["ema_warmup_keys"] = sorted(ema_warmup_keys)
             _save_cycle_checkpoint(
                 args,
                 model,

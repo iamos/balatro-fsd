@@ -434,7 +434,9 @@ def load_token_checkpoint(
     use_context_conditioned_physics_skip: bool | None = None,
     use_aux_survival_head: bool | None = None,
     use_p_win_head: bool | None = None,
+    p_win_trunk_grad_scale: float | None = None,
     use_mean_pool_readout_skip: bool | None = None,
+    use_l2_readout_skip: bool | None = None,
     use_dual_privileged_critic: bool | None = None,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
@@ -527,9 +529,15 @@ def load_token_checkpoint(
     if use_p_win_head is not None:
         kwargs["use_p_win_head"] = bool(use_p_win_head)
         cfg["use_p_win_head"] = bool(use_p_win_head)
+    if p_win_trunk_grad_scale is not None:
+        kwargs["p_win_trunk_grad_scale"] = float(p_win_trunk_grad_scale)
+        cfg["p_win_trunk_grad_scale"] = float(p_win_trunk_grad_scale)
     if use_mean_pool_readout_skip is not None:
         kwargs["use_mean_pool_readout_skip"] = bool(use_mean_pool_readout_skip)
         cfg["use_mean_pool_readout_skip"] = bool(use_mean_pool_readout_skip)
+    if use_l2_readout_skip is not None:
+        kwargs["use_l2_readout_skip"] = bool(use_l2_readout_skip)
+        cfg["use_l2_readout_skip"] = bool(use_l2_readout_skip)
     if use_dual_privileged_critic is not None:
         kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
         cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
@@ -619,6 +627,12 @@ def load_token_checkpoint(
                 ("mean_pool_ln.", "mean_pool_pol_skip.", "mean_pool_val_skip.")
             )
         ]
+        l2_ro_skip_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_l2_readout_skip", False)
+            and k.startswith(("l2_pool_ln.", "l2_pool_pol_skip.", "l2_pool_val_skip."))
+        ]
         subset_missing = [
             k
             for k in missing
@@ -635,6 +649,7 @@ def load_token_checkpoint(
             and k not in aux_surv_missing
             and k not in pwin_missing
             and k not in ro_skip_missing
+            and k not in l2_ro_skip_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -684,6 +699,12 @@ def load_token_checkpoint(
                     model.mean_pool_pol_skip.weight.zero_()
                 if getattr(model, "mean_pool_val_skip", None) is not None:
                     model.mean_pool_val_skip.weight.zero_()
+        if l2_ro_skip_missing:
+            with torch.no_grad():
+                if getattr(model, "l2_pool_pol_skip", None) is not None:
+                    model.l2_pool_pol_skip.weight.zero_()
+                if getattr(model, "l2_pool_val_skip", None) is not None:
+                    model.l2_pool_val_skip.weight.zero_()
         if critic_missing:
             with torch.no_grad():
                 model.critic_mlp.base.weight.copy_(model.value_head.weight)

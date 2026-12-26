@@ -587,10 +587,14 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             kwargs["use_aux_survival_head"] = bool(flags["use_aux_survival_head"])
         if "use_p_win_head" in flags:
             kwargs["use_p_win_head"] = bool(flags["use_p_win_head"])
+        if "p_win_trunk_grad_scale" in flags:
+            kwargs["p_win_trunk_grad_scale"] = float(flags["p_win_trunk_grad_scale"])
         if "use_mean_pool_readout_skip" in flags:
             kwargs["use_mean_pool_readout_skip"] = bool(
                 flags["use_mean_pool_readout_skip"]
             )
+        if "use_l2_readout_skip" in flags:
+            kwargs["use_l2_readout_skip"] = bool(flags["use_l2_readout_skip"])
         if "use_dual_privileged_critic" in flags:
             kwargs["use_dual_privileged_critic"] = bool(
                 flags["use_dual_privileged_critic"]

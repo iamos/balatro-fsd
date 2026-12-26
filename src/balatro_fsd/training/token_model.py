@@ -435,7 +435,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_context_conditioned_physics_skip: bool = False,
         use_aux_survival_head: bool = False,
         use_p_win_head: bool = False,
+        p_win_trunk_grad_scale: float = 1.0,
         use_mean_pool_readout_skip: bool = False,
+        use_l2_readout_skip: bool = False,
         use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
@@ -679,7 +681,9 @@ class BalatroEntityTokenTransformer(nn.Module):
             )
         self.use_aux_survival_head = bool(use_aux_survival_head)
         self.use_p_win_head = bool(use_p_win_head)
+        self.p_win_trunk_grad_scale = float(p_win_trunk_grad_scale)
         self.use_mean_pool_readout_skip = bool(use_mean_pool_readout_skip)
+        self.use_l2_readout_skip = bool(use_l2_readout_skip)
         self.base_head_in_dim = (
             d_model * 2
             if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
@@ -1029,6 +1033,21 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.mean_pool_pol_skip = None
             self.mean_pool_val_skip = None
 
+        if self.use_l2_readout_skip:
+            self.l2_pool_ln: nn.LayerNorm | None = nn.LayerNorm(d_model)
+            self.l2_pool_pol_skip: nn.Linear | None = nn.Linear(
+                d_model, self.base_head_in_dim, bias=False
+            )
+            self.l2_pool_val_skip: nn.Linear | None = nn.Linear(
+                d_model, self.base_head_in_dim, bias=False
+            )
+            nn.init.zeros_(self.l2_pool_pol_skip.weight)
+            nn.init.zeros_(self.l2_pool_val_skip.weight)
+        else:
+            self.l2_pool_ln = None
+            self.l2_pool_pol_skip = None
+            self.l2_pool_val_skip = None
+
         if self.use_p_win_head:
             self.p_win_calib_head: nn.Sequential | None = nn.Sequential(
                 nn.LayerNorm(self.head_in_dim),
@@ -1292,8 +1311,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         torch.Tensor | None,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor | None,
     ]:
-        cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask = (
+        cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask, l2_encoded = (
             self._encode_sequence_raw(global_feats, group_feats, cat_ids, pad_mask)
         )
         query_readout: torch.Tensor | None = None
@@ -1308,7 +1328,16 @@ class BalatroEntityTokenTransformer(nn.Module):
                 head_in = cls_out
         else:
             head_in = cls_out
-        return cls_out, head_in, query_readout, hand_out, hand_pad_mask, encoded, full_pad_mask
+        return (
+            cls_out,
+            head_in,
+            query_readout,
+            hand_out,
+            hand_pad_mask,
+            encoded,
+            full_pad_mask,
+            l2_encoded,
+        )
 
     def _encode_sequence_impl(
         self,
@@ -1323,10 +1352,17 @@ class BalatroEntityTokenTransformer(nn.Module):
         torch.Tensor,
         torch.Tensor,
     ]:
-        cls_out, _head_in, _qro, hand_out, hand_pad_mask, encoded, full_pad_mask = (
-            self._encode_sequence_with_readout(
-                global_feats, group_feats, cat_ids, pad_mask
-            )
+        (
+            cls_out,
+            _head_in,
+            _qro,
+            hand_out,
+            hand_pad_mask,
+            encoded,
+            full_pad_mask,
+            _l2_enc,
+        ) = self._encode_sequence_with_readout(
+            global_feats, group_feats, cat_ids, pad_mask
         )
         return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask
 
@@ -1342,6 +1378,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         torch.Tensor | None,
         torch.Tensor,
         torch.Tensor,
+        torch.Tensor | None,
     ]:
         if len(group_feats) != len(self.token_groups):
             raise ValueError(
@@ -1389,16 +1426,40 @@ class BalatroEntityTokenTransformer(nn.Module):
             seq.device.type == "mps"
             or (seq.device.type == "cuda" and torch.cuda.is_bf16_supported())
         )
+        l2_encoded: torch.Tensor | None = None
+        tap_l2_idx = min(2, len(self.encoder.layers) - 1)
         if use_bf16:
             with torch.autocast(device_type=seq.device.type, dtype=torch.bfloat16):
+                if self.use_l2_readout_skip:
+                    h = seq
+                    for li, layer in enumerate(self.encoder.layers):
+                        h = layer(
+                            h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
+                        )
+                        if li == tap_l2_idx:
+                            l2_encoded = h
+                    encoded = self.encoder.norm(h) if self.encoder.norm is not None else h
+                else:
+                    encoded = self.encoder(
+                        seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
+                    )
+            encoded = encoded.float()
+            if l2_encoded is not None:
+                l2_encoded = l2_encoded.float()
+        else:
+            if self.use_l2_readout_skip:
+                h = seq
+                for li, layer in enumerate(self.encoder.layers):
+                    h = layer(
+                        h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
+                    )
+                    if li == tap_l2_idx:
+                        l2_encoded = h
+                encoded = self.encoder.norm(h) if self.encoder.norm is not None else h
+            else:
                 encoded = self.encoder(
                     seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
                 )
-            encoded = encoded.float()
-        else:
-            encoded = self.encoder(
-                seq, mask=attn_mask, src_key_padding_mask=full_pad_mask
-            )
         cls_out = encoded[:, 0, :]
         if self.context_fuse is not None:
             assert self._ctx_idx is not None
@@ -1425,7 +1486,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             hand_pad_mask = full_pad_mask[
                 :, self._hand_start : self._hand_start + self._hand_slots
             ]
-        return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask
+        return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask, l2_encoded
 
     def _policy_logits(
         self,
@@ -2111,11 +2172,22 @@ class BalatroEntityTokenTransformer(nn.Module):
         compute_aux_heads: bool = True,
         physics_summary: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        cls_out, head_in, query_readout, hand_out, hand_pad_mask, encoded, full_pad_mask = (
-            self._encode_sequence_with_readout(
-                global_feats, group_feats, cat_ids, pad_mask
-            )
+        (
+            cls_out,
+            head_in,
+            query_readout,
+            hand_out,
+            hand_pad_mask,
+            encoded,
+            full_pad_mask,
+            l2_encoded,
+        ) = self._encode_sequence_with_readout(
+            global_feats, group_feats, cat_ids, pad_mask
         )
+        pol_base = head_in
+        val_base = head_in
+        valid_tok: torch.Tensor | None = None
+        valid_denom: torch.Tensor | None = None
         if self.use_mean_pool_readout_skip:
             assert (
                 self.mean_pool_ln is not None
@@ -2124,15 +2196,25 @@ class BalatroEntityTokenTransformer(nn.Module):
             )
             ent_tok = encoded[:, 1:, :]
             valid_tok = (~full_pad_mask[:, 1:]).to(dtype=ent_tok.dtype).unsqueeze(-1)
-            mean_pool_tok = (ent_tok * valid_tok).sum(dim=1) / valid_tok.sum(
-                dim=1
-            ).clamp(min=1.0)
+            valid_denom = valid_tok.sum(dim=1).clamp(min=1.0)
+            mean_pool_tok = (ent_tok * valid_tok).sum(dim=1) / valid_denom
             mp_ln = self.mean_pool_ln(mean_pool_tok)
-            pol_base = head_in + self.mean_pool_pol_skip(mp_ln)
-            val_base = head_in + self.mean_pool_val_skip(mp_ln)
-        else:
-            pol_base = head_in
-            val_base = head_in
+            pol_base = pol_base + self.mean_pool_pol_skip(mp_ln)
+            val_base = val_base + self.mean_pool_val_skip(mp_ln)
+        if self.use_l2_readout_skip and l2_encoded is not None:
+            assert (
+                self.l2_pool_ln is not None
+                and self.l2_pool_pol_skip is not None
+                and self.l2_pool_val_skip is not None
+            )
+            l2_ent = l2_encoded[:, 1:, :]
+            if valid_tok is None or valid_denom is None or valid_tok.dtype != l2_ent.dtype:
+                valid_tok = (~full_pad_mask[:, 1:]).to(dtype=l2_ent.dtype).unsqueeze(-1)
+                valid_denom = valid_tok.sum(dim=1).clamp(min=1.0)
+            l2_pool_tok = (l2_ent * valid_tok).sum(dim=1) / valid_denom
+            l2_ln = self.l2_pool_ln(l2_pool_tok)
+            pol_base = pol_base + self.l2_pool_pol_skip(l2_ln)
+            val_base = val_base + self.l2_pool_val_skip(l2_ln)
         if self.use_physics_skip:
             if physics_summary is None:
                 raise ValueError("use_physics_skip=True requires physics_summary")
@@ -2416,7 +2498,14 @@ class BalatroEntityTokenTransformer(nn.Module):
             "val_head_in": val_head_in,
         }
         if self.p_win_calib_head is not None:
-            pw_logit = self.p_win_calib_head(val_head_in).squeeze(-1)
+            g_scale = float(self.p_win_trunk_grad_scale)
+            if g_scale <= 0.0:
+                pw_in = val_head_in.detach()
+            elif g_scale < 1.0:
+                pw_in = val_head_in.detach() + (val_head_in - val_head_in.detach()) * g_scale
+            else:
+                pw_in = val_head_in
+            pw_logit = self.p_win_calib_head(pw_in).squeeze(-1)
             out["p_win_calib_logit"] = pw_logit
             out["p_win_prob"] = torch.sigmoid(pw_logit.float())
         if value_pub_out is not None:
@@ -2572,9 +2661,11 @@ def model_kwargs_from_config(
             cfg.get("use_aux_survival_head", False)
         ),
         "use_p_win_head": bool(cfg.get("use_p_win_head", False)),
+        "p_win_trunk_grad_scale": float(cfg.get("p_win_trunk_grad_scale", 1.0)),
         "use_mean_pool_readout_skip": bool(
             cfg.get("use_mean_pool_readout_skip", False)
         ),
+        "use_l2_readout_skip": bool(cfg.get("use_l2_readout_skip", False)),
         "use_dual_privileged_critic": bool(
             cfg.get("use_dual_privileged_critic", False)
         ),
@@ -2623,8 +2714,28 @@ PHYSICS_SKIP_PARAM_PREFIXES: tuple[str, ...] = (
     "mean_pool_ln.",
     "mean_pool_pol_skip.",
     "mean_pool_val_skip.",
+    "l2_pool_ln.",
+    "l2_pool_pol_skip.",
+    "l2_pool_val_skip.",
     "p_win_calib_head.",
 )
+
+
+def compute_l2_readout_skip_l2_ratios(model: object) -> dict[str, float]:
+    """Return L2 norm of zero-init pre-collapse L2 readout-skip projections."""
+    if not bool(getattr(model, "use_l2_readout_skip", False)):
+        return {}
+    out: dict[str, float] = {}
+    with torch.no_grad():
+        for label, attr in (
+            ("pol", "l2_pool_pol_skip"),
+            ("val", "l2_pool_val_skip"),
+        ):
+            mod = getattr(model, attr, None)
+            if mod is None:
+                continue
+            out[label] = round(float(mod.weight.detach().float().norm().item()), 6)
+    return out
 
 
 def compute_readout_skip_l2_ratios(model: object) -> dict[str, float]:

@@ -286,7 +286,9 @@ class TokenTransformerPolicy:
         use_context_conditioned_physics_skip: bool | None = None,
         use_aux_survival_head: bool | None = None,
         use_p_win_head: bool | None = None,
+        p_win_trunk_grad_scale: float | None = None,
         use_mean_pool_readout_skip: bool | None = None,
+        use_l2_readout_skip: bool | None = None,
         use_dual_privileged_critic: bool | None = None,
         disable_bf16_autocast: bool = True,
     ) -> None:
@@ -301,7 +303,9 @@ class TokenTransformerPolicy:
             "use_context_conditioned_physics_skip": use_context_conditioned_physics_skip,
             "use_aux_survival_head": use_aux_survival_head,
             "use_p_win_head": use_p_win_head,
+            "p_win_trunk_grad_scale": p_win_trunk_grad_scale,
             "use_mean_pool_readout_skip": use_mean_pool_readout_skip,
+            "use_l2_readout_skip": use_l2_readout_skip,
             "use_dual_privileged_critic": use_dual_privileged_critic,
         }
         used_ema = False
@@ -349,10 +353,13 @@ class TokenTransformerPolicy:
         self.use_mean_pool_readout_skip = bool(
             getattr(model, "use_mean_pool_readout_skip", False)
         )
+        self.use_l2_readout_skip = bool(
+            getattr(model, "use_l2_readout_skip", False)
+        )
         self.use_dual_privileged_critic = bool(
             getattr(model, "use_dual_privileged_critic", False)
         )
-        # Guard against config/model flag drift for v34/v35a/v36a/v36b/v37a checkpoints.
+        # Guard against config/model flag drift for v34/v35a/v36a/v36b/v37a/v37b checkpoints.
         for flag in (
             "use_physics_skip",
             "use_nonlinear_physics_skip",
@@ -360,6 +367,7 @@ class TokenTransformerPolicy:
             "use_aux_survival_head",
             "use_p_win_head",
             "use_mean_pool_readout_skip",
+            "use_l2_readout_skip",
             "use_dual_privileged_critic",
             "use_split_phase_heads",
             "enable_subset_scorer",

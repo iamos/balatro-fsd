@@ -1350,6 +1350,28 @@ def compute_undiscounted_win_targets_2d(
     return targets, valid
 
 
+def compute_mc_pwin_advantages_2d(
+    dones_2d: np.ndarray,
+    rewards_2d: np.ndarray,
+    p_win_probs_2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute phantom-free undiscounted full-MC advantage `[n_envs, steps]` in fp32.
+
+    ``A_t = (outcome_t - clip(p_win_prob(s_t), 0, 1)) * valid_t``.
+    Completed losing episodes strictly satisfy ``A_t <= 0.0`` (independent of
+    ``V(s')``), and truncated rollout tails (``valid_t == 0.0``) satisfy ``A_t == 0.0``.
+    """
+    outcome_2d, valid_2d = compute_undiscounted_win_targets_2d(dones_2d, rewards_2d)
+    p_win = np.clip(np.asarray(p_win_probs_2d, dtype=np.float32), 0.0, 1.0)
+    if p_win.shape != outcome_2d.shape:
+        raise ValueError(
+            f"p_win_probs_2d shape {p_win.shape} != dones_2d shape {outcome_2d.shape}"
+        )
+    valid_f = valid_2d.astype(np.float32, copy=False)
+    adv_2d = (outcome_2d.astype(np.float32, copy=False) - p_win) * valid_f
+    return adv_2d.astype(np.float32, copy=False), valid_f
+
+
 @dataclass
 class TeacherKlSchedule:
     """Stability-gated cosine decay for the online teacher KL penalty.

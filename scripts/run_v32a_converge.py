@@ -613,6 +613,8 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "missed_oneshot_macro_other": None,
         "missed_oneshot_subset": None,
         "missed_oneshot_hl1_fatal": None,
+        "combat_sell_joker_count": None,
+        "combat_sell_joker_runs": None,
         "macro_miss_share": None,
         "hl1_fatal_rate": None,
         "final_cls_e90": None,
@@ -650,6 +652,8 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
             "missed_oneshot_macro_other",
             "missed_oneshot_subset",
             "missed_oneshot_hl1_fatal",
+            "combat_sell_joker_count",
+            "combat_sell_joker_runs",
             "macro_miss_share",
             "hl1_fatal_rate",
         ):
@@ -672,6 +676,8 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
             out["val_ece"] = rh.get("val_ece")
         if rh.get("val_ece_pwin") is not None:
             out["val_ece_pwin"] = rh.get("val_ece_pwin")
+    if out["combat_sell_joker_count"] is None and student.get("combat_sell_joker_count") is not None:
+        out["combat_sell_joker_count"] = student.get("combat_sell_joker_count")
     if out["val_ece"] is None and student.get("val_ece") is not None:
         out["val_ece"] = student.get("val_ece")
     if isinstance(student.get("skip_l2_ratios"), dict):
@@ -786,10 +792,10 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         "",
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
-            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F clsE90 polE90 valE90 clsR  bsCos "
+            "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F cSell clsE90 polE90 valE90 clsR  bsCos "
             "| dorm%  evB   evS   valECE valECW | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
         ),
-        "-" * 252,
+        "-" * 258,
     ]
     segs = progress.get("segments") or {}
     for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
@@ -827,6 +833,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('pack_ent'), '7.3f')} "
             f"| {_fmt_num(m1s_pct, '5.1f')} "
             f"{_fmt_num(h.get('missed_oneshot_hl1_fatal'), '5.0f')} "
+            f"{_fmt_num(h.get('combat_sell_joker_count'), '5.0f')} "
             f"{_fmt_num(h.get('final_cls_e90'), '6.0f')} "
             f"{_fmt_num(h.get('policy_head_in_e90'), '6.0f')} "
             f"{_fmt_num(h.get('value_head_in_e90'), '6.0f')} "

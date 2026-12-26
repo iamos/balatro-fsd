@@ -243,6 +243,40 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--use-l2-readout-skip",
+        action="store_true",
+        help=(
+            "Enable v37b zero-init LayerNorm + Linear masked mean_pool readout skip "
+            "from pre-collapse Layer 2 into policy, value, and p_win head inputs."
+        ),
+    )
+    parser.add_argument(
+        "--use-mc-pwin-advantage",
+        action="store_true",
+        help=(
+            "Enable v37b phantom-free undiscounted MC advantage A_t = outcome_t - sg(p_win) "
+            "for completed episodes (0 on truncated rollout tails)."
+        ),
+    )
+    parser.add_argument(
+        "--p-win-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "Optimizer LR multiplier for p_win_calib_head (with weight_decay=0.0; "
+            "default 1.0 = shared, v37b uses 20.0)."
+        ),
+    )
+    parser.add_argument(
+        "--p-win-trunk-grad-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Gradient scale applied to trunk features entering p_win_calib_head "
+            "(default 1.0 = full, 0.0 = detached, v37b uses 0.15)."
+        ),
+    )
+    parser.add_argument(
         "--subset-ent-floor",
         type=float,
         default=0.0,
