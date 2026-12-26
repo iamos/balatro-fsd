@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use super::lock_unpoisoned;
+use super::{lock_unpoisoned, sanitize_game_sort_ids};
 
 use balatro_core::PhaseKind;
 use jackdaw_core::area::AreaId;
@@ -73,6 +73,13 @@ impl FdrConfig {
         }
         if self.ring_cap == 0 {
             return Err("fdr_ring_cap must be >= 1".to_string());
+        }
+        if self.ring_cap > crate::MAX_FDR_RING_CAP {
+            return Err(format!(
+                "fdr_ring_cap must be <= {}, got {}",
+                crate::MAX_FDR_RING_CAP,
+                self.ring_cap
+            ));
         }
         if self.max_replays == 0 {
             return Err("fdr_max_replays must be >= 1".to_string());
@@ -230,7 +237,7 @@ impl FdrRuntime {
         seed_prefix: &str,
         shared_ring: Option<Arc<Mutex<FdrSnapshotRing>>>,
     ) -> Option<Self> {
-        if !config.enabled() {
+        if !config.enabled() || config.ring_cap > crate::MAX_FDR_RING_CAP {
             return None;
         }
         let ring = shared_ring.unwrap_or_else(|| {
@@ -317,28 +324,6 @@ pub(super) fn should_capture_fdr_snapshot(
         && prev_phase != PhaseKind::SelectingHand
         && hands_played <= 0.0;
     shop_entry || blind_first_turn
-}
-
-/// Ensure `game.gs.sim.next_sort_id` stays strictly above every card `sort_id` across ALL
-/// areas (playing + non-playing) and `pending_deck_bottom`, preventing upstream unchecked
-/// bitmap indexing panics such as `jackdaw-core/src/round.rs:275:17`.
-pub(super) fn sanitize_game_sort_ids(game: &mut Game) {
-    let mut max_sort_id = 0u32;
-    for area in AreaId::ALL {
-        for c in game.gs.areas.get(area).iter() {
-            if c.sort_id > max_sort_id {
-                max_sort_id = c.sort_id;
-            }
-        }
-    }
-    for c in &game.gs.sim.pending_deck_bottom {
-        if c.sort_id > max_sort_id {
-            max_sort_id = c.sort_id;
-        }
-    }
-    if game.gs.sim.next_sort_id <= max_sort_id {
-        game.gs.sim.next_sort_id = max_sort_id.saturating_add(1);
-    }
 }
 
 /// Public-State-Only fairness reseed for a restored snapshot: replace every prior RNG stream

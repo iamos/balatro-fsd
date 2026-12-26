@@ -2364,3 +2364,286 @@ fn test_vec_pool_poisoned_mutex_and_early_drop_no_deadlock() {
     assert_eq!(s["upstream_panic_resets"], 0);
     drop(pool);
 }
+
+#[test]
+fn test_clear_state_for_panic_recovery_resets_derived_state() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "CLEAR_STATE_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(17)).expect("reset");
+
+    env.steps = 42;
+    env.blinds_beaten = 3;
+    env.swaps_this_hand = 2;
+    env.rerolls_this_shop = 1;
+    env.sells_this_shop = 1;
+    env.last_sold_joker_score = Some(1.5);
+    env.last_phase = Some(PhaseKind::Shop);
+    env.prev_blinds = 9;
+    env.prev_ante = 4;
+    env.prev_planet_levels = 10;
+    env.prev_chip_ratio = 0.5;
+    env.prev_won = true;
+    env.prev_subset_ptrs = (1, 2);
+    env.prev_play_count = 3;
+    env.prev_disc_count = 4;
+    env.boss_impact_cache_key = Some(7);
+    env.episode_fdr_restart = true;
+    env.episode_fdr_source_ante = 6;
+    env.run_shop_exit_dollars_sum = 12.5;
+    env.run_shop_exit_count = 2;
+    env.run_shop_exit_at_cap_count = 1;
+    env.run_shop_action_count = 7;
+    env.run_buy_and_use_count = 3;
+    env.run_rerolls = 5;
+    env.run_ante4_jokers = Some(4);
+    env.run_reroll_boss_available_decisions = 6;
+    env.run_reroll_boss_used_decisions = 5;
+    env.run_oneshot_opportunities = 8;
+    env.run_missed_oneshot_clears = 2;
+    env.snapshot.dollars = 99;
+    env.snapshot_prev.dollars = 98;
+    env.mask.can_play_hand = true;
+    env.mask.forced_hand_indices = vec![0];
+    env.obs[0] = 1.25;
+    env.action_mask[0] = true;
+    env.privileged[0] = 1.0;
+    env.physics_summary.values[0] = 1.0;
+    env.token.global[0] = 2.0;
+    env.physics_cache.key = Some(balatro_solver::PhysicsProbeKey::default());
+
+    env.clear_state_for_panic_recovery();
+
+    assert!(env.game.is_none());
+    assert!(env.physics_cache.key.is_none());
+    assert!(env.play_subsets.items.is_empty());
+    assert!(env.play_candidates.play.iter().all(|c| !c.valid));
+    assert!(env.combat.is_none());
+    assert_eq!(env.current_run_seed, "");
+    assert_eq!(env.current_stake, env.stake);
+    assert_eq!(env.steps, 0);
+    assert_eq!(env.blinds_beaten, 0);
+    assert_eq!(env.swaps_this_hand, 0);
+    assert_eq!(env.rerolls_this_shop, 0);
+    assert_eq!(env.sells_this_shop, 0);
+    assert!(env.last_sold_joker_score.is_none());
+    assert!(env.last_phase.is_none());
+    assert_eq!(env.prev_blinds, 0);
+    assert_eq!(env.prev_ante, 1);
+    assert_eq!(env.prev_planet_levels, 0);
+    assert_eq!(env.prev_chip_ratio, 0.0);
+    assert!(!env.prev_won);
+    assert_eq!(env.prev_subset_ptrs, (0, 0));
+    assert_eq!(env.prev_play_count, SUBSET_MAX);
+    assert_eq!(env.prev_disc_count, SUBSET_MAX);
+    assert!(env.boss_impact_cache_key.is_none());
+    assert!(!env.episode_fdr_restart);
+    assert_eq!(env.episode_fdr_source_ante, 0);
+    assert_eq!(env.run_shop_exit_dollars_sum, 0.0);
+    assert_eq!(env.run_shop_exit_count, 0);
+    assert_eq!(env.run_shop_exit_at_cap_count, 0);
+    assert_eq!(env.run_shop_action_count, 0);
+    assert_eq!(env.run_buy_and_use_count, 0);
+    assert_eq!(env.run_rerolls, 0);
+    assert!(env.run_ante4_jokers.is_none());
+    assert_eq!(env.run_reroll_boss_available_decisions, 0);
+    assert_eq!(env.run_reroll_boss_used_decisions, 0);
+    assert_eq!(env.run_oneshot_opportunities, 0);
+    assert_eq!(env.run_missed_oneshot_clears, 0);
+    assert!(env.snapshot.hand.is_empty());
+    assert_eq!(env.snapshot.phase, PhaseKind::GameOver);
+    assert_eq!(env.snapshot.dollars, 0);
+    assert!(env.snapshot_prev.hand.is_empty());
+    assert_eq!(env.snapshot_prev.phase, PhaseKind::GameOver);
+    assert!(!env.mask.can_play_hand);
+    assert!(env.mask.forced_hand_indices.is_empty());
+    assert!(env.obs.iter().all(|&v| v == 0.0));
+    assert!(env.action_mask.iter().all(|&v| !v));
+    assert!(env.privileged.iter().all(|&v| v == 0.0));
+    assert!(env.physics_summary.values.iter().all(|&v| v == 0.0));
+    assert!(env.token.global_active().iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn test_reset_queue_preserved_when_reset_panics_after_peek() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "QUEUE_RESET_PANIC_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(5)).expect("initial reset");
+    env.reset_queue
+        .lock()
+        .unwrap()
+        .push_back(("PLR_KEEP_ME".to_string(), 6));
+
+    env.panic_after_queue_peek = true;
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.reset(None)));
+    assert!(result.is_err());
+    {
+        let queue = env.reset_queue.lock().unwrap();
+        assert_eq!(queue.len(), 1, "queued PLR task must survive reset panic");
+        assert_eq!(
+            queue.front().map(|(seed, stake)| (seed.as_str(), *stake)),
+            Some(("PLR_KEEP_ME", 6))
+        );
+    }
+
+    env.reset(None).expect("reset after panic");
+    assert_eq!(env.current_run_seed, "PLR_KEEP_ME");
+    assert_eq!(env.current_stake, 6);
+    assert!(env.reset_queue.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_step_env_guarded_clears_state_and_preserves_queue_if_attempt0_reset_panics() {
+    let mut env = HybridEnvCore::new(
+        8,
+        Vec::new(),
+        "QUEUE_STEP_PANIC_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("env init");
+    env.reset(Some(7)).expect("initial reset");
+    env.reset_queue
+        .lock()
+        .unwrap()
+        .push_back(("PLR_SURVIVES".to_string(), 5));
+
+    env.panic_after_queue_peek = true;
+    let result = vec_pool::step_env_guarded(&mut env, |_| panic!("synthetic step panic"));
+    assert!(result.is_err());
+    assert!(
+        env.game.is_none(),
+        "clear_state_for_panic_recovery must run before attempt 0"
+    );
+    {
+        let queue = env.reset_queue.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(
+            queue.front().map(|(seed, stake)| (seed.as_str(), *stake)),
+            Some(("PLR_SURVIVES", 5))
+        );
+    }
+
+    env.reset(None)
+        .expect("preserved queued reset must succeed");
+    assert_eq!(env.current_run_seed, "PLR_SURVIVES");
+    assert_eq!(env.current_stake, 5);
+    assert!(env.reset_queue.lock().unwrap().is_empty());
+}
+
+#[test]
+fn test_vec_env_and_fdr_reject_unbounded_inputs() {
+    let bad_fdr = FdrConfig {
+        mix_ratio: 0.5,
+        ring_cap: crate::MAX_FDR_RING_CAP + 1,
+        ..FdrConfig::default()
+    };
+    assert!(bad_fdr.validated().is_err());
+    assert!(
+        HybridVecEnvCore::new_with_back_fdr(
+            crate::MAX_ENV_COUNT + 1,
+            1,
+            1,
+            Vec::new(),
+            "BOUNDS_ENV_".to_string(),
+            100,
+            "pure_win",
+            RewardConfig::default(),
+            Vec::new(),
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V9AllDeck,
+            Some(centers::B_RED),
+            FdrConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        HybridVecEnvCore::new_with_back_fdr(
+            2,
+            crate::MAX_THREAD_COUNT + 1,
+            1,
+            Vec::new(),
+            "BOUNDS_THR_".to_string(),
+            100,
+            "pure_win",
+            RewardConfig::default(),
+            Vec::new(),
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V9AllDeck,
+            Some(centers::B_RED),
+            FdrConfig::default(),
+        )
+        .is_err()
+    );
+    assert!(
+        HybridVecEnvCore::new_with_back_fdr(
+            1,
+            1,
+            1,
+            Vec::new(),
+            "BOUNDS_FDR_".to_string(),
+            100,
+            "pure_win",
+            RewardConfig::default(),
+            Vec::new(),
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V9AllDeck,
+            Some(centers::B_RED),
+            bad_fdr,
+        )
+        .is_err()
+    );
+    assert!(
+        HybridEnvCore::new_with_back_fdr(
+            1,
+            Vec::new(),
+            "BOUNDS_DIRECT_".to_string(),
+            100,
+            "pure_win",
+            RewardConfig::default(),
+            Vec::new(),
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V9AllDeck,
+            Some(centers::B_RED),
+            bad_fdr,
+        )
+        .is_err()
+    );
+}

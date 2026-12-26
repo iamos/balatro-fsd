@@ -17,7 +17,7 @@ use balatro_core::token_encoder::{
 };
 use balatro_core::{
     ActionMask, StateSnapshot, extract_action_mask, extract_action_mask_and_pointer_mask,
-    extract_snapshot, repair_deadlocked_pack,
+    extract_snapshot, repair_deadlocked_pack, sanitize_game_sort_ids,
 };
 use balatro_solver::{
     CombatSolution, PhysicsProbeCache, PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch,
@@ -32,7 +32,12 @@ use crate::discard_subsets::{DiscardScratch, DiscardSubset, extract_discard_subs
 use crate::enrich_combat_features;
 use crate::hybrid_env::{build_physics_summary, write_subsets_row};
 use crate::lookahead::{
-    LookaheadLeafScratch, lookahead_public_seed, reseed_and_shuffle_remaining_deck_with_scratch,
+    LookaheadLeafScratch, checked_mul_len, lookahead_public_seed,
+    reseed_and_shuffle_remaining_deck_with_scratch,
+};
+use crate::{
+    MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_LOOKAHEAD_CANDIDATES,
+    MAX_LOOKAHEAD_TOTAL_CANDS,
 };
 
 struct ClosedLoopActionPolicy;
@@ -627,8 +632,23 @@ pub fn start_closed_loop_rollout(
     if max_candidates == 0 || worlds_per_candidate == 0 {
         return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
     }
+    if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+        return Err(format!(
+            "closed-loop max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+        ));
+    }
+    if worlds_per_candidate > MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE {
+        return Err(format!(
+            "closed-loop worlds_per_candidate must be <= {MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE}, got {worlds_per_candidate}"
+        ));
+    }
     let n_rows = rows.len();
-    let needed = n_rows.saturating_mul(max_candidates);
+    let needed = checked_mul_len(n_rows, max_candidates, "closed-loop candidates")?;
+    if needed > MAX_LOOKAHEAD_TOTAL_CANDS {
+        return Err(format!(
+            "closed-loop total candidates must be <= {MAX_LOOKAHEAD_TOTAL_CANDS}, got {needed}"
+        ));
+    }
     if action_types.len() < needed
         || entity_slots.len() < needed
         || card_masks.len() < needed
@@ -637,7 +657,17 @@ pub fn start_closed_loop_rollout(
     {
         return Err("closed-loop candidate input buffers too small".to_string());
     }
-    let n_worlds = needed.saturating_mul(worlds_per_candidate);
+    let n_worlds = checked_mul_len(needed, worlds_per_candidate, "closed-loop worlds")?;
+    if n_worlds > MAX_CLOSED_LOOP_WORLDS {
+        return Err(format!(
+            "closed-loop total worlds must be <= {MAX_CLOSED_LOOP_WORLDS}, got {n_worlds}"
+        ));
+    }
+    let row_worlds = checked_mul_len(
+        max_candidates,
+        worlds_per_candidate,
+        "closed-loop worlds per row",
+    )?;
     let deadline = if budget_ms.is_finite() && budget_ms > 0.0 {
         Instant::now() + Duration::from_secs_f64(budget_ms / 1000.0)
     } else {
@@ -650,13 +680,28 @@ pub fn start_closed_loop_rollout(
         let base_raw = row.game;
         let base_snap = row.snap;
         let valid_row = base_raw.is_some() && base_snap.is_some();
-        let mut base_game = base_raw.cloned();
-        let mut public_seed = 0u64;
-        if let (Some(g), Some(s)) = (base_game.as_mut(), base_snap) {
-            sanitize_hidden_public_cards_in_place(g);
-            public_seed = lookahead_public_seed(s);
-        }
-        let n_cand = if valid_row {
+        let row_setup = if valid_row {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut base = base_raw?.clone();
+                sanitize_game_sort_ids(&mut base);
+                sanitize_hidden_public_cards_in_place(&mut base);
+                let public_seed = lookahead_public_seed(base_snap?);
+                Some((base, public_seed))
+            }))
+        } else {
+            Ok(None)
+        };
+        let (base_game, public_seed) = match row_setup {
+            Ok(Some((base, seed))) => (Some(base), seed),
+            Ok(None) => (None, 0u64),
+            Err(_) => {
+                worlds.extend(
+                    (0..row_worlds).map(|_| RolloutWorld::empty(version, CL_STATUS_ABORTED)),
+                );
+                continue;
+            }
+        };
+        let n_cand = if base_game.is_some() {
             usize::from(counts[row_idx]).min(max_candidates)
         } else {
             0
@@ -668,7 +713,7 @@ pub fn start_closed_loop_rollout(
             let cm = card_masks[flat_cand];
             let tm = target_masks[flat_cand];
             for w_idx in 0..worlds_per_candidate {
-                if !valid_row || cand >= n_cand {
+                if base_game.is_none() || cand >= n_cand {
                     worlds.push(RolloutWorld::empty(version, CL_STATUS_INVALID));
                     continue;
                 }
@@ -681,12 +726,13 @@ pub fn start_closed_loop_rollout(
                     continue;
                 };
                 let mut world = RolloutWorld::empty(version, CL_STATUS_RUNNING);
-                if let Some(cache) = row.physics_cache {
-                    world.physics_cache = cache.clone();
-                }
-                let mut game = base.clone();
                 let k = cand * worlds_per_candidate + w_idx;
                 let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(cache) = row.physics_cache {
+                        world.physics_cache = cache.clone();
+                    }
+                    let mut game = base.clone();
+                    sanitize_game_sort_ids(&mut game);
                     reseed_and_shuffle_remaining_deck_with_scratch(
                         &mut game,
                         public_seed,
@@ -1286,5 +1332,51 @@ mod tests {
         );
         // Every world should be running or terminal (never invalid) for valid legal actions.
         assert!(status.iter().all(|&s| s != CL_STATUS_INVALID));
+    }
+
+    #[test]
+    fn closed_loop_rejects_unbounded_dimensions_and_overflow() {
+        assert!(checked_mul_len(usize::MAX, 2, "test overflow").is_err());
+        let rows: [ClosedLoopRow<'_>; 0] = [];
+        let empty_u8: &[u8] = &[];
+        let empty_u32: &[u32] = &[];
+        let err = match start_closed_loop_rollout(
+            &rows,
+            TokenVersion::V8Physics,
+            ClosedLoopMode::Shop,
+            empty_u8,
+            empty_u8,
+            empty_u32,
+            empty_u32,
+            empty_u8,
+            crate::MAX_LOOKAHEAD_CANDIDATES + 1,
+            1,
+            4,
+            16,
+            10.0,
+        ) {
+            Ok(_) => panic!("oversized max_candidates must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("max_candidates"), "{err}");
+        let err = match start_closed_loop_rollout(
+            &rows,
+            TokenVersion::V8Physics,
+            ClosedLoopMode::Shop,
+            empty_u8,
+            empty_u8,
+            empty_u32,
+            empty_u32,
+            empty_u8,
+            1,
+            crate::MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE + 1,
+            4,
+            16,
+            10.0,
+        ) {
+            Ok(_) => panic!("oversized worlds_per_candidate must be rejected"),
+            Err(err) => err,
+        };
+        assert!(err.contains("worlds_per_candidate"), "{err}");
     }
 }

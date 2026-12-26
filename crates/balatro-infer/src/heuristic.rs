@@ -1224,7 +1224,12 @@ fn choose_hand_targets(
         .hand
         .iter()
         .position(|c| c.forced_selection)
-        .or_else(|| mask.forced_hand_indices.first().copied());
+        .or_else(|| {
+            mask.forced_hand_indices
+                .iter()
+                .copied()
+                .find(|&f| f < hand_len)
+        });
 
     if first_forced.is_some() && cap <= 1 {
         return legal_default.to_vec();
@@ -1237,8 +1242,10 @@ fn choose_hand_targets(
             }
             let mut best_pair: Option<(usize, usize)> = None;
             let mut best_gain = f64::NEG_INFINITY;
-            if let Some(f) = first_forced {
-                let vf = hand_card_value(&snapshot.hand[f]);
+            if let Some(f) = first_forced
+                && let Some(forced_card) = snapshot.hand.get(f)
+            {
+                let vf = hand_card_value(forced_card);
                 for (j, card) in snapshot.hand.iter().enumerate() {
                     if j == f {
                         continue;
@@ -1876,5 +1883,41 @@ impl StrategyPolicy for HeuristicStrategy {
             latency_ms: 0.0,
             source: source.to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn card(index: usize, base_chips: f64) -> balatro_core::CardView {
+        balatro_core::CardView {
+            index,
+            sort_id: index as u32,
+            rank: Some(Cow::Borrowed("Ace")),
+            suit: Some(Cow::Borrowed("Spades")),
+            enhancement: None,
+            edition: None,
+            seal: None,
+            debuffed: false,
+            forced_selection: false,
+            base_chips,
+        }
+    }
+
+    #[test]
+    fn choose_hand_targets_ignores_out_of_range_forced_hand_index() {
+        let snapshot = StateSnapshot {
+            hand: vec![card(0, 10.0), card(1, 30.0), card(2, 20.0)],
+            ..StateSnapshot::default()
+        };
+        let mask = ActionMask {
+            forced_hand_indices: vec![99, usize::MAX],
+            ..ActionMask::default()
+        };
+        let targets = choose_hand_targets(&snapshot, &mask, "c_death", "Death", &[0, 1]);
+        assert_eq!(targets, vec![0, 1]);
+        assert!(targets.iter().all(|&i| i < snapshot.hand.len()));
     }
 }

@@ -112,6 +112,18 @@ impl NativeEvalArenaCore {
         back: Option<CenterId>,
     ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
+        if n_games > crate::MAX_ENV_COUNT || n_slots > crate::MAX_ENV_COUNT {
+            return Err(format!(
+                "n_games and n_slots must be <= {}, got n_games={n_games} n_slots={n_slots}",
+                crate::MAX_ENV_COUNT
+            ));
+        }
+        if n_threads > crate::MAX_THREAD_COUNT {
+            return Err(format!(
+                "n_threads must be <= {}, got {n_threads}",
+                crate::MAX_THREAD_COUNT
+            ));
+        }
         let n_games = n_games.max(1);
         let n_slots = n_slots.clamp(1, n_games);
         let n_threads = n_threads.max(1).min(n_slots);
@@ -163,7 +175,7 @@ impl NativeEvalArenaCore {
                 handles.push(s.spawn(move || -> Result<(), String> {
                     for slot in chunk {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            slot.start_next_game(next_idx, cfg)
+                            slot.start_next_game_guarded(next_idx, cfg)
                         })) {
                             Ok(Ok(_)) => {}
                             Ok(Err(err)) => return Err(err),

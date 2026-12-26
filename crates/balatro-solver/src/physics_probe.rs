@@ -65,6 +65,7 @@ type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
 use balatro_core::encoder::PhysicsHint;
 use balatro_core::physics_summary::ProbePhysicsDetail;
+use balatro_core::sanitize_game_sort_ids;
 use balatro_core::token_encoder::log_ratio_norm;
 use jackdaw_core::action::Action;
 use jackdaw_core::area::{AreaId, Cards};
@@ -165,6 +166,18 @@ fn probe_plan_cache_insert(key: PhysicsPlanKey, plans: Arc<Vec<ProbePlanHand>>) 
     }
 }
 
+struct ProbePlanInflightGuard {
+    key: PhysicsPlanKey,
+}
+
+impl Drop for ProbePlanInflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut inflight) = global_probe_plan_inflight().lock() {
+            inflight.remove(&self.key);
+        }
+    }
+}
+
 fn probe_plan_cache_get_or_build(
     key: PhysicsPlanKey,
     build: impl FnOnce() -> Arc<Vec<ProbePlanHand>>,
@@ -191,11 +204,9 @@ fn probe_plan_cache_get_or_build(
             .or_insert_with(|| Arc::new(OnceLock::new()))
             .clone()
     };
+    let _inflight_guard = ProbePlanInflightGuard { key };
     let built = cell.get_or_init(build).clone();
     probe_plan_cache_insert(key, Arc::clone(&built));
-    if let Ok(mut inflight) = global_probe_plan_inflight().lock() {
-        inflight.remove(&key);
-    }
     built
 }
 
@@ -748,7 +759,9 @@ impl ProbeGameTemplate {
         }
         gs.areas.set(AreaId::Hand, chosen);
         gs.areas.set(AreaId::Deck, remaining);
-        Some(Game::from_state(gs))
+        let mut game = Game::from_state(gs);
+        sanitize_game_sort_ids(&mut game);
+        Some(game)
     }
 }
 
@@ -859,6 +872,7 @@ pub(crate) fn is_negative_card(card: &Card) -> bool {
 #[allow(dead_code)]
 pub(crate) fn probe_add_joker(base: &Game, mut card: Card) -> Game {
     let mut probe = base.clone();
+    sanitize_game_sort_ids(&mut probe);
     let joker_count = probe.gs.areas.jokers().len();
     let has_room = (joker_count as f64) < probe.gs.joker_slots;
     if !has_room && !is_negative_card(&card) {
@@ -884,6 +898,7 @@ pub(crate) fn probe_replace_joker(
         return None;
     }
     let mut probe = base.clone();
+    sanitize_game_sort_ids(&mut probe);
     probe
         .gs
         .areas
@@ -901,6 +916,7 @@ pub(crate) fn probe_drop_joker(base: &Game, sort_id: u32) -> Option<Game> {
         return None;
     }
     let mut probe = base.clone();
+    sanitize_game_sort_ids(&mut probe);
     probe.gs.areas.remove_card(AreaId::Jokers, Some(sort_id))?;
     Some(probe)
 }
@@ -912,8 +928,13 @@ fn eval_saved_play_with_edit(
     play_buf: &mut Vec<usize>,
     edit: impl FnOnce(&mut Game) -> bool,
 ) -> Option<(f64, f64, f64)> {
-    let w = work.get_or_insert_with(|| base.clone());
+    let w = work.get_or_insert_with(|| {
+        let mut cloned = base.clone();
+        sanitize_game_sort_ids(&mut cloned);
+        cloned
+    });
     w.clone_from(base);
+    sanitize_game_sort_ids(w);
     if !edit(w) {
         return None;
     }
@@ -1492,4 +1513,53 @@ pub fn compute_physics_hint_cached_with_detail(
 /// heap allocations for deck sorting.
 pub fn compute_physics_hint_cached(game: &Game, cache: &mut PhysicsProbeCache) -> PhysicsHint {
     compute_physics_hint_cached_with_detail(game, cache).0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_plan_inflight_guard_cleans_up_on_panic_and_retries_normally() {
+        let key = PhysicsPlanKey {
+            full_deck_hash: 0xD1B5_4A32_D192_ED03,
+            owned_jokers_hash: 0x94D0_49BB_1331_11EB,
+            hand_levels_hash: 0xBF58_476D_1CE4_E5B9,
+            hand_size_bits: 0x9E37_79B9_7F4A_7C15,
+            joker_slots_bits: 0x1234_5678_9ABC_DEF0,
+            back: 0x0F0F_0F0F_0F0F_0F0F,
+        };
+        PROBE_PLAN_CACHE.with(|cell| {
+            cell.borrow_mut().entries.remove(&key);
+        });
+        if let Ok(mut ready) = global_probe_plan_cache().write() {
+            ready.remove(&key);
+        }
+        if let Ok(mut inflight) = global_probe_plan_inflight().lock() {
+            inflight.remove(&key);
+        }
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            probe_plan_cache_get_or_build(key, || panic!("synthetic probe plan build panic"))
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !global_probe_plan_inflight()
+                .lock()
+                .expect("inflight lock")
+                .contains_key(&key),
+            "panic unwind must remove the inflight entry"
+        );
+
+        let built = probe_plan_cache_get_or_build(key, || Arc::new(Vec::<ProbePlanHand>::new()));
+        assert!(built.is_empty());
+        assert!(
+            !global_probe_plan_inflight()
+                .lock()
+                .expect("inflight lock")
+                .contains_key(&key),
+            "successful build must remove the inflight entry"
+        );
+        assert!(probe_plan_cache_get(key).is_some());
+    }
 }

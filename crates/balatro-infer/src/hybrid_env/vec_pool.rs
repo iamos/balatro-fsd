@@ -271,6 +271,25 @@ impl HybridVecEnvCore {
         fdr_config: FdrConfig,
     ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
+        if n_envs > crate::MAX_ENV_COUNT {
+            return Err(format!(
+                "n_envs must be <= {}, got {n_envs}",
+                crate::MAX_ENV_COUNT
+            ));
+        }
+        if n_threads > crate::MAX_THREAD_COUNT {
+            return Err(format!(
+                "n_threads must be <= {}, got {n_threads}",
+                crate::MAX_THREAD_COUNT
+            ));
+        }
+        if fdr_config.ring_cap > crate::MAX_FDR_RING_CAP {
+            return Err(format!(
+                "fdr_ring_cap must be <= {}, got {}",
+                crate::MAX_FDR_RING_CAP,
+                fdr_config.ring_cap
+            ));
+        }
         let n_envs = n_envs.max(1);
         let n_threads = n_threads.max(1).min(n_envs);
         let num_macro_actions = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
@@ -372,11 +391,16 @@ impl HybridVecEnvCore {
         let mut workers = Vec::with_capacity(n_bg);
         for tid in 0..n_bg {
             let shared_cl = Arc::clone(&shared);
-            let handle = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("balatro-worker-{tid}"))
                 .spawn(move || worker_loop(shared_cl))
-                .map_err(|e| format!("failed to spawn worker thread: {e}"))?;
-            workers.push(handle);
+            {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    shutdown_worker_pool(&shared, &mut workers);
+                    return Err(format!("failed to spawn worker thread: {e}"));
+                }
+            }
         }
 
         Ok(Self {
@@ -1374,24 +1398,31 @@ impl HybridVecEnvCore {
     }
 }
 
+fn shutdown_worker_pool(shared: &PoolShared, workers: &mut Vec<JoinHandle<()>>) {
+    if workers.is_empty() {
+        return;
+    }
+    shared.shutting_down.store(true, Ordering::Release);
+    {
+        let mut cmd = lock_unpoisoned(&shared.cmd_state);
+        *cmd = WorkerCommand::Shutdown;
+    }
+    shared.cmd_cv.notify_all();
+    {
+        let _g = lock_unpoisoned(&shared.done_mu);
+        shared.done_cv.notify_all();
+    }
+    for handle in workers.drain(..) {
+        let _ = handle.join();
+    }
+}
+
 impl Drop for HybridVecEnvCore {
     fn drop(&mut self) {
         if self.workers.is_empty() {
             return;
         }
-        self.shared.shutting_down.store(true, Ordering::Release);
-        {
-            let mut cmd = lock_unpoisoned(&self.shared.cmd_state);
-            *cmd = WorkerCommand::Shutdown;
-        }
-        self.shared.cmd_cv.notify_all();
-        {
-            let _g = lock_unpoisoned(&self.shared.done_mu);
-            self.shared.done_cv.notify_all();
-        }
-        for handle in self.workers.drain(..) {
-            let _ = handle.join();
-        }
+        shutdown_worker_pool(&self.shared, &mut self.workers);
     }
 }
 
@@ -1682,12 +1713,14 @@ where
             let mut last_err: Option<String> = None;
             let mut recovered = false;
             for attempt in 0..MAX_PANIC_RECOVERY_ATTEMPTS {
+                // Always clear partially mutated state before any recovery reset (including
+                // attempt 0, which used to retry reset on the corrupted game/caches).
+                env.clear_state_for_panic_recovery();
                 let reset_result = if attempt == 0 || queued_before {
                     // Normal auto-reset path: consumes a pending PLR/FDR reset task (or
                     // advances the deterministic seed stream) exactly like `step()` does.
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.reset(None)))
                 } else {
-                    env.clear_state_for_panic_recovery();
                     let fresh_seed = (env.episode_counter as u64)
                         .wrapping_add(0x9E37_79B9)
                         .wrapping_add(attempt);
@@ -1712,8 +1745,9 @@ where
                     }
                 }
                 if queued_before {
-                    // A queued PLR task was already consumed; retrying could steal the
-                    // next task or desync active IDs. Surface the error to the caller.
+                    // Preserve the queued PLR task (reset_queue only commits the pop after a
+                    // successful reset) and surface the error instead of stealing/desyncing
+                    // active IDs by retrying with a different task.
                     break;
                 }
             }

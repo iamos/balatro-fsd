@@ -1,6 +1,16 @@
 //! PyO3 `NativeEvalArena` binding.
 
 use super::*;
+use balatro_infer::{
+    MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_ENV_COUNT,
+    MAX_LOOKAHEAD_CANDIDATES, MAX_LOOKAHEAD_SHUFFLES, MAX_LOOKAHEAD_TOTAL_CANDS,
+    MAX_LOOKAHEAD_TOTAL_ROWS, MAX_THREAD_COUNT,
+};
+
+fn checked_mul_usize(a: usize, b: usize, what: &str) -> PyResult<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| value_error(format!("integer overflow while computing {what}")))
+}
 
 #[pyclass(name = "NativeEvalArena", module = "balatro_fsd._native")]
 pub(super) struct NativeEvalArena {
@@ -42,6 +52,16 @@ impl NativeEvalArena {
         deck: String,
         back: Option<String>,
     ) -> PyResult<Self> {
+        if n_games > MAX_ENV_COUNT || n_slots > MAX_ENV_COUNT {
+            return Err(value_error(format!(
+                "n_games and n_slots must be <= {MAX_ENV_COUNT}, got n_games={n_games} n_slots={n_slots}"
+            )));
+        }
+        if n_threads > MAX_THREAD_COUNT {
+            return Err(value_error(format!(
+                "n_threads must be <= {MAX_THREAD_COUNT}, got {n_threads}"
+            )));
+        }
         let token_version = TokenVersion::parse(&obs_version)
             .ok_or_else(|| value_error(format!("unknown obs_version: {obs_version}")))?;
         let back_id =
@@ -109,7 +129,28 @@ impl NativeEvalArena {
         if row_indices.iter().any(|&r| r >= active_count) {
             return Err(value_error("closed-loop row_indices out of range"));
         }
-        let need = k * max_candidates;
+        if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+            return Err(value_error(format!(
+                "max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+            )));
+        }
+        if worlds_per_candidate > MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE {
+            return Err(value_error(format!(
+                "worlds_per_candidate must be <= {MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE}, got {worlds_per_candidate}"
+            )));
+        }
+        let need = checked_mul_usize(k, max_candidates, "closed-loop candidate buffers")?;
+        if need > MAX_LOOKAHEAD_TOTAL_CANDS {
+            return Err(value_error(format!(
+                "closed-loop total candidates must be <= {MAX_LOOKAHEAD_TOTAL_CANDS}, got {need}"
+            )));
+        }
+        let n_worlds = checked_mul_usize(need, worlds_per_candidate, "closed-loop worlds")?;
+        if n_worlds > MAX_CLOSED_LOOP_WORLDS {
+            return Err(value_error(format!(
+                "closed-loop total worlds must be <= {MAX_CLOSED_LOOP_WORLDS}, got {n_worlds}"
+            )));
+        }
         let at = readable(&action_types, need, "action_types")?.to_vec();
         let es = readable(&entity_slots, need, "entity_slots")?.to_vec();
         let cm = readable(&card_masks, need, "card_masks")?.to_vec();
@@ -544,15 +585,38 @@ impl NativeEvalArena {
         let action_types_len = action_types.item_count();
         let card_masks_len = card_masks.item_count();
         let counts_len = counts.item_count();
-        if action_types_len < k * max_candidates
-            || card_masks_len < k * max_candidates
-            || counts_len < k
-        {
+        if max_candidates == 0 || max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+            return Err(value_error(format!(
+                "max_candidates must be in 1..={MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+            )));
+        }
+        if k_shuffles == 0 || k_shuffles > MAX_LOOKAHEAD_SHUFFLES {
+            return Err(value_error(format!(
+                "k_shuffles must be in 1..={MAX_LOOKAHEAD_SHUFFLES}, got {k_shuffles}"
+            )));
+        }
+        let total_cands = checked_mul_usize(k, max_candidates, "lookahead candidates")?;
+        if total_cands > MAX_LOOKAHEAD_TOTAL_CANDS {
+            return Err(value_error(format!(
+                "lookahead total candidates must be <= {MAX_LOOKAHEAD_TOTAL_CANDS}, got {total_cands}"
+            )));
+        }
+        if action_types_len < total_cands || card_masks_len < total_cands || counts_len < k {
             return Err(value_error("lookahead input buffers too small"));
         }
-        let total_rows = k * max_candidates * k_shuffles;
+        let total_rows = checked_mul_usize(total_cands, k_shuffles, "lookahead rows")?;
+        if total_rows > MAX_LOOKAHEAD_TOTAL_ROWS {
+            return Err(value_error(format!(
+                "lookahead total rows must be <= {MAX_LOOKAHEAD_TOTAL_ROWS}, got {total_rows}"
+            )));
+        }
+        let summary_len = checked_mul_usize(
+            total_rows,
+            PHYSICS_SUMMARY_DIM,
+            "lookahead physics_summary buffer size",
+        )?;
         if let Some(ref s) = physics_summary
-            && s.item_count() < total_rows * PHYSICS_SUMMARY_DIM
+            && s.item_count() < summary_len
         {
             return Err(value_error("lookahead physics_summary buffer too small"));
         }
@@ -641,12 +705,28 @@ impl NativeEvalArena {
         let k = self.inner.active_count();
         let actions_len = actions_flat.item_count();
         let counts_len = counts.item_count();
-        if actions_len < k * max_candidates * 2 || counts_len < k {
+        if max_candidates == 0 || max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+            return Err(value_error(format!(
+                "max_candidates must be in 1..={MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+            )));
+        }
+        let total_cands = checked_mul_usize(k, max_candidates, "shop lookahead candidates")?;
+        if total_cands > MAX_LOOKAHEAD_TOTAL_CANDS {
+            return Err(value_error(format!(
+                "shop lookahead total candidates must be <= {MAX_LOOKAHEAD_TOTAL_CANDS}, got {total_cands}"
+            )));
+        }
+        let needed_actions = checked_mul_usize(total_cands, 2, "shop lookahead actions")?;
+        if actions_len < needed_actions || counts_len < k {
             return Err(value_error("shop lookahead input buffers too small"));
         }
-        let total_cands = k * max_candidates;
+        let summary_len = checked_mul_usize(
+            total_cands,
+            PHYSICS_SUMMARY_DIM,
+            "shop physics_summary buffer size",
+        )?;
         if let Some(ref s) = physics_summary
-            && s.item_count() < total_cands * PHYSICS_SUMMARY_DIM
+            && s.item_count() < summary_len
         {
             return Err(value_error(
                 "shop lookahead physics_summary buffer too small",
