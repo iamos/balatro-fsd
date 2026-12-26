@@ -95,9 +95,45 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--horizon-play-actions", type=int, default=8)
     parser.add_argument("--horizon-steps", type=int, default=96)
     parser.add_argument("--budget-ms", type=float, default=60000.0)
-    parser.add_argument("--n-slots", type=int, default=4)
+    parser.add_argument(
+        "--n-slots",
+        type=int,
+        default=4,
+        help="NativeEvalArena slots for Phase-1 seed outcome evaluation (legacy default 4, batched 64..256)",
+    )
     parser.add_argument("--n-threads", type=int, default=4)
     parser.add_argument("--torch-threads", type=int, default=2)
+    parser.add_argument(
+        "--rollout-engine",
+        choices=("legacy", "pool"),
+        default="legacy",
+        help="legacy per-inflection rollout loop or fixed-capacity continuous pool",
+    )
+    parser.add_argument(
+        "--replay-slots",
+        type=int,
+        default=1,
+        help="Phase-2 lost-seed chunk replay slots (pool engine; 64..256)",
+    )
+    parser.add_argument("--pool-slots", type=int, default=1024)
+    parser.add_argument(
+        "--pool-subpools",
+        type=int,
+        default=1,
+        help="K-way split-pool opt-in: 1=single pool, 2/3=ping-pong subpools (each with --pool-slots slots)",
+    )
+    parser.add_argument(
+        "--cuda-copy-stream",
+        action="store_true",
+        help="CUDA opt-in: run pinned H2D copies on a dedicated copy stream",
+    )
+    parser.add_argument("--rayon-threads", type=int, default=4)
+    parser.add_argument("--no-pool-finite-check", action="store_true")
+    parser.add_argument(
+        "--save-all-candidates",
+        action="store_true",
+        help="GISE opt-in: save all analyzed inflections and M-candidate arrays to ExIt NPZ",
+    )
     parser.add_argument("--deck", default="b_red")
     parser.add_argument(
         "--smoke",
@@ -130,6 +166,9 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
     max_steps = int(args.max_steps)
     n_slots = int(args.n_slots)
     n_threads = int(args.n_threads)
+    replay_slots = int(args.replay_slots)
+    pool_slots = int(args.pool_slots)
+    pool_subpools = int(args.pool_subpools)
     if args.smoke:
         seeds_start = 0
         num_seeds = 2
@@ -139,6 +178,9 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         max_steps = min(max_steps, 400)
         n_slots = 1
         n_threads = 1
+        replay_slots = 1
+        pool_slots = min(int(args.pool_slots), 64)
+        pool_subpools = 1
     validate_exit_train_seed_range(seeds_start, num_seeds)
     return ReviewConfig(
         seeds_start=seeds_start,
@@ -164,6 +206,14 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         n_threads=n_threads,
         torch_threads=int(args.torch_threads),
         deck=str(args.deck),
+        rollout_engine=str(args.rollout_engine),
+        replay_slots=replay_slots,
+        pool_slots=pool_slots,
+        pool_subpools=pool_subpools,
+        cuda_copy_stream=bool(args.cuda_copy_stream),
+        rayon_threads=int(args.rayon_threads),
+        pool_obs_check_finite=not bool(args.no_pool_finite_check),
+        save_all_candidates=bool(args.save_all_candidates),
     )
 
 

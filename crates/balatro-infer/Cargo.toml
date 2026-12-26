@@ -11,3 +11,4 @@ jackdaw-core.workspace = true
 jackdaw-data.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rayon = "1.12.0"

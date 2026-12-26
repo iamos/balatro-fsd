@@ -1156,6 +1156,7 @@ fn test_eval_arena_isolate_panicked_episode_and_summary_counter() {
         n_games: arena.n_games,
         seed_offset: arena.seed_offset,
         seed_prefix: arena.seed_prefix.as_str(),
+        hard_seeds: &arena.hard_seeds,
         stake: arena.stake,
         back: arena.back,
         max_steps: arena.max_steps,
@@ -1188,6 +1189,7 @@ fn test_eval_slot_isolate_skips_consecutive_setup_panics_and_advances() {
         n_games: 6,
         seed_offset: 0,
         seed_prefix: "SLOT_PANIC_CHAIN_",
+        hard_seeds: &[],
         stake: 1,
         back: centers::B_RED,
         max_steps: 2000,
@@ -1397,4 +1399,29 @@ fn test_native_lookahead_bounds_and_checked_mul_reject_unbounded_inputs() {
     )
     .expect_err("oversized shop n_threads must be rejected");
     assert!(err.contains("n_threads"), "{err}");
+}
+
+#[test]
+fn test_eval_arena_hard_seeds_replays_exact_subset() {
+    let arena = NativeEvalArenaCore::new_with_order_back_and_seeds(
+        99,
+        4,
+        "EXIT_TRAIN_".to_string(),
+        8,
+        2,
+        2,
+        200,
+        NUM_MACRO_ACTIONS,
+        true,
+        false,
+        TokenVersion::V9AllDeck,
+        None,
+        vec!["EXIT_TRAIN_7".to_string(), "EXIT_TRAIN_1999".to_string()],
+    )
+    .expect("hard-seed arena init");
+    assert_eq!(arena.n_games, 2);
+    assert_eq!(arena.max_slots(), 2);
+    let mut seeds = arena.active_slot_seeds();
+    seeds.sort();
+    assert_eq!(seeds, vec!["EXIT_TRAIN_1999", "EXIT_TRAIN_7"]);
 }

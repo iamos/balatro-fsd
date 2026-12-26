@@ -271,6 +271,59 @@ def build_ppo_optimizer(
     return torch.optim.AdamW(groups, fused=fused)
 
 
+def apply_warmstart_shrink_perturb(
+    model: Any,
+    *,
+    alpha: float = 1.0,
+    perturb_std: float = 0.0,
+    seed: int = 0,
+) -> dict[str, int]:
+    """Opt-in generation-boundary Shrink-and-Perturb on transformer/policy/value linear weights.
+
+    Protected (never modified): embedding layers, p_win_calib_head, all biases,
+    LayerNorm weights, and scalar parameters. Defaults alpha=1.0, std=0.0 are an
+    exact no-op (0-ULP). Noise is generated on CPU with a deterministic seed and
+    moved to each parameter's device so MPS/CUDA/CPU are bit-compatible.
+    """
+    a = float(alpha)
+    s = float(perturb_std)
+    if not math.isfinite(a) or a < 0.0:
+        raise ValueError(f"warmstart_shrink_alpha must be finite and >= 0, got {alpha}")
+    if not math.isfinite(s) or s < 0.0:
+        raise ValueError(f"warmstart_perturb_std must be finite and >= 0, got {perturb_std}")
+    info = {
+        "modified_weights": 0,
+        "protected_weights": 0,
+        "skipped_weights": 0,
+    }
+    if abs(a - 1.0) <= 0.0 and s <= 0.0:
+        return info
+    with torch.no_grad():
+        for idx, (name, param) in enumerate(model.named_parameters()):
+            if not param.is_floating_point():
+                continue
+            if name.startswith("p_win_calib_head.") or ("embed" in name.lower()):
+                info["protected_weights"] += 1
+                continue
+            if param.ndim < 2 or not name.endswith(".weight"):
+                info["skipped_weights"] += 1
+                continue
+            if a != 1.0:
+                param.data.mul_(a)
+            if s > 0.0:
+                gen = torch.Generator(device="cpu")
+                gen.manual_seed(int(seed) + idx)
+                noise = torch.randn(
+                    tuple(param.shape),
+                    generator=gen,
+                    dtype=torch.float32,
+                    device="cpu",
+                ).to(device=param.device, dtype=param.dtype)
+                param.data.add_(noise, alpha=s)
+            info["modified_weights"] += 1
+    return info
+
+
 def _classify_param_module(name: str) -> str:
     """Classify a parameter name into one of 5 lightweight diagnostic groups."""
     if name.startswith(CRITIC_PARAM_PREFIXES):
@@ -1426,7 +1479,17 @@ def ppo_update(
                     exit_batch_size, device=device, rng=exit_rng, model=model
                 )
                 exit_ce_t, exit_acc_t = compute_exit_ce_loss_and_acc(
-                    model, exit_batch, device=device
+                    model,
+                    exit_batch,
+                    device=device,
+                    loss_mode=str(getattr(args, "exit_loss_mode", "hard_ce") or "hard_ce"),
+                    gise_tau=float(getattr(args, "gise_tau", 0.15)),
+                    gise_hard_anchor_coef=float(
+                        getattr(args, "gise_hard_anchor_coef", 0.25)
+                        if getattr(args, "gise_hard_anchor_coef", None) is not None
+                        else 0.25
+                    ),
+                    gise_se_weight=bool(getattr(args, "gise_se_weight", False)),
                 )
                 mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
                 exit_acc_val = float(exit_acc_t.detach().item())
@@ -3214,6 +3277,23 @@ def run_ppo(
             source=str(input_checkpoint),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
         )
+        warm_info = apply_warmstart_shrink_perturb(
+            model,
+            alpha=float(getattr(args, "warmstart_shrink_alpha", 1.0)),
+            perturb_std=float(getattr(args, "warmstart_perturb_std", 0.0)),
+            seed=int(getattr(args, "warmstart_perturb_seed", 0)),
+        )
+        if (
+            float(getattr(args, "warmstart_shrink_alpha", 1.0)) != 1.0
+            or float(getattr(args, "warmstart_perturb_std", 0.0)) > 0.0
+        ):
+            print(
+                f"[init] warmstart shrink={float(getattr(args, 'warmstart_shrink_alpha', 1.0))} "
+                f"perturb_std={float(getattr(args, 'warmstart_perturb_std', 0.0))} "
+                f"modified={warm_info['modified_weights']} "
+                f"protected={warm_info['protected_weights']}",
+                flush=True,
+            )
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
     cfg["separate_physics_skip_heads"] = bool(
