@@ -370,6 +370,48 @@ class Win11BootstrapTest(unittest.TestCase):
         for needle in required_substrings:
             self.assertIn(needle, text)
 
+    def test_install_ps1_steamodded_subdir_detection_and_windowsapps_python_guard(self) -> None:
+        text = INSTALL_PS1_PATH.read_text(encoding="utf-8")
+
+        # Fix 1: detect Steamodded/smods* installs in immediate Mods subdirectories.
+        self.assertIn("function Find-ExistingSteamodded", text)
+        self.assertIn("smods.lua", text)
+        self.assertIn("Get-ChildItem -LiteralPath $ModsDir -Directory", text)
+        self.assertIn("'(?i)^(smods|steamodded)'", text)
+        self.assertIn("Find-ExistingSteamodded -ModsDir $modsDir", text)
+        self.assertIn("Steamodded already present (skip)", text)
+        self.assertIn('if ($existingSmods)', text)
+
+        # Fix 2: never select the Microsoft Store WindowsApps python stub.
+        self.assertIn("function Test-WindowsAppsPython", text)
+        self.assertIn("function Find-NonWindowsAppsPython", text)
+        helper_start = text.index("function Find-NonWindowsAppsPython")
+        helper_end = text.index("function Invoke-BootstrapPython", helper_start)
+        helper = text[helper_start:helper_end]
+        self.assertIn("Test-WindowsAppsPython -Path $path", helper)
+        self.assertIn('Name = "python"', helper)
+        self.assertIn('Name = "py"', helper)
+        self.assertIn('Prefix = @("-3")', helper)
+
+        invoke_start = text.index("function Invoke-BootstrapPython")
+        invoke_end = text.index('Write-Step "balatro-fsd Windows 11 bootstrap', invoke_start)
+        invoke_body = text[invoke_start:invoke_end]
+        self.assertIn(".venv\\Scripts\\python.exe", invoke_body)
+        self.assertIn('@("run", "--no-project", "--python", "3.14", "python")', invoke_body)
+        self.assertIn("Find-NonWindowsAppsPython", invoke_body)
+        self.assertIn('$bootstrapArgs += "--dry-run"', invoke_body)
+        self.assertIn("delegating to bootstrap_win11.py --dry-run", invoke_body)
+        self.assertIn("WindowsApps Store stub", invoke_body)
+        resolution = invoke_body[invoke_body.index("$venvPython = Join-Path"):]
+        self.assertLess(
+            resolution.index(".venv\\Scripts\\python.exe"),
+            resolution.index("--no-project"),
+        )
+        self.assertLess(
+            resolution.index("--no-project"),
+            resolution.index("Find-NonWindowsAppsPython"),
+        )
+
     def test_zero_pii_guard_across_installer_helper_readme_and_doc(self) -> None:
         files = [INSTALL_PS1_PATH, BOOTSTRAP_PATH, README_PATH, ADAPTER_DOC_PATH]
         hardcoded_patterns = [

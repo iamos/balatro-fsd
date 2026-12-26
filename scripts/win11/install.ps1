@@ -347,6 +347,35 @@ function Install-LovelyInjector {
     }
 }
 
+function Find-ExistingSteamodded {
+    param([string]$ModsDir)
+    if (-not (Test-Path -LiteralPath $ModsDir)) {
+        return $null
+    }
+    $smodsDir = Join-Path $ModsDir "smods"
+    if (Test-Path -LiteralPath $smodsDir) {
+        return $smodsDir
+    }
+    $children = @(Get-ChildItem -LiteralPath $ModsDir -Directory -ErrorAction SilentlyContinue)
+    foreach ($child in $children) {
+        $candidate = [string]$child.FullName
+        $smodsLua = Join-Path $candidate "smods.lua"
+        if (Test-Path -LiteralPath $smodsLua) {
+            return $candidate
+        }
+        if ([string]$child.Name -match '(?i)^(smods|steamodded)') {
+            $manifest = @(
+                Get-ChildItem -LiteralPath $candidate -File -ErrorAction SilentlyContinue |
+                    Where-Object { ($_.Extension -ieq ".lua") -or ($_.Extension -ieq ".json") }
+            )
+            if ($manifest.Count -gt 0) {
+                return $candidate
+            }
+        }
+    }
+    return $null
+}
+
 function Install-Steamodded {
     if (-not $env:APPDATA) {
         if ($script:DryRun) {
@@ -357,8 +386,9 @@ function Install-Steamodded {
     }
     $modsDir = Join-Path $env:APPDATA "Balatro\Mods"
     $smodsDir = Join-Path $modsDir "smods"
-    if (Test-Path -LiteralPath $smodsDir) {
-        Write-Step "Steamodded (smods) already present (skip): $smodsDir"
+    $existingSmods = Find-ExistingSteamodded -ModsDir $modsDir
+    if ($existingSmods) {
+        Write-Step "Steamodded already present (skip): $existingSmods"
         return
     }
     if ($script:DryRun) {
@@ -424,35 +454,72 @@ function Install-ExternalMods {
     Install-BalatroBot
 }
 
+function Test-WindowsAppsPython {
+    param([string]$Path)
+    if (-not $Path) {
+        return $false
+    }
+    return ($Path -match '(?i)[\\/]WindowsApps([\\/]|$)')
+}
+
+function Find-NonWindowsAppsPython {
+    $candidates = @(
+        @{ Name = "python"; Prefix = @() },
+        @{ Name = "python3"; Prefix = @() },
+        @{ Name = "py"; Prefix = @("-3") }
+    )
+    foreach ($candidate in $candidates) {
+        $path = Get-ToolPath -Name ([string]$candidate.Name)
+        if (-not $path) {
+            continue
+        }
+        if (Test-WindowsAppsPython -Path $path) {
+            continue
+        }
+        return @{ Command = $path; Prefix = @($candidate.Prefix) }
+    }
+    return $null
+}
+
 function Invoke-BootstrapPython {
     param([string]$RepoRoot)
     $bootstrapScript = Join-Path $RepoRoot "scripts\win11\bootstrap_win11.py"
     if (-not (Test-Path -LiteralPath $bootstrapScript)) {
         if ($script:DryRun) {
-            Write-DryRun "would run after checkout: python $bootstrapScript --repo-dir $RepoRoot"
+            Write-DryRun "checkout not present yet; would delegate to scripts/win11/bootstrap_win11.py --dry-run for checkpoint SHA-256 and _native.pyd dry-run checks"
+            Write-DryRun "would run: uv run --no-project --python 3.14 python $bootstrapScript --repo-dir $RepoRoot --dry-run"
             return
         }
         throw "bootstrap_win11.py not found: $bootstrapScript"
     }
 
-    $pythonCommand = $null
-    $pythonPrefix = @()
-    $pythonPath = Get-ToolPath -Name "python"
-    if ($pythonPath) {
-        $pythonCommand = $pythonPath
+    $invokeCommand = $null
+    $invokePrefix = @()
+    $venvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+    if (Test-Path -LiteralPath $venvPython) {
+        Write-Step "Using repository virtualenv Python: $venvPython"
+        $invokeCommand = $venvPython
     } else {
-        $pyPath = Get-ToolPath -Name "py"
-        if ($pyPath) {
-            $pythonCommand = $pyPath
-            $pythonPrefix = @("-3")
+        $uvPath = Get-ToolPath -Name "uv"
+        if ($uvPath) {
+            Write-Step "Using uv-managed Python 3.14 fallback (virtualenv not created yet)."
+            $invokeCommand = $uvPath
+            $invokePrefix = @("run", "--no-project", "--python", "3.14", "python")
+        } else {
+            $fallback = Find-NonWindowsAppsPython
+            if ($null -ne $fallback) {
+                Write-Step "Using non-WindowsApps Python fallback: $($fallback.Command)"
+                $invokeCommand = [string]$fallback.Command
+                $invokePrefix = @($fallback.Prefix)
+            }
         }
     }
-    if (-not $pythonCommand) {
+    if (-not $invokeCommand) {
         if ($script:DryRun) {
-            Write-DryRun "python launcher not found; would run: uv python install 3.14 and then python $bootstrapScript --repo-dir $RepoRoot"
+            Write-DryRun "python launcher not found (WindowsApps Store stub ignored); would delegate to scripts/win11/bootstrap_win11.py --dry-run for checkpoint SHA-256 and _native.pyd dry-run checks after installing Python 3.14 or uv"
             return
         }
-        throw "Python 3.14 launcher not found. Install Python 3.14 or uv first."
+        throw "No usable Python 3.14 launcher found (WindowsApps Store stub is ignored). Install Python 3.14 or uv first."
     }
 
     $bootstrapArgs = @($bootstrapScript, "--repo-dir", $RepoRoot)
@@ -465,7 +532,17 @@ function Invoke-BootstrapPython {
     if ($RebuildNative) {
         $bootstrapArgs += "--rebuild-native"
     }
-    Invoke-External -FilePath $pythonCommand -Arguments ($pythonPrefix + $bootstrapArgs) | Out-Null
+    if ($script:DryRun) {
+        $delegateDisplay = "$invokeCommand " + (($invokePrefix + $bootstrapArgs) -join " ")
+        Write-DryRun "delegating to bootstrap_win11.py --dry-run (checkpoint SHA-256 + _native.pyd checks): $delegateDisplay"
+        & $invokeCommand @($invokePrefix + $bootstrapArgs)
+        $delegateCode = $LASTEXITCODE
+        if ($delegateCode -ne 0) {
+            throw "bootstrap_win11.py --dry-run failed with exit code $delegateCode"
+        }
+        return
+    }
+    Invoke-External -FilePath $invokeCommand -Arguments ($invokePrefix + $bootstrapArgs) | Out-Null
 }
 
 Write-Step "balatro-fsd Windows 11 bootstrap (dry-run=$($script:DryRun))"
