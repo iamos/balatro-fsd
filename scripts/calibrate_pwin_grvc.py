@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-if "cuda" not in " ".join(sys.argv).lower():
+_ARGV_LOWER = " ".join(sys.argv).lower()
+if "cuda" not in _ARGV_LOWER and "v38c-auto" not in _ARGV_LOWER:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +24,12 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from balatro_fsd.cli_presets import (  # noqa: E402
+    CALIBRATE_PRESET_NAMES,
+    CALIBRATE_SCRIPT,
+    effective_config_json,
+    parse_args_with_preset,
+)
 from balatro_fsd.review.grvc_calibration import (  # noqa: E402
     calibrate_pwin_head,
     collect_greedy_calibration,
@@ -34,10 +41,34 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--use-ema", action="store_true")
     parser.add_argument("--torch-threads", type=int, default=2)
+    parser.add_argument(
+        "--preset",
+        choices=CALIBRATE_PRESET_NAMES,
+        default=argparse.SUPPRESS,
+        help="Named CLI preset; explicit flags override preset values.",
+    )
+    parser.add_argument(
+        "--print-effective-config",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Print final resolved config as sorted JSON and exit 0 without running.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="GRVC p_win calibration utility")
+    parser.add_argument(
+        "--preset",
+        choices=CALIBRATE_PRESET_NAMES,
+        default=None,
+        help="Named CLI preset (accepted before or after the subcommand).",
+    )
+    parser.add_argument(
+        "--print-effective-config",
+        action="store_true",
+        default=False,
+        help="Print final resolved config as sorted JSON and exit 0 without running.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     collect = sub.add_parser("collect", help="collect greedy full-game calibration NPZ")
@@ -69,7 +100,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parse_args_with_preset(parser, CALIBRATE_SCRIPT, argv)
+    except ValueError as exc:
+        print(f"[grvc] rejected: {exc}", file=sys.stderr)
+        return 2
+    if bool(getattr(args, "print_effective_config", False)):
+        print(effective_config_json(args))
+        return 0
     try:
         if args.command == "collect":
             summary: dict[str, Any] = collect_greedy_calibration(

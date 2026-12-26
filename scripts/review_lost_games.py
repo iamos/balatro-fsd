@@ -20,8 +20,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# Hide CUDA unless explicitly requested (allows CPU/MPS review cleanly).
-if "cuda" not in " ".join(sys.argv).lower():
+# Hide CUDA unless explicitly requested or auto preset may select it.
+_ARGV_LOWER = " ".join(sys.argv).lower()
+if "cuda" not in _ARGV_LOWER and "v38c-auto" not in _ARGV_LOWER:
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -30,6 +31,12 @@ _SRC_DIR = _REPO_ROOT / "src"
 if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
+from balatro_fsd.cli_presets import (  # noqa: E402
+    REVIEW_PRESET_NAMES,
+    REVIEW_SCRIPT,
+    effective_config_json,
+    parse_args_with_preset,
+)
 from balatro_fsd.review.postgame_review import (  # noqa: E402
     EXIT_TRAIN_MAX_INDEX,
     ReviewConfig,
@@ -140,6 +147,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="fast CPU-only end-to-end check (2 seeds, K=4, max 2 inflections)",
     )
+    parser.add_argument(
+        "--preset",
+        choices=REVIEW_PRESET_NAMES,
+        default=None,
+        help="Named CLI preset; explicit flags override preset values.",
+    )
+    parser.add_argument(
+        "--print-effective-config",
+        action="store_true",
+        help="Print final resolved config as sorted JSON and exit 0 without running.",
+    )
     return parser
 
 
@@ -219,7 +237,14 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parse_args_with_preset(parser, REVIEW_SCRIPT, argv)
+    except ValueError as exc:
+        print(f"[review] rejected: {exc}", file=sys.stderr)
+        return 2
+    if bool(getattr(args, "print_effective_config", False)):
+        print(effective_config_json(args))
+        return 0
     try:
         config = args_to_config(args)
         config.validate()

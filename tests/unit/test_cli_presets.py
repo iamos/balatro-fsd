@@ -1,0 +1,803 @@
+"""Unit tests for CLI presets, 2-pass argparse, effective config, and pipeline plan."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+
+from balatro_fsd import cli_presets
+
+try:
+    import numpy as np
+    import torch
+except ImportError:  # pragma: no cover - lightweight Python env
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+
+HAS_TORCH_AND_NUMPY = torch is not None and np is not None
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+class _FakeMpsBackend:
+    def __init__(self, available: bool) -> None:
+        self._available = available
+
+    def is_available(self) -> bool:
+        return self._available
+
+
+class _FakeCuda:
+    def __init__(self, available: bool) -> None:
+        self._available = available
+
+    def is_available(self) -> bool:
+        return self._available
+
+
+def _fake_torch(*, mps: bool = False, cuda: bool = False) -> Any:
+    return types.SimpleNamespace(
+        backends=types.SimpleNamespace(mps=_FakeMpsBackend(mps)),
+        cuda=_FakeCuda(cuda),
+    )
+
+
+def _ensure_native_stub() -> None:
+    """Allow importing train_token_ppo for parser tests when worktree has no _native."""
+    try:
+        import balatro_fsd._native  # noqa: F401
+        return
+    except Exception:
+        pass
+    mod = types.ModuleType("balatro_fsd._native")
+
+    class _Dummy:
+        pass
+
+    for name in ("NativeHybridVecEnv", "NativeEvalArena", "NativeClosedLoopRollout"):
+        setattr(mod, name, _Dummy)
+    for name in (
+        "encode_hybrid_obs_and_mask_json",
+        "encode_entity_tokens_json",
+        "estimate_boss_impact_json",
+        "physics_summary_json",
+        "load_warmstart_jsonl",
+    ):
+        setattr(mod, name, lambda *_a, **_k: "{}")
+    mod.hybrid_obs_dim = lambda: 1
+    mod.num_macro_actions = lambda: 36
+    sys.modules["balatro_fsd._native"] = mod
+
+
+def _load_script(name: str):
+    path = SCRIPTS / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_test_script_{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _parse(parser, argv: list[str], script: str, *, torch_module=None, physical_cores=8):
+    return cli_presets.parse_args_with_preset(
+        parser,
+        script,
+        argv,
+        torch_module=torch_module,
+        physical_cores=physical_cores,
+    )
+
+
+def _without_preset_fields(ns: Any) -> dict[str, Any]:
+    data = dict(vars(ns))
+    data.pop("preset", None)
+    data.pop("print_effective_config", None)
+    return data
+
+
+class TestReviewPresetValidation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.review = _load_script("review_lost_games")
+
+    def test_review_preset_keys_match_real_parser_dests(self) -> None:
+        review_parser = self.review.build_parser()
+        for name in cli_presets.REVIEW_PRESET_NAMES:
+            preset = cli_presets.get_preset(
+                cli_presets.REVIEW_SCRIPT,
+                name,
+                torch_module=_fake_torch(mps=True),
+                physical_cores=8,
+            )
+            cli_presets.validate_preset_keys(
+                cli_presets.REVIEW_SCRIPT, name, preset, review_parser
+            )
+
+    def test_review_unknown_preset_key_raises_value_error(self) -> None:
+        review_parser = self.review.build_parser()
+        preset = cli_presets.get_preset(
+            cli_presets.REVIEW_SCRIPT, "v38c-mps", physical_cores=8
+        )
+        bad = dict(preset)
+        bad["rollout_enigne"] = "pool"
+        with self.assertRaises(ValueError):
+            cli_presets.validate_preset_keys(
+                cli_presets.REVIEW_SCRIPT, "v38c-mps", bad, review_parser
+            )
+        with self.assertRaises(ValueError):
+            cli_presets.get_preset(cli_presets.REVIEW_SCRIPT, "does-not-exist")
+
+    def test_auto_device_and_safe_rayon_detection(self) -> None:
+        self.assertEqual(
+            cli_presets.resolve_auto_device(_fake_torch(mps=True, cuda=True)), "mps"
+        )
+        self.assertEqual(
+            cli_presets.resolve_auto_device(_fake_torch(cuda=True)), "cuda"
+        )
+        self.assertEqual(cli_presets.resolve_auto_device(_fake_torch()), "cpu")
+        self.assertEqual(cli_presets.detect_safe_rayon_threads(2), 1)
+        self.assertEqual(cli_presets.detect_safe_rayon_threads(8), 4)
+        self.assertEqual(cli_presets.detect_safe_rayon_threads(24), 8)
+        self.assertEqual(cli_presets.detect_safe_rayon_threads(64), 8)
+
+
+class TestReviewPresetArgparse(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.review = _load_script("review_lost_games")
+
+    def test_no_preset_equals_legacy_and_legacy_defaults_unchanged(self) -> None:
+        p1 = self.review.build_parser()
+        a1 = p1.parse_args(["--checkpoint", "ckpt.pt"])
+        self.assertEqual(_without_preset_fields(a1)["device"], "cpu")
+        self.assertEqual(_without_preset_fields(a1)["rollout_engine"], "legacy")
+        self.assertEqual(_without_preset_fields(a1)["pool_subpools"], 1)
+        self.assertEqual(_without_preset_fields(a1)["pool_slots"], 1024)
+        self.assertEqual(_without_preset_fields(a1)["replay_slots"], 1)
+        self.assertEqual(_without_preset_fields(a1)["n_slots"], 4)
+        self.assertEqual(_without_preset_fields(a1)["candidates_m"], 4)
+        self.assertEqual(_without_preset_fields(a1)["rollouts_k"], 16)
+        self.assertEqual(_without_preset_fields(a1)["max_inflections_per_seed"], 8)
+        self.assertFalse(_without_preset_fields(a1)["save_all_candidates"])
+        self.assertEqual(
+            _without_preset_fields(a1),
+            _without_preset_fields(
+                _parse(
+                    self.review.build_parser(),
+                    ["--checkpoint", "ckpt.pt"],
+                    cli_presets.REVIEW_SCRIPT,
+                )
+            ),
+        )
+        a_legacy = _parse(
+            self.review.build_parser(),
+            ["--checkpoint", "ckpt.pt", "--preset", "legacy"],
+            cli_presets.REVIEW_SCRIPT,
+        )
+        self.assertEqual(_without_preset_fields(a1), _without_preset_fields(a_legacy))
+
+    def test_v38c_device_presets_and_explicit_override(self) -> None:
+        expected = {
+            "v38c-mps": ("mps", 2, 512, False),
+            "v38c-cuda": ("cuda", 3, 512, True),
+            "v38c-cpu": ("cpu", 1, 1024, False),
+        }
+        for preset, (dev, k, s, stream) in expected.items():
+            ns = _parse(
+                self.review.build_parser(),
+                ["--checkpoint", "ckpt.pt", "--preset", preset],
+                cli_presets.REVIEW_SCRIPT,
+                physical_cores=8,
+            )
+            self.assertEqual(ns.device, dev)
+            self.assertEqual(ns.rollout_engine, "pool")
+            self.assertEqual(ns.pool_subpools, k)
+            self.assertEqual(ns.pool_slots, s)
+            self.assertEqual(ns.cuda_copy_stream, stream)
+            self.assertEqual(ns.replay_slots, 64)
+            self.assertEqual(ns.n_slots, 128)
+            self.assertEqual(ns.rayon_threads, 4)
+            self.assertEqual(ns.candidates_m, 6)
+            self.assertEqual(ns.rollouts_k, 32)
+            self.assertEqual(ns.max_inflections_per_seed, 16)
+            self.assertEqual(ns.sell_multi_round_blinds, 2)
+            self.assertTrue(ns.save_all_candidates)
+            self.assertTrue(ns.use_ema)
+        # explicit flags win over preset
+        ns = _parse(
+            self.review.build_parser(),
+            [
+                "--checkpoint",
+                "ckpt.pt",
+                "--preset",
+                "v38c-mps",
+                "--device",
+                "cpu",
+                "--pool-slots",
+                "256",
+                "--pool-subpools",
+                "1",
+                "--rollout-engine",
+                "legacy",
+                "--candidates-m",
+                "2",
+                "--rayon-threads",
+                "3",
+            ],
+            cli_presets.REVIEW_SCRIPT,
+            physical_cores=8,
+        )
+        self.assertEqual(ns.device, "cpu")
+        self.assertEqual(ns.pool_slots, 256)
+        self.assertEqual(ns.pool_subpools, 1)
+        self.assertEqual(ns.rollout_engine, "legacy")
+        self.assertEqual(ns.candidates_m, 2)
+        self.assertEqual(ns.rayon_threads, 3)
+        # auto preset resolves mocked devices
+        for torch_mod, dev, k, s, stream in (
+            (_fake_torch(mps=True), "mps", 2, 512, False),
+            (_fake_torch(cuda=True), "cuda", 3, 512, True),
+            (_fake_torch(), "cpu", 1, 1024, False),
+        ):
+            auto = _parse(
+                self.review.build_parser(),
+                ["--checkpoint", "ckpt.pt", "--preset", "v38c-auto"],
+                cli_presets.REVIEW_SCRIPT,
+                torch_module=torch_mod,
+                physical_cores=24,
+            )
+            self.assertEqual(auto.device, dev)
+            self.assertEqual(auto.pool_subpools, k)
+            self.assertEqual(auto.pool_slots, s)
+            self.assertEqual(auto.cuda_copy_stream, stream)
+            self.assertEqual(auto.rayon_threads, 8)
+
+    def test_review_print_effective_config(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.review.main(
+                [
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--preset",
+                    "v38c-cpu",
+                    "--print-effective-config",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(list(payload.keys()), sorted(payload.keys()))
+        self.assertEqual(payload["device"], "cpu")
+        self.assertEqual(payload["pool_subpools"], 1)
+        self.assertEqual(payload["candidates_m"], 6)
+
+
+@unittest.skipUnless(HAS_TORCH_AND_NUMPY, "torch+numpy required")
+class TestPresetValidation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _ensure_native_stub()
+        cls.review = _load_script("review_lost_games")
+        cls.train = _load_script("train_token_ppo")
+        cls.calibrate = _load_script("calibrate_pwin_grvc")
+
+    def test_all_preset_keys_match_real_parser_dests(self) -> None:
+        review_parser = self.review.build_parser()
+        for name in cli_presets.REVIEW_PRESET_NAMES:
+            preset = cli_presets.get_preset(
+                cli_presets.REVIEW_SCRIPT,
+                name,
+                torch_module=_fake_torch(mps=True),
+                physical_cores=8,
+            )
+            cli_presets.validate_preset_keys(
+                cli_presets.REVIEW_SCRIPT, name, preset, review_parser
+            )
+        train_parser = self.train.build_parser()
+        for name in cli_presets.TRAIN_PRESET_NAMES:
+            preset = cli_presets.get_preset(
+                cli_presets.TRAIN_SCRIPT,
+                name,
+                torch_module=_fake_torch(mps=True),
+                physical_cores=8,
+            )
+            cli_presets.validate_preset_keys(
+                cli_presets.TRAIN_SCRIPT, name, preset, train_parser
+            )
+        cal_parser = self.calibrate.build_parser()
+        subs = cli_presets._subparsers(cal_parser)  # noqa: SLF001
+        for sub in ("collect", "train"):
+            preset = cli_presets.get_preset(
+                cli_presets.CALIBRATE_SCRIPT,
+                "v38c-auto",
+                subcommand=sub,
+                torch_module=_fake_torch(mps=True),
+                physical_cores=8,
+            )
+            cli_presets.validate_preset_keys(
+                cli_presets.CALIBRATE_SCRIPT,
+                "v38c-auto",
+                preset,
+                subs[sub],
+                subcommand=sub,
+            )
+
+    def test_unknown_preset_key_raises_value_error(self) -> None:
+        train_parser = self.train.build_parser()
+        tbad = dict(cli_presets.get_preset(cli_presets.TRAIN_SCRIPT, "legacy"))
+        tbad["gise_tauu"] = 0.15
+        with self.assertRaises(ValueError):
+            cli_presets.validate_preset_keys(
+                cli_presets.TRAIN_SCRIPT, "legacy", tbad, train_parser
+            )
+        cal_parser = self.calibrate.build_parser()
+        csubs = cli_presets._subparsers(cal_parser)  # noqa: SLF001
+        cbad = dict(
+            cli_presets.get_preset(
+                cli_presets.CALIBRATE_SCRIPT, "v38c-auto", subcommand="collect"
+            )
+        )
+        cbad["max_sample_per_seed"] = 32
+        with self.assertRaises(ValueError):
+            cli_presets.validate_preset_keys(
+                cli_presets.CALIBRATE_SCRIPT,
+                "v38c-auto",
+                cbad,
+                csubs["collect"],
+                subcommand="collect",
+            )
+
+
+@unittest.skipUnless(HAS_TORCH_AND_NUMPY, "torch+numpy required")
+class TestTrainPresetArgparse(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _ensure_native_stub()
+        cls.train = _load_script("train_token_ppo")
+
+    def test_train_legacy_defaults_and_v38c_auto_override(self) -> None:
+        base = self.train.build_parser().parse_args(["--stage", "ppo"])
+        base_cfg = _without_preset_fields(base)
+        self.assertEqual(base_cfg["exit_loss_mode"], "hard_ce")
+        self.assertFalse(base_cfg["gise_se_weight"])
+        self.assertEqual(base_cfg["warmstart_shrink_alpha"], 1.0)
+        self.assertEqual(base_cfg["warmstart_perturb_std"], 0.0)
+        legacy = _parse(
+            self.train.build_parser(),
+            ["--stage", "ppo", "--preset", "legacy"],
+            cli_presets.TRAIN_SCRIPT,
+        )
+        self.assertEqual(base_cfg, _without_preset_fields(legacy))
+        auto = _parse(
+            self.train.build_parser(),
+            ["--stage", "ppo", "--preset", "v38c-auto"],
+            cli_presets.TRAIN_SCRIPT,
+            torch_module=_fake_torch(mps=True),
+            physical_cores=8,
+        )
+        self.assertEqual(auto.device, "mps")
+        self.assertEqual(auto.exit_loss_mode, "gise_soft_kl")
+        self.assertEqual(auto.gise_tau, 0.15)
+        self.assertEqual(auto.gise_hard_anchor_coef, 0.25)
+        self.assertTrue(auto.gise_se_weight)
+        self.assertEqual(auto.warmstart_shrink_alpha, 1.0)
+        self.assertEqual(auto.warmstart_perturb_std, 0.0)
+        self.assertTrue(auto.init_from_ema)
+        self.assertEqual(auto.obs_version, "v9_all_deck")
+        self.assertEqual(auto.policy_head_mode, "pointer_v1")
+        self.assertTrue(auto.enable_subset_scorer)
+        self.assertEqual(auto.exit_coef, 0.12)
+        self.assertFalse(auto.amp_bf16)
+        merged = _parse(
+            self.train.build_parser(),
+            [
+                "--stage",
+                "ppo",
+                "--preset",
+                "v38c-auto",
+                "--device",
+                "cpu",
+                "--exit-loss-mode",
+                "hard_ce",
+                "--gise-tau",
+                "0.3",
+                "--gise-hard-anchor-coef",
+                "0.5",
+                "--warmstart-shrink-alpha",
+                "0.99",
+                "--warmstart-perturb-std",
+                "0.001",
+            ],
+            cli_presets.TRAIN_SCRIPT,
+            torch_module=_fake_torch(mps=True),
+            physical_cores=8,
+        )
+        self.assertEqual(merged.device, "cpu")
+        self.assertEqual(merged.exit_loss_mode, "hard_ce")
+        self.assertEqual(merged.gise_tau, 0.3)
+        self.assertEqual(merged.gise_hard_anchor_coef, 0.5)
+        self.assertEqual(merged.warmstart_shrink_alpha, 0.99)
+        self.assertEqual(merged.warmstart_perturb_std, 0.001)
+
+    def test_train_print_effective_config(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.train.main(
+                [
+                    "--stage",
+                    "ppo",
+                    "--preset",
+                    "v38c-auto",
+                    "--device",
+                    "cpu",
+                    "--print-effective-config",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(list(payload.keys()), sorted(payload.keys()))
+        self.assertEqual(payload["device"], "cpu")
+        self.assertEqual(payload["exit_loss_mode"], "gise_soft_kl")
+        self.assertEqual(payload["gise_tau"], 0.15)
+
+
+@unittest.skipUnless(HAS_TORCH_AND_NUMPY, "torch+numpy required")
+class TestCalibratePresetArgparse(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.calibrate = _load_script("calibrate_pwin_grvc")
+
+    def test_calibrate_defaults_and_v38c_auto(self) -> None:
+        p = self.calibrate.build_parser()
+        base = p.parse_args(
+            ["collect", "--checkpoint", "ckpt.pt", "--out", "out.npz"]
+        )
+        self.assertEqual(base.device, "cpu")
+        self.assertEqual(base.seeds_start, 0)
+        self.assertEqual(base.num_seeds, 50)
+        self.assertEqual(base.n_slots, 128)
+        self.assertEqual(base.max_samples_per_seed, 64)
+        self.assertFalse(base.use_ema)
+        for torch_mod, dev in (
+            (_fake_torch(mps=True), "mps"),
+            (_fake_torch(cuda=True), "cuda"),
+            (_fake_torch(), "cpu"),
+        ):
+            ns = _parse(
+                self.calibrate.build_parser(),
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v38c-auto",
+                ],
+                cli_presets.CALIBRATE_SCRIPT,
+                torch_module=torch_mod,
+                physical_cores=8,
+            )
+            self.assertEqual(ns.device, dev)
+            self.assertTrue(ns.use_ema)
+            self.assertEqual(ns.seeds_start, 0)
+            self.assertEqual(ns.num_seeds, 1800)
+            self.assertEqual(ns.n_slots, 128)
+            self.assertEqual(ns.max_samples_per_seed, 32)
+        # val split + explicit overrides win over preset
+        ns = _parse(
+            self.calibrate.build_parser(),
+            [
+                "collect",
+                "--checkpoint",
+                "ckpt.pt",
+                "--out",
+                "val.npz",
+                "--preset",
+                "v38c-auto",
+                "--device",
+                "cpu",
+                "--seeds-start",
+                "1800",
+                "--num-seeds",
+                "200",
+                "--n-slots",
+                "64",
+            ],
+            cli_presets.CALIBRATE_SCRIPT,
+            torch_module=_fake_torch(mps=True),
+            physical_cores=8,
+        )
+        self.assertEqual(ns.device, "cpu")
+        self.assertEqual(ns.seeds_start, 1800)
+        self.assertEqual(ns.num_seeds, 200)
+        self.assertEqual(ns.n_slots, 64)
+        self.assertEqual(ns.max_samples_per_seed, 32)
+        # train subcommand
+        tr = _parse(
+            self.calibrate.build_parser(),
+            [
+                "train",
+                "--checkpoint",
+                "ckpt.pt",
+                "--train-data",
+                "tr.npz",
+                "--val-data",
+                "va.npz",
+                "--out-checkpoint",
+                "out.pt",
+                "--preset",
+                "v38c-auto",
+            ],
+            cli_presets.CALIBRATE_SCRIPT,
+            torch_module=_fake_torch(mps=True),
+            physical_cores=8,
+        )
+        self.assertEqual(tr.device, "mps")
+        self.assertTrue(tr.use_ema)
+        self.assertEqual(tr.epochs, 20)
+        self.assertEqual(tr.lr, 1.0e-3)
+        self.assertEqual(tr.batch_size, 512)
+        tr2 = _parse(
+            self.calibrate.build_parser(),
+            [
+                "train",
+                "--checkpoint",
+                "ckpt.pt",
+                "--train-data",
+                "tr.npz",
+                "--val-data",
+                "va.npz",
+                "--out-checkpoint",
+                "out.pt",
+                "--preset",
+                "v38c-auto",
+                "--epochs",
+                "5",
+                "--lr",
+                "0.002",
+            ],
+            cli_presets.CALIBRATE_SCRIPT,
+            torch_module=_fake_torch(mps=True),
+            physical_cores=8,
+        )
+        self.assertEqual(tr2.epochs, 5)
+        self.assertEqual(tr2.lr, 0.002)
+
+    def test_calibrate_print_effective_config_both_positions(self) -> None:
+        for argv in (
+            [
+                "collect",
+                "--checkpoint",
+                "ckpt.pt",
+                "--out",
+                "out.npz",
+                "--preset",
+                "v38c-auto",
+                "--device",
+                "cpu",
+                "--print-effective-config",
+            ],
+            [
+                "--preset",
+                "v38c-auto",
+                "collect",
+                "--checkpoint",
+                "ckpt.pt",
+                "--out",
+                "out.npz",
+                "--device",
+                "cpu",
+                "--print-effective-config",
+            ],
+        ):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = self.calibrate.main(argv)
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(list(payload.keys()), sorted(payload.keys()))
+            self.assertEqual(payload["command"], "collect")
+            self.assertEqual(payload["num_seeds"], 1800)
+            self.assertEqual(payload["max_samples_per_seed"], 32)
+
+
+class TestPipelineDryRunAndGate(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pipeline = _load_script("run_v38_pipeline")
+
+    def test_dry_run_plan_mps_cuda_cpu_and_auto_mock(self) -> None:
+        for preset, dev in (
+            ("v38c-mps", "mps"),
+            ("v38c-cuda", "cuda"),
+            ("v38c-cpu", "cpu"),
+        ):
+            plan = self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/entity_token_v38b_seg2.pt",
+                run_name="v38c",
+                preset=preset,
+            )
+            self.assertEqual(plan["resolved_device"], dev)
+            self.assertEqual(
+                [s["name"] for s in plan["stages"]], ["grvc", "reanalyze", "train"]
+            )
+            grvc_cmds = [c["command"] for c in plan["stages"][0]["commands"]]
+            self.assertEqual(len(grvc_cmds), 3)
+            self.assertTrue(all(c[0] == "python" for c in grvc_cmds))
+            self.assertIn("--device", grvc_cmds[0])
+            self.assertEqual(grvc_cmds[0][grvc_cmds[0].index("--device") + 1], dev)
+            self.assertEqual(
+                grvc_cmds[0][grvc_cmds[0].index("--seeds-start") + 1], "0"
+            )
+            self.assertEqual(
+                grvc_cmds[0][grvc_cmds[0].index("--num-seeds") + 1], "1800"
+            )
+            self.assertEqual(
+                grvc_cmds[1][grvc_cmds[1].index("--seeds-start") + 1], "1800"
+            )
+            self.assertEqual(
+                grvc_cmds[1][grvc_cmds[1].index("--num-seeds") + 1], "200"
+            )
+            review_cmd = plan["stages"][1]["commands"][0]["command"]
+            self.assertEqual(review_cmd[1], "scripts/review_lost_games.py")
+            self.assertEqual(
+                review_cmd[review_cmd.index("--preset") + 1], preset
+            )
+            self.assertEqual(
+                review_cmd[review_cmd.index("--num-seeds") + 1], "2000"
+            )
+            self.assertNotIn("--save-all-candidates", review_cmd)
+            train_cmd = plan["stages"][2]["commands"][0]["command"]
+            self.assertEqual(train_cmd[1], "scripts/train_token_ppo.py")
+            self.assertEqual(train_cmd[train_cmd.index("--stage") + 1], "ppo")
+            self.assertEqual(train_cmd[train_cmd.index("--preset") + 1], "v38c-auto")
+            self.assertEqual(train_cmd[train_cmd.index("--device") + 1], dev)
+            self.assertIn("artifacts/v38c/entity_token_v38c_final.pt", plan["expected_outputs"])
+            self.assertIn(
+                "artifacts/v38c/v38c_grvc_calibrated.pt", plan["expected_outputs"]
+            )
+            self.assertIn(
+                "artifacts/v38c/v38c_exit_all_candidates.jsonl", plan["expected_outputs"]
+            )
+        for torch_mod, dev in (
+            (_fake_torch(mps=True), "mps"),
+            (_fake_torch(cuda=True), "cuda"),
+            (_fake_torch(), "cpu"),
+        ):
+            plan = self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/ckpt.pt",
+                run_name="run",
+                preset="v38c-auto",
+                torch_module=torch_mod,
+            )
+            self.assertEqual(plan["resolved_device"], dev)
+            self.assertTrue(all("--preset" in c["command"] for s in plan["stages"] for c in s["commands"]))
+
+    def test_from_step_and_cli_dry_run(self) -> None:
+        plan_re = self.pipeline.build_pipeline_plan(
+            checkpoint="artifacts/ckpt.pt",
+            run_name="v38c",
+            preset="v38c-cpu",
+            from_step="reanalyze",
+        )
+        self.assertEqual([s["name"] for s in plan_re["stages"]], ["reanalyze", "train"])
+        review_cmd = plan_re["stages"][0]["commands"][0]["command"]
+        self.assertIn("artifacts/v38c/v38c_grvc_calibrated.pt", review_cmd)
+        plan_tr = self.pipeline.build_pipeline_plan(
+            checkpoint="artifacts/ckpt.pt",
+            run_name="v38c",
+            preset="v38c-cpu",
+            from_step="train",
+        )
+        self.assertEqual([s["name"] for s in plan_tr["stages"]], ["train"])
+        train_cmd = plan_tr["stages"][0]["commands"][0]["command"]
+        self.assertIn("artifacts/v38c/v38c_grvc_calibrated.pt", train_cmd)
+        self.assertIn("artifacts/v38c/v38c_exit_all_candidates.jsonl", train_cmd)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.pipeline.main(
+                [
+                    "--checkpoint",
+                    "artifacts/ckpt.pt",
+                    "--run-name",
+                    "v38c",
+                    "--preset",
+                    "v38c-cuda",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["resolved_device"], "cuda")
+        self.assertEqual(len(payload["stages"]), 3)
+        self.assertEqual(payload["stages"][0]["commands"][0]["command"][0], "python")
+
+    def test_grvc_gate_pass_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            good = tmp / "good.json"
+            good.write_text(
+                json.dumps(
+                    {
+                        "val": {"after": {"valECE": 0.05}},
+                        "train": {"after": {"valECE": 0.06}},
+                        "policy_logits_max_abs_diff": 0.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ok, details = self.pipeline.check_grvc_gate(good)
+            self.assertTrue(ok, details)
+            for report in (
+                {
+                    "val": {"after": {"valECE": 0.09}},
+                    "train": {"after": {"valECE": 0.09}},
+                    "policy_logits_max_abs_diff": 0.0,
+                },
+                {
+                    "val": {"after": {"valECE": 0.05}},
+                    "train": {"after": {"valECE": 0.07}},
+                    "policy_logits_max_abs_diff": 0.0,
+                },
+                {
+                    "val": {"after": {"valECE": 0.05}},
+                    "train": {"after": {"valECE": 0.05}},
+                    "policy_logits_max_abs_diff": 1.0e-6,
+                },
+            ):
+                path = tmp / "bad.json"
+                path.write_text(json.dumps(report), encoding="utf-8")
+                ok, _details = self.pipeline.check_grvc_gate(path)
+                self.assertFalse(ok)
+            ok, _details = self.pipeline.check_grvc_gate(tmp / "missing.json")
+            self.assertFalse(ok)
+            ok, details = self.pipeline.check_grvc_gate(
+                {
+                    "val_ece": 0.05,
+                    "train_ece": 0.06,
+                    "policy_logits_max_abs_diff": 0.0,
+                }
+            )
+            self.assertTrue(ok, details)
+            ok, _details = self.pipeline.check_grvc_gate(
+                {
+                    "valECE": 0.05,
+                    "train": {"trainECE": 0.06},
+                    "policy_logits": {"max_abs_diff": 0.0},
+                }
+            )
+            self.assertTrue(ok)
+            # Strict boundary checks: equality at thresholds must fail.
+            ok, _details = self.pipeline.check_grvc_gate(
+                {
+                    "val_ece": 0.08,
+                    "train_ece": 0.08,
+                    "policy_logits_max_abs_diff": 0.0,
+                }
+            )
+            self.assertFalse(ok)
+            ok, _details = self.pipeline.check_grvc_gate(
+                {
+                    "val_ece": 0.05,
+                    "train_ece": 0.065,
+                    "policy_logits_max_abs_diff": 0.0,
+                }
+            )
+            self.assertFalse(ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

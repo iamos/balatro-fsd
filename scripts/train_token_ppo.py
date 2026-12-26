@@ -17,6 +17,12 @@ _REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
 if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
+from balatro_fsd.cli_presets import (  # noqa: E402
+    TRAIN_PRESET_NAMES,
+    TRAIN_SCRIPT,
+    effective_config_json,
+    parse_args_with_preset,
+)
 from balatro_fsd.training.hardware import *  # noqa: F401,F403
 from balatro_fsd.training.hardware import _probe_cuda_microbatch, _read_sysctl_int
 from balatro_fsd.training.native_collector import *  # noqa: F401,F403
@@ -39,7 +45,7 @@ from balatro_fsd.training.ppo_trainer import (
 )
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", choices=["dryrun", "critic", "ppo"], required=True)
     parser.add_argument(
@@ -1015,8 +1021,30 @@ def main() -> None:
         ),
     )
     parser.add_argument("--ppo-total-cycles", type=int, default=6)
+    parser.add_argument(
+        "--preset",
+        choices=TRAIN_PRESET_NAMES,
+        default=None,
+        help="Named CLI preset; explicit flags override preset values.",
+    )
+    parser.add_argument(
+        "--print-effective-config",
+        action="store_true",
+        help="Print final resolved config as sorted JSON and exit 0 without running.",
+    )
+    return parser
 
-    args = parser.parse_args()
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        args = parse_args_with_preset(parser, TRAIN_SCRIPT, argv)
+    except ValueError as exc:
+        print(f"[train] rejected: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    if bool(getattr(args, "print_effective_config", False)):
+        print(effective_config_json(args))
+        return 0
     auto_hw_record = finalize_hardware_args(args)
     if auto_hw_record.get("enabled"):
         detected = auto_hw_record.get("detected") or {}
@@ -1049,8 +1077,9 @@ def main() -> None:
         run_critic(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
     else:
         run_ppo(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
 
