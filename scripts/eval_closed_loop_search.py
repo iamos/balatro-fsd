@@ -769,6 +769,29 @@ def _build_shop_candidates(
     return chosen[: max(2, int(args.shop_top_k))]
 
 
+def _should_trigger_combat_rollout(
+    hands_left: int,
+    is_boss: bool,
+    gap_prob: float,
+    *,
+    combat_trigger_hands: int,
+    combat_gap_threshold: float,
+    combat_trigger_hands_left_max: int | None = None,
+) -> bool:
+    """Return True if combat closed-loop rollout should run for this decision.
+
+    When ``combat_trigger_hands_left_max`` is ``>= 1``, it acts as a strict
+    pinpoint gate (only trigger when ``hands_left <= N``; 0ms Greedy otherwise
+    even on Boss blinds or small top-2 gaps). When ``None`` or ``<= 0``,
+    preserves legacy ``low_hands or is_boss or gap_small`` behavior.
+    """
+    if combat_trigger_hands_left_max is not None and int(combat_trigger_hands_left_max) > 0:
+        return int(hands_left) <= int(combat_trigger_hands_left_max)
+    low_hands = int(hands_left) <= int(combat_trigger_hands)
+    gap_small = float(gap_prob) <= float(combat_gap_threshold)
+    return bool(low_hands or is_boss or gap_small)
+
+
 def _run_eval(
     *,
     model: Any,
@@ -994,9 +1017,14 @@ def _run_eval(
                 for row in np.nonzero(selecting)[0].tolist():
                     dec = agl._decode_global_row(global_f[row])
                     is_boss = bool(dec.get("is_boss"))
-                    gap_small = bool(float(gap_prob[row]) <= float(args.combat_gap_threshold))
-                    low_hands = int(hands_left[row]) <= int(args.combat_trigger_hands)
-                    if low_hands or is_boss or gap_small:
+                    if _should_trigger_combat_rollout(
+                        hands_left=int(hands_left[row]),
+                        is_boss=is_boss,
+                        gap_prob=float(gap_prob[row]),
+                        combat_trigger_hands=int(args.combat_trigger_hands),
+                        combat_gap_threshold=float(args.combat_gap_threshold),
+                        combat_trigger_hands_left_max=args.combat_trigger_hands_left_max,
+                    ):
                         trigger_rows.append(row)
                 if trigger_rows:
                     max_c = max(2, int(args.combat_top_k))
@@ -1490,6 +1518,15 @@ def main() -> None:
     parser.add_argument("--combat-top-play", type=int, default=3)
     parser.add_argument("--combat-top-disc", type=int, default=2)
     parser.add_argument("--combat-trigger-hands", type=int, default=2)
+    parser.add_argument(
+        "--combat-trigger-hands-left-max",
+        type=int,
+        default=None,
+        help=(
+            "Optional strict pinpoint gate: when >= 1, trigger combat rollout "
+            "ONLY if hands_left <= N (ignores is_boss and gap_prob)."
+        ),
+    )
     parser.add_argument("--combat-gap-threshold", type=float, default=0.15)
     parser.add_argument("--shop-top-k", type=int, default=5)
     parser.add_argument(
@@ -1640,6 +1677,7 @@ def main() -> None:
             "shop_rollout_worlds": int(args.shop_rollout_worlds),
             "search_budget_ms": min(float(args.search_budget_ms), 1000.0),
             "combat_top_k": int(args.combat_top_k),
+            "combat_trigger_hands_left_max": args.combat_trigger_hands_left_max,
             "shop_top_k": int(args.shop_top_k),
             "shop_trigger_mode": args.shop_trigger_mode,
             "rollout_max_play_actions": int(args.rollout_max_play_actions),

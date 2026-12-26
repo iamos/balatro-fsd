@@ -100,6 +100,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 9. &Game direct token encoder rewrite: Rejected (<0.01s/cyc gain vs large maintenance surface).
 10. Blind d_model scaling (d=256 -> 384+) while L0..L3 E90 << 160 and dorm% < 5%: Rejected; fix readout/credit assignment/search first (cf. SpireNet 4L d=224 79.7% vs 8L d=384 81.6%).
 11. 1~2-ply Shop Lookahead default ON while valECE > 0.12: Tested on v32b_seg16 (24.6% -> 23.0~24.2%) and v33b_seg6 (28.0% -> 27.4~27.8%); keep OFF by default until valECE < 0.08 or multi-turn Closed-loop Rollout is built.
+12. v35b 1-round shop_combat closed-loop rollout (v34_seg6 GOLD_BENCH_0..499: 28.80% -> 23.20%, -5.60%p): 미교정 Value Head(valECE 0.14~0.18) + 1라운드 근시안 편향으로 장기 스케일링·이자 과소평가.
 
 ## 8. RL Training Diagnostics, Telemetry & Report Standard (Mandatory)
 1. **Mandatory Per-Segment & Eval Telemetry**:

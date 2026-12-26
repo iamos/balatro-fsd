@@ -475,5 +475,98 @@ class TestV35BEvaluatorEndToEnd(unittest.TestCase):
             )
 
 
+class TestV35BCombatTriggerGate(unittest.TestCase):
+    def test_pinpoint_hands_left_max_and_legacy_fallback(self) -> None:
+        if not (HAS_TORCH and HAS_NUMPY):
+            self.skipTest("torch+numpy required")
+        mod = _load_eval_module()
+        fn = mod._should_trigger_combat_rollout
+
+        # Pinpoint gate N=1: strictly hands_left <= 1 (0 rollouts otherwise).
+        self.assertFalse(
+            fn(
+                hands_left=2,
+                is_boss=True,
+                gap_prob=0.0,
+                combat_trigger_hands=2,
+                combat_gap_threshold=0.15,
+                combat_trigger_hands_left_max=1,
+            )
+        )
+        self.assertFalse(
+            fn(
+                hands_left=3,
+                is_boss=False,
+                gap_prob=0.05,
+                combat_trigger_hands=2,
+                combat_gap_threshold=0.15,
+                combat_trigger_hands_left_max=1,
+            )
+        )
+        self.assertTrue(
+            fn(
+                hands_left=1,
+                is_boss=False,
+                gap_prob=1.0,
+                combat_trigger_hands=2,
+                combat_gap_threshold=0.15,
+                combat_trigger_hands_left_max=1,
+            )
+        )
+        self.assertTrue(
+            fn(
+                hands_left=0,
+                is_boss=False,
+                gap_prob=1.0,
+                combat_trigger_hands=2,
+                combat_gap_threshold=0.15,
+                combat_trigger_hands_left_max=1,
+            )
+        )
+
+        # Default None and disabled 0 preserve legacy (low_hands or is_boss or gap_small).
+        for disabled in (None, 0):
+            self.assertTrue(
+                fn(
+                    hands_left=4,
+                    is_boss=True,
+                    gap_prob=0.9,
+                    combat_trigger_hands=2,
+                    combat_gap_threshold=0.15,
+                    combat_trigger_hands_left_max=disabled,
+                )
+            )
+            self.assertTrue(
+                fn(
+                    hands_left=4,
+                    is_boss=False,
+                    gap_prob=0.10,
+                    combat_trigger_hands=2,
+                    combat_gap_threshold=0.15,
+                    combat_trigger_hands_left_max=disabled,
+                )
+            )
+            self.assertTrue(
+                fn(
+                    hands_left=2,
+                    is_boss=False,
+                    gap_prob=0.9,
+                    combat_trigger_hands=2,
+                    combat_gap_threshold=0.15,
+                    combat_trigger_hands_left_max=disabled,
+                )
+            )
+            self.assertFalse(
+                fn(
+                    hands_left=3,
+                    is_boss=False,
+                    gap_prob=0.50,
+                    combat_trigger_hands=2,
+                    combat_gap_threshold=0.15,
+                    combat_trigger_hands_left_max=disabled,
+                )
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
