@@ -180,3 +180,31 @@
   - `v37a`에서 `cls/pool >= 0.70`, `polE90 >= 30`, `val_ece(p_win) < 0.08`, `dorm% < 5%` 충족 시 `6L × d=256` 깊이 확장 A/B 수행 (`minibatch_size=4096` 유지 + 필요 시 Grad Accum `2×`로 실효 배치 분산 완화).
 - **`v38` — 교정 `p_win_head` 기반 Search 해금 + ExIt 증류 (`EXIT_TRAIN_0..1999`)**:
   - `val_ece(p_win) < 0.08` 확보 후 Tier-2 `Shop Lookahead` / 다중 라운드 `Combat Rollout` 재평가(`GOLD_BENCH_0..499`, `p95 <= 300~500ms`) 및 탐색 오버라이드 턴 ExIt 증류(`GOLD_BENCH`/Sealed 완전 격리)로 Greedy와 Search 동반 상승.
+
+### 6.5 v38 Public-State-Only Post-Game Review & Iterative ExIt Self-Improvement Plan
+
+1. **Motivation & Empirical Trigger**:
+   - `v37b` Seg 1 실측에서 비-Verdant Leaf 전투 중 조커 매도 **`combat_sell_joker_count` (`cSell`) = `1,213`회** (`338 / 500` Gold-500판, **`67.6%`**)가 관측되었다. 근본 원인은 `pure_win` + Two-timescale GAE (`gamma=0.996`) 하에서 조커 매도가 핸드를 소모하지 않은 채 소지금/빈 슬롯을 늘려 **`gamma * V(s') - V(s) > 0` 환상 양의 TD 오차(phantom positive TD error)**를 만들기 때문이며, 여기에 만성적인 `MACRO_MISS` (`Discard`, `m1sM% = 93.1%`)와 상점 `xMult` 스킵이 겹쳐 있다.
+   - 순수 PPO 단독 학습은 **`~30.4%` (`152/500`) 플래토**에 도달했다. 반면 `20x LR` + 빠른 EMA warmup으로 보강된 비할인 **`p_win_calib_head`**가 교정되면서, 패배 판의 분기점을 신뢰성 있게 채점하는 반사실(counterfactual) 기보 복기가 가능해졌다.
+
+2. **Research Foundations**:
+   - **ExIt** *(Anthony et al., NeurIPS 2017)*: 탐색 기반 Expert가 만든 고가치 교정 행동을 Apprentice 정책에 증류하고, 개선된 Apprentice로 다시 탐색하는 반복 자가발전 루프.
+   - **Kickstarting RL** *(Schmitt et al., DeepMind 2018)*: 보조 CE/KL 증류 손실에 감쇠 가중치 `beta(t) -> 0`를 적용해, 정책이 고정 교사(teacher) 천장에 갇히지 않고 능가하도록 유도.
+   - **MuZero Reanalyze** *(Schrittwieser et al., 2021)*: 세대가 넘어갈 때마다 최신 체크포인트로 기보를 재분석(re-review)해 낡은 타깃(stale-target) 과적합을 방지.
+   - **Pluribus / ReBeL** *(Brown & Sandholm, 2019–2020)*: **Public-State-Only determinization** — 원본 에피소드의 미래 RNG 시드를 재사용하지 않고 공개 관측 스냅샷에서 새 무작위 미래 RNG 시드 **`K >= 16`**개로 재샘플링(미래 시드 누수 `0%`).
+
+3. **Exact Annealing & Generation Schedule**:
+   - **손실 함수**: `L_total = L_ppo + beta(t) * L_exit_ce` (검증된 반사실 액션에 대한 **fp32 masked CE**, `privileged=None`).
+   - **감쇠 스케줄 (`v38a`부터 기본 적용)**: 초반 **10사이클 선형 warmup ramp** (`0 -> beta_0`) 이후 세그먼트에 걸쳐 **`beta_0 -> beta_min` cosine annealing**:
+
+   | 세대 | 기보 복기 데이터셋 | 출발 체크포인트 | `beta` Cosine 스케줄 (10c warmup 후) | 목표 게이트 |
+   |:---|:---|:---|:---|:---|
+   | **Gen 1 (`v38a`)** | `EXIT_TRAIN_0..499` | `v37b_seg1` *(또는 `v37b` BEST)* | **`0.15 -> 0.04`** | `cSell -50%+`, Gold-500 **`> 32%`** |
+   | **Gen 2 (`v38b`)** | `EXIT_TRAIN_500..999` *(Reanalyze)* | `v38a` BEST | **`0.12 -> 0.03`** | Gold-500 **`> 35%`**, `AGENTS.md` §8.3 충족 시 `6L × d=256` 해금 |
+   | **Gen 3 (`v38c`)** | `EXIT_TRAIN_1000..1999` *(Reanalyze)* | `v38b` BEST | 보정 후 재설정 | 라이브 Windows Tier 2/3 PIMC 탐색 통합 |
+
+4. **Safety & Isolation Guardrails**:
+   - **시드 완전 격리**: 오직 **`EXIT_TRAIN_0..1999`**만 허용 (`GOLD_BENCH_*`, `WHITE_BENCH_*`, `GOLD_HOLDOUT1*`, `SEALED_HOLDOUT2*` 엄격 금지).
+   - **통계적 유의성 필터**: **`delta_pwin >= 0.05` AND `z >= 1.645`** (합성 SE z-score) 통과 건만 증류셋에 채택.
+   - **자동 과적합/붕괴 차단**: **`exit_acc > 0.95`** 또는 **`sub_ent < 0.80`** 감지 시 `beta`를 즉시 절반(`beta *= 0.5`)으로 감쇠.
+   - **순수 물리 원칙**: Rust `crates/` 내 전략 휴리스틱 **0줄**, Public-State-Only(`privileged=None` at review/eval/inference), `softmax`/`KL`/`HL-Gauss`/`CE` 전부 **fp32** 유지.
