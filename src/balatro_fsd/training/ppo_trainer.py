@@ -71,6 +71,11 @@ from balatro_fsd.training.token_model import (
     model_kwargs_from_config,
     model_uses_privileged_inputs,
 )
+from balatro_fsd.training.exit_distill import (
+    ExitDistillationDataset,
+    compute_exit_beta,
+    compute_exit_ce_loss_and_acc,
+)
 from balatro_fsd.training.policy_math import (
     compute_aux_survival_targets_2d,
     compute_undiscounted_win_targets_2d,
@@ -596,6 +601,9 @@ def ppo_update(
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
     pre_p_win_probs: torch.Tensor | None = None,
+    exit_dataset: ExitDistillationDataset | None = None,
+    exit_beta: float = 0.0,
+    exit_rng: np.random.Generator | None = None,
 ) -> dict[str, Any]:
     n = buffer.size
     minibatch_size = int(args.minibatch_size)
@@ -715,6 +723,17 @@ def ppo_update(
     val_calib_losses: list[float] = []
     aux_surv_losses: list[float] = []
     p_win_losses: list[float] = []
+    exit_ce_losses: list[float] = []
+    exit_accs: list[float] = []
+    exit_eff_betas: list[float] = []
+    exit_active = bool(
+        (not critic_only)
+        and exit_dataset is not None
+        and float(exit_beta) > 0.0
+    )
+    if exit_active and exit_rng is None:
+        exit_rng = np.random.default_rng(38001)
+    exit_batch_size = int(getattr(args, "exit_batch_size", 256) or 256)
     entropy_losses: list[float] = []
     macro_entropies: list[float] = []
     shop_ent_weighted_sum = 0.0
@@ -1402,6 +1421,21 @@ def ppo_update(
                 logp_parts.append(logp_act.detach())
                 old_lp_parts.append(old_lp.detach())
 
+            if exit_active and end >= n and exit_dataset is not None and exit_rng is not None:
+                exit_batch = exit_dataset.sample_batch(
+                    exit_batch_size, device=device, rng=exit_rng, model=model
+                )
+                exit_ce_t, exit_acc_t = compute_exit_ce_loss_and_acc(
+                    model, exit_batch, device=device
+                )
+                mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
+                exit_acc_val = float(exit_acc_t.detach().item())
+                eff_exit_beta = float(exit_beta) * (0.5 if exit_acc_val > 0.95 else 1.0)
+                (eff_exit_beta * exit_ce_t).backward()
+                exit_ce_losses.append(float(exit_ce_t.detach().item()))
+                exit_accs.append(exit_acc_val)
+                exit_eff_betas.append(eff_exit_beta)
+
             grad_norm_t = _fast_clip_grad_norm_(
                 model.parameters(), args.max_grad_norm, device=device
             ).detach()
@@ -1554,6 +1588,9 @@ def ppo_update(
         "val_calib_loss": _mean(val_calib_losses),
         "aux_survival_loss": _mean(aux_surv_losses),
         "p_win_loss": _mean(p_win_losses),
+        "exit_ce": _mean(exit_ce_losses) if exit_ce_losses else 0.0,
+        "exit_acc": _mean(exit_accs) if exit_accs else 0.0,
+        "exit_beta": _mean(exit_eff_betas) if exit_eff_betas else 0.0,
         "entropy_loss": _mean(entropy_losses),
         "macro_entropy": _mean(macro_entropies),
         "shop_entropy": (
@@ -3655,6 +3692,33 @@ def run_ppo(
         prev_warm_keys = online_state.get("ema_warmup_keys")
         if not ema_warmup_keys and isinstance(prev_warm_keys, list) and ema_warmup_step < 5000:
             ema_warmup_keys = {str(k) for k in prev_warm_keys if str(k) in ema_state_dict}
+    exit_dataset_path = getattr(args, "exit_dataset", None)
+    exit_coef_0 = float(getattr(args, "exit_coef", 0.0) or 0.0)
+    exit_coef_final = float(getattr(args, "exit_coef_final", 0.04) or 0.04)
+    exit_warmup_cycles = int(getattr(args, "exit_warmup_cycles", 10) or 10)
+    exit_anneal_cycles = int(getattr(args, "exit_anneal_cycles", 1200) or 1200)
+    exit_dataset: ExitDistillationDataset | None = None
+    exit_rng = np.random.default_rng(int(getattr(args, "seed", 0) or 0) + 38001)
+    exit_cycle_idx = int(online_state.get("exit_cycle_idx", 0) or 0)
+    prev_exit_acc: float | None = (
+        float(online_state["prev_exit_acc"])
+        if online_state.get("prev_exit_acc") is not None
+        else None
+    )
+    prev_sub_ent: float | None = (
+        float(online_state["prev_sub_ent"])
+        if online_state.get("prev_sub_ent") is not None
+        else None
+    )
+    if exit_dataset_path and exit_coef_0 > 0.0:
+        exit_dataset = ExitDistillationDataset(exit_dataset_path)
+        print(
+            f"[exit-distill] loaded n={exit_dataset.size} path={exit_dataset.npz_path.name} "
+            f"beta={exit_coef_0:g}->{exit_coef_final:g} warmup={exit_warmup_cycles} "
+            f"anneal={exit_anneal_cycles} batch={int(getattr(args, 'exit_batch_size', 256) or 256)} "
+            f"resume_cycle={exit_cycle_idx}",
+            flush=True,
+        )
     gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
     gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
     ppo_last_metrics = online_state.get("ppo_last_metrics")
@@ -4444,6 +4508,19 @@ def run_ppo(
                     staged=staged_cycle,
                 )
             pre_p_win_probs_cycle = metrics_pre.pop("pre_p_win_probs", None)
+            exit_beta_now = (
+                compute_exit_beta(
+                    exit_cycle_idx,
+                    beta_0=exit_coef_0,
+                    beta_final=exit_coef_final,
+                    warmup_cycles=exit_warmup_cycles,
+                    anneal_cycles=exit_anneal_cycles,
+                    prev_exit_acc=prev_exit_acc,
+                    prev_sub_ent=prev_sub_ent,
+                )
+                if exit_dataset is not None and not critic_only_cycle
+                else 0.0
+            )
             ppo_stats = ppo_update(
                 model=model,
                 optimizer=optimizer,
@@ -4471,8 +4548,16 @@ def run_ppo(
                 returns_t=returns_t_cycle,
                 old_log_probs_t=old_lp_t_cycle,
                 pre_p_win_probs=pre_p_win_probs_cycle,
+                exit_dataset=exit_dataset,
+                exit_beta=exit_beta_now,
+                exit_rng=exit_rng,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
+            if exit_dataset is not None and not critic_only_cycle:
+                exit_cycle_idx += 1
+                prev_exit_acc = float(ppo_stats.get("exit_acc", 0.0))
+                if ppo_stats.get("subset_entropy") is not None:
+                    prev_sub_ent = float(ppo_stats["subset_entropy"])
             if kl_kickstart_steps > 0:
                 kl_kickstart_steps_done += int(buffer.size)
             if shop_ent_target > 0.0:
@@ -4690,6 +4775,13 @@ def run_ppo(
                 + (
                     f"p_win={ppo_stats.get('p_win_loss', 0.0):.4f} "
                     if float(getattr(args, "p_win_coef", 0.0) or 0.0) > 0.0
+                    else ""
+                )
+                + (
+                    f"exit_ce={ppo_stats.get('exit_ce', 0.0):.4f} "
+                    f"exit_acc={ppo_stats.get('exit_acc', 0.0):.3f} "
+                    f"exit_beta={ppo_stats.get('exit_beta', 0.0):.4f} "
+                    if exit_dataset is not None
                     else ""
                 )
                 + f"kl_t1={ppo_stats['teacher_kl_t1']:.4f} "
@@ -4931,6 +5023,9 @@ def run_ppo(
                 "val_calib_loss": ppo_stats.get("val_calib_loss", 0.0),
                 "aux_survival_loss": ppo_stats.get("aux_survival_loss", 0.0),
                 "p_win_loss": ppo_stats.get("p_win_loss", 0.0),
+                "exit_ce": ppo_stats.get("exit_ce", 0.0),
+                "exit_acc": ppo_stats.get("exit_acc", 0.0),
+                "exit_beta": ppo_stats.get("exit_beta", 0.0),
                 "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
                 "beta": beta,
                 "progress": progress,
@@ -4979,6 +5074,12 @@ def run_ppo(
                 online_state["ema_warmup_step"] = int(ema_warmup_step)
                 if ema_warmup_keys and ema_warmup_step < 5000:
                     online_state["ema_warmup_keys"] = sorted(ema_warmup_keys)
+            if exit_dataset is not None:
+                online_state["exit_cycle_idx"] = int(exit_cycle_idx)
+                if prev_exit_acc is not None:
+                    online_state["prev_exit_acc"] = float(prev_exit_acc)
+                if prev_sub_ent is not None:
+                    online_state["prev_sub_ent"] = float(prev_sub_ent)
             _save_cycle_checkpoint(
                 args,
                 model,

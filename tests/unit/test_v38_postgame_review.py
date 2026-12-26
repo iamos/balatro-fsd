@@ -909,7 +909,7 @@ class TestV38SmokeCLI(unittest.TestCase):
                 "--checkpoint",
                 "artifacts/does-not-matter.pt",
                 "--device",
-                "mps",
+                "tpu",
             ],
             cwd=REPO,
             env=env,
@@ -918,7 +918,52 @@ class TestV38SmokeCLI(unittest.TestCase):
             timeout=60,
         )
         self.assertEqual(proc2.returncode, 2)
-        self.assertIn("cpu", proc2.stderr.lower())
+        self.assertIn("device", proc2.stderr.lower())
+
+    def test_config_per_seed_cap_categories_and_devices(self) -> None:
+        from balatro_fsd.review.postgame_review import ReviewConfig
+
+        for dev in ("cpu", "mps", "cuda"):
+            cfg = ReviewConfig(
+                seeds_start=0,
+                num_seeds=10,
+                max_inflections=100,
+                max_inflections_per_seed=8,
+                categories=("boss_blunder", "combat_critical"),
+                device=dev,
+            )
+            cfg.validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(max_inflections_per_seed=0).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(categories=("not_a_real_category",)).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(categories=()).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(min_orig_pwin=-0.1).validate()
+        ReviewConfig(min_orig_pwin=0.03).validate()
+
+        # Verify per-seed cap and category filter actually wire through CLI args_to_config.
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get("PYTHONPATH", "")
+        script = str(REPO / "scripts" / "review_lost_games.py")
+        proc = subprocess.run(
+            [
+                sys.executable,
+                script,
+                "--checkpoint",
+                "artifacts/does-not-matter.pt",
+                "--categories",
+                "boss_blunder,bogus_cat",
+            ],
+            cwd=REPO,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("bogus_cat", proc.stderr)
 
 
 if __name__ == "__main__":

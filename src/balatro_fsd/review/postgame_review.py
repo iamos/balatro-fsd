@@ -1124,6 +1124,9 @@ class ReviewConfig:
     num_seeds: int = 10
     stake: int = 8
     max_inflections: int = 32
+    max_inflections_per_seed: int = 8
+    categories: tuple[str, ...] | None = None
+    min_orig_pwin: float = 0.0
     candidates_m: int = 4
     rollouts_k: int = 16
     min_delta_pwin: float = 0.05
@@ -1145,18 +1148,33 @@ class ReviewConfig:
             raise ValueError(f"stake must be in 1..8, got {self.stake}")
         if int(self.max_inflections) < 1:
             raise ValueError(f"max_inflections must be >= 1, got {self.max_inflections}")
+        if int(self.max_inflections_per_seed) < 1:
+            raise ValueError(
+                f"max_inflections_per_seed must be >= 1, got {self.max_inflections_per_seed}"
+            )
+        if self.categories is not None:
+            cats = tuple(str(c).strip() for c in self.categories if str(c).strip())
+            if not cats:
+                raise ValueError("categories must be non-empty when specified")
+            unknown = [c for c in cats if c not in CATEGORIES]
+            if unknown:
+                raise ValueError(
+                    f"unknown categories {unknown}; allowed: {list(CATEGORIES)}"
+                )
         if int(self.candidates_m) < 2:
             raise ValueError(f"candidates_m must be >= 2, got {self.candidates_m}")
         if int(self.rollouts_k) < 2:
             raise ValueError(f"rollouts_k must be >= 2, got {self.rollouts_k}")
         if not math.isfinite(float(self.min_delta_pwin)) or self.min_delta_pwin < 0.0:
             raise ValueError("min_delta_pwin must be finite and >= 0")
+        if not math.isfinite(float(self.min_orig_pwin)) or self.min_orig_pwin < 0.0:
+            raise ValueError("min_orig_pwin must be finite and >= 0")
         if not math.isfinite(float(self.z_thresh)) or self.z_thresh < 0.0:
             raise ValueError("z_thresh must be finite and >= 0")
-        if str(self.device).strip().lower() != "cpu":
+        dev = str(self.device).strip().lower()
+        if dev not in ("cpu", "mps", "cuda"):
             raise ValueError(
-                "CPU-only review pipeline: device must be 'cpu' "
-                f"(got {self.device!r}); MPS/CUDA workloads are forbidden during training"
+                f"unsupported device {self.device!r}; must be one of ('cpu', 'mps', 'cuda')"
             )
         if int(self.max_steps) < 1:
             raise ValueError("max_steps must be >= 1")
@@ -1834,15 +1852,19 @@ def load_review_model(
     use_ema: bool = False,
     device: str = "cpu",
 ) -> tuple[Any, dict[str, Any], str, bool, int]:
-    """Load a pointer_v1 + calibrated p_win head checkpoint on CPU."""
+    """Load a pointer_v1 + calibrated p_win head checkpoint in fp32."""
     _require_torch_deps()
-    if str(device).strip().lower() != "cpu":
-        raise ValueError("CPU-only review pipeline: device must be 'cpu'")
+    dev_str = str(device).strip().lower()
+    if dev_str not in ("cpu", "mps", "cuda"):
+        raise ValueError(
+            f"unsupported device {device!r}; must be one of ('cpu', 'mps', 'cuda')"
+        )
+    target_device = torch.device(dev_str)
     from balatro_fsd.training.token_online import load_token_checkpoint
 
     model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
         Path(checkpoint),
-        device=torch.device("cpu"),
+        device=target_device,
         dropout=0.0,
         use_ema=bool(use_ema),
     )
@@ -2266,7 +2288,16 @@ def _replay_lost_seed(
             public_obs=public_obs,
         )
         classification = detect_inflection(view)
-        if classification is not None:
+        winnable_ok = (
+            float(cfg.min_orig_pwin) <= 0.0
+            or max(float(pwin), float(prev_pwin) if prev_pwin is not None else 0.0)
+            >= float(cfg.min_orig_pwin)
+        )
+        if (
+            classification is not None
+            and winnable_ok
+            and (cfg.categories is None or classification.category in cfg.categories)
+        ):
             at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
             ent_mask_bool = _decode_entity_masks(public_obs.entity_mask)
             lp_type = _masked_log_softmax_1d(
@@ -2296,6 +2327,30 @@ def _replay_lost_seed(
                 entity_mask=public_obs.entity_mask,
                 candidates_m=int(cfg.candidates_m),
             )
+            # Inject the highest-scoring legal PlayHand subset (pure physics) if absent.
+            play_cnt_now = int(public_obs.play_counts)
+            if phase == "selecting_hand" and play_cnt_now > 0 and int(public_obs.action_type_mask) & (1 << POINTER_PLAY):
+                top_play_slot = int(np.argmax(public_obs.play_feats[:play_cnt_now, 0]))
+                top_play_mask = int(public_obs.play_masks[top_play_slot]) & 0xFFFF
+                top_play_action = PointerAction(
+                    action_type=POINTER_PLAY,
+                    entity_slot=0,
+                    card_mask=top_play_mask,
+                    target_mask=0,
+                )
+                if not any(c.action.as_tuple() == top_play_action.as_tuple() for c in candidates):
+                    top_spec = CandidateSpec(
+                        action=top_play_action, policy_logp=None, is_original=False
+                    )
+                    if len(candidates) < int(cfg.candidates_m):
+                        candidates.append(top_spec)
+                    else:
+                        replace_idx = next(
+                            (i for i in range(len(candidates) - 1, -1, -1) if not candidates[i].is_original),
+                            None,
+                        )
+                        if replace_idx is not None:
+                            candidates[replace_idx] = top_spec
             backend = NativeClosedLoopBackend(
                 arena=arena,
                 row_index=0,
@@ -2478,11 +2533,14 @@ def build_autopsy_report(
             "num_seeds": int(config.num_seeds),
             "stake": int(config.stake),
             "max_inflections": int(config.max_inflections),
+            "max_inflections_per_seed": int(config.max_inflections_per_seed),
+            "categories": list(config.categories) if config.categories is not None else None,
+            "min_orig_pwin": float(config.min_orig_pwin),
             "candidates_m": int(config.candidates_m),
             "rollouts_k": int(config.rollouts_k),
             "min_delta_pwin": float(config.min_delta_pwin),
             "z_thresh": float(config.z_thresh),
-            "device": "cpu",
+            "device": str(config.device).strip().lower(),
             "horizon_play_actions": int(config.horizon_play_actions),
             "horizon_steps": int(config.horizon_steps),
             "budget_ms": float(config.budget_ms),
@@ -2794,9 +2852,10 @@ def run_postgame_review(
     _require_torch_deps()
     config.validate()
     torch.set_num_threads(max(1, int(config.torch_threads)))
-    device = torch.device("cpu")
+    dev_str = str(config.device).strip().lower()
+    device = torch.device(dev_str)
     model, _cfg, obs_version, physics_skip, physics_skip_dim = load_review_model(
-        checkpoint, use_ema=bool(config.use_ema), device="cpu"
+        checkpoint, use_ema=bool(config.use_ema), device=dev_str
     )
     outcomes = _run_seed_outcomes(
         model=model,
@@ -2814,7 +2873,10 @@ def run_postgame_review(
             break
         seed = validate_exit_train_seed(str(row.get("seed", "")))
         seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
-        remaining = int(config.max_inflections) - len(reviews)
+        per_seed_cap = min(
+            int(config.max_inflections_per_seed),
+            int(config.max_inflections) - len(reviews),
+        )
         seed_reviews = _replay_lost_seed(
             model=model,
             cfg=config,
@@ -2824,7 +2886,7 @@ def run_postgame_review(
             physics_skip=physics_skip,
             physics_skip_dim=physics_skip_dim,
             device=device,
-            remaining_budget=remaining,
+            remaining_budget=per_seed_cap,
         )
         reviews.extend(seed_reviews)
     dataset_paths = write_exit_dataset(reviews, out_dataset)

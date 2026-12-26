@@ -20,8 +20,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# CPU-only guardrail: must be set before torch/native runtime initialization.
-os.environ["CUDA_VISIBLE_DEVICES"] = ""
+# Hide CUDA unless explicitly requested (allows CPU/MPS review cleanly).
+if "cuda" not in " ".join(sys.argv).lower():
+    os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent
@@ -49,9 +50,30 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-seeds", type=int, default=10)
     parser.add_argument("--stake", type=int, default=8)
     parser.add_argument("--max-inflections", type=int, default=32)
+    parser.add_argument(
+        "--max-inflections-per-seed",
+        type=int,
+        default=8,
+        help="per-seed inflection cap so extraction spreads evenly across lost runs",
+    )
+    parser.add_argument(
+        "--categories",
+        type=str,
+        default=None,
+        help=(
+            "optional comma-separated inflection category filter "
+            "(e.g. boss_blunder,combat_critical,missed_lethal_discard,combat_panic_sell)"
+        ),
+    )
     parser.add_argument("--candidates-m", type=int, default=4)
     parser.add_argument("--rollouts-k", type=int, default=16)
     parser.add_argument("--min-delta-pwin", type=float, default=0.05)
+    parser.add_argument(
+        "--min-orig-pwin",
+        type=float,
+        default=0.0,
+        help="skip already-doomed states where max(p_win, prev_p_win) < threshold",
+    )
     parser.add_argument("--z-thresh", type=float, default=1.645)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--out-dataset", default="artifacts/v38_exit_review.jsonl")
@@ -86,6 +108,13 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
     num_seeds = int(args.num_seeds)
     rollouts_k = int(args.rollouts_k)
     max_inflections = int(args.max_inflections)
+    max_inflections_per_seed = int(args.max_inflections_per_seed)
+    categories_raw = getattr(args, "categories", None)
+    categories: tuple[str, ...] | None = None
+    if categories_raw is not None and str(categories_raw).strip():
+        categories = tuple(
+            part.strip() for part in str(categories_raw).split(",") if part.strip()
+        )
     max_steps = int(args.max_steps)
     n_slots = int(args.n_slots)
     n_threads = int(args.n_threads)
@@ -94,6 +123,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         num_seeds = 2
         rollouts_k = 4
         max_inflections = min(max_inflections, 2)
+        max_inflections_per_seed = min(max_inflections_per_seed, 2)
         max_steps = min(max_steps, 400)
         n_slots = 1
         n_threads = 1
@@ -103,9 +133,12 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         num_seeds=num_seeds,
         stake=int(args.stake),
         max_inflections=max_inflections,
+        max_inflections_per_seed=max_inflections_per_seed,
+        categories=categories,
         candidates_m=int(args.candidates_m),
         rollouts_k=rollouts_k,
         min_delta_pwin=float(args.min_delta_pwin),
+        min_orig_pwin=float(args.min_orig_pwin),
         z_thresh=float(args.z_thresh),
         device=str(args.device),
         max_steps=max_steps,
@@ -166,7 +199,7 @@ def main(argv: list[str] | None = None) -> int:
         },
         "report": _display_path(args.out_report),
         "seed_namespace": f"EXIT_TRAIN_0..{EXIT_TRAIN_MAX_INDEX}",
-        "device": "cpu",
+        "device": str(config.device).strip().lower(),
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0

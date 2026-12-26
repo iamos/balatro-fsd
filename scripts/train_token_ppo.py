@@ -277,6 +277,51 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--exit-dataset",
+        type=str,
+        default=None,
+        help=(
+            "Path to verified v38 ExIt counterfactual dataset (.npz or .jsonl) "
+            "from EXIT_TRAIN_0..1999 for auxiliary fp32 masked CE distillation."
+        ),
+    )
+    parser.add_argument(
+        "--exit-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Peak ExIt CE coefficient beta_0 after warmup (default 0.0 = OFF; "
+            "v38a uses 0.15)."
+        ),
+    )
+    parser.add_argument(
+        "--exit-coef-final",
+        type=float,
+        default=0.04,
+        help=(
+            "Final cosine-annealed ExIt CE coefficient beta_min "
+            "(default 0.04 for v38a)."
+        ),
+    )
+    parser.add_argument(
+        "--exit-warmup-cycles",
+        type=int,
+        default=10,
+        help="Linear warmup cycles ramping exit beta 0 -> beta_0 (default 10).",
+    )
+    parser.add_argument(
+        "--exit-anneal-cycles",
+        type=int,
+        default=1200,
+        help="Cosine annealing span in cycles after warmup (default 1200).",
+    )
+    parser.add_argument(
+        "--exit-batch-size",
+        type=int,
+        default=256,
+        help="ExIt batch size sampled per PPO minibatch (default 256).",
+    )
+    parser.add_argument(
         "--subset-ent-floor",
         type=float,
         default=0.0,
