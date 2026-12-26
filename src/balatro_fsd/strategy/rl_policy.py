@@ -215,6 +215,8 @@ class TokenTransformerPolicy:
         *,
         use_ema: bool = True,
         use_nonlinear_physics_skip: bool | None = None,
+        use_context_conditioned_physics_skip: bool | None = None,
+        use_aux_survival_head: bool | None = None,
         use_dual_privileged_critic: bool | None = None,
         disable_bf16_autocast: bool = True,
     ) -> None:
@@ -226,6 +228,8 @@ class TokenTransformerPolicy:
             "device": self.device,
             "dropout": 0.0,
             "use_nonlinear_physics_skip": use_nonlinear_physics_skip,
+            "use_context_conditioned_physics_skip": use_context_conditioned_physics_skip,
+            "use_aux_survival_head": use_aux_survival_head,
             "use_dual_privileged_critic": use_dual_privileged_critic,
         }
         used_ema = False
@@ -261,13 +265,21 @@ class TokenTransformerPolicy:
         self.use_nonlinear_physics_skip = bool(
             getattr(model, "use_nonlinear_physics_skip", False)
         )
+        self.use_context_conditioned_physics_skip = bool(
+            getattr(model, "use_context_conditioned_physics_skip", False)
+        )
+        self.use_aux_survival_head = bool(
+            getattr(model, "use_aux_survival_head", False)
+        )
         self.use_dual_privileged_critic = bool(
             getattr(model, "use_dual_privileged_critic", False)
         )
-        # Guard against config/model flag drift for v34/v35a/v36a checkpoints.
+        # Guard against config/model flag drift for v34/v35a/v36a/v36b checkpoints.
         for flag in (
             "use_physics_skip",
             "use_nonlinear_physics_skip",
+            "use_context_conditioned_physics_skip",
+            "use_aux_survival_head",
             "use_dual_privileged_critic",
             "use_split_phase_heads",
             "enable_subset_scorer",

@@ -193,6 +193,31 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--use-context-conditioned-physics-skip",
+        action="store_true",
+        help=(
+            "Enable v36b zero-init FiLM context conditioning (from public 256d CLS) "
+            "inside PhysicsSkipResidualMLP (default off = 0-ULP v36a)."
+        ),
+    )
+    parser.add_argument(
+        "--use-aux-survival-head",
+        action="store_true",
+        help=(
+            "Enable v36b training-only 2-logit auxiliary survival head "
+            "(clear_blind, survive_next_ante) attached to cls_out."
+        ),
+    )
+    parser.add_argument(
+        "--aux-survival-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight for fp32 masked BCE auxiliary survival loss "
+            "(default 0.0 = OFF; v36b uses 0.08)."
+        ),
+    )
+    parser.add_argument(
         "--val-calib-coef",
         type=float,
         default=0.0,

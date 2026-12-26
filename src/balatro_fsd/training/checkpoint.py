@@ -430,6 +430,8 @@ def load_token_checkpoint(
     physics_skip_dim: int | None = None,
     separate_physics_skip_heads: bool | None = None,
     use_nonlinear_physics_skip: bool | None = None,
+    use_context_conditioned_physics_skip: bool | None = None,
+    use_aux_survival_head: bool | None = None,
     use_dual_privileged_critic: bool | None = None,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
@@ -509,6 +511,16 @@ def load_token_checkpoint(
     if use_nonlinear_physics_skip is not None:
         kwargs["use_nonlinear_physics_skip"] = bool(use_nonlinear_physics_skip)
         cfg["use_nonlinear_physics_skip"] = bool(use_nonlinear_physics_skip)
+    if use_context_conditioned_physics_skip is not None:
+        kwargs["use_context_conditioned_physics_skip"] = bool(
+            use_context_conditioned_physics_skip
+        )
+        cfg["use_context_conditioned_physics_skip"] = bool(
+            use_context_conditioned_physics_skip
+        )
+    if use_aux_survival_head is not None:
+        kwargs["use_aux_survival_head"] = bool(use_aux_survival_head)
+        cfg["use_aux_survival_head"] = bool(use_aux_survival_head)
     if use_dual_privileged_critic is not None:
         kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
         cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
@@ -578,6 +590,12 @@ def load_token_checkpoint(
                 )
             )
         ]
+        aux_surv_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_aux_survival_head", False)
+            and k.startswith("aux_survival_head.")
+        ]
         subset_missing = [
             k
             for k in missing
@@ -591,6 +609,7 @@ def load_token_checkpoint(
             and k not in prior_missing
             and k not in readout_missing
             and k not in skip_mlp_missing
+            and k not in aux_surv_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -623,7 +642,13 @@ def load_token_checkpoint(
                 ):
                     _mlp = getattr(model, _mlp_name, None)
                     if _mlp is not None:
-                        _mlp.fc2.weight.zero_()
+                        if any(k == f"{_mlp_name}.fc2.weight" for k in skip_mlp_missing):
+                            _mlp.fc2.weight.zero_()
+                        if getattr(_mlp, "ctx_film", None) is not None and any(
+                            k.startswith(f"{_mlp_name}.ctx_film.") for k in skip_mlp_missing
+                        ):
+                            _mlp.ctx_film.weight.zero_()
+                            _mlp.ctx_film.bias.zero_()
         if critic_missing:
             with torch.no_grad():
                 model.critic_mlp.base.weight.copy_(model.value_head.weight)

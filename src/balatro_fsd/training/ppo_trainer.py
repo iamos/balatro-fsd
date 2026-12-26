@@ -69,6 +69,7 @@ from balatro_fsd.training.token_model import (
     model_kwargs_from_config,
     model_uses_privileged_inputs,
 )
+from balatro_fsd.training.policy_math import compute_aux_survival_targets_2d
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
     RolloutRingStorage,
@@ -651,6 +652,7 @@ def ppo_update(
     policy_losses: list[float] = []
     value_losses: list[float] = []
     val_calib_losses: list[float] = []
+    aux_surv_losses: list[float] = []
     entropy_losses: list[float] = []
     macro_entropies: list[float] = []
     shop_ent_weighted_sum = 0.0
@@ -675,6 +677,32 @@ def ppo_update(
             name: p.detach().clone() for name, p in trainable_named
         }
     last_mod_grad_sq: dict[str, float] = {}
+
+    aux_surv_coef = float(getattr(args, "aux_survival_coef", 0.0) or 0.0)
+    aux_surv_active = bool(
+        (not critic_only)
+        and aux_surv_coef > 0.0
+        and getattr(model, "aux_survival_head", None) is not None
+    )
+    aux_surv_targets_t: torch.Tensor | None = None
+    aux_surv_valid_t: torch.Tensor | None = None
+    if aux_surv_active:
+        n_envs_aux = int(getattr(args, "n_envs", 0) or 0)
+        if n_envs_aux > 0 and n % n_envs_aux == 0:
+            steps_aux = n // n_envs_aux
+            t_np, v_np = compute_aux_survival_targets_2d(
+                buffer.global_feats[:n].reshape(n_envs_aux, steps_aux, -1),
+                buffer.dones[:n].reshape(n_envs_aux, steps_aux),
+                buffer.rewards[:n].reshape(n_envs_aux, steps_aux),
+            )
+            aux_surv_targets_t = torch.from_numpy(
+                t_np.reshape(n, 2)
+            ).to(device=device, dtype=torch.float32)
+            aux_surv_valid_t = torch.from_numpy(
+                v_np.reshape(n, 2)
+            ).to(device=device, dtype=torch.float32)
+        else:
+            aux_surv_active = False
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -760,7 +788,7 @@ def ppo_update(
                 # Omit subset tensors from model(...) so SubsetScorerHead runs only on
                 # active Play (3) / Discard (4) rows below.
                 ent_active_idx: torch.Tensor | None = None
-                model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": False}
+                model_forward_kwargs: dict[str, Any] = {"compute_aux_heads": aux_surv_active}
                 if bool(getattr(model, "use_physics_skip", False)):
                     model_forward_kwargs["physics_summary"] = batch["physics_summary"]
                 if pointer_mode:
@@ -1134,6 +1162,22 @@ def ppo_update(
                     )
                     if use_subset:
                         loss_raw = loss_raw + eff_sub_ent_coef * subset_entropy_loss
+                aux_surv_loss = logits.new_zeros(())
+                if (
+                    aux_surv_active
+                    and aux_surv_targets_t is not None
+                    and aux_surv_valid_t is not None
+                    and "aux_survival_logits" in out
+                ):
+                    aux_logits_f = out["aux_survival_logits"].float()
+                    bce_raw = F.binary_cross_entropy_with_logits(
+                        aux_logits_f,
+                        aux_surv_targets_t[sub_idx],
+                        reduction="none",
+                    )
+                    v_mask = aux_surv_valid_t[sub_idx]
+                    aux_surv_loss = (bce_raw * v_mask).sum() / v_mask.sum().clamp(min=1.0)
+                    loss_raw = loss_raw + aux_surv_coef * aux_surv_loss
                 # Track finiteness on device and raise at epoch sync to avoid per-microbatch stalls.
                 mb_finite = mb_finite & torch.isfinite(loss_raw.detach())
 
@@ -1145,6 +1189,7 @@ def ppo_update(
                     "policy": policy_loss.detach(),
                     "value": value_loss.detach(),
                     "val_calib": val_calib_loss.detach(),
+                    "aux_surv": aux_surv_loss.detach(),
                     "entropy": entropy_loss.detach(),
                     "kl_t1": kl_t1.detach(),
                     "kl_temp": kl_temp_samples.mean().detach(),
@@ -1230,6 +1275,7 @@ def ppo_update(
                     stat_sums.get("pack_ent_sum", zero_s).float(),
                     stat_sums.get("pack_ent_cnt", zero_s).float(),
                     stat_sums.get("val_calib", zero_s).float(),
+                    stat_sums.get("aux_surv", zero_s).float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
@@ -1274,6 +1320,7 @@ def ppo_update(
                     pack_ent_weighted_sum += float(r[14])
                     pack_ent_weighted_cnt += float(r[15])
                 val_calib_losses.append(float(r[16]))
+                aux_surv_losses.append(float(r[17]))
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -1318,6 +1365,7 @@ def ppo_update(
         "policy_loss": _mean(policy_losses),
         "value_loss": _mean(value_losses),
         "val_calib_loss": _mean(val_calib_losses),
+        "aux_survival_loss": _mean(aux_surv_losses),
         "entropy_loss": _mean(entropy_losses),
         "macro_entropy": _mean(macro_entropies),
         "shop_entropy": (
@@ -2560,6 +2608,8 @@ def fresh_token_config(
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     separate_physics_skip_heads: bool = False,
     use_nonlinear_physics_skip: bool = False,
+    use_context_conditioned_physics_skip: bool = False,
+    use_aux_survival_head: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
@@ -2617,6 +2667,10 @@ def fresh_token_config(
         "physics_skip_dim": int(physics_skip_dim),
         "separate_physics_skip_heads": bool(separate_physics_skip_heads),
         "use_nonlinear_physics_skip": bool(use_nonlinear_physics_skip),
+        "use_context_conditioned_physics_skip": bool(
+            use_context_conditioned_physics_skip
+        ),
+        "use_aux_survival_head": bool(use_aux_survival_head),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
     }
 
@@ -2641,6 +2695,8 @@ def init_fresh_token_model(
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     separate_physics_skip_heads: bool = False,
     use_nonlinear_physics_skip: bool = False,
+    use_context_conditioned_physics_skip: bool = False,
+    use_aux_survival_head: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
@@ -2664,6 +2720,8 @@ def init_fresh_token_model(
         physics_skip_dim=physics_skip_dim,
         separate_physics_skip_heads=separate_physics_skip_heads,
         use_nonlinear_physics_skip=use_nonlinear_physics_skip,
+        use_context_conditioned_physics_skip=use_context_conditioned_physics_skip,
+        use_aux_survival_head=use_aux_survival_head,
         use_dual_privileged_critic=use_dual_privileged_critic,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
@@ -2800,6 +2858,10 @@ def run_ppo(
         getattr(args, "physics_skip_dim", PHYSICS_SUMMARY_DIM) or PHYSICS_SUMMARY_DIM
     )
     want_nonlinear_skip = bool(getattr(args, "use_nonlinear_physics_skip", False))
+    want_ctx_cond_skip = bool(
+        getattr(args, "use_context_conditioned_physics_skip", False)
+    )
+    want_aux_surv = bool(getattr(args, "use_aux_survival_head", False))
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
@@ -2829,6 +2891,8 @@ def run_ppo(
             physics_skip_dim=want_physics_skip_dim,
             separate_physics_skip_heads=want_separate_skip,
             use_nonlinear_physics_skip=want_nonlinear_skip,
+            use_context_conditioned_physics_skip=want_ctx_cond_skip,
+            use_aux_survival_head=want_aux_surv,
             use_dual_privileged_critic=want_dual_priv,
         )
         print(
@@ -2866,6 +2930,10 @@ def run_ppo(
             ),
             separate_physics_skip_heads=True if want_separate_skip else None,
             use_nonlinear_physics_skip=True if want_nonlinear_skip else None,
+            use_context_conditioned_physics_skip=(
+                True if want_ctx_cond_skip else None
+            ),
+            use_aux_survival_head=True if want_aux_surv else None,
             use_dual_privileged_critic=True if want_dual_priv else None,
             use_ema=bool(getattr(args, "init_from_ema", False)),
         )
@@ -2882,6 +2950,12 @@ def run_ppo(
     )
     cfg["use_nonlinear_physics_skip"] = bool(
         getattr(model, "use_nonlinear_physics_skip", False)
+    )
+    cfg["use_context_conditioned_physics_skip"] = bool(
+        getattr(model, "use_context_conditioned_physics_skip", False)
+    )
+    cfg["use_aux_survival_head"] = bool(
+        getattr(model, "use_aux_survival_head", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
@@ -3639,6 +3713,12 @@ def run_ppo(
                 "use_nonlinear_physics_skip": bool(
                     getattr(model, "use_nonlinear_physics_skip", False)
                 ),
+                "use_context_conditioned_physics_skip": bool(
+                    getattr(model, "use_context_conditioned_physics_skip", False)
+                ),
+                "use_aux_survival_head": bool(
+                    getattr(model, "use_aux_survival_head", False)
+                ),
                 "use_dual_privileged_critic": bool(
                     getattr(model, "use_dual_privileged_critic", False)
                 ),
@@ -4307,6 +4387,11 @@ def run_ppo(
                     if float(getattr(args, "val_calib_coef", 0.0) or 0.0) > 0.0
                     else ""
                 )
+                + (
+                    f"aux_surv={ppo_stats.get('aux_survival_loss', 0.0):.4f} "
+                    if float(getattr(args, "aux_survival_coef", 0.0) or 0.0) > 0.0
+                    else ""
+                )
                 + f"kl_t1={ppo_stats['teacher_kl_t1']:.4f} "
                 f"kl_t15={ppo_stats['teacher_kl_temp']:.4f} epochs={ppo_stats['epochs_run']} "
                 f"macro_ent={ppo_stats.get('macro_entropy', 0.0):.4f}"
@@ -4528,6 +4613,7 @@ def run_ppo(
                 "skip_l2_ratios": skip_l2_now or None,
                 "mlp_l2_ratios": mlp_l2_now or None,
                 "val_calib_loss": ppo_stats.get("val_calib_loss", 0.0),
+                "aux_survival_loss": ppo_stats.get("aux_survival_loss", 0.0),
                 "value_mse_norm": metrics_pre["overall"]["value_mse_norm"],
                 "beta": beta,
                 "progress": progress,

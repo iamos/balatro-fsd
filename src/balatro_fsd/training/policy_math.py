@@ -1274,6 +1274,57 @@ def compute_gae(
     return advantages, returns
 
 
+def compute_aux_survival_targets_2d(
+    global_feats_2d: np.ndarray,
+    dones_2d: np.ndarray,
+    rewards_2d: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute public-state-only survival labels `[n_envs, steps, 2]` and valid masks.
+
+    Label 0: ``clear_blind`` (round counter advances strictly past current round, or won).
+    Label 1: ``survive_next_ante`` (ante advances strictly past current ante, or won).
+    Truncated rollout tails whose outcome is not yet determined receive ``valid = 0.0``.
+    """
+    gf = np.asarray(global_feats_2d, dtype=np.float32)
+    dones = np.asarray(dones_2d, dtype=bool)
+    rewards = np.asarray(rewards_2d, dtype=np.float32)
+    n_envs, steps, _ = gf.shape
+    antes = np.rint(gf[:, :, 6] * 8.0).astype(np.int32)
+    rounds = np.rint(gf[:, :, 7] * 24.0).astype(np.int32)
+
+    targets = np.zeros((n_envs, steps, 2), dtype=np.float32)
+    valid = np.zeros((n_envs, steps, 2), dtype=np.float32)
+
+    max_rnd = np.full(n_envs, -1, dtype=np.int32)
+    max_ante = np.full(n_envs, -1, dtype=np.int32)
+    ep_ended = np.zeros(n_envs, dtype=bool)
+    ep_won = np.zeros(n_envs, dtype=bool)
+
+    for t in range(steps - 1, -1, -1):
+        d_t = dones[:, t]
+        if np.any(d_t):
+            max_rnd[d_t] = -1
+            max_ante[d_t] = -1
+            ep_ended[d_t] = True
+            ep_won[d_t] = rewards[d_t, t] > 0.5
+        a_t = antes[:, t]
+        r_t = rounds[:, t]
+        max_rnd = np.maximum(max_rnd, r_t)
+        max_ante = np.maximum(max_ante, a_t)
+
+        cleared = (max_rnd > r_t) | ep_won
+        clear_v = cleared | ep_ended
+        survived = (max_ante > a_t) | ep_won
+        surv_v = survived | ep_ended
+
+        targets[:, t, 0] = cleared.astype(np.float32)
+        valid[:, t, 0] = clear_v.astype(np.float32)
+        targets[:, t, 1] = survived.astype(np.float32)
+        valid[:, t, 1] = surv_v.astype(np.float32)
+
+    return targets, valid
+
+
 @dataclass
 class TeacherKlSchedule:
     """Stability-gated cosine decay for the online teacher KL penalty.

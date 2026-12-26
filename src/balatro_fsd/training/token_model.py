@@ -334,21 +334,43 @@ class SubsetScorerHead(nn.Module):
 class PhysicsSkipResidualMLP(nn.Module):
     """2-layer zero-init residual MLP over the 64d pure-physics summary vector.
 
-    Architecture: Linear(in_dim, 128) -> LayerNorm(128) -> GELU -> Linear(128, out_dim, bias=False).
-    Final projection weight is initialized to exact zero so step-0 warm-start from a
-    linear physics-skip checkpoint is 0-ULP identical.
+    Architecture: Linear(in_dim, 128) -> LayerNorm(128) -> [optional FiLM(ctx)] ->
+    GELU -> Linear(128, out_dim, bias=False). Final projection weight (and optional
+    FiLM gate) are initialized to exact zero so step-0 warm-start from a linear or
+    unconditioned nonlinear physics-skip checkpoint is 0-ULP identical.
     """
 
-    def __init__(self, in_dim: int, out_dim: int, hidden_dim: int = 128) -> None:
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        hidden_dim: int = 128,
+        context_dim: int = 0,
+    ) -> None:
         super().__init__()
         self.fc1 = nn.Linear(int(in_dim), int(hidden_dim))
         self.ln = nn.LayerNorm(int(hidden_dim))
+        self.context_dim = int(context_dim)
+        if self.context_dim > 0:
+            self.ctx_film: nn.Linear | None = nn.Linear(
+                self.context_dim, int(hidden_dim) * 2
+            )
+            nn.init.zeros_(self.ctx_film.weight)
+            nn.init.zeros_(self.ctx_film.bias)
+        else:
+            self.ctx_film = None
         self.act = nn.GELU()
         self.fc2 = nn.Linear(int(hidden_dim), int(out_dim), bias=False)
         nn.init.zeros_(self.fc2.weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc2(self.act(self.ln(self.fc1(x))))
+    def forward(
+        self, x: torch.Tensor, ctx: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        h = self.ln(self.fc1(x))
+        if self.ctx_film is not None and ctx is not None:
+            gamma, beta = self.ctx_film(ctx).chunk(2, dim=-1)
+            h = h * (1.0 + gamma) + beta
+        return self.fc2(self.act(h))
 
 
 class BalatroEntityTokenTransformer(nn.Module):
@@ -410,6 +432,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
         separate_physics_skip_heads: bool = False,
         use_nonlinear_physics_skip: bool = False,
+        use_context_conditioned_physics_skip: bool = False,
+        use_aux_survival_head: bool = False,
         use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
@@ -640,6 +664,18 @@ class BalatroEntityTokenTransformer(nn.Module):
                 "use_nonlinear_physics_skip=True requires use_physics_skip=True and "
                 "use_split_phase_heads=True"
             )
+        self.use_context_conditioned_physics_skip = bool(
+            use_context_conditioned_physics_skip
+        )
+        if (
+            self.use_context_conditioned_physics_skip
+            and not self.use_nonlinear_physics_skip
+        ):
+            raise ValueError(
+                "use_context_conditioned_physics_skip=True requires "
+                "use_nonlinear_physics_skip=True"
+            )
+        self.use_aux_survival_head = bool(use_aux_survival_head)
         self.base_head_in_dim = (
             d_model * 2
             if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
@@ -918,24 +954,43 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.value_priv_extra_shop = None
 
         if self.use_nonlinear_physics_skip:
+            ctx_dim = d_model if self.use_context_conditioned_physics_skip else 0
             self.pointer_type_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(self.physics_skip_dim, POINTER_NUM_ACTION_TYPES, 128)
+                PhysicsSkipResidualMLP(
+                    self.physics_skip_dim,
+                    POINTER_NUM_ACTION_TYPES,
+                    128,
+                    context_dim=ctx_dim,
+                )
             )
             self.pointer_type_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(self.physics_skip_dim, POINTER_NUM_ACTION_TYPES, 128)
+                PhysicsSkipResidualMLP(
+                    self.physics_skip_dim,
+                    POINTER_NUM_ACTION_TYPES,
+                    128,
+                    context_dim=ctx_dim,
+                )
             )
             self.value_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+                PhysicsSkipResidualMLP(
+                    self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
+                )
             )
             self.value_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
-                PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+                PhysicsSkipResidualMLP(
+                    self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
+                )
             )
             if self.use_dual_privileged_critic:
                 self.value_priv_skip_mlp_combat: PhysicsSkipResidualMLP | None = (
-                    PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+                    PhysicsSkipResidualMLP(
+                        self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
+                    )
                 )
                 self.value_priv_skip_mlp_shop: PhysicsSkipResidualMLP | None = (
-                    PhysicsSkipResidualMLP(self.physics_skip_dim, v_out_dim, 128)
+                    PhysicsSkipResidualMLP(
+                        self.physics_skip_dim, v_out_dim, 128, context_dim=ctx_dim
+                    )
                 )
             else:
                 self.value_priv_skip_mlp_combat = None
@@ -947,6 +1002,13 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.value_skip_mlp_shop = None
             self.value_priv_skip_mlp_combat = None
             self.value_priv_skip_mlp_shop = None
+
+        if self.use_aux_survival_head:
+            self.aux_survival_head: nn.Linear | None = nn.Linear(d_model, 2)
+            nn.init.normal_(self.aux_survival_head.weight, mean=0.0, std=0.01)
+            nn.init.zeros_(self.aux_survival_head.bias)
+        else:
+            self.aux_survival_head = None
 
         self.enable_subset_scorer = bool(enable_subset_scorer)
         if "hand" in self.token_groups:
@@ -1334,7 +1396,13 @@ class BalatroEntityTokenTransformer(nn.Module):
             ]
         return cls_out, hand_out, hand_pad_mask, encoded, full_pad_mask
 
-    def _policy_logits(self, global_feats: torch.Tensor, cls_out: torch.Tensor) -> torch.Tensor:
+    def _policy_logits(
+        self,
+        global_feats: torch.Tensor,
+        cls_out: torch.Tensor,
+        *,
+        cls_ctx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.policy_head_mode == "single":
             assert self.policy_head is not None
             return self.policy_head(cls_out)
@@ -1381,8 +1449,9 @@ class BalatroEntityTokenTransformer(nn.Module):
                         and self.pointer_type_skip_mlp_shop is not None
                     )
                     phys_in = cls_out[:, -self.physics_skip_dim :]
-                    c_out = c_out + self.pointer_type_skip_mlp_combat(phys_in)
-                    s_out = s_out + self.pointer_type_skip_mlp_shop(phys_in)
+                    mlp_ctx = cls_ctx if self.use_context_conditioned_physics_skip else None
+                    c_out = c_out + self.pointer_type_skip_mlp_combat(phys_in, ctx=mlp_ctx)
+                    s_out = s_out + self.pointer_type_skip_mlp_shop(phys_in, ctx=mlp_ctx)
                 return torch.where(is_combat, c_out, s_out)
             assert self.pointer_type_head is not None
             return self.pointer_type_head(cls_out)
@@ -2032,7 +2101,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             ).clamp(-10.0, 10.0)
             head_in = torch.cat([head_in, ps.to(dtype=head_in.dtype)], dim=-1)
         # Actor/policy logits depend solely on public tokens; `privileged` is never read here.
-        policy_logits = self._policy_logits(global_feats, head_in)
+        policy_logits = self._policy_logits(global_feats, head_in, cls_ctx=cls_out)
         ent_logits: torch.Tensor | None = None
         ent_selected_logits: torch.Tensor | None = None
         if self.policy_head_mode == "pointer_v1" and compute_pointer_entity:
@@ -2175,8 +2244,9 @@ class BalatroEntityTokenTransformer(nn.Module):
                         and self.value_skip_mlp_shop is not None
                     )
                     phys_val_in = value_in[:, -self.physics_skip_dim :]
-                    vc = vc + self.value_skip_mlp_combat(phys_val_in)
-                    vs = vs + self.value_skip_mlp_shop(phys_val_in)
+                    val_ctx = cls_out if self.use_context_conditioned_physics_skip else None
+                    vc = vc + self.value_skip_mlp_combat(phys_val_in, ctx=val_ctx)
+                    vs = vs + self.value_skip_mlp_shop(phys_val_in, ctx=val_ctx)
                 raw_v = torch.where(is_combat, vc, vs)
                 if self.critic_mode == "hl_gauss":
                     value_logits_pub_out = raw_v
@@ -2249,8 +2319,17 @@ class BalatroEntityTokenTransformer(nn.Module):
                             and self.value_priv_skip_mlp_shop is not None
                         )
                         phys_priv_in = value_in[:, -self.physics_skip_dim :].detach()
-                        vpc = vpc + self.value_priv_skip_mlp_combat(phys_priv_in)
-                        vps = vps + self.value_priv_skip_mlp_shop(phys_priv_in)
+                        priv_ctx = (
+                            cls_out.detach()
+                            if self.use_context_conditioned_physics_skip
+                            else None
+                        )
+                        vpc = vpc + self.value_priv_skip_mlp_combat(
+                            phys_priv_in, ctx=priv_ctx
+                        )
+                        vps = vps + self.value_priv_skip_mlp_shop(
+                            phys_priv_in, ctx=priv_ctx
+                        )
                     raw_v_priv = torch.where(is_combat, vpc, vps)
                     if self.critic_mode == "hl_gauss":
                         value_logits_priv_out = raw_v_priv
@@ -2293,6 +2372,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         if compute_aux_heads:
             out["p_win_logit"] = self.p_win_head(aux_in).squeeze(-1)
             out["ante_pred"] = self.ante_head(aux_in).squeeze(-1)
+            if self.aux_survival_head is not None:
+                out["aux_survival_logits"] = self.aux_survival_head(cls_out)
         if value_logits_out is not None:
             out["value_logits"] = value_logits_out
         if self.policy_head_mode == "pointer_v1":
@@ -2423,6 +2504,12 @@ def model_kwargs_from_config(
         ),
         "use_nonlinear_physics_skip": bool(
             cfg.get("use_nonlinear_physics_skip", False)
+        ),
+        "use_context_conditioned_physics_skip": bool(
+            cfg.get("use_context_conditioned_physics_skip", False)
+        ),
+        "use_aux_survival_head": bool(
+            cfg.get("use_aux_survival_head", False)
         ),
         "use_dual_privileged_critic": bool(
             cfg.get("use_dual_privileged_critic", False)
