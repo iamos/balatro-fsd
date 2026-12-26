@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import resource
 import sys
 import tempfile
 import time
@@ -135,6 +136,58 @@ def _build_config(args: argparse.Namespace) -> ReviewConfig:
     )
 
 
+def _peak_rss_bytes() -> int:
+    value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return value if sys.platform == "darwin" else value * 1024
+
+
+def _reset_device_peak_stats(device_str: str) -> None:
+    try:
+        import torch
+
+        if device_str == "cuda" and torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:
+        pass
+
+
+def _device_memory_report(device_str: str) -> dict[str, Any]:
+    out: dict[str, Any] = {"device_backend": device_str}
+    try:
+        import torch
+
+        if device_str == "cuda" and torch.cuda.is_available():
+            mib = 1024.0 * 1024.0
+            out["device_memory_allocated_mb"] = round(
+                float(torch.cuda.memory_allocated()) / mib, 3
+            )
+            out["device_max_memory_allocated_mb"] = round(
+                float(torch.cuda.max_memory_allocated()) / mib, 3
+            )
+            out["device_max_memory_reserved_mb"] = round(
+                float(torch.cuda.max_memory_reserved()) / mib, 3
+            )
+        elif device_str == "mps" and torch.backends.mps.is_available():
+            mib = 1024.0 * 1024.0
+            if hasattr(torch.mps, "current_allocated_memory"):
+                out["device_memory_allocated_mb"] = round(
+                    float(torch.mps.current_allocated_memory()) / mib, 3
+                )
+            if hasattr(torch.mps, "driver_allocated_memory"):
+                out["device_driver_allocated_mb"] = round(
+                    float(torch.mps.driver_allocated_memory()) / mib, 3
+                )
+            if hasattr(torch.mps, "recommended_max_memory"):
+                out["device_recommended_max_memory_mb"] = round(
+                    float(torch.mps.recommended_max_memory()) / mib, 3
+                )
+        else:
+            out["device_memory_note"] = "no accelerator memory reported for this device"
+    except Exception as exc:  # pragma: no cover - host/env specific
+        out["device_memory_error"] = type(exc).__name__
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -142,6 +195,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config.validate()
         timings: dict[str, float] = {}
+        metrics: dict[str, float] = {}
+        rss_before = _peak_rss_bytes()
+        _reset_device_peak_stats(config.device)
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             t0 = time.perf_counter()
@@ -151,8 +207,16 @@ def main(argv: list[str] | None = None) -> int:
                 out_dataset=tmp / "exit_bench.jsonl",
                 out_report=tmp / "review_bench.json",
                 timing_out=timings,
+                metrics_out=metrics,
             )
             wall_s = time.perf_counter() - t0
+        memory = {
+            "rss_before_mb": round(float(rss_before) / (1024.0 * 1024.0), 3),
+            "peak_rss_mb": round(
+                float(_peak_rss_bytes()) / (1024.0 * 1024.0), 3
+            ),
+            **_device_memory_report(config.device),
+        }
     except Exception as exc:  # keep CLI output concise and privacy-safe
         print(f"[bench] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
@@ -195,6 +259,23 @@ def main(argv: list[str] | None = None) -> int:
         "wall_s": round(wall_s, 6),
         "timing_s": timing_s,
         "timing_pct_of_wall": timing_pct,
+        "occupancy": {
+            "total_slots": int(metrics.get("pool_total_capacity", 0.0)),
+            "avg_slot_occupancy_pct": round(
+                float(metrics.get("pool_avg_slot_occupancy_pct", 0.0)), 3
+            ),
+            "peak_active_slots": int(metrics.get("pool_peak_active_slots", 0.0)),
+            "peak_slot_occupancy_pct": round(
+                float(metrics.get("pool_peak_slot_occupancy_pct", 0.0)), 3
+            ),
+            "subpool_assigned_tasks": {
+                f"subpool_{idx}": int(
+                    metrics.get(f"pool_{idx}_assigned_tasks", 0.0)
+                )
+                for idx in range(int(config.pool_subpools))
+            },
+        },
+        "memory": memory,
         "episodes": {
             "requested": int(report["episodes"]["seeds_requested"]),
             "lost": int(report["episodes"]["lost"]),

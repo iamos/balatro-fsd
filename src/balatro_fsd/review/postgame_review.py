@@ -33,6 +33,7 @@ import json
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2051,6 +2052,8 @@ class _SubPoolState:
         )
         self.task_records: dict[int, dict[str, Any]] = {}
         self.active_slots = 0
+        self.outstanding_worlds = 0
+        self.assigned_tasks = 0
 
 
 class PooledClosedLoopBackend:
@@ -2072,6 +2075,7 @@ class PooledClosedLoopBackend:
         physics_skip: bool,
         physics_skip_dim: int,
         timing: dict[str, float] | None = None,
+        metrics: dict[str, float] | None = None,
     ) -> None:
         _require_torch_deps()
         from balatro_fsd._native import NativeClosedLoopPool
@@ -2090,6 +2094,7 @@ class PooledClosedLoopBackend:
         if self.pin_memory and bool(cfg.cuda_copy_stream):
             self.copy_stream = torch.cuda.Stream()
         self.timing = timing
+        self.metrics = metrics
         self.subpools = [
             _SubPoolState(
                 idx=idx,
@@ -2102,6 +2107,7 @@ class PooledClosedLoopBackend:
             for idx in range(self.num_subpools)
         ]
         self.task_records: dict[tuple[int, int], dict[str, Any]] = {}
+        self.pending_records: deque[dict[str, Any]] = deque()
         self.ready: list[tuple[tuple[int, int], InflectionReview]] = []
         self.simulator = CounterfactualSimulator(self, cfg)
         self.stats: dict[str, int] = {
@@ -2112,10 +2118,38 @@ class PooledClosedLoopBackend:
         }
         self.last_active_slots = 0
         self._assign_cursor = 0
+        self._enqueue_seq = 0
+        self._occ_pct_sum = 0.0
+        self._occ_samples = 0
+        self._occ_peak_active = 0
 
     def _add_timing(self, key: str, elapsed_s: float) -> None:
         if self.timing is not None:
             self.timing[key] = float(self.timing.get(key, 0.0)) + float(elapsed_s)
+
+    def _record_occupancy(self) -> None:
+        active = sum(s.active_slots for s in self.subpools)
+        total_capacity = max(1, self.num_subpools * self.capacity)
+        self._occ_peak_active = max(self._occ_peak_active, active)
+        self._occ_pct_sum += 100.0 * float(active) / float(total_capacity)
+        self._occ_samples += 1
+
+    def _write_metrics(self) -> None:
+        if self.metrics is None:
+            return
+        total_capacity = max(1, self.num_subpools * self.capacity)
+        self.metrics["pool_total_capacity"] = float(total_capacity)
+        self.metrics["pool_avg_slot_occupancy_pct"] = (
+            self._occ_pct_sum / float(self._occ_samples)
+            if self._occ_samples > 0
+            else 0.0
+        )
+        self.metrics["pool_peak_active_slots"] = float(self._occ_peak_active)
+        self.metrics["pool_peak_slot_occupancy_pct"] = (
+            100.0 * float(self._occ_peak_active) / float(total_capacity)
+        )
+        for idx, sub in enumerate(self.subpools):
+            self.metrics[f"pool_{idx}_assigned_tasks"] = float(sub.assigned_tasks)
 
     def simulate(self, *_args: Any, **_kwargs: Any) -> Any:  # pragma: no cover
         raise NotImplementedError("PooledClosedLoopBackend uses submit_task/run_until_done")
@@ -2123,14 +2157,10 @@ class PooledClosedLoopBackend:
     def enqueue_record(
         self, record: dict[str, Any], pool_idx: int | None = None
     ) -> int:
-        if pool_idx is None:
-            pool_idx = self._assign_cursor % self.num_subpools
-            self._assign_cursor += 1
-        pool_idx = int(pool_idx)
-        sub = self.subpools[pool_idx]
-        local_task_id = int(sub.pool.enqueue_task(record["native_task"]))
-        record["pool_idx"] = pool_idx
-        record["local_task_id"] = local_task_id
+        """Queue a task into the shared pending deque (no static subpool assignment)."""
+        record["total_worlds"] = int(len(record["candidates"])) * int(
+            self.cfg.rollouts_k
+        )
         record["scores"] = np.full(
             (len(record["candidates"]), int(self.cfg.rollouts_k)),
             np.nan,
@@ -2145,9 +2175,75 @@ class PooledClosedLoopBackend:
             dtype=bool,
         )
         record["completed_count"] = 0
+        seq = self._enqueue_seq
+        self._enqueue_seq += 1
+        if pool_idx is not None:
+            self._assign_record_to_subpool(int(pool_idx), record)
+        else:
+            self.pending_records.append(record)
+        return seq
+
+    def _assign_record_to_subpool(self, pool_idx: int, record: dict[str, Any]) -> None:
+        sub = self.subpools[pool_idx]
+        local_task_id = int(sub.pool.enqueue_task(record["native_task"]))
+        record["pool_idx"] = pool_idx
+        record["local_task_id"] = local_task_id
         sub.task_records[local_task_id] = record
+        sub.outstanding_worlds += int(record["total_worlds"])
+        sub.assigned_tasks += 1
         self.task_records[(pool_idx, local_task_id)] = record
-        return local_task_id
+
+    def _fill_shared_pending(self) -> None:
+        """Demand-based work stealing: assign a pending task only to a subpool with room.
+
+        A subpool's demand is `outstanding_worlds` = all assigned worlds not yet
+        completed (active slots + worlds still queued inside its Rust pool).
+        Assigning only while outstanding_worlds < capacity keeps every subpool's
+        native pending queue non-empty when work exists, while letting fast/drained
+        subpools steal remaining shared tasks instead of leaving them idle.
+        """
+        if not self.pending_records:
+            return
+        while self.pending_records:
+            progressed = False
+            for sub in sorted(
+                self.subpools, key=lambda item: (item.outstanding_worlds, item.idx)
+            ):
+                if not self.pending_records:
+                    break
+                if sub.outstanding_worlds >= self.capacity:
+                    continue
+                record = self.pending_records.popleft()
+                self._assign_record_to_subpool(sub.idx, record)
+                progressed = True
+            if not progressed:
+                break
+
+    def _activate_pending_subpools(self) -> None:
+        """Fill newly assigned tasks into subpools that currently have zero active slots."""
+        for idx, sub in enumerate(self.subpools):
+            if sub.active_slots > 0 or not sub.task_records:
+                continue
+            t0 = time.perf_counter()
+            report = sub.pool.initial_fill(*_pool_obs_args(sub.obs_buffers))
+            self._add_timing("rust_step_s", time.perf_counter() - t0)
+            self._process_report(idx, report)
+
+    def _pump_pending_until_active(self) -> None:
+        """Keep pulling from shared pending while every subpool is idle.
+
+        A task can complete entirely during its initial_fill (e.g. all worlds hit
+        an immediate terminal status), leaving the subpool active_slots == 0 while
+        more shared tasks wait. Pump again until at least one slot is active or the
+        shared queue is empty.
+        """
+        while True:
+            self._fill_shared_pending()
+            self._activate_pending_subpools()
+            if any(sub.active_slots > 0 for sub in self.subpools):
+                return
+            if not self.pending_records:
+                return
 
     def _process_report(self, pool_idx: int, report: Any) -> None:
         sub = self.subpools[pool_idx]
@@ -2185,6 +2281,7 @@ class PooledClosedLoopBackend:
             record["statuses"][cand, r] = status
             record["done"][cand, r] = True
             record["completed_count"] += 1
+            sub.outstanding_worlds = max(0, sub.outstanding_worlds - 1)
             if record["completed_count"] == m * k:
                 results = [
                     CandidateRolloutResult(
@@ -2206,6 +2303,7 @@ class PooledClosedLoopBackend:
                 self.stats["pool_tasks_completed"] += 1
                 self.task_records.pop(key, None)
                 sub.task_records.pop(task_id, None)
+        self._record_occupancy()
 
     def _store_actions(self, sub: _SubPoolState, decoded: dict[str, Any]) -> None:
         np.copyto(
@@ -2299,7 +2397,10 @@ class PooledClosedLoopBackend:
 
     def _run_single_subpool_loop(self, pool_idx: int) -> None:
         sub = self.subpools[pool_idx]
-        while self.task_records:
+        while self.task_records or self.pending_records:
+            self._pump_pending_until_active()
+            if not self.task_records and not self.pending_records:
+                break
             if sub.active_slots <= 0:
                 raise RuntimeError(
                     "closed-loop pool has unfinished tasks but no active slots"
@@ -2312,13 +2413,29 @@ class PooledClosedLoopBackend:
         if len(active_order) == 1:
             self._run_single_subpool_loop(active_order[0])
             return
+        self._pump_pending_until_active()
+        active_order = [
+            idx
+            for idx, sub in enumerate(self.subpools)
+            if sub.active_slots > 0 or sub.task_records
+        ]
+        if len(active_order) == 1:
+            self._run_single_subpool_loop(active_order[0])
+            return
+        if not active_order:
+            raise RuntimeError(
+                "closed-loop split pool has tasks but no active subpools"
+            )
         # Prime the first GPU/CPU forward; no Rust step is ready yet.
         first = active_order[0]
         if self.subpools[first].active_slots > 0:
             self._forward_subpool(first)
         round_idx = 1
         m = len(active_order)
-        while self.task_records:
+        while self.task_records or self.pending_records:
+            self._pump_pending_until_active()
+            if not self.task_records and not self.pending_records:
+                break
             current = active_order[round_idx % m]
             prev = active_order[(round_idx - 1) % m]
             worker: tuple[threading.Thread, dict[str, Any]] | None = None
@@ -2335,16 +2452,23 @@ class PooledClosedLoopBackend:
                 self.stats["pool_steps"] += 1
                 self._process_report(prev, box["report"])
             round_idx += 1
-            if self.task_records and all(s.active_slots <= 0 for s in self.subpools):
-                raise RuntimeError(
-                    "closed-loop split pool has unfinished tasks but no active slots"
-                )
+            if (
+                self.task_records or self.pending_records
+            ) and all(s.active_slots <= 0 for s in self.subpools):
+                self._pump_pending_until_active()
+                if (
+                    self.task_records or self.pending_records
+                ) and all(s.active_slots <= 0 for s in self.subpools):
+                    raise RuntimeError(
+                        "closed-loop split pool has unfinished tasks but no active slots"
+                    )
 
     def run_until_done(self) -> list[tuple[tuple[int, int], InflectionReview]]:
-        if not self.task_records:
+        if not self.task_records and not self.pending_records:
             return []
+        self._fill_shared_pending()
         self._initial_fill_all()
-        if self.task_records:
+        if self.task_records or self.pending_records:
             if self.num_subpools == 1:
                 self._run_single_subpool_loop(0)
             else:
@@ -2353,11 +2477,20 @@ class PooledClosedLoopBackend:
                     for idx, sub in enumerate(self.subpools)
                     if sub.active_slots > 0 or sub.task_records
                 ]
+                if not active_order and self.pending_records:
+                    self._fill_shared_pending()
+                    self._activate_pending_subpools()
+                    active_order = [
+                        idx
+                        for idx, sub in enumerate(self.subpools)
+                        if sub.active_slots > 0 or sub.task_records
+                    ]
                 if not active_order:
                     raise RuntimeError(
                         "closed-loop split pool has tasks but no active subpools"
                     )
                 self._run_split_pool_loop(active_order)
+        self._write_metrics()
         out = list(self.ready)
         out.sort(key=lambda item: item[0])
         self.ready.clear()
@@ -2756,6 +2889,7 @@ def _replay_lost_seeds_pooled(
     physics_skip_dim: int,
     device: Any,
     timing: dict[str, float] | None = None,
+    metrics: dict[str, float] | None = None,
 ) -> list[InflectionReview]:
     """Batched lost-seed replay -> pool tasks -> continuous rollouts."""
     _require_torch_deps()
@@ -2779,6 +2913,7 @@ def _replay_lost_seeds_pooled(
         physics_skip=physics_skip,
         physics_skip_dim=physics_skip_dim,
         timing=timing,
+        metrics=metrics,
     )
     for chunk_start in range(0, len(ordered), replay_slots):
         if remaining_budget <= 0:
@@ -4064,10 +4199,20 @@ def run_postgame_review(
     out_dataset: str | Path,
     out_report: str | Path,
     timing_out: dict[str, float] | None = None,
+    metrics_out: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Execute the full lost-game review pipeline and persist report + dataset."""
     _require_torch_deps()
     config.validate()
+    if metrics_out is not None:
+        metrics_out.clear()
+        for key in (
+            "pool_total_capacity",
+            "pool_avg_slot_occupancy_pct",
+            "pool_peak_active_slots",
+            "pool_peak_slot_occupancy_pct",
+        ):
+            metrics_out[key] = 0.0
     if timing_out is not None:
         timing_out.clear()
         for key in (
@@ -4114,6 +4259,7 @@ def run_postgame_review(
             physics_skip_dim=physics_skip_dim,
             device=device,
             timing=timing_out,
+            metrics=metrics_out,
         )
     else:
         for row in lost_rows:

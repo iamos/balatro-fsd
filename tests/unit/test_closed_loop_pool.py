@@ -416,8 +416,10 @@ class TestClosedLoopPoolNative(unittest.TestCase):
             )
             reports = []
             timings = []
+            metrics_list: list[dict[str, float]] = []
             for subpools in (1, 2, 3):
                 timing: dict[str, float] = {}
+                metrics: dict[str, float] = {}
                 report = run_postgame_review(
                     config=ReviewConfig(
                         **base, pool_subpools=subpools
@@ -426,9 +428,11 @@ class TestClosedLoopPoolNative(unittest.TestCase):
                     out_dataset=tmp / f"split_{subpools}.jsonl",
                     out_report=tmp / f"split_{subpools}.json",
                     timing_out=timing,
+                    metrics_out=metrics,
                 )
                 reports.append(report)
                 timings.append(timing)
+                metrics_list.append(metrics)
             self.assertGreater(int(reports[0]["inflections"]["total"]), 0)
             for idx, report in enumerate(reports[1:], start=2):
                 for key in ("episodes", "inflections", "reviews"):
@@ -458,6 +462,26 @@ class TestClosedLoopPoolNative(unittest.TestCase):
                     self.assertGreaterEqual(float(timing[key]), 0.0)
             self.assertGreater(float(timings[1]["forward_s"]), 0.0)
             self.assertGreater(float(timings[1]["rust_step_s"]), 0.0)
+            for subpools, metrics in zip((1, 2, 3), metrics_list, strict=True):
+                self.assertEqual(
+                    int(metrics["pool_total_capacity"]), 8 * subpools
+                )
+                self.assertGreater(
+                    float(metrics["pool_avg_slot_occupancy_pct"]), 0.0
+                )
+                self.assertLessEqual(
+                    float(metrics["pool_avg_slot_occupancy_pct"]), 100.0
+                )
+                self.assertLessEqual(
+                    int(metrics["pool_peak_active_slots"]), 8 * subpools
+                )
+                assigned_total = sum(
+                    int(metrics.get(f"pool_{idx}_assigned_tasks", 0.0))
+                    for idx in range(subpools)
+                )
+                self.assertEqual(
+                    assigned_total, int(reports[subpools - 1]["inflections"]["total"])
+                )
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
