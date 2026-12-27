@@ -1884,13 +1884,13 @@ def eval_pre_and_staleness(
                             )
                         )
                         kl1 = masked_type_teacher_kl(
-                            student_logits,
+                            logits_f,
                             teacher_log_probs,
                             action_mask,
                             temperature=1.0,
                         )
                         kl15 = masked_type_teacher_kl(
-                            student_logits,
+                            logits_f,
                             teacher_log_probs,
                             action_mask,
                             temperature=eval_temp,
@@ -1926,10 +1926,10 @@ def eval_pre_and_staleness(
                             else torch.from_numpy(buffer.teacher_logits[idx]).to(device)
                         )
                         kl1 = masked_teacher_kl(
-                            student_logits, teacher_logits, action_mask, temperature=1.0
+                            logits_f, teacher_logits, action_mask, temperature=1.0
                         )
                         kl15 = masked_teacher_kl(
-                            student_logits,
+                            logits_f,
                             teacher_logits,
                             action_mask,
                             temperature=eval_temp,
@@ -2278,7 +2278,7 @@ def run_dryrun(
                 t_dec = time.perf_counter()
                 with torch.no_grad():
                     out = model(g_t, groups_t, cats_t, pad_t)
-                    s_logits = out["policy_logits"]
+                    s_logits = out["policy_logits"].float()
                     s_masked = s_logits.masked_fill(~mask_t, -1e9)
                     action = int(s_masked.argmax(dim=-1).item())
                     s_value_norm = float(out["value"].reshape(-1)[0].item())
@@ -2286,7 +2286,9 @@ def run_dryrun(
 
                 t_logits_np, t_value_raw = _teacher_step(teacher_policy, obs_arr, teacher_device)
                 t_value_norm = (t_value_raw - value_mean) / value_std
-                t_logits = torch.from_numpy(t_logits_np).unsqueeze(0).to(device)
+                t_logits = torch.from_numpy(t_logits_np).unsqueeze(0).to(
+                    device=device, dtype=torch.float32
+                )
                 t_masked = t_logits.masked_fill(~mask_t, -1e9)
                 kl1 = masked_teacher_kl(s_logits, t_logits, mask_t, temperature=1.0)
                 kl15 = masked_teacher_kl(s_logits, t_logits, mask_t, temperature=1.5)

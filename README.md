@@ -5,9 +5,11 @@
 
 ## Core Principles
 
-1. **Pure Physics (전략 휴리스틱 0건)**: `crates/` 내 Rust 코드는 점수 계산, `218-subset` 피처 추출, 조커·카드 순서 최적화(`optimize_order`), 결정론적 `K=4` 덱 프로브, 1~2-ply Lookahead 등 순수 물리·인프라만 담당하며, 모든 전략 의사결정은 신경망이 수행합니다 (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`).
+1. **Pure Physics (솔버·RL 순수 경로 전략 휴리스틱 0건)**: `crates/balatro-solver`, `lookahead.rs`, `live_order.rs`, `hybrid_env/*`, `closed_loop*`는 점수 계산, `218-subset` 피처 추출, 조커·카드 순서 최적화(`optimize_order`), 결정론적 `K=4` 덱 프로브, 1~2-ply Lookahead 등 순수 물리·인프라만 담당하며 모든 전략 의사결정은 신경망이 수행합니다 (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`, 위 RL/순수 경로까지 스캔 확장). 레거시 HTTP sidecar/CLI의 `heuristic.rs`(`HeuristicStrategy`)는 Cargo feature `legacy-heuristic`(기본 OFF, `_native` 빌드 제외, `fixtures_parity`/레거시 테스트는 ON) 뒤에 격리되어 있고, pointer_v1 물리 관측·lookahead가 쓰는 `action_helpers.rs`의 discard/target 헬퍼는 bit-exact 보존을 위해 상시 컴파일됩니다.
 2. **Public-State-Only Contract**: 학습·평가·탐색 전 구간에서 실게임 공개 전역 상태(`G`)로 얻을 수 있는 정보만 사용합니다. face-down 카드/조커 및 Stone Card 숨김 속성은 마스킹되며, 미공개 드로우 순서·내부 RNG·미래 리롤/팩 결과 조회를 금지합니다.
 3. **`jackdaw-balatro` 0-diff 의존**: 루트 `Cargo.toml`이 `jackdaw-core` 및 `jackdaw-data`를 공개 upstream 저장소(`TylerFlar/jackdaw-balatro`)의 고정 커밋(`rev`) git dependency로 참조하며, 원본 게임 엔진 저장소는 수정하지 않습니다.
+4. **Safety / Panic Isolation**: `Cargo.toml` release profile은 `panic = "unwind"`를 유지합니다(worker `catch_unwind` panic 격리/`upstream_panic_resets` 필수). `softmax`/KL/HL-Gauss/GAE는 fp32를 유지하며 `policy_math` masked 헬퍼는 `.float()`를 내부 강제합니다.
+5. **Sealed Holdout / Postmortem**: `SEALED_HOLDOUT*`/`GOLD_HOLDOUT*` 시드 prefix는 postmortem 사이드카 저장(`build_postmortem_record`/`write_postmortem_record`, `eval_token_transformer.py --save-postmortem`)에서 차단됩니다. Postmortem은 diagnostic-only이며 학습/탐색 입력으로 사용하지 않습니다.
 
 > 라이브 브릿지(`mods/balatro_fsd_bridge`)는 단일 FSD 코어 위에서 `OperationMode`(`advisor` / `autopilot` / `fsd`)로 실행 권한만 제어합니다.
 
@@ -16,7 +18,7 @@
 ```mermaid
 flowchart TD
     subgraph PY["Python 계층 (학습 / 평가 / 운영)"]
-        DRV["수렴 드라이버 (run_v31c_converge.py, segment_runner.py)"]
+        DRV["수렴 드라이버 (run_v32a_converge.py / run_v38_pipeline.py, segment_runner.py)"]
         TRN["PPO 학습 및 평가 (train_token_ppo.py, eval_token_transformer.py, eval_shop_search.py)"]
         MDL["PyTorch 모델 (token_model.py: EntityTokenTransformer, pointer_v1, SubsetScorerHead)"]
         DRV --> TRN
@@ -28,7 +30,7 @@ flowchart TD
     end
 
     subgraph RS["Rust 네이티브 계층 (crates/)"]
-        INF["balatro-infer (HybridVecEnv, EvalArena, lookahead.rs, server.rs)"]
+        INF["balatro-infer (HybridVecEnv, EvalArena, lookahead.rs, live_order.rs, action_helpers.rs; legacy server.rs/heuristic.rs behind legacy-heuristic feature)"]
         SLV["balatro-solver (types.rs, combat.rs, discard.rs, boss.rs, physics_probe.rs, fallback.rs)"]
         COR["balatro-core (rules.rs, action_map.rs, token_encoder.rs, extract.rs, pointer.rs, privileged.rs)"]
         INF --> SLV
@@ -56,11 +58,11 @@ flowchart TD
 |---|---|
 | `crates/balatro-core` | 스키마(`schema.rs`), 룰 단일 진실 공급원(`rules.rs`), 매크로/포인터 해석(`action_map.rs`), 공개 상태 추출·마스킹(`extract.rs`), 토큰 인코더(`token_encoder.rs`), 포인터 마스크(`pointer.rs`), 학습 전용 특권 Critic 피처(`privileged.rs`) |
 | `crates/balatro-solver` | 얇은 facade `lib.rs` + 6개 순수 물리 모듈(`types.rs`, `combat.rs`, `discard.rs`, `boss.rs`, `physics_probe.rs`, `fallback.rs`), `oracle_signoff` 5/5 검증 |
-| `crates/balatro-infer` | 병렬 `HybridVecEnv`(`hybrid_env.rs`), 배치 평가기 `EvalArena`(`eval_arena.rs`), Combat/Shop 탐색 엔진(`lookahead.rs`), HTTP 사이드카(`server.rs`) |
+| `crates/balatro-infer` | 병렬 `HybridVecEnv`(`hybrid_env/`), 배치 평가기 `EvalArena`(`eval_arena/`), Combat/Shop 탐색 엔진(`lookahead.rs`), 공개 상태 조커 순서(`live_order.rs`), RL/physics 공용 discard/target 헬퍼(`action_helpers.rs`), 레거시 HTTP 사이드카(`server.rs`)·`heuristic.rs`는 `legacy-heuristic` feature(기본 OFF) 뒤에 격리 |
 | `crates/balatro-py` | PyO3 `cdylib` (`_native` → `src/balatro_fsd/_native.abi3.so`), Zero-Copy 버퍼 및 15개 표준 덱 `deck`/`back` 바인딩 |
 | `src/balatro_fsd/` | Python 미러 인코더(`token_encoder.py`), 모델(`token_model.py`), 온라인 PPO/체크포인트(`token_online.py`), 공용 수렴 드라이버(`segment_runner.py`), 2-slot 비동기 링 버퍼(`shared_ring.py`), 평가·전략 모듈 |
-| `scripts/` | 현행 12개 스크립트: 학습/드라이버(`train_token_ppo.py`, `run_v31c_converge.py`, `pbt_auto_loop.py`, `self_improve_loop.py`, `telemetry_auto_loop.py`), 평가/감사(`eval_token_transformer.py`, `eval_shop_search.py`, `audit_gold_losses.py`, `audit_resolver_ceiling_pointer.py`), 검증(`verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`) |
-| `tests/unit/` | 24개 단위 테스트 모듈 (스키마·Lua 패리티·인코더·포인터·핫패스 동등성·R2 Lookahead·All-Deck 회귀 등) |
+| `scripts/` | 현행 22개 Python 스크립트: 학습/드라이버(`train_token_ppo.py`, `run_v32a_converge.py`, `run_v38_pipeline.py`, `run_v31c_converge.py` 레거시), GRVC/ExIt/Postmortem(`calibrate_pwin_grvc.py`, `review_lost_games.py`, `audit_exit_dataset.py`, `inspect_postmortem.py`, `probe_postmortem_solvability.py`, `eval_closed_loop_search.py`), 평가/감사(`eval_token_transformer.py`, `eval_shop_search.py`, `audit_gold_losses.py`, `audit_csell_value_gap.py`, `audit_score_ratio_tie_tau.py`, `audit_resolver_ceiling_pointer.py`, `bench_closed_loop_pool.py`), 검증(`verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`, `verify_bit_exact_256x128.py`), 운영(`run_balatrobot_agent.py`) |
+| `tests/unit/` | 58개 단위 테스트 모듈 (스키마·Lua 패리티·인코더·포인터·핫패스 동등성·fp32 boundary·R2 Lookahead·All-Deck·fighting-spirit 회귀 등) |
 | `configs/` | 보상·하이퍼파라미터 설정 JSON (`v15*`, `v16*` 등 보존) |
 | `mods/balatro_fsd_bridge/` | Windows Steamodded Lua 브릿지 (`advisor` / `autopilot` / `fsd`) |
 | `MASTER_PLAN.md` | 프로젝트 전체 로드맵(`Stage A–D`), 기준선, 불변 원칙 단일 진실 공급원(`v3.0`) |
@@ -73,12 +75,13 @@ flowchart TD
 | `v8_physics` | `190` | `825` | 물리 관측 v2 (`K=4` 덱 프로브, 보스·핸드레벨·덱요약 확장, key-visible context) |
 | `v9_all_deck` | `211` | `825` | `v8_physics` + 15개 표준 덱 one-hot(`[190..205]`) + 덱 물리 규칙 스칼라 6종(`[205..211]`) |
 
-- **모델 (`token_model.py`)**: `4.4M (4,403,222 params)` `4L d=256 EntityTokenTransformer` (`state_dict`: 기본 `165`키, `play_score_prior` 포함 시 `166`키, 상수 버퍼 `persistent=False`).
-- **정책 헤드**: **`pointer_v1`** (17-way Action Type + 49-token Entity Pointer + Autoregressive Hand-Card Target Pointer) + **`SubsetScorerHead`** (`10-dim` 순수 물리 Play/Discard 서브셋 선택 + `play_score_prior`).
+- **모델 (`token_model.py`)**: `4L d=256 EntityTokenTransformer` (legacy v31/v32 기준 `state_dict` 기본 `165`키, `play_score_prior` 포함 시 `166`키; `aux_survival_head`/`p_win_calib_head`/physics-skip 등 선택 head는 활성화 시 키 추가, 상수 버퍼 `persistent=False`).
+- **정책 헤드**: **`pointer_v1`** (17-way Action Type + 49-token Entity Pointer + Autoregressive Hand-Card Target Pointer) + **`SubsetScorerHead`** (`10-dim` 순수 물리 Play/Discard 서브셋 선택 + `play_score_prior`). Calibrated win 확률은 `p_win_calib_head`(`--use-p-win-head`, `p_win_prob`)가 담당하고 `p_win_head`(`p_win_logit`)와 구분합니다.
+- **Fighting-spirit 옵션 (`caba9ce`)**: `--loss-terminal-score-coef`(기본 0.0 OFF), `--value-v-min`(기본 None, 기존 checkpoint support 보존), `--critic-warmup-updates`(기본 0 OFF), `--score-ratio-tie-tau`(기본 None = `--gise-tau` 재사용) — 모두 기본 OFF로 v38g 연장 학습과 100% 하위 호환.
 
 ## Quickstart
 
-`<torch-venv>`는 PyTorch + `balatro_fsd._native`가 설치된 Python 가상환경을 의미하며, 경량 스키마 테스트에는 프로젝트 가상환경의 `python`을 사용할 수 있습니다.
+`TORCH_PY` 환경 변수는 PyTorch + `balatro_fsd._native`가 설치된 Python 인터프리터 경로를 가리킵니다(개인 절대경로를 문서/코드에 하드코딩하지 않음). 전체 `tests/unit` discovery는 `torch`/`numpy`가 필요하므로 `"$TORCH_PY"`를 사용합니다.
 
 ### Build (`_native.abi3.so`)
 
@@ -86,7 +89,8 @@ flowchart TD
 # Release 빌드 (학습 프로세스 0개 확인 후 실행)
 
 # macOS (필수: Python.framework 하드링크 방지 및 dynamic_lookup 적용)
-PYO3_PYTHON=<torch-venv>/bin/python \
+# _native 기본 빌드는 legacy-heuristic feature OFF (전략 휴리스틱 미포함)
+PYO3_PYTHON="$TORCH_PY" \
 RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup" \
 cargo build --release -p balatro-py --features pyo3/extension-module
 cp target/release/lib_native.dylib src/balatro_fsd/_native.abi3.so
@@ -94,6 +98,9 @@ cp target/release/lib_native.dylib src/balatro_fsd/_native.abi3.so
 # Linux: target/release/lib_native.so -> src/balatro_fsd/_native.abi3.so
 # cargo build --release -p balatro-py --features pyo3/extension-module
 # cp target/release/lib_native.so src/balatro_fsd/_native.abi3.so
+
+# PGO 빌드 스크립트 (학습 프로세스 0개일 때만; TORCH_PY 사용)
+# scripts/build_native_pgo.sh
 ```
 
 ### Verify & Test
@@ -103,46 +110,62 @@ cp target/release/lib_native.dylib src/balatro_fsd/_native.abi3.so
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# 레거시 heuristic feature ON (fixtures_parity, legacy sidecar/CLI)
+cargo clippy --workspace --all-targets --features legacy-heuristic -- -D warnings
+cargo test --workspace --features legacy-heuristic
 cargo test -p balatro-solver --test oracle_signoff
 
-# Python 단위 테스트 및 3종 검증 스크립트
-PYTHONPATH=src <torch-venv>/bin/python -m unittest discover -s tests/unit
-PYTHONPATH=src <torch-venv>/bin/python scripts/verify_batch_a_physics.py
-PYTHONPATH=src <torch-venv>/bin/python scripts/verify_r1_r2_audit.py
-PYTHONPATH=src <torch-venv>/bin/python scripts/verify_solver_signoff.py
+# Python 단위 테스트 및 검증 스크립트 (CPU-only)
+PYTHONPATH=src "$TORCH_PY" -m unittest discover -s tests/unit
+PYTHONPATH=src "$TORCH_PY" scripts/verify_batch_a_physics.py
+PYTHONPATH=src "$TORCH_PY" scripts/verify_r1_r2_audit.py
+PYTHONPATH=src "$TORCH_PY" scripts/verify_solver_signoff.py
+PYTHONPATH=src "$TORCH_PY" scripts/verify_bit_exact_256x128.py --so src/balatro_fsd/_native.abi3.so --out artifacts/bitexact.json
 ```
 
-### Train (`Stage B` 수렴 드라이버 예시)
+### Train (수렴 드라이버 / v38 파이프라인 예시)
 
 ```bash
-PYTHONPATH=src <torch-venv>/bin/python -u scripts/run_v31c_converge.py \
-  --checkpoint-in artifacts/<best_v8_checkpoint>.pt \
-  --obs-version v9_all_deck \
-  --allow-v8-to-v9-warmstart
+# v38g 연장 등 세그먼트 수렴 (segment_runner 기반)
+PYTHONPATH=src "$TORCH_PY" -u scripts/run_v32a_converge.py \
+  --start-segment 13 --end-segment 18 --start-checkpoint artifacts/<checkpoint>.pt
+
+# GRVC -> Pool Reanalyze -> GISE train 원샷 파이프라인 (시드 창/preset 일관 전달)
+PYTHONPATH=src "$TORCH_PY" -u scripts/run_v38_pipeline.py \
+  --checkpoint artifacts/<checkpoint>.pt --run-name v38g \
+  --preset v38c-cpu --seeds-start 6000 --num-seeds 2000 \
+  --exit-seed-max-index 7999 --audit-exit-dataset
 ```
 
-### Evaluate
+### Evaluate & Postmortem
 
 ```bash
-# Lookahead OFF 단일 평가
-PYTHONPATH=src <torch-venv>/bin/python scripts/eval_token_transformer.py \
+# Lookahead OFF 단일 평가 (pointer_v1; 선택적 postmortem sidecar)
+PYTHONPATH=src "$TORCH_PY" scripts/eval_token_transformer.py \
   --checkpoint artifacts/<checkpoint>.pt \
-  --obs-version v8_physics \
+  --obs-version v9_all_deck \
   --policy-head-mode pointer_v1 \
   --subset-select-mode \
   --optimize-order \
   --stop-on-win \
-  --games 500 --seed-prefix GOLD_BENCH_ --stake 8
+  --games 500 --seed-prefix GOLD_BENCH_ --stake 8 \
+  --save-postmortem artifacts/postmortem.jsonl.gz
 
 # 결정론적 1~2-ply Shop Lookahead A/B 평가
-PYTHONPATH=src <torch-venv>/bin/python scripts/eval_shop_search.py \
+PYTHONPATH=src "$TORCH_PY" scripts/eval_shop_search.py \
   --checkpoint artifacts/<checkpoint>.pt \
-  --obs-version v8_physics \
+  --obs-version v9_all_deck \
   --subset-select-mode \
   --optimize-order \
   --stop-on-win \
   --mode both \
   --games 500 --seed-prefix GOLD_BENCH_ --stake 8
+
+# Postmortem 진단 (4종 물리 노력 지표: final_blind_score_ratio,
+# final_hand_effort_current, final_hand_effort_retained, joker_count_drop)
+PYTHONPATH=src "$TORCH_PY" scripts/inspect_postmortem.py artifacts/postmortem.jsonl.gz --verify-replay
+PYTHONPATH=src "$TORCH_PY" scripts/probe_postmortem_solvability.py artifacts/postmortem.jsonl.gz \
+  --checkpoint artifacts/<checkpoint>.pt --out artifacts/postmortem_probed.jsonl.gz
 ```
 
 ## Windows 11 Quick Start

@@ -1,3 +1,5 @@
+#![cfg(feature = "legacy-heuristic")]
+
 use std::fs;
 use std::path::PathBuf;
 

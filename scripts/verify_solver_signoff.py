@@ -76,7 +76,13 @@ DECKS = [
 ]
 STAKES = list(range(1, 9))
 SOLVER_SRC = REPO / "crates" / "balatro-solver" / "src"
-LOOKAHEAD = REPO / "crates" / "balatro-infer" / "src" / "lookahead.rs"
+INFER_SRC = REPO / "crates" / "balatro-infer" / "src"
+LOOKAHEAD = INFER_SRC / "lookahead.rs"
+RL_STATIC_GATE_FILES = (
+    INFER_SRC / "live_order.rs",
+    INFER_SRC / "closed_loop.rs",
+    INFER_SRC / "closed_loop_pool.rs",
+)
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 HYBRID_OBS_DIM = hybrid_obs_dim()
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
@@ -117,8 +123,25 @@ def _production_lines(path: Path) -> list[tuple[int, str]]:
     return out
 
 
+def _static_gate_files() -> list[Path]:
+    """Production Rust paths covered by the zero-strategy-heuristic static gate.
+
+    Covers the solver core plus balatro-infer RL / pure-physics paths:
+    live_order, closed_loop*, and hybrid_env/* (excluding #[cfg(test)] tests.rs).
+    Legacy sidecar/heuristic modules are isolated behind ``legacy-heuristic``.
+    """
+    hybrid_files = sorted(
+        p
+        for p in (INFER_SRC / "hybrid_env").rglob("*.rs")
+        if p.name != "tests.rs"
+    )
+    return list(sorted(SOLVER_SRC.glob("*.rs"))) + [LOOKAHEAD] + list(
+        RL_STATIC_GATE_FILES
+    ) + hybrid_files
+
+
 def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
-    files = list(sorted(SOLVER_SRC.glob("*.rs"))) + [LOOKAHEAD]
+    files = _static_gate_files()
     rows: list[dict[str, Any]] = []
     failures: list[str] = []
     total_hits = 0
@@ -174,7 +197,12 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
         for lineno, lit in hits:
             if lit.startswith(('"c_', '"v_')):
                 failures.append(f"{name}:{lineno} unexpected card/voucher literal: {lit}")
-            if lit.startswith('"bl_') and name not in ("boss.rs", "discard.rs"):
+            if (
+                lit.startswith('"bl_')
+                and name not in ("boss.rs", "discard.rs")
+                # Pure-physics Flint state-hash key check in hybrid_env/single.rs.
+                and not (name == "single.rs" and lit == '"bl_flint"')
+            ):
                 failures.append(f"{name}:{lineno} unexpected boss literal: {lit}")
         rows.append(
             {
@@ -202,6 +230,16 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
         name = Path(row["file"]).name
         if name in zero_j_required and row["j_"] != 0:
             failures.append(f"{row['file']}: requires 0 j_ literals, got {row['j_']}")
+    scanned = {str(Path(row["file"]).as_posix()) for row in rows}
+    for required in (
+        "crates/balatro-infer/src/live_order.rs",
+        "crates/balatro-infer/src/closed_loop.rs",
+        "crates/balatro-infer/src/closed_loop_pool.rs",
+        "crates/balatro-infer/src/hybrid_env/single.rs",
+        "crates/balatro-infer/src/hybrid_env/vec_pool.rs",
+    ):
+        if required not in scanned:
+            failures.append(f"static gate missing required RL/pure path: {required}")
     ok = len(rows) >= 8 and not failures
     return ok, {
         "files": len(rows),

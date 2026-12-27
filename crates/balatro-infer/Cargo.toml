@@ -4,6 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+legacy-heuristic = []
+
+[[bin]]
+name = "balatro-infer"
+path = "src/main.rs"
+required-features = ["legacy-heuristic"]
+
 [dependencies]
 balatro-core = { path = "../balatro-core" }
 balatro-solver = { path = "../balatro-solver" }

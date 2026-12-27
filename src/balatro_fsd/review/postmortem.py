@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, TextIO
 
 SCHEMA_POSTMORTEM = "postmortem_v1"
+# Sealed holdout seeds must never be persisted into loss-episode diagnostic sidecars.
+FORBIDDEN_POSTMORTEM_SEED_PREFIXES = ("SEALED_HOLDOUT", "GOLD_HOLDOUT")
 CAUSE_TAGS = (
     "missed_lethal",
     "boss_counter",
@@ -86,6 +88,26 @@ def round_distance_bucket(rounds_before_death: int | None) -> str:
     if d <= 3:
         return "2-3"
     return "4+"
+
+
+def is_forbidden_postmortem_seed(seed: str) -> bool:
+    """Return True for sealed holdout seed namespaces that must not enter sidecars."""
+    normalized = str(seed or "").strip().upper()
+    return any(
+        normalized.startswith(prefix)
+        for prefix in FORBIDDEN_POSTMORTEM_SEED_PREFIXES
+    )
+
+
+def validate_postmortem_seed(seed: str) -> str:
+    """Reject sealed holdout seeds while allowing benchmark/EXIT_TRAIN/TEST namespaces."""
+    seed_s = str(seed)
+    if is_forbidden_postmortem_seed(seed_s):
+        raise ValueError(
+            f"Refusing postmortem sidecar for sealed holdout seed {seed_s!r} "
+            f"(forbidden prefixes: {FORBIDDEN_POSTMORTEM_SEED_PREFIXES})"
+        )
+    return seed_s
 
 
 def _finite_float(value: Any) -> float | None:
@@ -423,6 +445,7 @@ def build_postmortem_record(
     final_hand_effort_retained: float | None = None,
     joker_count_drop: int | None = None,
 ) -> dict[str, Any]:
+    seed = validate_postmortem_seed(seed)
     actions = [_normalize_action(a) for a in action_history]
     snapshot = normalize_board_snapshot(raw_snapshot)
     timeline = build_pwin_drop_timeline(
@@ -515,6 +538,8 @@ def build_postmortem_record(
 
 
 def write_postmortem_record(handle: TextIO, record: Mapping[str, Any]) -> None:
+    if "seed" in record:
+        validate_postmortem_seed(str(record.get("seed", "")))
     handle.write(
         json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         + "\n"

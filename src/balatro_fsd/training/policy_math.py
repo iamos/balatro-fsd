@@ -920,8 +920,12 @@ def masked_distribution(
     temperature: float = 1.0,
     need_probs: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Return ``(log_probs, probs)`` for a masked action distribution."""
-    masked = logits.masked_fill(~action_mask, -1e9)
+    """Return fp32 ``(log_probs, probs)`` for a masked action distribution.
+
+    The cast is deliberate: softmax/log-probability math must stay fp32 even
+    when callers pass bf16 logits from a torch.amp.autocast forward pass.
+    """
+    masked = logits.float().masked_fill(~action_mask, -1e9)
     log_probs = F.log_softmax(masked / float(temperature), dim=-1)
     if not need_probs:
         return log_probs, None
@@ -935,9 +939,9 @@ def masked_teacher_kl(
     *,
     temperature: float = 1.0,
 ) -> torch.Tensor:
-    """Per-sample ``KL(teacher || student)`` with action masking and temperature scaling."""
-    s_masked = student_logits.masked_fill(~action_mask, -1e9)
-    t_masked = teacher_logits.masked_fill(~action_mask, -1e9)
+    """Per-sample fp32 ``KL(teacher || student)`` with masking and temperature scaling."""
+    s_masked = student_logits.float().masked_fill(~action_mask, -1e9)
+    t_masked = teacher_logits.float().masked_fill(~action_mask, -1e9)
     log_s = F.log_softmax(s_masked / float(temperature), dim=-1)
     log_t = F.log_softmax(t_masked / float(temperature), dim=-1)
     kl = (log_t.exp() * (log_t - log_s)).sum(dim=-1)
@@ -945,7 +949,10 @@ def masked_teacher_kl(
 
 
 def masked_entropy(logits: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
-    log_p = F.log_softmax(logits.masked_fill(~action_mask, -1e9), dim=-1)
+    """fp32 masked categorical entropy."""
+    log_p = F.log_softmax(
+        logits.float().masked_fill(~action_mask, -1e9), dim=-1
+    )
     return -(log_p.exp() * log_p).sum(dim=-1)
 
 

@@ -6,12 +6,14 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import types
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from balatro_fsd import cli_presets
 
@@ -644,8 +646,12 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
                 [s["name"] for s in plan["stages"]], ["grvc", "reanalyze", "train"]
             )
             grvc_cmds = [c["command"] for c in plan["stages"][0]["commands"]]
+            expected_python = self.pipeline._resolve_python_executable()
             self.assertEqual(len(grvc_cmds), 3)
-            self.assertTrue(all(c[0] == "python" for c in grvc_cmds))
+            self.assertTrue(all(c[0] == expected_python for c in grvc_cmds))
+            self.assertTrue(
+                all(c[c.index("--preset") + 1] == preset for c in grvc_cmds)
+            )
             self.assertIn("--device", grvc_cmds[0])
             self.assertEqual(grvc_cmds[0][grvc_cmds[0].index("--device") + 1], dev)
             self.assertEqual(
@@ -672,8 +678,15 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             train_cmd = plan["stages"][2]["commands"][0]["command"]
             self.assertEqual(train_cmd[1], "scripts/train_token_ppo.py")
             self.assertEqual(train_cmd[train_cmd.index("--stage") + 1], "ppo")
-            self.assertEqual(train_cmd[train_cmd.index("--preset") + 1], "v38c-auto")
+            self.assertEqual(train_cmd[train_cmd.index("--preset") + 1], preset)
             self.assertEqual(train_cmd[train_cmd.index("--device") + 1], dev)
+            self.assertEqual(
+                train_cmd[train_cmd.index("--exit-seed-max-index") + 1], "1999"
+            )
+            for cmd in (grvc_cmds[0], grvc_cmds[1], grvc_cmds[2], review_cmd, train_cmd):
+                self.assertEqual(
+                    cmd[cmd.index("--exit-seed-max-index") + 1], "1999"
+                )
             self.assertIn("artifacts/v38c/entity_token_v38c_final.pt", plan["expected_outputs"])
             self.assertIn(
                 "artifacts/v38c/v38c_grvc_calibrated.pt", plan["expected_outputs"]
@@ -738,7 +751,122 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["resolved_device"], "cuda")
         self.assertEqual(len(payload["stages"]), 3)
-        self.assertEqual(payload["stages"][0]["commands"][0]["command"][0], "python")
+        self.assertEqual(
+            payload["stages"][0]["commands"][0]["command"][0],
+            self.pipeline._resolve_python_executable(),
+        )
+        for stage in payload["stages"]:
+            for entry in stage["commands"]:
+                cmd = entry["command"]
+                self.assertEqual(cmd[cmd.index("--preset") + 1], "v38c-cuda")
+
+    def test_seed_window_dynamic_paths_gate_and_torch_py(self) -> None:
+        plan = self.pipeline.build_pipeline_plan(
+            checkpoint="artifacts/ckpt.pt",
+            run_name="v38g",
+            preset="v38c-cpu",
+            seeds_start=6000,
+            num_seeds=2000,
+            exit_seed_max_index=7999,
+            audit_exit_dataset=True,
+        )
+        self.assertEqual(plan["seeds_start"], 6000)
+        self.assertEqual(plan["num_seeds"], 2000)
+        self.assertEqual(plan["exit_seed_max_index"], 7999)
+        self.assertEqual(
+            plan["paths"]["grvc_train_npz"],
+            "artifacts/v38g/grvc_train_6000_7799.npz",
+        )
+        self.assertEqual(
+            plan["paths"]["grvc_val_npz"],
+            "artifacts/v38g/grvc_val_7800_7999.npz",
+        )
+        grvc_cmds = [c["command"] for c in plan["stages"][0]["commands"]]
+        self.assertEqual(
+            grvc_cmds[0][grvc_cmds[0].index("--seeds-start") + 1], "6000"
+        )
+        self.assertEqual(
+            grvc_cmds[0][grvc_cmds[0].index("--num-seeds") + 1], "1800"
+        )
+        self.assertEqual(
+            grvc_cmds[1][grvc_cmds[1].index("--seeds-start") + 1], "7800"
+        )
+        self.assertEqual(
+            grvc_cmds[1][grvc_cmds[1].index("--num-seeds") + 1], "200"
+        )
+        review_cmd = plan["stages"][1]["commands"][0]["command"]
+        self.assertEqual(
+            review_cmd[review_cmd.index("--seeds-start") + 1], "6000"
+        )
+        self.assertEqual(
+            review_cmd[review_cmd.index("--num-seeds") + 1], "2000"
+        )
+        self.assertEqual(
+            review_cmd[review_cmd.index("--exit-seed-max-index") + 1], "7999"
+        )
+        audit_stage = plan["stages"][2]
+        self.assertEqual(audit_stage["name"], "audit_exit_dataset")
+        self.assertTrue(audit_stage["gate"]["must_pass"])
+        audit_cmd = audit_stage["commands"][0]["command"]
+        self.assertIn("--fail-on-warn", audit_cmd)
+        self.assertEqual(
+            audit_cmd[audit_cmd.index("--exit-seed-max-index") + 1], "7999"
+        )
+        train_cmd = plan["stages"][3]["commands"][0]["command"]
+        self.assertEqual(
+            train_cmd[train_cmd.index("--exit-seed-max-index") + 1], "7999"
+        )
+        for stage in plan["stages"]:
+            if stage["name"] == "audit_exit_dataset":
+                continue
+            for entry in stage["commands"]:
+                cmd = entry["command"]
+                self.assertEqual(cmd[cmd.index("--preset") + 1], "v38c-cpu")
+                self.assertEqual(
+                    cmd[0], self.pipeline._resolve_python_executable()
+                )
+
+        default_plan = self.pipeline.build_pipeline_plan(
+            checkpoint="artifacts/ckpt.pt", run_name="v38c"
+        )
+        self.assertEqual(
+            default_plan["paths"]["grvc_train_npz"],
+            "artifacts/v38c/grvc_train_0_1799.npz",
+        )
+        self.assertEqual(
+            default_plan["paths"]["grvc_val_npz"],
+            "artifacts/v38c/grvc_val_1800_1999.npz",
+        )
+        with self.assertRaises(ValueError):
+            self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/ckpt.pt",
+                run_name="bad",
+                seeds_start=6000,
+                num_seeds=2000,
+                exit_seed_max_index=7000,
+            )
+        with self.assertRaises(ValueError):
+            self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/ckpt.pt",
+                run_name="bad",
+                seeds_start=-1,
+                num_seeds=2000,
+            )
+        with self.assertRaises(ValueError):
+            self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/ckpt.pt",
+                run_name="bad",
+                num_seeds=1,
+            )
+        with mock.patch.dict(
+            os.environ, {"TORCH_PY": "/fake/torch/python"}, clear=False
+        ):
+            plan_torch = self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/ckpt.pt", run_name="v38c"
+            )
+            for stage in plan_torch["stages"]:
+                for entry in stage["commands"]:
+                    self.assertEqual(entry["command"][0], "/fake/torch/python")
 
     def test_grvc_gate_pass_fail(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -5,9 +5,9 @@ use std::time::Instant;
 use balatro_core::{ActionDecision, ActionMask, OperationMode, PhaseKind, StateSnapshot};
 use serde_json::{Value, json};
 
-use crate::{
-    DecideRequest, GuardContext, HeuristicStrategy, StrategyPolicy, choose_pack_card_targets,
-};
+#[cfg(feature = "legacy-heuristic")]
+use crate::HeuristicStrategy;
+use crate::{DecideRequest, GuardContext, StrategyPolicy, choose_pack_card_targets};
 
 /// Deterministic safety guard + OperationMode authority gate.
 pub struct DecisionEngine {
@@ -23,6 +23,7 @@ impl DecisionEngine {
         }
     }
 
+    #[cfg(feature = "legacy-heuristic")]
     pub fn heuristic() -> Self {
         Self::new(Box::new(HeuristicStrategy))
     }

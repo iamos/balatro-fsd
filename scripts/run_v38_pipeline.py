@@ -5,6 +5,10 @@ Safety:
 - Pure Python orchestration only.
 - GRVC gate must pass before Pool Reanalyze / training proceeds:
     val_ece < 0.08, |train_ece - val_ece| <= 0.025, policy_logits_max_abs_diff == 0.0
+- Seed windows are parameterized by --seeds-start / --num-seeds / --exit-seed-max-index;
+  defaults reproduce the historical 0..1999 v38c plan and artifact names.
+- Interpreter resolves from TORCH_PY else sys.executable; --preset propagates to all stages.
+- Opt-in --audit-exit-dataset runs with --fail-on-warn and enforces report status PASS.
 - Use --dry-run to print all resolved stage commands and expected outputs without
   creating files or launching any training process.
 """
@@ -13,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -28,6 +33,11 @@ from balatro_fsd import cli_presets  # noqa: E402
 
 PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
 REVIEW_PRESETS: tuple[str, ...] = ("v38c-auto", "v38c-mps", "v38c-cuda", "v38c-cpu")
+DEFAULT_SEEDS_START = 0
+DEFAULT_NUM_SEEDS = 2000
+# Mirrors EXIT_TRAIN_MAX_INDEX in balatro_fsd.review.postgame_review.
+DEFAULT_EXIT_SEED_MAX_INDEX = 1999
+DEFAULT_GRVC_VAL_SEEDS = 200
 GRVC_GATE_VAL_ECE_MAX = cli_presets.GRVC_GATE_VAL_ECE_MAX
 GRVC_GATE_TRAIN_VAL_GAP_MAX = cli_presets.GRVC_GATE_ABS_TRAIN_VAL_ECE_GAP_MAX
 GRVC_GATE_POLICY_LOGIT_DIFF = cli_presets.GRVC_GATE_POLICY_LOGITS_MAX_ABS_DIFF
@@ -46,8 +56,65 @@ def _device_for_preset(preset: str, torch_module: Any | None = None) -> str:
     raise ValueError(f"unknown pipeline preset: {preset!r}")
 
 
+def _resolve_python_executable() -> str:
+    """Resolve the training/eval interpreter consistently (TORCH_PY or sys.executable)."""
+    torch_py = str(os.environ.get("TORCH_PY", "")).strip()
+    return torch_py or sys.executable
+
+
 def _stage_cmd(*args: str) -> list[str]:
-    return ["python", *[str(a) for a in args]]
+    return [_resolve_python_executable(), *[str(a) for a in args]]
+
+
+def _resolve_seed_window(
+    *,
+    seeds_start: int,
+    num_seeds: int,
+    exit_seed_max_index: int,
+) -> dict[str, int]:
+    """Validate the EXIT_TRAIN seed window and split GRVC train/val windows."""
+    try:
+        start = int(seeds_start)
+        count = int(num_seeds)
+        max_index = int(exit_seed_max_index)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "seeds_start, num_seeds, and exit_seed_max_index must be integers"
+        ) from exc
+    if start < 0:
+        raise ValueError(f"seeds_start must be >= 0, got {start}")
+    if count < 2:
+        raise ValueError(f"num_seeds must be >= 2 (train+val), got {count}")
+    if max_index < 0:
+        raise ValueError(f"exit_seed_max_index must be >= 0, got {max_index}")
+    review_end = start + count - 1
+    if max_index < review_end:
+        raise ValueError(
+            f"exit_seed_max_index={max_index} below requested seed end {review_end} "
+            f"(seeds_start={start}, num_seeds={count})"
+        )
+    # Match the historical v38c 10% validation split (200 of 2000), capped at 200.
+    val_count = min(DEFAULT_GRVC_VAL_SEEDS, max(1, count // 10))
+    train_count = count - val_count
+    if train_count <= 0:
+        raise ValueError(
+            f"num_seeds={count} leaves no GRVC training seeds after {val_count} val seeds"
+        )
+    train_end = start + train_count - 1
+    val_start = train_end + 1
+    return {
+        "seeds_start": start,
+        "num_seeds": count,
+        "exit_seed_max_index": max_index,
+        "grvc_train_start": start,
+        "grvc_train_count": train_count,
+        "grvc_train_end": train_end,
+        "grvc_val_start": val_start,
+        "grvc_val_count": val_count,
+        "grvc_val_end": review_end,
+        "exit_start": start,
+        "exit_end": review_end,
+    }
 
 
 def _cmd_entry(cmd: list[str], *, label: str, expected_outputs: list[str]) -> dict[str, Any]:
@@ -65,6 +132,9 @@ def build_pipeline_plan(
     run_name: str,
     preset: str = "v38c-auto",
     from_step: str = "grvc",
+    seeds_start: int = DEFAULT_SEEDS_START,
+    num_seeds: int = DEFAULT_NUM_SEEDS,
+    exit_seed_max_index: int = DEFAULT_EXIT_SEED_MAX_INDEX,
     torch_module: Any | None = None,
     audit_exit_dataset: bool = False,
 ) -> dict[str, Any]:
@@ -95,9 +165,19 @@ def build_pipeline_plan(
     if device not in ("mps", "cuda", "cpu"):
         raise ValueError(f"resolved unsupported device: {device!r}")
 
+    window = _resolve_seed_window(
+        seeds_start=seeds_start,
+        num_seeds=num_seeds,
+        exit_seed_max_index=exit_seed_max_index,
+    )
+    max_index_s = str(window["exit_seed_max_index"])
     run_dir = Path("artifacts") / rn
-    grvc_train_npz = run_dir / "grvc_train_0_1799.npz"
-    grvc_val_npz = run_dir / "grvc_val_1800_1999.npz"
+    grvc_train_npz = run_dir / (
+        f"grvc_train_{window['grvc_train_start']}_{window['grvc_train_end']}.npz"
+    )
+    grvc_val_npz = run_dir / (
+        f"grvc_val_{window['grvc_val_start']}_{window['grvc_val_end']}.npz"
+    )
     grvc_ckpt = run_dir / f"{rn}_grvc_calibrated.pt"
     grvc_report = run_dir / "grvc_report.json"
     exit_jsonl = run_dir / f"{rn}_exit_all_candidates.jsonl"
@@ -121,15 +201,17 @@ def build_pipeline_plan(
                     "--checkpoint",
                     checkpoint_s,
                     "--preset",
-                    "v38c-auto",
+                    preset_name,
                     "--device",
                     device,
                     "--out",
                     str(grvc_train_npz),
                     "--seeds-start",
-                    "0",
+                    str(window["grvc_train_start"]),
                     "--num-seeds",
-                    "1800",
+                    str(window["grvc_train_count"]),
+                    "--exit-seed-max-index",
+                    max_index_s,
                 ),
                 label="grvc_collect_train",
                 expected_outputs=[str(grvc_train_npz)],
@@ -141,15 +223,17 @@ def build_pipeline_plan(
                     "--checkpoint",
                     checkpoint_s,
                     "--preset",
-                    "v38c-auto",
+                    preset_name,
                     "--device",
                     device,
                     "--out",
                     str(grvc_val_npz),
                     "--seeds-start",
-                    "1800",
+                    str(window["grvc_val_start"]),
                     "--num-seeds",
-                    "200",
+                    str(window["grvc_val_count"]),
+                    "--exit-seed-max-index",
+                    max_index_s,
                 ),
                 label="grvc_collect_val",
                 expected_outputs=[str(grvc_val_npz)],
@@ -161,7 +245,7 @@ def build_pipeline_plan(
                     "--checkpoint",
                     checkpoint_s,
                     "--preset",
-                    "v38c-auto",
+                    preset_name,
                     "--device",
                     device,
                     "--train-data",
@@ -172,6 +256,8 @@ def build_pipeline_plan(
                     str(grvc_ckpt),
                     "--out-report",
                     str(grvc_report),
+                    "--exit-seed-max-index",
+                    max_index_s,
                 ),
                 label="grvc_train_head",
                 expected_outputs=[str(grvc_ckpt), str(grvc_report)],
@@ -207,9 +293,11 @@ def build_pipeline_plan(
             "--checkpoint",
             active_checkpoint,
             "--seeds-start",
-            "0",
+            str(window["seeds_start"]),
             "--num-seeds",
-            "2000",
+            str(window["num_seeds"]),
+            "--exit-seed-max-index",
+            max_index_s,
             "--out-dataset",
             str(exit_jsonl),
             "--out-report",
@@ -243,6 +331,9 @@ def build_pipeline_plan(
             str(exit_npz),
             "--out",
             str(exit_audit_report),
+            "--fail-on-warn",
+            "--exit-seed-max-index",
+            max_index_s,
         )
         stages.append(
             {
@@ -268,13 +359,15 @@ def build_pipeline_plan(
             "--stage",
             "ppo",
             "--preset",
-            "v38c-auto",
+            preset_name,
             "--device",
             device,
             "--checkpoint",
             active_checkpoint,
             "--exit-dataset",
             str(exit_jsonl),
+            "--exit-seed-max-index",
+            max_index_s,
             "--out",
             str(final_ckpt),
             "--summary-out",
@@ -326,6 +419,9 @@ def build_pipeline_plan(
         "preset": preset_name,
         "resolved_device": device,
         "from_step": step,
+        "seeds_start": window["seeds_start"],
+        "num_seeds": window["num_seeds"],
+        "exit_seed_max_index": window["exit_seed_max_index"],
         "run_dir": str(run_dir),
         "paths": paths,
         "stages": stages,
@@ -431,8 +527,52 @@ def _print_gate_failure(details: dict[str, Any]) -> None:
     )
 
 
+def _command_for_entry(entry: dict[str, Any]) -> list[str]:
+    """Return the resolved command, keeping TORCH_PY/sys.executable consistent."""
+    cmd = [str(part) for part in entry["command"]]
+    if cmd and cmd[0] == "python":
+        cmd[0] = _resolve_python_executable()
+    return cmd
+
+
+def check_must_pass_gate(stage: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    """Enforce a stage gate declared with ``must_pass: True`` from its JSON report."""
+    gate = stage.get("gate")
+    if not isinstance(gate, dict) or not bool(gate.get("must_pass")):
+        return True, {}
+    details: dict[str, Any] = {
+        "stage": str(stage.get("name", "")),
+        "report": str(gate.get("report") or ""),
+        "status": None,
+        "reasons": [],
+    }
+    raw_report = gate.get("report")
+    if not raw_report:
+        details["reasons"] = ["missing_gate_report_path"]
+        return False, details
+    path = Path(str(raw_report))
+    if not path.exists():
+        details["reasons"] = ["missing_gate_report"]
+        return False, details
+    try:
+        report = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        details["reasons"] = [f"invalid_gate_report:{type(exc).__name__}"]
+        return False, details
+    if not isinstance(report, dict):
+        details["reasons"] = ["invalid_gate_report:not_object"]
+        return False, details
+    status = report.get("status")
+    details["status"] = status
+    reasons: list[str] = []
+    if status != "PASS":
+        reasons.append(f"gate_status_not_PASS:{status}")
+    details["reasons"] = reasons
+    return (len(reasons) == 0), details
+
+
 def execute_pipeline(plan: dict[str, Any]) -> int:
-    """Execute a built plan; enforce GRVC gate and stop on first failure."""
+    """Execute a built plan; enforce GRVC and must-pass stage gates deterministically."""
     report_path = plan["paths"]["grvc_report"]
     if plan["from_step"] != "grvc":
         ok, details = check_grvc_gate(report_path)
@@ -443,7 +583,7 @@ def execute_pipeline(plan: dict[str, Any]) -> int:
         name = stage["name"]
         if name == "grvc":
             for entry in stage["commands"]:
-                cmd = [sys.executable, *entry["command"][1:]]
+                cmd = _command_for_entry(entry)
                 rc = subprocess.run(cmd, check=False).returncode
                 if rc != 0:
                     print(
@@ -472,7 +612,7 @@ def execute_pipeline(plan: dict[str, Any]) -> int:
             )
             continue
         for entry in stage["commands"]:
-            cmd = [sys.executable, *entry["command"][1:]]
+            cmd = _command_for_entry(entry)
             rc = subprocess.run(cmd, check=False).returncode
             if rc != 0:
                 print(
@@ -480,6 +620,14 @@ def execute_pipeline(plan: dict[str, Any]) -> int:
                     file=sys.stderr,
                 )
                 return int(rc)
+        gate_ok, gate_details = check_must_pass_gate(stage)
+        if not gate_ok:
+            print(
+                "[pipeline] stage gate FAILED: "
+                + json.dumps(gate_details, sort_keys=True, ensure_ascii=False),
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 
@@ -500,10 +648,31 @@ def build_parser() -> argparse.ArgumentParser:
         default="grvc",
     )
     parser.add_argument(
+        "--seeds-start",
+        type=int,
+        default=DEFAULT_SEEDS_START,
+        help="First EXIT_TRAIN seed index (default 0).",
+    )
+    parser.add_argument(
+        "--num-seeds",
+        type=int,
+        default=DEFAULT_NUM_SEEDS,
+        help="Total EXIT_TRAIN review seeds; GRVC uses 10%% (capped 200) as validation (default 2000).",
+    )
+    parser.add_argument(
+        "--exit-seed-max-index",
+        type=int,
+        default=DEFAULT_EXIT_SEED_MAX_INDEX,
+        help="Maximum allowed EXIT_TRAIN seed index (default 1999).",
+    )
+    parser.add_argument(
         "--audit-exit-dataset",
         action="store_true",
         default=False,
-        help="Opt-in hard gate: run scripts/audit_exit_dataset.py before training.",
+        help=(
+            "Opt-in hard gate: run scripts/audit_exit_dataset.py with --fail-on-warn "
+            "and require report status PASS before training."
+        ),
     )
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -517,6 +686,9 @@ def main(argv: list[str] | None = None) -> int:
             run_name=args.run_name,
             preset=args.preset,
             from_step=args.from_step,
+            seeds_start=args.seeds_start,
+            num_seeds=args.num_seeds,
+            exit_seed_max_index=args.exit_seed_max_index,
             audit_exit_dataset=bool(args.audit_exit_dataset),
         )
     except ValueError as exc:

@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 try:
     import numpy as np
@@ -539,6 +540,76 @@ class TestExitDatasetAudit(unittest.TestCase):
             self.assertTrue(
                 any(f["code"] == "insufficient_records" for f in tiny["failures"])
             )
+
+
+class TestPipelineMustPassGate(unittest.TestCase):
+    def test_must_pass_gate_requires_pass_report_and_planned_interpreter(self) -> None:
+        pipeline = _load_script("run_v38_pipeline")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            grvc_report = tmp / "grvc.json"
+            grvc_report.write_text(
+                json.dumps(
+                    {
+                        "val": {"after": {"valECE": 0.05}},
+                        "train": {"after": {"valECE": 0.06}},
+                        "policy_logits_max_abs_diff": 0.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            audit_report = tmp / "audit.json"
+            audit_report.write_text(
+                json.dumps({"status": "WARN"}), encoding="utf-8"
+            )
+            interpreter = pipeline._resolve_python_executable()
+            plan = {
+                "from_step": "train",
+                "paths": {"grvc_report": str(grvc_report)},
+                "stages": [
+                    {
+                        "name": "audit_exit_dataset",
+                        "commands": [
+                            {
+                                "label": "exit_dataset_health_gate",
+                                "command": [
+                                    interpreter,
+                                    "scripts/audit_exit_dataset.py",
+                                    "dataset.npz",
+                                ],
+                                "expected_outputs": [],
+                            }
+                        ],
+                        "gate": {
+                            "report": str(audit_report),
+                            "must_pass": True,
+                        },
+                    }
+                ],
+            }
+            with mock.patch.object(
+                pipeline.subprocess, "run", return_value=mock.Mock(returncode=0)
+            ) as run_mock:
+                rc_warn = pipeline.execute_pipeline(plan)
+            self.assertEqual(rc_warn, 1)
+            self.assertEqual(
+                run_mock.call_args.args[0],
+                [interpreter, "scripts/audit_exit_dataset.py", "dataset.npz"],
+            )
+            audit_report.write_text(
+                json.dumps({"status": "PASS"}), encoding="utf-8"
+            )
+            with mock.patch.object(
+                pipeline.subprocess, "run", return_value=mock.Mock(returncode=0)
+            ):
+                rc_pass = pipeline.execute_pipeline(plan)
+            self.assertEqual(rc_pass, 0)
+            audit_report.unlink()
+            with mock.patch.object(
+                pipeline.subprocess, "run", return_value=mock.Mock(returncode=0)
+            ):
+                rc_missing = pipeline.execute_pipeline(plan)
+            self.assertEqual(rc_missing, 1)
 
 
 if __name__ == "__main__":

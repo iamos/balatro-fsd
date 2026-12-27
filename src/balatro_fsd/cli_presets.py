@@ -27,8 +27,19 @@ REVIEW_PRESET_NAMES: tuple[str, ...] = (
     "v38c-cuda",
     "v38c-cpu",
 )
-TRAIN_PRESET_NAMES: tuple[str, ...] = ("legacy", "v38c-auto")
-CALIBRATE_PRESET_NAMES: tuple[str, ...] = ("v38c-auto",)
+TRAIN_PRESET_NAMES: tuple[str, ...] = (
+    "legacy",
+    "v38c-auto",
+    "v38c-mps",
+    "v38c-cuda",
+    "v38c-cpu",
+)
+CALIBRATE_PRESET_NAMES: tuple[str, ...] = (
+    "v38c-auto",
+    "v38c-mps",
+    "v38c-cuda",
+    "v38c-cpu",
+)
 
 _PRESET_NAMES: dict[str, tuple[str, ...]] = {
     REVIEW_SCRIPT: REVIEW_PRESET_NAMES,
@@ -305,11 +316,19 @@ def get_preset(
     if script == TRAIN_SCRIPT:
         if name == "legacy":
             return {}
-        device = resolve_auto_device(torch_module)
+        device = (
+            resolve_auto_device(torch_module)
+            if name == "v38c-auto"
+            else name.split("v38c-", 1)[1]
+        )
         return _train_v38c_auto_preset(_normalize_device(device))
     if script == CALIBRATE_SCRIPT:
-        device = _normalize_device(resolve_auto_device(torch_module))
-        nested = _calibrate_v38c_auto_presets(device)
+        device = (
+            resolve_auto_device(torch_module)
+            if name == "v38c-auto"
+            else name.split("v38c-", 1)[1]
+        )
+        nested = _calibrate_v38c_auto_presets(_normalize_device(device))
         if subcommand is None:
             return nested
         if subcommand not in nested:

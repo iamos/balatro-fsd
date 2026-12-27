@@ -5,7 +5,9 @@ use balatro_core::{ActionMask, StateSnapshot};
 use balatro_solver::CombatSolution;
 use jackdaw_core::state::Phase;
 
-use crate::{choose_consumable_targets, choose_pack_card_targets, smart_discard_indices};
+use crate::smart_discard_indices;
+#[cfg(feature = "legacy-heuristic")]
+use crate::{choose_consumable_targets, choose_pack_card_targets};
 
 /// Default `ActionPolicy` wrapping `balatro-infer` combat/discard/target helpers.
 pub(crate) struct DefaultActionPolicy<'a> {
@@ -53,7 +55,18 @@ impl ActionPolicy for DefaultActionPolicy<'_> {
         mask: &ActionMask,
         index: usize,
     ) -> Option<Vec<usize>> {
-        choose_consumable_targets(snapshot, mask, index)
+        #[cfg(feature = "legacy-heuristic")]
+        {
+            choose_consumable_targets(snapshot, mask, index)
+        }
+        #[cfg(not(feature = "legacy-heuristic"))]
+        {
+            let _ = snapshot;
+            mask.usable_consumable_choices
+                .iter()
+                .find(|c| c.index == index)
+                .and_then(|c| c.targets.clone())
+        }
     }
 
     fn pack_targets(
@@ -62,6 +75,17 @@ impl ActionPolicy for DefaultActionPolicy<'_> {
         mask: &ActionMask,
         index: usize,
     ) -> Option<Vec<usize>> {
-        choose_pack_card_targets(snapshot, mask, index)
+        #[cfg(feature = "legacy-heuristic")]
+        {
+            choose_pack_card_targets(snapshot, mask, index)
+        }
+        #[cfg(not(feature = "legacy-heuristic"))]
+        {
+            let _ = snapshot;
+            mask.pickable_pack_choices
+                .iter()
+                .find(|c| c.index == index)
+                .and_then(|c| c.targets.clone())
+        }
     }
 }

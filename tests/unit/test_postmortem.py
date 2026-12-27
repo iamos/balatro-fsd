@@ -23,6 +23,7 @@ from balatro_fsd.review.postmortem import (
     format_summary_text,
     load_postmortem_records,
     summarize_postmortem,
+    validate_postmortem_seed,
     write_postmortem_record,
 )
 
@@ -312,6 +313,34 @@ class TestPostmortemPure(unittest.TestCase):
         self.assertIn("gap_case", text)
         single = format_single_record_text(record)
         self.assertIn("final_hand_effort_retained=0.5", single)
+
+    def test_holdout_seed_namespaces_are_blocked(self) -> None:
+        for seed in (
+            "SEALED_HOLDOUT2_0",
+            "sealed_holdout2_99",
+            "GOLD_HOLDOUT1_0",
+            "gold_holdout7_3",
+        ):
+            with self.assertRaises(ValueError):
+                validate_postmortem_seed(seed)
+            with self.assertRaises(ValueError):
+                _sample_record(seed=seed)
+            with self.assertRaises(ValueError):
+                write_postmortem_record(
+                    io.StringIO(), {"schema": SCHEMA_POSTMORTEM, "seed": seed}
+                )
+        for seed in (
+            "FSD_BENCH_0",
+            "GOLD_BENCH_0",
+            "EXIT_TRAIN_0",
+            "TEST_SMOKE_0",
+        ):
+            self.assertEqual(validate_postmortem_seed(seed), seed)
+            record = _sample_record(seed=seed)
+            self.assertEqual(record["seed"], seed)
+            handle = io.StringIO()
+            write_postmortem_record(handle, record)
+            self.assertIn(seed, handle.getvalue())
 
     def test_diff_and_cli_modes(self) -> None:
         old = [_sample_record(seed="EXIT_TRAIN_30")]

@@ -7,6 +7,7 @@ pub mod hybrid_env;
 pub mod live_order;
 pub mod lookahead;
 pub use live_order::{JokerReorderPlan, joker_reorder_from_snapshot, public_game_from_snapshot};
+#[cfg(feature = "legacy-heuristic")]
 pub mod server;
 
 /// Upper bounds for Python-callable native entry points. These are intentionally well above
@@ -37,18 +38,26 @@ use balatro_solver::SUBSET_MAX;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Shared RL/physics target-selection and discard helpers (always compiled).
+mod action_helpers;
 /// Number of pure-physics Discard candidates exposed to the candidate policy head.
 pub mod discard_subsets;
 pub mod engine;
 pub(crate) mod env_common;
+#[cfg(feature = "legacy-heuristic")]
 pub mod heuristic;
 
+#[cfg(test)]
+use action_helpers::choose_discard_indices;
+pub use action_helpers::{
+    choose_consumable_targets, choose_pack_card_targets, enrich_combat_features,
+    extract_discard_candidates, smart_discard_indices,
+};
 #[cfg(test)]
 use discard_subsets::discard_subset_features;
 pub use discard_subsets::*;
 pub use engine::*;
-#[cfg(test)]
-use heuristic::choose_discard_indices;
+#[cfg(feature = "legacy-heuristic")]
 pub use heuristic::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -119,6 +128,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "legacy-heuristic")]
     #[test]
     fn operation_mode_gates_execution_consistently() {
         let mut game = Game::new_run(&RunSpec {
@@ -280,6 +290,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "legacy-heuristic")]
     #[test]
     fn cerulean_bell_discard_includes_forced_card() {
         let mut game = Game::new_run(&RunSpec {

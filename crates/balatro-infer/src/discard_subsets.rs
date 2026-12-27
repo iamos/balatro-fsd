@@ -3,7 +3,7 @@
 use balatro_core::{ActionMask, PhaseKind, StateSnapshot};
 use balatro_solver::{SUBSET_FEAT_DIM, SUBSET_MAX};
 
-use crate::heuristic::rank_num;
+use crate::action_helpers::rank_num;
 
 pub const K_DISC: usize = 4;
 /// Feature width of one Discard candidate.

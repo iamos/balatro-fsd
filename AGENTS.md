@@ -3,8 +3,8 @@
 ## 1. Python Environments & Repository Hygiene (Strict Rule)
 Never install packages into system/global Python or modify source code in the external `jackdaw-balatro` engine repository.
 
-- **Lightweight Python (`python`)**: Schema, Rust HTTP sidecar client, and non-Torch unit tests (`PYTHONPATH=src python -m unittest discover -s tests/unit -p "test_*.py" -v`). Does **not** require `torch` or `numpy`.
-- **Torch Python (`TORCH_PY`)**: **Required interpreter for PyTorch + Metal(MPS)/CUDA + `balatro_fsd._native`**. Always run `scripts/train_token_ppo.py`, `scripts/run_v31c_converge.py`, `scripts/eval_token_transformer.py`, and PyTorch/MPS unit tests with this Python.
+- **Lightweight Python (`python`)**: For explicitly selected non-Torch tests only (e.g. schema/Lua parity). Full `tests/unit` discovery imports `torch`/`numpy` in 43+ test modules, so use `TORCH_PY` for the full suite; do not advertise full discovery as torch/numpy-free.
+- **Torch Python (`TORCH_PY`)**: Environment variable `TORCH_PY` must point to the Python interpreter with PyTorch + `balatro_fsd._native`. Always run `scripts/train_token_ppo.py`, `scripts/run_v31c_converge.py`, `scripts/run_v32a_converge.py`, `scripts/run_v38_pipeline.py`, `scripts/eval_token_transformer.py`, and PyTorch unit tests with `"$TORCH_PY"`. Docs/reports/commits must use env vars or relative paths, never personal absolute paths.
 - **`.gitignore` Hygiene**: Keep `.venv/`, `.cache/`, `data/`, `artifacts/`, `reports/`, `.opencode/`, `.agents/`, `/target/` untracked.
 
 ## 2. Canonical Schema Parity Contract & Unified FSD Core
@@ -13,7 +13,7 @@ The following three locations share `SCHEMA_VERSION = "1.0.0"` and MUST stay 1:1
 2. Python: `src/balatro_fsd/schema.py`
 3. Steamodded Lua Bridge: `mods/balatro_fsd_bridge/BalatroFSD.lua`
 
-Any field addition or rename requires regenerating `tests/fixtures/*.json` (`balatro-infer --export-fixtures tests/fixtures`) and passing `fixtures_parity`, `test_schema_fixtures.py`, and `test_lua_schema_parity.py`.
+Any field addition or rename requires regenerating `tests/fixtures/*.json` (`cargo run -p balatro-infer --features legacy-heuristic -- --export-fixtures tests/fixtures`) and passing `fixtures_parity` (`--features legacy-heuristic`), `test_schema_fixtures.py`, and `test_lua_schema_parity.py`.
 
 All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `fsd`) + `UXGuard` and must preserve:
 - **Public-State-Only Contract** (no hidden RNG, future draw order, or unrevealed reroll leaks)
@@ -23,20 +23,24 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
 - **Ultimate Goal**: **15-deck × 8-stake single-checkpoint Gold Stake mastery** (`50%+ → 70-80%+ → 90%+`), plus live Windows Lua bridge integration.
 - **Pure Physics vs. Neural Strategy**:
   - `jackdaw-balatro` (pinned upstream git dependency): read-only game engine & scoring calculator (**0 lines modified**).
-  - Rust (`crates/`): 100% pure physics (218-subset scoring, `optimize_order`, `K=4` deck probe, Combat Phase 0 & 1–2-ply Shop Lookahead, PLR reset queues). **0 strategy heuristics** (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`).
-  - Neural model: **`4L d=256 EntityTokenTransformer + pointer_v1 + SubsetScorerHead`** (`state_dict` keys invariant for legacy v31/v32: `165` when `play_score_prior_init=0.0`, `166` when `>0.0`; constant buffers `persistent=False`).
+  - Rust solver/RL pure paths (`crates/balatro-solver`, `lookahead.rs`, `live_order.rs`, `hybrid_env/*`, `closed_loop*`): pure physics (218-subset scoring, `optimize_order`, `K=4` deck probe, Combat Phase 0 & 1–2-ply Shop Lookahead, PLR reset queues). **0 strategy heuristics** in this scope (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`, expanded to scan `live_order.rs`, `closed_loop*.rs`, and `hybrid_env/*` production files; `bl_flint` state-hash checks allowed in `hybrid_env/single.rs`).
+  - Legacy HTTP sidecar/CLI strategy: `crates/balatro-infer/src/heuristic.rs` (`HeuristicStrategy`, shop/joker/voucher heuristics) is isolated behind Cargo feature `legacy-heuristic` (default OFF for `_native`; `fixtures_parity.rs` and legacy sidecar/CLI tests run with `--features legacy-heuristic`). Shared `action_helpers.rs` remains unconditional because pointer_v1 physics observations (`enrich_combat_features` `best_discard_ev`/`discard_upgrade_prob`), discard candidate slot 0, and shop lookahead depend on `smart_discard_indices`/`choose_consumable_targets`/`choose_pack_card_targets` for bit-exact parity; `env_common.rs` pointer resolution invokes `smart_discard_indices` on every pointer_v1 Discard action resolution (fallback candidate; invalid/empty card masks use it directly) and uses `resolve_pointer_action` validated target masks for consumables/packs, not the legacy strategy.
+  - Neural model: **`4L d=256 EntityTokenTransformer + pointer_v1 + SubsetScorerHead`** (`state_dict` keys invariant for legacy v31/v32 scalar config: `165` when `play_score_prior_init=0.0`, `166` when `>0.0`; optional v36b/v37a/v38 heads such as `aux_survival_head`, `p_win_calib_head`, and physics-skip add keys only when enabled; constant buffers `persistent=False`).
 - **Current Milestone & Active Run**:
-  - Verified Release: **`v36a-seg6`** (`GOLD_BENCH_0..499` EMA **`30.4%`, `152/500`**, Ante `5.132`, White-100 `89.0%` / `8.09`; `64d` nonlinear physics-skip residual MLP).
-  - Active `v36b` (`d5852aa`): Context-Conditioned Physics-Skip FiLM MLP + training-only Auxiliary Survival Head (`clear_blind`, `survive_next_ante`) + `val_calib_coef=8.0` (Public-State-Only, `privileged=None` at inference).
+  - Current branch baseline: `v38g` learning line with `caba9ce` (fighting-spirit opt-in flags + HL-Gauss `v_min` transition + postmortem physical effort metrics) and `0bb36f9` (dead-code cleanup).
+  - Historical verified release: **`v36a-seg6`** (`GOLD_BENCH_0..499` EMA **`30.4%`, `152/500`**, Ante `5.132`, White-100 `89.0%` / `8.09`; `64d` nonlinear physics-skip residual MLP). `v36b` (Context-Conditioned Physics-Skip FiLM MLP + Auxiliary Survival Head) is retained as prior baseline.
+  - **Fighting-spirit compatibility (`caba9ce`)**: defaults remain OFF / v38g-compatible for Seg 13..18 continuation: `--loss-terminal-score-coef=0.0`, `--value-v-min=None` (preserves checkpoint support; changing existing support requires metadata-checked safe reprojection), `--critic-warmup-updates=0`, `--score-ratio-tie-tau=None` (reuse `--gise-tau`). Do not change these defaults in presets.
 - **Observation Versions**:
   - `v7 (186/666)`, `v8_physics (190/825)`, `v9_all_deck (211/825)` — all kept 1:1 Rust↔Python bit-exact (`max_abs_diff == 0.0`).
 - **Sealed Holdout Hygiene**:
   - `GOLD_HOLDOUT1_0..999` and `SEALED_HOLDOUT2` are strictly reserved for final Stage D evaluation only.
+  - `SEALED_HOLDOUT*` / `GOLD_HOLDOUT*` seed prefixes are blocked in `postmortem.py` (`build_postmortem_record` / `write_postmortem_record`) and `eval_token_transformer.py --save-postmortem`; `FSD_BENCH_`, `GOLD_BENCH_`, `EXIT_TRAIN_`, `TEST_*` flows remain allowed.
   - Development evaluations use `DIAG_PROBE_W_0..99` (White 100), `STAKE_DIAG_0..99` (Stakes 4–8), and `GOLD_BENCH_0..499` (Gold 500).
 
 ## 4. Hardware Budget & Safety Guardrails
 - **Device-Neutral Design**: Optimizations must work cleanly across CPU, MPS, and CUDA.
-- **Memory Guard**: Keep total RAM within 80% of host memory; stop immediately if RAM usage exceeds 85% or SWAP grows by more than 2GB.
+- **Memory Guard**: Keep total RAM within 80% of host memory; stop immediately if RAM usage exceeds 85% or SWAP grows by more than 2GB. This is an operator/host rule (`hardware.py` enforces CUDA 0.85 memory fraction and VRAM 0.80 probe only; no host RAM/SWAP monitor is built in).
+- **Panic Isolation**: Root `Cargo.toml` `[profile.release] panic = "unwind"` MUST remain; worker `catch_unwind` panic recovery (`upstream_panic_resets`, `tests/unit/test_panic_hardening.py`) depends on it. Never switch to `panic = "abort"`.
 - **Execution Rules**:
   - Use long-running background processes with completion wakeups instead of `tmux`.
   - Avoid shell `sleep` polling or periodic crons; rely on completion/notification wakeups.
@@ -49,8 +53,13 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
 
 ## 5. Standard v3.0 Training & Evaluation Workflow
 - **Online Async PPO**: `scripts/train_token_ppo.py` (`--async-ring-buffer --auto-hw --policy-head-mode pointer_v1 --enable-subset-scorer`).
-- **Convergence Driver (Stage B `v31c`)**: `scripts/run_v31c_converge.py` built on `src/balatro_fsd/training/segment_runner.py` (3-stage LR ladder, White-100 guard, crash-safe partial resume, rolling milestones).
-- **Evaluation**: `scripts/eval_token_transformer.py` (native batched `NativeEvalArena`, `--obs-version {v7,v8_physics,v9_all_deck}`).
+- **Convergence Drivers**:
+  - Active segment driver: `scripts/run_v32a_converge.py` built on `src/balatro_fsd/training/segment_runner.py` (LR ladder, White-100 guard, crash-safe partial resume, steering reports).
+  - End-to-end v38 pipeline: `scripts/run_v38_pipeline.py` (GRVC -> `review_lost_games.py` -> `train_token_ppo.py`). Supports `--seeds-start`, `--num-seeds`, `--exit-seed-max-index` with dynamic GRVC/review artifact names (default 0..1999 compatible), resolves interpreter via `TORCH_PY`/`sys.executable`, propagates `--preset` consistently to all stages, and enforces `audit_exit_dataset` `must_pass: true` as a `status == "PASS"` gate (`--fail-on-warn`).
+  - Legacy driver: `scripts/run_v31c_converge.py` remains for compatibility/tests.
+- **GRVC / Exit Review**: `scripts/calibrate_pwin_grvc.py collect|train` (EXIT_TRAIN seed validation), `scripts/review_lost_games.py`, `scripts/audit_exit_dataset.py`.
+- **Evaluation**: `scripts/eval_token_transformer.py` (native batched `NativeEvalArena`, `--obs-version {v7,v8_physics,v9_all_deck}`; pointer_v1 can opt into `--save-postmortem` diagnostic sidecar).
+- **Postmortem Diagnostics (offline, diagnostic-only)**: `scripts/eval_token_transformer.py --policy-head-mode pointer_v1 --save-postmortem <path>.jsonl.gz`, then `scripts/inspect_postmortem.py` (`--verify-replay`, `--diff`) or `scripts/probe_postmortem_solvability.py`. Sidecar is never read by model/search/training; sealed holdout seed prefixes are rejected.
 - **Configs**: Preserve `configs/v15*`, `configs/v16*`, `configs/v17*`, `configs/v18*`, and all milestone checkpoints (`artifacts/entity_token_v*.pt`).
 - **Privacy Rule**: Zero personal absolute paths, usernames, hostnames, or IPs in code, docs, or reports.
 
@@ -60,17 +69,21 @@ All strategies emit decisions through `OperationMode` (`advisor`, `autopilot`, `
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Legacy heuristic feature ON (fixtures_parity, legacy sidecar/CLI tests)
+cargo clippy --workspace --all-targets --features legacy-heuristic -- -D warnings
+cargo test --workspace --features legacy-heuristic
 
-# Lightweight Python unit tests (no torch/numpy required)
-PYTHONPATH=src python -m unittest discover -s tests/unit -p "test_*.py" -v
-
-# Full Python + PyTorch/MPS + Native unit tests (TORCH_PY)
+# Full Python + PyTorch + Native unit tests (TORCH_PY env var; CPU-only validation)
 PYTHONPATH=src "$TORCH_PY" -m unittest discover -s tests/unit -p "test_*.py" -v
 
-# Physics, parity, and solver sign-off audits
+# Physics, parity, and solver sign-off audits (expanded STATIC_GATE)
 PYTHONPATH=src "$TORCH_PY" scripts/verify_r1_r2_audit.py
 PYTHONPATH=src "$TORCH_PY" scripts/verify_solver_signoff.py
+
+# Rust bit-exact 20-buffer SHA-256 gate (256 envs x 128 steps)
+PYTHONPATH=src "$TORCH_PY" scripts/verify_bit_exact_256x128.py --so src/balatro_fsd/_native.abi3.so --out artifacts/bitexact.json
 ```
+Use the lightweight Python interpreter only for explicitly selected non-Torch test modules; the full `tests/unit` discovery requires `torch`/`numpy` and therefore `TORCH_PY`.
 
 ## 7. Performance Optimization & Audit Standard (Mandatory)
 Every performance analysis, profiling, or optimization task MUST execute these 7 steps in order and report command-backed evidence. No estimates, skipped gates, or unverified changes.
@@ -85,9 +98,9 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
    CARGO_BUILD_JOBS=8 cargo clippy --workspace --all-targets -j 8 -- -W dead_code -W unreachable_code -W unused_imports -W clippy::perf -W clippy::redundant_clone
    ```
    Classify real bugs/dead code/perf anti-patterns separately from false positives. All Python static analysis MUST use `uvx` isolated only; never install into system/global/project `.venv`.
-5. **Latest Official Docs & Benchmark Verification**: Cross-check every proposed optimization against current Apple Silicon / PyTorch MPS / CUDA / Rust official docs, issues, and benchmarks. Pre-block hardware traps: MPSGraph shape leaks, bf16 softmax NaN, 128B cache lines, Speed Bias, non-device-neutral paths, fp32 violations (`softmax`/KL/HL-Gauss MUST stay fp32).
+5. **Latest Official Docs & Benchmark Verification**: Cross-check every proposed optimization against current Apple Silicon / PyTorch MPS / CUDA / Rust official docs, issues, and benchmarks. Pre-block hardware traps: MPSGraph shape leaks, bf16 softmax NaN, 128B cache lines, Speed Bias, non-device-neutral paths, fp32 violations (`softmax`/KL/HL-Gauss/GAE MUST stay fp32; `policy_math.masked_distribution`/`masked_teacher_kl`/`masked_entropy` force `.float()` internally and are covered by `tests/unit/test_policy_math_fp32.py`).
 6. **Pre/Post Bitwise (0-ULP) Verification Gate**:
-   - **Rust changes**: 256 envs × 128 steps, 20 output buffers SHA-256 exact match (`hash_mismatches=[]`, `steering_exact=True`) + `verify_solver_signoff.py` (`STATIC_GATE=PASS`, `max_abs_diff=0.0`) + `cargo test --workspace` + `otool -L` clean (no dynamic `libpython3.*`/`Python.framework`) + clippy `-D warnings`.
+   - **Rust changes**: 256 envs × 128 steps, 20 output buffers SHA-256 exact match (`hash_mismatches=[]`, `steering_exact=True`) + `verify_solver_signoff.py` (`STATIC_GATE=PASS`, `max_abs_diff=0.0`) + `cargo test --workspace` (default OFF) and `cargo test --workspace --features legacy-heuristic` + `otool -L` clean (no dynamic `libpython3.*`/`Python.framework`) + clippy `-D warnings` (both feature sets).
    - **Python/model changes**: pre/post path-equivalence unit tests (exact transforms 0-ULP; algebraic fusion `allclose <= 1e-6`; non-equivalent, bf16, or RL-math changes require separate quality A/B) + 5-cycle MPS/CUDA A/B (`NaN/Inf/Error = 0`, flat RSS, normal `pre_ev`/`staleness_kl`/`sub_ent`).
 7. **Live Training Non-Interference**: While any training process is alive, ONLY a separate git worktree + `CARGO_BUILD_JOBS=8` + CPU-only validation is allowed. Main merge, `_native.abi3.so` replacement, and GPU/MPS benchmarks MUST wait until the training segment ends. Never `git push`.
 
@@ -112,6 +125,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
    - **Combat Decision Audit**: `missed_oneshot_total` decomposed into Macro (`Discard` / `SellJoker` / `Other`) vs `Subset`, plus `hands_left==1` fatal count (`hl1_fatal`)
    - **Representation, Layer & Plasticity Health**: `final_cls` vs `mean_pool` Activation Effective Rank (centered/uncentered), `E90` dimension, `cls_to_pool_ratio`, `cos(Blind, Shop)`, per-layer `layer_eff_ranks` / `layer_e90`, FFN `dormant_pct_per_layer` / `dormant_pct_mean`, and 5-group `module_grad_norms` / `module_update_ratios` (`encoder`, `readout`, `macro_head`, `subset_head`, `value_head`)
    - **Policy & Critic Health**: `macro_ent`, `sub_ent`, `shop_ent`, `pack_ent`, `pre_ev`, `pre_ev_blind`, `pre_ev_shop`, `val_ece` (10-bin HL-Gauss ECE), `trainer_lr`, `staleness_kl`
+   - **Postmortem Physical Effort Metrics (opt-in diagnostic sidecar)**: `final_blind_score_ratio`, `final_hand_effort_current`, `final_hand_effort_retained`, `joker_count_drop`, plus `effort_gap_summary`/distributions via `inspect_postmortem.py`; diagnostic-only, never model/search input.
 2. **Mandatory Red-Flag & Escalation Rules**:
    - **`CLS_COLLAPSE`** (`final_cls_e90 <= 16` or `cls_to_pool_ratio < 0.60`): Do NOT blindly scale `d_model`; inspect/fix readout pooling or head separation first.
    - **`MACRO_MISS`** (`missed_oneshot_total >= 20` and `macro_miss_share >= 0.70`) or **`HL1_FATAL`**: Diagnose macro head / credit assignment (Two-timescale GAE, phase separation) before blaming subset scorer.
@@ -127,7 +141,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 5. **Discounted `V(s)` vs. Undiscounted `val_ece` Structural Gap (Critical Interpretation Rule)**:
    - `ValueCalibrationTracker` compares `gamma=0.996` discounted HL-Gauss `V(s)` (`E[gamma^(T-t) * win]`, typically `0.25–0.35` on mid-run winning trajectories) against **undiscounted** binary `{0, 1}` episode win outcomes.
    - This creates an irreducible **`~0.12–0.16` `val_ece` floor** even when `pre_ev >= 0.93`. Do **not** keep inflating `val_calib_coef` blindly on the discounted critic to chase `val_ece < 0.08`.
-   - **Textbook Resolution (`v37a`)**: Keep `gamma=0.996` HL-Gauss `value_head` strictly for PPO GAE, and train the existing **`p_win_head` as an undiscounted (`gamma=1.0`) calibrated win-probability predictor** (masked binary MC win BCE, Public-State-Only) for true `val_ece < 0.08` and Tier-2/3 Search evaluation.
+   - **Textbook Resolution (`v37a`)**: Keep `gamma=0.996` HL-Gauss `value_head` strictly for PPO GAE, and train **`p_win_calib_head`** (`--use-p-win-head`, emits calibrated `p_win_prob` / `p_win_calib_logit`) as the undiscounted (`gamma=1.0`) calibrated win-probability predictor (masked binary MC win BCE, Public-State-Only) for true `val_ece < 0.08` and Tier-2/3 Search evaluation. Do not confuse it with the separate auxiliary `p_win_head` (`p_win_logit`).
 
 ## 9. Checkpoint Distribution Policy (GitHub Releases)
 - **No Checkpoints in Git History**: Large `.pt` checkpoints and `artifacts/` MUST NEVER be committed to Git history; keep them untracked via `.gitignore`.

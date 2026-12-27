@@ -30,6 +30,7 @@ from balatro_fsd._native import (
 )
 from balatro_fsd.review.postmortem import (
     build_postmortem_record,
+    validate_postmortem_seed,
     write_postmortem_record,
 )
 from balatro_fsd.training.encoder import (
@@ -1460,6 +1461,11 @@ def main() -> None:
     effective_head_mode = requested_head_mode
     if getattr(args, "save_postmortem", None) and effective_head_mode != "pointer_v1":
         raise ValueError("--save-postmortem requires --policy-head-mode pointer_v1")
+    if getattr(args, "save_postmortem", None):
+        try:
+            validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
+        except ValueError as exc:
+            raise ValueError(f"--save-postmortem refused: {exc}") from exc
     want_post_readout = bool(getattr(args, "use_post_readout_queries", False))
     want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
     want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
