@@ -13,6 +13,8 @@ local HUD = BalatroFSD_HUD
 HUD.STATE_FILE = "fsd_hud_state.json"
 HUD.CONTROL_FILE = "fsd_hud_control.json"
 HUD.CONFIG_FILE = "fsd_hud_config.json"
+HUD.REPO_META_FILE = "fsd_repo_root.txt"
+HUD.AUTO_SYNC_SCRIPT_REL = "scripts\\win11\\sync_and_launch_live.ps1"
 HUD.LOCK_FILE = "fsd_agent.lock"
 HUD.VBS_FILE = "launch_agent.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
@@ -79,6 +81,8 @@ HUD.config = HUD.config or nil
 HUD._last_poll_t = -1
 HUD._update_elapsed_s = 0
 HUD._auto_launched = false
+HUD._auto_sync_launched = false
+HUD._auto_sync_handled = false
 HUD._launching_until_t = 0
 HUD._last_seen_step = -1
 HUD._mod_dir = nil
@@ -407,6 +411,152 @@ local function file_exists(path)
     return exists
 end
 
+local function trim_text(value)
+    local out = tostring(value or "")
+    out = out:gsub("^%s+", "")
+    out = out:gsub("%s+$", "")
+    return out
+end
+
+local function strip_wrapping_quotes(value)
+    local out = tostring(value or "")
+    if #out >= 2 then
+        local first = out:sub(1, 1)
+        local last = out:sub(-1)
+        if (first == '"' and last == '"') or (first == "'" and last == "'") then
+            out = out:sub(2, -2)
+        end
+    end
+    return out
+end
+
+local function read_repo_root_file(path)
+    local result = nil
+    pcall(function()
+        local fh = io.open(path, "rb")
+        if not fh then
+            return
+        end
+        local line = fh:read("*l")
+        fh:close()
+        if line then
+            line = strip_wrapping_quotes(trim_text(line))
+            line = trim_text(line)
+            if #line > 0 then
+                result = line
+            end
+        end
+    end)
+    return result
+end
+
+local function resolve_repo_root(cfg)
+    local env_names = { "BALATRO_FSD_REPO", "BALATRO_FSD_REPO_DIR" }
+    for i = 1, #env_names do
+        local value = nil
+        pcall(function()
+            value = os.getenv and os.getenv(env_names[i]) or nil
+        end)
+        if type(value) == "string" then
+            value = strip_wrapping_quotes(trim_text(value))
+            if #value > 0 then
+                return value
+            end
+        end
+    end
+    if type(cfg) == "table" then
+        local cfg_keys = { "repo_dir", "repo_root" }
+        for i = 1, #cfg_keys do
+            local value = cfg[cfg_keys[i]]
+            if type(value) == "string" then
+                value = strip_wrapping_quotes(trim_text(value))
+                if #value > 0 then
+                    return value
+                end
+            end
+        end
+    end
+    local meta = read_repo_root_file(file_path(HUD.REPO_META_FILE))
+    if meta then
+        return meta
+    end
+    local localappdata = nil
+    pcall(function()
+        localappdata = os.getenv and os.getenv("LOCALAPPDATA") or nil
+    end)
+    if type(localappdata) == "string" then
+        localappdata = strip_wrapping_quotes(trim_text(localappdata))
+        if #localappdata > 0 then
+            local candidate = normalize_win_dir(localappdata) .. "\\balatro-fsd\\repo_root.txt"
+            local from_local = read_repo_root_file(candidate)
+            if from_local then
+                return from_local
+            end
+        end
+    end
+    return nil
+end
+
+local function maybe_launch_auto_sync()
+    if HUD._auto_sync_launched then
+        return
+    end
+    HUD._auto_sync_launched = true
+    local ok, err = pcall(function()
+        if not is_windows() then
+            append_launch_log("auto_sync skip: non-Windows environment")
+            return
+        end
+        HUD.config = nil
+        local cfg = load_config()
+        if type(cfg) == "table" then
+            if cfg.auto_sync_launch == false then
+                append_launch_log("auto_sync skip: auto_sync_launch=false")
+                return
+            end
+            if cfg.auto_launch == false then
+                append_launch_log("auto_sync skip: auto_launch=false")
+                return
+            end
+        end
+        local repo_root = resolve_repo_root(cfg)
+        if type(repo_root) ~= "string" or #repo_root == 0 then
+            append_launch_log(
+                "auto_sync skip: repo root not configured (set BALATRO_FSD_REPO or fsd_hud_config.json repo_dir)"
+            )
+            return
+        end
+        local repo_win = normalize_win_dir(repo_root)
+        local script_path = repo_win .. "\\" .. HUD.AUTO_SYNC_SCRIPT_REL
+        if not file_exists(script_path) then
+            append_launch_log(
+                "auto_sync skip: launcher script not found at repo-relative " .. HUD.AUTO_SYNC_SCRIPT_REL
+            )
+            return
+        end
+        HUD._auto_sync_handled = true
+        local mod_win = normalize_win_dir(resolve_mod_dir() or "")
+        local cmd = string.format(
+            'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
+            win_quote(script_path),
+            win_quote(repo_win)
+        )
+        if #mod_win > 0 then
+            cmd = cmd .. " -HudDir " .. win_quote(mod_win)
+        end
+        append_launch_log("auto_sync launch: " .. cmd)
+        if os.execute then
+            local rc = os.execute(cmd)
+            append_launch_log("auto_sync return=" .. tostring(rc))
+        end
+    end)
+    if not ok then
+        append_launch_log("error: auto_sync exception: " .. tostring(err))
+    end
+end
+
+HUD.maybe_launch_auto_sync = maybe_launch_auto_sync
+
 local function launch_agent(manual)
     local ok, err = pcall(function()
         if not is_windows() then
@@ -718,6 +868,11 @@ local function maybe_auto_launch(dt)
         if cfg.auto_launch == false then
             HUD._auto_launched = true
             append_launch_log("auto_launch skipped: auto_launch=false")
+            return
+        end
+        if HUD._auto_sync_handled and cfg.auto_sync_launch ~= false then
+            HUD._auto_launched = true
+            append_launch_log("auto_launch delegated to sync_and_launch_live.ps1")
             return
         end
         if HUD.state.status == "DISCONNECTED" and not is_agent_active() then
@@ -1123,3 +1278,4 @@ end
 
 pcall(resolve_mod_dir)
 install_hooks()
+pcall(maybe_launch_auto_sync)

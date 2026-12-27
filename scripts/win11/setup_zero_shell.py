@@ -71,6 +71,7 @@ def build_hud_config(
     deck: str = "RED",
     stake: str = "WHITE",
     auto_launch: bool = True,
+    auto_sync_launch: bool = True,
     start_paused: bool = False,
     auto_restart: bool = True,
 ) -> dict[str, Any]:
@@ -86,6 +87,7 @@ def build_hud_config(
         "deck": str(deck),
         "stake": str(stake),
         "auto_launch": bool(auto_launch),
+        "auto_sync_launch": bool(auto_sync_launch),
         "start_paused": bool(start_paused),
         "auto_restart": bool(auto_restart),
     }
@@ -195,6 +197,8 @@ def install_zero_shell(
     )
     vbs_path = dst_dir / "launch_agent.vbs"
     vbs_path.write_bytes(build_launch_vbs(config, dst_dir).encode("utf-8"))
+    repo_meta_path = dst_dir / "fsd_repo_root.txt"
+    repo_meta_path.write_text(str(repo) + "\n", encoding="utf-8")
     return config_path
 
 
@@ -231,6 +235,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Auto-launch agent when Balatro loads (default: true).",
     )
     parser.add_argument(
+        "--auto-sync-launch",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Run scripts/win11/sync_and_launch_live.ps1 in the background on HUD load "
+            "(default: true)."
+        ),
+    )
+    parser.add_argument(
         "--start-paused",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -259,12 +272,14 @@ def main(argv: list[str] | None = None) -> int:
         deck=args.deck,
         stake=args.stake,
         auto_launch=args.auto_launch,
+        auto_sync_launch=args.auto_sync_launch,
         start_paused=args.start_paused,
         auto_restart=args.auto_restart,
     )
     config_path = install_zero_shell(repo_dir, target_dir, config)
     print(f"[zero-shell] Installed BalatroFSD_HUD to {target_dir}")
     print(f"[zero-shell] Wrote config: {config_path}")
+    print(f"[zero-shell] Wrote repo metadata: {Path(target_dir) / 'fsd_repo_root.txt'}")
     print(f"[zero-shell] Wrote launcher: {Path(target_dir) / 'launch_agent.vbs'}")
     print(
         "[zero-shell] Launch Balatro from Steam to auto-start "
