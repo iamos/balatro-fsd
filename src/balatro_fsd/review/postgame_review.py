@@ -35,7 +35,7 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -50,6 +50,12 @@ try:
 except ImportError:  # pragma: no cover - lightweight Python env
     torch = None  # type: ignore[assignment]
 
+from balatro_fsd.review.adaptive_rollout import (
+    adaptive_prefix_plan,
+    aggregate_adaptive_telemetry,
+    evaluate_early_stop,
+    is_unsolvable_blind,
+)
 from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM,
@@ -1237,6 +1243,8 @@ class InflectionReview:
     reject_reason: str
     meta: dict[str, Any] = field(default_factory=dict)
     public_obs: PublicObs | None = None
+    adaptive_rollout: dict[str, Any] | None = None
+    unsolvable_blind: bool | None = None
 
 
 class CounterfactualBackend(Protocol):
@@ -1288,6 +1296,9 @@ class ReviewConfig:
     save_all_candidates: bool = False
     max_aborted_frac: float | None = None
     exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX
+    adaptive_rollout_z: float | None = None
+    adaptive_min_rollouts: int = 0
+    drop_unsolvable_exit_rows: bool = False
 
     def validate(self) -> None:
         _validate_exit_seed_max_index(self.exit_seed_max_index)
@@ -1323,6 +1334,22 @@ class ReviewConfig:
             raise ValueError(f"candidates_m must be >= 2, got {self.candidates_m}")
         if int(self.rollouts_k) < 2:
             raise ValueError(f"rollouts_k must be >= 2, got {self.rollouts_k}")
+        if self.adaptive_rollout_z is not None:
+            if (
+                not math.isfinite(float(self.adaptive_rollout_z))
+                or float(self.adaptive_rollout_z) <= 0.0
+            ):
+                raise ValueError("adaptive_rollout_z must be finite and > 0")
+            if int(self.adaptive_min_rollouts) < 2:
+                raise ValueError("adaptive_min_rollouts must be >= 2 when enabled")
+            if int(self.adaptive_min_rollouts) > int(self.rollouts_k):
+                raise ValueError(
+                    "adaptive_min_rollouts must be <= rollouts_k"
+                )
+        elif int(self.adaptive_min_rollouts) != 0:
+            raise ValueError(
+                "adaptive_min_rollouts requires adaptive_rollout_z"
+            )
         if not math.isfinite(float(self.min_delta_pwin)) or self.min_delta_pwin < 0.0:
             raise ValueError("min_delta_pwin must be finite and >= 0")
         if not math.isfinite(float(self.min_orig_pwin)) or self.min_orig_pwin < 0.0:
@@ -1399,24 +1426,137 @@ class CounterfactualSimulator:
         validate_fresh_rollout_seeds(
             view.seed_id, flat_seeds, forbidden_seeds=(digest,)
         )
-        results = self.backend.simulate(
-            view,
-            candidates,
-            schedule,
-            horizon_play_actions=int(self.config.horizon_play_actions),
-            horizon_steps=int(self.config.horizon_steps),
-            budget_ms=float(self.config.budget_ms),
-        )
-        if len(results) != len(candidates):
-            raise RuntimeError(
-                f"backend returned {len(results)} results for {len(candidates)} candidates"
+        if self.config.adaptive_rollout_z is None:
+            results = self.backend.simulate(
+                view,
+                candidates,
+                schedule,
+                horizon_play_actions=int(self.config.horizon_play_actions),
+                horizon_steps=int(self.config.horizon_steps),
+                budget_ms=float(self.config.budget_ms),
             )
+            if len(results) != len(candidates):
+                raise RuntimeError(
+                    f"backend returned {len(results)} results for {len(candidates)} candidates"
+                )
+            return self.finalize_results(
+                view,
+                candidates,
+                schedule,
+                results,
+                classification=cls,
+            )
+        z_thresh = float(self.config.adaptive_rollout_z)
+        n_min = int(self.config.adaptive_min_rollouts)
+        k_full = int(self.config.rollouts_k)
+        m_candidates = len(candidates)
+        accum_scores: list[list[float]] = [[] for _ in range(m_candidates)]
+        accum_statuses: list[list[int]] = [[] for _ in range(m_candidates)]
+        accum_seeds: list[list[str]] = [[] for _ in range(m_candidates)]
+        statuses_present = True
+        prev_n = 0
+        n = min(k_full, n_min)
+        decision = None
+        while True:
+            stage_size = n - prev_n
+            stage_schedule = [list(grp[prev_n:n]) for grp in schedule]
+            stage_results = self.backend.simulate(
+                view,
+                candidates,
+                stage_schedule,
+                horizon_play_actions=int(self.config.horizon_play_actions),
+                horizon_steps=int(self.config.horizon_steps),
+                budget_ms=float(self.config.budget_ms),
+            )
+            if len(stage_results) != m_candidates:
+                raise RuntimeError(
+                    f"backend returned {len(stage_results)} results for "
+                    f"{m_candidates} candidates"
+                )
+            for idx, res in enumerate(stage_results):
+                if res.action.as_tuple() != candidates[idx].action.as_tuple():
+                    raise RuntimeError(
+                        f"backend candidate {idx} action mismatch: "
+                        f"{res.action.as_tuple()} != {candidates[idx].action.as_tuple()}"
+                    )
+                scores = np.asarray(res.scores, dtype=np.float64).reshape(-1)
+                if scores.size != stage_size:
+                    raise RuntimeError(
+                        f"adaptive backend candidate {idx} returned {scores.size} "
+                        f"scores, expected stage size {stage_size}"
+                    )
+                accum_scores[idx].extend(float(x) for x in scores)
+                if res.statuses is None:
+                    statuses_present = False
+                else:
+                    st = np.asarray(res.statuses, dtype=np.uint8).reshape(-1)
+                    if st.size != stage_size:
+                        raise RuntimeError(
+                            f"adaptive backend candidate {idx} statuses size mismatch"
+                        )
+                    accum_statuses[idx].extend(int(x) for x in st)
+                seeds = list(res.rollout_seed_ids or stage_schedule[idx])
+                if len(seeds) != stage_size:
+                    raise RuntimeError(
+                        f"adaptive backend candidate {idx} seed schedule mismatch"
+                    )
+                accum_seeds[idx].extend(str(s) for s in seeds)
+            decision = evaluate_early_stop(
+                accum_scores,
+                z_thresh=z_thresh,
+                min_rollouts=n_min,
+                max_rollouts=k_full,
+            )
+            if decision.stop or n >= k_full:
+                break
+            prev_n = n
+            n = min(k_full, n + max(1, n_min))
+        used_n = len(accum_scores[0])
+        planned = m_candidates * k_full
+        used = m_candidates * used_n
+        adaptive_plan = {
+            "n_used": int(used_n),
+            "n_min": int(n_min),
+            "n_max": int(k_full),
+            "rollouts_k": int(k_full),
+            "candidate_count": int(m_candidates),
+            "reason": str(decision.reason if decision is not None else "max_rollouts"),
+            "early_stopped": bool(decision.early_stopped if decision is not None else False),
+            "top1_index": int(decision.top1_index) if decision is not None else -1,
+            "top2_index": decision.top2_index if decision is not None else None,
+            "top1_mean": decision.top1_mean if decision is not None else None,
+            "top2_mean": decision.top2_mean if decision is not None else None,
+            "combined_se": decision.combined_se if decision is not None else None,
+            "z_score": decision.z_score if decision is not None else None,
+            "upper_bound_max": decision.upper_bound_max if decision is not None else None,
+            "planned_rollouts": int(planned),
+            "used_rollouts": int(used),
+            "saved_rollouts": int(planned - used),
+            "savings_pct": round(100.0 * float(planned - used) / float(planned), 4)
+            if planned > 0
+            else 0.0,
+        }
+        combined_results = [
+            CandidateRolloutResult(
+                action=candidates[idx].action,
+                scores=np.asarray(accum_scores[idx], dtype=np.float64),
+                statuses=(
+                    np.asarray(accum_statuses[idx], dtype=np.uint8)
+                    if statuses_present
+                    else None
+                ),
+                rollout_seed_ids=tuple(accum_seeds[idx]),
+            )
+            for idx in range(m_candidates)
+        ]
+        used_schedule = [list(grp[:used_n]) for grp in schedule]
         return self.finalize_results(
             view,
             candidates,
-            schedule,
-            results,
+            used_schedule,
+            combined_results,
             classification=cls,
+            adaptive_rollout=adaptive_plan,
         )
 
     def finalize_results(
@@ -1427,6 +1567,7 @@ class CounterfactualSimulator:
         results: Sequence[CandidateRolloutResult],
         *,
         classification: InflectionClassification | None = None,
+        adaptive_rollout: dict[str, Any] | None = None,
     ) -> InflectionReview:
         """Compute candidate statistics/significance from completed rollout results."""
         cls = (
@@ -1437,6 +1578,47 @@ class CounterfactualSimulator:
         if cls is None:
             raise ValueError("decision view is not an inflection point")
         digest = public_obs_digest(view.public_obs)
+        if self.config.adaptive_rollout_z is not None and adaptive_rollout is None:
+            full_scores = [
+                np.asarray(r.scores, dtype=np.float64).reshape(-1).tolist()
+                for r in results
+            ]
+            plan = adaptive_prefix_plan(
+                full_scores,
+                z_thresh=float(self.config.adaptive_rollout_z),
+                min_rollouts=int(self.config.adaptive_min_rollouts),
+                max_rollouts=int(self.config.rollouts_k),
+                step_size=int(self.config.adaptive_min_rollouts),
+            )
+            used_n = int(plan["n_used"])
+            schedule = [list(grp[:used_n]) for grp in schedule]
+            truncated_results = []
+            for idx, res in enumerate(results):
+                score_arr = np.asarray(res.scores, dtype=np.float64).reshape(-1)
+                status_arr = (
+                    np.asarray(res.statuses, dtype=np.uint8).reshape(-1)
+                    if res.statuses is not None
+                    else None
+                )
+                seed_ids = list(res.rollout_seed_ids or schedule[idx])
+                truncated_results.append(
+                    CandidateRolloutResult(
+                        action=res.action,
+                        scores=score_arr[:used_n],
+                        statuses=(
+                            status_arr[:used_n] if status_arr is not None else None
+                        ),
+                        rollout_seed_ids=tuple(seed_ids[:used_n]),
+                    )
+                )
+            results = truncated_results
+            adaptive_rollout = dict(plan)
+        adaptive_enabled = self.config.adaptive_rollout_z is not None
+        min_valid_n = (
+            int(self.config.adaptive_min_rollouts)
+            if adaptive_enabled
+            else int(self.config.rollouts_k)
+        )
         flat_seeds = [seed for grp in schedule for seed in grp]
         validate_fresh_rollout_seeds(
             view.seed_id, flat_seeds, forbidden_seeds=(digest,)
@@ -1459,11 +1641,18 @@ class CounterfactualSimulator:
                 else np.zeros((scores.size,), dtype=np.uint8)
             )
             finite = np.isfinite(scores)
-            valid = bool(scores.size >= int(self.config.rollouts_k) and np.all(finite))
-            if scores.size != int(self.config.rollouts_k):
+            expected_n = (
+                len(schedule[idx]) if adaptive_enabled else int(self.config.rollouts_k)
+            )
+            valid = bool(
+                scores.size >= min_valid_n
+                and scores.size <= int(self.config.rollouts_k)
+                and np.all(finite)
+            )
+            if scores.size != expected_n:
                 raise RuntimeError(
                     f"backend candidate {idx} returned {scores.size} rollout scores, "
-                    f"expected {self.config.rollouts_k}"
+                    f"expected {expected_n}"
                 )
             mean, se = _sample_mean_se(scores)
             n_cleared = int(np.sum(statuses == CL_CLEARED))
@@ -1495,6 +1684,17 @@ class CounterfactualSimulator:
                     aborted_frac=float(aborted_frac),
                 )
             )
+        unsolvable_blind: bool | None = None
+        if (
+            bool(self.config.drop_unsolvable_exit_rows)
+            or self.config.adaptive_rollout_z is not None
+        ) and str(view.phase) == "selecting_hand":
+            z_judge = (
+                float(self.config.adaptive_rollout_z)
+                if self.config.adaptive_rollout_z is not None
+                else 3.0
+            )
+            unsolvable_blind = is_unsolvable_blind(stats, z_thresh=z_judge)
         orig_idx = next((i for i, c in enumerate(stats) if c.is_original), 0)
         valid_indices = [
             i for i, c in enumerate(stats) if c.valid and math.isfinite(c.mean_pwin)
@@ -1574,6 +1774,8 @@ class CounterfactualSimulator:
             reject_reason=str(sig.reason),
             meta=dict(cls.meta),
             public_obs=view.public_obs,
+            adaptive_rollout=adaptive_rollout,
+            unsolvable_blind=unsolvable_blind,
         )
 
 
@@ -4290,38 +4492,41 @@ def build_autopsy_report(
             if 0 <= int(review.best_index) < len(review.candidates)
             else None
         )
-        summaries.append(
-            {
-                "seed_id": review.seed_id,
-                "stake": int(review.stake),
-                "decision_index": int(review.decision_index),
-                "phase": review.phase,
-                "category": review.category,
-                "triggers": list(review.triggers),
-                "orig_action": review.orig_action.to_dict(),
-                "best_action": review.best_action.to_dict(),
-                "delta_pwin": _round_or_none(review.delta_pwin),
-                "z_score": _round_or_none(review.z_score),
-                "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
-                "best_mean_pwin": _round_or_none(review.best_mean_pwin),
-                "combined_se": _round_or_none(review.combined_se),
-                "orig_aborted_frac": (
-                    _round_or_none(orig_cand.aborted_frac) if orig_cand is not None else None
-                ),
-                "best_aborted_frac": (
-                    _round_or_none(best_cand.aborted_frac) if best_cand is not None else None
-                ),
-                "max_aborted_frac": (
-                    None
-                    if config.max_aborted_frac is None
-                    else float(config.max_aborted_frac)
-                ),
-                "accepted": bool(review.accepted),
-                "reject_reason": review.reject_reason,
-                "n_candidates": len(review.candidates),
-                "rollouts_k": int(config.rollouts_k),
-            }
-        )
+        summary_row = {
+            "seed_id": review.seed_id,
+            "stake": int(review.stake),
+            "decision_index": int(review.decision_index),
+            "phase": review.phase,
+            "category": review.category,
+            "triggers": list(review.triggers),
+            "orig_action": review.orig_action.to_dict(),
+            "best_action": review.best_action.to_dict(),
+            "delta_pwin": _round_or_none(review.delta_pwin),
+            "z_score": _round_or_none(review.z_score),
+            "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
+            "best_mean_pwin": _round_or_none(review.best_mean_pwin),
+            "combined_se": _round_or_none(review.combined_se),
+            "orig_aborted_frac": (
+                _round_or_none(orig_cand.aborted_frac) if orig_cand is not None else None
+            ),
+            "best_aborted_frac": (
+                _round_or_none(best_cand.aborted_frac) if best_cand is not None else None
+            ),
+            "max_aborted_frac": (
+                None
+                if config.max_aborted_frac is None
+                else float(config.max_aborted_frac)
+            ),
+            "accepted": bool(review.accepted),
+            "reject_reason": review.reject_reason,
+            "n_candidates": len(review.candidates),
+            "rollouts_k": int(config.rollouts_k),
+        }
+        if review.adaptive_rollout is not None:
+            summary_row["adaptive_rollout"] = _json_safe(review.adaptive_rollout)
+        if review.unsolvable_blind is not None:
+            summary_row["unsolvable_blind"] = bool(review.unsolvable_blind)
+        summaries.append(summary_row)
     report = {
         "schema": SCHEMA_REPORT,
         "checkpoint": _scrub_text(Path(str(checkpoint_name)).name),
@@ -4406,6 +4611,21 @@ def build_autopsy_report(
             "legal_masks_included": True,
         },
     }
+    if config.adaptive_rollout_z is not None:
+        report["config"]["adaptive_rollout_z"] = float(config.adaptive_rollout_z)
+        report["config"]["adaptive_min_rollouts"] = int(
+            config.adaptive_min_rollouts
+        )
+        adaptive_decisions = [
+            r.adaptive_rollout
+            for r in reviews
+            if isinstance(r.adaptive_rollout, Mapping)
+        ]
+        report["adaptive_rollout"] = aggregate_adaptive_telemetry(
+            adaptive_decisions
+        )
+    if bool(config.drop_unsolvable_exit_rows):
+        report["config"]["drop_unsolvable_exit_rows"] = True
     return _json_safe(report)
 
 
@@ -4792,6 +5012,28 @@ def load_exit_dataset(
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+def partition_unsolvable_exit_reviews(
+    reviews: Sequence[InflectionReview],
+    *,
+    drop_unsolvable: bool,
+) -> tuple[list[InflectionReview], list[InflectionReview]]:
+    """Split reviews into (kept_for_exit_policy_dataset, dropped_unsolvable).
+
+    Only ExIt policy learning rows are filtered; GRVC calibration and PPO
+    critic/value training do not consume this list and are never modified.
+    """
+    if not bool(drop_unsolvable):
+        return list(reviews), []
+    kept: list[InflectionReview] = []
+    dropped: list[InflectionReview] = []
+    for review in reviews:
+        if bool(review.unsolvable_blind):
+            dropped.append(review)
+        else:
+            kept.append(review)
+    return kept, dropped
+
+
 def run_postgame_review(
     *,
     config: ReviewConfig,
@@ -4889,8 +5131,12 @@ def run_postgame_review(
             reviews.extend(seed_reviews)
     if timing_out is not None:
         timing_out["phase2_total_s"] = time.perf_counter() - t_phase2
+    dataset_reviews, dropped_reviews = partition_unsolvable_exit_reviews(
+        reviews, drop_unsolvable=bool(config.drop_unsolvable_exit_rows)
+    )
+    unsolvable_dropped = len(dropped_reviews)
     dataset_paths = write_exit_dataset(
-        reviews,
+        dataset_reviews,
         out_dataset,
         save_all_candidates=bool(config.save_all_candidates),
         exit_seed_max_index=int(config.exit_seed_max_index),
@@ -4905,8 +5151,35 @@ def run_postgame_review(
     report["dataset"] = {
         "jsonl": dataset_paths["jsonl"].name,
         "npz": dataset_paths["npz"].name,
-        "records": int(len([r for r in reviews if r.accepted])),
+        "records": int(len([r for r in dataset_reviews if r.accepted])),
     }
+    if bool(config.drop_unsolvable_exit_rows):
+        analyzed = len(reviews)
+        report["unsolvable_exit_drop"] = {
+            "enabled": True,
+            "analyzed_rows": int(analyzed),
+            "dropped_unsolvable_rows": int(unsolvable_dropped),
+            "kept_rows": int(len(dataset_reviews)),
+            "dropped_pct": round(
+                100.0 * float(unsolvable_dropped) / float(analyzed), 4
+            )
+            if analyzed
+            else 0.0,
+        }
+        contract = report.get("exit_distillation_contract")
+        if isinstance(contract, dict):
+            contract["unsolvable_dropped"] = int(unsolvable_dropped)
+            contract["records"] = int(
+                len([r for r in dataset_reviews if r.accepted])
+            )
+            contract["total_records"] = int(
+                len(dataset_reviews)
+                if bool(config.save_all_candidates)
+                else len([r for r in dataset_reviews if r.accepted])
+            )
+            contract["accepted_records"] = int(
+                len([r for r in dataset_reviews if r.accepted])
+            )
     report_path = Path(out_report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(
