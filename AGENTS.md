@@ -159,3 +159,7 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
   2. File SHA-256 and size (MB)
   3. `GOLD_BENCH_0..499` and `WHITE_100` win rates, mean Ante, and key flags
   4. Public-State-Only / EMA inference compatibility (`privileged=None` at inference)
+
+## 10. Backlog Tracker & Parallel Worktree Operations
+- **Backlog Tracking**: 차기/장기 과제 및 발견된 백로그는 `MASTER_PLAN.md`를 비대화하지 말고 `docs/BACKLOG.md`에 상태·빌드 유형·파일 영역·선행 조건과 함께 기록하며, main 머지 완료 시 `[x]`와 커밋 해시로 갱신한다.
+- **Parallel Worktrees**: 병렬 서브에이전트+워크트리 실행 시 파일 영역이 겹치는 항목은 순차(또는 동일 워크트리 체이닝)로, 서로 다른 영역만 병렬로 실행한다. `Rust-rebuild` 항목은 단일 빌드·PGO·bit-exact 검증 사이클로 묶는다.
