@@ -891,6 +891,30 @@ def _to_str(value: Any, default: str = "") -> str:
     return str(value)
 
 
+def snapshot_pack_cards(snapshot: Mapping[str, Any] | None) -> list[Any]:
+    """Return materialized pack card entries, tolerating list/dict/None values."""
+    if not isinstance(snapshot, Mapping):
+        return []
+    raw = snapshot.get("pack_cards")
+    if raw is None:
+        return []
+    if isinstance(raw, Mapping):
+        if "cards" in raw:
+            cards = raw.get("cards")
+            if isinstance(cards, (list, tuple)):
+                return [card for card in cards if card is not None]
+            return []
+        return [value for value in raw.values() if value is not None]
+    if isinstance(raw, (list, tuple)):
+        return [card for card in raw if card is not None]
+    return []
+
+
+def snapshot_has_pack_cards(snapshot: Mapping[str, Any] | None) -> bool:
+    """Return True only when the snapshot contains at least one pack card."""
+    return bool(snapshot_pack_cards(snapshot))
+
+
 class StateTranslator:
     """Translate balatrobot ``gamestate`` JSON to canonical snapshot/mask dicts."""
 
@@ -2104,8 +2128,10 @@ class StateTranslator:
 
         pickable_pack_indices: list[int] = []
         pickable_pack_choices: list[dict[str, Any]] = []
-        if phase == "pack_opening":
-            for card in snapshot["pack_cards"]:
+        pack_cards = snapshot_pack_cards(snapshot)
+        has_pack_cards = bool(pack_cards)
+        if phase == "pack_opening" and has_pack_cards:
+            for card in pack_cards:
                 idx = int(card["index"])
                 # balatrobot's pack endpoint refuses any Joker pick at full slots
                 # (no Negative exception in v1.5.2).
@@ -2123,7 +2149,10 @@ class StateTranslator:
         can_cash_out = phase == "round_eval"
         can_reroll = phase == "shop" and int(snapshot["reroll_cost"]) <= spendable
         can_next_round = phase == "shop"
-        can_skip_pack = phase == "pack_opening"
+        # Steamodded booster cards are materialized by a delayed callback; while
+        # pack_opening has zero pack cards, skipping could nil global booster_obj and
+        # crash that callback on the game side. Keep SkipPack masked out until cards exist.
+        can_skip_pack = phase == "pack_opening" and has_pack_cards
 
         # Match balatro-core `extract_action_mask` legal count conventions where feasible
         # (includes SortHand/hand swaps/joker swaps; metadata only, not encoded in tensors).
@@ -2804,6 +2833,10 @@ class ActionTranslator:
                 params["targets"] = targets
             return [RPCCommand("pack", params)]
         if op == "SkipPack":
+            if snapshot is not None and not snapshot_has_pack_cards(snapshot):
+                raise IllegalActionError(
+                    "SkipPack refused: pack_opening has no materialized pack cards"
+                )
             return [RPCCommand("pack", {"skip": True})]
         if op == "SellCard":
             area = _to_str(canonical[1] if len(canonical) > 1 else "")
@@ -2945,6 +2978,8 @@ class ActionTranslator:
                 return ["Reroll"]
             return None
         if phase == "pack_opening":
+            if not snapshot_has_pack_cards(snapshot):
+                return None
             pickable = [int(i) for i in (mask.get("pickable_pack_indices") or [])]
             if pickable:
                 idx = pickable[0]

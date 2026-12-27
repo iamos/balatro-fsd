@@ -1310,6 +1310,29 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(pack_mask["pickable_pack_choices"][0]["targets"], [0])
         self.assertIsNone(pack_mask["pickable_pack_choices"][1]["targets"])
 
+    def test_empty_pack_opening_disables_skip_and_has_no_pack_actions(self) -> None:
+        for gs in (
+            {"state": "SMODS_BOOSTER_OPENED"},
+            {"state": "SMODS_BOOSTER_OPENED", "pack": None},
+            {"state": "SMODS_BOOSTER_OPENED", "pack": []},
+            {"state": "SMODS_BOOSTER_OPENED", "pack": {"cards": []}},
+            {"state": "SMODS_BOOSTER_OPENED", "pack_cards": None},
+        ):
+            snapshot, mask = self.translator.translate(gs)
+            validate_snapshot_dict(snapshot)
+            validate_mask_dict(mask)
+            self.assertEqual(snapshot["phase"], "pack_opening")
+            self.assertEqual(snapshot["pack_cards"], [])
+            self.assertFalse(mask["can_skip_pack"])
+            self.assertEqual(mask["pickable_pack_indices"], [])
+            self.assertEqual(mask["pickable_pack_choices"], [])
+            self.assertEqual(mask["legal_action_count"], 0)
+        # Normal populated packs preserve SkipPack/PickPack masking.
+        _pop_snap, pop_mask = self.translator.translate(_pack_case()[0])
+        self.assertTrue(pop_mask["can_skip_pack"])
+        self.assertEqual(pop_mask["pickable_pack_indices"], [0, 1])
+        self.assertEqual(pop_mask["legal_action_count"], 3)
+
 
 class BalatroBotRPCClientTest(unittest.TestCase):
     def test_health_gamestate_id_increment_and_action_params(self) -> None:
@@ -1610,6 +1633,62 @@ class ActionTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(cmds[0].method, "play")
         shop_snap, shop_mask = StateTranslator().translate(_shop_case()[0])
         self.assertEqual(self.translator.fallback_action(shop_snap, shop_mask), ["NextRound"])
+
+    def test_empty_pack_opening_fallback_waits_and_skip_pack_is_refused(self) -> None:
+        empty_gs = _base_gamestate(state="SMODS_BOOSTER_OPENED", hand=[], pack=[])
+        snapshot, mask = StateTranslator().translate(empty_gs)
+        self.assertFalse(mask["can_skip_pack"])
+        self.assertIsNone(self.translator.fallback_action(snapshot, mask))
+        forged_mask = dict(mask)
+        forged_mask["can_skip_pack"] = True
+        self.assertIsNone(self.translator.fallback_action(snapshot, forged_mask))
+        for snapshot_override in (
+            snapshot,
+            {**snapshot, "pack_cards": None},
+            {**snapshot, "pack_cards": {}},
+            {**snapshot, "pack_cards": {"cards": []}},
+        ):
+            for use_mask in (mask, forged_mask):
+                with self.assertRaises(IllegalActionError):
+                    self.translator.translate(
+                        ["SkipPack"], snapshot=snapshot_override, mask=use_mask
+                    )
+                with self.assertRaises(IllegalActionError):
+                    self.translator.translate(25, snapshot=snapshot_override, mask=use_mask)
+        # Populated packs keep existing SkipPack/PickPackCard translation.
+        pack_snapshot, pack_mask = StateTranslator().translate(_pack_case()[0])
+        self.assertTrue(pack_mask["can_skip_pack"])
+        self.assertEqual(
+            self.translator.translate_one(
+                ["SkipPack"], snapshot=pack_snapshot, mask=pack_mask
+            ).as_tuple(),
+            ("pack", {"skip": True}),
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["PickPackCard", 0, None], snapshot=pack_snapshot, mask=pack_mask
+            ).as_tuple(),
+            ("pack", {"card": 0}),
+        )
+        self.assertEqual(
+            self.translator.fallback_action(pack_snapshot, pack_mask),
+            ["PickPackCard", 0, None],
+        )
+        # Non-empty dict-encoded pack_cards is also recognized as materialized.
+        dict_snapshot = {
+            **pack_snapshot,
+            "pack_cards": {"cards": pack_snapshot["pack_cards"]},
+        }
+        self.assertEqual(
+            self.translator.fallback_action(dict_snapshot, pack_mask),
+            ["PickPackCard", 0, None],
+        )
+        self.assertEqual(
+            self.translator.translate_one(
+                ["SkipPack"], snapshot=dict_snapshot, mask=pack_mask
+            ).as_tuple(),
+            ("pack", {"skip": True}),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2112,6 +2191,164 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         assert commands is not None
         self.assertEqual(commands[0].method, "next_round")
         self.assertIn("RerollBoss", note or "")
+
+    def test_empty_pack_select_safe_plan_never_returns_skip_pack(self) -> None:
+        from balatro_fsd.schema import ActionDecision, ActionProposal, OperationMode
+
+        cli = _load_cli_module()
+        snapshot, mask = StateTranslator().translate(
+            _base_gamestate(state="SMODS_BOOSTER_OPENED", hand=[], pack=[])
+        )
+        decision = ActionDecision(
+            schema_version="1.0.0",
+            mode=OperationMode.FSD,
+            should_execute=True,
+            action=["SkipPack"],
+            proposals=[
+                ActionProposal(action=["SkipPack"], score=0.1, prob=0.9, label="Skip Pack")
+            ],
+        )
+        action, commands, used_fallback, note = cli.select_safe_plan(
+            decision, snapshot, mask, ActionTranslator()
+        )
+        self.assertIsNone(action)
+        self.assertIsNone(commands)
+        self.assertFalse(used_fallback)
+        self.assertIn("refused", note or "")
+        forged_mask = dict(mask)
+        forged_mask["can_skip_pack"] = True
+        action2, commands2, _fallback2, note2 = cli.select_safe_plan(
+            decision, snapshot, forged_mask, ActionTranslator()
+        )
+        self.assertIsNone(action2)
+        self.assertIsNone(commands2)
+        self.assertIn("refused", note2 or "")
+        self.assertIn("no materialized pack cards", note2 or "")
+
+    def test_pack_opening_empty_cards_waits_and_resumes_without_premature_action(self) -> None:
+        cli = _load_cli_module()
+        empty_pack = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED",
+            hand=[],
+            pack=[],
+        )
+        populated_pack = _pack_case()[0]
+        gamestate_calls = {"n": 0}
+        action_calls: list[tuple[str, dict[str, Any], int]] = []
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                gamestate_calls["n"] += 1
+                cur = empty_pack if gamestate_calls["n"] < 4 else populated_pack
+                return copy.deepcopy(cur)
+            action_calls.append((method, dict(params), gamestate_calls["n"]))
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--max-steps",
+                    "1",
+                    "--pack-wait-s",
+                    "2.0",
+                    "--pack-poll-s",
+                    "0.01",
+                ]
+            )
+        self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
+        self.assertGreaterEqual(gamestate_calls["n"], 4)
+        self.assertEqual(len(action_calls), 1)
+        method, _params, at_gamestate_call = action_calls[0]
+        self.assertEqual(method, "pack")
+        self.assertGreaterEqual(at_gamestate_call, 4)
+        self.assertIn("pack_opening has 0 pack cards", stdout.getvalue())
+        self.assertIn("pack cards materialized", stdout.getvalue())
+        self.assertNotIn("warning:", stderr.getvalue())
+
+    def test_pack_opening_empty_cards_timeout_warns_without_action_rpc(self) -> None:
+        cli = _load_cli_module()
+        empty_pack = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED",
+            hand=[],
+            pack=[],
+        )
+        action_calls: list[tuple[str, dict[str, Any]]] = []
+        gamestate_calls = {"n": 0}
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                gamestate_calls["n"] += 1
+                return copy.deepcopy(empty_pack)
+            action_calls.append((method, dict(params)))
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "pack_wait.jsonl"
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--max-steps",
+                        "1",
+                        "--pack-wait-s",
+                        "0.05",
+                        "--pack-poll-s",
+                        "0.01",
+                        "--log-jsonl",
+                        str(log_path),
+                    ]
+                )
+            self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
+            self.assertEqual(action_calls, [])
+            self.assertGreaterEqual(gamestate_calls["n"], 2)
+            self.assertIn("warning:", stderr.getvalue())
+            self.assertIn("0 pack cards", stderr.getvalue())
+            self.assertIn("refusing to send pack actions", stderr.getvalue())
+            records = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(records)
+            self.assertTrue(all(record.get("action") is None for record in records))
+            self.assertTrue(
+                any(record.get("wait") == "pack_cards_empty" for record in records)
+            )
+            request_methods = [req["method"] for req in server.requests]
+            self.assertTrue(
+                set(request_methods) <= {"health", "gamestate"}, request_methods
+            )
 
     def test_empty_hand_and_shop_policy_and_translator_are_safe(self) -> None:
         from balatro_fsd.schema import OperationMode
