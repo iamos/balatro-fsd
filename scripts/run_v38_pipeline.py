@@ -66,6 +66,7 @@ def build_pipeline_plan(
     preset: str = "v38c-auto",
     from_step: str = "grvc",
     torch_module: Any | None = None,
+    audit_exit_dataset: bool = False,
 ) -> dict[str, Any]:
     """Build the deterministic 3-stage execution plan without touching disk."""
     preset_name = str(preset).strip().lower()
@@ -102,6 +103,7 @@ def build_pipeline_plan(
     exit_jsonl = run_dir / f"{rn}_exit_all_candidates.jsonl"
     exit_npz = run_dir / f"{rn}_exit_all_candidates.npz"
     review_report = run_dir / f"{rn}_review_report.json"
+    exit_audit_report = run_dir / f"{rn}_exit_audit.json"
     final_ckpt = run_dir / f"entity_token_{rn}_final.pt"
     final_summary = run_dir / f"entity_token_{rn}_final.summary.json"
     final_steering = run_dir / f"entity_token_{rn}_final.steering.jsonl"
@@ -235,6 +237,31 @@ def build_pipeline_plan(
             }
         )
 
+    if audit_exit_dataset:
+        audit_cmd = _stage_cmd(
+            "scripts/audit_exit_dataset.py",
+            str(exit_npz),
+            "--out",
+            str(exit_audit_report),
+        )
+        stages.append(
+            {
+                "name": "audit_exit_dataset",
+                "commands": [
+                    _cmd_entry(
+                        audit_cmd,
+                        label="exit_dataset_health_gate",
+                        expected_outputs=[str(exit_audit_report)],
+                    )
+                ],
+                "expected_outputs": [str(exit_audit_report)],
+                "gate": {
+                    "report": str(exit_audit_report),
+                    "must_pass": True,
+                },
+            }
+        )
+
     if start_index <= 2:
         train_cmd = _stage_cmd(
             "scripts/train_token_ppo.py",
@@ -277,6 +304,21 @@ def build_pipeline_plan(
             }
         )
 
+    paths = {
+        "run_dir": str(run_dir),
+        "grvc_train_npz": str(grvc_train_npz),
+        "grvc_val_npz": str(grvc_val_npz),
+        "grvc_checkpoint": str(grvc_ckpt),
+        "grvc_report": str(grvc_report),
+        "exit_dataset_jsonl": str(exit_jsonl),
+        "exit_dataset_npz": str(exit_npz),
+        "review_report": str(review_report),
+        "final_checkpoint": str(final_ckpt),
+        "final_summary": str(final_summary),
+        "final_steering_log": str(final_steering),
+    }
+    if audit_exit_dataset:
+        paths["exit_audit_report"] = str(exit_audit_report)
     return {
         "schema": "v38c_pipeline_plan_v1",
         "checkpoint": checkpoint_s,
@@ -285,19 +327,7 @@ def build_pipeline_plan(
         "resolved_device": device,
         "from_step": step,
         "run_dir": str(run_dir),
-        "paths": {
-            "run_dir": str(run_dir),
-            "grvc_train_npz": str(grvc_train_npz),
-            "grvc_val_npz": str(grvc_val_npz),
-            "grvc_checkpoint": str(grvc_ckpt),
-            "grvc_report": str(grvc_report),
-            "exit_dataset_jsonl": str(exit_jsonl),
-            "exit_dataset_npz": str(exit_npz),
-            "review_report": str(review_report),
-            "final_checkpoint": str(final_ckpt),
-            "final_summary": str(final_summary),
-            "final_steering_log": str(final_steering),
-        },
+        "paths": paths,
         "stages": stages,
         "expected_outputs": [p for stage in stages for p in stage["expected_outputs"]],
     }
@@ -469,6 +499,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=PIPELINE_STEPS,
         default="grvc",
     )
+    parser.add_argument(
+        "--audit-exit-dataset",
+        action="store_true",
+        default=False,
+        help="Opt-in hard gate: run scripts/audit_exit_dataset.py before training.",
+    )
     parser.add_argument("--dry-run", action="store_true")
     return parser
 
@@ -481,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
             run_name=args.run_name,
             preset=args.preset,
             from_step=args.from_step,
+            audit_exit_dataset=bool(args.audit_exit_dataset),
         )
     except ValueError as exc:
         print(f"[pipeline] rejected: {exc}", file=sys.stderr)

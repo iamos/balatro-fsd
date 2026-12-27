@@ -1402,6 +1402,115 @@ fn test_native_lookahead_bounds_and_checked_mul_reject_unbounded_inputs() {
 }
 
 #[test]
+fn eval_arena_postmortem_default_off_zero_capture_work() {
+    POSTMORTEM_CAPTURE_BRANCH_COUNT.store(0, Ordering::Relaxed);
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        2,
+        0,
+        "PM_OFF_TEST_".to_string(),
+        1,
+        2,
+        1,
+        20,
+        36,
+        true,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    assert!(arena.slots.iter().all(|slot| !slot.capture_postmortem));
+    assert!(
+        arena
+            .slots
+            .iter()
+            .all(|slot| slot.postmortem_records.is_empty()
+                && slot.postmortem_records.capacity() == 0)
+    );
+    let max_slots = arena.max_slots();
+    let mut obs = vec![0.0f32; max_slots * HYBRID_OBS_DIM];
+    let mut masks = vec![0u8; max_slots * 36];
+    let mut batches = 0usize;
+    while !arena.is_done() {
+        let k = arena.write_batch_into(&mut obs, &mut masks).expect("write");
+        if k == 0 {
+            break;
+        }
+        let acts: Vec<usize> = (0..k)
+            .map(|row| {
+                let row_mask = &masks[row * 36..(row + 1) * 36];
+                row_mask.iter().position(|&b| b != 0).unwrap_or(0)
+            })
+            .collect();
+        arena.step_batch(&acts, 0.0).expect("step");
+        batches += 1;
+    }
+    assert!(batches > 0);
+    assert_eq!(arena.take_postmortem_records_json(), "[]");
+    assert_eq!(POSTMORTEM_CAPTURE_BRANCH_COUNT.load(Ordering::Relaxed), 0);
+    assert!(
+        arena
+            .slots
+            .iter()
+            .all(|slot| slot.postmortem_records.is_empty()
+                && slot.postmortem_records.capacity() == 0)
+    );
+}
+
+#[test]
+fn eval_arena_postmortem_capture_and_replay_helpers_opt_in() {
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        2,
+        0,
+        "PM_TEST_".to_string(),
+        1,
+        2,
+        1,
+        20,
+        36,
+        true,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    // Default OFF: no postmortem records.
+    assert_eq!(arena.take_postmortem_records_json(), "[]");
+    arena.enable_postmortem_capture();
+    let max_slots = arena.max_slots();
+    let mut obs = vec![0.0f32; max_slots * HYBRID_OBS_DIM];
+    let mut masks = vec![0u8; max_slots * 36];
+    while !arena.is_done() {
+        let k = arena.write_batch_into(&mut obs, &mut masks).expect("write");
+        if k == 0 {
+            break;
+        }
+        let mut acts = Vec::with_capacity(k);
+        for row in 0..k {
+            let row_mask = &masks[row * 36..(row + 1) * 36];
+            acts.push(row_mask.iter().position(|&b| b != 0).unwrap_or(0));
+        }
+        arena.step_batch(&acts, 0.0).expect("step");
+    }
+    let records: Value = serde_json::from_str(&arena.take_postmortem_records_json()).expect("json");
+    let arr = records.as_array().expect("array");
+    assert_eq!(arr.len(), 2);
+    for rec in arr {
+        let snap = rec.get("snapshot").expect("snapshot");
+        assert!(snap.get("ante").is_some());
+        assert!(snap.get("round").is_some());
+        assert!(snap.get("dollars").is_some());
+        assert!(snap.get("chips").is_some());
+    }
+    // Empty-action replay returns a valid initial snapshot JSON.
+    let replay: Value = serde_json::from_str(
+        &arena
+            .replay_pointer_actions_json("PM_REPLAY_0", &[], &[], &[], &[])
+            .expect("empty replay"),
+    )
+    .expect("replay json");
+    assert!(replay.get("snapshot").and_then(|s| s.get("ante")).is_some());
+}
+
+#[test]
 fn test_eval_arena_hard_seeds_replays_exact_subset() {
     let arena = NativeEvalArenaCore::new_with_order_back_and_seeds(
         99,

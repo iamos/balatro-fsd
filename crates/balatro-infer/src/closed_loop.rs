@@ -27,12 +27,12 @@ use balatro_core::token_encoder::{
 };
 use balatro_core::{
     ActionMask, StateSnapshot, extract_action_mask, extract_action_mask_and_pointer_mask,
-    extract_snapshot, repair_deadlocked_pack, sanitize_game_sort_ids,
+    extract_snapshot, extract_snapshot_into, repair_deadlocked_pack, sanitize_game_sort_ids,
 };
 use balatro_solver::{
     CombatSolution, PhysicsProbeCache, PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch,
     compute_physics_hint_cached_with_detail, estimate_boss_impact_detail,
-    sanitize_hidden_public_cards_in_place, solve_combat_with_subsets_and_candidates_opt,
+    sanitize_hidden_public_cards_in_place, solve_combat_with_subsets_opt,
 };
 use jackdaw_core::action::Action;
 use jackdaw_core::game::Game;
@@ -544,11 +544,17 @@ pub(crate) fn prepare_observation(world: &mut RolloutWorld, version: TokenVersio
     let Some(game) = world.game.as_ref() else {
         return;
     };
-    let snap = extract_snapshot(game);
+    let snap = match world.snap.take() {
+        Some(mut reusable) => {
+            extract_snapshot_into(game, &mut reusable);
+            reusable
+        }
+        None => extract_snapshot(game),
+    };
     let (mask, pointer_mask) = extract_action_mask_and_pointer_mask(game);
     let selecting = game.gs.phase == Phase::SelectingHand;
     if selecting {
-        let (mut sol, _cands) = solve_combat_with_subsets_and_candidates_opt(
+        let mut sol = solve_combat_with_subsets_opt(
             game,
             false,
             false,
@@ -835,8 +841,55 @@ pub fn start_closed_loop_rollout(
     max_steps: u32,
     budget_ms: f64,
 ) -> Result<ClosedLoopRollout, String> {
+    start_closed_loop_rollout_strided(
+        rows,
+        version,
+        mode,
+        action_types,
+        entity_slots,
+        card_masks,
+        target_masks,
+        counts,
+        max_candidates,
+        worlds_per_candidate,
+        max_play_actions,
+        max_steps,
+        budget_ms,
+        worlds_per_candidate,
+        0,
+    )
+}
+
+/// Staged-prefix variant: active worlds_per_candidate per candidate are placed at
+/// fixed full-K stride/world offset so `k = cand * world_stride + world_k_offset + w`
+/// is bit-identical to the first n_min worlds of a full-K single rollout.
+#[allow(clippy::too_many_arguments)]
+pub fn start_closed_loop_rollout_strided(
+    rows: &[ClosedLoopRow<'_>],
+    version: TokenVersion,
+    mode: ClosedLoopMode,
+    action_types: &[u8],
+    entity_slots: &[u8],
+    card_masks: &[u32],
+    target_masks: &[u32],
+    counts: &[u8],
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    budget_ms: f64,
+    world_stride: usize,
+    world_k_offset: usize,
+) -> Result<ClosedLoopRollout, String> {
     if max_candidates == 0 || worlds_per_candidate == 0 {
         return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
+    }
+    if world_stride < worlds_per_candidate
+        || world_k_offset.saturating_add(worlds_per_candidate) > world_stride
+    {
+        return Err(format!(
+            "closed-loop world_stride/offset invalid: stride={world_stride} offset={world_k_offset} active={worlds_per_candidate}"
+        ));
     }
     if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
         return Err(format!(
@@ -932,7 +985,7 @@ pub fn start_closed_loop_rollout(
                     continue;
                 };
                 let mut world = RolloutWorld::empty(version, CL_STATUS_RUNNING);
-                let k = cand * worlds_per_candidate + w_idx;
+                let k = cand * world_stride + world_k_offset + w_idx;
                 let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(cache) = row.physics_cache {
                         world.physics_cache = cache.clone();
@@ -1686,6 +1739,82 @@ mod tests {
     }
 
     #[test]
+    fn closed_loop_combat_multi_counts_blinds_when_started_from_shop_pack_or_blind() {
+        let base = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_MULTI_NONCOMBAT_START".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        let starts = [Phase::Shop, Phase::PackOpening, Phase::BlindSelect];
+        for start in starts {
+            let mut game = base.clone();
+            game.gs.phase = start;
+            let mut world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+            world.game = Some(game);
+            let mut step = |prev: Phase, next: Phase, status: u8, cleared: u32, steps: u32| {
+                let game = world.game.as_mut().expect("game");
+                game.gs.phase = next;
+                world.steps_done = steps;
+                update_world_status(&mut world, ClosedLoopMode::CombatMulti(2), prev, 4, 128);
+                assert_eq!(
+                    world.status, status,
+                    "start={start:?} prev={prev:?} next={next:?}"
+                );
+                assert_eq!(
+                    world.blinds_cleared, cleared,
+                    "start={start:?} prev={prev:?} next={next:?}"
+                );
+            };
+            match start {
+                Phase::Shop => {
+                    // SellJoker / other shop actions keep the world RUNNING.
+                    step(Phase::Shop, Phase::Shop, CL_STATUS_RUNNING, 0, 1);
+                    step(Phase::Shop, Phase::BlindSelect, CL_STATUS_RUNNING, 0, 2);
+                }
+                Phase::PackOpening => {
+                    // Picking/skipping a pack leaves PackOpening into Shop, not CLEARED.
+                    step(Phase::PackOpening, Phase::Shop, CL_STATUS_RUNNING, 0, 1);
+                    step(Phase::Shop, Phase::BlindSelect, CL_STATUS_RUNNING, 0, 2);
+                }
+                Phase::BlindSelect => {
+                    // Selecting/skipping a blind alone does not count a blind clear.
+                    step(
+                        Phase::BlindSelect,
+                        Phase::SelectingHand,
+                        CL_STATUS_RUNNING,
+                        0,
+                        1,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            if start != Phase::BlindSelect {
+                step(
+                    Phase::BlindSelect,
+                    Phase::SelectingHand,
+                    CL_STATUS_RUNNING,
+                    0,
+                    3,
+                );
+            }
+            // First actual blind clear keeps RUNNING for CombatMulti(2).
+            step(Phase::SelectingHand, Phase::Shop, CL_STATUS_RUNNING, 1, 4);
+            // Second blind via next shop -> blind select -> hand keeps counting.
+            step(Phase::Shop, Phase::BlindSelect, CL_STATUS_RUNNING, 1, 5);
+            step(
+                Phase::BlindSelect,
+                Phase::SelectingHand,
+                CL_STATUS_RUNNING,
+                1,
+                6,
+            );
+            step(Phase::SelectingHand, Phase::Shop, CL_STATUS_CLEARED, 2, 7);
+        }
+    }
+
+    #[test]
     fn closed_loop_shop_pack_blind_modes_have_bounded_terminal_conditions() {
         let mut game = Game::new_run(&jackdaw_core::run::RunSpec {
             back: jackdaw_data::centers::B_RED,
@@ -1755,6 +1884,178 @@ mod tests {
             96,
         );
         assert_eq!(timeout_world.status, CL_STATUS_ABORTED);
+    }
+
+    #[test]
+    fn closed_loop_strided_prefix_matches_full_k_prefix_bit_exact() {
+        let arena = arena_at_phase(Phase::SelectingHand);
+        let (ats_all, slots_all, cms_all, tms_all) = combat_candidates(&arena);
+        let max_c = 2usize;
+        let ats = ats_all[..max_c].to_vec();
+        let slots = slots_all[..max_c].to_vec();
+        let cms = cms_all[..max_c].to_vec();
+        let tms = tms_all[..max_c].to_vec();
+        let counts = vec![max_c as u8];
+        let full_k = 4usize;
+        let n_min = 2usize;
+        let budget_ms = 1000.0;
+        let full = arena
+            .start_closed_loop_rollout(
+                ClosedLoopMode::Combat,
+                &[0],
+                &ats,
+                &slots,
+                &cms,
+                &tms,
+                &counts,
+                max_c,
+                full_k,
+                4,
+                16,
+                budget_ms,
+            )
+            .expect("full rollout");
+        let stage0 = arena
+            .start_closed_loop_rollout_strided(
+                ClosedLoopMode::Combat,
+                &[0],
+                &ats,
+                &slots,
+                &cms,
+                &tms,
+                &counts,
+                max_c,
+                n_min,
+                4,
+                16,
+                budget_ms,
+                full_k,
+                0,
+            )
+            .expect("stage0 rollout");
+        let stage1 = arena
+            .start_closed_loop_rollout_strided(
+                ClosedLoopMode::Combat,
+                &[0],
+                &ats,
+                &slots,
+                &cms,
+                &tms,
+                &counts,
+                max_c,
+                n_min,
+                4,
+                16,
+                budget_ms,
+                full_k,
+                n_min,
+            )
+            .expect("stage1 rollout");
+        type ObsBuf = (
+            Vec<u8>,
+            Vec<f32>,
+            Vec<f32>,
+            Vec<i64>,
+            Vec<u8>,
+            Vec<f32>,
+            Vec<u32>,
+            Vec<u64>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u32>,
+            Vec<u32>,
+            Vec<u16>,
+            Vec<f32>,
+            Vec<i32>,
+            Vec<u16>,
+            Vec<f32>,
+            Vec<i32>,
+        );
+        let tv = TokenVersion::V9AllDeck;
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let alloc = |n: usize| -> ObsBuf {
+            (
+                vec![0u8; n],
+                vec![0f32; n * tv.global_dim()],
+                vec![0f32; n * tv.group_flat_dim()],
+                vec![0i64; n * cat_stride],
+                vec![0u8; n * TOKEN_SEQ_LEN],
+                vec![0f32; n * PHYSICS_SUMMARY_DIM],
+                vec![0u32; n],
+                vec![0u64; n * NUM_POINTER_ACTION_TYPES],
+                vec![0u8; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u8; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u8; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u32; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u32; n * POINTER_NUM_CARD_ENTITIES],
+                vec![0u16; n * SUBSET_MAX],
+                vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM],
+                vec![0i32; n],
+                vec![0u16; n * SUBSET_MAX],
+                vec![0f32; n * SUBSET_MAX * SUBSET_FEAT_DIM],
+                vec![0i32; n],
+            )
+        };
+        let write = |r: &ClosedLoopRollout, b: &mut ObsBuf| {
+            write_rollout_obs(
+                r, &mut b.0, &mut b.1, &mut b.2, &mut b.3, &mut b.4, &mut b.5, &mut b.6, &mut b.7,
+                &mut b.8, &mut b.9, &mut b.10, &mut b.11, &mut b.12, &mut b.13, &mut b.14,
+                &mut b.15, &mut b.16, &mut b.17, &mut b.18,
+            );
+        };
+        let mut bf = alloc(max_c * full_k);
+        let mut b0 = alloc(max_c * n_min);
+        let mut b1 = alloc(max_c * n_min);
+        write(&full, &mut bf);
+        write(&stage0, &mut b0);
+        write(&stage1, &mut b1);
+        for cand in 0..max_c {
+            for r in 0..n_min {
+                let fi = cand * full_k + r;
+                let si0 = cand * n_min + r;
+                let fi1 = cand * full_k + n_min + r;
+                let si1 = cand * n_min + r;
+                assert_eq!(bf.0[fi], b0.0[si0], "stage0 status cand={cand} r={r}");
+                assert_eq!(bf.0[fi1], b1.0[si1], "stage1 status cand={cand} r={r}");
+                for (name, full_slice, stage_slice) in [
+                    (
+                        "global",
+                        &bf.1[fi * tv.global_dim()..(fi + 1) * tv.global_dim()],
+                        &b0.1[si0 * tv.global_dim()..(si0 + 1) * tv.global_dim()],
+                    ),
+                    (
+                        "group",
+                        &bf.2[fi * tv.group_flat_dim()..(fi + 1) * tv.group_flat_dim()],
+                        &b0.2[si0 * tv.group_flat_dim()..(si0 + 1) * tv.group_flat_dim()],
+                    ),
+                ] {
+                    for (x, y) in full_slice.iter().zip(stage_slice.iter()) {
+                        assert_eq!(
+                            x.to_bits(),
+                            y.to_bits(),
+                            "stage0 {name} bit diff cand={cand} r={r}"
+                        );
+                    }
+                }
+                for (x, y) in bf.4[fi * TOKEN_SEQ_LEN..(fi + 1) * TOKEN_SEQ_LEN]
+                    .iter()
+                    .zip(b0.4[si0 * TOKEN_SEQ_LEN..(si0 + 1) * TOKEN_SEQ_LEN].iter())
+                {
+                    assert_eq!(*x, *y, "stage0 pad diff cand={cand} r={r}");
+                }
+                for (x, y) in bf.1[fi1 * tv.global_dim()..(fi1 + 1) * tv.global_dim()]
+                    .iter()
+                    .zip(b1.1[si1 * tv.global_dim()..(si1 + 1) * tv.global_dim()].iter())
+                {
+                    assert_eq!(
+                        x.to_bits(),
+                        y.to_bits(),
+                        "stage1 global bit diff cand={cand} r={r}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

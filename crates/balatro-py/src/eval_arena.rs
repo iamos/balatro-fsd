@@ -106,10 +106,41 @@ impl NativeEvalArena {
         self.inner.is_done()
     }
 
+    pub(super) fn enable_postmortem_capture(&mut self) {
+        self.inner.enable_postmortem_capture();
+    }
+
+    pub(super) fn take_postmortem_records_json(&mut self) -> String {
+        self.inner.take_postmortem_records_json()
+    }
+
+    #[pyo3(signature = (seed, action_types, entity_slots, card_masks, target_masks))]
+    pub(super) fn replay_pointer_actions_json(
+        &self,
+        py: Python<'_>,
+        seed: String,
+        action_types: Vec<u8>,
+        entity_slots: Vec<u8>,
+        card_masks: Vec<u32>,
+        target_masks: Vec<u32>,
+    ) -> PyResult<String> {
+        let inner = &self.inner;
+        py.detach(|| {
+            inner.replay_pointer_actions_json(
+                &seed,
+                &action_types,
+                &entity_slots,
+                &card_masks,
+                &target_masks,
+            )
+        })
+        .map_err(value_error)
+    }
+
     #[pyo3(signature = (
         mode, row_indices, action_types, entity_slots, card_masks, target_masks, counts,
         max_candidates, worlds_per_candidate, max_play_actions = 4, max_steps = 32,
-        budget_ms = 100.0
+        budget_ms = 100.0, world_stride = None, world_k_offset = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_closed_loop_rollout(
@@ -127,6 +158,8 @@ impl NativeEvalArena {
         max_play_actions: u32,
         max_steps: u32,
         budget_ms: f64,
+        world_stride: Option<usize>,
+        world_k_offset: usize,
     ) -> PyResult<NativeClosedLoopRollout> {
         let k = row_indices.len();
         let active_count = self.inner.active_count();
@@ -162,9 +195,10 @@ impl NativeEvalArena {
         let cnt = readable(&counts, k, "counts")?.to_vec();
         let mode = parse_closed_loop_mode(mode)?;
         let inner = &self.inner;
+        let stride = world_stride.unwrap_or(worlds_per_candidate);
         let rollout = py
             .detach(|| {
-                inner.start_closed_loop_rollout(
+                inner.start_closed_loop_rollout_strided(
                     mode,
                     &row_indices,
                     &at,
@@ -177,6 +211,8 @@ impl NativeEvalArena {
                     max_play_actions,
                     max_steps,
                     budget_ms,
+                    stride,
+                    world_k_offset,
                 )
             })
             .map_err(value_error)?;

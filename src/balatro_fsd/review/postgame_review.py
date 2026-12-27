@@ -29,12 +29,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import json
 import math
 import threading
 import time
+import warnings
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -49,6 +51,12 @@ try:
 except ImportError:  # pragma: no cover - lightweight Python env
     torch = None  # type: ignore[assignment]
 
+from balatro_fsd.review.adaptive_rollout import (
+    adaptive_prefix_plan,
+    aggregate_adaptive_telemetry,
+    evaluate_early_stop,
+    is_unsolvable_blind,
+)
 from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM,
@@ -154,6 +162,22 @@ OPT_IN_CATEGORIES: tuple[str, ...] = (
     CATEGORY_SHOP_DECISION,
     CATEGORY_PACK_OPENING,
     CATEGORY_BLIND_SELECT,
+)
+COMBAT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        CATEGORY_COMBAT_PANIC_SELL,
+        CATEGORY_MISSED_LETHAL_DISCARD,
+        CATEGORY_BOSS_BLUNDER,
+        CATEGORY_COMBAT_CRITICAL,
+    }
+)
+NON_COMBAT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        CATEGORY_SHOP_DECISION,
+        CATEGORY_PACK_OPENING,
+        CATEGORY_BLIND_SELECT,
+        CATEGORY_SHOP_SKIP,
+    }
 )
 REQUIRED_CATEGORIES: tuple[str, ...] = (
     CATEGORY_COMBAT_PANIC_SELL,
@@ -886,30 +910,34 @@ def build_policy_candidates(
     m = int(candidates_m)
     if m < 1:
         raise ValueError(f"candidates_m must be >= 1, got {m}")
-    lp_type = np.asarray(lp_type, dtype=np.float64).reshape(-1)
-    lp_ent = np.asarray(lp_ent, dtype=np.float64).reshape(
+    lp_type_arr = np.asarray(lp_type, dtype=np.float64).reshape(-1)
+    lp_ent_arr = np.asarray(lp_ent, dtype=np.float64).reshape(
         NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN
     )
     at_legal = _decode_action_type_mask(action_type_mask)
     ent_legal = _decode_entity_masks(entity_mask)
     p_count = max(0, min(int(play_count), SUBSET_MAX))
     d_count = max(0, min(int(disc_count), SUBSET_MAX))
-    play_masks_arr = np.asarray(play_masks, dtype=np.int64).reshape(-1)
-    disc_masks_arr = np.asarray(disc_masks, dtype=np.int64).reshape(-1)
+    play_masks_arr = np.asarray(play_masks).reshape(-1)
+    disc_masks_arr = np.asarray(disc_masks).reshape(-1)
     play_lp = (
-        _masked_log_softmax_1d(play_logits[:p_count], play_masks_arr[:p_count] != 0)
+        _masked_log_softmax_1d(
+            play_logits[:p_count], play_masks_arr[:p_count] != 0
+        )
         if p_count > 0
         else np.zeros((0,), dtype=np.float64)
     )
     disc_lp = (
-        _masked_log_softmax_1d(disc_logits[:d_count], disc_masks_arr[:d_count] != 0)
+        _masked_log_softmax_1d(
+            disc_logits[:d_count], disc_masks_arr[:d_count] != 0
+        )
         if d_count > 0
         else np.zeros((0,), dtype=np.float64)
     )
     orig_lp = _action_policy_logp(
         orig_action,
-        lp_type=lp_type,
-        lp_ent=lp_ent,
+        lp_type=lp_type_arr,
+        lp_ent=lp_ent_arr,
         play_lp=play_lp,
         play_masks=play_masks_arr,
         disc_lp=disc_lp,
@@ -917,75 +945,91 @@ def build_policy_candidates(
         card_target_lookup=card_target_lookup,
         card_logp_override=orig_card_logp,
     )
+    orig_tuple = orig_action.as_tuple()
     orig = CandidateSpec(
-        action=PointerAction(*orig_action.as_tuple()),
+        action=PointerAction(*orig_tuple),
         policy_logp=orig_lp,
         is_original=True,
     )
-    ranked: list[tuple[float, PointerAction]] = []
-    seen: set[tuple[int, int, int, int]] = {orig.action.as_tuple()}
+    ranked: list[tuple[float, tuple[int, int, int, int]]] = []
+    seen: set[tuple[int, int, int, int]] = {orig_tuple}
+    isfinite = math.isfinite
+    at_legal_local = at_legal
+    ranked_append = ranked.append
+    seen_add = seen.add
 
-    def _add(action: PointerAction, score: float) -> None:
-        key = action.as_tuple()
+    def _add_key(key: tuple[int, int, int, int], score: float) -> None:
         if key in seen or key[0] < 0 or key[0] >= NUM_POINTER_ACTION_TYPES:
             return
-        if not bool(at_legal[key[0]]):
+        if not bool(at_legal_local[key[0]]):
             return
-        if not math.isfinite(score):
+        if not isfinite(score):
             return
-        seen.add(key)
-        ranked.append((float(score), action))
+        seen_add(key)
+        ranked_append((float(score), key))
 
     for t in POINTER_STATIC_ACTION_TYPES:
         if bool(at_legal[t]):
-            _add(PointerAction(t, 0, 0, 0), float(lp_type[t]))
+            _add_key((t, 0, 0, 0), float(lp_type_arr[t]))
     if bool(at_legal[POINTER_PLAY]) and p_count > 0:
-        base = float(lp_type[POINTER_PLAY])
+        base = float(lp_type_arr[POINTER_PLAY])
         for slot in range(p_count):
             cm = int(play_masks_arr[slot])
             if cm == 0:
                 continue
-            score = base + float(play_lp[slot])
-            _add(PointerAction(POINTER_PLAY, 0, cm, 0), score)
+            _add_key(
+                (POINTER_PLAY, 0, cm, 0), base + float(play_lp[slot])
+            )
     if bool(at_legal[POINTER_DISCARD]) and d_count > 0:
-        base = float(lp_type[POINTER_DISCARD])
+        base = float(lp_type_arr[POINTER_DISCARD])
         for slot in range(d_count):
             cm = int(disc_masks_arr[slot])
             if cm == 0:
                 continue
-            score = base + float(disc_lp[slot])
-            _add(PointerAction(POINTER_DISCARD, 0, cm, 0), score)
+            _add_key(
+                (POINTER_DISCARD, 0, cm, 0), base + float(disc_lp[slot])
+            )
+    card_lookup = card_target_lookup
     for t in POINTER_ENTITY_ACTION_TYPES:
         if not bool(at_legal[t]):
             continue
-        base = float(lp_type[t])
-        for slot in range(POINTER_ENTITY_SEQ_LEN):
-            if not bool(ent_legal[t, slot]):
-                continue
+        base = float(lp_type_arr[t])
+        is_card_target = (
+            t in POINTER_CARD_TARGET_ACTION_TYPES and card_lookup is not None
+        )
+        for slot in np.flatnonzero(ent_legal[t]).tolist():
             target_mask = 0
             card_lp = 0.0
-            if t in POINTER_CARD_TARGET_ACTION_TYPES and card_target_lookup is not None:
-                entry = card_target_lookup.get((t, slot))
+            if is_card_target:
+                entry = card_lookup.get((t, slot))
                 if entry is not None:
                     target_mask = int(entry[0]) & 0xFFFF
                     card_lp = float(entry[1])
-            score = base + float(lp_ent[t, slot]) + card_lp
-            _add(PointerAction(t, slot, 0, target_mask), score)
-    ranked.sort(key=lambda item: (-item[0], item[1].as_tuple()))
+            score = base + float(lp_ent_arr[t, slot]) + card_lp
+            _add_key((t, slot, 0, target_mask), score)
+    ranked.sort(key=lambda item: (-item[0], item[1]))
     chosen: list[CandidateSpec] = [orig]
-    for score, action in ranked:
+    for score, key in ranked:
         if len(chosen) >= m:
             break
-        chosen.append(CandidateSpec(action=action, policy_logp=score, is_original=False))
+        chosen.append(
+            CandidateSpec(
+                action=PointerAction(*key), policy_logp=score, is_original=False
+            )
+        )
     if orig.action.action_type in (
         POINTER_SELL_JOKER,
         POINTER_DISCARD,
     ) and not any(c.action.action_type == POINTER_PLAY for c in chosen):
         best_play: CandidateSpec | None = next(
             (
-                CandidateSpec(action=action, policy_logp=score, is_original=False)
-                for score, action in ranked
-                if action.action_type == POINTER_PLAY
+                CandidateSpec(
+                    action=PointerAction(*key),
+                    policy_logp=score,
+                    is_original=False,
+                )
+                for score, key in ranked
+                if key[0] == POINTER_PLAY
             ),
             None,
         )
@@ -1216,6 +1260,8 @@ class InflectionReview:
     reject_reason: str
     meta: dict[str, Any] = field(default_factory=dict)
     public_obs: PublicObs | None = None
+    adaptive_rollout: dict[str, Any] | None = None
+    unsolvable_blind: bool | None = None
 
 
 class CounterfactualBackend(Protocol):
@@ -1267,6 +1313,10 @@ class ReviewConfig:
     save_all_candidates: bool = False
     max_aborted_frac: float | None = None
     exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX
+    adaptive_rollout_z: float | None = None
+    adaptive_min_rollouts: int = 0
+    drop_unsolvable_exit_rows: bool = False
+    pwin_floor_eps: float = 0.05
 
     def validate(self) -> None:
         _validate_exit_seed_max_index(self.exit_seed_max_index)
@@ -1302,6 +1352,30 @@ class ReviewConfig:
             raise ValueError(f"candidates_m must be >= 2, got {self.candidates_m}")
         if int(self.rollouts_k) < 2:
             raise ValueError(f"rollouts_k must be >= 2, got {self.rollouts_k}")
+        if self.adaptive_rollout_z is not None:
+            if (
+                not math.isfinite(float(self.adaptive_rollout_z))
+                or float(self.adaptive_rollout_z) <= 0.0
+            ):
+                raise ValueError("adaptive_rollout_z must be finite and > 0")
+            if int(self.adaptive_min_rollouts) < 2:
+                raise ValueError("adaptive_min_rollouts must be >= 2 when enabled")
+            if int(self.adaptive_min_rollouts) > int(self.rollouts_k):
+                raise ValueError(
+                    "adaptive_min_rollouts must be <= rollouts_k"
+                )
+        elif int(self.adaptive_min_rollouts) != 0:
+            raise ValueError(
+                "adaptive_min_rollouts requires adaptive_rollout_z"
+            )
+        if (
+            not math.isfinite(float(self.pwin_floor_eps))
+            or float(self.pwin_floor_eps) <= 0.0
+            or float(self.pwin_floor_eps) > 1.0
+        ):
+            raise ValueError(
+                f"pwin_floor_eps must be finite and in (0, 1], got {self.pwin_floor_eps}"
+            )
         if not math.isfinite(float(self.min_delta_pwin)) or self.min_delta_pwin < 0.0:
             raise ValueError("min_delta_pwin must be finite and >= 0")
         if not math.isfinite(float(self.min_orig_pwin)) or self.min_orig_pwin < 0.0:
@@ -1378,24 +1452,146 @@ class CounterfactualSimulator:
         validate_fresh_rollout_seeds(
             view.seed_id, flat_seeds, forbidden_seeds=(digest,)
         )
-        results = self.backend.simulate(
-            view,
-            candidates,
-            schedule,
-            horizon_play_actions=int(self.config.horizon_play_actions),
-            horizon_steps=int(self.config.horizon_steps),
-            budget_ms=float(self.config.budget_ms),
-        )
-        if len(results) != len(candidates):
-            raise RuntimeError(
-                f"backend returned {len(results)} results for {len(candidates)} candidates"
+        if self.config.adaptive_rollout_z is None:
+            results = self.backend.simulate(
+                view,
+                candidates,
+                schedule,
+                horizon_play_actions=int(self.config.horizon_play_actions),
+                horizon_steps=int(self.config.horizon_steps),
+                budget_ms=float(self.config.budget_ms),
             )
+            if len(results) != len(candidates):
+                raise RuntimeError(
+                    f"backend returned {len(results)} results for {len(candidates)} candidates"
+                )
+            return self.finalize_results(
+                view,
+                candidates,
+                schedule,
+                results,
+                classification=cls,
+            )
+        z_thresh = float(self.config.adaptive_rollout_z)
+        n_min = int(self.config.adaptive_min_rollouts)
+        k_full = int(self.config.rollouts_k)
+        m_candidates = len(candidates)
+        accum_scores: list[list[float]] = [[] for _ in range(m_candidates)]
+        accum_statuses: list[list[int]] = [[] for _ in range(m_candidates)]
+        accum_seeds: list[list[str]] = [[] for _ in range(m_candidates)]
+        statuses_present = True
+        prev_n = 0
+        n = min(k_full, n_min)
+        decision = None
+        fixed_stride = bool(
+            getattr(self.backend, "supports_fixed_world_stride", False)
+        )
+        while True:
+            stage_size = n - prev_n
+            stage_schedule = [list(grp[prev_n:n]) for grp in schedule]
+            stage_kwargs: dict[str, Any] = {}
+            if fixed_stride:
+                stage_kwargs["world_stride"] = int(k_full)
+                stage_kwargs["world_k_offset"] = int(prev_n)
+            stage_results = self.backend.simulate(
+                view,
+                candidates,
+                stage_schedule,
+                horizon_play_actions=int(self.config.horizon_play_actions),
+                horizon_steps=int(self.config.horizon_steps),
+                budget_ms=float(self.config.budget_ms),
+                **stage_kwargs,
+            )
+            if len(stage_results) != m_candidates:
+                raise RuntimeError(
+                    f"backend returned {len(stage_results)} results for "
+                    f"{m_candidates} candidates"
+                )
+            for idx, res in enumerate(stage_results):
+                if res.action.as_tuple() != candidates[idx].action.as_tuple():
+                    raise RuntimeError(
+                        f"backend candidate {idx} action mismatch: "
+                        f"{res.action.as_tuple()} != {candidates[idx].action.as_tuple()}"
+                    )
+                scores = np.asarray(res.scores, dtype=np.float64).reshape(-1)
+                if scores.size != stage_size:
+                    raise RuntimeError(
+                        f"adaptive backend candidate {idx} returned {scores.size} "
+                        f"scores, expected stage size {stage_size}"
+                    )
+                accum_scores[idx].extend(float(x) for x in scores)
+                if res.statuses is None:
+                    statuses_present = False
+                else:
+                    st = np.asarray(res.statuses, dtype=np.uint8).reshape(-1)
+                    if st.size != stage_size:
+                        raise RuntimeError(
+                            f"adaptive backend candidate {idx} statuses size mismatch"
+                        )
+                    accum_statuses[idx].extend(int(x) for x in st)
+                seeds = list(res.rollout_seed_ids or stage_schedule[idx])
+                if len(seeds) != stage_size:
+                    raise RuntimeError(
+                        f"adaptive backend candidate {idx} seed schedule mismatch"
+                    )
+                accum_seeds[idx].extend(str(s) for s in seeds)
+            decision = evaluate_early_stop(
+                accum_scores,
+                z_thresh=z_thresh,
+                min_rollouts=n_min,
+                max_rollouts=k_full,
+                floor_eps=float(self.config.pwin_floor_eps),
+            )
+            if decision.stop or n >= k_full:
+                break
+            prev_n = n
+            n = min(k_full, n + max(1, n_min))
+        used_n = len(accum_scores[0])
+        planned = m_candidates * k_full
+        used = m_candidates * used_n
+        adaptive_plan = {
+            "n_used": int(used_n),
+            "n_min": int(n_min),
+            "n_max": int(k_full),
+            "rollouts_k": int(k_full),
+            "candidate_count": int(m_candidates),
+            "reason": str(decision.reason if decision is not None else "max_rollouts"),
+            "early_stopped": bool(decision.early_stopped if decision is not None else False),
+            "top1_index": int(decision.top1_index) if decision is not None else -1,
+            "top2_index": decision.top2_index if decision is not None else None,
+            "top1_mean": decision.top1_mean if decision is not None else None,
+            "top2_mean": decision.top2_mean if decision is not None else None,
+            "combined_se": decision.combined_se if decision is not None else None,
+            "z_score": decision.z_score if decision is not None else None,
+            "upper_bound_max": decision.upper_bound_max if decision is not None else None,
+            "planned_rollouts": int(planned),
+            "used_rollouts": int(used),
+            "saved_rollouts": int(planned - used),
+            "savings_pct": round(100.0 * float(planned - used) / float(planned), 4)
+            if planned > 0
+            else 0.0,
+        }
+        combined_results = [
+            CandidateRolloutResult(
+                action=candidates[idx].action,
+                scores=np.asarray(accum_scores[idx], dtype=np.float64),
+                statuses=(
+                    np.asarray(accum_statuses[idx], dtype=np.uint8)
+                    if statuses_present
+                    else None
+                ),
+                rollout_seed_ids=tuple(accum_seeds[idx]),
+            )
+            for idx in range(m_candidates)
+        ]
+        used_schedule = [list(grp[:used_n]) for grp in schedule]
         return self.finalize_results(
             view,
             candidates,
-            schedule,
-            results,
+            used_schedule,
+            combined_results,
             classification=cls,
+            adaptive_rollout=adaptive_plan,
         )
 
     def finalize_results(
@@ -1406,6 +1602,7 @@ class CounterfactualSimulator:
         results: Sequence[CandidateRolloutResult],
         *,
         classification: InflectionClassification | None = None,
+        adaptive_rollout: dict[str, Any] | None = None,
     ) -> InflectionReview:
         """Compute candidate statistics/significance from completed rollout results."""
         cls = (
@@ -1416,6 +1613,48 @@ class CounterfactualSimulator:
         if cls is None:
             raise ValueError("decision view is not an inflection point")
         digest = public_obs_digest(view.public_obs)
+        if self.config.adaptive_rollout_z is not None and adaptive_rollout is None:
+            full_scores = [
+                np.asarray(r.scores, dtype=np.float64).reshape(-1).tolist()
+                for r in results
+            ]
+            plan = adaptive_prefix_plan(
+                full_scores,
+                z_thresh=float(self.config.adaptive_rollout_z),
+                min_rollouts=int(self.config.adaptive_min_rollouts),
+                max_rollouts=int(self.config.rollouts_k),
+                step_size=int(self.config.adaptive_min_rollouts),
+                floor_eps=float(self.config.pwin_floor_eps),
+            )
+            used_n = int(plan["n_used"])
+            schedule = [list(grp[:used_n]) for grp in schedule]
+            truncated_results = []
+            for idx, res in enumerate(results):
+                score_arr = np.asarray(res.scores, dtype=np.float64).reshape(-1)
+                status_arr = (
+                    np.asarray(res.statuses, dtype=np.uint8).reshape(-1)
+                    if res.statuses is not None
+                    else None
+                )
+                seed_ids = list(res.rollout_seed_ids or schedule[idx])
+                truncated_results.append(
+                    CandidateRolloutResult(
+                        action=res.action,
+                        scores=score_arr[:used_n],
+                        statuses=(
+                            status_arr[:used_n] if status_arr is not None else None
+                        ),
+                        rollout_seed_ids=tuple(seed_ids[:used_n]),
+                    )
+                )
+            results = truncated_results
+            adaptive_rollout = dict(plan)
+        adaptive_enabled = self.config.adaptive_rollout_z is not None
+        min_valid_n = (
+            int(self.config.adaptive_min_rollouts)
+            if adaptive_enabled
+            else int(self.config.rollouts_k)
+        )
         flat_seeds = [seed for grp in schedule for seed in grp]
         validate_fresh_rollout_seeds(
             view.seed_id, flat_seeds, forbidden_seeds=(digest,)
@@ -1438,11 +1677,18 @@ class CounterfactualSimulator:
                 else np.zeros((scores.size,), dtype=np.uint8)
             )
             finite = np.isfinite(scores)
-            valid = bool(scores.size >= int(self.config.rollouts_k) and np.all(finite))
-            if scores.size != int(self.config.rollouts_k):
+            expected_n = (
+                len(schedule[idx]) if adaptive_enabled else int(self.config.rollouts_k)
+            )
+            valid = bool(
+                scores.size >= min_valid_n
+                and scores.size <= int(self.config.rollouts_k)
+                and np.all(finite)
+            )
+            if scores.size != expected_n:
                 raise RuntimeError(
                     f"backend candidate {idx} returned {scores.size} rollout scores, "
-                    f"expected {self.config.rollouts_k}"
+                    f"expected {expected_n}"
                 )
             mean, se = _sample_mean_se(scores)
             n_cleared = int(np.sum(statuses == CL_CLEARED))
@@ -1473,6 +1719,25 @@ class CounterfactualSimulator:
                     scores=tuple(float(x) for x in scores),
                     aborted_frac=float(aborted_frac),
                 )
+            )
+        unsolvable_blind: bool | None = None
+        is_combat_row = bool(
+            str(view.phase) == "selecting_hand"
+            and str(cls.category) in COMBAT_CATEGORIES
+        )
+        if (
+            bool(self.config.drop_unsolvable_exit_rows)
+            or self.config.adaptive_rollout_z is not None
+        ) and is_combat_row:
+            z_judge = (
+                float(self.config.adaptive_rollout_z)
+                if self.config.adaptive_rollout_z is not None
+                else 3.0
+            )
+            unsolvable_blind = is_unsolvable_blind(
+                stats,
+                z_thresh=z_judge,
+                eps=float(self.config.pwin_floor_eps),
             )
         orig_idx = next((i for i, c in enumerate(stats) if c.is_original), 0)
         valid_indices = [
@@ -1553,6 +1818,8 @@ class CounterfactualSimulator:
             reject_reason=str(sig.reason),
             meta=dict(cls.meta),
             public_obs=view.public_obs,
+            adaptive_rollout=adaptive_rollout,
+            unsolvable_blind=unsolvable_blind,
         )
 
 
@@ -1884,6 +2151,8 @@ class _ModelMeta:
 class NativeClosedLoopBackend:
     """Thin adapter over `NativeEvalArena.start_closed_loop_rollout`."""
 
+    supports_fixed_world_stride = True
+
     def __init__(
         self,
         *,
@@ -1915,6 +2184,8 @@ class NativeClosedLoopBackend:
         horizon_play_actions: int,
         horizon_steps: int,
         budget_ms: float,
+        world_stride: int | None = None,
+        world_k_offset: int = 0,
     ) -> list[CandidateRolloutResult]:
         _require_torch_deps()
         from balatro_fsd.training.token_online import sample_pointer_policy
@@ -1925,17 +2196,20 @@ class NativeClosedLoopBackend:
             raise ValueError("candidates and rollout seeds must be non-empty")
         if any(len(ids) != k_rollouts for ids in rollout_seed_ids):
             raise ValueError("rollout seed schedule must have uniform K")
-        if int(view.phase_idx) == 1:
-            if int(self.sell_multi_round_blinds) > 1 and any(
-                int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
-            ):
-                mode = f"combat_multi:{int(self.sell_multi_round_blinds)}"
-                effective_horizon_steps = max(
-                    int(horizon_steps), int(self.sell_multi_round_blinds) * 48
-                )
-            else:
-                mode = "combat"
-                effective_horizon_steps = int(horizon_steps)
+        sell_multi_round = int(self.sell_multi_round_blinds) > 1 and any(
+            int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+        )
+        if sell_multi_round:
+            # SellJoker is evaluated over multi-round blind survival for every
+            # phase (Combat, Shop, PackOpening, BlindSelect) instead of an
+            # immediate exit that makes cash-only gains look attractive.
+            mode = f"combat_multi:{int(self.sell_multi_round_blinds)}"
+            effective_horizon_steps = max(
+                int(horizon_steps), int(self.sell_multi_round_blinds) * 48
+            )
+        elif int(view.phase_idx) == 1:
+            mode = "combat"
+            effective_horizon_steps = int(horizon_steps)
         elif int(view.phase_idx) == 4:
             mode = "pack"
             effective_horizon_steps = int(horizon_steps)
@@ -1959,20 +2233,38 @@ class NativeClosedLoopBackend:
         )
         counts = np.asarray([n_candidates], dtype=np.uint8)
         t0 = time.monotonic()
-        rollout = self.arena.start_closed_loop_rollout(
-            mode,
-            [self.row_index],
-            np.ascontiguousarray(at_arr),
-            np.ascontiguousarray(slot_arr),
-            np.ascontiguousarray(cm_arr),
-            np.ascontiguousarray(tm_arr),
-            np.ascontiguousarray(counts),
-            n_candidates,
-            k_rollouts,
-            int(horizon_play_actions),
-            int(effective_horizon_steps),
-            float(budget_ms),
-        )
+        if world_stride is None and int(world_k_offset) == 0:
+            rollout = self.arena.start_closed_loop_rollout(
+                mode,
+                [self.row_index],
+                np.ascontiguousarray(at_arr),
+                np.ascontiguousarray(slot_arr),
+                np.ascontiguousarray(cm_arr),
+                np.ascontiguousarray(tm_arr),
+                np.ascontiguousarray(counts),
+                n_candidates,
+                k_rollouts,
+                int(horizon_play_actions),
+                int(effective_horizon_steps),
+                float(budget_ms),
+            )
+        else:
+            rollout = self.arena.start_closed_loop_rollout(
+                mode,
+                [self.row_index],
+                np.ascontiguousarray(at_arr),
+                np.ascontiguousarray(slot_arr),
+                np.ascontiguousarray(cm_arr),
+                np.ascontiguousarray(tm_arr),
+                np.ascontiguousarray(counts),
+                n_candidates,
+                k_rollouts,
+                int(horizon_play_actions),
+                int(effective_horizon_steps),
+                float(budget_ms),
+                world_stride=int(world_stride) if world_stride is not None else None,
+                world_k_offset=int(world_k_offset),
+            )
         n_worlds = int(rollout.world_count)
         buffers = _rollout_obs_buffers(n_worlds, self.obs_version)
         at_bits = np.arange(NUM_POINTER_ACTION_TYPES, dtype=np.uint32)
@@ -2252,17 +2544,17 @@ def _select_rollout_mode_and_steps(
     cfg: ReviewConfig,
 ) -> tuple[str, int]:
     """Mirror NativeClosedLoopBackend mode/horizon selection for one task."""
+    if int(cfg.sell_multi_round_blinds) > 1 and any(
+        int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+    ):
+        return (
+            f"combat_multi:{int(cfg.sell_multi_round_blinds)}",
+            max(
+                int(cfg.horizon_steps),
+                int(cfg.sell_multi_round_blinds) * 48,
+            ),
+        )
     if int(phase_idx) == 1:
-        if int(cfg.sell_multi_round_blinds) > 1 and any(
-            int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
-        ):
-            return (
-                f"combat_multi:{int(cfg.sell_multi_round_blinds)}",
-                max(
-                    int(cfg.horizon_steps),
-                    int(cfg.sell_multi_round_blinds) * 48,
-                ),
-            )
         return "combat", int(cfg.horizon_steps)
     if int(phase_idx) == 4:
         return "pack", int(cfg.horizon_steps)
@@ -2282,6 +2574,7 @@ def _build_review_candidates_for_row(
     cfg: ReviewConfig,
     card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
     orig_card_logp: float | None = None,
+    include_physics_play: bool = True,
 ) -> list[CandidateSpec]:
     """Build top-M candidates + top-physics PlayHand injection for one row."""
     at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
@@ -2318,7 +2611,8 @@ def _build_review_candidates_for_row(
     )
     play_cnt_now = int(public_obs.play_counts)
     if (
-        int(phase_idx) == 1
+        bool(include_physics_play)
+        and int(phase_idx) == 1
         and phase == "selecting_hand"
         and play_cnt_now > 0
         and int(public_obs.action_type_mask) & (1 << POINTER_PLAY)
@@ -2448,6 +2742,15 @@ class PooledClosedLoopBackend:
         self.task_records: dict[tuple[int, int], dict[str, Any]] = {}
         self.pending_records: deque[dict[str, Any]] = deque()
         self.ready: list[tuple[tuple[int, int], InflectionReview]] = []
+        if cfg.adaptive_rollout_z is not None:
+            warnings.warn(
+                "review_lost_games: pooled backend runs full K rollouts per task; "
+                "adaptive early-stop uses post-hoc prefix selection in "
+                "finalize_results (compute savings are telemetry-only, not skipped "
+                "Rust pool worlds)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.simulator = CounterfactualSimulator(self, cfg)
         self.stats: dict[str, int] = {
             "pool_steps": 0,
@@ -3306,7 +3609,11 @@ def _replay_lost_seeds_pooled(
             }
             for seed in hard_seeds
         }
-        candidate_tasks: list[dict[str, Any]] = []
+        # Keep only the K smallest (seed_index, decision_index) candidate tasks.
+        # Rows already worse than the current heap worst can never be selected, so
+        # skip their public snapshot/classification/candidate work entirely.
+        candidate_heap: list[tuple[int, int, int, dict[str, Any]]] = []
+        heap_counter = 0
         while not arena.is_done:
             k = int(arena.write_batch_into(obs, buffers["mask"]))
             if k <= 0:
@@ -3390,135 +3697,166 @@ def _replay_lost_seeds_pooled(
                     card_mask=int(decoded["card_masks"][row]),
                     target_mask=int(decoded["target_masks"][row]) & 0xFFFF,
                 )
-                public_obs = _make_public_obs_from_buffers(buffers, row, obs_version)
-                meta_global = decode_global_features(public_obs.global_obs)
-                phase_idx = int(meta_global["phase_idx"])
-                phase = str(meta_global["phase"])
-                view = DecisionView(
-                    seed_id=seed_id,
-                    stake=int(cfg.stake),
-                    decision_index=int(st["decision_index"]),
-                    phase_idx=phase_idx,
-                    phase=phase,
-                    orig_action=orig_action,
-                    p_win_prob=pwin,
-                    prev_p_win_prob=st["prev_pwin"],
-                    public_obs=public_obs,
+                step_at[row] = np.uint8(at)
+                step_slot[row] = np.uint8(slot)
+                step_cm[row] = np.uint32(orig_action.card_mask)
+                step_tm[row] = np.uint32(orig_action.target_mask)
+                decision_index = int(st["decision_index"])
+                seed_index = int(seed_to_index[seed_id])
+                order_key = (seed_index, decision_index)
+                skip_inflection = (
+                    len(candidate_heap) >= remaining_budget
+                    and order_key
+                    >= (-candidate_heap[0][0], -candidate_heap[0][1])
                 )
-                classification = detect_inflection(
-                    view, categories=cfg.categories
-                )
-                winnable_ok = _passes_min_orig_pwin(
-                    pwin,
-                    st["prev_pwin"],
-                    classification.category if classification is not None else None,
-                    min_orig_pwin=float(cfg.min_orig_pwin),
-                    exempt_panic_sell_min_pwin=bool(cfg.exempt_panic_sell_min_pwin),
-                )
-                if (
-                    classification is not None
-                    and winnable_ok
-                    and (cfg.categories is None or classification.category in cfg.categories)
-                    and int(st["enqueued"]) < int(cfg.max_inflections_per_seed)
-                ):
-                    card_target_lookup, orig_card_logp = (
-                        _card_target_candidates_for_row(
-                            model,
-                            out_batch,
-                            buffers,
-                            row,
-                            public_obs,
-                            orig_action,
-                            device=device,
-                        )
+                if not skip_inflection:
+                    public_obs = _make_public_obs_view_from_buffers(
+                        buffers, row, obs_version
                     )
-                    candidates = _build_review_candidates_for_row(
-                        public_obs,
-                        orig_action,
-                        decoded,
-                        row,
+                    meta_global = decode_global_features(public_obs.global_obs)
+                    phase_idx = int(meta_global["phase_idx"])
+                    phase = str(meta_global["phase"])
+                    view = DecisionView(
+                        seed_id=seed_id,
+                        stake=int(cfg.stake),
+                        decision_index=decision_index,
                         phase_idx=phase_idx,
                         phase=phase,
-                        cfg=cfg,
-                        card_target_lookup=card_target_lookup,
-                        orig_card_logp=orig_card_logp,
+                        orig_action=orig_action,
+                        p_win_prob=pwin,
+                        prev_p_win_prob=st["prev_pwin"],
+                        public_obs=public_obs,
                     )
-                    if candidates:
-                        mode_str, eff_steps = _select_rollout_mode_and_steps(
-                            phase_idx, candidates, cfg
+                    classification = detect_inflection(
+                        view, categories=cfg.categories
+                    )
+                    winnable_ok = _passes_min_orig_pwin(
+                        pwin,
+                        st["prev_pwin"],
+                        classification.category
+                        if classification is not None
+                        else None,
+                        min_orig_pwin=float(cfg.min_orig_pwin),
+                        exempt_panic_sell_min_pwin=bool(
+                            cfg.exempt_panic_sell_min_pwin
+                        ),
+                    )
+                    if (
+                        classification is not None
+                        and winnable_ok
+                        and (
+                            cfg.categories is None
+                            or classification.category in cfg.categories
                         )
-                        digest = public_obs_digest(public_obs)
-                        schedule = build_rollout_seed_schedule(
-                            digest,
-                            len(candidates),
-                            int(cfg.rollouts_k),
+                        and int(st["enqueued"])
+                        < int(cfg.max_inflections_per_seed)
+                    ):
+                        card_target_lookup, orig_card_logp = (
+                            _card_target_candidates_for_row(
+                                model,
+                                out_batch,
+                                buffers,
+                                row,
+                                public_obs,
+                                orig_action,
+                                device=device,
+                            )
                         )
-                        flat_seeds = [seed for grp in schedule for seed in grp]
-                        validate_fresh_rollout_seeds(
-                            seed_id, flat_seeds, forbidden_seeds=(digest,)
-                        )
-                        at_arr = np.asarray(
-                            [c.action.action_type for c in candidates], dtype=np.uint8
-                        )
-                        slot_arr = np.asarray(
-                            [c.action.entity_slot for c in candidates], dtype=np.uint8
-                        )
-                        cm_arr = np.asarray(
-                            [c.action.card_mask for c in candidates], dtype=np.uint32
-                        )
-                        tm_arr = np.asarray(
-                            [c.action.target_mask for c in candidates], dtype=np.uint32
-                        )
-                        seed_index = int(seed_to_index[seed_id])
-                        native_task = arena.create_closed_loop_task(
+                        candidates = _build_review_candidates_for_row(
+                            public_obs,
+                            orig_action,
+                            decoded,
                             row,
-                            mode_str,
-                            np.ascontiguousarray(at_arr),
-                            np.ascontiguousarray(slot_arr),
-                            np.ascontiguousarray(cm_arr),
-                            np.ascontiguousarray(tm_arr),
-                            len(candidates),
-                            int(cfg.rollouts_k),
-                            int(cfg.horizon_play_actions),
-                            int(eff_steps),
-                            float(cfg.budget_ms),
-                            int(seed_index),
-                            int(st["decision_index"]),
-                            int(st["enqueued"]),
+                            phase_idx=phase_idx,
+                            phase=phase,
+                            cfg=cfg,
+                            card_target_lookup=card_target_lookup,
+                            orig_card_logp=orig_card_logp,
                         )
-                        candidate_tasks.append(
-                            {
+                        if candidates:
+                            mode_str, eff_steps = _select_rollout_mode_and_steps(
+                                phase_idx, candidates, cfg
+                            )
+                            digest = public_obs_digest(public_obs)
+                            schedule = build_rollout_seed_schedule(
+                                digest,
+                                len(candidates),
+                                int(cfg.rollouts_k),
+                            )
+                            flat_seeds = [
+                                seed for grp in schedule for seed in grp
+                            ]
+                            validate_fresh_rollout_seeds(
+                                seed_id, flat_seeds, forbidden_seeds=(digest,)
+                            )
+                            at_arr = np.asarray(
+                                [c.action.action_type for c in candidates],
+                                dtype=np.uint8,
+                            )
+                            slot_arr = np.asarray(
+                                [c.action.entity_slot for c in candidates],
+                                dtype=np.uint8,
+                            )
+                            cm_arr = np.asarray(
+                                [c.action.card_mask for c in candidates],
+                                dtype=np.uint32,
+                            )
+                            tm_arr = np.asarray(
+                                [c.action.target_mask for c in candidates],
+                                dtype=np.uint32,
+                            )
+                            native_task = arena.create_closed_loop_task(
+                                row,
+                                mode_str,
+                                at_arr,
+                                slot_arr,
+                                cm_arr,
+                                tm_arr,
+                                len(candidates),
+                                int(cfg.rollouts_k),
+                                int(cfg.horizon_play_actions),
+                                int(eff_steps),
+                                float(cfg.budget_ms),
+                                seed_index,
+                                decision_index,
+                                int(st["enqueued"]),
+                            )
+                            # Retain an owned public snapshot only for triggered inflections;
+                            # buffers are reused on the next replay step.
+                            view.public_obs = _make_public_obs_from_buffers(
+                                buffers, row, obs_version
+                            )
+                            task = {
                                 "native_task": native_task,
-                                "order_key": (
-                                    seed_index,
-                                    int(st["decision_index"]),
-                                ),
+                                "order_key": order_key,
                                 "view": view,
                                 "candidates": tuple(candidates),
                                 "classification": classification,
                                 "schedule": schedule,
                             }
-                        )
-                        st["enqueued"] = int(st["enqueued"]) + 1
-                step_at[row] = np.uint8(at)
-                step_slot[row] = np.uint8(slot)
-                step_cm[row] = np.uint32(orig_action.card_mask)
-                step_tm[row] = np.uint32(orig_action.target_mask)
+                            heapq.heappush(
+                                candidate_heap,
+                                (-seed_index, -decision_index, heap_counter, task),
+                            )
+                            heap_counter += 1
+                            if len(candidate_heap) > remaining_budget:
+                                heapq.heappop(candidate_heap)
+                            st["enqueued"] = int(st["enqueued"]) + 1
                 st["prev_pwin"] = pwin
-                st["decision_index"] = int(st["decision_index"]) + 1
+                st["decision_index"] = decision_index + 1
             arena.step_batch_pointer(
-                np.ascontiguousarray(step_at),
-                np.ascontiguousarray(step_slot),
-                np.ascontiguousarray(step_cm),
-                np.ascontiguousarray(step_tm),
+                step_at,
+                step_slot,
+                step_cm,
+                step_tm,
                 batch_latency_ms=0.0,
             )
-        candidate_tasks.sort(key=lambda task: task["order_key"])
+        selected = [entry[3] for entry in candidate_heap]
+        selected.sort(key=lambda task: task["order_key"])
         if timing is not None:
             timing["replay_extract_s"] = float(
                 timing.get("replay_extract_s", 0.0)
             ) + (time.perf_counter() - t_extract)
-        selected = candidate_tasks[:remaining_budget]
         remaining_budget -= len(selected)
         if not selected:
             continue
@@ -3733,6 +4071,38 @@ def _make_public_obs_from_buffers(
     buffers: dict[str, Any], row: int, obs_version: str
 ) -> PublicObs:
     return make_public_obs(
+        global_obs=buffers["global"][row],
+        group_obs=buffers["group"][row],
+        cat_ids=buffers["cat"][row],
+        pad_mask=buffers["pad"][row],
+        physics_summary=buffers["physics"][row],
+        action_type_mask=int(buffers["at_mask"][row]),
+        entity_mask=buffers["entity_mask"][row],
+        card_active=buffers["card_active"][row],
+        card_min=buffers["card_min"][row],
+        card_max=buffers["card_max"][row],
+        card_allowed=buffers["card_allowed"][row],
+        card_forced=buffers["card_forced"][row],
+        play_masks=buffers["play_masks"][row],
+        play_feats=buffers["play_feats"][row],
+        play_counts=int(buffers["play_counts"][row]),
+        disc_masks=buffers["disc_masks"][row],
+        disc_feats=buffers["disc_feats"][row],
+        disc_counts=int(buffers["disc_counts"][row]),
+        macro_action_mask=buffers["mask"][row],
+        obs_version=obs_version,
+    )
+
+
+def _make_public_obs_view_from_buffers(
+    buffers: dict[str, Any], row: int, obs_version: str
+) -> PublicObs:
+    """Zero-copy read-only view into reusable replay buffers.
+
+    Only valid within the current replay iteration; callers must materialize an
+    owned snapshot via ``_make_public_obs_from_buffers`` before retaining a view.
+    """
+    return PublicObs(
         global_obs=buffers["global"][row],
         group_obs=buffers["group"][row],
         cat_ids=buffers["cat"][row],
@@ -4199,38 +4569,41 @@ def build_autopsy_report(
             if 0 <= int(review.best_index) < len(review.candidates)
             else None
         )
-        summaries.append(
-            {
-                "seed_id": review.seed_id,
-                "stake": int(review.stake),
-                "decision_index": int(review.decision_index),
-                "phase": review.phase,
-                "category": review.category,
-                "triggers": list(review.triggers),
-                "orig_action": review.orig_action.to_dict(),
-                "best_action": review.best_action.to_dict(),
-                "delta_pwin": _round_or_none(review.delta_pwin),
-                "z_score": _round_or_none(review.z_score),
-                "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
-                "best_mean_pwin": _round_or_none(review.best_mean_pwin),
-                "combined_se": _round_or_none(review.combined_se),
-                "orig_aborted_frac": (
-                    _round_or_none(orig_cand.aborted_frac) if orig_cand is not None else None
-                ),
-                "best_aborted_frac": (
-                    _round_or_none(best_cand.aborted_frac) if best_cand is not None else None
-                ),
-                "max_aborted_frac": (
-                    None
-                    if config.max_aborted_frac is None
-                    else float(config.max_aborted_frac)
-                ),
-                "accepted": bool(review.accepted),
-                "reject_reason": review.reject_reason,
-                "n_candidates": len(review.candidates),
-                "rollouts_k": int(config.rollouts_k),
-            }
-        )
+        summary_row = {
+            "seed_id": review.seed_id,
+            "stake": int(review.stake),
+            "decision_index": int(review.decision_index),
+            "phase": review.phase,
+            "category": review.category,
+            "triggers": list(review.triggers),
+            "orig_action": review.orig_action.to_dict(),
+            "best_action": review.best_action.to_dict(),
+            "delta_pwin": _round_or_none(review.delta_pwin),
+            "z_score": _round_or_none(review.z_score),
+            "orig_mean_pwin": _round_or_none(review.orig_mean_pwin),
+            "best_mean_pwin": _round_or_none(review.best_mean_pwin),
+            "combined_se": _round_or_none(review.combined_se),
+            "orig_aborted_frac": (
+                _round_or_none(orig_cand.aborted_frac) if orig_cand is not None else None
+            ),
+            "best_aborted_frac": (
+                _round_or_none(best_cand.aborted_frac) if best_cand is not None else None
+            ),
+            "max_aborted_frac": (
+                None
+                if config.max_aborted_frac is None
+                else float(config.max_aborted_frac)
+            ),
+            "accepted": bool(review.accepted),
+            "reject_reason": review.reject_reason,
+            "n_candidates": len(review.candidates),
+            "rollouts_k": int(config.rollouts_k),
+        }
+        if review.adaptive_rollout is not None:
+            summary_row["adaptive_rollout"] = _json_safe(review.adaptive_rollout)
+        if review.unsolvable_blind is not None:
+            summary_row["unsolvable_blind"] = bool(review.unsolvable_blind)
+        summaries.append(summary_row)
     report = {
         "schema": SCHEMA_REPORT,
         "checkpoint": _scrub_text(Path(str(checkpoint_name)).name),
@@ -4315,6 +4688,23 @@ def build_autopsy_report(
             "legal_masks_included": True,
         },
     }
+    if config.adaptive_rollout_z is not None:
+        report["config"]["adaptive_rollout_z"] = float(config.adaptive_rollout_z)
+        report["config"]["adaptive_min_rollouts"] = int(
+            config.adaptive_min_rollouts
+        )
+        report["config"]["pwin_floor_eps"] = float(config.pwin_floor_eps)
+        adaptive_decisions = [
+            r.adaptive_rollout
+            for r in reviews
+            if isinstance(r.adaptive_rollout, Mapping)
+        ]
+        report["adaptive_rollout"] = aggregate_adaptive_telemetry(
+            adaptive_decisions
+        )
+    if bool(config.drop_unsolvable_exit_rows):
+        report["config"]["drop_unsolvable_exit_rows"] = True
+        report["config"]["pwin_floor_eps"] = float(config.pwin_floor_eps)
     return _json_safe(report)
 
 
@@ -4701,6 +5091,34 @@ def load_exit_dataset(
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+def partition_unsolvable_exit_reviews(
+    reviews: Sequence[InflectionReview],
+    *,
+    drop_unsolvable: bool,
+) -> tuple[list[InflectionReview], list[InflectionReview]]:
+    """Split reviews into (kept_for_exit_policy_dataset, dropped_unsolvable).
+
+    Only ExIt policy learning rows are filtered; GRVC calibration and PPO
+    critic/value training do not consume this list and are never modified.
+    """
+    if not bool(drop_unsolvable):
+        return list(reviews), []
+    kept: list[InflectionReview] = []
+    dropped: list[InflectionReview] = []
+    for review in reviews:
+        category = str(review.category)
+        is_combat = bool(
+            str(review.phase) == "selecting_hand"
+            and category not in NON_COMBAT_CATEGORIES
+            and category in COMBAT_CATEGORIES
+        )
+        if is_combat and bool(review.unsolvable_blind):
+            dropped.append(review)
+        else:
+            kept.append(review)
+    return kept, dropped
+
+
 def run_postgame_review(
     *,
     config: ReviewConfig,
@@ -4798,8 +5216,12 @@ def run_postgame_review(
             reviews.extend(seed_reviews)
     if timing_out is not None:
         timing_out["phase2_total_s"] = time.perf_counter() - t_phase2
+    dataset_reviews, dropped_reviews = partition_unsolvable_exit_reviews(
+        reviews, drop_unsolvable=bool(config.drop_unsolvable_exit_rows)
+    )
+    unsolvable_dropped = len(dropped_reviews)
     dataset_paths = write_exit_dataset(
-        reviews,
+        dataset_reviews,
         out_dataset,
         save_all_candidates=bool(config.save_all_candidates),
         exit_seed_max_index=int(config.exit_seed_max_index),
@@ -4814,8 +5236,47 @@ def run_postgame_review(
     report["dataset"] = {
         "jsonl": dataset_paths["jsonl"].name,
         "npz": dataset_paths["npz"].name,
-        "records": int(len([r for r in reviews if r.accepted])),
+        "records": int(len([r for r in dataset_reviews if r.accepted])),
     }
+    if config.adaptive_rollout_z is not None:
+        adaptive_stats = report.get("adaptive_rollout")
+        if isinstance(adaptive_stats, dict):
+            adaptive_stats["backend"] = str(config.rollout_engine).strip().lower()
+            adaptive_stats["actual_early_stop"] = (
+                str(config.rollout_engine).strip().lower() != "pool"
+            )
+            if str(config.rollout_engine).strip().lower() == "pool":
+                adaptive_stats["note"] = (
+                    "pool backend runs full K worlds; adaptive prefix selection "
+                    "is applied post-hoc in finalize_results"
+                )
+    if bool(config.drop_unsolvable_exit_rows):
+        analyzed = len(reviews)
+        report["unsolvable_exit_drop"] = {
+            "enabled": True,
+            "analyzed_rows": int(analyzed),
+            "dropped_unsolvable_rows": int(unsolvable_dropped),
+            "kept_rows": int(len(dataset_reviews)),
+            "dropped_pct": round(
+                100.0 * float(unsolvable_dropped) / float(analyzed), 4
+            )
+            if analyzed
+            else 0.0,
+        }
+        contract = report.get("exit_distillation_contract")
+        if isinstance(contract, dict):
+            contract["unsolvable_dropped"] = int(unsolvable_dropped)
+            contract["records"] = int(
+                len([r for r in dataset_reviews if r.accepted])
+            )
+            contract["total_records"] = int(
+                len(dataset_reviews)
+                if bool(config.save_all_candidates)
+                else len([r for r in dataset_reviews if r.accepted])
+            )
+            contract["accepted_records"] = int(
+                len([r for r in dataset_reviews if r.accepted])
+            )
     report_path = Path(out_report)
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(

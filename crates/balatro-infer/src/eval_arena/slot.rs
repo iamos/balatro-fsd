@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 pub(super) struct EvalSlot {
     pub(super) active: bool,
     pub(super) optimize_order: bool,
@@ -38,6 +41,8 @@ pub(super) struct EvalSlot {
     pub(super) last_obs_phase: Option<PhaseKind>,
     pub(super) shop_offers_pending: bool,
     pub(super) current_seed: String,
+    pub(super) capture_postmortem: bool,
+    pub(super) postmortem_records: Vec<Value>,
 
     pub(super) snap: Option<StateSnapshot>,
     pub(super) mask: Option<ActionMask>,
@@ -108,6 +113,8 @@ impl EvalSlot {
             last_obs_phase: None,
             shop_offers_pending: false,
             current_seed: String::new(),
+            capture_postmortem: false,
+            postmortem_records: Vec::new(),
             snap: None,
             mask: None,
             pointer_mask: None,
@@ -1159,6 +1166,17 @@ impl EvalSlot {
             None => (None, None),
         };
         let end_jokers = game.gs.areas.jokers().len();
+        if self.capture_postmortem {
+            #[cfg(test)]
+            POSTMORTEM_CAPTURE_BRANCH_COUNT.fetch_add(1, Ordering::Relaxed);
+            let snapshot = extract_snapshot(game);
+            let snapshot_json = serde_json::to_value(snapshot).unwrap_or(Value::Null);
+            self.postmortem_records.push(json!({
+                "seed": self.current_seed.clone(),
+                "won": won,
+                "snapshot": snapshot_json,
+            }));
+        }
         self.metrics.outcomes.push(GameOutcome {
             seed: self.current_seed.clone(),
             won,

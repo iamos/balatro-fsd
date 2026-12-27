@@ -1,0 +1,1733 @@
+"""CPU-only pre-training health gate for v38 ExIt NPZ/JSONL datasets.
+
+Designed to run immediately after Pool Reanalyze and before GISE/PPO training.
+The gate is pure statistics/integrity: no model forward pass, no torch, and no
+strategy heuristics. It fails fast on poisoned data (active NaN/Inf, invalid
+candidate masks, high aborted fractions, guard overrides, forbidden seeds) and
+emits warnings for distribution anomalies (action collapse, non-combat
+SellJoker surges).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - lightweight Python env
+    np = None  # type: ignore[assignment]
+
+SCHEMA_AUDIT = "v38_exit_dataset_audit_v1"
+EXPECTED_DATASET_SCHEMA = "v38_exit_review_dataset_v1"
+KNOWN_DATASET_SCHEMAS = (EXPECTED_DATASET_SCHEMA, "v38_exit_review_v1")
+
+POINTER_ACTION_NAMES: dict[int, str] = {
+    0: "select_blind",
+    1: "skip_blind",
+    2: "cash_out",
+    3: "play_hand",
+    4: "discard",
+    5: "buy_shop",
+    6: "buy_and_use",
+    7: "buy_voucher",
+    8: "buy_pack",
+    9: "reroll_shop",
+    10: "next_round",
+    11: "pick_pack_item",
+    12: "skip_pack",
+    13: "sell_joker",
+    14: "sell_consumable",
+    15: "use_consumable",
+    16: "reroll_boss",
+}
+POINTER_SELL_JOKER = 13
+POINTER_USE_CONSUMABLE = 15
+NON_COMBAT_PHASES = frozenset(
+    {"shop", "pack_opening", "blind_select", "round_eval", "game_over"}
+)
+FORBIDDEN_SEED_MARKERS = (
+    "GOLD_BENCH_",
+    "WHITE_BENCH_",
+    "GOLD_HOLDOUT1",
+    "SEALED_HOLDOUT2",
+    "DIAG_PROBE_",
+    "STAKE_DIAG_",
+    "TOKEN_TRAIN_",
+    "FSD_BENCH_",
+    "BLIND_GEN",
+)
+_EXIT_SEED_RE = re.compile(r"^EXIT_TRAIN_(0|[1-9][0-9]*)$")
+
+
+@dataclass(frozen=True)
+class ExitDatasetAuditThresholds:
+    """Configurable gate thresholds with conservative production defaults."""
+
+    min_records: int = 1
+    max_invalid_rate_overall: float = 0.05
+    max_invalid_rate_per_action: float = 0.15
+    min_action_invalid_samples: int = 20
+    max_aborted_frac_mean: float = 0.05
+    max_aborted_frac_max: float = 0.25
+    max_guard_overrides: int = 0
+    noncombat_sell_warn_count: int = 5
+    noncombat_sell_warn_share: float = 0.01
+    noncombat_sell_fail_count: int = 50
+    noncombat_sell_fail_share: float = 0.05
+    max_best_action_share_warn: float = 0.65
+    max_top_transition_share_warn: float = 0.90
+    max_category_transition_share_warn: float = 0.98
+    min_category_transition_samples: int = 20
+    max_runtime_s: float = 10.0
+
+
+def _action_name(action_type: int) -> str:
+    return POINTER_ACTION_NAMES.get(int(action_type), f"action_{int(action_type)}")
+
+
+def _display_path(path: str | Path) -> str:
+    p = Path(path)
+    return p.name if p.is_absolute() else str(p)
+
+
+def resolve_dataset_paths(path: str | Path) -> tuple[Path, Path]:
+    """Return ``(jsonl_path, npz_path)`` for a dataset base path."""
+    p = Path(path)
+    if p.suffix.lower() == ".npz":
+        return p.with_suffix(".jsonl"), p
+    if p.suffix.lower() == ".jsonl":
+        return p, p.with_suffix(".npz")
+    return Path(str(p) + ".jsonl"), Path(str(p) + ".npz")
+
+
+def _resolve_review_report(
+    dataset_path: Path, report_path: str | Path | None
+) -> Path | None:
+    if report_path is not None:
+        return Path(report_path)
+    candidates = [
+        dataset_path.with_suffix(".review_report.json"),
+        dataset_path.with_suffix(".autopsy.json"),
+    ]
+    for suffix in ("_exit_all_candidates", "_gise_exit_dataset", "_exit_dataset", "_exit"):
+        stem = dataset_path.name
+        if stem.endswith(suffix + dataset_path.suffix):
+            base = stem[: -len(suffix + dataset_path.suffix)]
+            parent = dataset_path.parent
+            candidates.extend(
+                [
+                    parent / f"{base}_review_report.json",
+                    parent / f"{base}_autopsy.json",
+                    parent / f"{base}_gise_autopsy.json",
+                ]
+            )
+            break
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _row_scope_metrics(
+    *,
+    phases: Sequence[str],
+    categories: Sequence[str],
+    orig_at: Sequence[int],
+    best_at: Sequence[int],
+    indices: Sequence[int],
+) -> dict[str, Any]:
+    """Compute scope-specific action/transition/noncombat metrics for row subsets."""
+    n = len(indices)
+    orig_counts: dict[int, int] = {}
+    best_counts: dict[int, int] = {}
+    cat_counts: dict[str, int] = {}
+    trans_counts: dict[str, int] = {}
+    phase_counts: dict[str, dict[str, int]] = {}
+    noncombat_rows = 0
+    best_sell = 0
+    orig_sell = 0
+    non_sell = 0
+    induced = 0
+    for i in indices:
+        o = int(orig_at[i])
+        b = int(best_at[i])
+        phase = str(phases[i])
+        cat = str(categories[i])
+        orig_counts[o] = orig_counts.get(o, 0) + 1
+        best_counts[b] = best_counts.get(b, 0) + 1
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        key = f"{o}->{b}"
+        trans_counts[key] = trans_counts.get(key, 0) + 1
+        if phase in NON_COMBAT_PHASES:
+            noncombat_rows += 1
+            if b == POINTER_SELL_JOKER:
+                best_sell += 1
+            if o == POINTER_SELL_JOKER:
+                orig_sell += 1
+            else:
+                non_sell += 1
+                if b == POINTER_SELL_JOKER:
+                    induced += 1
+            ps = phase_counts.setdefault(
+                phase,
+                {
+                    "count": 0,
+                    "best_sell_joker": 0,
+                    "orig_sell_joker": 0,
+                    "orig_non_sell_to_best_sell": 0,
+                },
+            )
+            ps["count"] += 1
+            if b == POINTER_SELL_JOKER:
+                ps["best_sell_joker"] += 1
+            if o == POINTER_SELL_JOKER:
+                ps["orig_sell_joker"] += 1
+            elif b == POINTER_SELL_JOKER:
+                ps["orig_non_sell_to_best_sell"] += 1
+    top_best = (
+        max(best_counts, key=lambda k: (best_counts[k], k)) if best_counts else None
+    )
+    top_trans = (
+        max(trans_counts, key=lambda k: (trans_counts[k], k)) if trans_counts else None
+    )
+    sell_share = float(best_sell) / float(noncombat_rows) if noncombat_rows else 0.0
+    induced_share = float(induced) / float(non_sell) if non_sell else 0.0
+    return {
+        "n_rows": int(n),
+        "category_counts": dict(sorted(cat_counts.items())),
+        "orig_action_bits": round(_entropy_bits(orig_counts), 6),
+        "best_action_bits": round(_entropy_bits(best_counts), 6),
+        "top_best_action": int(top_best) if top_best is not None else None,
+        "top_best_action_name": _action_name(int(top_best)) if top_best is not None else None,
+        "top_best_action_share": (
+            round(float(best_counts[top_best]) / float(n), 6)
+            if top_best is not None and n
+            else 0.0
+        ),
+        "top_transition": top_trans,
+        "top_transition_share": (
+            round(float(trans_counts[top_trans]) / float(n), 6)
+            if top_trans is not None and n
+            else 0.0
+        ),
+        "top_best_action_counts": {str(k): v for k, v in sorted(best_counts.items())},
+        "noncombat_sell_joker": {
+            "noncombat_rows": int(noncombat_rows),
+            "best_sell_joker_count": int(best_sell),
+            "orig_sell_joker_count": int(orig_sell),
+            "orig_non_sell_rows": int(non_sell),
+            "orig_non_sell_to_best_sell": int(induced),
+            "best_sell_joker_share": round(sell_share, 6),
+            "orig_non_sell_to_best_sell_share": round(induced_share, 6),
+            "by_phase": {k: phase_counts[k] for k in sorted(phase_counts)},
+        },
+    }
+
+
+def _load_report_guard_overrides(report_path: Path | None) -> dict[str, Any]:
+    if report_path is None:
+        return {"available": False, "source": None, "value": None}
+    if not report_path.exists():
+        return {
+            "available": False,
+            "source": _display_path(report_path),
+            "value": None,
+            "reason": "report_missing",
+        }
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # pragma: no cover - malformed file is reported
+        return {
+            "available": False,
+            "source": _display_path(report_path),
+            "value": None,
+            "reason": f"invalid_report:{type(exc).__name__}",
+        }
+    if not isinstance(report, dict):
+        return {
+            "available": False,
+            "source": _display_path(report_path),
+            "value": None,
+            "reason": "report_not_object",
+        }
+
+    def _finite_int(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return int(value)
+        return None
+
+    for container_name in ("pool_metrics", "metrics"):
+        container = report.get(container_name)
+        if isinstance(container, dict):
+            for key in ("pool_guard_overrides", "guard_overrides"):
+                if key in container:
+                    value = _finite_int(container.get(key))
+                    if value is not None:
+                        return {
+                            "available": True,
+                            "source": f"{_display_path(report_path)}:{container_name}.{key}",
+                            "value": int(value),
+                        }
+    for key in ("pool_guard_overrides", "guard_overrides"):
+        if key in report:
+            value = _finite_int(report.get(key))
+            if value is not None:
+                return {
+                    "available": True,
+                    "source": f"{_display_path(report_path)}:{key}",
+                    "value": int(value),
+                }
+    found: list[tuple[str, int]] = []
+
+    def _walk(obj: Any, prefix: str = "") -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                p = f"{prefix}.{k}" if prefix else str(k)
+                if "guard_overrides" in str(k).lower():
+                    iv = _finite_int(v)
+                    if iv is not None:
+                        found.append((p, int(iv)))
+                if isinstance(v, (dict, list)):
+                    _walk(v, p)
+        elif isinstance(obj, list):
+            for i, v in enumerate(obj):
+                if isinstance(v, (dict, list)):
+                    _walk(v, f"{prefix}[{i}]")
+
+    _walk(report)
+    if found:
+        return {
+            "available": True,
+            "source": f"{_display_path(report_path)}:{found[0][0]}",
+            "value": int(found[0][1]),
+        }
+    return {
+        "available": False,
+        "source": _display_path(report_path),
+        "value": None,
+        "reason": "guard_overrides_not_in_report",
+    }
+
+
+def _extract_npz_guard_overrides(arrays: Mapping[str, Any]) -> dict[str, Any]:
+    for key in ("pool_guard_overrides", "guard_overrides"):
+        if key in arrays:
+            arr = arrays[key]
+            if getattr(arr, "size", 0) and getattr(arr.dtype, "kind", "") in "fiu":
+                value = int(np.nansum(arr).item())
+                return {"available": True, "source": f"npz:{key}", "value": value}
+    return {"available": False, "source": None, "value": None}
+
+
+def _load_npz_arrays(npz_path: Path) -> dict[str, Any]:
+    if np is None:
+        raise RuntimeError("numpy is required for audit_exit_dataset")
+    with np.load(npz_path, allow_pickle=False) as payload:
+        return {key: payload[key] for key in payload.files}
+
+
+def _load_jsonl_rows(jsonl_path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if isinstance(row, dict):
+                rows.append(row)
+    return rows
+
+
+def _entropy_bits(counts: Mapping[int, int]) -> float:
+    total = sum(int(v) for v in counts.values())
+    if total <= 0:
+        return 0.0
+    out = 0.0
+    for v in counts.values():
+        if v <= 0:
+            continue
+        p = float(v) / float(total)
+        out -= p * math.log2(p)
+    return float(out)
+
+
+def _float_summary(values: Any) -> dict[str, Any]:
+    arr = np.asarray(values, dtype=np.float64).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return {"count": 0, "mean": None, "p50": None, "p90": None, "p95": None, "max": None}
+    return {
+        "count": int(arr.size),
+        "mean": round(float(np.mean(arr)), 6),
+        "p50": round(float(np.median(arr)), 6),
+        "p90": round(float(np.percentile(arr, 90)), 6),
+        "p95": round(float(np.percentile(arr, 95)), 6),
+        "p99": round(float(np.percentile(arr, 99)), 6),
+        "max": round(float(np.max(arr)), 6),
+        "zero_frac": round(float(np.mean(arr == 0.0)), 6),
+    }
+
+
+def _issue(code: str, message: str, details: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"code": code, "message": message}
+    if details:
+        out["details"] = dict(details)
+    return out
+
+
+def _scan_nonfinite(
+    arrays: Mapping[str, Any],
+    *,
+    candidate_count: Any | None,
+    candidate_valid: Any | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Scan core arrays and active candidate slots for NaN/Inf."""
+    nonfinite_by_array: dict[str, int] = {}
+    active_nan_inf: dict[str, int] = {}
+    candidate_slot_arrays = {
+        key
+        for key in arrays
+        if key.startswith("candidate_") and key not in ("candidate_count",)
+    }
+    cc = None
+    if candidate_count is not None:
+        cc = np.asarray(candidate_count).reshape(-1)
+    for key, arr in arrays.items():
+        a = np.asarray(arr)
+        if a.dtype.kind != "f" or a.size == 0:
+            continue
+        if key in candidate_slot_arrays and a.ndim == 2:
+            if cc is not None and cc.size == a.shape[0]:
+                mask = np.arange(a.shape[1])[None, :] < cc[:, None]
+            else:
+                mask = np.ones(a.shape, dtype=bool)
+            bad = ~np.isfinite(a) & mask
+            cnt = int(bad.sum())
+            if cnt:
+                active_nan_inf[key] = cnt
+                nonfinite_by_array[key] = cnt
+            continue
+        if key in ("candidate_count",):
+            continue
+        bad_core = ~np.isfinite(a)
+        cnt = int(bad_core.sum())
+        if cnt:
+            nonfinite_by_array[key] = cnt
+    # Scalar metadata arrays (e.g. schema are strings; floats checked above).
+    return (
+        {
+            "nonfinite_by_array": nonfinite_by_array,
+            "active_candidate_nonfinite_total": int(sum(active_nan_inf.values())),
+            "active_candidate_nonfinite_by_array": active_nan_inf,
+            "core_nonfinite_total": int(
+                sum(v for k, v in nonfinite_by_array.items() if k not in active_nan_inf)
+            ),
+        },
+        sorted(nonfinite_by_array),
+    )
+
+
+def _audit_rows_npz(
+    arrays: Mapping[str, Any],
+    thresholds: ExitDatasetAuditThresholds,
+    *,
+    review_report_path: Path | None,
+    exit_seed_max_index: int | None,
+) -> dict[str, Any]:
+    warnings: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    checks: dict[str, Any] = {}
+
+    n_records_arr = arrays.get("n_records")
+    if n_records_arr is None:
+        failures.append(_issue("missing_n_records", "NPZ is missing n_records"))
+        n = 0
+    else:
+        n = int(np.asarray(n_records_arr).reshape(-1)[0])
+    if n < int(thresholds.min_records):
+        failures.append(
+            _issue(
+                "insufficient_records",
+                f"dataset has {n} records (minimum {thresholds.min_records})",
+                {"n_records": n},
+            )
+        )
+    for key in ("schema",):
+        if key in arrays:
+            schema_val = str(np.asarray(arrays[key]).reshape(-1)[0])
+            checks["schema"] = schema_val
+            if schema_val not in KNOWN_DATASET_SCHEMAS:
+                failures.append(
+                    _issue(
+                        "unexpected_schema",
+                        f"unexpected dataset schema {schema_val!r}",
+                        {"expected": list(KNOWN_DATASET_SCHEMAS), "got": schema_val},
+                    )
+                )
+
+    required_rows = ("categories", "phases", "orig_action_type", "best_action_type")
+    missing = [k for k in required_rows if k not in arrays]
+    if missing:
+        failures.append(
+            _issue("missing_required_arrays", "NPZ missing required arrays", {"missing": missing})
+        )
+    def _col(name: str) -> Any:
+        return np.asarray(arrays[name]).reshape(-1)
+
+    if missing:
+        return {
+            "status": "FAIL",
+            "checks": checks,
+            "warnings": warnings,
+            "failures": failures,
+            "summary": {"n_records": n},
+        }
+
+    for name in required_rows + ("accepted", "is_accepted", "seed_ids", "stakes"):
+        if name in arrays:
+            arr = np.asarray(arrays[name])
+            row_count = int(arr.shape[0]) if arr.ndim >= 1 else 0
+            if arr.ndim >= 1 and row_count != n:
+                failures.append(
+                    _issue(
+                        "row_count_mismatch",
+                        f"array {name} has {row_count} rows, expected n_records={n}",
+                        {"array": name, "rows": row_count, "n_records": n},
+                    )
+                )
+
+    if n == 0:
+        return {
+            "status": "FAIL",
+            "checks": checks,
+            "warnings": warnings,
+            "failures": failures,
+            "summary": {"n_records": 0},
+        }
+
+    phases = _col("phases").astype(str)
+    categories = _col("categories").astype(str)
+    orig_at = _col("orig_action_type").astype(np.int64)
+    best_at = _col("best_action_type").astype(np.int64)
+    accepted_arr = None
+    if "is_accepted" in arrays and np.asarray(arrays["is_accepted"]).size:
+        accepted_arr = _col("is_accepted").astype(np.int64)
+    elif "accepted" in arrays and np.asarray(arrays["accepted"]).size:
+        accepted_arr = _col("accepted").astype(np.int64)
+    if accepted_arr is None:
+        failures.append(
+            _issue(
+                "missing_acceptance",
+                "NPZ has neither is_accepted nor accepted array",
+            )
+        )
+    elif accepted_arr.size != n:
+        failures.append(
+            _issue(
+                "acceptance_row_mismatch",
+                f"acceptance array has {accepted_arr.size} rows, expected {n}",
+            )
+        )
+    if "is_accepted" in arrays and "accepted" in arrays:
+        ia = _col("is_accepted").astype(np.int64)
+        ac = _col("accepted").astype(np.int64)
+        if ia.size == ac.size == n and not np.array_equal(ia, ac):
+            mism = int(np.sum(ia != ac))
+            warnings.append(
+                _issue(
+                    "acceptance_arrays_disagree",
+                    f"is_accepted and accepted disagree on {mism} rows",
+                    {"mismatch_rows": mism},
+                )
+            )
+
+    # --- NaN / Inf fail-fast ---
+    candidate_count = arrays.get("candidate_count")
+    candidate_valid = arrays.get("candidate_valid_mask")
+    nonfinite, _ = _scan_nonfinite(
+        arrays,
+        candidate_count=candidate_count,
+        candidate_valid=candidate_valid,
+    )
+    checks["nan_inf"] = nonfinite
+    if nonfinite["nonfinite_by_array"]:
+        failures.append(
+            _issue(
+                "nonfinite_values",
+                "NaN/Inf detected in active dataset arrays",
+                {
+                    "nonfinite_by_array": nonfinite["nonfinite_by_array"],
+                    "active_candidate_nonfinite_total": nonfinite[
+                        "active_candidate_nonfinite_total"
+                    ],
+                },
+            )
+        )
+
+    # --- Seed namespace isolation ---
+    seeds_summary: dict[str, Any] = {"available": False}
+    if "seed_ids" in arrays:
+        seeds = [str(x) for x in _col("seed_ids").tolist()]
+        bad_seeds: list[str] = []
+        for seed in seeds:
+            if any(marker in seed for marker in FORBIDDEN_SEED_MARKERS):
+                bad_seeds.append(seed)
+                continue
+            m = _EXIT_SEED_RE.match(seed)
+            if m is None:
+                bad_seeds.append(seed)
+                continue
+            if exit_seed_max_index is not None and int(m.group(1)) > int(exit_seed_max_index):
+                bad_seeds.append(seed)
+        seeds_summary = {
+            "available": True,
+            "unique": len(set(seeds)),
+            "n_rows": len(seeds),
+            "bad_count": len(bad_seeds),
+            "bad_examples": bad_seeds[:5],
+        }
+        if bad_seeds:
+            failures.append(
+                _issue(
+                    "seed_namespace_violation",
+                    f"{len(bad_seeds)} seed id(s) violate EXIT_TRAIN isolation",
+                    {"bad_examples": bad_seeds[:5]},
+                )
+            )
+    checks["seeds"] = seeds_summary
+
+    # --- Category counts & acceptance ---
+    category_summary: dict[str, Any] = {}
+    for cat in sorted(set(categories.tolist())):
+        m = categories == cat
+        cnt = int(m.sum())
+        acc_cnt = (
+            int(accepted_arr[m].sum())
+            if accepted_arr is not None and accepted_arr.size == n
+            else None
+        )
+        cat_trans: dict[str, int] = {}
+        for o, b in zip(orig_at[m].tolist(), best_at[m].tolist(), strict=True):
+            key = f"{int(o)}->{int(b)}"
+            cat_trans[key] = cat_trans.get(key, 0) + 1
+        top_key = max(cat_trans, key=lambda k: (cat_trans[k], k)) if cat_trans else None
+        top_best_counts: dict[str, int] = {}
+        for b in best_at[m].tolist():
+            key = str(int(b))
+            top_best_counts[key] = top_best_counts.get(key, 0) + 1
+        top_best = (
+            max(top_best_counts, key=lambda k: (top_best_counts[k], k))
+            if top_best_counts
+            else None
+        )
+        category_summary[cat] = {
+            "count": cnt,
+            "accepted": acc_cnt,
+            "acceptance_rate": (
+                round(float(acc_cnt) / float(cnt), 6)
+                if acc_cnt is not None and cnt > 0
+                else None
+            ),
+            "top_transition": top_key,
+            "top_transition_share": (
+                round(float(cat_trans[top_key]) / float(cnt), 6) if top_key and cnt else None
+            ),
+            "top_best_action": int(top_best) if top_best is not None else None,
+            "top_best_action_name": _action_name(int(top_best)) if top_best is not None else None,
+            "top_best_action_share": (
+                round(float(top_best_counts[top_best]) / float(cnt), 6)
+                if top_best is not None and cnt
+                else None
+            ),
+        }
+    checks["categories"] = category_summary
+    acceptance_summary: dict[str, Any] = {"available": accepted_arr is not None}
+    if accepted_arr is not None:
+        accepted_bool = accepted_arr != 0
+        acc_total = int(accepted_bool.sum())
+        acceptance_summary.update(
+            {
+                "accepted": acc_total,
+                "total": int(n),
+                "rate": round(float(acc_total) / float(n), 6),
+            }
+        )
+    checks["acceptance"] = acceptance_summary
+
+    # --- Entropy summaries ---
+    orig_counts: dict[int, int] = {}
+    best_counts: dict[int, int] = {}
+    for a in orig_at.tolist():
+        orig_counts[int(a)] = orig_counts.get(int(a), 0) + 1
+    for a in best_at.tolist():
+        best_counts[int(a)] = best_counts.get(int(a), 0) + 1
+    accepted_mask = (
+        accepted_arr != 0
+        if accepted_arr is not None and accepted_arr.size == n
+        else None
+    )
+    best_accept_counts: dict[int, int] = {}
+    if accepted_mask is not None:
+        for a in best_at[accepted_mask].tolist():
+            best_accept_counts[int(a)] = best_accept_counts.get(int(a), 0) + 1
+    prior_entropy_mean = None
+    prior_entropy_rows = 0
+    prior_entropy_dist: dict[str, Any] = {"count": 0, "mean": None, "p50": None,
+                                          "p90": None, "p95": None, "p99": None}
+    if "candidate_prior_logp" in arrays and "candidate_count" in arrays:
+        cp = np.asarray(arrays["candidate_prior_logp"], dtype=np.float64)
+        cc = np.asarray(arrays["candidate_count"], dtype=np.int64).reshape(-1)
+        if cp.ndim == 2 and cc.size == n:
+            m_slots = min(cp.shape[1], int(cc.max()) if cc.size else 0)
+            if m_slots > 0:
+                active = np.arange(m_slots)[None, :] < cc[:, None]
+                valid_prior = active & np.isfinite(cp[:, :m_slots])
+                if candidate_valid is not None:
+                    vm = np.asarray(candidate_valid)[:, :m_slots]
+                    valid_prior &= vm > 0
+                row_has = valid_prior.any(axis=1)
+                shifted = np.where(valid_prior, cp[:, :m_slots], -np.inf)
+                row_max = np.max(shifted, axis=1, keepdims=True)
+                row_max = np.where(np.isfinite(row_max), row_max, 0.0)
+                weights = np.where(valid_prior, np.exp(cp[:, :m_slots] - row_max), 0.0)
+                wsum = weights.sum(axis=1, keepdims=True)
+                probs = np.divide(
+                    weights,
+                    wsum,
+                    out=np.zeros_like(weights),
+                    where=wsum > 0,
+                )
+                terms = np.where(probs > 0, probs * np.log(np.clip(probs, 1e-300, 1.0)), 0.0)
+                ent = -terms.sum(axis=1)
+                prior_entropy_rows = int(row_has.sum())
+                prior_entropy_mean = (
+                    round(float(ent[row_has].mean()), 6) if prior_entropy_rows else 0.0
+                )
+                if prior_entropy_rows:
+                    row_ent = ent[row_has]
+                    prior_entropy_dist = {
+                        "count": int(row_ent.size),
+                        "mean": prior_entropy_mean,
+                        "p50": round(float(np.median(row_ent)), 6),
+                        "p90": round(float(np.percentile(row_ent, 90)), 6),
+                        "p95": round(float(np.percentile(row_ent, 95)), 6),
+                        "p99": round(float(np.percentile(row_ent, 99)), 6),
+                        "max": round(float(np.max(row_ent)), 6),
+                    }
+    checks["entropy"] = {
+        "best_action_bits": round(_entropy_bits(best_counts), 6),
+        "orig_action_bits": round(_entropy_bits(orig_counts), 6),
+        "accepted_best_action_bits": round(_entropy_bits(best_accept_counts), 6),
+        "candidate_prior_nats_mean": prior_entropy_mean,
+        "candidate_prior_nats": prior_entropy_dist,
+        "candidate_prior_rows": prior_entropy_rows,
+        "best_action_counts": {str(k): v for k, v in sorted(best_counts.items())},
+        "orig_action_counts": {str(k): v for k, v in sorted(orig_counts.items())},
+    }
+
+    # --- SE distribution ---
+    se_summary: dict[str, Any] = {}
+    if "candidate_se_pwin" in arrays and candidate_count is not None:
+        se = np.asarray(arrays["candidate_se_pwin"], dtype=np.float64)
+        cc = np.asarray(candidate_count, dtype=np.int64).reshape(-1)
+        if se.ndim == 2 and cc.size == n:
+            m_slots = min(se.shape[1], int(cc.max()) if cc.size else 0)
+            active = np.arange(m_slots)[None, :] < cc[:, None]
+            se_summary["candidate_se_pwin"] = _float_summary(se[:, :m_slots][active])
+    for key in ("orig_se_pwin", "best_se_pwin"):
+        if key in arrays:
+            se_summary[key] = _float_summary(arrays[key])
+    checks["se"] = se_summary
+
+    # --- Transition matrix ---
+    matrix = [[0 for _ in range(17)] for _ in range(17)]
+    trans_counts: dict[str, int] = {}
+    for o, b in zip(orig_at.tolist(), best_at.tolist(), strict=True):
+        oi, bi = int(o), int(b)
+        key = f"{oi}->{bi}"
+        trans_counts[key] = trans_counts.get(key, 0) + 1
+        if 0 <= oi < 17 and 0 <= bi < 17:
+            matrix[oi][bi] += 1
+    sorted_trans = sorted(
+        trans_counts.items(), key=lambda kv: (-kv[1], kv[0])
+    )
+    top_transitions = []
+    for key, count in sorted_trans[:20]:
+        o_s, b_s = key.split("->")
+        oi, bi = int(o_s), int(b_s)
+        top_transitions.append(
+            {
+                "orig_action": oi,
+                "orig_name": _action_name(oi),
+                "best_action": bi,
+                "best_name": _action_name(bi),
+                "count": int(count),
+                "share": round(float(count) / float(n), 6),
+            }
+        )
+    top_best_action = max(best_counts, key=lambda k: (best_counts[k], k)) if best_counts else None
+    top_best_share = (
+        round(float(best_counts[top_best_action]) / float(n), 6)
+        if top_best_action is not None and n
+        else 0.0
+    )
+    top_transition_share = (
+        round(float(sorted_trans[0][1]) / float(n), 6) if sorted_trans and n else 0.0
+    )
+    checks["transitions"] = {
+        "orig_action_names": {str(k): v for k, v in POINTER_ACTION_NAMES.items()},
+        "matrix_counts": matrix,
+        "top_transitions": top_transitions,
+        "top_best_action": int(top_best_action) if top_best_action is not None else None,
+        "top_best_action_name": (
+            _action_name(int(top_best_action)) if top_best_action is not None else None
+        ),
+        "top_best_action_share": top_best_share,
+        "top_transition_share": top_transition_share,
+    }
+    if top_best_share >= float(thresholds.max_best_action_share_warn):
+        warnings.append(
+            _issue(
+                "action_collapse_warning",
+                f"top best_action share {top_best_share:.3f} >= "
+                f"{thresholds.max_best_action_share_warn:.3f}",
+                {
+                    "best_action": int(top_best_action),
+                    "best_action_name": _action_name(int(top_best_action)),
+                    "share": top_best_share,
+                },
+            )
+        )
+    if top_transition_share >= float(thresholds.max_top_transition_share_warn):
+        warnings.append(
+            _issue(
+                "transition_collapse_warning",
+                f"top orig->best transition share {top_transition_share:.3f} >= "
+                f"{thresholds.max_top_transition_share_warn:.3f}",
+                {"top_transitions": top_transitions[:1]},
+            )
+        )
+    for cat, stats in category_summary.items():
+        if (
+            int(stats["count"]) >= int(thresholds.min_category_transition_samples)
+            and stats["top_transition_share"] is not None
+            and float(stats["top_transition_share"])
+            >= float(thresholds.max_category_transition_share_warn)
+        ):
+            warnings.append(
+                _issue(
+                    "category_transition_collapse_warning",
+                    f"category {cat} top transition share "
+                    f"{stats['top_transition_share']:.3f} >= "
+                    f"{thresholds.max_category_transition_share_warn:.3f}",
+                    {"category": cat, "top_transition": stats["top_transition"]},
+                )
+            )
+
+    # --- Non-combat SellJoker surge (all rows vs is_accepted rows) ---
+    phases_list = [str(x) for x in phases.tolist()]
+    categories_list = [str(x) for x in categories.tolist()]
+    orig_list = [int(x) for x in orig_at.tolist()]
+    best_list = [int(x) for x in best_at.tolist()]
+    all_indices = list(range(n))
+    accepted_indices = (
+        [int(i) for i in np.flatnonzero(accepted_mask).tolist()]
+        if accepted_mask is not None
+        else None
+    )
+    all_scope = _row_scope_metrics(
+        phases=phases_list,
+        categories=categories_list,
+        orig_at=orig_list,
+        best_at=best_list,
+        indices=all_indices,
+    )
+    accepted_scope = (
+        _row_scope_metrics(
+            phases=phases_list,
+            categories=categories_list,
+            orig_at=orig_list,
+            best_at=best_list,
+            indices=accepted_indices,
+        )
+        if accepted_indices is not None
+        else None
+    )
+    checks["row_scopes"] = {
+        "all_rows": all_scope,
+        "accepted_rows": accepted_scope,
+        "scope_note": (
+            "noncombat_sell_joker legacy keys report all_rows; accepted_rows "
+            "reports the is_accepted subset separately"
+        ),
+    }
+    all_nc = all_scope["noncombat_sell_joker"]
+    checks["noncombat_sell_joker"] = {
+        "scope_default": "all_rows",
+        **all_nc,
+        "all_rows": all_nc,
+        "accepted_rows": (
+            accepted_scope["noncombat_sell_joker"] if accepted_scope is not None else None
+        ),
+    }
+    for scope_name, scope_data in (
+        ("all_rows", all_nc),
+        (
+            "accepted_rows",
+            accepted_scope["noncombat_sell_joker"] if accepted_scope is not None else None,
+        ),
+    ):
+        if scope_data is None:
+            continue
+        nc_rows = int(scope_data["noncombat_rows"])
+        nc_non_sell = int(scope_data["orig_non_sell_rows"])
+        nc_induced = int(scope_data["orig_non_sell_to_best_sell"])
+        nc_share = float(scope_data["orig_non_sell_to_best_sell_share"])
+        if nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_fail_count)
+            or nc_share >= float(thresholds.noncombat_sell_fail_share)
+        ):
+            failures.append(
+                _issue(
+                    "noncombat_sell_joker_surge",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
+            )
+        elif nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_warn_count)
+            or nc_share >= float(thresholds.noncombat_sell_warn_share)
+        ):
+            warnings.append(
+                _issue(
+                    "noncombat_sell_joker_warning",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
+            )
+
+    # --- valid_mask invalid rate ---
+    valid_summary: dict[str, Any] = {"available": False}
+    has_valid = "candidate_valid_mask" in arrays and candidate_count is not None
+    if has_valid:
+        vm = np.asarray(arrays["candidate_valid_mask"], dtype=np.uint8)
+        cc = np.asarray(arrays["candidate_count"], dtype=np.int64).reshape(-1)
+        at_c = np.asarray(arrays.get("candidate_action_types", np.zeros_like(vm)), dtype=np.int64)
+        if vm.ndim == 2 and cc.size == n:
+            m_slots = vm.shape[1]
+            active = np.arange(m_slots)[None, :] < cc[:, None]
+            active_total = int(active.sum())
+            invalid_active = active & (vm == 0)
+            invalid_total = int(invalid_active.sum())
+            overall_rate = invalid_total / float(active_total) if active_total else 0.0
+            per_action: dict[str, Any] = {}
+            for action in np.unique(at_c[active]).tolist():
+                am = active & (at_c == int(action))
+                n_act = int(am.sum())
+                inv = int((am & (vm == 0)).sum())
+                rate = inv / float(n_act) if n_act else 0.0
+                per_action[str(int(action))] = {
+                    "name": _action_name(int(action)),
+                    "count": n_act,
+                    "invalid": inv,
+                    "invalid_rate": round(rate, 6),
+                }
+                if (
+                    n_act >= int(thresholds.min_action_invalid_samples)
+                    and rate > float(thresholds.max_invalid_rate_per_action)
+                ):
+                    failures.append(
+                        _issue(
+                            "valid_mask_invalid_rate_action",
+                            f"action {int(action)} ({_action_name(int(action))}) "
+                            f"invalid candidate rate {rate:.1%} ({inv}/{n_act}) > "
+                            f"{thresholds.max_invalid_rate_per_action:.1%}",
+                            {
+                                "action": int(action),
+                                "action_name": _action_name(int(action)),
+                                "invalid": inv,
+                                "count": n_act,
+                                "invalid_rate": round(rate, 6),
+                            },
+                        )
+                    )
+            valid_summary = {
+                "available": True,
+                "active_slots": active_total,
+                "invalid_active_slots": invalid_total,
+                "overall_invalid_rate": round(overall_rate, 6),
+                "per_action": per_action,
+            }
+            if overall_rate > float(thresholds.max_invalid_rate_overall):
+                failures.append(
+                    _issue(
+                        "valid_mask_invalid_rate_overall",
+                        f"active candidate invalid rate {overall_rate:.1%} > "
+                        f"{thresholds.max_invalid_rate_overall:.1%}",
+                        {
+                            "invalid": invalid_total,
+                            "active_slots": active_total,
+                            "invalid_rate": round(overall_rate, 6),
+                        },
+                    )
+                )
+    else:
+        warnings.append(
+            _issue(
+                "valid_mask_unavailable",
+                "candidate_valid_mask/candidate_count not present in dataset",
+            )
+        )
+    checks["valid_mask"] = valid_summary
+
+    # --- aborted_frac ---
+    aborted_summary: dict[str, Any] = {"available": False}
+    if "candidate_aborted_frac" in arrays and candidate_count is not None:
+        ab = np.asarray(arrays["candidate_aborted_frac"], dtype=np.float64)
+        cc = np.asarray(arrays["candidate_count"], dtype=np.int64).reshape(-1)
+        if ab.ndim == 2 and cc.size == n:
+            m_slots = min(ab.shape[1], int(cc.max()) if cc.size else 0)
+            active = np.arange(m_slots)[None, :] < cc[:, None]
+            vals = ab[:, :m_slots][active]
+            finite_vals = vals[np.isfinite(vals)]
+            mean_v = float(np.mean(finite_vals)) if finite_vals.size else 0.0
+            max_v = float(np.max(finite_vals)) if finite_vals.size else 0.0
+            p95_v = float(np.percentile(finite_vals, 95)) if finite_vals.size else 0.0
+            nonzero = int(np.sum(finite_vals > 0.0))
+            aborted_summary = {
+                "available": True,
+                "count": int(finite_vals.size),
+                "mean": round(mean_v, 6),
+                "p95": round(p95_v, 6),
+                "max": round(max_v, 6),
+                "nonzero": nonzero,
+                "gt_0_5": int(np.sum(finite_vals > 0.5)),
+            }
+            if mean_v > float(thresholds.max_aborted_frac_mean) or max_v > float(
+                thresholds.max_aborted_frac_max
+            ):
+                failures.append(
+                    _issue(
+                        "aborted_frac_exceeded",
+                        f"candidate aborted_frac mean={mean_v:.3f}, max={max_v:.3f}",
+                        {
+                            "mean": round(mean_v, 6),
+                            "max": round(max_v, 6),
+                            "limits": {
+                                "mean": thresholds.max_aborted_frac_mean,
+                                "max": thresholds.max_aborted_frac_max,
+                            },
+                        },
+                    )
+                )
+    else:
+        warnings.append(
+            _issue(
+                "aborted_frac_unavailable",
+                "candidate_aborted_frac not present in dataset (legacy schema?)",
+            )
+        )
+    checks["aborted_frac"] = aborted_summary
+
+    # --- guard_overrides ---
+    guard = _extract_npz_guard_overrides(arrays)
+    if not guard.get("available"):
+        report_guard = _load_report_guard_overrides(review_report_path)
+        if (
+            report_guard.get("available")
+            or review_report_path is not None
+            or report_guard.get("reason") != "report_missing"
+        ):
+            guard = report_guard
+    guard_summary = dict(guard)
+    if guard.get("available"):
+        value = int(guard["value"])
+        guard_summary["rate_per_record"] = (
+            round(float(value) / float(n), 6) if n > 0 else 0.0
+        )
+        max_allowed = int(thresholds.max_guard_overrides)
+        if value > max_allowed:
+            failures.append(
+                _issue(
+                    "guard_overrides_exceeded",
+                    f"guard_overrides={value} > allowed {max_allowed}",
+                    {
+                        "guard_overrides": value,
+                        "max_allowed": max_allowed,
+                        "source": guard.get("source"),
+                    },
+                )
+            )
+    else:
+        warnings.append(
+            _issue(
+                "guard_overrides_unavailable",
+                "guard_overrides metric not found in NPZ or review report",
+                {"source": guard.get("source")},
+            )
+        )
+    checks["guard_overrides"] = guard_summary
+
+    # --- delta_pwin sanity ---
+    if "delta_pwin" in arrays:
+        dp = np.asarray(arrays["delta_pwin"], dtype=np.float64).reshape(-1)
+        finite = dp[np.isfinite(dp)]
+        checks["delta_pwin"] = {
+            "count": int(finite.size),
+            "mean": round(float(np.mean(finite)), 6) if finite.size else None,
+            "p50": round(float(np.median(finite)), 6) if finite.size else None,
+            "p95": round(float(np.percentile(finite, 95)), 6) if finite.size else None,
+            "negative": int(np.sum(finite < 0.0)),
+            "zero": int(np.sum(finite == 0.0)),
+        }
+    # --- summary / status ---
+    status = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    return {
+        "status": status,
+        "checks": checks,
+        "warnings": warnings,
+        "failures": failures,
+        "summary": {
+            "n_records": int(n),
+            "schema": checks.get("schema"),
+            "accepted": acceptance_summary.get("accepted"),
+            "acceptance_rate": acceptance_summary.get("rate"),
+            "category_counts": {
+                cat: stats["count"] for cat, stats in category_summary.items()
+            },
+            "nonfinite_active": nonfinite["active_candidate_nonfinite_total"],
+            "nonfinite_core": nonfinite["core_nonfinite_total"],
+            "row_scopes": {
+                "all_rows": {
+                    "n_rows": all_scope["n_rows"],
+                    "noncombat_sell_joker_count": all_nc["orig_non_sell_to_best_sell"],
+                    "noncombat_sell_joker_share": all_nc[
+                        "orig_non_sell_to_best_sell_share"
+                    ],
+                },
+                "accepted_rows": (
+                    {
+                        "n_rows": accepted_scope["n_rows"],
+                        "noncombat_sell_joker_count": accepted_scope[
+                            "noncombat_sell_joker"
+                        ]["orig_non_sell_to_best_sell"],
+                        "noncombat_sell_joker_share": accepted_scope[
+                            "noncombat_sell_joker"
+                        ]["orig_non_sell_to_best_sell_share"],
+                    }
+                    if accepted_scope is not None
+                    else None
+                ),
+            },
+        },
+    }
+
+
+def _audit_rows_jsonl(
+    rows: Sequence[Mapping[str, Any]],
+    thresholds: ExitDatasetAuditThresholds,
+    *,
+    exit_seed_max_index: int | None,
+) -> dict[str, Any]:
+    warnings: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    checks: dict[str, Any] = {}
+    n = len(rows)
+    if n < int(thresholds.min_records):
+        failures.append(
+            _issue(
+                "insufficient_records",
+                f"JSONL has {n} records (minimum {thresholds.min_records})",
+            )
+        )
+    phases: list[str] = []
+    categories: list[str] = []
+    orig_at: list[int] = []
+    best_at: list[int] = []
+    accepted: list[int] = []
+    seeds: list[str] = []
+    candidate_valid: list[list[int]] = []
+    candidate_prior: list[list[float]] = []
+    candidate_se: list[list[float]] = []
+    candidate_aborted: list[list[float]] = []
+    candidate_at: list[list[int]] = []
+    candidate_counts: list[int] = []
+    for i, row in enumerate(rows):
+        try:
+            phases.append(str(row.get("phase", "")))
+            categories.append(str(row.get("category", "")))
+            orig = row.get("orig_action") or {}
+            best = row.get("best_action") or {}
+            orig_at.append(int(orig.get("action_type", 0)))
+            best_at.append(int(best.get("action_type", 0)))
+            accepted.append(1 if bool(row.get("is_accepted", row.get("accepted", False))) else 0)
+            seeds.append(str(row.get("seed_id", "")))
+        except Exception as exc:
+            failures.append(
+                _issue(
+                    "malformed_record",
+                    f"record {i} malformed: {type(exc).__name__}",
+                    {"index": i},
+                )
+            )
+            continue
+        cands = row.get("candidates") or []
+        if isinstance(cands, list) and cands:
+            candidate_counts.append(len(cands))
+            row_valid, row_prior, row_se, row_ab, row_at = [], [], [], [], []
+            for c in cands:
+                if not isinstance(c, dict):
+                    continue
+                row_at.append(int((c.get("action") or {}).get("action_type", 0)))
+                row_valid.append(1 if bool(c.get("valid", False)) else 0)
+                lp = c.get("policy_logp")
+                row_prior.append(
+                    float(lp)
+                    if isinstance(lp, (int, float)) and math.isfinite(float(lp))
+                    else float("nan")
+                )
+                mean_se = c.get("se_pwin")
+                row_se.append(float(mean_se) if isinstance(mean_se, (int, float)) else 0.0)
+                ab = c.get("aborted_frac")
+                row_ab.append(float(ab) if isinstance(ab, (int, float)) else 0.0)
+            candidate_valid.append(row_valid)
+            candidate_prior.append(row_prior)
+            candidate_se.append(row_se)
+            candidate_aborted.append(row_ab)
+            candidate_at.append(row_at)
+    if n == 0:
+        return {
+            "status": "FAIL",
+            "checks": checks,
+            "warnings": warnings,
+            "failures": failures,
+            "summary": {"n_records": 0},
+        }
+    # Core scalar nonfinite scan for records (nested numbers).
+    bad_numeric = 0
+    def _scan_numbers(obj: Any) -> None:
+        nonlocal bad_numeric
+        if isinstance(obj, dict):
+            for v in obj.values():
+                _scan_numbers(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _scan_numbers(v)
+        elif isinstance(obj, bool):
+            return
+        elif isinstance(obj, (int, float)) and not math.isfinite(float(obj)):
+            bad_numeric += 1
+
+    for row in rows:
+        _scan_numbers(row)
+    active_nonfinite = int(
+        sum(
+            sum(1 for v in row if not math.isfinite(v))
+            for row in candidate_prior
+        )
+    )
+    checks["nan_inf"] = {
+        "nonfinite_values": bad_numeric,
+        "active_candidate_nonfinite_total": active_nonfinite,
+    }
+    if bad_numeric or active_nonfinite:
+        failures.append(
+            _issue(
+                "nonfinite_values",
+                f"{bad_numeric + active_nonfinite} non-finite numeric value(s) "
+                "in JSONL records",
+                {
+                    "nonfinite_values": bad_numeric,
+                    "active_candidate_nonfinite_total": active_nonfinite,
+                },
+            )
+        )
+    bad_seeds = []
+    for seed in seeds:
+        if any(marker in seed for marker in FORBIDDEN_SEED_MARKERS):
+            bad_seeds.append(seed)
+            continue
+        m = _EXIT_SEED_RE.match(seed)
+        if m is None or (
+            exit_seed_max_index is not None
+            and int(m.group(1)) > int(exit_seed_max_index)
+        ):
+            bad_seeds.append(seed)
+    checks["seeds"] = {
+        "available": True,
+        "unique": len(set(seeds)),
+        "n_rows": n,
+        "bad_count": len(bad_seeds),
+        "bad_examples": bad_seeds[:5],
+    }
+    if bad_seeds:
+        failures.append(
+            _issue(
+                "seed_namespace_violation",
+                f"{len(bad_seeds)} seed id(s) violate EXIT_TRAIN isolation",
+            )
+        )
+    acc_total = sum(accepted)
+    checks["acceptance"] = {
+        "available": True,
+        "accepted": int(acc_total),
+        "total": n,
+        "rate": round(float(acc_total) / float(n), 6),
+    }
+    cat_counts: dict[str, int] = {}
+    cat_trans: dict[str, dict[str, int]] = {}
+    for cat, o, b in zip(categories, orig_at, best_at, strict=True):
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        key = f"{o}->{b}"
+        cat_trans.setdefault(cat, {})[key] = cat_trans.setdefault(cat, {}).get(key, 0) + 1
+    per_category = {}
+    for cat, cnt in sorted(cat_counts.items()):
+        trans = cat_trans.get(cat, {})
+        top_key = max(trans, key=lambda k: (trans[k], k)) if trans else None
+        per_category[cat] = {
+            "count": cnt,
+            "top_transition": top_key,
+            "top_transition_share": (
+                round(float(trans[top_key]) / float(cnt), 6) if top_key and cnt else None
+            ),
+        }
+    checks["categories"] = per_category
+    orig_counts: dict[int, int] = {}
+    best_counts: dict[int, int] = {}
+    for a in orig_at:
+        orig_counts[a] = orig_counts.get(a, 0) + 1
+    for a in best_at:
+        best_counts[a] = best_counts.get(a, 0) + 1
+    prior_ent = []
+    for row in candidate_prior:
+        vals = [v for v in row if math.isfinite(v)]
+        if not vals:
+            prior_ent.append(0.0)
+            continue
+        mx = max(vals)
+        ws = [math.exp(v - mx) for v in vals]
+        s = sum(ws)
+        probs = [w / s for w in ws]
+        prior_ent.append(-sum(p * math.log(max(p, 1e-300)) for p in probs if p > 0))
+    checks["entropy"] = {
+        "best_action_bits": round(_entropy_bits(best_counts), 6),
+        "orig_action_bits": round(_entropy_bits(orig_counts), 6),
+        "candidate_prior_nats_mean": round(float(sum(prior_ent) / len(prior_ent)), 6)
+        if prior_ent
+        else None,
+    }
+    se_flat = [v for row in candidate_se for v in row if math.isfinite(v)]
+    checks["se"] = {
+        "candidate_se_pwin": (
+            {
+                "count": len(se_flat),
+                "mean": round(float(sum(se_flat) / len(se_flat)), 6),
+                "max": round(float(max(se_flat)), 6),
+            }
+            if se_flat
+            else {"count": 0}
+        )
+    }
+    checks["transitions"] = {
+        "top_transitions": [
+            {
+                "orig_action": o,
+                "best_action": b,
+                "count": cnt,
+            }
+            for (o, b), cnt in sorted(
+                (
+                    ((int(k.split("->")[0]), int(k.split("->")[1])), v)
+                    for cat in cat_trans.values()
+                    for k, v in cat.items()
+                ),
+                key=lambda kv: -kv[1],
+            )[:20]
+        ]
+    }
+    # Valid mask / aborted / noncombat sell from JSONL rows (all vs accepted)
+    all_indices = list(range(n))
+    accepted_indices = [i for i, acc in enumerate(accepted) if int(acc) != 0]
+    all_scope = _row_scope_metrics(
+        phases=phases,
+        categories=categories,
+        orig_at=orig_at,
+        best_at=best_at,
+        indices=all_indices,
+    )
+    accepted_scope = _row_scope_metrics(
+        phases=phases,
+        categories=categories,
+        orig_at=orig_at,
+        best_at=best_at,
+        indices=accepted_indices,
+    )
+    checks["row_scopes"] = {
+        "all_rows": all_scope,
+        "accepted_rows": accepted_scope,
+        "scope_note": (
+            "all row metrics include rejected reviews; accepted_rows restricts "
+            "to is_accepted (accepted) rows"
+        ),
+    }
+    all_nc = all_scope["noncombat_sell_joker"]
+    checks["noncombat_sell_joker"] = {
+        "scope_default": "all_rows",
+        **all_nc,
+        "all_rows": all_nc,
+        "accepted_rows": accepted_scope["noncombat_sell_joker"],
+    }
+    for scope_name, scope_data in (
+        ("all_rows", all_nc),
+        ("accepted_rows", accepted_scope["noncombat_sell_joker"]),
+    ):
+        nc_rows = int(scope_data["noncombat_rows"])
+        nc_non_sell = int(scope_data["orig_non_sell_rows"])
+        nc_induced = int(scope_data["orig_non_sell_to_best_sell"])
+        nc_share = float(scope_data["orig_non_sell_to_best_sell_share"])
+        if nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_fail_count)
+            or nc_share >= float(thresholds.noncombat_sell_fail_share)
+        ):
+            failures.append(
+                _issue(
+                    "noncombat_sell_joker_surge",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
+            )
+        elif nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_warn_count)
+            or nc_share >= float(thresholds.noncombat_sell_warn_share)
+        ):
+            warnings.append(
+                _issue(
+                    "noncombat_sell_joker_warning",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
+            )
+    if candidate_valid:
+        invalid = 0
+        total = 0
+        per_action_invalid: dict[str, list[int]] = {}
+        for valid_row, at_row in zip(candidate_valid, candidate_at, strict=True):
+            for v, at in zip(valid_row, at_row, strict=True):
+                total += 1
+                pair = per_action_invalid.setdefault(str(at), [0, 0])
+                pair[1] += 1
+                if v == 0:
+                    invalid += 1
+                    pair[0] += 1
+        checks["valid_mask"] = {
+            "available": True,
+            "active_slots": total,
+            "invalid_active_slots": invalid,
+            "overall_invalid_rate": round(invalid / total, 6) if total else 0.0,
+            "per_action": {
+                at: {
+                    "invalid": vals[0],
+                    "count": vals[1],
+                    "invalid_rate": round(vals[0] / vals[1], 6) if vals[1] else 0.0,
+                }
+                for at, vals in per_action_invalid.items()
+            },
+        }
+        if total and invalid / total > float(thresholds.max_invalid_rate_overall):
+            failures.append(
+                _issue(
+                    "valid_mask_invalid_rate_overall",
+                    f"active candidate invalid rate {invalid / total:.1%}",
+                )
+            )
+        for at, vals in per_action_invalid.items():
+            if (
+                vals[1] >= int(thresholds.min_action_invalid_samples)
+                and vals[1] > 0
+                and vals[0] / vals[1] > float(thresholds.max_invalid_rate_per_action)
+            ):
+                failures.append(
+                    _issue(
+                        "valid_mask_invalid_rate_action",
+                        f"action {at} invalid candidate rate {vals[0] / vals[1]:.1%}",
+                    )
+                )
+    else:
+        checks["valid_mask"] = {"available": False}
+    ab_flat = [v for row in candidate_aborted for v in row if math.isfinite(v)]
+    ab_mean = sum(ab_flat) / len(ab_flat) if ab_flat else 0.0
+    ab_max = max(ab_flat) if ab_flat else 0.0
+    checks["aborted_frac"] = {
+        "available": bool(candidate_aborted),
+        "mean": round(ab_mean, 6),
+        "max": round(ab_max, 6),
+    }
+    if candidate_aborted and (
+        ab_mean > float(thresholds.max_aborted_frac_mean)
+        or ab_max > float(thresholds.max_aborted_frac_max)
+    ):
+        failures.append(
+            _issue(
+                "aborted_frac_exceeded",
+                f"candidate aborted_frac mean={ab_mean:.3f}, max={ab_max:.3f}",
+            )
+        )
+    guard_value: int | None = None
+    for row in rows:
+        for key in ("pool_guard_overrides", "guard_overrides"):
+            raw = row.get(key)
+            if (
+                isinstance(raw, (int, float))
+                and not isinstance(raw, bool)
+                and math.isfinite(float(raw))
+            ):
+                guard_value = (guard_value or 0) + int(raw)
+    guard_rec = {
+        "available": guard_value is not None,
+        "source": "jsonl" if guard_value is not None else None,
+        "value": guard_value,
+    }
+    checks["guard_overrides"] = guard_rec
+    if guard_value is not None:
+        if guard_value > int(thresholds.max_guard_overrides):
+            failures.append(
+                _issue(
+                    "guard_overrides_exceeded",
+                    f"guard_overrides={guard_value} > allowed {thresholds.max_guard_overrides}",
+                )
+            )
+    else:
+        warnings.append(
+            _issue(
+                "guard_overrides_unavailable",
+                "guard_overrides metric not found in JSONL input",
+            )
+        )
+    status = "FAIL" if failures else ("WARN" if warnings else "PASS")
+    return {
+        "status": status,
+        "checks": checks,
+        "warnings": warnings,
+        "failures": failures,
+        "summary": {
+            "n_records": n,
+            "accepted": int(acc_total),
+            "acceptance_rate": round(float(acc_total) / float(n), 6),
+            "category_counts": cat_counts,
+            "row_scopes": {
+                "all_rows": {
+                    "n_rows": all_scope["n_rows"],
+                    "noncombat_sell_joker_count": all_nc["orig_non_sell_to_best_sell"],
+                    "noncombat_sell_joker_share": all_nc["orig_non_sell_to_best_sell_share"],
+                },
+                "accepted_rows": {
+                    "n_rows": accepted_scope["n_rows"],
+                    "noncombat_sell_joker_count": accepted_scope[
+                        "noncombat_sell_joker"
+                    ]["orig_non_sell_to_best_sell"],
+                    "noncombat_sell_joker_share": accepted_scope[
+                        "noncombat_sell_joker"
+                    ]["orig_non_sell_to_best_sell_share"],
+                },
+            },
+        },
+    }
+
+
+def audit_exit_dataset(
+    path: str | Path,
+    *,
+    review_report: str | Path | None = None,
+    thresholds: ExitDatasetAuditThresholds | None = None,
+    exit_seed_max_index: int | None = None,
+) -> dict[str, Any]:
+    """Run the pre-training ExIt dataset health gate and return a JSON-safe dict."""
+    if np is None:
+        raise RuntimeError("numpy is required for audit_exit_dataset")
+    t0 = time.perf_counter()
+    thr = thresholds or ExitDatasetAuditThresholds()
+    jsonl_path, npz_path = resolve_dataset_paths(path)
+    if not npz_path.exists() and not jsonl_path.exists():
+        raise FileNotFoundError(f"exit dataset not found: {_display_path(path)}")
+    input_kind = "npz"
+    if npz_path.exists():
+        arrays = _load_npz_arrays(npz_path)
+        resolved_report = _resolve_review_report(npz_path, review_report)
+        result = _audit_rows_npz(
+            arrays,
+            thr,
+            review_report_path=resolved_report,
+            exit_seed_max_index=exit_seed_max_index,
+        )
+        dataset_path = npz_path
+    else:
+        rows = _load_jsonl_rows(jsonl_path)
+        result = _audit_rows_jsonl(
+            rows,
+            thr,
+            exit_seed_max_index=exit_seed_max_index,
+        )
+        dataset_path = jsonl_path
+        input_kind = "jsonl"
+    elapsed = time.perf_counter() - t0
+    result["elapsed_s"] = round(float(elapsed), 6)
+    if thr.max_runtime_s > 0.0 and elapsed > float(thr.max_runtime_s):
+        result["warnings"].append(
+            _issue(
+                "runtime_budget_exceeded",
+                f"audit took {elapsed:.3f}s > {thr.max_runtime_s:.1f}s budget",
+                {"elapsed_s": round(float(elapsed), 6), "max_runtime_s": thr.max_runtime_s},
+            )
+        )
+        if result["status"] == "PASS":
+            result["status"] = "WARN"
+    report = {
+        "schema": SCHEMA_AUDIT,
+        "status": result["status"],
+        "input": {"kind": input_kind, "name": _display_path(dataset_path)},
+        "elapsed_s": result["elapsed_s"],
+        "summary": result.get("summary", {}),
+        "checks": result.get("checks", {}),
+        "warnings": result.get("warnings", []),
+        "failures": result.get("failures", []),
+    }
+    return report
+
+
+def audit_exit_datasets(
+    paths: Sequence[str | Path],
+    *,
+    review_report: str | Path | None = None,
+    thresholds: ExitDatasetAuditThresholds | None = None,
+    exit_seed_max_index: int | None = None,
+) -> dict[str, Any]:
+    """Audit one or more ExIt datasets; single input preserves the flat report schema."""
+    paths_list = [Path(p) for p in paths]
+    if not paths_list:
+        raise ValueError("at least one ExIt dataset path is required")
+    if len(paths_list) == 1:
+        return audit_exit_dataset(
+            paths_list[0],
+            review_report=review_report,
+            thresholds=thresholds,
+            exit_seed_max_index=exit_seed_max_index,
+        )
+    t0 = time.perf_counter()
+    reports = [
+        audit_exit_dataset(
+            path,
+            review_report=review_report,
+            thresholds=thresholds,
+            exit_seed_max_index=exit_seed_max_index,
+        )
+        for path in paths_list
+    ]
+    statuses = [str(r.get("status")) for r in reports]
+    status = "FAIL" if "FAIL" in statuses else ("WARN" if "WARN" in statuses else "PASS")
+    return {
+        "schema": "v38_exit_dataset_audit_batch_v1",
+        "status": status,
+        "n_datasets": len(reports),
+        "elapsed_s": round(float(time.perf_counter() - t0), 6),
+        "reports": reports,
+        "failures": [
+            {"dataset": r["input"]["name"], **failure}
+            for r in reports
+            for failure in (r.get("failures", []) or [])
+        ],
+        "warnings": [
+            {"dataset": r["input"]["name"], **warning}
+            for r in reports
+            for warning in (r.get("warnings", []) or [])
+        ],
+    }
+
+
+def format_human_summary(report: Mapping[str, Any]) -> str:
+    summary = report.get("summary", {}) or {}
+    lines = [
+        f"[exit-audit] status={report.get('status')} records={summary.get('n_records')} "
+        f"accepted={summary.get('accepted')} rate={summary.get('acceptance_rate')} "
+        f"elapsed={report.get('elapsed_s')}s"
+    ]
+    checks = report.get("checks", {}) or {}
+    cats = checks.get("categories", {}) or {}
+    if cats:
+        lines.append(
+            "categories: "
+            + ", ".join(f"{k}={v.get('count')}" for k, v in sorted(cats.items()))
+        )
+    trans = checks.get("transitions", {}) or {}
+    if trans.get("top_best_action_name"):
+        lines.append(
+            f"top_best_action={trans.get('top_best_action_name')} "
+            f"share={trans.get('top_best_action_share')}"
+        )
+    noncombat = checks.get("noncombat_sell_joker", {}) or {}
+    if noncombat:
+        all_nc = noncombat.get("all_rows") or noncombat
+        acc_nc = noncombat.get("accepted_rows")
+        lines.append(
+            f"noncombat_sell_joker[all_rows]={all_nc.get('best_sell_joker_count')} "
+            f"induced={all_nc.get('orig_non_sell_to_best_sell')} "
+            f"share={all_nc.get('orig_non_sell_to_best_sell_share')} "
+            f"rows={all_nc.get('noncombat_rows')}"
+        )
+        if isinstance(acc_nc, Mapping):
+            lines.append(
+                f"noncombat_sell_joker[accepted_rows]={acc_nc.get('best_sell_joker_count')} "
+                f"induced={acc_nc.get('orig_non_sell_to_best_sell')} "
+                f"share={acc_nc.get('orig_non_sell_to_best_sell_share')} "
+                f"rows={acc_nc.get('noncombat_rows')}"
+            )
+    lines.extend(
+        f"FAIL {item.get('code')}: {item.get('message')}"
+        for item in (report.get("failures", []) or [])
+    )
+    lines.extend(
+        f"WARN {item.get('code')}: {item.get('message')}"
+        for item in (report.get("warnings", []) or [])
+    )
+    return "\n".join(lines)

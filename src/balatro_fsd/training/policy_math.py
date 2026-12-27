@@ -30,6 +30,7 @@ from balatro_fsd.training.token_encoder import (
     normalize_obs_version,
 )
 from balatro_fsd.training.token_model import (
+    POINTER_CARD_MAX_STEPS,
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
     POINTER_NUM_CARD_ENTITIES,
@@ -438,6 +439,7 @@ def sample_pointer_policy(
     card_gate_active = has_any_card_active
     card_active_idx_np: np.ndarray | None = None
     card_meta_np: tuple[np.ndarray, ...] | None = None
+    card_max_steps_hint: int | None = None
     if card_gate_active is not False and card_active is not None:
         if act_np_cached is None and device.type != "cpu" and isinstance(card_active, np.ndarray):
             actions_cpu_cached = action_types.detach().cpu()
@@ -505,6 +507,14 @@ def sample_pointer_policy(
                             atype_np,
                             slot_c_np,
                         )
+                        if max_k_np.size:
+                            card_max_steps_hint = max(
+                                1,
+                                min(
+                                    POINTER_CARD_MAX_STEPS,
+                                    int(max_k_np.max()),
+                                ),
+                            )
     if card_gate_active is False or card_active is None:
         card_targets = torch.zeros(bsz, dtype=torch.long, device=device)
         card_logp = torch.zeros(bsz, dtype=torch.float32, device=device)
@@ -605,6 +615,7 @@ def sample_pointer_policy(
             card_active_idx=active_idx_dev,
             need_entropy=need_entropy,
             precomputed_card_meta=precomputed_card_meta,
+            max_card_steps=card_max_steps_hint,
         )
     if card_timer_out is not None:
         if device.type == "mps":

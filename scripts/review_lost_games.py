@@ -94,6 +94,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--candidates-m", type=int, default=4)
     parser.add_argument("--rollouts-k", type=int, default=16)
+    parser.add_argument(
+        "--adaptive-rollout-z",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in 0-heuristic adaptive rollout early stop: z * combined_SE "
+            "dominance threshold (default None = OFF / legacy fixed K)."
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-min-rollouts",
+        type=int,
+        default=0,
+        help=(
+            "Minimum rollout count before adaptive early stop is allowed "
+            "(requires --adaptive-rollout-z; default 0 = OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--drop-unsolvable-exit-rows",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in ExIt-policy-only drop of unsolvable_blind combat rows "
+            "(default OFF; value/GRVC/PPO learning data untouched)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-floor-eps",
+        type=float,
+        default=0.05,
+        help=(
+            "Bounded-statistic p_win floor for adaptive all_hopeless / "
+            "unsolvable_blind Wilson upper bound tests (default 0.05)."
+        ),
+    )
     parser.add_argument("--min-delta-pwin", type=float, default=0.05)
     parser.add_argument(
         "--min-orig-pwin",
@@ -259,6 +295,12 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         save_all_candidates=bool(args.save_all_candidates),
         max_aborted_frac=getattr(args, "max_aborted_frac", None),
         exit_seed_max_index=exit_seed_max_index,
+        adaptive_rollout_z=getattr(args, "adaptive_rollout_z", None),
+        adaptive_min_rollouts=int(getattr(args, "adaptive_min_rollouts", 0) or 0),
+        drop_unsolvable_exit_rows=bool(
+            getattr(args, "drop_unsolvable_exit_rows", False)
+        ),
+        pwin_floor_eps=float(getattr(args, "pwin_floor_eps", 0.05)),
     )
 
 
@@ -324,6 +366,10 @@ def main(argv: list[str] | None = None) -> int:
         "max_aborted_frac": config.max_aborted_frac,
         "device": str(config.device).strip().lower(),
     }
+    if "adaptive_rollout" in report:
+        summary["adaptive_rollout"] = report["adaptive_rollout"]
+    if "unsolvable_exit_drop" in report:
+        summary["unsolvable_exit_drop"] = report["unsolvable_exit_drop"]
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 

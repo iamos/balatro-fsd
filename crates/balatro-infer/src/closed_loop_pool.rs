@@ -149,6 +149,7 @@ struct PoolSlot {
     max_play_actions: u32,
     max_steps: u32,
     deadline: Instant,
+    row_is_clean_free: bool,
 }
 
 impl PoolSlot {
@@ -166,6 +167,7 @@ impl PoolSlot {
             max_play_actions: 4,
             max_steps: 32,
             deadline: Instant::now(),
+            row_is_clean_free: false,
         }
     }
 }
@@ -312,6 +314,7 @@ impl ClosedLoopPool {
         for slot in &mut self.slots {
             slot.phase = SLOT_PHASE_FREE;
             slot.world = None;
+            slot.row_is_clean_free = false;
         }
         self.fill_free_slots(rows, report);
         report.active_slots = self.active_count();
@@ -414,10 +417,13 @@ impl ClosedLoopPool {
                 report.initialized += usize::from(outcome.active);
             }
         }
-        // All slots that remain FREE get a safe dummy row (dummy legal bit at action type 0).
-        for (slot, row) in self.slots.iter().zip(rows.iter_mut()) {
-            if slot.phase == SLOT_PHASE_FREE {
+        // All slots that remain FREE get a safe dummy row exactly once (dummy legal bit
+        // at action type 0). Consecutive steps that leave a slot FREE skip the full-row
+        // clear because its observation buffers are already clean.
+        for (slot, row) in self.slots.iter_mut().zip(rows.iter_mut()) {
+            if slot.phase == SLOT_PHASE_FREE && !slot.row_is_clean_free {
                 write_free_row(row, slot.generation);
+                slot.row_is_clean_free = true;
             }
         }
     }
@@ -575,6 +581,7 @@ fn init_slot_worker(
     slot.result_status = 0;
     slot.phase = SLOT_PHASE_FREE;
     slot.world = None;
+    slot.row_is_clean_free = false;
 
     let candidate_idx = usize::from(request.candidate_idx);
     if candidate_idx >= spec.max_candidates {
@@ -745,27 +752,42 @@ fn write_world_row(
     generation: u32,
     policy_active: bool,
 ) {
-    clear_row(row);
     row.slot_state[0] = state;
     row.slot_gen[0] = generation;
 
     let g_dim = version.global_dim();
     let grp_dim = version.group_flat_dim();
     let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+    // Token/physics buffers are fully overwritten below; only clear policy/subset fields
+    // that are conditionally populated or left unused for this slot state.
     row.global[..g_dim].copy_from_slice(&world.token.global[..g_dim]);
     row.group[..grp_dim].copy_from_slice(&world.token.group_feats[..grp_dim]);
     row.cat[..cat_stride].copy_from_slice(&world.token.cat_ids[..cat_stride]);
     row.pad[..TOKEN_SEQ_LEN].copy_from_slice(&world.token.pad_mask[..TOKEN_SEQ_LEN]);
     row.physics
         .copy_from_slice(world.physics_summary.as_slice());
+    row.at_mask.fill(0);
 
     if !policy_active {
         // AWAIT_PWIN rows only need calibrated p_win; policy/subset heads are ignored.
         if let Some(first) = row.at_mask.first_mut() {
             *first = 1;
         }
+        row.entity_mask.fill(0);
+        row.card_active.fill(0);
+        row.card_min.fill(0);
+        row.card_max.fill(0);
+        row.card_allowed.fill(0);
+        row.card_forced.fill(0);
+        row.play_masks.fill(0);
+        row.play_feats.fill(0.0);
+        row.play_counts.fill(0);
+        row.disc_masks.fill(0);
+        row.disc_feats.fill(0.0);
+        row.disc_counts.fill(0);
         return;
     }
+    row.entity_mask.fill(0);
 
     let empty_pm = balatro_core::pointer::PointerMask::default();
     let pm = world.pointer_mask.as_ref().unwrap_or(&empty_pm);
@@ -812,19 +834,40 @@ fn write_world_row(
         let play_items = &world.play_subsets.items;
         let disc_items = &world.disc_subsets;
         let pc = play_items.len().min(SUBSET_MAX);
+        if pc < row.play_masks.len() {
+            row.play_masks[pc..].fill(0);
+        }
+        if pc < SUBSET_MAX {
+            row.play_feats[pc * SUBSET_FEAT_DIM..].fill(0.0);
+        }
         for (k, item) in play_items.iter().take(pc).enumerate() {
             row.play_masks[k] = i64::from(item.mask);
             let dst = &mut row.play_feats[k * SUBSET_FEAT_DIM..(k + 1) * SUBSET_FEAT_DIM];
             dst.copy_from_slice(&item.feats);
         }
+        row.play_counts.fill(0);
         row.play_counts[0] = pc as i64;
         let dc = disc_items.len().min(SUBSET_MAX);
+        if dc < row.disc_masks.len() {
+            row.disc_masks[dc..].fill(0);
+        }
+        if dc < SUBSET_MAX {
+            row.disc_feats[dc * SUBSET_FEAT_DIM..].fill(0.0);
+        }
         for (k, item) in disc_items.iter().take(dc).enumerate() {
             row.disc_masks[k] = i64::from(item.mask);
             let dst = &mut row.disc_feats[k * SUBSET_FEAT_DIM..(k + 1) * SUBSET_FEAT_DIM];
             dst.copy_from_slice(&item.feats);
         }
+        row.disc_counts.fill(0);
         row.disc_counts[0] = dc as i64;
+    } else {
+        row.play_masks.fill(0);
+        row.play_feats.fill(0.0);
+        row.play_counts.fill(0);
+        row.disc_masks.fill(0);
+        row.disc_feats.fill(0.0);
+        row.disc_counts.fill(0);
     }
 }
 

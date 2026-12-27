@@ -1953,6 +1953,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         card_active_idx: torch.Tensor | None = None,
         need_entropy: bool = True,
         precomputed_card_meta: tuple[torch.Tensor, ...] | None = None,
+        max_card_steps: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Autoregressively select hand cards (or stop) for active card-target rows only.
 
@@ -2083,7 +2084,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             ).uniform_(1e-6, 1.0 - 1e-6, generator=device_generator)
             gumbel_all = -torch.log(-torch.log(u_all))
         need_probs = need_entropy or (device.type == "cpu" and action_mode != "argmax")
-        for t in range(POINTER_CARD_MAX_STEPS):
+        loop_steps = POINTER_CARD_MAX_STEPS
+        if max_card_steps is not None:
+            loop_steps = max(1, min(POINTER_CARD_MAX_STEPS, int(max_card_steps)))
+        for t in range(loop_steps):
             step_active = step_active_all & ~done
             choice_mask = self._pointer_card_choice_mask(
                 selected_bits,
@@ -2135,6 +2139,22 @@ class BalatroEntityTokenTransformer(nn.Module):
                 take_slot.unsqueeze(1), gathered.to(dtype=prev_sum.dtype), 0.0
             )
             done = done | (step_active & is_stop) | (chosen_count >= max_k_a)
+        if (
+            loop_steps < POINTER_CARD_MAX_STEPS
+            and device.type == "cpu"
+            and action_mode != "argmax"
+        ):
+            # CPU sampling consumes one multinomial draw per step even for rows
+            # already marked done. Fast-forward the generator with the exact
+            # stop-only one-hot distribution so RNG state matches the full loop.
+            stop_probs = torch.zeros(
+                (bucket, POINTER_CARD_STOP_INDEX + 1),
+                dtype=torch.float32,
+                device=device,
+            )
+            stop_probs[:, POINTER_CARD_STOP_INDEX] = 1.0
+            for _ in range(POINTER_CARD_MAX_STEPS - loop_steps):
+                torch.multinomial(stop_probs, num_samples=1, generator=generator)
         out_target_bits.index_copy_(0, active_idx, target_bits[:a_bsz])
         out_logp.index_copy_(0, active_idx, total_logp[:a_bsz])
         if need_entropy:

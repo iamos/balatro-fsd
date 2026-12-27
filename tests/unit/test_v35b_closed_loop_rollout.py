@@ -210,6 +210,103 @@ class TestV35BNativeRolloutAPI(unittest.TestCase):
             cands.append(cands[0])
         return cands
 
+    def test_fixed_stride_staged_rollout_prefix_matches_full_k(self) -> None:
+        import numpy as np
+
+        from balatro_fsd.training.token_model import (
+            POINTER_NUM_ACTION_TYPES,
+            POINTER_NUM_CARD_ENTITIES,
+            SUBSET_FEAT_DIM,
+            SUBSET_MAX,
+        )
+
+        arena = self._arena_at_selecting_hand()
+        cands = self._candidates(arena)[:2]
+        m = len(cands)
+        at_arr = np.asarray([c[0] for c in cands], dtype=np.uint8)
+        slot_arr = np.asarray([c[1] for c in cands], dtype=np.uint8)
+        cm_arr = np.asarray([c[2] for c in cands], dtype=np.uint32)
+        tm_arr = np.asarray([c[3] for c in cands], dtype=np.uint32)
+        counts = np.asarray([m], dtype=np.uint8)
+        full_k, n_min = 4, 2
+        full = arena.start_closed_loop_rollout(
+            "combat", [0], at_arr, slot_arr, cm_arr, tm_arr, counts, m, full_k, 4, 16, 1000.0
+        )
+        stage0 = arena.start_closed_loop_rollout(
+            "combat",
+            [0],
+            at_arr,
+            slot_arr,
+            cm_arr,
+            tm_arr,
+            counts,
+            m,
+            n_min,
+            4,
+            16,
+            1000.0,
+            world_stride=full_k,
+            world_k_offset=0,
+        )
+        stage1 = arena.start_closed_loop_rollout(
+            "combat",
+            [0],
+            at_arr,
+            slot_arr,
+            cm_arr,
+            tm_arr,
+            counts,
+            m,
+            n_min,
+            4,
+            16,
+            1000.0,
+            world_stride=full_k,
+            world_k_offset=n_min,
+        )
+
+        def _alloc(n: int):
+            c = POINTER_NUM_CARD_ENTITIES
+            return (
+                np.zeros((n,), dtype=np.uint8),
+                np.zeros((n, 211), dtype=np.float32),
+                np.zeros((n, 825), dtype=np.float32),
+                np.zeros((n, 336), dtype=np.int64),
+                np.zeros((n, 49), dtype=np.uint8),
+                np.zeros((n, 64), dtype=np.float32),
+                np.zeros((n,), dtype=np.uint32),
+                np.zeros((n, POINTER_NUM_ACTION_TYPES), dtype=np.uint64),
+                np.zeros((n, c), dtype=np.uint8),
+                np.zeros((n, c), dtype=np.uint8),
+                np.zeros((n, c), dtype=np.uint8),
+                np.zeros((n, c), dtype=np.uint32),
+                np.zeros((n, c), dtype=np.uint32),
+                np.zeros((n, SUBSET_MAX), dtype=np.uint16),
+                np.zeros((n, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32),
+                np.zeros((n,), dtype=np.int32),
+                np.zeros((n, SUBSET_MAX), dtype=np.uint16),
+                np.zeros((n, SUBSET_MAX, SUBSET_FEAT_DIM), dtype=np.float32),
+                np.zeros((n,), dtype=np.int32),
+            )
+
+        bf = _alloc(m * full_k)
+        b0 = _alloc(m * n_min)
+        b1 = _alloc(m * n_min)
+        full.write_obs(*bf)
+        stage0.write_obs(*b0)
+        stage1.write_obs(*b1)
+        for cand in range(m):
+            for r in range(n_min):
+                fi0 = cand * full_k + r
+                fi1 = cand * full_k + n_min + r
+                si = cand * n_min + r
+                self.assertEqual(int(bf[0][fi0]), int(b0[0][si]))
+                self.assertEqual(int(bf[0][fi1]), int(b1[0][si]))
+                np.testing.assert_array_equal(bf[1][fi0], b0[1][si])
+                np.testing.assert_array_equal(bf[1][fi1], b1[1][si])
+                np.testing.assert_array_equal(bf[2][fi0], b0[2][si])
+                np.testing.assert_array_equal(bf[2][fi1], b1[2][si])
+
     def test_rollout_write_obs_step_and_timeout_guard(self) -> None:
         import numpy as np
 
