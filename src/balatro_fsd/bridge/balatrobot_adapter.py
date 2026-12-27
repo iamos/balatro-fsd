@@ -101,8 +101,6 @@ PHASE_ALIASES: dict[str, str] = {
     "BUFFOON_PACK": "pack_opening",
     "GAME_OVER": "game_over",
     "GAME_WON": "game_over",
-    "MENU": "game_over",
-    "UNKNOWN": "game_over",
     "blind_select": "blind_select",
     "selecting_hand": "selecting_hand",
     "round_eval": "round_eval",
@@ -110,6 +108,41 @@ PHASE_ALIASES: dict[str, str] = {
     "pack_opening": "pack_opening",
     "game_over": "game_over",
 }
+
+TERMINAL_RAW_STATES: frozenset[str] = frozenset({"GAME_OVER", "GAME_WON"})
+NON_TERMINAL_RAW_STATES: frozenset[str] = frozenset({"MENU", "UNKNOWN"})
+
+
+def raw_gamestate_state(gamestate: Mapping[str, Any] | None) -> str:
+    """Return uppercase raw balatrobot ``state``/``phase`` without phase coercion."""
+    if not isinstance(gamestate, Mapping):
+        return ""
+    return str(gamestate.get("state") or gamestate.get("phase") or "").strip().upper()
+
+
+def is_terminal_gamestate(
+    gamestate: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None = None,
+) -> bool:
+    """True only for actual terminal raw states (never MENU/UNKNOWN/stale won alone)."""
+    del snapshot
+    return raw_gamestate_state(gamestate) in TERMINAL_RAW_STATES
+
+
+def terminal_outcome_for_gamestate(
+    gamestate: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return ``'win'``/``'loss'`` only for actual terminal raw states."""
+    raw = raw_gamestate_state(gamestate)
+    if raw == "GAME_WON":
+        return "win"
+    if raw == "GAME_OVER":
+        if isinstance(snapshot, Mapping) and bool(snapshot.get("won")):
+            return "win"
+        return "loss"
+    return None
+
 
 SET_ALIASES: dict[str, str] = {
     "JOKER": "Joker",

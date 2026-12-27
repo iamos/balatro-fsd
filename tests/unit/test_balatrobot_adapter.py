@@ -1049,8 +1049,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
             "BOOSTER_OPENED": "pack_opening",
             "PACK_OPENING": "pack_opening",
             "GAME_OVER": "game_over",
-            "MENU": "game_over",
-            "UNKNOWN": "game_over",
+            "GAME_WON": "game_over",
         }
         for raw, expected_phase in cases.items():
             snapshot, mask = self.translator.translate({"state": raw})
@@ -1058,6 +1057,10 @@ class StateTranslatorUnitTest(unittest.TestCase):
             self.assertEqual(mask["phase"], expected_phase)
             validate_snapshot_dict(snapshot)
             validate_mask_dict(mask)
+        # MENU/UNKNOWN are not coerced into terminal game_over phases.
+        for raw in ("MENU", "UNKNOWN"):
+            with self.assertRaises(StateTranslationError):
+                self.translator.translate({"state": raw})
 
     def test_missing_and_empty_fields_are_safe(self) -> None:
         for gs in (
@@ -2948,6 +2951,12 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                         "2",
                         "--menu-poll-s",
                         "0",
+                        "--menu-stable-polls",
+                        "1",
+                        "--menu-cooldown-s",
+                        "0",
+                        "--post-start-cooldown-s",
+                        "0",
                         "--deck",
                         "RED",
                         "--stake",
@@ -3014,7 +3023,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
     def test_auto_restart_calls_menu_polls_until_menu_then_starts(self) -> None:
         cli = _load_cli_module()
         calls: list[str] = []
-        poll_states = ["GAME_OVER", "GAME_OVER", "MENU"]
+        poll_states = ["GAME_OVER", "GAME_OVER", "MENU", "GAME_OVER", "MENU", "MENU"]
         idx = {"i": 0}
 
         def handler(method: str, params: dict[str, Any]) -> Any:
@@ -3033,14 +3042,29 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         server = MockBalatrobotServer(handler)
         self.addCleanup(server.close)
         client = BalatroBotRPCClient(server.url, timeout=5.0)
-        cli._restart_run(
+        ok = cli._restart_run(
             client,
             deck="RED",
             stake="WHITE",
             menu_timeout_s=2.0,
             menu_poll_s=0.0,
+            menu_stable_polls=2,
+            menu_cooldown_s=0.0,
         )
-        self.assertEqual(calls, ["menu", "gamestate", "gamestate", "gamestate", "start"])
+        self.assertTrue(ok)
+        self.assertEqual(
+            calls,
+            [
+                "menu",
+                "gamestate",
+                "gamestate",
+                "gamestate",
+                "gamestate",
+                "gamestate",
+                "gamestate",
+                "start",
+            ],
+        )
 
     def test_sellable_masked_empty_in_non_sell_phases(self) -> None:
         translator = StateTranslator()

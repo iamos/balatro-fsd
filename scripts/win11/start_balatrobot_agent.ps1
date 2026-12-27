@@ -57,6 +57,8 @@ param(
 
     [string]$LogJsonl = "",
 
+    [string]$SingleInstanceLock = "",
+
     [string]$Python = ""
 )
 
@@ -119,6 +121,16 @@ if ($Seed) {
 if ($HudDir) {
     $AgentArgs += @("--hud-dir", $HudDir)
 }
+if (-not $SingleInstanceLock) {
+    if ($HudDir) {
+        $SingleInstanceLock = Join-Path $HudDir "fsd_agent.lock"
+    } elseif ($env:APPDATA) {
+        $SingleInstanceLock = Join-Path $env:APPDATA "Balatro\Mods\BalatroFSD_HUD\fsd_agent.lock"
+    } else {
+        $SingleInstanceLock = Join-Path $RepoRoot "artifacts\fsd_agent.lock"
+    }
+}
+$AgentArgs += @("--single-instance-lock", $SingleInstanceLock)
 if ($NoUseEma) {
     $AgentArgs += "--no-use-ema"
 } else {

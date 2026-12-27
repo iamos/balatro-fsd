@@ -696,8 +696,11 @@ function Build-AgentArguments {
     )
     if ($HudDirectory) {
         $agentArgs += @("--hud-dir", $HudDirectory)
-        $agentArgs += @("--single-instance-lock", (Join-Path $HudDirectory "fsd_agent.lock"))
+        $agentLockPath = Join-Path $HudDirectory "fsd_agent.lock"
+    } else {
+        $agentLockPath = Join-Path $script:ArtifactsDir "fsd_agent.lock"
     }
+    $agentArgs += @("--single-instance-lock", $agentLockPath)
     $agentLog = Join-Path $script:ArtifactsDir "live_agent.log"
     $agentArgs += @("--log-file", $agentLog)
     return $agentArgs

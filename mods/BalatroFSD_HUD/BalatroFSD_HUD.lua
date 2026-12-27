@@ -20,8 +20,9 @@ HUD.VBS_FILE = "launch_agent.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
 HUD.POLL_INTERVAL_S = 0.20
 HUD.STALE_TIMEOUT_S = 10.0
-HUD.HEARTBEAT_FRESH_S = 12.0
-HUD.LOCK_FRESH_S = 8.0
+HUD.HEARTBEAT_FRESH_S = 16.0
+HUD.LOCK_FRESH_S = 30.0
+HUD.LOCK_HEARTBEAT_MARGIN_S = 12.0
 HUD.AUTO_LAUNCH_DELAY_S = 1.5
 HUD.LAUNCHING_DISPLAY_S = 8.0
 HUD.CARD_HIGHLIGHT_S = 1.5
@@ -377,8 +378,23 @@ local function is_agent_active()
     local lock = read_json_file(HUD.LOCK_FILE)
     if type(lock) == "table" then
         local started = tonumber(lock.started_at) or 0
-        if started > 0 and wall_now > 0 and (wall_now - started) < HUD.LOCK_FRESH_S then
-            return true
+        local updated = tonumber(lock.updated_at) or tonumber(lock.heartbeat_at) or 0
+        local ref = started
+        if updated > ref then
+            ref = updated
+        end
+        if ref > 0 and wall_now > 0 then
+            local age = wall_now - ref
+            if age < 0 then
+                age = 0
+            end
+            local margin = HUD.LOCK_FRESH_S
+            if HUD.LOCK_HEARTBEAT_MARGIN_S and HUD.LOCK_HEARTBEAT_MARGIN_S > margin then
+                margin = HUD.LOCK_HEARTBEAT_MARGIN_S
+            end
+            if age < margin then
+                return true
+            end
         end
     end
     return false
