@@ -869,7 +869,7 @@ pub(crate) fn is_negative_card(card: &Card) -> bool {
 /// Negative (which can exceed the Joker slot count). The slot limit is never raised.
 /// When slots are full and the offer is non-Negative the probe is returned unchanged;
 /// offer-delta evaluation handles the required sell/replace choice separately.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn probe_add_joker(base: &Game, mut card: Card) -> Game {
     let mut probe = base.clone();
     sanitize_game_sort_ids(&mut probe);
@@ -883,32 +883,7 @@ pub(crate) fn probe_add_joker(base: &Game, mut card: Card) -> Game {
     probe
 }
 
-/// Replace one non-Eternal held Joker with `offer` in a cloned probe.
-#[allow(dead_code)]
-pub(crate) fn probe_replace_joker(
-    base: &Game,
-    replace_sort_id: u32,
-    mut offer: Card,
-) -> Option<Game> {
-    let removed = base.gs.areas.card(replace_sort_id)?;
-    if removed.ability.eternal {
-        return None;
-    }
-    if base.gs.areas.area_of(replace_sort_id) != Some(AreaId::Jokers) {
-        return None;
-    }
-    let mut probe = base.clone();
-    sanitize_game_sort_ids(&mut probe);
-    probe
-        .gs
-        .areas
-        .remove_card(AreaId::Jokers, Some(replace_sort_id))?;
-    offer.sort_id = probe.gs.next_sort_id();
-    probe.gs.areas.emplace(AreaId::Jokers, offer, false, false);
-    Some(probe)
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn probe_drop_joker(base: &Game, sort_id: u32) -> Option<Game> {
     let card = base.gs.areas.card(sort_id)?;
     // Eternal Jokers cannot be sold/removed.

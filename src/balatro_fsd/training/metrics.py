@@ -86,17 +86,6 @@ PHASE_NAMES: tuple[str, ...] = (
     "pack_opening",
     "game_over",
 )
-# Teacher-head routing used by both the MLP teacher and the token policy heads:
-# blind/round_eval -> blind_head, selecting_hand -> combat_head, shop -> shop_head,
-# pack_opening -> pack_head, game_over/other -> action_net fallback.
-PHASE_HEAD: tuple[str, ...] = (
-    "blind",
-    "combat",
-    "blind",
-    "shop",
-    "pack",
-    "other",
-)
 CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
     "value_head.",
     "value_head_combat.",
@@ -294,16 +283,6 @@ class PhaseMetrics:
 
     def to_state(self) -> dict[str, Any]:
         return {"phases": {name: agg.to_dict() for name, agg in sorted(self.phases.items())}}
-
-    def from_state(self, state: dict[str, Any]) -> None:
-        self.phases.clear()
-        self.merge_state(state)
-
-    @classmethod
-    def from_state_obj(cls, state: dict[str, Any]) -> "PhaseMetrics":
-        obj = cls()
-        obj.merge_state(state)
-        return obj
 
     @staticmethod
     def _summarize(

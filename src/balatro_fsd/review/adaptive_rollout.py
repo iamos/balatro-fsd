@@ -79,10 +79,6 @@ def wilson_upper(mean: float, n: int, z: float) -> float:
     return float(wilson_bounds(mean, n, z)[1])
 
 
-def wilson_lower(mean: float, n: int, z: float) -> float:
-    return float(wilson_bounds(mean, n, z)[0])
-
-
 def bounded_upper(mean: float, se: float, n: int, z: float) -> float:
     """Upper confidence bound for a [0,1] bounded sample mean.
 
@@ -485,19 +481,3 @@ def aggregate_adaptive_telemetry(
         if savings_pcts
         else 0.0,
     }
-
-
-def select_top1_prefix(
-    candidate_rollout_sequences: Sequence[Sequence[float]],
-    *,
-    n_used: int,
-) -> int:
-    """Return top-1 candidate index using only the first n_used scores."""
-    best_idx = 0
-    best_mean = -math.inf
-    for idx, seq in enumerate(candidate_rollout_sequences):
-        mean, _se, _n = sample_mean_se(list(seq)[: int(n_used)])
-        if mean is not None and mean > best_mean:
-            best_mean = mean
-            best_idx = idx
-    return int(best_idx)

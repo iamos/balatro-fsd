@@ -27,7 +27,6 @@ from balatro_fsd._native import NativeEvalArena  # noqa: E402
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM  # noqa: E402
 from balatro_fsd.training.token_encoder import (  # noqa: E402
     GROUP_DIMS,
-    GROUP_FLAT_DIM_V8,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
@@ -36,13 +35,11 @@ from balatro_fsd.training.token_encoder import (  # noqa: E402
     normalize_obs_version,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
-    POINTER_CARD_MAX_STEPS,
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
     POINTER_NUM_CARD_ENTITIES,
     SUBSET_FEAT_DIM,
     SUBSET_MAX,
-    model_kwargs_from_config,
 )
 from balatro_fsd.training.token_online import (  # noqa: E402
     POINTER_ENTITY_ACTION_TYPES,

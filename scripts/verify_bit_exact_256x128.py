@@ -40,13 +40,7 @@ def _load_native(so_path: Path):
     return mod
 
 
-def _first_bit_u32(x: int) -> int:
-    if x == 0:
-        return 0
-    return (int(x) & -int(x)).bit_length() - 1
-
-
-def _first_bit_u64(x: int) -> int:
+def _first_bit(x: int) -> int:
     if x == 0:
         return 0
     return (int(x) & -int(x)).bit_length() - 1
@@ -137,14 +131,14 @@ def run(so_path: Path, n_envs: int, steps: int) -> dict:
                     if e_bits == 0:
                         safe = (at_c, 0)
                         break
-                    es_c = _first_bit_u64(e_bits)
+                    es_c = _first_bit(e_bits)
                     if es_c not in card_slots:
                         safe = (at_c, es_c)
                         break
                 if safe is None:
                     at_c = cand[0]
                     e_bits = int(ent_mask[row, at_c])
-                    es_c = _first_bit_u64(e_bits) if e_bits else 0
+                    es_c = _first_bit(e_bits) if e_bits else 0
                     safe = (at_c, es_c)
                 chosen_at, chosen_es = safe
             at_in[row] = chosen_at

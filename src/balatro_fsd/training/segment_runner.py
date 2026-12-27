@@ -729,16 +729,6 @@ def _log_has_nonfinite(path: Path) -> bool:
     )
 
 
-def _heartbeat_from_line(line: str) -> dict[str, Any] | None:
-    text = line.strip()
-    if not text:
-        return None
-    for marker in ("[ppo]", "[critic]", "[init]", "[runtime]", "[async-ring]", "[saved]"):
-        if text.startswith(marker):
-            return {"last_line": text[:400], "kind": marker.strip("[]")}
-    return None
-
-
 def run_train_segment(
     spec: SegmentSpec,
     *,

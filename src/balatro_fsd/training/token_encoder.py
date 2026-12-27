@@ -811,10 +811,6 @@ def _subtype_for_item(card: dict[str, Any], default: int = SUBTYPE_NONE) -> int:
     return default
 
 
-def _empty_token() -> tuple[list[float], list[int]]:
-    return [0.0], [0] * NUM_CAT_FIELDS
-
-
 def _encode_hand_card(card: dict[str, Any]) -> tuple[list[float], list[int]]:
     is_stone = _norm_lower(card.get("enhancement")) == "m_stone"
     rank = None if is_stone else card.get("rank")

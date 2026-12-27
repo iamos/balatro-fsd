@@ -571,13 +571,6 @@ fn play_scoring_card_count_cards_with_flags(
     count
 }
 
-#[allow(dead_code)]
-pub(crate) fn play_scoring_card_count(game: &Game, indices: &[usize]) -> usize {
-    let has_splash = game.has_joker_center(jackdaw_data::centers::J_SPLASH);
-    let eval_flags = game.eval_flags();
-    play_scoring_card_count_with_flags(game, indices, has_splash, eval_flags)
-}
-
 pub(crate) fn play_scoring_card_count_with_flags(
     game: &Game,
     indices: &[usize],
@@ -694,7 +687,6 @@ pub(crate) fn play_subset_cmp(a: &PlaySubsetEntry, b: &PlaySubsetEntry) -> std::
         .then_with(|| a.mask.cmp(&b.mask))
 }
 
-#[allow(dead_code)]
 pub(crate) fn build_play_subsets(game: &Game, scored: &[ScoredSub], out: &mut PlaySubsets) {
     let mut entries = Vec::with_capacity(scored.len());
     let mut required = Vec::new();

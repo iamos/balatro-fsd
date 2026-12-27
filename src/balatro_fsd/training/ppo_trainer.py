@@ -435,19 +435,6 @@ def update_ema_state_dict(
                 ema_t.copy_(src)
 
 
-def macro_trunk_hash(model: Any) -> str:
-    """Stable hash of encoder + 36-macro trunk (everything except subset/critic heads)."""
-    return weights_hash(
-        model,
-        exclude_prefixes=SUBSET_HEAD_PREFIXES + CRITIC_HEAD_PREFIXES,
-    )
-
-
-def subset_head_hash(model: Any) -> str:
-    """Stable hash of the play/discard SubsetScorerHead parameters."""
-    return weights_hash(model, include_prefixes=SUBSET_HEAD_PREFIXES)
-
-
 def reset_critic_head(model: Any) -> None:
     """Reinitialize only the public value head and privileged critic MLP.
 
@@ -528,50 +515,6 @@ from balatro_fsd.training.rollout_buffer import (
 )
 from balatro_fsd.training.metrics import ValueBucketMetrics
 from balatro_fsd.training.shared_ring import model_weight_hashes_from_shared
-
-
-def _cpu_active_pointer_indices(
-    actions_np: np.ndarray,
-    card_active_np: np.ndarray | None,
-    entity_slots_np: np.ndarray | None,
-    device: torch.device,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Precompute active entity-pointer and card-target row indices on CPU.
-
-    Mirrors `BalatroEntityTokenTransformer._pointer_card_meta_only` exactly.
-    """
-    from balatro_fsd.training.token_model import (
-        POINTER_ACT_PICK_PACK_ITEM,
-        POINTER_ACT_USE_CONSUMABLE,
-    )
-
-    ent_mask_np = np.isin(actions_np, POINTER_ENTITY_ACTION_TYPES)
-    ent_idx = np.nonzero(ent_mask_np)[0].astype(np.int64, copy=False)
-    if card_active_np is not None and entity_slots_np is not None:
-        slot = np.asarray(entity_slots_np, dtype=np.int64).reshape(-1)
-        atype = np.asarray(actions_np, dtype=np.int64).reshape(-1)
-        meta = np.full_like(slot, -1)
-        c_mask = (slot >= 27) & (slot <= 30)
-        p_mask = (slot >= 39) & (slot <= 43)
-        meta[c_mask] = slot[c_mask] - 27
-        meta[p_mask] = (slot[p_mask] - 39) + 4
-        type_ok = (atype == POINTER_ACT_PICK_PACK_ITEM) | (
-            atype == POINTER_ACT_USE_CONSUMABLE
-        )
-        row_ok = type_ok & (meta >= 0) & (slot < POINTER_ENTITY_SEQ_LEN)
-        meta_s = np.clip(meta, 0, POINTER_NUM_CARD_ENTITIES - 1)
-        ca = np.asarray(card_active_np)
-        if ca.ndim == 2:
-            active_flag = ca[np.arange(slot.shape[0]), meta_s] != 0
-        else:
-            active_flag = ca.reshape(-1) != 0
-        card_idx = np.nonzero(row_ok & active_flag)[0].astype(np.int64, copy=False)
-    else:
-        card_idx = np.empty(0, dtype=np.int64)
-    return (
-        torch.from_numpy(ent_idx).to(device=device, dtype=torch.long),
-        torch.from_numpy(card_idx).to(device=device, dtype=torch.long),
-    )
 
 
 def _precompute_pointer_active_masks(
@@ -932,7 +875,6 @@ def ppo_update(
     cur_ema_warmup_step = int(ema_warmup_step)
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
-    critic_warmup_applied_any = False
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -957,7 +899,6 @@ def ppo_update(
                     model, critic_only=True, freeze_macro_trunk=freeze_macro_trunk
                 )
                 critic_warmup_frozen_now = True
-                critic_warmup_applied_any = True
             elif critic_warmup_frozen_now and not critic_only:
                 set_cycle_trainable(
                     model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
@@ -2297,10 +2238,6 @@ def run_dryrun(
     reset_truncation_counters()
     env = make_env(args, reward_cfg)
     metrics = PhaseMetrics()
-    use_dual_priv_eval = bool(
-        getattr(model, "use_dual_privileged_critic", False) and use_priv
-    )
-    stacked_pub_parts: list[torch.Tensor] = []
     outcomes: list[dict[str, Any]] = []
     latencies_ms: list[float] = []
     wins = 0

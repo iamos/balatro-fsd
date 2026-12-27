@@ -2436,15 +2436,6 @@ def _run_obs_buffers(
     }
 
 
-@dataclass
-class _ModelMeta:
-    obs_version: str
-    physics_skip: bool
-    physics_skip_dim: int
-    device: Any
-    model: Any
-
-
 class NativeClosedLoopBackend:
     """Thin adapter over `NativeEvalArena.start_closed_loop_rollout`."""
 

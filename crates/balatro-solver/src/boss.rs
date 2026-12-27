@@ -229,29 +229,6 @@ pub(crate) fn hand_score_proxy_with_avg(
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn hand_score_proxy(
-    snapshot: &StateSnapshot,
-    jokers: &JokerAggregate,
-    chips: f64,
-    mult: f64,
-    card_loss: f64,
-) -> f64 {
-    hand_score_proxy_with_avg(
-        snapshot,
-        jokers,
-        chips,
-        mult,
-        card_loss,
-        average_card_chips(snapshot),
-    )
-}
-
-#[allow(dead_code)]
-pub(crate) fn best_unrestricted_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_unrestricted_score_with_hand_avg(snapshot, jokers, None, average_card_chips(snapshot))
-}
-
 fn best_unrestricted_score_with_hand_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
@@ -371,15 +348,6 @@ pub(crate) fn played_card_loss_fraction(
     }
 }
 
-#[allow(dead_code)]
-pub(crate) fn best_score_with_card_debuff(
-    snapshot: &StateSnapshot,
-    jokers: &JokerAggregate,
-    debuff: CardDebuff,
-) -> f64 {
-    best_score_with_card_debuff_avg(snapshot, jokers, debuff, average_card_chips(snapshot))
-}
-
 fn best_score_with_card_debuff_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
@@ -395,11 +363,6 @@ fn best_score_with_card_debuff_avg(
         ));
     }
     best
-}
-
-#[allow(dead_code)]
-pub(crate) fn best_flint_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_flint_score_with_hand_avg(snapshot, jokers, None, average_card_chips(snapshot))
 }
 
 fn best_flint_score_with_hand_avg(
@@ -432,11 +395,6 @@ fn best_flint_score_with_hand_avg(
     best
 }
 
-#[allow(dead_code)]
-pub(crate) fn best_arm_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_arm_score_avg(snapshot, jokers, average_card_chips(snapshot))
-}
-
 fn best_arm_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f64) -> f64 {
     let mut best = 0.0f64;
     for h in 0..12 {
@@ -447,11 +405,6 @@ fn best_arm_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f6
         ));
     }
     best
-}
-
-#[allow(dead_code)]
-pub(crate) fn best_eye_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_eye_score_avg(snapshot, jokers, average_card_chips(snapshot))
 }
 
 fn best_eye_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f64) -> f64 {
@@ -466,11 +419,6 @@ fn best_eye_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f6
         ));
     }
     best
-}
-
-#[allow(dead_code)]
-pub(crate) fn best_mouth_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_mouth_score_avg(snapshot, jokers, average_card_chips(snapshot))
 }
 
 fn best_mouth_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: f64) -> f64 {
@@ -498,11 +446,6 @@ fn best_mouth_score_avg(snapshot: &StateSnapshot, jokers: &JokerAggregate, avg: 
     best
 }
 
-#[allow(dead_code)]
-pub(crate) fn best_crimson_heart_score(snapshot: &StateSnapshot, jokers: &JokerAggregate) -> f64 {
-    best_crimson_heart_score_with_hand_avg(snapshot, jokers, None, average_card_chips(snapshot))
-}
-
 fn best_crimson_heart_score_with_hand_avg(
     snapshot: &StateSnapshot,
     jokers: &JokerAggregate,
@@ -524,15 +467,6 @@ fn best_crimson_heart_score_with_hand_avg(
         count: jokers.count,
     };
     best_unrestricted_score_with_hand_avg(snapshot, &reduced, hand_idx, avg)
-}
-
-#[allow(dead_code)]
-pub(crate) fn boss_restricted_score(
-    snapshot: &StateSnapshot,
-    jokers: &JokerAggregate,
-    key: &str,
-) -> f64 {
-    boss_restricted_score_avg(snapshot, jokers, key, average_card_chips(snapshot))
 }
 
 fn boss_restricted_score_avg(
