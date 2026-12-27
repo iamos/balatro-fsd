@@ -50,6 +50,7 @@ Copy-Item -Path (Join-Path $SourceDir "*") -Destination $TargetDir -Recurse -For
 $RepoRootWin = $RepoRoot -replace "/", "\"
 $ConfigPath = Join-Path $TargetDir "fsd_hud_config.json"
 $Config = $null
+$ConfigCorrupt = $false
 if (Test-Path -LiteralPath $ConfigPath) {
     try {
         $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
@@ -57,11 +58,26 @@ if (Test-Path -LiteralPath $ConfigPath) {
             $parsed = $raw | ConvertFrom-Json
             if ($parsed -is [System.Management.Automation.PSCustomObject]) {
                 $Config = $parsed
+            } else {
+                $ConfigCorrupt = $true
             }
+        } else {
+            $ConfigCorrupt = $true
         }
     } catch {
+        $ConfigCorrupt = $true
         $Config = $null
     }
+}
+if ($ConfigCorrupt) {
+    $BackupPath = $ConfigPath + ".corrupt." + (Get-Date).ToString("yyyyMMddHHmmss") + ".bak"
+    try {
+        Copy-Item -LiteralPath $ConfigPath -Destination $BackupPath -Force
+        Write-Warning ("Existing HUD config is corrupt/invalid JSON; backed up to " + $BackupPath + " and refusing to overwrite settings.")
+    } catch {
+        Write-Warning "Existing HUD config is corrupt/invalid JSON and could not be backed up; refusing to overwrite settings."
+    }
+    throw ("Existing fsd_hud_config.json is corrupt/invalid JSON; backed up to " + $BackupPath + " before failing safely.")
 }
 if ($null -eq $Config) {
     $Config = [pscustomobject]@{}

@@ -16,11 +16,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 import time
 import traceback
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -32,11 +33,19 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     BalatroBotRPCError,
     BalatroBotTransportError,
     RPCCommand,
+    StateTranslationError,
     StateTranslator,
+    is_active_run_raw_state,
+    normalize_deck_for_start,
+    normalize_stake_for_start,
+    raw_gamestate_state,
+    run_identity_from_snapshot,
     snapshot_has_pack_cards,
     snapshot_pack_cards,
+    terminal_outcome_for_gamestate,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
+from balatro_fsd.strategy.combat_physics import compute_physics_probe_py
 from balatro_fsd.strategy.joker_reorder import (
     compute_joker_reorder,
     format_joker_reorder_log,
@@ -44,6 +53,14 @@ from balatro_fsd.strategy.joker_reorder import (
 
 HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
+MAX_HUD_CONTROL_BYTES = 64 * 1024
+REFUSAL_BACKOFF_BASE_S = 0.02
+REFUSAL_BACKOFF_MAX_S = 0.25
+IDLE_BACKOFF_MIN_S = 0.05
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -103,6 +120,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Automatically start a new run via balatrobot 'start' RPC on game_over/win.",
     )
     parser.add_argument(
+        "--repeat-last-run",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Repeat the last observed in-run deck+stake after GAME_OVER/GAME_WON; "
+            "never starts an arbitrary run at MENU without a seen run identity."
+        ),
+    )
+    parser.add_argument(
+        "--restart-retry-base-s",
+        type=float,
+        default=1.0,
+        help="Base bounded backoff seconds after a failed start() restart (default: 1.0).",
+    )
+    parser.add_argument(
+        "--restart-retry-max-s",
+        type=float,
+        default=30.0,
+        help="Maximum bounded backoff seconds between failed restart attempts (default: 30.0).",
+    )
+    parser.add_argument(
         "--restart-delay-s",
         type=float,
         default=2.0,
@@ -119,6 +157,33 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.2,
         help="Poll interval in seconds while waiting for MENU state (default: 0.2).",
+    )
+    parser.add_argument(
+        "--menu-stable-polls",
+        type=int,
+        default=2,
+        help=(
+            "Consecutive MENU gamestate polls required before start() during a "
+            "transition (default: 2)."
+        ),
+    )
+    parser.add_argument(
+        "--menu-cooldown-s",
+        type=float,
+        default=0.5,
+        help=(
+            "Minimum wall-clock cooldown in seconds after menu() before start() "
+            "is allowed (default: 0.5)."
+        ),
+    )
+    parser.add_argument(
+        "--post-start-cooldown-s",
+        type=float,
+        default=4.5,
+        help=(
+            "Wall-clock cooldown in seconds after start() during which stale "
+            "terminal states and duplicate transitions are ignored (default: 4.5)."
+        ),
     )
     parser.add_argument(
         "--pack-wait-s",
@@ -338,10 +403,27 @@ def read_hud_control(path: Path | None) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return raw
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_HUD_CONTROL_BYTES + 1)
+        if len(raw_bytes) > MAX_HUD_CONTROL_BYTES:
+            return None
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            return None
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+        if isinstance(parsed, dict):
+            return parsed
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        TypeError,
+        RecursionError,
+        MemoryError,
+    ):
+        return None
+    except Exception:
         return None
     return None
 
@@ -387,6 +469,83 @@ def _action_label(action: list[Any] | None) -> str:
     return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
 
+def _selected_hand_targets(action: list[Any] | None) -> list[int]:
+    """Return explicit hand-card targets from a PickPackCard/UseConsumable action."""
+    if not action or len(action) < 3:
+        return []
+    if str(action[0]) not in ("PickPackCard", "UseConsumable"):
+        return []
+    targets = action[2]
+    if not isinstance(targets, (list, tuple)):
+        return []
+    out: list[int] = []
+    for raw in targets:
+        try:
+            out.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _target_telemetry(
+    action: list[Any] | None,
+    model_target_info: Mapping[str, Any] | None,
+    *,
+    used_fallback: bool,
+) -> dict[str, Any]:
+    """Describe chosen hand targets and whether they came from the model head."""
+    op = str(action[0]) if action else ""
+    hand_targets = _selected_hand_targets(action)
+    raw_mask = 0
+    model_source = "none"
+    model_targets: list[int] | None = None
+    if isinstance(model_target_info, Mapping):
+        try:
+            raw_mask = int(model_target_info.get("card_target_mask", 0) or 0) & 0xFFFF
+        except (TypeError, ValueError):
+            raw_mask = 0
+        raw_model_targets = model_target_info.get("hand_targets")
+        if isinstance(raw_model_targets, (list, tuple)):
+            model_targets = [int(v) for v in raw_model_targets if isinstance(v, (int, float))]
+        model_source = str(model_target_info.get("target_source") or "none")
+    source = "none"
+    if op in ("PickPackCard", "UseConsumable"):
+        if hand_targets:
+            if (
+                model_source == "model"
+                and model_targets is not None
+                and model_targets == hand_targets
+            ):
+                source = "model"
+            elif used_fallback and model_source != "model":
+                source = "fallback"
+            elif used_fallback and model_targets != hand_targets:
+                source = "fallback"
+            else:
+                source = "model"
+        elif model_source == "model":
+            source = "model"
+    derived_mask = 0
+    for idx in hand_targets:
+        if 0 <= idx < 16:
+            derived_mask |= 1 << idx
+    if op in ("PickPackCard", "UseConsumable") and hand_targets:
+        if not (
+            model_source == "model"
+            and model_targets is not None
+            and model_targets == hand_targets
+            and raw_mask != 0
+        ):
+            raw_mask = derived_mask
+    elif raw_mask == 0 and hand_targets:
+        raw_mask = derived_mask
+    return {
+        "hand_targets": hand_targets,
+        "target_source": source,
+        "target_mask": int(raw_mask),
+    }
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -419,33 +578,121 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 class SingleInstanceLock:
-    """PID-backed single-instance lock file that reclaims stale/dead locks cleanly."""
+    """PID-backed single-instance lock using atomic O_CREAT|O_EXCL acquisition."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.pid = os.getpid()
+        self.started_at = time.time()
+        self.updated_at = self.started_at
         self._acquired = False
+
+    def _payload(self) -> bytes:
+        return json.dumps(
+            {
+                "pid": self.pid,
+                "started_at": self.started_at,
+                "updated_at": self.updated_at,
+                "heartbeat_at": self.updated_at,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    def _create_exclusive(self) -> bool:
+        fd = os.open(
+            str(self.path),
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o644,
+        )
+        try:
+            payload = self._payload()
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        self._acquired = True
+        return True
+
+    def _read_owner(self) -> tuple[int, str | None]:
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except OSError:
+            return 0, None
+        try:
+            existing = json.loads(raw)
+            old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
+        except (ValueError, TypeError, json.JSONDecodeError):
+            old_pid = 0
+        return old_pid, raw
 
     def acquire(self) -> bool:
         try:
-            if self.path.exists():
-                try:
-                    existing = json.loads(self.path.read_text(encoding="utf-8"))
-                    old_pid = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    old_pid = 0
-                if old_pid and old_pid != self.pid and _is_pid_alive(old_pid):
-                    return False
             if self.path.parent and not self.path.parent.exists():
                 self.path.parent.mkdir(parents=True, exist_ok=True)
+            # First attempt is the common no-contention atomic create path.
+            try:
+                return self._create_exclusive()
+            except FileExistsError:
+                pass
+            for _ in range(3):
+                old_pid, raw_before = self._read_owner()
+                if raw_before is None:
+                    # Owner released between attempts; retry exclusive create.
+                    try:
+                        return self._create_exclusive()
+                    except FileExistsError:
+                        continue
+                if old_pid and _is_pid_alive(old_pid):
+                    return False
+                # Stale/dead lock: serialize stale removal with a secondary atomic
+                # guard so two reclaimers cannot unlink each other's fresh lock.
+                reclaim_path = self.path.with_name(f".{self.path.name}.reclaim")
+                try:
+                    guard_fd = os.open(
+                        str(reclaim_path),
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                        0o644,
+                    )
+                except FileExistsError:
+                    return False
+                except OSError:
+                    return False
+                try:
+                    current_pid, raw_after = self._read_owner()
+                    if raw_after is not None and raw_after != raw_before:
+                        continue
+                    if current_pid and _is_pid_alive(current_pid):
+                        return False
+                    try:
+                        self.path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    try:
+                        return self._create_exclusive()
+                    except FileExistsError:
+                        continue
+                finally:
+                    os.close(guard_fd)
+                    try:
+                        reclaim_path.unlink()
+                    except OSError:
+                        pass
+            return False
+        except OSError:
+            return False
+
+    def refresh(self) -> bool:
+        """Refresh lock heartbeat while held; never overwrites another owner's lock."""
+        if not self._acquired:
+            return False
+        try:
+            owner, _raw = self._read_owner()
+            if owner != self.pid:
+                return False
+            self.updated_at = time.time()
             tmp_path = self.path.with_name(f".{self.path.name}.tmp.{self.pid}")
-            payload = json.dumps(
-                {"pid": self.pid, "started_at": time.time()},
-                separators=(",", ":"),
-            )
-            tmp_path.write_text(payload, encoding="utf-8")
+            tmp_path.write_text(self._payload().decode("utf-8"), encoding="utf-8")
             os.replace(tmp_path, self.path)
-            self._acquired = True
             return True
         except OSError:
             return False
@@ -455,16 +702,57 @@ class SingleInstanceLock:
             return
         try:
             if self.path.exists():
-                try:
-                    existing = json.loads(self.path.read_text(encoding="utf-8"))
-                    owner = int(existing.get("pid", 0)) if isinstance(existing, dict) else 0
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    owner = self.pid
+                owner, _raw = self._read_owner()
                 if owner == self.pid:
                     self.path.unlink(missing_ok=True)
         except OSError:
             pass
         self._acquired = False
+
+
+class TransitionState:
+    """Single-owner transition/cooldown state machine for live auto-restart paths."""
+
+    def __init__(self, *, post_start_cooldown_s: float = 4.5) -> None:
+        self.transition_in_progress = False
+        self.post_start_cooldown_s = max(0.0, float(post_start_cooldown_s))
+        self.post_start_cooldown_until = 0.0
+        self.last_start_at = 0.0
+        self.transition_count = 0
+        self.blocked_transition_count = 0
+        self.last_cancel_reason: str | None = None
+
+    def in_post_start_cooldown(self, now: float | None = None) -> bool:
+        if self.post_start_cooldown_until <= 0.0:
+            return False
+        current = time.monotonic() if now is None else float(now)
+        return current < self.post_start_cooldown_until
+
+    def post_start_cooldown_remaining_s(self, now: float | None = None) -> float:
+        if not self.in_post_start_cooldown(now):
+            return 0.0
+        current = time.monotonic() if now is None else float(now)
+        return max(0.0, self.post_start_cooldown_until - current)
+
+    def try_begin_transition(self, now: float | None = None) -> bool:
+        if self.transition_in_progress or self.in_post_start_cooldown(now):
+            self.blocked_transition_count += 1
+            return False
+        self.transition_in_progress = True
+        self.last_cancel_reason = None
+        return True
+
+    def end_transition(self) -> None:
+        self.transition_in_progress = False
+
+    def mark_started(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else float(now)
+        self.last_start_at = current
+        self.post_start_cooldown_until = current + self.post_start_cooldown_s
+        self.transition_count += 1
+
+    def reset_cooldown(self) -> None:
+        self.post_start_cooldown_until = 0.0
 
 
 def wait_for_server(
@@ -494,37 +782,97 @@ def _restart_run(
     seed: str | None = None,
     menu_timeout_s: float = 10.0,
     menu_poll_s: float = 0.2,
-) -> None:
-    """Safely restart via ``menu()`` -> poll ``state == MENU`` -> ``start()``.
+    menu_stable_polls: int = 2,
+    menu_cooldown_s: float = 0.5,
+    transition_state: TransitionState | None = None,
+    abort_check: Callable[[], str | None] | None = None,
+) -> bool:
+    """Safely restart via ``menu()`` -> stable MENU polls + cooldown -> ``start()``.
 
     Calling ``start()`` directly from ``GAME_OVER`` triggers a ``viewed_back`` nil
-    index error inside coder/balatrobot ``endpoints/start.lua``.
+    index error inside coder/balatrobot ``endpoints/start.lua``. Requires consecutive
+    ``MENU`` gamestate polls and a minimum wall-clock cooldown before start so low-FPS
+    transitions cannot overlap. Returns ``False`` when blocked by an in-progress or
+    post-start cooldown transition (no RPC sent).
     """
-    try:
-        client.menu()
-    except BalatroBotRPCError as exc:
-        err_name = (exc.error_name or "").upper()
-        if "INVALID_STATE" not in err_name and exc.code != -32002:
-            raise
-
-    deadline = time.monotonic() + max(0.0, float(menu_timeout_s))
-    in_menu = False
-    while True:
-        gs = client.gamestate()
-        cur_state = str(gs.get("state") or gs.get("phase") or "").upper()
-        if cur_state == "MENU":
-            in_menu = True
-            break
-        if time.monotonic() >= deadline:
-            break
-        if menu_poll_s > 0:
-            time.sleep(min(menu_poll_s, max(0.0, deadline - time.monotonic())))
-
-    if not in_menu:
-        raise BalatroBotTransportError(
-            f"timed out waiting for MENU state after {menu_timeout_s:.1f}s before start()"
+    deck_norm = normalize_deck_for_start(deck)
+    stake_norm = normalize_stake_for_start(stake)
+    if deck_norm is None or stake_norm is None:
+        raise ValueError(
+            f"invalid deck/stake for restart start RPC: deck={deck!r} stake={stake!r}"
         )
-    client.start(deck=deck, stake=stake, seed=seed)
+    state = transition_state
+
+    def _cancelled(reason: str) -> bool:
+        if state is not None:
+            state.last_cancel_reason = reason
+        return False
+
+    if state is not None and not state.try_begin_transition():
+        return False
+    try:
+        if abort_check is not None:
+            reason = abort_check()
+            if reason:
+                return _cancelled(reason)
+        t_menu = time.monotonic()
+        try:
+            client.menu()
+        except BalatroBotRPCError as exc:
+            err_name = (exc.error_name or "").upper()
+            if "INVALID_STATE" not in err_name and exc.code != -32002:
+                raise
+
+        required_stable = max(1, int(menu_stable_polls))
+        min_cooldown = max(0.0, float(menu_cooldown_s))
+        deadline = t_menu + max(float(menu_timeout_s), min_cooldown + 0.001)
+        stable_count = 0
+        in_menu = False
+        while True:
+            if state is not None and not state.transition_in_progress:
+                return False
+            if abort_check is not None:
+                reason = abort_check()
+                if reason:
+                    return _cancelled(reason)
+            gs = client.gamestate()
+            cur_state = raw_gamestate_state(gs)
+            if is_active_run_raw_state(cur_state):
+                return _cancelled("manual_run_detected")
+            if cur_state == "MENU":
+                stable_count += 1
+            else:
+                stable_count = 0
+            now = time.monotonic()
+            if stable_count >= required_stable and (now - t_menu) >= min_cooldown:
+                in_menu = True
+                break
+            if now >= deadline:
+                break
+            remaining = max(0.0, deadline - now)
+            if menu_poll_s > 0:
+                time.sleep(min(menu_poll_s, remaining))
+            else:
+                time.sleep(min(0.01, remaining))
+
+        if not in_menu:
+            raise BalatroBotTransportError(
+                f"timed out waiting for {required_stable} stable MENU poll(s) + "
+                f"{min_cooldown:.2f}s cooldown after {menu_timeout_s:.1f}s before start()"
+            )
+        if abort_check is not None:
+            reason = abort_check()
+            if reason:
+                return _cancelled(reason)
+        if state is not None and state.in_post_start_cooldown():
+            return False
+        client.start(deck=deck_norm, stake=stake_norm, seed=seed)
+        if state is not None:
+            state.mark_started()
+        return True
+    finally:
+        if state is not None:
+            state.end_transition()
 
 
 _RANK_SHORT: dict[str, str] = {
@@ -699,6 +1047,7 @@ def describe_action(
             "action_label": f"Use {name}",
             "target_area": "consumables",
             "target_indices": [idx],
+            "hand_targets": _selected_hand_targets(action),
         }
     if op == "SellCard" and len(action) >= 3:
         area = str(action[1])
@@ -719,6 +1068,7 @@ def describe_action(
             "action_label": f"Pick {name}",
             "target_area": "pack",
             "target_indices": [idx],
+            "hand_targets": _selected_hand_targets(action),
         }
     return {
         "action_kind": "other",
@@ -883,24 +1233,43 @@ def run_agent(argv: list[str] | None = None) -> int:
             log_orig_out, log_orig_err, log_handles = _configure_stdio_logging(args.log_file)
         if args.max_steps < 0:
             parser.error("--max-steps must be >= 0")
-        if args.delay_ms < 0:
-            parser.error("--delay-ms must be >= 0")
-        if args.timeout_s <= 0:
-            parser.error("--timeout-s must be > 0")
-        if args.restart_delay_s < 0:
-            parser.error("--restart-delay-s must be >= 0")
-        if args.menu_wait_s < 0:
-            parser.error("--menu-wait-s must be >= 0")
-        if args.menu_poll_s < 0:
-            parser.error("--menu-poll-s must be >= 0")
-        if args.pack_wait_s < 0:
-            parser.error("--pack-wait-s must be >= 0")
-        if args.pack_poll_s <= 0:
-            parser.error("--pack-poll-s must be > 0")
-        if args.wait_for_server_timeout_s < 0:
-            parser.error("--wait-for-server-timeout-s must be >= 0")
+        if args.menu_stable_polls < 1:
+            parser.error("--menu-stable-polls must be >= 1")
         if args.disconnect_threshold < 1:
             parser.error("--disconnect-threshold must be >= 1")
+
+        def _validate_float_arg(flag: str, value: float, *, positive: bool) -> None:
+            if not math.isfinite(value):
+                parser.error(f"{flag} must be a finite number")
+            if positive:
+                if value <= 0:
+                    parser.error(f"{flag} must be > 0")
+            elif value < 0:
+                parser.error(f"{flag} must be >= 0")
+
+        _validate_float_arg("--delay-ms", args.delay_ms, positive=False)
+        _validate_float_arg("--timeout-s", args.timeout_s, positive=True)
+        _validate_float_arg("--restart-delay-s", args.restart_delay_s, positive=False)
+        _validate_float_arg("--menu-wait-s", args.menu_wait_s, positive=False)
+        _validate_float_arg("--menu-poll-s", args.menu_poll_s, positive=False)
+        _validate_float_arg("--menu-cooldown-s", args.menu_cooldown_s, positive=False)
+        _validate_float_arg(
+            "--post-start-cooldown-s", args.post_start_cooldown_s, positive=False
+        )
+        _validate_float_arg("--pack-wait-s", args.pack_wait_s, positive=False)
+        _validate_float_arg("--pack-poll-s", args.pack_poll_s, positive=True)
+        _validate_float_arg(
+            "--wait-for-server-timeout-s", args.wait_for_server_timeout_s, positive=False
+        )
+        _validate_float_arg(
+            "--wait-for-server-poll-s", args.wait_for_server_poll_s, positive=True
+        )
+        _validate_float_arg(
+            "--restart-retry-base-s", args.restart_retry_base_s, positive=True
+        )
+        _validate_float_arg(
+            "--restart-retry-max-s", args.restart_retry_max_s, positive=True
+        )
 
         lock: SingleInstanceLock | None = None
         if args.single_instance_lock:
@@ -913,7 +1282,7 @@ def run_agent(argv: list[str] | None = None) -> int:
                 return 0
 
         try:
-            return _run_agent_locked(args)
+            return _run_agent_locked(args, lock=lock)
         finally:
             if lock is not None:
                 lock.release()
@@ -930,7 +1299,11 @@ def run_agent(argv: list[str] | None = None) -> int:
         _restore_stdio_logging(guard_orig_out, guard_orig_err, guard_handles)
 
 
-def _run_agent_locked(args: argparse.Namespace) -> int:
+def _run_agent_locked(
+    args: argparse.Namespace,
+    *,
+    lock: SingleInstanceLock | None = None,
+) -> int:
     client = BalatroBotRPCClient(base_url=args.url, timeout=args.timeout_s)
 
     if args.dump_gamestate:
@@ -977,7 +1350,8 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     print(
         f"[balatrobot] connected url={args.url} device={resolved_device} "
         f"obs_version={policy.obs_version} weights={ema_note} "
-        f"timeout_s={args.timeout_s} auto_restart={bool(args.auto_restart)}"
+        f"timeout_s={args.timeout_s} auto_restart={bool(args.auto_restart)} "
+        f"repeat_last_run={bool(getattr(args, 'repeat_last_run', False))}"
     )
     if hud_state_path is not None:
         print(f"[balatrobot] hud state={hud_state_path} control={hud_control_path}")
@@ -1002,6 +1376,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     last_action_label = "-"
     last_target_area = "none"
     last_target_indices: list[int] = []
+    last_hand_targets: list[int] = []
+    last_target_source = "none"
+    last_target_mask = 0
+    last_rerolls_this_shop = 0
+    last_reroll_guard_overridden = False
     top_candidates: list[dict[str, Any]] = []
     recent_actions: list[str] = []
     last_inference_ms = 0.0
@@ -1009,6 +1388,28 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     last_ante = 1
     last_round = 0
     run_active = False
+    startup_transition_attempted = False
+    repeat_last_run = bool(getattr(args, "repeat_last_run", False))
+    cli_deck = normalize_deck_for_start(args.deck)
+    cli_stake = normalize_stake_for_start(args.stake)
+    if cli_deck is None or cli_stake is None:
+        print(
+            f"[balatrobot] warning: invalid CLI deck/stake ignored for start RPC: "
+            f"deck={args.deck!r} stake={args.stake!r}",
+            file=sys.stderr,
+        )
+    last_deck: str | None = None if repeat_last_run else cli_deck
+    last_stake: str | None = None if repeat_last_run else cli_stake
+    restart_failure_count = 0
+    restart_backoff_until = 0.0
+    last_restart_error: str | None = None
+    handled_terminal_fp: str | None = None
+    terminal_wait_logged_fp: str | None = None
+    restart_pending = False
+    restart_heartbeat_at = 0.0
+    transition_state = TransitionState(
+        post_start_cooldown_s=float(getattr(args, "post_start_cooldown_s", 4.5))
+    )
     exit_code = 0
     joker_reorder_stats: dict[str, int] = {
         "joker_reorders_attempted": 0,
@@ -1031,6 +1432,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 "action_label": last_action_label,
                 "target_area": last_target_area,
                 "target_indices": list(last_target_indices),
+                "hand_targets": list(last_hand_targets),
+                "target_source": last_target_source,
+                "target_mask": int(last_target_mask),
+                "rerolls_this_shop": int(last_rerolls_this_shop),
+                "reroll_guard_overridden": bool(last_reroll_guard_overridden),
                 "top_candidates": list(top_candidates),
                 "recent_actions": list(recent_actions),
                 "phase": last_phase,
@@ -1040,9 +1446,18 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 "losses": losses,
                 "auto_restart": auto_restart,
                 "paused": paused,
+                "repeat_last_run": repeat_last_run,
+                "last_deck": last_deck,
+                "last_stake": last_stake,
+                "restart_pending": bool(restart_pending),
+                "restart_failure_count": int(restart_failure_count),
+                "last_restart_error": last_restart_error,
+                "restart_backoff_s": round(
+                    max(0.0, restart_backoff_until - time.monotonic()), 3
+                ),
                 "inference_ms": round(float(last_inference_ms), 2),
-                "deck": str(args.deck),
-                "stake": str(args.stake),
+                "deck": last_deck if last_deck is not None else str(args.deck),
+                "stake": last_stake if last_stake is not None else str(args.stake),
                 "joker_reorders_attempted": int(
                     joker_reorder_stats["joker_reorders_attempted"]
                 ),
@@ -1065,19 +1480,404 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
         token = ctrl.get("seq", ctrl.get("updated_at"))
         if "paused" in ctrl and isinstance(ctrl["paused"], bool):
             paused = bool(ctrl["paused"])
-        if token != last_control_token:
+        if token is None or token != last_control_token:
             last_control_token = token
             if "auto_restart" in ctrl and isinstance(ctrl["auto_restart"], bool):
                 auto_restart = bool(ctrl["auto_restart"])
 
-    _emit_hud("PAUSED" if paused else "RUNNING")
+    def _wait_status() -> str:
+        if paused:
+            return "PAUSED"
+        if not auto_restart:
+            return "AUTO:OFF"
+        return "IDLE"
+
+    def _sleep_with_heartbeat(seconds: float) -> None:
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            _sync_hud_control()
+            if lock is not None:
+                lock.refresh()
+            _emit_hud(_wait_status())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0 or paused:
+                return
+            time.sleep(min(0.2, remaining))
+
+    def _restart_abort_reason() -> str | None:
+        nonlocal restart_heartbeat_at
+        _sync_hud_control()
+        if lock is not None:
+            lock.refresh()
+        now = time.monotonic()
+        if now - restart_heartbeat_at >= 0.5:
+            restart_heartbeat_at = now
+            _emit_hud(_wait_status())
+        if paused:
+            return "paused"
+        if not auto_restart:
+            return "auto_restart_off"
+        return None
+
+    def _attempt_restart_transition(
+        deck: str | None,
+        stake: str | None,
+        *,
+        reason: str,
+        step: int,
+        raw_state: str,
+    ) -> str:
+        nonlocal restart_failure_count, restart_backoff_until, last_restart_error
+        nonlocal startup_transition_attempted, last_state_fp, restart_pending
+        if not deck or not stake:
+            _append_jsonl(
+                args.log_jsonl,
+                {
+                    "timestamp": _utc_now(),
+                    "step": step,
+                    "action": None,
+                    "wait": "waiting_for_last_run_identity",
+                    "reason": reason,
+                    "raw_state": raw_state,
+                    "last_deck": last_deck,
+                    "last_stake": last_stake,
+                    "repeat_last_run": repeat_last_run,
+                },
+            )
+            return "waiting_identity"
+        now = time.monotonic()
+        if transition_state.transition_in_progress or transition_state.in_post_start_cooldown():
+            _append_jsonl(
+                args.log_jsonl,
+                {
+                    "timestamp": _utc_now(),
+                    "step": step,
+                    "action": None,
+                    "wait": "restart_blocked_by_transition_guard",
+                    "reason": reason,
+                    "raw_state": raw_state,
+                    "last_deck": deck,
+                    "last_stake": stake,
+                    "transition_in_progress": bool(
+                        transition_state.transition_in_progress
+                    ),
+                    "post_start_cooldown": bool(
+                        transition_state.in_post_start_cooldown()
+                    ),
+                },
+            )
+            return "blocked"
+        if now < restart_backoff_until:
+            return "backoff"
+        if args.restart_delay_s > 0:
+            _sleep_with_heartbeat(float(args.restart_delay_s))
+            abort_reason = _restart_abort_reason()
+            if abort_reason is not None:
+                transition_state.last_cancel_reason = abort_reason
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "action": None,
+                        "wait": (
+                            "paused_no_restart"
+                            if abort_reason == "paused"
+                            else "auto_restart_off"
+                        ),
+                        "reason": reason,
+                        "raw_state": raw_state,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
+                        "restart_pending": bool(restart_pending),
+                    },
+                )
+                transition_state.last_cancel_reason = None
+                return "cancelled_control"
+            try:
+                gs = client.gamestate()
+            except (
+                BalatroBotRPCError,
+                BalatroBotTransportError,
+                BalatroBotProtocolError,
+            ) as exc:
+                restart_failure_count += 1
+                last_restart_error = f"{type(exc).__name__}: {exc}"
+                base_s = max(0.001, float(getattr(args, "restart_retry_base_s", 1.0)))
+                max_s = max(base_s, float(getattr(args, "restart_retry_max_s", 30.0)))
+                delay_s = min(max_s, base_s * (2 ** min(restart_failure_count - 1, 8)))
+                restart_backoff_until = time.monotonic() + delay_s
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "action": None,
+                        "wait": "restart_failed",
+                        "reason": reason,
+                        "raw_state": raw_state,
+                        "error": last_restart_error,
+                        "restart_failure_count": int(restart_failure_count),
+                        "backoff_s": round(delay_s, 3),
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
+                        "restart_pending": bool(restart_pending),
+                    },
+                )
+                return "failed"
+            if is_active_run_raw_state(raw_gamestate_state(gs)):
+                print(
+                    "[balatrobot] manual new run detected during restart wait; "
+                    "cancelling scheduled auto-restart.",
+                    flush=True,
+                )
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "action": None,
+                        "wait": "auto_restart_cancelled_manual_run",
+                        "reason": reason,
+                        "raw_state": raw_state,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                    },
+                )
+                restart_failure_count = 0
+                restart_backoff_until = 0.0
+                last_restart_error = None
+                restart_pending = False
+                transition_state.last_cancel_reason = None
+                return "cancelled_manual"
+        try:
+            restarted = _restart_run(
+                client,
+                deck=deck,
+                stake=stake,
+                seed=args.seed,
+                menu_timeout_s=float(args.menu_wait_s),
+                menu_poll_s=float(args.menu_poll_s),
+                menu_stable_polls=int(getattr(args, "menu_stable_polls", 2)),
+                menu_cooldown_s=float(getattr(args, "menu_cooldown_s", 0.5)),
+                transition_state=transition_state,
+                abort_check=_restart_abort_reason,
+            )
+        except (
+            BalatroBotRPCError,
+            BalatroBotTransportError,
+            BalatroBotProtocolError,
+            ValueError,
+        ) as exc:
+            restart_failure_count += 1
+            last_restart_error = f"{type(exc).__name__}: {exc}"
+            base_s = max(0.001, float(getattr(args, "restart_retry_base_s", 1.0)))
+            max_s = max(base_s, float(getattr(args, "restart_retry_max_s", 30.0)))
+            delay_s = min(max_s, base_s * (2 ** min(restart_failure_count - 1, 8)))
+            restart_backoff_until = time.monotonic() + delay_s
+            print(
+                f"[balatrobot] auto-restart failed (attempt={restart_failure_count}, "
+                f"backoff={delay_s:.2f}s): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            _append_jsonl(
+                args.log_jsonl,
+                {
+                    "timestamp": _utc_now(),
+                    "step": step,
+                    "action": None,
+                    "wait": "restart_failed",
+                    "reason": reason,
+                    "raw_state": raw_state,
+                    "error": last_restart_error,
+                    "restart_failure_count": int(restart_failure_count),
+                    "backoff_s": round(delay_s, 3),
+                    "last_deck": last_deck,
+                    "last_stake": last_stake,
+                    "repeat_last_run": repeat_last_run,
+                    "transition_in_progress": bool(
+                        transition_state.transition_in_progress
+                    ),
+                    "post_start_cooldown": bool(
+                        transition_state.in_post_start_cooldown()
+                    ),
+                },
+            )
+            return "failed"
+        if not restarted:
+            cancel_reason = transition_state.last_cancel_reason
+            transition_state.last_cancel_reason = None
+            if cancel_reason == "manual_run_detected":
+                print(
+                    "[balatrobot] manual new run detected during restart wait; "
+                    "cancelling scheduled auto-restart.",
+                    flush=True,
+                )
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "action": None,
+                        "wait": "auto_restart_cancelled_manual_run",
+                        "reason": reason,
+                        "raw_state": raw_state,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                    },
+                )
+                restart_failure_count = 0
+                restart_backoff_until = 0.0
+                last_restart_error = None
+                restart_pending = False
+                return "cancelled_manual"
+            if cancel_reason in ("paused", "auto_restart_off"):
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "action": None,
+                        "wait": (
+                            "paused_no_restart"
+                            if cancel_reason == "paused"
+                            else "auto_restart_off"
+                        ),
+                        "reason": reason,
+                        "raw_state": raw_state,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
+                        "restart_pending": bool(restart_pending),
+                    },
+                )
+                return "cancelled_control"
+            _append_jsonl(
+                args.log_jsonl,
+                {
+                    "timestamp": _utc_now(),
+                    "step": step,
+                    "action": None,
+                    "wait": "restart_blocked_by_transition_guard",
+                    "reason": reason,
+                    "raw_state": raw_state,
+                    "last_deck": last_deck,
+                    "last_stake": last_stake,
+                    "transition_in_progress": bool(
+                        transition_state.transition_in_progress
+                    ),
+                    "post_start_cooldown": bool(
+                        transition_state.in_post_start_cooldown()
+                    ),
+                },
+            )
+            return "blocked"
+        restart_failure_count = 0
+        restart_backoff_until = 0.0
+        last_restart_error = None
+        transition_state.last_cancel_reason = None
+        startup_transition_attempted = True
+        restart_pending = False
+        last_state_fp = None
+        rejected_actions.clear()
+        print(
+            f"[balatrobot] auto-restarted run deck={deck} stake={stake} "
+            f"(W={wins}/L={losses}).",
+            flush=True,
+        )
+        return "restarted"
+
+    def _observe_run_identity_and_cancel(
+        snapshot: dict[str, Any], *, step: int, raw_state: str
+    ) -> None:
+        nonlocal last_deck, last_stake, handled_terminal_fp, terminal_wait_logged_fp
+        nonlocal restart_pending, restart_failure_count, restart_backoff_until
+        nonlocal last_restart_error, startup_transition_attempted, last_state_fp
+        phase_now = str(snapshot.get("phase") or "")
+        if phase_now not in (
+            "blind_select",
+            "selecting_hand",
+            "round_eval",
+            "shop",
+            "pack_opening",
+        ):
+            return
+        deck_norm, stake_norm = run_identity_from_snapshot(snapshot)
+        if deck_norm != last_deck or stake_norm != last_stake:
+            if deck_norm is not None and stake_norm is not None:
+                print(
+                    f"[balatrobot] last run identity updated: "
+                    f"deck={deck_norm} stake={stake_norm}",
+                    flush=True,
+                )
+            else:
+                print(
+                    "[balatrobot] warning: incomplete in-run deck/stake identity; "
+                    "last run memory cleared until a valid identity is observed.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            last_deck, last_stake = deck_norm, stake_norm
+        if (
+            restart_pending
+            or restart_failure_count > 0
+            or restart_backoff_until > 0.0
+            or transition_state.last_cancel_reason == "manual_run_detected"
+        ):
+            print(
+                "[balatrobot] active in-run state detected; "
+                "cancelling pending auto-restart/backoff.",
+                flush=True,
+            )
+            _append_jsonl(
+                args.log_jsonl,
+                {
+                    "timestamp": _utc_now(),
+                    "step": step,
+                    "action": None,
+                    "wait": "auto_restart_cancelled_manual_run",
+                    "reason": "active_in_run_state",
+                    "raw_state": raw_state,
+                    "last_deck": last_deck,
+                    "last_stake": last_stake,
+                },
+            )
+        if (
+            handled_terminal_fp is not None
+            or restart_pending
+            or restart_failure_count > 0
+            or restart_backoff_until > 0.0
+            or transition_state.last_cancel_reason == "manual_run_detected"
+        ):
+            handled_terminal_fp = None
+            terminal_wait_logged_fp = None
+            restart_pending = False
+            restart_failure_count = 0
+            restart_backoff_until = 0.0
+            last_restart_error = None
+            transition_state.last_cancel_reason = None
+            startup_transition_attempted = True
+            last_state_fp = None
+
+    _emit_hud(
+        _wait_status()
+        if repeat_last_run
+        else ("PAUSED" if paused else "RUNNING")
+    )
     try:
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
             while paused:
+                if lock is not None:
+                    lock.refresh()
                 _emit_hud("PAUSED")
                 time.sleep(0.2)
                 _sync_hud_control()
+            if lock is not None:
+                lock.refresh()
 
             step += 1
             t_gs0 = time.perf_counter()
@@ -1112,8 +1912,232 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 exit_code = 1
                 break
             gamestate_rpc_ms = (time.perf_counter() - t_gs0) * 1000.0
+            raw_state = raw_gamestate_state(gamestate)
+            if raw_state in ("MENU", "UNKNOWN"):
+                _sync_hud_control()
+                in_cooldown = transition_state.in_post_start_cooldown()
+                now = time.monotonic()
+                wait_s = max(
+                    IDLE_BACKOFF_MIN_S,
+                    (args.delay_ms / 1000.0)
+                    if (args.mode == "auto" and args.delay_ms > 0)
+                    else 0.0,
+                )
+                if in_cooldown:
+                    rem_cd = transition_state.post_start_cooldown_remaining_s()
+                    wait_s = max(
+                        wait_s,
+                        min(0.2, max(IDLE_BACKOFF_MIN_S, rem_cd)),
+                    )
+                if (
+                    restart_pending
+                    and auto_restart
+                    and not paused
+                    and now < restart_backoff_until
+                ):
+                    wait_s = max(wait_s, max(0.0, restart_backoff_until - now))
+                can_transition = (
+                    raw_state == "MENU"
+                    and auto_restart
+                    and not paused
+                    and not args.dry_run
+                    and not in_cooldown
+                    and not transition_state.transition_in_progress
+                    and now >= restart_backoff_until
+                )
+                if repeat_last_run:
+                    if can_transition and restart_pending and last_deck and last_stake:
+                        restart_status = _attempt_restart_transition(
+                            last_deck,
+                            last_stake,
+                            reason="menu",
+                            step=step,
+                            raw_state=raw_state,
+                        )
+                        if restart_status == "restarted":
+                            _emit_hud("RUNNING")
+                            continue
+                        if restart_status == "cancelled_manual":
+                            handled_terminal_fp = None
+                            terminal_wait_logged_fp = None
+                            last_state_fp = None
+                            _emit_hud(_wait_status())
+                            _sleep_with_heartbeat(wait_s)
+                            continue
+                        if restart_status == "cancelled_control":
+                            _emit_hud(_wait_status())
+                            if paused:
+                                continue
+                            _sleep_with_heartbeat(wait_s)
+                            continue
+                        _emit_hud(_wait_status())
+                        backoff_rem = max(
+                            0.0, restart_backoff_until - time.monotonic()
+                        )
+                        _sleep_with_heartbeat(max(wait_s, backoff_rem))
+                        continue
+                    if (
+                        raw_state == "MENU"
+                        and auto_restart
+                        and not (last_deck and last_stake)
+                    ):
+                        wait_label = "waiting_for_last_run_identity"
+                    elif (
+                        raw_state == "MENU"
+                        and auto_restart
+                        and restart_pending
+                    ):
+                        wait_label = "restart_pending_backoff"
+                    else:
+                        wait_label = f"raw_state_{raw_state.lower()}"
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": {"phase": raw_state.lower()},
+                            "action": None,
+                            "wait": wait_label,
+                            "last_deck": last_deck,
+                            "last_stake": last_stake,
+                            "repeat_last_run": repeat_last_run,
+                            "restart_pending": bool(restart_pending),
+                            "auto_restart": auto_restart,
+                            "paused": paused,
+                            "transition_in_progress": bool(
+                                transition_state.transition_in_progress
+                            ),
+                            "post_start_cooldown": bool(in_cooldown),
+                            "dry_run": bool(args.dry_run),
+                        },
+                    )
+                    _emit_hud(_wait_status())
+                    if args.dry_run:
+                        break
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+
+                if (
+                    raw_state == "MENU"
+                    and not run_active
+                    and (restart_pending or not startup_transition_attempted)
+                    and auto_restart
+                    and not paused
+                    and not args.dry_run
+                    and not in_cooldown
+                    and not transition_state.transition_in_progress
+                    and now >= restart_backoff_until
+                ):
+                    restart_pending = True
+                    restart_status = _attempt_restart_transition(
+                        cli_deck or last_deck,
+                        cli_stake or last_stake,
+                        reason="startup",
+                        step=step,
+                        raw_state=raw_state,
+                    )
+                    print(
+                        f"[balatrobot] startup MENU transition "
+                        f"started={restart_status == 'restarted'} "
+                        f"(stable_polls={int(getattr(args, 'menu_stable_polls', 2))}, "
+                        f"cooldown_s={float(getattr(args, 'menu_cooldown_s', 0.5)):.2f}).",
+                        flush=True,
+                    )
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": {"phase": raw_state.lower()},
+                            "action": None,
+                            "startup_transition": "menu_start",
+                            "transition_started": restart_status == "restarted",
+                            "transition_in_progress": bool(
+                                transition_state.transition_in_progress
+                            ),
+                            "post_start_cooldown": bool(
+                                transition_state.in_post_start_cooldown()
+                            ),
+                            "dry_run": bool(args.dry_run),
+                        },
+                    )
+                    if restart_status in (
+                        "failed",
+                        "backoff",
+                        "blocked",
+                        "waiting_identity",
+                    ):
+                        _emit_hud(_wait_status())
+                        backoff_rem = max(
+                            0.0, restart_backoff_until - time.monotonic()
+                        )
+                        _sleep_with_heartbeat(max(wait_s, backoff_rem))
+                    elif restart_status == "cancelled_manual":
+                        handled_terminal_fp = None
+                        terminal_wait_logged_fp = None
+                        last_state_fp = None
+                        _emit_hud(_wait_status())
+                        _sleep_with_heartbeat(wait_s)
+                    elif restart_status == "cancelled_control":
+                        _emit_hud(_wait_status())
+                        if not paused:
+                            _sleep_with_heartbeat(wait_s)
+                    continue
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": {"phase": raw_state.lower()},
+                        "action": None,
+                        "wait": f"raw_state_{raw_state.lower()}",
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
+                        "restart_pending": bool(restart_pending),
+                        "auto_restart": auto_restart,
+                        "paused": paused,
+                        "transition_in_progress": bool(
+                            transition_state.transition_in_progress
+                        ),
+                        "post_start_cooldown": bool(in_cooldown),
+                        "dry_run": bool(args.dry_run),
+                    },
+                )
+                _emit_hud(_wait_status())
+                if args.dry_run:
+                    break
+                _sleep_with_heartbeat(wait_s)
+                continue
             try:
                 snapshot, mask = state_translator.translate(gamestate)
+            except StateTranslationError as exc:
+                print(
+                    f"[balatrobot] unsupported gamestate phase/state (fail-safe wait): "
+                    f"raw_state={raw_state or 'UNKNOWN'}: {exc}",
+                    file=sys.stderr,
+                )
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": {"phase": raw_state.lower() if raw_state else "unknown"},
+                        "action": None,
+                        "wait": "unsupported_gamestate_phase",
+                        "raw_state": raw_state,
+                        "error": f"state_translation: {type(exc).__name__}: {exc}",
+                        "dry_run": bool(args.dry_run),
+                    },
+                )
+                if args.dry_run:
+                    break
+                wait_s = max(
+                    IDLE_BACKOFF_MIN_S,
+                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
+                )
+                time.sleep(min(wait_s, 1.0))
+                continue
             except Exception as exc:
                 print(
                     f"[balatrobot] state translation failed: {type(exc).__name__}: {exc}",
@@ -1129,6 +2153,8 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 )
                 exit_code = 1
                 break
+
+            _observe_run_identity_and_cancel(snapshot, step=step, raw_state=raw_state)
 
             if snapshot.get("phase") == "pack_opening" and not snapshot_has_pack_cards(snapshot):
                 pack_wait_s = float(args.pack_wait_s)
@@ -1226,26 +2252,13 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
             last_phase = str(summary.get("phase") or "-")
             last_ante = int(summary.get("ante") or 1)
             last_round = int(summary.get("round") or 0)
-            raw_state = str(gamestate.get("state") or gamestate.get("phase") or "").upper()
-            is_won = bool(snapshot.get("won")) or raw_state == "GAME_WON"
-            is_terminal = snapshot.get("phase") == "game_over" or is_won
-
-            if is_terminal:
-                if is_won:
-                    wins += 1
-                    run_outcome = "win"
-                elif raw_state == "GAME_OVER" or run_active:
-                    losses += 1
-                    run_outcome = "loss"
-                else:
-                    run_outcome = "menu"
-                run_active = False
-                last_action = f"RUN_{run_outcome.upper()}"
-                print(
-                    f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
-                    f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
-                    flush=True,
-                )
+            terminal_outcome = terminal_outcome_for_gamestate(gamestate, snapshot)
+            in_post_start_cooldown = transition_state.in_post_start_cooldown()
+            if in_post_start_cooldown and (
+                terminal_outcome is not None
+                or snapshot.get("phase") == "game_over"
+                or bool(snapshot.get("won"))
+            ):
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -1253,43 +2266,245 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         "step": step,
                         "state": summary,
                         "action": None,
-                        "inference_ms": 0.0,
-                        "rpc_ms": round(gamestate_rpc_ms, 3),
+                        "wait": "post_start_cooldown_terminal_suppressed",
+                        "raw_state": raw_state,
+                        "terminal_outcome": terminal_outcome,
+                        "transition_in_progress": bool(
+                            transition_state.transition_in_progress
+                        ),
+                        "post_start_cooldown_remaining_s": round(
+                            transition_state.post_start_cooldown_remaining_s(), 3
+                        ),
                         "dry_run": bool(args.dry_run),
-                        "terminal": True,
-                        "outcome": run_outcome,
-                        "wins": wins,
-                        "losses": losses,
                     },
                 )
-                _emit_hud("RUNNING" if auto_restart else "DISCONNECTED")
-                if auto_restart and not args.dry_run:
-                    if args.restart_delay_s > 0:
-                        time.sleep(args.restart_delay_s)
-                    try:
-                        _restart_run(
-                            client,
-                            deck=str(args.deck),
-                            stake=str(args.stake),
-                            seed=args.seed,
-                            menu_timeout_s=float(args.menu_wait_s),
-                            menu_poll_s=float(args.menu_poll_s),
+                if args.dry_run:
+                    break
+                if args.mode == "auto" and args.delay_ms > 0:
+                    time.sleep(args.delay_ms / 1000.0)
+                else:
+                    time.sleep(
+                        min(
+                            0.2,
+                            max(
+                                0.05,
+                                transition_state.post_start_cooldown_remaining_s(),
+                            ),
                         )
-                        print(
-                            f"[balatrobot] auto-restarted run deck={args.deck} "
-                            f"stake={args.stake} (W={wins}/L={losses}).",
-                            flush=True,
+                    )
+                continue
+            if snapshot.get("phase") == "game_over" and terminal_outcome is None:
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": summary,
+                        "action": None,
+                        "wait": "non_terminal_game_over_phase",
+                        "raw_state": raw_state,
+                        "dry_run": bool(args.dry_run),
+                    },
+                )
+                if args.dry_run:
+                    break
+                if args.mode == "auto" and args.delay_ms > 0:
+                    time.sleep(args.delay_ms / 1000.0)
+                continue
+
+            if terminal_outcome is not None:
+                terminal_fp = (
+                    f"{raw_state}|{terminal_outcome}|"
+                    f"{_gamestate_fingerprint(snapshot)}"
+                )
+                if terminal_fp != handled_terminal_fp:
+                    handled_terminal_fp = terminal_fp
+                    terminal_wait_logged_fp = None
+                    restart_pending = True
+                    if terminal_outcome == "win":
+                        wins += 1
+                    else:
+                        losses += 1
+                    run_outcome = terminal_outcome
+                    last_action = f"RUN_{run_outcome.upper()}"
+                    print(
+                        f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
+                        f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
+                        flush=True,
+                    )
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "action": None,
+                            "inference_ms": 0.0,
+                            "rpc_ms": round(gamestate_rpc_ms, 3),
+                            "dry_run": bool(args.dry_run),
+                            "terminal": True,
+                            "outcome": run_outcome,
+                            "wins": wins,
+                            "losses": losses,
+                            "last_deck": last_deck,
+                            "last_stake": last_stake,
+                            "repeat_last_run": repeat_last_run,
+                            "auto_restart": auto_restart,
+                            "paused": paused,
+                            "auto_restart_off": not auto_restart,
+                        },
+                    )
+                run_active = False
+                _sync_hud_control()
+                if args.dry_run:
+                    _emit_hud(_wait_status() if not auto_restart else "RUNNING")
+                    break
+                if paused or not auto_restart:
+                    wait_label = "paused_no_restart" if paused else "auto_restart_off"
+                    if terminal_wait_logged_fp != terminal_fp:
+                        terminal_wait_logged_fp = terminal_fp
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": summary,
+                                "action": None,
+                                "wait": wait_label,
+                                "raw_state": raw_state,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "restart_pending": bool(restart_pending),
+                                "auto_restart": auto_restart,
+                                "paused": paused,
+                            },
                         )
-                    except (
-                        BalatroBotRPCError,
-                        BalatroBotTransportError,
-                        BalatroBotProtocolError,
-                    ) as exc:
-                        print(f"[balatrobot] auto-restart failed: {exc}", file=sys.stderr)
-                        exit_code = 1
-                        break
+                    _emit_hud(_wait_status())
+                    wait_s = max(
+                        IDLE_BACKOFF_MIN_S,
+                        (args.delay_ms / 1000.0)
+                        if (args.mode == "auto" and args.delay_ms > 0)
+                        else 0.0,
+                    )
+                    _sleep_with_heartbeat(wait_s)
                     continue
-                break
+                target_deck = (
+                    last_deck
+                    if repeat_last_run
+                    else (cli_deck or last_deck)
+                )
+                target_stake = (
+                    last_stake
+                    if repeat_last_run
+                    else (cli_stake or last_stake)
+                )
+                if target_deck is None or target_stake is None:
+                    if terminal_wait_logged_fp != terminal_fp:
+                        terminal_wait_logged_fp = terminal_fp
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": summary,
+                                "action": None,
+                                "wait": "waiting_for_last_run_identity",
+                                "raw_state": raw_state,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "restart_pending": bool(restart_pending),
+                                "auto_restart": auto_restart,
+                            },
+                        )
+                    _emit_hud(_wait_status())
+                    wait_s = max(
+                        IDLE_BACKOFF_MIN_S,
+                        (args.delay_ms / 1000.0)
+                        if (args.mode == "auto" and args.delay_ms > 0)
+                        else 0.0,
+                    )
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+                if not restart_pending:
+                    if terminal_wait_logged_fp != terminal_fp:
+                        terminal_wait_logged_fp = terminal_fp
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": summary,
+                                "action": None,
+                                "wait": "waiting_active_run",
+                                "raw_state": raw_state,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "auto_restart": auto_restart,
+                            },
+                        )
+                    _emit_hud(_wait_status())
+                    wait_s = max(
+                        IDLE_BACKOFF_MIN_S,
+                        (args.delay_ms / 1000.0)
+                        if (args.mode == "auto" and args.delay_ms > 0)
+                        else 0.0,
+                    )
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+                restart_status = _attempt_restart_transition(
+                    target_deck,
+                    target_stake,
+                    reason="terminal",
+                    step=step,
+                    raw_state=raw_state,
+                )
+                if restart_status == "restarted":
+                    startup_transition_attempted = True
+                    last_state_fp = None
+                    rejected_actions.clear()
+                    continue
+                if restart_status == "cancelled_manual":
+                    handled_terminal_fp = None
+                    terminal_wait_logged_fp = None
+                    last_state_fp = None
+                    _emit_hud(_wait_status())
+                    wait_s = max(
+                        IDLE_BACKOFF_MIN_S,
+                        (args.delay_ms / 1000.0)
+                        if (args.mode == "auto" and args.delay_ms > 0)
+                        else 0.0,
+                    )
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+                if restart_status == "cancelled_control":
+                    _emit_hud(_wait_status())
+                    if paused:
+                        continue
+                    wait_s = max(
+                        IDLE_BACKOFF_MIN_S,
+                        (args.delay_ms / 1000.0)
+                        if (args.mode == "auto" and args.delay_ms > 0)
+                        else 0.0,
+                    )
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+                _emit_hud(_wait_status())
+                backoff_rem = max(
+                    0.0, restart_backoff_until - time.monotonic()
+                )
+                wait_s = max(
+                    IDLE_BACKOFF_MIN_S,
+                    (args.delay_ms / 1000.0)
+                    if (args.mode == "auto" and args.delay_ms > 0)
+                    else 0.0,
+                )
+                if restart_status in ("failed", "backoff") and backoff_rem > 0.0:
+                    wait_s = max(wait_s, backoff_rem)
+                _sleep_with_heartbeat(wait_s)
+                continue
 
             run_active = True
             state_fp = _gamestate_fingerprint(snapshot)
@@ -1301,11 +2516,14 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
 
             try:
                 t_inf0 = time.perf_counter()
+                physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
                 decision = policy.decide(
                     snapshot,
                     mask,
                     mode=OperationMode.FSD,
                     combat=None,
+                    physics_hint=physics_hint,
+                    probe_detail=probe_detail,
                 )
                 inference_ms = (time.perf_counter() - t_inf0) * 1000.0
             except Exception as exc:
@@ -1325,6 +2543,16 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 exit_code = 1
                 break
 
+            model_target_info = getattr(policy, "last_card_target_info", None)
+            if isinstance(model_target_info, Mapping):
+                model_target_info = dict(model_target_info)
+            else:
+                model_target_info = None
+            reroll_guard_info = getattr(policy, "last_reroll_guard_info", None)
+            if isinstance(reroll_guard_info, Mapping):
+                reroll_guard_info = dict(reroll_guard_info)
+            else:
+                reroll_guard_info = {}
             top_candidates = [
                 {
                     "label": describe_action(list(prop.action), snapshot)["action_label"],
@@ -1365,6 +2593,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     )
                     break
 
+                target_telemetry = _target_telemetry(
+                    chosen_action, model_target_info, used_fallback=used_fallback
+                )
                 joker_reorder_plan: dict[str, Any] | None = None
                 display_commands = list(commands)
                 exec_commands = list(commands)
@@ -1417,6 +2648,17 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     f"rpc={action_desc} infer={inference_ms:.1f}ms "
                     f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
                 )
+                if str(chosen_action[0]) in ("PickPackCard", "UseConsumable") or target_telemetry["hand_targets"]:
+                    line += (
+                        f" hand_targets={json.dumps(target_telemetry['hand_targets'])}"
+                        f" target_source={target_telemetry['target_source']}"
+                        f" target_mask={target_telemetry['target_mask']}"
+                    )
+                if reroll_guard_info:
+                    line += (
+                        f" rerolls_this_shop={int(reroll_guard_info.get('rerolls_this_shop', 0))}"
+                        f" reroll_guard_overridden={bool(reroll_guard_info.get('guard_overridden', False))}"
+                    )
                 if used_fallback:
                     line += f" fallback=({note})"
                 print(line, flush=True)
@@ -1429,6 +2671,15 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     last_action_label = desc["action_label"]
                     last_target_area = desc["target_area"]
                     last_target_indices = desc["target_indices"]
+                    last_hand_targets = list(target_telemetry["hand_targets"])
+                    last_target_source = str(target_telemetry["target_source"])
+                    last_target_mask = int(target_telemetry["target_mask"])
+                    last_rerolls_this_shop = int(
+                        reroll_guard_info.get("rerolls_this_shop", 0)
+                    )
+                    last_reroll_guard_overridden = bool(
+                        reroll_guard_info.get("guard_overridden", False)
+                    )
                     last_inference_ms = inference_ms
                     recent_actions = [last_action_label, *recent_actions][:3]
                     _emit_hud("PAUSED" if paused else "RUNNING")
@@ -1446,6 +2697,16 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                                 {"method": c.method, "params": c.params}
                                 for c in display_commands
                             ],
+                            "hand_targets": list(target_telemetry["hand_targets"]),
+                            "target_source": target_telemetry["target_source"],
+                            "target_mask": int(target_telemetry["target_mask"]),
+                            "rerolls_this_shop": int(
+                                reroll_guard_info.get("rerolls_this_shop", 0)
+                            ),
+                            "reroll_guard_overridden": bool(
+                                reroll_guard_info.get("guard_overridden", False)
+                            ),
+                            "reroll_guard": reroll_guard_info,
                             "joker_reorder": joker_reorder_plan,
                             "joker_reorder_counters": dict(joker_reorder_stats),
                             "p_win": decision.p_win,
@@ -1456,6 +2717,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                             "dry_run": True,
                             "fallback": used_fallback,
                             "fallback_note": note,
+                            "last_deck": last_deck,
+                            "last_stake": last_stake,
+                            "repeat_last_run": repeat_last_run,
                         },
                     )
                     print("[balatrobot] dry-run complete; no action RPC sent.")
@@ -1538,6 +2802,16 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                             {"method": c.method, "params": c.params}
                             for c in exec_commands
                         ],
+                        "hand_targets": list(target_telemetry["hand_targets"]),
+                        "target_source": target_telemetry["target_source"],
+                        "target_mask": int(target_telemetry["target_mask"]),
+                        "rerolls_this_shop": int(
+                            reroll_guard_info.get("rerolls_this_shop", 0)
+                        ),
+                        "reroll_guard_overridden": bool(
+                            reroll_guard_info.get("guard_overridden", False)
+                        ),
+                        "reroll_guard": reroll_guard_info,
                         "joker_reorder": joker_reorder_plan,
                         "joker_reorder_counters": dict(joker_reorder_stats),
                         "p_win": decision.p_win,
@@ -1551,11 +2825,21 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         "error": refusal_error or transport_error,
                         "wins": wins,
                         "losses": losses,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
                     },
                 )
                 if refusal_error is not None:
-                    # Non-fatal RPC refusal: remember for this state and try next legal action.
+                    # Non-fatal RPC refusal: remember for this state and try next legal
+                    # action after a short bounded backoff to avoid a hot-loop.
                     rejected_actions.add(_action_key(chosen_action))
+                    backoff_s = min(
+                        REFUSAL_BACKOFF_MAX_S,
+                        REFUSAL_BACKOFF_BASE_S * float(_attempt + 1),
+                    )
+                    if backoff_s > 0:
+                        time.sleep(backoff_s)
                     continue
                 if transport_error is not None:
                     transport_failed = True
@@ -1569,6 +2853,15 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 last_action_label = desc["action_label"]
                 last_target_area = desc["target_area"]
                 last_target_indices = desc["target_indices"]
+                last_hand_targets = list(target_telemetry["hand_targets"])
+                last_target_source = str(target_telemetry["target_source"])
+                last_target_mask = int(target_telemetry["target_mask"])
+                last_rerolls_this_shop = int(
+                    reroll_guard_info.get("rerolls_this_shop", 0)
+                )
+                last_reroll_guard_overridden = bool(
+                    reroll_guard_info.get("guard_overridden", False)
+                )
                 last_inference_ms = inference_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")
@@ -1598,8 +2891,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
                 rejected_actions.clear()
-                if args.mode == "auto" and args.delay_ms > 0:
-                    time.sleep(args.delay_ms / 1000.0)
+                pacing_s = max(
+                    IDLE_BACKOFF_MIN_S,
+                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
+                )
+                time.sleep(min(pacing_s, 1.0))
                 continue
             if args.mode == "auto" and args.delay_ms > 0:
                 time.sleep(args.delay_ms / 1000.0)

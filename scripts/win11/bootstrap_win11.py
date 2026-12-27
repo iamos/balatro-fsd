@@ -42,6 +42,77 @@ class MissingToolError(RuntimeError):
     """Raised when a required command-line tool is not installed."""
 
 
+def _require_release_mapping(release: Any) -> dict[str, Any]:
+    if not isinstance(release, dict):
+        raise ValueError(
+            "GitHub release metadata must be a JSON object, "
+            f"got {type(release).__name__}"
+        )
+    return release
+
+
+def _require_release_assets(release: dict[str, Any]) -> list[dict[str, Any]]:
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("GitHub release 'assets' must be a list")
+    out: list[dict[str, Any]] = []
+    for index, asset in enumerate(assets):
+        if not isinstance(asset, dict):
+            raise ValueError(
+                f"GitHub release asset[{index}] must be an object, "
+                f"got {type(asset).__name__}"
+            )
+        name = asset.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError(
+                f"GitHub release asset[{index}].name must be a string, "
+                f"got {type(name).__name__}"
+            )
+        size = asset.get("size")
+        if size is not None and (
+            isinstance(size, bool) or not isinstance(size, (int, float))
+        ):
+            raise ValueError(
+                f"GitHub release asset[{index}].size must be numeric, "
+                f"got {type(size).__name__}"
+            )
+        digest = asset.get("digest")
+        if digest is not None and not isinstance(digest, str):
+            raise ValueError(
+                f"GitHub release asset[{index}].digest must be a string, "
+                f"got {type(digest).__name__}"
+            )
+        out.append(asset)
+    return out
+
+
+def _validate_asset_name(asset_name: Any) -> str:
+    if not isinstance(asset_name, str) or not asset_name.strip():
+        raise ValueError("Release asset name must be a non-empty string")
+    if (
+        "/" in asset_name
+        or "\\" in asset_name
+        or ".." in asset_name
+        or asset_name.startswith("-")
+        or any(ord(ch) < 32 for ch in asset_name)
+    ):
+        raise ValueError(f"Unsafe release asset name: {asset_name!r}")
+    return asset_name
+
+
+def _validate_release_tag(tag: Any) -> str:
+    if not isinstance(tag, str) or not tag.strip():
+        raise ValueError("Release tag must be a non-empty string")
+    if (
+        tag.startswith("-")
+        or ".." in tag
+        or any(ch in "/\\*?[] \t\r\n" for ch in tag)
+        or any(ord(ch) < 32 for ch in tag)
+    ):
+        raise ValueError(f"Unsafe release tag: {tag!r}")
+    return tag
+
+
 def sha256_file(path: Path) -> str:
     """Return the lowercase SHA-256 hex digest of *path*."""
     digest = hashlib.sha256()
@@ -93,10 +164,12 @@ def select_checkpoint_asset(
     preferred_name: str | None = None,
 ) -> dict[str, Any]:
     """Choose the checkpoint ``.pt`` release asset (optionally by explicit name)."""
-    assets = release.get("assets") or []
-    if not isinstance(assets, list) or not assets:
+    release = _require_release_mapping(release)
+    assets = _require_release_assets(release)
+    if not assets:
         raise ValueError("GitHub release contains no assets")
-    if preferred_name:
+    if preferred_name is not None:
+        preferred_name = _validate_asset_name(preferred_name)
         for asset in assets:
             if str(asset.get("name") or "") == preferred_name:
                 return asset
@@ -119,7 +192,10 @@ def select_checkpoint_asset(
     if len(candidates) == 1:
         return candidates[0]
 
-    body = str(release.get("body") or "")
+    body_raw = release.get("body")
+    if body_raw is not None and not isinstance(body_raw, str):
+        raise ValueError("GitHub release 'body' must be a string")
+    body = str(body_raw or "")
     mentioned = [asset for asset in candidates if str(asset.get("name")) in body]
     pool = mentioned or candidates
 
@@ -137,12 +213,17 @@ def extract_expected_sha256(
     fetch_asset_text: Callable[[str], str] | None = None,
 ) -> str:
     """Resolve expected SHA-256 from release body or a companion ``.sha256`` asset."""
-    body = str(release.get("body") or "")
+    release = _require_release_mapping(release)
+    asset_name = _validate_asset_name(asset_name)
+    body_raw = release.get("body")
+    if body_raw is not None and not isinstance(body_raw, str):
+        raise ValueError("GitHub release 'body' must be a string")
+    body = str(body_raw or "")
     expected = parse_sha256_from_text(body, asset_name)
     if expected:
         return expected
 
-    assets = release.get("assets") or []
+    assets = _require_release_assets(release)
     sha_suffixes = (".sha256", ".sha256.txt", ".sha256sum")
     candidates: list[str] = []
     for asset in assets:
@@ -183,10 +264,9 @@ def sync_checkpoint_from_release(
 ) -> dict[str, Any]:
     """Verify or download ``artifacts/<asset_name>`` using a release SHA-256."""
     repo = Path(repo_dir)
+    release = _require_release_mapping(release)
     asset = select_checkpoint_asset(release, preferred_asset)
-    asset_name = str(asset.get("name") or "")
-    if not asset_name:
-        raise ValueError("Selected release asset has no name")
+    asset_name = _validate_asset_name(asset.get("name"))
     checkpoint_path = repo / "artifacts" / asset_name
     expected = extract_expected_sha256(
         release, asset_name, fetch_asset_text=fetch_asset_text
@@ -287,17 +367,23 @@ def fetch_release_json(
     which: Callable[[str], str | None] = shutil.which,
 ) -> dict[str, Any]:
     """Fetch release metadata via ``gh release view`` with a GitHub API fallback."""
+    if tag is not None:
+        tag = _validate_release_tag(tag)
     gh = which("gh")
     if gh:
-        command = [gh, "release", "view"]
+        command = [gh, "release", "view", "--json", "tagName,body,assets"]
         if tag:
-            command.append(tag)
-        command += ["--json", "tagName,body,assets"]
+            command += ["--", tag]
         completed = runner(
             command, cwd=str(repo_dir), capture_output=True, text=True, check=False
         )
         if completed.returncode == 0 and completed.stdout.strip():
-            return json.loads(completed.stdout)
+            payload = json.loads(completed.stdout)
+            payload = _require_release_mapping(payload)
+            _require_release_assets(payload)
+            if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
+                payload["tagName"] = payload["tag_name"]
+            return payload
 
     slug = github_slug_from_remote(repo_dir, runner=runner)
     if not slug:
@@ -319,7 +405,9 @@ def fetch_release_json(
     request = urllib.request.Request(api_url, headers=headers)
     with urllib.request.urlopen(request, timeout=30) as response:
         payload = json.loads(response.read().decode("utf-8"))
-    if "tagName" not in payload and "tag_name" in payload:
+    payload = _require_release_mapping(payload)
+    _require_release_assets(payload)
+    if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
         payload["tagName"] = payload["tag_name"]
     return payload
 
@@ -336,9 +424,11 @@ def download_release_asset(
     """Download a release asset using ``gh release download`` or direct HTTPS."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    asset_name = str(asset.get("name") or "")
-    if not asset_name:
-        raise ValueError("Release asset has no name")
+    if tag is not None:
+        tag = _validate_release_tag(tag)
+    if not isinstance(asset, dict):
+        raise ValueError("Release asset must be an object")
+    asset_name = _validate_asset_name(asset.get("name"))
 
     gh = which("gh")
     if gh and tag:
@@ -347,12 +437,13 @@ def download_release_asset(
                 gh,
                 "release",
                 "download",
-                str(tag),
                 "--pattern",
                 asset_name,
                 "--dir",
                 tmp_dir,
                 "--clobber",
+                "--",
+                str(tag),
             ]
             completed = runner(
                 command,

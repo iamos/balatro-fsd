@@ -39,6 +39,10 @@ param(
 
     [switch]$AutoRestart,
 
+    [switch]$NoAutoRestart,
+
+    [switch]$NoRepeatLastRun,
+
     [double]$RestartDelayS = 2.0,
 
     [string]$Deck = "RED",
@@ -56,6 +60,8 @@ param(
     [string]$DumpGamestate = "",
 
     [string]$LogJsonl = "",
+
+    [string]$SingleInstanceLock = "",
 
     [string]$Python = ""
 )
@@ -110,8 +116,16 @@ $AgentArgs = @(
     "--deck", $Deck,
     "--stake", $Stake
 )
-if ($AutoRestart) {
+$AutoRestartEnabled = -not $NoAutoRestart
+if ($PSBoundParameters.ContainsKey("AutoRestart") -and (-not $AutoRestart)) {
+    $AutoRestartEnabled = $false
+}
+$RepeatLastRunEnabled = (-not $NoRepeatLastRun) -and $AutoRestartEnabled
+if ($AutoRestartEnabled) {
     $AgentArgs += "--auto-restart"
+}
+if ($RepeatLastRunEnabled) {
+    $AgentArgs += "--repeat-last-run"
 }
 if ($Seed) {
     $AgentArgs += @("--seed", $Seed)
@@ -119,6 +133,16 @@ if ($Seed) {
 if ($HudDir) {
     $AgentArgs += @("--hud-dir", $HudDir)
 }
+if (-not $SingleInstanceLock) {
+    if ($HudDir) {
+        $SingleInstanceLock = Join-Path $HudDir "fsd_agent.lock"
+    } elseif ($env:APPDATA) {
+        $SingleInstanceLock = Join-Path $env:APPDATA "Balatro\Mods\BalatroFSD_HUD\fsd_agent.lock"
+    } else {
+        $SingleInstanceLock = Join-Path $RepoRoot "artifacts\fsd_agent.lock"
+    }
+}
+$AgentArgs += @("--single-instance-lock", $SingleInstanceLock)
 if ($NoUseEma) {
     $AgentArgs += "--no-use-ema"
 } else {
@@ -134,6 +158,6 @@ if ($LogJsonl) {
     $AgentArgs += @("--log-jsonl", $LogJsonl)
 }
 
-Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestart checkpoint=$Checkpoint"
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled checkpoint=$Checkpoint"
 & $Python -u @AgentArgs
 exit $LASTEXITCODE
