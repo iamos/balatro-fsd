@@ -1038,9 +1038,11 @@ def _encode_boss_context(
             feats[64] = _abs_log_scale(best_chips)
             feats[65] = _abs_log_scale(best_mult)
             blind_chips = float(snapshot.get("blind_chips", 0.0) or 0.0)
+            current_chips = float(snapshot.get("chips", 0.0) or 0.0)
             feats[66] = (
                 1.0
-                if blind_chips > 0.0 and expected_score >= blind_chips
+                if blind_chips > 0.0
+                and current_chips + expected_score >= blind_chips
                 else 0.0
             )
             chips_remaining = max(0.0, blind_chips - float(snapshot.get("chips", 0.0) or 0.0))

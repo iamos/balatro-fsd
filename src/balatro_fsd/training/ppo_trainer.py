@@ -1469,6 +1469,15 @@ def ppo_update(
                         getattr(args, "pwin_tie_score_ratio", False)
                     ),
                     pwin_tie_eps=float(getattr(args, "pwin_tie_eps", 1.0e-4)),
+                    pwin_tie_se_mult=float(
+                        getattr(args, "pwin_tie_se_mult", 1.0)
+                    ),
+                    pwin_tie_metric=str(
+                        getattr(args, "pwin_tie_metric", "score_ratio")
+                    ),
+                    pwin_tie_clear_rate_min_delta=float(
+                        getattr(args, "pwin_tie_clear_rate_min_delta", 0.0625)
+                    ),
                     score_ratio_min_delta=float(
                         getattr(args, "score_ratio_min_delta", 0.02)
                     ),

@@ -720,8 +720,10 @@ fn encode_boss_context(
         if let Some(c) = combat.filter(|_| in_play) {
             feats[64] = abs_log_scale(c.best_chips);
             feats[65] = abs_log_scale(c.best_mult);
-            feats[66] =
-                flag(snapshot.blind_chips > 0.0 && c.expected_score >= snapshot.blind_chips);
+            feats[66] = flag(
+                snapshot.blind_chips > 0.0
+                    && snapshot.chips + c.expected_score >= snapshot.blind_chips,
+            );
             let chips_remaining = (snapshot.blind_chips - snapshot.chips).max(0.0);
             let per_hand = chips_remaining / (snapshot.hands_left.max(1) as f64);
             feats[67] = log_ratio_norm(c.expected_score, chips_remaining);
@@ -1507,6 +1509,46 @@ mod tests {
             encode_deck_summary_context(&snap, None, Some(&clamped), TokenVersion::V7);
         assert_eq!(with_clamped[66], 2.0);
         assert_eq!(with_clamped[67], 0.0);
+    }
+
+    #[test]
+    fn v8_boss_feat66_lethal_clear_includes_accumulated_chips() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/selecting_hand.json"))
+                .expect("fixture json");
+        let mut snap: StateSnapshot =
+            serde_json::from_value(fixture["snapshot"].clone()).expect("fixture snapshot");
+        snap.phase = PhaseKind::SelectingHand;
+        snap.blind_chips = 1000.0;
+        let hint_accum_clear = CombatHint {
+            expected_score: 150.0,
+            clears_blind: false,
+            ..Default::default()
+        };
+        // chips == 0 keeps legacy one-shot behavior (expected < blind -> 0).
+        snap.chips = 0.0;
+        let zero_feats =
+            encode_boss_context(&snap, Some(&hint_accum_clear), TokenVersion::V8Physics);
+        assert_eq!(zero_feats[66], 0.0);
+        let hint_zero_clear = CombatHint {
+            expected_score: 1000.0,
+            ..hint_accum_clear.clone()
+        };
+        let zero_clear_feats =
+            encode_boss_context(&snap, Some(&hint_zero_clear), TokenVersion::V8Physics);
+        assert_eq!(zero_clear_feats[66], 1.0);
+        // chips=900 + expected=150 >= 1000 > 150 -> lethal 1.0.
+        snap.chips = 900.0;
+        let accum_feats =
+            encode_boss_context(&snap, Some(&hint_accum_clear), TokenVersion::V8Physics);
+        assert_eq!(accum_feats[66], 1.0);
+        let hint_accum_short = CombatHint {
+            expected_score: 99.0,
+            ..hint_accum_clear
+        };
+        let short_feats =
+            encode_boss_context(&snap, Some(&hint_accum_short), TokenVersion::V8Physics);
+        assert_eq!(short_feats[66], 0.0);
     }
 
     #[test]

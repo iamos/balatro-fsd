@@ -20,6 +20,7 @@ if _REPO_SRC not in sys.path:
 
 from balatro_fsd.cli_presets import (  # noqa: E402
     FIGHTING_SPIRIT_DEFAULTS,
+    STANDARD_DEFAULTS,
     TRAIN_PRESET_NAMES,
     TRAIN_SCRIPT,
     effective_config_json,
@@ -416,6 +417,35 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0e-4,
         help="GISE P0-2 p_win tie threshold (default 1e-4).",
+    )
+    parser.add_argument(
+        "--pwin-tie-se-mult",
+        type=float,
+        default=float(STANDARD_DEFAULTS["pwin_tie_se_mult"]),
+        help=(
+            "GISE SE-aware p_win tie multiplier: tied when spread <= "
+            "max(pwin_tie_eps, se_mult * combined_se) (default "
+            f"{STANDARD_DEFAULTS['pwin_tie_se_mult']}; 0 disables SE extension)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-tie-metric",
+        choices=["score_ratio", "clear_rate"],
+        default=str(STANDARD_DEFAULTS["pwin_tie_metric"]),
+        help=(
+            "GISE pure-physics tie-break metric on statistically tied combat rows: "
+            "candidate_final_score_ratio or candidate_clear_rate "
+            f"(default {STANDARD_DEFAULTS['pwin_tie_metric']})."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-tie-clear-rate-min-delta",
+        type=float,
+        default=float(STANDARD_DEFAULTS["pwin_tie_clear_rate_min_delta"]),
+        help=(
+            "GISE minimum candidate_clear_rate gain when --pwin-tie-metric=clear_rate "
+            f"(default {STANDARD_DEFAULTS['pwin_tie_clear_rate_min_delta']})."
+        ),
     )
     parser.add_argument(
         "--score-ratio-min-delta",

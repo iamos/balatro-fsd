@@ -1154,6 +1154,27 @@ def _sample_mean_se(scores: Any) -> tuple[float, float]:
     return mean, se
 
 
+def pwin_tie_combined_se(se_a: float, se_b: float) -> float:
+    """Combined candidate SE for two p_win estimates (0 if unavailable)."""
+    a = float(se_a)
+    b = float(se_b)
+    if not (math.isfinite(a) and math.isfinite(b)):
+        return 0.0
+    return math.sqrt(max(0.0, a) ** 2 + max(0.0, b) ** 2)
+
+
+def pwin_tie_threshold(
+    pwin_tie_eps: float, se_mult: float, combined_se: float
+) -> float:
+    """SE-aware p_win tie threshold: max(eps, se_mult * combined_se)."""
+    eps = float(pwin_tie_eps)
+    sm = float(se_mult)
+    cs = float(combined_se)
+    if sm > 0.0 and math.isfinite(cs) and cs > 0.0:
+        return max(eps, sm * cs)
+    return eps
+
+
 def evaluate_significance(
     orig_scores: Sequence[float],
     best_scores: Sequence[float],
@@ -1348,6 +1369,9 @@ class ReviewConfig:
     balanced_combat_frac: float = 0.5
     pwin_tie_score_ratio: bool = False
     pwin_tie_eps: float = 1.0e-4
+    pwin_tie_se_mult: float = 1.0
+    pwin_tie_metric: str = "score_ratio"
+    pwin_tie_clear_rate_min_delta: float = 0.0625
     score_ratio_min_delta: float = 0.02
     cps_single_blind_aux: bool = False
     cps_clear_rate_min_delta: float = 0.0625
@@ -1478,6 +1502,28 @@ class ReviewConfig:
         if not math.isfinite(float(self.pwin_tie_eps)) or self.pwin_tie_eps < 0.0:
             raise ValueError(
                 f"pwin_tie_eps must be finite and >= 0, got {self.pwin_tie_eps}"
+            )
+        if (
+            not math.isfinite(float(self.pwin_tie_se_mult))
+            or self.pwin_tie_se_mult < 0.0
+        ):
+            raise ValueError(
+                "pwin_tie_se_mult must be finite and >= 0, got "
+                f"{self.pwin_tie_se_mult}"
+            )
+        tie_metric = str(self.pwin_tie_metric).strip().lower()
+        if tie_metric not in ("score_ratio", "clear_rate"):
+            raise ValueError(
+                "pwin_tie_metric must be 'score_ratio' or 'clear_rate', got "
+                f"{self.pwin_tie_metric!r}"
+            )
+        if (
+            not math.isfinite(float(self.pwin_tie_clear_rate_min_delta))
+            or self.pwin_tie_clear_rate_min_delta < 0.0
+        ):
+            raise ValueError(
+                "pwin_tie_clear_rate_min_delta must be finite and >= 0, got "
+                f"{self.pwin_tie_clear_rate_min_delta}"
             )
         if (
             not math.isfinite(float(self.score_ratio_min_delta))
@@ -1958,28 +2004,60 @@ class CounterfactualSimulator:
                 pwin_spread = (
                     (max(pwin_vals) - min(pwin_vals)) if pwin_vals else 0.0
                 )
-                if pwin_spread < float(self.config.pwin_tie_eps):
-                    ratios = [stats[i].final_score_ratio for i in valid_indices]
-                    orig_ratio = stats[orig_idx].final_score_ratio
+                max_idx = max(
+                    valid_indices, key=lambda i: (stats[i].mean_pwin, -i)
+                )
+                min_idx = min(
+                    valid_indices, key=lambda i: (stats[i].mean_pwin, i)
+                )
+                combined_se = pwin_tie_combined_se(
+                    stats[max_idx].se_pwin, stats[min_idx].se_pwin
+                )
+                tie_threshold = pwin_tie_threshold(
+                    self.config.pwin_tie_eps,
+                    self.config.pwin_tie_se_mult,
+                    combined_se,
+                )
+                if pwin_spread <= tie_threshold:
+                    tie_metric = str(self.config.pwin_tie_metric).strip().lower()
+                    if tie_metric == "clear_rate":
+                        metric_values = [stats[i].clear_rate for i in valid_indices]
+                        orig_metric = stats[orig_idx].clear_rate
+                        min_delta = float(
+                            self.config.pwin_tie_clear_rate_min_delta
+                        )
+                    else:
+                        metric_values = [
+                            stats[i].final_score_ratio for i in valid_indices
+                        ]
+                        orig_metric = stats[orig_idx].final_score_ratio
+                        min_delta = float(self.config.score_ratio_min_delta)
                     if (
-                        orig_ratio is not None
-                        and all(r is not None for r in ratios)
+                        orig_metric is not None
+                        and all(v is not None for v in metric_values)
                     ):
-                        ratio_best_idx = max(
+                        metric_best_idx = max(
                             valid_indices,
                             key=lambda i: (
-                                float(stats[i].final_score_ratio),
+                                float(
+                                    stats[i].clear_rate
+                                    if tie_metric == "clear_rate"
+                                    else stats[i].final_score_ratio
+                                ),
                                 float(stats[i].mean_pwin),
                                 -i,
                             ),
                         )
+                        best_metric = float(
+                            stats[metric_best_idx].clear_rate
+                            if tie_metric == "clear_rate"
+                            else stats[metric_best_idx].final_score_ratio
+                        )
                         if (
-                            ratio_best_idx != orig_idx
-                            and float(stats[ratio_best_idx].final_score_ratio)
-                            - float(orig_ratio)
-                            >= float(self.config.score_ratio_min_delta)
+                            metric_best_idx != orig_idx
+                            and best_metric - float(orig_metric) >= min_delta
                         ):
-                            best_idx = ratio_best_idx
+                            best_idx = metric_best_idx
                             tie_break_applied = True
             orig_stat = stats[orig_idx]
             best_stat = stats[best_idx]
@@ -5971,6 +6049,11 @@ def build_autopsy_report(
     if bool(config.pwin_tie_score_ratio):
         report["config"]["pwin_tie_score_ratio"] = True
         report["config"]["pwin_tie_eps"] = float(config.pwin_tie_eps)
+        report["config"]["pwin_tie_se_mult"] = float(config.pwin_tie_se_mult)
+        report["config"]["pwin_tie_metric"] = str(config.pwin_tie_metric)
+        report["config"]["pwin_tie_clear_rate_min_delta"] = float(
+            config.pwin_tie_clear_rate_min_delta
+        )
         report["config"]["score_ratio_min_delta"] = float(
             config.score_ratio_min_delta
         )

@@ -602,26 +602,48 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         self.assertEqual(out_shop["groups"]["boss"][0][64:69], [0.0] * 5)
         self.assertGreater(out_shop["groups"]["boss"][0][69], 0.0)
 
-        # one_shot_clear excludes accumulated chips.
-        snap_chips = dict(snap, chips=900.0)
-        c_short = dict(combat, expected_score=950.0)
-        out_short = encode_entity_tokens(
-            snap_chips,
-            combat=c_short,
+        # feats[66] lethal clear: chips + expected_score >= blind_chips
+        # (matches G[178] clears_blind and physics_summary[16] clears_with_chips).
+        snap_zero_chips = dict(snap, chips=0.0)
+        c_below = dict(combat, expected_score=999.0)
+        out_below = encode_entity_tokens(
+            snap_zero_chips,
+            combat=c_below,
             obs_version="v8_physics",
             global_feats=np.zeros(GLOBAL_DIM, dtype=np.float32),
             solver_feats=np.zeros(4, dtype=np.float32),
         )
-        self.assertEqual(out_short["groups"]["boss"][0][66], 0.0)
+        self.assertEqual(out_below["groups"]["boss"][0][66], 0.0)
+        # chips == 0 keeps legacy one-shot behavior exactly.
         c_clear = dict(combat, expected_score=1000.0)
         out_clear = encode_entity_tokens(
-            snap_chips,
+            snap_zero_chips,
             combat=c_clear,
             obs_version="v8_physics",
             global_feats=np.zeros(GLOBAL_DIM, dtype=np.float32),
             solver_feats=np.zeros(4, dtype=np.float32),
         )
         self.assertEqual(out_clear["groups"]["boss"][0][66], 1.0)
+        # Accumulated chips 900 + expected 150 >= 1000 > 150 -> lethal 1.0.
+        snap_chips = dict(snap, chips=900.0)
+        c_accum_clear = dict(combat, expected_score=150.0)
+        out_accum_clear = encode_entity_tokens(
+            snap_chips,
+            combat=c_accum_clear,
+            obs_version="v8_physics",
+            global_feats=np.zeros(GLOBAL_DIM, dtype=np.float32),
+            solver_feats=np.zeros(4, dtype=np.float32),
+        )
+        self.assertEqual(out_accum_clear["groups"]["boss"][0][66], 1.0)
+        c_accum_short = dict(combat, expected_score=99.0)
+        out_accum_short = encode_entity_tokens(
+            snap_chips,
+            combat=c_accum_short,
+            obs_version="v8_physics",
+            global_feats=np.zeros(GLOBAL_DIM, dtype=np.float32),
+            solver_feats=np.zeros(4, dtype=np.float32),
+        )
+        self.assertEqual(out_accum_short["groups"]["boss"][0][66], 0.0)
 
         # Hand levels: 24 appended dims interleaved.
         hl = out["groups"]["hand_levels"][0]

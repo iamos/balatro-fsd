@@ -112,6 +112,9 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertAlmostEqual(cfg.balanced_combat_frac, 0.5)
         self.assertFalse(cfg.pwin_tie_score_ratio)
         self.assertAlmostEqual(cfg.pwin_tie_eps, 1.0e-4)
+        self.assertAlmostEqual(cfg.pwin_tie_se_mult, 1.0)
+        self.assertEqual(cfg.pwin_tie_metric, "score_ratio")
+        self.assertAlmostEqual(cfg.pwin_tie_clear_rate_min_delta, 0.0625)
         self.assertAlmostEqual(cfg.score_ratio_min_delta, 0.02)
         self.assertFalse(cfg.cps_single_blind_aux)
         self.assertAlmostEqual(cfg.cps_clear_rate_min_delta, 0.0625)
@@ -136,6 +139,12 @@ class TestV38gConfigAndCli(unittest.TestCase):
         with self.assertRaises(ValueError):
             ReviewConfig(pwin_tie_eps=-1.0).validate()
         with self.assertRaises(ValueError):
+            ReviewConfig(pwin_tie_se_mult=-0.1).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(pwin_tie_metric="bogus").validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(pwin_tie_clear_rate_min_delta=-0.1).validate()
+        with self.assertRaises(ValueError):
             ReviewConfig(score_ratio_min_delta=-0.1).validate()
 
         if str(REPO / "scripts") not in sys.path:
@@ -148,6 +157,9 @@ class TestV38gConfigAndCli(unittest.TestCase):
         )
         self.assertTrue(cfg_default.balanced_extraction)
         self.assertTrue(cfg_default.pwin_tie_score_ratio)
+        self.assertAlmostEqual(cfg_default.pwin_tie_se_mult, 1.0)
+        self.assertEqual(cfg_default.pwin_tie_metric, "score_ratio")
+        self.assertAlmostEqual(cfg_default.pwin_tie_clear_rate_min_delta, 0.0625)
         self.assertTrue(cfg_default.cps_single_blind_aux)
         self.assertEqual(cfg_default.rollout_engine, "pool")
         self.assertEqual(cfg_default.cps_max_per_blind, 2)
@@ -180,6 +192,12 @@ class TestV38gConfigAndCli(unittest.TestCase):
                     "--pwin-tie-score-ratio",
                     "--pwin-tie-eps",
                     "1e-5",
+                    "--pwin-tie-se-mult",
+                    "1.5",
+                    "--pwin-tie-metric",
+                    "clear_rate",
+                    "--pwin-tie-clear-rate-min-delta",
+                    "0.08",
                     "--score-ratio-min-delta",
                     "0.03",
                     "--cps-single-blind-aux",
@@ -197,6 +215,9 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertAlmostEqual(cfg_custom.balanced_combat_frac, 0.6)
         self.assertTrue(cfg_custom.pwin_tie_score_ratio)
         self.assertAlmostEqual(cfg_custom.pwin_tie_eps, 1.0e-5)
+        self.assertAlmostEqual(cfg_custom.pwin_tie_se_mult, 1.5)
+        self.assertEqual(cfg_custom.pwin_tie_metric, "clear_rate")
+        self.assertAlmostEqual(cfg_custom.pwin_tie_clear_rate_min_delta, 0.08)
         self.assertAlmostEqual(cfg_custom.score_ratio_min_delta, 0.03)
         self.assertTrue(cfg_custom.cps_single_blind_aux)
         self.assertAlmostEqual(cfg_custom.cps_clear_rate_min_delta, 0.1)
@@ -401,6 +422,85 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         self.assertFalse(shop_review.tie_break_applied)
         self.assertEqual(shop_review.best_action.action_type, 13)
 
+    def test_p0_2_se_aware_tie_break_and_clear_rate_metric(self) -> None:
+        from balatro_fsd.review.postgame_review import CounterfactualSimulator
+
+        view = _cps_view()
+        cands = [
+            CandidateSpec(action=view.orig_action, is_original=True),
+            CandidateSpec(action=PointerAction(3, 0, 5, 0)),
+        ]
+        # orig mean 0.5625 > play mean 0.50, spread 0.0625; SE ~0.125 each
+        # -> combined SE ~0.177, so SE-aware tie-break treats them as tied.
+        orig_scores = np.asarray([1.0] * 9 + [0.0] * 7, dtype=np.float64)
+        play_scores = np.asarray([1.0] * 8 + [0.0] * 8, dtype=np.float64)
+        orig_clear = np.zeros((16,), dtype=np.uint8)
+        play_clear = np.asarray([1] * 8 + [0] * 8, dtype=np.uint8)
+
+        class FakeBackend:
+            def simulate(self, view, candidates, rollout_seed_ids, **kwargs):
+                return [
+                    CandidateRolloutResult(
+                        action=candidates[0].action,
+                        scores=orig_scores,
+                        statuses=np.zeros((16,), dtype=np.uint8),
+                        rollout_seed_ids=tuple(rollout_seed_ids[0]),
+                        final_score_ratios=np.full((16,), 0.50, dtype=np.float64),
+                        single_blind_cleared=orig_clear,
+                    ),
+                    CandidateRolloutResult(
+                        action=candidates[1].action,
+                        scores=play_scores,
+                        statuses=np.zeros((16,), dtype=np.uint8),
+                        rollout_seed_ids=tuple(rollout_seed_ids[1]),
+                        final_score_ratios=np.full((16,), 0.70, dtype=np.float64),
+                        single_blind_cleared=play_clear,
+                    ),
+                ]
+
+        cfg_se = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=16,
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=1.0,
+            score_ratio_min_delta=0.02,
+        )
+        review_se = CounterfactualSimulator(FakeBackend(), cfg_se).evaluate(view, cands)
+        self.assertTrue(review_se.tie_break_applied)
+        self.assertEqual(review_se.best_action.action_type, 3)
+
+        # Legacy eps-only mode (se_mult=0) keeps the p_win argmax ordering.
+        cfg_legacy = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=16,
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=0.0,
+            score_ratio_min_delta=0.02,
+        )
+        review_legacy = CounterfactualSimulator(FakeBackend(), cfg_legacy).evaluate(
+            view, cands
+        )
+        self.assertFalse(review_legacy.tie_break_applied)
+        self.assertEqual(review_legacy.best_action.action_type, 13)
+
+        # clear_rate metric option uses single-blind clear rate on tied rows.
+        cfg_clear = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=16,
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=1.0,
+            pwin_tie_metric="clear_rate",
+            pwin_tie_clear_rate_min_delta=0.0625,
+        )
+        review_clear = CounterfactualSimulator(FakeBackend(), cfg_clear).evaluate(
+            view, cands
+        )
+        self.assertTrue(review_clear.tie_break_applied)
+        self.assertEqual(review_clear.best_action.action_type, 3)
+
     def test_p1_1_aux_clear_rate_rescue_and_c_neutral_no_penalty(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator
 
@@ -465,11 +565,11 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
 class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
-    def _gise_batch(self, *, category: str, ratios, pwin):
+    def _gise_batch(self, *, category: str, ratios, pwin, se=None, clear_rates=None):
         cand_at = torch.tensor([[13, 3]], dtype=torch.long)
         at_mask = torch.zeros((1, 17), dtype=torch.bool)
         at_mask[0, [3, 4, 13]] = True
-        return {
+        batch = {
             "candidate_action_types": cand_at,
             "action_type_mask": at_mask,
             "candidate_valid_mask": torch.tensor([[True, True]], dtype=torch.bool),
@@ -483,6 +583,13 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
             ),
             "categories": [category],
         }
+        if se is not None:
+            batch["candidate_se_pwin"] = torch.tensor([se], dtype=torch.float32)
+        if clear_rates is not None:
+            batch["candidate_clear_rate"] = torch.tensor(
+                [clear_rates], dtype=torch.float32
+            )
+        return batch
 
     def test_gise_soft_target_combat_tie_only(self) -> None:
         from balatro_fsd.training.exit_distill import compute_gise_soft_target
@@ -547,6 +654,131 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
         )
         self.assertAlmostEqual(float(q_sg[0, 0]), 0.0, places=6)
         self.assertAlmostEqual(float(pi_sg[0, 0]), 0.5, places=5)
+
+    def test_gise_se_aware_pwin_tie_and_clear_rate_metric(self) -> None:
+        from balatro_fsd.training.exit_distill import (
+            _missed_lethal_noise_mask,
+            compute_gise_soft_target,
+            is_missed_lethal_hard_anchor,
+        )
+
+        # Hard-anchor H2 filter helper (offline target data quality only).
+        self.assertTrue(is_missed_lethal_hard_anchor("missed_lethal_discard", 3))
+        self.assertFalse(is_missed_lethal_hard_anchor("missed_lethal_discard", 4))
+        self.assertFalse(is_missed_lethal_hard_anchor("missed_lethal_discard", 13))
+        self.assertTrue(is_missed_lethal_hard_anchor("combat_critical", 4))
+        noise = _missed_lethal_noise_mask(
+            torch.tensor([3, 4, 13, 4], dtype=torch.long),
+            [
+                "missed_lethal_discard",
+                "missed_lethal_discard",
+                "missed_lethal_discard",
+                "combat_panic_sell",
+            ],
+            bsz=4,
+            device=torch.device("cpu"),
+        )
+        self.assertIsNotNone(noise)
+        assert noise is not None
+        self.assertEqual(noise.tolist(), [False, True, True, False])
+        allowed = _missed_lethal_noise_mask(
+            torch.tensor([3, 3], dtype=torch.long),
+            ["missed_lethal_discard", "missed_lethal_discard"],
+            bsz=2,
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(allowed.tolist(), [False, False])
+        self.assertIsNone(
+            _missed_lethal_noise_mask(
+                torch.tensor([4, 13], dtype=torch.long),
+                ["combat_panic_sell", "shop_decision"],
+                bsz=2,
+                device=torch.device("cpu"),
+            )
+        )
+
+        # spread 0.005 <= combined_se 0.02828: SE-aware tie-break applies.
+        batch_se = self._gise_batch(
+            category="missed_lethal_discard",
+            ratios=[0.50, 0.70],
+            pwin=[0.200, 0.205],
+            se=[0.02, 0.02],
+            clear_rates=[0.25, 0.50],
+        )
+        pi_old, _l, q_old, _v = compute_gise_soft_target(
+            batch_se,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=0.0,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertAlmostEqual(float(q_old[0, 0]), 0.200, places=5)
+        self.assertAlmostEqual(float(q_old[0, 1]), 0.205, places=5)
+        pi_se, _l2, q_se, _v2 = compute_gise_soft_target(
+            batch_se,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=1.0,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertAlmostEqual(float(q_se[0, 0]), 0.50, places=5)
+        self.assertAlmostEqual(float(q_se[0, 1]), 0.70, places=5)
+        self.assertGreater(float(pi_se[0, 1]), float(pi_se[0, 0]))
+        self.assertGreater(float(pi_se[0, 1]), float(pi_old[0, 1]))
+
+        # Conservative: meaningful p_win difference 0.20 > 1*combined_se 0.028
+        # must not be overwritten.
+        batch_wide = self._gise_batch(
+            category="missed_lethal_discard",
+            ratios=[0.50, 0.90],
+            pwin=[0.20, 0.40],
+            se=[0.02, 0.02],
+        )
+        _pi_w, _lw, q_wide, _vw = compute_gise_soft_target(
+            batch_wide,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=1.0,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertAlmostEqual(float(q_wide[0, 0]), 0.20, places=5)
+        self.assertAlmostEqual(float(q_wide[0, 1]), 0.40, places=5)
+
+        # clear_rate tie-break metric option.
+        pi_clear, _lc, q_clear, _vc = compute_gise_soft_target(
+            batch_se,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=1.0,
+            pwin_tie_metric="clear_rate",
+            pwin_tie_clear_rate_min_delta=0.0625,
+        )
+        self.assertAlmostEqual(float(q_clear[0, 0]), 0.25, places=5)
+        self.assertAlmostEqual(float(q_clear[0, 1]), 0.50, places=5)
+        self.assertGreater(float(pi_clear[0, 1]), float(pi_clear[0, 0]))
+        # Below clear-rate min_delta -> no tie-break.
+        batch_small_clear = self._gise_batch(
+            category="missed_lethal_discard",
+            ratios=[0.50, 0.90],
+            pwin=[0.200, 0.205],
+            se=[0.02, 0.02],
+            clear_rates=[0.25, 0.26],
+        )
+        _ps, _ls, q_small_clear, _vs = compute_gise_soft_target(
+            batch_small_clear,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            pwin_tie_se_mult=1.0,
+            pwin_tie_metric="clear_rate",
+            pwin_tie_clear_rate_min_delta=0.0625,
+        )
+        self.assertAlmostEqual(float(q_small_clear[0, 0]), 0.200, places=5)
+        self.assertAlmostEqual(float(q_small_clear[0, 1]), 0.205, places=5)
 
     def test_gise_score_ratio_tie_tau_default_exact_and_sharpening(self) -> None:
         from balatro_fsd.training.exit_distill import compute_gise_soft_target

@@ -34,6 +34,7 @@ if str(_SRC_DIR) not in sys.path:
 from balatro_fsd.cli_presets import (  # noqa: E402
     REVIEW_PRESET_NAMES,
     REVIEW_SCRIPT,
+    STANDARD_DEFAULTS,
     effective_config_json,
     parse_args_with_preset,
 )
@@ -178,6 +179,35 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1.0e-4,
         help="p_win tie threshold for P0-2 score-ratio tie-break (default 1e-4).",
+    )
+    parser.add_argument(
+        "--pwin-tie-se-mult",
+        type=float,
+        default=float(STANDARD_DEFAULTS["pwin_tie_se_mult"]),
+        help=(
+            "SE-aware p_win tie multiplier: tied when spread <= "
+            "max(pwin_tie_eps, se_mult * combined_se) (default "
+            f"{STANDARD_DEFAULTS['pwin_tie_se_mult']}; 0 disables SE extension)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-tie-metric",
+        choices=["score_ratio", "clear_rate"],
+        default=str(STANDARD_DEFAULTS["pwin_tie_metric"]),
+        help=(
+            "Pure-physics tie-break metric on statistically tied combat rows: "
+            "candidate_final_score_ratio or candidate_clear_rate "
+            f"(default {STANDARD_DEFAULTS['pwin_tie_metric']})."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-tie-clear-rate-min-delta",
+        type=float,
+        default=float(STANDARD_DEFAULTS["pwin_tie_clear_rate_min_delta"]),
+        help=(
+            "Minimum candidate_clear_rate gain when --pwin-tie-metric=clear_rate "
+            f"(default {STANDARD_DEFAULTS['pwin_tie_clear_rate_min_delta']})."
+        ),
     )
     parser.add_argument(
         "--score-ratio-min-delta",
@@ -351,6 +381,11 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         balanced_combat_frac=float(args.balanced_combat_frac),
         pwin_tie_score_ratio=bool(args.pwin_tie_score_ratio),
         pwin_tie_eps=float(args.pwin_tie_eps),
+        pwin_tie_se_mult=float(args.pwin_tie_se_mult),
+        pwin_tie_metric=str(args.pwin_tie_metric),
+        pwin_tie_clear_rate_min_delta=float(
+            args.pwin_tie_clear_rate_min_delta
+        ),
         score_ratio_min_delta=float(args.score_ratio_min_delta),
         cps_single_blind_aux=bool(args.cps_single_blind_aux),
         cps_clear_rate_min_delta=float(args.cps_clear_rate_min_delta),

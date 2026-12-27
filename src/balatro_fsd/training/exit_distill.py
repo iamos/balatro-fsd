@@ -16,6 +16,8 @@ from balatro_fsd.review.postgame_review import (
     EXIT_TRAIN_PREFIX,
     FORBIDDEN_SEED_MARKERS,
     POINTER_ENTITY_ACTION_TYPES,
+    pwin_tie_combined_se,
+    pwin_tie_threshold,
     validate_exit_train_seed,
 )
 from balatro_fsd.training.policy_math import (
@@ -34,6 +36,37 @@ from balatro_fsd.training.token_model import POINTER_ENTITY_SEQ_LEN
 _ENTITY_ACTION_SET = frozenset(int(x) for x in POINTER_ENTITY_ACTION_TYPES)
 _PTR_PLAY = 3
 _PTR_DISCARD = 4
+_MISSED_LETHAL_DISCARD_CATEGORY = "missed_lethal_discard"
+
+
+def is_missed_lethal_hard_anchor(category: str, best_action_type: int) -> bool:
+    """H2: MLD hard anchors require PlayHand (3) accepted teacher actions only.
+
+    This is an offline training-target data-quality filter; it never overrides
+    inference actions and does not introduce any joker whitelist or forced-play rule.
+    """
+    if str(category) != _MISSED_LETHAL_DISCARD_CATEGORY:
+        return True
+    return int(best_action_type) == _PTR_PLAY
+
+
+def _missed_lethal_noise_mask(
+    best_action_type: torch.Tensor,
+    categories: Any,
+    *,
+    bsz: int,
+    device: torch.device,
+) -> torch.Tensor | None:
+    if categories is None:
+        return None
+    cats = [str(c) for c in list(categories)]
+    if len(cats) != bsz:
+        return None
+    mld_flags = [c == _MISSED_LETHAL_DISCARD_CATEGORY for c in cats]
+    if not any(mld_flags):
+        return None
+    mld_mask = torch.tensor(mld_flags, dtype=torch.bool, device=device)
+    return mld_mask & (best_action_type != _PTR_PLAY)
 
 
 def compute_exit_beta(
@@ -958,6 +991,9 @@ def compute_gise_soft_target(
     gise_tau: float = 0.15,
     pwin_tie_score_ratio: bool = False,
     pwin_tie_eps: float = 1.0e-4,
+    pwin_tie_se_mult: float = 1.0,
+    pwin_tie_metric: str = "score_ratio",
+    pwin_tie_clear_rate_min_delta: float = 0.0625,
     score_ratio_min_delta: float = 0.02,
     score_ratio_tie_tau: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -968,12 +1004,14 @@ def compute_gise_soft_target(
       V_mix = sum_i pi_prior_i * Q_i
       pi_imp = softmax(prior_logp + clip((Q - V_mix)/tau, -5, 5))
 
-    Opt-in ``pwin_tie_score_ratio=True`` replaces Q with
-    ``candidate_final_score_ratio`` ONLY on combat-category rows whose legal
-    candidate p_win spread is below ``pwin_tie_eps`` and whose best
-    ``candidate_final_score_ratio`` gain over the original candidate (index 0)
-    is at least ``score_ratio_min_delta``. Default OFF is bit-identical to the
-    legacy p_win-only target.
+    Opt-in ``pwin_tie_score_ratio=True`` replaces Q on combat-category rows
+    whose legal candidate p_win spread is statistically indistinguishable:
+    ``spread <= max(pwin_tie_eps, pwin_tie_se_mult * combined_se)``, where
+    ``combined_se`` is the extreme-pair candidate SE combination
+    ``sqrt(se_max^2 + se_min^2)``. ``pwin_tie_metric`` selects the pure-physics
+    tie-breaker: ``score_ratio`` (candidate_final_score_ratio, gain >=
+    score_ratio_min_delta) or ``clear_rate`` (candidate_clear_rate, gain >=
+    pwin_tie_clear_rate_min_delta). Default OFF is bit-identical to legacy.
     """
     if not float(gise_tau) > 0.0:
         raise ValueError(f"gise_tau must be > 0, got {gise_tau}")
@@ -986,9 +1024,31 @@ def compute_gise_soft_target(
                 "score_ratio_tie_tau must be finite and > 0, got "
                 f"{score_ratio_tie_tau}"
             )
+    tie_metric = str(pwin_tie_metric).strip().lower()
     if bool(pwin_tie_score_ratio):
         if not math.isfinite(float(pwin_tie_eps)) or float(pwin_tie_eps) < 0.0:
             raise ValueError(f"pwin_tie_eps must be finite and >= 0, got {pwin_tie_eps}")
+        if (
+            not math.isfinite(float(pwin_tie_se_mult))
+            or float(pwin_tie_se_mult) < 0.0
+        ):
+            raise ValueError(
+                "pwin_tie_se_mult must be finite and >= 0, got "
+                f"{pwin_tie_se_mult}"
+            )
+        if tie_metric not in ("score_ratio", "clear_rate"):
+            raise ValueError(
+                "pwin_tie_metric must be 'score_ratio' or 'clear_rate', got "
+                f"{pwin_tie_metric!r}"
+            )
+        if (
+            not math.isfinite(float(pwin_tie_clear_rate_min_delta))
+            or float(pwin_tie_clear_rate_min_delta) < 0.0
+        ):
+            raise ValueError(
+                "pwin_tie_clear_rate_min_delta must be finite and >= 0, got "
+                f"{pwin_tie_clear_rate_min_delta}"
+            )
         if (
             not math.isfinite(float(score_ratio_min_delta))
             or float(score_ratio_min_delta) < 0.0
@@ -1028,25 +1088,59 @@ def compute_gise_soft_target(
         q_vals = torch.where(torch.isfinite(q_vals), q_vals, torch.zeros_like(q_vals))
         q_eff = q_vals
         if bool(pwin_tie_score_ratio):
-            final_ratio_raw = batch.get("candidate_final_score_ratio")
             categories = batch.get("categories")
-            if (
-                final_ratio_raw is not None
-                and categories is not None
-            ):
-                fr = final_ratio_raw.to(device=device, dtype=torch.float32)
-                if tuple(fr.shape) == tuple(q_vals.shape):
-                    fr = torch.where(
-                        torch.isfinite(fr), fr, torch.zeros_like(fr)
+            if tie_metric == "clear_rate":
+                tie_raw = batch.get("candidate_clear_rate")
+                min_delta = float(pwin_tie_clear_rate_min_delta)
+            else:
+                tie_raw = batch.get("candidate_final_score_ratio")
+                min_delta = float(score_ratio_min_delta)
+            if tie_raw is not None and categories is not None:
+                tie_vals = tie_raw.to(device=device, dtype=torch.float32)
+                if tuple(tie_vals.shape) == tuple(q_vals.shape):
+                    tie_vals = torch.where(
+                        torch.isfinite(tie_vals), tie_vals, torch.zeros_like(tie_vals)
                     )
                     neg_inf = torch.full_like(q_vals, -1.0e30)
                     pos_inf = torch.full_like(q_vals, 1.0e30)
-                    q_max = torch.where(legal, q_vals, neg_inf).max(dim=1).values
-                    q_min = torch.where(legal, q_vals, pos_inf).min(dim=1).values
+                    masked_q_max = torch.where(legal, q_vals, neg_inf)
+                    masked_q_min = torch.where(legal, q_vals, pos_inf)
+                    q_max = masked_q_max.max(dim=1).values
+                    q_min = masked_q_min.min(dim=1).values
+                    q_max_idx = masked_q_max.argmax(dim=1)
+                    q_min_idx = masked_q_min.argmin(dim=1)
                     has_legal = legal.any(dim=1)
-                    pwin_tie = has_legal & (
-                        (q_max - q_min) < float(pwin_tie_eps)
+                    se_raw = batch.get("candidate_se_pwin")
+                    if se_raw is not None:
+                        se_t = se_raw.to(device=device, dtype=torch.float32)
+                        if tuple(se_t.shape) == tuple(q_vals.shape):
+                            se_t = torch.where(
+                                torch.isfinite(se_t),
+                                se_t.abs(),
+                                torch.zeros_like(se_t),
+                            )
+                            se_max = se_t.gather(
+                                1, q_max_idx.unsqueeze(1)
+                            ).squeeze(1)
+                            se_min = se_t.gather(
+                                1, q_min_idx.unsqueeze(1)
+                            ).squeeze(1)
+                            combined_se = torch.sqrt(
+                                (se_max * se_max + se_min * se_min).clamp(min=0.0)
+                            )
+                        else:
+                            combined_se = torch.zeros(
+                                (bsz,), dtype=torch.float32, device=device
+                            )
+                    else:
+                        combined_se = torch.zeros(
+                            (bsz,), dtype=torch.float32, device=device
+                        )
+                    tie_threshold = torch.maximum(
+                        torch.full_like(combined_se, float(pwin_tie_eps)),
+                        float(pwin_tie_se_mult) * combined_se,
                     )
+                    pwin_tie = has_legal & ((q_max - q_min) <= tie_threshold)
                     cats_list = [str(x) for x in list(categories)]
                     if len(cats_list) == bsz:
                         combat = torch.tensor(
@@ -1063,21 +1157,21 @@ def compute_gise_soft_target(
                     orig_idx = torch.where(
                         legal[:, :1], orig_cols, first_legal
                     ).squeeze(1)
-                    orig_ratio = fr.gather(1, orig_idx.unsqueeze(1)).squeeze(1)
-                    best_ratio = torch.where(
-                        legal, fr, neg_inf
+                    orig_tie = tie_vals.gather(1, orig_idx.unsqueeze(1)).squeeze(1)
+                    best_tie = torch.where(
+                        legal, tie_vals, neg_inf
                     ).max(dim=1).values
-                    ratio_gain = best_ratio - orig_ratio
+                    tie_gain = best_tie - orig_tie
                     apply_mask = (
                         combat
                         & pwin_tie
                         & has_legal
-                        & (ratio_gain >= float(score_ratio_min_delta))
+                        & (tie_gain >= min_delta)
                     )
                     apply = apply_mask
                     if bool(apply_mask.any().item()):
-                        ratio_masked = torch.where(legal, fr, q_vals)
-                        q_eff = torch.where(apply_mask.unsqueeze(1), ratio_masked, q_vals)
+                        tie_masked = torch.where(legal, tie_vals, q_vals)
+                        q_eff = torch.where(apply_mask.unsqueeze(1), tie_masked, q_vals)
         v_mix = (pi_prior * q_eff).sum(dim=-1, keepdim=True)
         if (
             apply is not None
@@ -1110,6 +1204,9 @@ def _compute_gise_soft_kl_loss_and_acc(
     gise_se_weight: bool = False,
     pwin_tie_score_ratio: bool = False,
     pwin_tie_eps: float = 1.0e-4,
+    pwin_tie_se_mult: float = 1.0,
+    pwin_tie_metric: str = "score_ratio",
+    pwin_tie_clear_rate_min_delta: float = 0.0625,
     score_ratio_min_delta: float = 0.02,
     score_ratio_tie_tau: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1124,6 +1221,9 @@ def _compute_gise_soft_kl_loss_and_acc(
         gise_tau=float(gise_tau),
         pwin_tie_score_ratio=bool(pwin_tie_score_ratio),
         pwin_tie_eps=float(pwin_tie_eps),
+        pwin_tie_se_mult=float(pwin_tie_se_mult),
+        pwin_tie_metric=str(pwin_tie_metric),
+        pwin_tie_clear_rate_min_delta=float(pwin_tie_clear_rate_min_delta),
         score_ratio_min_delta=float(score_ratio_min_delta),
         score_ratio_tie_tau=score_ratio_tie_tau,
     )
@@ -1155,7 +1255,8 @@ def _compute_gise_soft_kl_loss_and_acc(
         cand_es = batch["candidate_entity_slots"].to(device=device, dtype=torch.long)
         cand_cm = batch["candidate_card_masks"].to(device=device, dtype=torch.long)
         cand_tm = batch["candidate_target_masks"].to(device=device, dtype=torch.long)
-        best_at = batch["best_action_type"].to(device=device, dtype=torch.long).unsqueeze(1)
+        best_at_flat = batch["best_action_type"].to(device=device, dtype=torch.long)
+        best_at = best_at_flat.unsqueeze(1)
         best_slot = batch["best_entity_slot"].to(device=device, dtype=torch.long).unsqueeze(1)
         best_cm = batch["best_card_mask"].to(device=device, dtype=torch.long).unsqueeze(1)
         best_tm = batch["best_target_mask"].to(device=device, dtype=torch.long).unsqueeze(1)
@@ -1170,6 +1271,14 @@ def _compute_gise_soft_kl_loss_and_acc(
         best_idx = match.float().argmax(dim=-1)
         accepted = batch["is_accepted"].to(device=device, dtype=torch.bool)
         anchor_mask = accepted & has_match & row_has_valid
+        mld_noise = _missed_lethal_noise_mask(
+            best_at_flat,
+            batch.get("categories"),
+            bsz=bsz,
+            device=device,
+        )
+        if mld_noise is not None:
+            anchor_mask = anchor_mask & ~mld_noise
         hard_rows = -total_lp.gather(1, best_idx.unsqueeze(1)).squeeze(1)
         hard_rows = torch.where(anchor_mask, hard_rows, torch.zeros_like(hard_rows))
         anchor_loss = hard_rows.sum() / anchor_mask.float().sum().clamp(min=1.0)
@@ -1191,6 +1300,9 @@ def compute_exit_ce_loss_and_acc(
     gise_se_weight: bool = False,
     pwin_tie_score_ratio: bool = False,
     pwin_tie_eps: float = 1.0e-4,
+    pwin_tie_se_mult: float = 1.0,
+    pwin_tie_metric: str = "score_ratio",
+    pwin_tie_clear_rate_min_delta: float = 0.0625,
     score_ratio_min_delta: float = 0.02,
     score_ratio_tie_tau: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1216,6 +1328,9 @@ def compute_exit_ce_loss_and_acc(
             gise_se_weight=bool(gise_se_weight),
             pwin_tie_score_ratio=bool(pwin_tie_score_ratio),
             pwin_tie_eps=float(pwin_tie_eps),
+            pwin_tie_se_mult=float(pwin_tie_se_mult),
+            pwin_tie_metric=str(pwin_tie_metric),
+            pwin_tie_clear_rate_min_delta=float(pwin_tie_clear_rate_min_delta),
             score_ratio_min_delta=float(score_ratio_min_delta),
             score_ratio_tie_tau=score_ratio_tie_tau,
         )
@@ -1355,6 +1470,14 @@ def compute_exit_ce_loss_and_acc(
     valid_row = safe_at_mask[row_idx, safe_at] & torch.isfinite(total_lp)
     if "is_accepted" in batch:
         valid_row = valid_row & batch["is_accepted"].to(device=device, dtype=torch.bool)
+    mld_noise = _missed_lethal_noise_mask(
+        best_at,
+        batch.get("categories"),
+        bsz=bsz,
+        device=device,
+    )
+    if mld_noise is not None:
+        valid_row = valid_row & ~mld_noise
     safe_lp = torch.where(valid_row, total_lp, torch.zeros_like(total_lp))
     exit_ce = -safe_lp.sum() / valid_row.float().sum().clamp(min=1.0)
     exit_acc = (correct & valid_row).float().sum() / valid_row.float().sum().clamp(min=1.0)
