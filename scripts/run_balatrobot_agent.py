@@ -33,6 +33,8 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     BalatroBotTransportError,
     RPCCommand,
     StateTranslator,
+    snapshot_has_pack_cards,
+    snapshot_pack_cards,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
 from balatro_fsd.strategy.joker_reorder import (
@@ -117,6 +119,21 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.2,
         help="Poll interval in seconds while waiting for MENU state (default: 0.2).",
+    )
+    parser.add_argument(
+        "--pack-wait-s",
+        type=float,
+        default=10.0,
+        help=(
+            "Max seconds to poll gamestate when pack_opening has zero materialized "
+            "pack cards before logging a warning and withholding actions (default: 10.0)."
+        ),
+    )
+    parser.add_argument(
+        "--pack-poll-s",
+        type=float,
+        default=0.2,
+        help="Poll interval in seconds while waiting for pack cards to materialize (default: 0.2).",
     )
     parser.add_argument(
         "--wait-for-server",
@@ -764,16 +781,17 @@ def _enumerate_mask_fallbacks(
         out.append(["CashOut"])
     if mask.get("can_next_round"):
         out.append(["NextRound"])
-    if mask.get("can_skip_pack"):
+    if mask.get("can_skip_pack") and snapshot_has_pack_cards(snapshot):
         out.append(["SkipPack"])
     out.extend(["BuyCard", int(idx)] for idx in mask.get("buyable_shop_indices") or [])
     if mask.get("can_reroll"):
         out.append(["Reroll"])
-    out.extend(
-        ["PickPackCard", int(choice["index"]), choice.get("targets")]
-        for choice in mask.get("pickable_pack_choices") or []
-        if isinstance(choice, dict) and "index" in choice
-    )
+    if snapshot_has_pack_cards(snapshot):
+        out.extend(
+            ["PickPackCard", int(choice["index"]), choice.get("targets")]
+            for choice in mask.get("pickable_pack_choices") or []
+            if isinstance(choice, dict) and "index" in choice
+        )
     return out
 
 
@@ -875,6 +893,10 @@ def run_agent(argv: list[str] | None = None) -> int:
             parser.error("--menu-wait-s must be >= 0")
         if args.menu_poll_s < 0:
             parser.error("--menu-poll-s must be >= 0")
+        if args.pack_wait_s < 0:
+            parser.error("--pack-wait-s must be >= 0")
+        if args.pack_poll_s <= 0:
+            parser.error("--pack-poll-s must be > 0")
         if args.wait_for_server_timeout_s < 0:
             parser.error("--wait-for-server-timeout-s must be >= 0")
         if args.disconnect_threshold < 1:
@@ -1107,6 +1129,98 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 )
                 exit_code = 1
                 break
+
+            if snapshot.get("phase") == "pack_opening" and not snapshot_has_pack_cards(snapshot):
+                pack_wait_s = float(args.pack_wait_s)
+                pack_poll_s = float(args.pack_poll_s)
+                wait_t0 = time.monotonic()
+                deadline = wait_t0 + max(0.0, pack_wait_s)
+                polls = 0
+                pack_wait_error: str | None = None
+                print(
+                    f"[balatrobot] pack_opening has 0 pack cards (step={step}); "
+                    f"waiting up to {pack_wait_s:.1f}s for cards to materialize "
+                    "(no action RPC will be sent).",
+                    flush=True,
+                )
+                while snapshot.get("phase") == "pack_opening" and not snapshot_has_pack_cards(
+                    snapshot
+                ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(pack_poll_s, remaining))
+                    try:
+                        gamestate = client.gamestate()
+                    except (
+                        BalatroBotRPCError,
+                        BalatroBotTransportError,
+                        BalatroBotProtocolError,
+                    ) as exc:
+                        pack_wait_error = f"{type(exc).__name__}: {exc}"
+                        print(
+                            f"[balatrobot] pack-wait gamestate failed: {pack_wait_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                    try:
+                        snapshot, mask = state_translator.translate(gamestate)
+                    except Exception as exc:
+                        pack_wait_error = f"state_translation: {type(exc).__name__}: {exc}"
+                        print(
+                            f"[balatrobot] pack-wait state translation failed: {pack_wait_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                    polls += 1
+                waited_s = max(0.0, time.monotonic() - wait_t0)
+                if snapshot.get("phase") == "pack_opening" and not snapshot_has_pack_cards(
+                    snapshot
+                ):
+                    print(
+                        f"[balatrobot] warning: pack_opening still has 0 pack cards after "
+                        f"{waited_s:.1f}s (step={step}, polls={polls}, "
+                        f"error={pack_wait_error or 'none'}); refusing to send pack actions.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": _state_summary(snapshot),
+                            "action": None,
+                            "wait": "pack_cards_empty",
+                            "pack_cards": 0,
+                            "wait_s": round(waited_s, 3),
+                            "polls": polls,
+                            "error": pack_wait_error,
+                            "dry_run": bool(args.dry_run),
+                        },
+                    )
+                    if args.dry_run:
+                        break
+                    if args.mode == "auto" and args.delay_ms > 0:
+                        time.sleep(args.delay_ms / 1000.0)
+                    elif pack_poll_s > 0:
+                        time.sleep(min(pack_poll_s, 1.0))
+                    continue
+                if snapshot.get("phase") == "pack_opening":
+                    print(
+                        f"[balatrobot] pack cards materialized after {waited_s:.2f}s "
+                        f"(step={step}, polls={polls}, "
+                        f"cards={len(snapshot_pack_cards(snapshot))}).",
+                        flush=True,
+                    )
+                else:
+                    print(
+                        f"[balatrobot] pack wait ended after {waited_s:.2f}s: "
+                        f"phase={snapshot.get('phase')} (step={step}, polls={polls}).",
+                        flush=True,
+                    )
 
             summary = _state_summary(snapshot)
             last_phase = str(summary.get("phase") or "-")
