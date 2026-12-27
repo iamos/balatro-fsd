@@ -1492,6 +1492,13 @@ def ppo_update(
                         else 0.25
                     ),
                     gise_se_weight=bool(getattr(args, "gise_se_weight", False)),
+                    pwin_tie_score_ratio=bool(
+                        getattr(args, "pwin_tie_score_ratio", False)
+                    ),
+                    pwin_tie_eps=float(getattr(args, "pwin_tie_eps", 1.0e-4)),
+                    score_ratio_min_delta=float(
+                        getattr(args, "score_ratio_min_delta", 0.02)
+                    ),
                 )
                 mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
                 exit_acc_val = float(exit_acc_t.detach().item())

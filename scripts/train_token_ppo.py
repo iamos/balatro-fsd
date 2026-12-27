@@ -406,6 +406,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="GISE opt-in: downweight rows with high candidate SE uncertainty.",
     )
     parser.add_argument(
+        "--pwin-tie-score-ratio",
+        action="store_true",
+        default=False,
+        help=(
+            "GISE opt-in P0-2: on combat rows with tied candidate p_win, use "
+            "candidate_final_score_ratio as the soft-target Q when gain >= "
+            "--score-ratio-min-delta (default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-tie-eps",
+        type=float,
+        default=1.0e-4,
+        help="GISE P0-2 p_win tie threshold (default 1e-4).",
+    )
+    parser.add_argument(
+        "--score-ratio-min-delta",
+        type=float,
+        default=0.02,
+        help="GISE P0-2 minimum final-score-ratio gain (default 0.02).",
+    )
+    parser.add_argument(
         "--subset-ent-floor",
         type=float,
         default=0.0,

@@ -1,0 +1,843 @@
+"""Unit tests for v38g opt-in exit balance (P0-1/P0-2/P1-1) features."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    import numpy as np
+    import torch
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
+    torch = None  # type: ignore[assignment]
+
+from balatro_fsd.review.postgame_review import (
+    CandidateRolloutResult,
+    CandidateSpec,
+    CandidateStat,
+    DecisionView,
+    InflectionClassification,
+    InflectionReview,
+    PointerAction,
+    ReviewConfig,
+    _select_balanced_global_events,
+    _select_balanced_seed_events,
+    build_rollout_seed_schedule,
+    load_exit_dataset,
+    make_public_obs,
+    public_obs_digest,
+    write_exit_dataset,
+)
+
+HAS_TORCH = torch is not None
+HAS_NUMPY = np is not None
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _public_obs_combat(seed_offset: int = 0):
+    g = np.zeros((211,), dtype=np.float32)
+    g[1] = 1.0  # selecting_hand
+    g[6] = 0.375
+    g[8] = 1.0
+    g[10] = 1.0 / 6.0
+    g = (g + float(seed_offset) * 0.001).astype(np.float32)
+    return make_public_obs(
+        global_obs=g,
+        group_obs=np.linspace(0.0, 1.0, 825, dtype=np.float32) + float(seed_offset),
+        cat_ids=np.zeros((336,), dtype=np.int64),
+        pad_mask=np.zeros((49,), dtype=np.uint8),
+        physics_summary=np.linspace(0.0, 0.5, 64, dtype=np.float32),
+        action_type_mask=(1 << 3) | (1 << 4) | (1 << 13),
+        entity_mask=np.asarray(
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+            dtype=np.uint64,
+        ),
+        play_masks=np.asarray([5, 0] + [0] * 254, dtype=np.uint16),
+        play_feats=np.zeros((256, 10), dtype=np.float32),
+        play_counts=1,
+        disc_masks=np.asarray([3, 0] + [0] * 254, dtype=np.uint16),
+        disc_feats=np.zeros((256, 10), dtype=np.float32),
+        disc_counts=1,
+        macro_action_mask=np.ones((36,), dtype=np.uint8),
+    )
+
+
+def _cps_view(seed_offset: int = 0) -> DecisionView:
+    obs = _public_obs_combat(seed_offset)
+    return DecisionView(
+        seed_id="EXIT_TRAIN_0",
+        stake=8,
+        decision_index=5,
+        phase_idx=1,
+        phase="selecting_hand",
+        orig_action=PointerAction(13, 0, 0, 0),
+        p_win_prob=0.0,
+        prev_p_win_prob=0.0,
+        public_obs=obs,
+    )
+
+
+def _event(
+    seed_index: int,
+    decision_index: int,
+    category: str,
+    *,
+    lethal: bool = False,
+    blind: int = 0,
+) -> dict[str, object]:
+    return {
+        "seed_id": f"EXIT_TRAIN_{seed_index}",
+        "seed_index": int(seed_index),
+        "decision_index": int(decision_index),
+        "category": category,
+        "lethal_play_available": bool(lethal),
+        "ante": 1,
+        "round": int(blind),
+        "is_boss": False,
+        "boss_key": None,
+    }
+
+
+class TestV38gConfigAndCli(unittest.TestCase):
+    def test_defaults_are_opt_in_off(self) -> None:
+        cfg = ReviewConfig()
+        self.assertFalse(cfg.balanced_extraction)
+        self.assertEqual(cfg.cps_max_per_blind, 2)
+        self.assertEqual(cfg.cps_reserved_slots, 0)
+        self.assertAlmostEqual(cfg.balanced_combat_frac, 0.5)
+        self.assertFalse(cfg.pwin_tie_score_ratio)
+        self.assertAlmostEqual(cfg.pwin_tie_eps, 1.0e-4)
+        self.assertAlmostEqual(cfg.score_ratio_min_delta, 0.02)
+        self.assertFalse(cfg.cps_single_blind_aux)
+        self.assertAlmostEqual(cfg.cps_clear_rate_min_delta, 0.0625)
+        self.assertAlmostEqual(cfg.cps_clear_rate_z, 1.645)
+
+    def test_validation_and_cli_wiring(self) -> None:
+        with self.assertRaises(ValueError):
+            ReviewConfig(balanced_extraction=True).validate()  # legacy default
+        ReviewConfig(
+            balanced_extraction=True, rollout_engine="pool"
+        ).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(cps_max_per_blind=0).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(cps_reserved_slots=-1).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(
+                max_inflections=10, cps_reserved_slots=11
+            ).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(balanced_combat_frac=0.0).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(pwin_tie_eps=-1.0).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(score_ratio_min_delta=-0.1).validate()
+
+        if str(REPO / "scripts") not in sys.path:
+            sys.path.insert(0, str(REPO / "scripts"))
+        import review_lost_games  # type: ignore[import-not-found]
+
+        parser = review_lost_games.build_parser()
+        cfg_default = review_lost_games.args_to_config(
+            parser.parse_args(["--checkpoint", "artifacts/dummy.pt"])
+        )
+        self.assertFalse(cfg_default.balanced_extraction)
+        self.assertFalse(cfg_default.pwin_tie_score_ratio)
+        self.assertFalse(cfg_default.cps_single_blind_aux)
+        self.assertEqual(cfg_default.cps_max_per_blind, 2)
+        cfg_custom = review_lost_games.args_to_config(
+            parser.parse_args(
+                [
+                    "--checkpoint",
+                    "artifacts/dummy.pt",
+                    "--rollout-engine",
+                    "pool",
+                    "--balanced-extraction",
+                    "--cps-max-per-blind",
+                    "1",
+                    "--cps-reserved-slots",
+                    "30",
+                    "--balanced-combat-frac",
+                    "0.6",
+                    "--pwin-tie-score-ratio",
+                    "--pwin-tie-eps",
+                    "1e-5",
+                    "--score-ratio-min-delta",
+                    "0.03",
+                    "--cps-single-blind-aux",
+                    "--cps-clear-rate-min-delta",
+                    "0.1",
+                    "--cps-clear-rate-z",
+                    "2.0",
+                ]
+            )
+        )
+        self.assertTrue(cfg_custom.balanced_extraction)
+        self.assertEqual(cfg_custom.cps_max_per_blind, 1)
+        self.assertEqual(cfg_custom.cps_reserved_slots, 30)
+        self.assertAlmostEqual(cfg_custom.balanced_combat_frac, 0.6)
+        self.assertTrue(cfg_custom.pwin_tie_score_ratio)
+        self.assertAlmostEqual(cfg_custom.pwin_tie_eps, 1.0e-5)
+        self.assertAlmostEqual(cfg_custom.score_ratio_min_delta, 0.03)
+        self.assertTrue(cfg_custom.cps_single_blind_aux)
+        self.assertAlmostEqual(cfg_custom.cps_clear_rate_min_delta, 0.1)
+        self.assertAlmostEqual(cfg_custom.cps_clear_rate_z, 2.0)
+
+
+class TestV38gBalancedExtraction(unittest.TestCase):
+    def test_seed_balance_dedup_and_lethal_demotion(self) -> None:
+        events = [
+            _event(
+                1,
+                i,
+                "shop_decision" if i % 2 == 0 else "blind_select",
+            )
+            for i in range(8)
+        ]
+        events.extend(
+            [
+                _event(1, 100, "combat_panic_sell", blind=2),
+                _event(1, 101, "combat_panic_sell", blind=2),
+                _event(1, 102, "combat_panic_sell", blind=2),
+                _event(1, 50, "boss_blunder", blind=1),
+                _event(1, 60, "combat_critical", blind=1),
+                _event(1, 200, "combat_panic_sell", lethal=True, blind=3),
+            ]
+        )
+        selected, stats = _select_balanced_seed_events(
+            events,
+            max_per_seed=6,
+            combat_frac=0.5,
+            cps_max_per_blind=2,
+        )
+        self.assertEqual(stats["cps_dedup_skipped"], 1)
+        cats = [e["category"] for e in selected]
+        self.assertEqual(cats.count("combat_panic_sell"), 2)
+        self.assertNotIn(
+            "combat_panic_sell",
+            [
+                e["category"]
+                for e in selected
+                if bool(e["lethal_play_available"])
+            ],
+        )
+        self.assertIn("boss_blunder", cats)
+        self.assertIn("shop_decision", cats)
+        self.assertEqual(len(selected), 6)
+        # Noncombat slots are balanced across categories too.
+        self.assertIn("blind_select", cats)
+
+    def test_global_round_robin_covers_all_seeds_and_cps_quota(self) -> None:
+        per_seed: dict[int, dict[str, object]] = {}
+        for si in range(10):
+            evs = [
+                _event(si, 5, "shop_decision", blind=1),
+                _event(si, 80, "combat_panic_sell", blind=2),
+                _event(si, 9, "blind_select", blind=1),
+                _event(si, 95, "combat_panic_sell", lethal=True, blind=3),
+            ]
+            per_seed[si] = {
+                "seed_id": f"EXIT_TRAIN_{si}",
+                "events": evs,
+            }
+        selected, stats = _select_balanced_global_events(
+            per_seed,
+            max_inflections=20,
+            cps_reserved_slots=10,
+        )
+        self.assertEqual(stats["selected_rows"], 20)
+        self.assertEqual(stats["seeds_with_selected"], 10)
+        self.assertAlmostEqual(stats["covered_seed_pct"], 100.0)
+        self.assertEqual(stats["cps_reserved_selected"], 10)
+        counts = {}
+        for e in selected:
+            counts[int(e["seed_index"])] = counts.get(int(e["seed_index"]), 0) + 1
+        self.assertTrue(all(v == 2 for v in counts.values()))
+        self.assertTrue(
+            all(
+                not bool(e["lethal_play_available"])
+                for e in selected
+                if e["category"] == "combat_panic_sell"
+                and int(e["decision_index"]) == 80
+            )
+        )
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
+    def _sim_results(
+        self,
+        *,
+        n_rollouts: int,
+        orig_pwin: float,
+        best_pwin: float,
+        orig_ratio: float,
+        best_ratio: float,
+        orig_clear: int,
+        best_clear: int,
+    ):
+        view = _cps_view()
+
+        class FakeBackend:
+            def simulate(self, view, candidates, rollout_seed_ids, **kwargs):
+                return [
+                    CandidateRolloutResult(
+                        action=candidates[0].action,
+                        scores=np.full((n_rollouts,), orig_pwin, dtype=np.float64),
+                        statuses=np.zeros((n_rollouts,), dtype=np.uint8),
+                        rollout_seed_ids=tuple(rollout_seed_ids[0]),
+                        final_score_ratios=np.full(
+                            (n_rollouts,), orig_ratio, dtype=np.float64
+                        ),
+                        single_blind_cleared=np.asarray(
+                            [1] * orig_clear + [0] * (n_rollouts - orig_clear),
+                            dtype=np.uint8,
+                        ),
+                    ),
+                    CandidateRolloutResult(
+                        action=candidates[1].action,
+                        scores=np.full((n_rollouts,), best_pwin, dtype=np.float64),
+                        statuses=np.zeros((n_rollouts,), dtype=np.uint8),
+                        rollout_seed_ids=tuple(rollout_seed_ids[1]),
+                        final_score_ratios=np.full(
+                            (n_rollouts,), best_ratio, dtype=np.float64
+                        ),
+                        single_blind_cleared=np.asarray(
+                            [1] * best_clear + [0] * (n_rollouts - best_clear),
+                            dtype=np.uint8,
+                        ),
+                    ),
+                ]
+
+        return view, FakeBackend()
+
+    def test_p0_2_review_ranking_tie_break_and_noncombat_boundary(self) -> None:
+        from balatro_fsd.review.postgame_review import CounterfactualSimulator
+
+        view, backend = self._sim_results(
+            n_rollouts=4,
+            orig_pwin=0.0,
+            best_pwin=0.0,
+            orig_ratio=0.50,
+            best_ratio=0.70,
+            orig_clear=0,
+            best_clear=0,
+        )
+        cands = [
+            CandidateSpec(action=view.orig_action, is_original=True),
+            CandidateSpec(action=PointerAction(3, 0, 5, 0)),
+        ]
+        cfg = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=4,
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+        )
+        review = CounterfactualSimulator(backend, cfg).evaluate(view, cands)
+        self.assertTrue(review.tie_break_applied)
+        self.assertEqual(review.best_action.action_type, 3)
+        self.assertFalse(review.accepted)
+        self.assertEqual(review.reject_reason, "non_positive_delta")
+        self.assertAlmostEqual(
+            float(review.candidates[1].final_score_ratio), 0.70, places=6
+        )
+
+        # Default OFF keeps original tie ordering.
+        cfg_off = ReviewConfig(candidates_m=2, rollouts_k=4)
+        review_off = CounterfactualSimulator(backend, cfg_off).evaluate(view, cands)
+        self.assertFalse(review_off.tie_break_applied)
+        self.assertEqual(review_off.best_action.action_type, 13)
+
+        # Non-combat category never applies score-ratio tie-breaker.
+        cls_shop = InflectionClassification(
+            triggers=("shop_decision",),
+            category="shop_decision",
+            delta_step_pwin=None,
+        )
+        schedule = build_rollout_seed_schedule(
+            public_obs_digest(view.public_obs), 2, 4
+        )
+        results = [
+            CandidateRolloutResult(
+                action=cands[0].action,
+                scores=np.zeros((4,), dtype=np.float64),
+                statuses=np.zeros((4,), dtype=np.uint8),
+                rollout_seed_ids=tuple(schedule[0]),
+                final_score_ratios=np.full((4,), 0.50, dtype=np.float64),
+                single_blind_cleared=np.zeros((4,), dtype=np.uint8),
+            ),
+            CandidateRolloutResult(
+                action=cands[1].action,
+                scores=np.zeros((4,), dtype=np.float64),
+                statuses=np.zeros((4,), dtype=np.uint8),
+                rollout_seed_ids=tuple(schedule[1]),
+                final_score_ratios=np.full((4,), 0.70, dtype=np.float64),
+                single_blind_cleared=np.zeros((4,), dtype=np.uint8),
+            ),
+        ]
+        shop_review = CounterfactualSimulator(backend, cfg).finalize_results(
+            view, cands, schedule, results, classification=cls_shop
+        )
+        self.assertFalse(shop_review.tie_break_applied)
+        self.assertEqual(shop_review.best_action.action_type, 13)
+
+    def test_p1_1_aux_clear_rate_rescue_and_c_neutral_no_penalty(self) -> None:
+        from balatro_fsd.review.postgame_review import CounterfactualSimulator
+
+        view, backend = self._sim_results(
+            n_rollouts=32,
+            orig_pwin=0.0,
+            best_pwin=0.0,
+            orig_ratio=0.60,
+            best_ratio=0.85,
+            orig_clear=0,
+            best_clear=8,
+        )
+        cands = [
+            CandidateSpec(action=view.orig_action, is_original=True),
+            CandidateSpec(action=PointerAction(3, 0, 5, 0)),
+        ]
+        cfg = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=32,
+            cps_single_blind_aux=True,
+            cps_clear_rate_min_delta=0.0625,
+            cps_clear_rate_z=1.645,
+        )
+        review = CounterfactualSimulator(backend, cfg).evaluate(view, cands)
+        self.assertTrue(review.aux_accepted)
+        self.assertTrue(review.accepted)
+        self.assertEqual(review.reject_reason, "aux_clear_rate_accepted")
+        self.assertEqual(review.best_action.action_type, 3)
+        self.assertAlmostEqual(float(review.aux_clear_rate_delta or 0.0), 0.25, places=6)
+        self.assertGreater(float(review.aux_clear_rate_z or 0.0), 1.645)
+        self.assertAlmostEqual(float(review.candidates[1].clear_rate or 0.0), 0.25)
+
+        # C-neutral: both sell and non-sell clear 100% -> non-inferior sell,
+        # aux must not accept or penalize.
+        view2, backend2 = self._sim_results(
+            n_rollouts=32,
+            orig_pwin=0.0,
+            best_pwin=0.0,
+            orig_ratio=0.60,
+            best_ratio=0.70,
+            orig_clear=32,
+            best_clear=32,
+        )
+        review2 = CounterfactualSimulator(backend2, cfg).evaluate(view2, cands)
+        self.assertFalse(review2.aux_accepted)
+        self.assertFalse(review2.accepted)
+
+        # Type C special sell benefit: sell clears more -> non-sell delta <=0.
+        view3, backend3 = self._sim_results(
+            n_rollouts=32,
+            orig_pwin=0.0,
+            best_pwin=0.0,
+            orig_ratio=0.60,
+            best_ratio=0.70,
+            orig_clear=32,
+            best_clear=0,
+        )
+        review3 = CounterfactualSimulator(backend3, cfg).evaluate(view3, cands)
+        self.assertFalse(review3.aux_accepted)
+        self.assertFalse(review3.accepted)
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
+    def _gise_batch(self, *, category: str, ratios, pwin):
+        cand_at = torch.tensor([[13, 3]], dtype=torch.long)
+        at_mask = torch.zeros((1, 17), dtype=torch.bool)
+        at_mask[0, [3, 4, 13]] = True
+        return {
+            "candidate_action_types": cand_at,
+            "action_type_mask": at_mask,
+            "candidate_valid_mask": torch.tensor([[True, True]], dtype=torch.bool),
+            "candidate_count": torch.tensor([2], dtype=torch.long),
+            "candidate_prior_logp": torch.tensor(
+                [[-0.6931472, -0.6931472]], dtype=torch.float32
+            ),
+            "candidate_mean_pwin": torch.tensor([pwin], dtype=torch.float32),
+            "candidate_final_score_ratio": torch.tensor(
+                [ratios], dtype=torch.float32
+            ),
+            "categories": [category],
+        }
+
+    def test_gise_soft_target_combat_tie_only(self) -> None:
+        from balatro_fsd.training.exit_distill import compute_gise_soft_target
+
+        batch = self._gise_batch(
+            category="combat_panic_sell", ratios=[0.50, 0.70], pwin=[0.0, 0.0]
+        )
+        pi_off, _log_off, q_off, _v = compute_gise_soft_target(
+            batch, device=torch.device("cpu")
+        )
+        self.assertAlmostEqual(float(q_off[0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(pi_off[0, 0]), 0.5, places=5)
+        pi_on, _log_on, q_on, _v_on = compute_gise_soft_target(
+            batch,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertGreater(float(pi_on[0, 1]), float(pi_on[0, 0]))
+        self.assertAlmostEqual(float(q_on[0, 0]), 0.50, places=5)
+        self.assertAlmostEqual(float(q_on[0, 1]), 0.70, places=5)
+
+        # Non-combat categories are strictly excluded.
+        shop_batch = self._gise_batch(
+            category="shop_decision", ratios=[0.50, 0.90], pwin=[0.0, 0.0]
+        )
+        pi_shop, _l, q_shop, _v = compute_gise_soft_target(
+            shop_batch,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertAlmostEqual(float(q_shop[0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(pi_shop[0, 0]), 0.5, places=5)
+
+        # Non-tie p_win keeps legacy p_win ranking exactly.
+        non_tie = self._gise_batch(
+            category="combat_panic_sell", ratios=[0.50, 0.90], pwin=[0.20, 0.0]
+        )
+        pi_nt, _l, q_nt, _v = compute_gise_soft_target(
+            non_tie,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertAlmostEqual(float(q_nt[0, 0]), 0.20, places=5)
+        self.assertGreater(float(pi_nt[0, 0]), float(pi_nt[0, 1]))
+
+        # Ratio gain below min_delta -> no tie-break.
+        small_gain = self._gise_batch(
+            category="combat_panic_sell", ratios=[0.50, 0.51], pwin=[0.0, 0.0]
+        )
+        pi_sg, _l, q_sg, _v = compute_gise_soft_target(
+            small_gain,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+        )
+        self.assertAlmostEqual(float(q_sg[0, 0]), 0.0, places=6)
+        self.assertAlmostEqual(float(pi_sg[0, 0]), 0.5, places=5)
+
+    def test_gise_tiebreak_backward_suppresses_sell_and_boosts_play(self) -> None:
+        from balatro_fsd.training.exit_distill import (
+            ExitDistillationDataset,
+            compute_exit_ce_loss_and_acc,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            from tests.unit.test_v38c_components import _tiny_checkpoint
+
+            ckpt = _tiny_checkpoint(tmp / "tiny.pt")
+            obs = _public_obs_combat()
+            orig = PointerAction(13, 0, 0, 0)
+            play = PointerAction(3, 0, 5, 0)
+            seeds = tuple(
+                f"FRESH_RNG_{i}" for i in range(5)
+            )
+            cand_orig = CandidateStat(
+                action=orig,
+                mean_pwin=0.0,
+                se_pwin=0.0,
+                n_rollouts=5,
+                n_cleared=0,
+                n_lost=5,
+                n_aborted=0,
+                n_invalid=0,
+                rollout_seed_ids=seeds,
+                policy_logp=-0.6931472,
+                is_original=True,
+                valid=True,
+                scores=(0.0,) * 5,
+                final_score_ratio=0.50,
+                clear_rate=0.0,
+            )
+            cand_play = CandidateStat(
+                action=play,
+                mean_pwin=0.0,
+                se_pwin=0.0,
+                n_rollouts=5,
+                n_cleared=0,
+                n_lost=5,
+                n_aborted=0,
+                n_invalid=0,
+                rollout_seed_ids=seeds,
+                policy_logp=-0.6931472,
+                is_original=False,
+                valid=True,
+                scores=(0.0,) * 5,
+                final_score_ratio=0.75,
+                clear_rate=0.4,
+            )
+            review = InflectionReview(
+                seed_id="EXIT_TRAIN_0",
+                stake=8,
+                decision_index=5,
+                phase="selecting_hand",
+                category="combat_panic_sell",
+                triggers=("combat_sell_joker",),
+                orig_action=orig,
+                best_action=orig,
+                candidates=(cand_orig, cand_play),
+                best_index=0,
+                delta_pwin=0.0,
+                orig_mean_pwin=0.0,
+                orig_se_pwin=0.0,
+                best_mean_pwin=0.0,
+                best_se_pwin=0.0,
+                combined_se=0.0,
+                z_score=0.0,
+                accepted=False,
+                reject_reason="non_positive_delta",
+                meta={},
+                public_obs=obs,
+            )
+            path = tmp / "tie.jsonl"
+            write_exit_dataset(
+                [review],
+                path,
+                save_all_candidates=True,
+                include_progress_metrics=True,
+            )
+            ds = ExitDistillationDataset(path)
+            self.assertIsNotNone(ds.candidate_final_score_ratio)
+            self.assertIsNotNone(ds.candidate_clear_rate)
+            from balatro_fsd.training.token_online import load_token_checkpoint
+
+            model, _cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+                ckpt, device="cpu", dropout=0.0, use_p_win_head=True
+            )
+            model.train()
+            batch = ds.sample_batch(
+                1,
+                device=torch.device("cpu"),
+                rng=np.random.default_rng(0),
+                model=model,
+            )
+            captured: dict[str, object] = {}
+
+            def _hook(_module, _inp, out):
+                if isinstance(out, dict) and "policy_logits" in out:
+                    logits = out["policy_logits"]
+                    if logits.requires_grad:
+                        logits.retain_grad()
+                        captured["logits"] = logits
+
+            handle = model.register_forward_hook(_hook)
+            try:
+                loss, acc = compute_exit_ce_loss_and_acc(
+                    model,
+                    batch,
+                    device=torch.device("cpu"),
+                    loss_mode="gise_soft_kl",
+                    gise_tau=0.15,
+                    gise_hard_anchor_coef=0.0,
+                    pwin_tie_score_ratio=True,
+                    pwin_tie_eps=1.0e-4,
+                    score_ratio_min_delta=0.02,
+                )
+                self.assertTrue(bool(torch.isfinite(loss)))
+                model.zero_grad(set_to_none=True)
+                loss.backward()
+            finally:
+                handle.remove()
+            self.assertIn("logits", captured)
+            logits = captured["logits"]
+            assert torch.is_tensor(logits) and logits.grad is not None
+            grad = logits.grad.detach().float()
+            # KL grad wrt logits ~= pi_theta - pi_imp: descent suppresses SellJoker
+            # (positive grad on 13) and boosts non-sell PlayHand (negative grad on 3).
+            self.assertGreater(float(grad[0, 13].item()), 0.0)
+            self.assertLess(float(grad[0, 3].item()), 0.0)
+            self.assertTrue(bool(torch.isfinite(acc)))
+
+    def test_progress_dataset_fields_and_audit_compat(self) -> None:
+        from balatro_fsd.review.exit_dataset_audit import audit_exit_dataset
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            obs = _public_obs_combat()
+            orig = PointerAction(13, 0, 0, 0)
+            play = PointerAction(3, 0, 5, 0)
+            cand_orig = CandidateStat(
+                action=orig,
+                mean_pwin=0.0,
+                se_pwin=0.0,
+                n_rollouts=4,
+                n_cleared=0,
+                n_lost=4,
+                n_aborted=0,
+                n_invalid=0,
+                rollout_seed_ids=("FRESH_0",) * 4,
+                policy_logp=-0.5,
+                is_original=True,
+                valid=True,
+                scores=(0.0,) * 4,
+                final_score_ratio=0.5,
+                clear_rate=0.0,
+            )
+            cand_play = CandidateStat(
+                action=play,
+                mean_pwin=0.0,
+                se_pwin=0.0,
+                n_rollouts=4,
+                n_cleared=0,
+                n_lost=4,
+                n_aborted=0,
+                n_invalid=0,
+                rollout_seed_ids=("FRESH_1",) * 4,
+                policy_logp=-0.6,
+                is_original=False,
+                valid=True,
+                scores=(0.0,) * 4,
+                final_score_ratio=0.7,
+                clear_rate=0.25,
+            )
+            review = InflectionReview(
+                seed_id="EXIT_TRAIN_0",
+                stake=8,
+                decision_index=5,
+                phase="selecting_hand",
+                category="combat_panic_sell",
+                triggers=("combat_sell_joker",),
+                orig_action=orig,
+                best_action=play,
+                candidates=(cand_orig, cand_play),
+                best_index=1,
+                delta_pwin=0.0,
+                orig_mean_pwin=0.0,
+                orig_se_pwin=0.0,
+                best_mean_pwin=0.0,
+                best_se_pwin=0.0,
+                combined_se=0.0,
+                z_score=0.0,
+                accepted=False,
+                reject_reason="non_positive_delta",
+                meta={},
+                public_obs=obs,
+                tie_break_applied=True,
+            )
+            path = tmp / "progress.jsonl"
+            write_exit_dataset(
+                [review],
+                path,
+                save_all_candidates=True,
+                include_progress_metrics=True,
+                include_aux_fields=True,
+            )
+            loaded = load_exit_dataset(path)
+            arrays = loaded["arrays"]
+            self.assertIn("candidate_final_score_ratio", arrays)
+            self.assertIn("candidate_clear_rate", arrays)
+            self.assertIn("aux_accepted", arrays)
+            np.testing.assert_allclose(
+                arrays["candidate_final_score_ratio"][0], [0.5, 0.7]
+            )
+            np.testing.assert_allclose(
+                arrays["candidate_clear_rate"][0], [0.0, 0.25]
+            )
+            rec = loaded["records"][0]
+            self.assertAlmostEqual(rec["candidates"][0]["final_score_ratio"], 0.5)
+            self.assertAlmostEqual(rec["candidates"][1]["clear_rate"], 0.25)
+            self.assertIn("aux_accepted", rec)
+            audit = audit_exit_dataset(path)
+            self.assertNotEqual(audit["status"], "FAIL", audit)
+
+
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV38gDefaultOffGolden(unittest.TestCase):
+    def test_default_off_matches_pre_v38g_baseline_exact(self) -> None:
+        from tests.unit.test_closed_loop_pool import _make_checkpoint
+
+        def _canon(obj) -> str:
+            return json.dumps(
+                obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_checkpoint(tmp / "tiny.pt")
+            cfg = ReviewConfig(
+                seeds_start=0,
+                num_seeds=4,
+                stake=8,
+                max_inflections=6,
+                max_inflections_per_seed=4,
+                candidates_m=3,
+                rollouts_k=4,
+                device="cpu",
+                max_steps=160,
+                horizon_play_actions=1,
+                horizon_steps=4,
+                n_slots=4,
+                n_threads=2,
+                torch_threads=1,
+                rollout_engine="pool",
+                replay_slots=4,
+                pool_slots=8,
+                rayon_threads=2,
+                save_all_candidates=True,
+            )
+            from balatro_fsd.review.postgame_review import run_postgame_review
+
+            report = run_postgame_review(
+                config=cfg,
+                checkpoint=ckpt,
+                out_dataset=tmp / "e.jsonl",
+                out_report=tmp / "r.json",
+            )
+            ds = load_exit_dataset(tmp / "e.jsonl")
+            arr_hashes = {}
+            for key, value in sorted(ds["arrays"].items()):
+                if key == "schema":
+                    continue
+                arr = np.asarray(value)
+                arr_hashes[key] = (
+                    hashlib.sha256(arr.tobytes()).hexdigest()
+                    + "|"
+                    + str(arr.dtype)
+                    + "|"
+                    + str(arr.shape)
+                )
+            report_sha = hashlib.sha256(_canon(report).encode()).hexdigest()
+            records_sha = hashlib.sha256(
+                _canon(ds["records"]).encode()
+            ).hexdigest()
+            arrays_sha = hashlib.sha256(
+                _canon(arr_hashes).encode()
+            ).hexdigest()
+            self.assertEqual(
+                report_sha,
+                "a92f67e042356e24d97f2539eef8f038e9e0aa7aed9b64d970058e4ce5e182db",
+            )
+            self.assertEqual(
+                records_sha,
+                "81614512ffb475534140e088a9daa67721468f2038032003e82bf229a5854739",
+            )
+            self.assertEqual(
+                arrays_sha,
+                "5b11e1b3c5736edf254bb612f47567698512a08324699f282af9dd3edc478eeb",
+            )
+            self.assertNotIn("balanced_extraction", report)
+            self.assertNotIn("pwin_tie_score_ratio", report["config"])
+            self.assertNotIn("candidate_final_score_ratio", ds["arrays"])
+
+
+if __name__ == "__main__":
+    unittest.main()
