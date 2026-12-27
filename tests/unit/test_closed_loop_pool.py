@@ -302,6 +302,104 @@ class TestClosedLoopPoolNative(unittest.TestCase):
                     np.asarray(pooled_ds["arrays"][key]),
                 )
 
+    def test_pool_adaptive_explicit_posthoc_and_drop_filters_dataset(self) -> None:
+        import warnings
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_checkpoint(tmp / "tiny.pt")
+            base = dict(
+                seeds_start=0,
+                num_seeds=4,
+                stake=8,
+                max_inflections=6,
+                max_inflections_per_seed=4,
+                candidates_m=3,
+                rollouts_k=4,
+                device="cpu",
+                max_steps=160,
+                horizon_play_actions=1,
+                horizon_steps=4,
+                n_slots=4,
+                n_threads=2,
+                torch_threads=1,
+                rollout_engine="pool",
+                replay_slots=4,
+                pool_slots=8,
+                rayon_threads=2,
+            )
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                adaptive = run_postgame_review(
+                    config=ReviewConfig(
+                        **base,
+                        adaptive_rollout_z=3.0,
+                        adaptive_min_rollouts=2,
+                    ),
+                    checkpoint=ckpt,
+                    out_dataset=tmp / "adaptive.jsonl",
+                    out_report=tmp / "adaptive.json",
+                )
+            self.assertTrue(
+                any(
+                    issubclass(w.category, RuntimeWarning)
+                    and "post-hoc prefix selection" in str(w.message)
+                    for w in caught
+                )
+            )
+            adaptive_stats = adaptive.get("adaptive_rollout") or {}
+            self.assertEqual(adaptive_stats.get("backend"), "pool")
+            self.assertFalse(bool(adaptive_stats.get("actual_early_stop")))
+            self.assertIn("post-hoc", str(adaptive_stats.get("note", "")))
+            self.assertEqual(
+                adaptive.get("config", {}).get("pwin_floor_eps"), 0.05
+            )
+
+            # Default floor does not over-drop 0/4; high floor forces the drop
+            # branch and verifies pool reviews flow through write_exit_dataset.
+            keep = run_postgame_review(
+                config=ReviewConfig(
+                    **base,
+                    drop_unsolvable_exit_rows=True,
+                    pwin_floor_eps=0.05,
+                    save_all_candidates=True,
+                ),
+                checkpoint=ckpt,
+                out_dataset=tmp / "keep.jsonl",
+                out_report=tmp / "keep.json",
+            )
+            self.assertGreater(int(keep["unsolvable_exit_drop"]["analyzed_rows"]), 0)
+            self.assertEqual(
+                int(keep["unsolvable_exit_drop"]["dropped_unsolvable_rows"]), 0
+            )
+            dropped = run_postgame_review(
+                config=ReviewConfig(
+                    **base,
+                    drop_unsolvable_exit_rows=True,
+                    pwin_floor_eps=0.75,
+                    save_all_candidates=True,
+                ),
+                checkpoint=ckpt,
+                out_dataset=tmp / "drop.jsonl",
+                out_report=tmp / "drop.json",
+            )
+            drop_stats = dropped["unsolvable_exit_drop"]
+            self.assertGreater(int(drop_stats["analyzed_rows"]), 0)
+            self.assertEqual(
+                int(drop_stats["dropped_unsolvable_rows"]),
+                int(drop_stats["analyzed_rows"]),
+            )
+            self.assertEqual(int(drop_stats["kept_rows"]), 0)
+            self.assertEqual(
+                dropped["exit_distillation_contract"]["records"], 0
+            )
+            self.assertEqual(
+                dropped["exit_distillation_contract"]["unsolvable_dropped"],
+                int(drop_stats["analyzed_rows"]),
+            )
+            ds = load_exit_dataset(tmp / "drop.jsonl")
+            self.assertEqual(len(ds["records"]), 0)
+
     def test_rayon_threads_1_4_8_have_exact_same_schedule_results(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

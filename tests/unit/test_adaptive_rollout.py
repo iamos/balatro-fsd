@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import unittest
 
 from balatro_fsd.review.adaptive_rollout import (
@@ -11,8 +12,11 @@ from balatro_fsd.review.adaptive_rollout import (
     REASON_MAX_ROLLOUTS,
     adaptive_prefix_plan,
     aggregate_adaptive_telemetry,
+    bounded_upper,
     evaluate_early_stop,
     is_unsolvable_blind,
+    sample_mean_se,
+    wilson_upper,
 )
 
 try:
@@ -44,15 +48,54 @@ class TestAdaptiveRolloutStats(unittest.TestCase):
         self.assertEqual(clear.n_used, 6)
         self.assertGreater(clear.z_score or 0.0, 3.0)
 
-        hopeless = evaluate_early_stop(
+        # Wald collapse bug: 0/4 must NOT be declared hopeless at the default 5%
+        # floor (Wilson upper at 0/4, z=3 is ~0.692).
+        collapse = evaluate_early_stop(
             [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
             z_thresh=3.0,
             min_rollouts=4,
             max_rollouts=16,
         )
+        self.assertFalse(collapse.stop)
+        self.assertEqual(collapse.reason, REASON_CONTINUE)
+        self.assertGreater(collapse.upper_bound_max or 0.0, 0.5)
+        # With an explicit high floor (or enough samples) Wilson can prove the floor.
+        hopeless = evaluate_early_stop(
+            [[0.0] * 4, [0.0] * 4],
+            z_thresh=3.0,
+            min_rollouts=4,
+            max_rollouts=16,
+            floor_eps=0.75,
+        )
         self.assertTrue(hopeless.stop)
         self.assertEqual(hopeless.reason, REASON_ALL_HOPELESS)
         self.assertTrue(hopeless.early_stopped)
+        enough = evaluate_early_stop(
+            [[0.0] * 200, [0.0] * 200],
+            z_thresh=3.0,
+            min_rollouts=4,
+            max_rollouts=200,
+        )
+        self.assertTrue(enough.stop)
+        self.assertEqual(enough.reason, REASON_ALL_HOPELESS)
+        self.assertLess(enough.upper_bound_max or 1.0, 0.05)
+
+        # Degenerate se==0 clear winner cannot be declared from tiny n.
+        degenerate_small = evaluate_early_stop(
+            [[1.0] * 4, [0.0] * 4],
+            z_thresh=3.0,
+            min_rollouts=4,
+            max_rollouts=4,
+        )
+        self.assertEqual(degenerate_small.reason, REASON_MAX_ROLLOUTS)
+        degenerate_large = evaluate_early_stop(
+            [[1.0] * 40, [0.0] * 40],
+            z_thresh=3.0,
+            min_rollouts=4,
+            max_rollouts=40,
+        )
+        self.assertTrue(degenerate_large.early_stopped)
+        self.assertEqual(degenerate_large.reason, REASON_CLEAR_WINNER)
 
         close = evaluate_early_stop(
             [
@@ -135,13 +178,38 @@ class TestAdaptiveRolloutStats(unittest.TestCase):
         self.assertAlmostEqual(tel["mean_savings_pct"], (87.5 + 75.0 + 0.0) / 3, places=2)
 
     def test_unsolvable_blind_zero_clear_and_pwin_floor(self) -> None:
-        # All candidates have 0 blind clears -> unsolvable_blind.
+        # Wilson/CP fix: 0/4 and 0/8 zero-clear samples cannot prove hopeless at
+        # the default 5% floor; the old exact-zero rule was a false-hopeless bug.
+        for n in (4, 8):
+            self.assertFalse(
+                is_unsolvable_blind(
+                    [
+                        {
+                            "n_cleared": 0,
+                            "n_rollouts": n,
+                            "mean_pwin": 0.0,
+                            "se_pwin": 0.0,
+                        },
+                        {
+                            "n_cleared": 0,
+                            "n_rollouts": n,
+                            "mean_pwin": 0.0,
+                            "se_pwin": 0.0,
+                        },
+                    ],
+                    z_thresh=3.0,
+                    eps=0.05,
+                )
+            )
+        # Enough samples with zero clears and zero p_win prove hopeless.
         self.assertTrue(
             is_unsolvable_blind(
                 [
-                    {"n_cleared": 0, "n_rollouts": 8, "mean_pwin": 0.4, "se_pwin": 0.05},
-                    {"n_cleared": 0, "n_rollouts": 8, "mean_pwin": 0.1, "se_pwin": 0.05},
-                ]
+                    {"n_cleared": 0, "n_rollouts": 200, "mean_pwin": 0.0, "se_pwin": 0.0},
+                    {"n_cleared": 0, "n_rollouts": 200, "mean_pwin": 0.0, "se_pwin": 0.0},
+                ],
+                z_thresh=3.0,
+                eps=0.05,
             )
         )
         self.assertFalse(
@@ -152,26 +220,80 @@ class TestAdaptiveRolloutStats(unittest.TestCase):
                 ]
             )
         )
-        # Upper bounds below eps and near-zero gap -> unsolvable_blind.
+        # Explicit high floor at n=4 triggers the pwin floor branch.
         self.assertTrue(
+            is_unsolvable_blind(
+                [
+                    {"mean_pwin": 0.0, "se_pwin": 0.0, "n_rollouts": 4},
+                    {"mean_pwin": 0.0, "se_pwin": 0.0, "n_rollouts": 4},
+                ],
+                z_thresh=3.0,
+                eps=0.75,
+            )
+        )
+        # Missing sample size is conservative: never proven unsolvable.
+        self.assertFalse(
             is_unsolvable_blind(
                 [
                     {"mean_pwin": 0.0, "se_pwin": 0.0},
                     {"mean_pwin": 0.0, "se_pwin": 0.0},
                 ],
                 z_thresh=3.0,
-                eps=1e-6,
+                eps=0.05,
             )
         )
         self.assertFalse(
             is_unsolvable_blind(
                 [
-                    {"mean_pwin": 0.5, "se_pwin": 0.01},
-                    {"mean_pwin": 0.1, "se_pwin": 0.01},
+                    {"mean_pwin": 0.5, "se_pwin": 0.01, "n_rollouts": 8},
+                    {"mean_pwin": 0.1, "se_pwin": 0.01, "n_rollouts": 8},
                 ],
                 z_thresh=3.0,
             )
         )
+
+    def test_wilson_false_hopeless_rate_true_p25_n4_n8(self) -> None:
+        # Monte Carlo: true p_win / clear probability 0.25. Old Wald exact-zero
+        # rule declared all-zero samples hopeless; Wilson bounds must keep the
+        # false-hopeless rate near zero at n_min=4 and n_min=8.
+        rng = random.Random(20261227)
+        trials = 2000
+        for m_candidates in (1, 4):
+            for n in (4, 8):
+                legacy_false = 0
+                new_false = 0
+                for _ in range(trials):
+                    cands = []
+                    legacy_hopeless = True
+                    for _c in range(m_candidates):
+                        vals = [1.0 if rng.random() < 0.25 else 0.0 for _ in range(n)]
+                        cleared = int(sum(vals))
+                        mean, se, count = sample_mean_se(vals)
+                        assert mean is not None and se is not None
+                        legacy_hopeless = legacy_hopeless and (mean + 3.0 * se < 0.05)
+                        cands.append(
+                            {
+                                "n_cleared": cleared,
+                                "n_rollouts": count,
+                                "mean_pwin": mean,
+                                "se_pwin": se,
+                            }
+                        )
+                    if legacy_hopeless:
+                        legacy_false += 1
+                    if is_unsolvable_blind(cands, z_thresh=3.0, eps=0.05):
+                        new_false += 1
+                legacy_rate = legacy_false / trials
+                new_rate = new_false / trials
+                if m_candidates == 1:
+                    # Exact-zero Wald false-hopeless is 0.75^n (31.6% / 10.0%).
+                    self.assertGreater(legacy_rate, 0.05, (m_candidates, n))
+                self.assertEqual(new_false, 0, (m_candidates, n))
+                self.assertLessEqual(new_rate, 0.001)
+                self.assertLess(new_rate, legacy_rate if legacy_false else 1.0)
+                # Wilson upper at 0/n is strictly positive and above the floor.
+                self.assertGreater(wilson_upper(0.0, n, 3.0), 0.05)
+                self.assertGreater(bounded_upper(0.0, 0.0, n, 3.0), 0.05)
 
 
 @unittest.skipUnless(HAS_NUMPY and torch is not None, "numpy+torch required")
@@ -388,6 +510,7 @@ class TestAdaptiveSimulatorIntegration(unittest.TestCase):
             adaptive_rollout_z=3.0,
             adaptive_min_rollouts=2,
             drop_unsolvable_exit_rows=True,
+            pwin_floor_eps=0.75,
         )
         review = CounterfactualSimulator(
             AllLostBackend(), on_cfg
@@ -411,6 +534,104 @@ class TestAdaptiveSimulatorIntegration(unittest.TestCase):
             AllLostBackend(), off_cfg
         ).evaluate(self._view(), self._candidates(), classification=cls)
         self.assertIsNone(off_review.unsolvable_blind)
+
+    def test_drop_unsolvable_is_combat_only_for_all_noncombat_categories(self) -> None:
+        import dataclasses
+
+        from balatro_fsd.review.postgame_review import (
+            CL_LOST,
+            CandidateRolloutResult,
+            CounterfactualSimulator,
+            DecisionView,
+            InflectionClassification,
+            PointerAction,
+            ReviewConfig,
+            make_public_obs,
+            partition_unsolvable_exit_reviews,
+        )
+
+        class AllLostBackend:
+            def simulate(
+                self,
+                view,
+                candidates,
+                rollout_seed_ids,
+                *,
+                horizon_play_actions,
+                horizon_steps,
+                budget_ms,
+            ):
+                out = []
+                for idx, spec in enumerate(candidates):
+                    k = len(rollout_seed_ids[idx])
+                    out.append(
+                        CandidateRolloutResult(
+                            action=spec.action,
+                            scores=np.zeros((k,), dtype=np.float64),
+                            statuses=np.full((k,), CL_LOST, dtype=np.uint8),
+                            rollout_seed_ids=tuple(rollout_seed_ids[idx]),
+                        )
+                    )
+                return out
+
+        cfg = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=4,
+            drop_unsolvable_exit_rows=True,
+            pwin_floor_eps=0.75,
+        )
+        cases = [
+            ("selecting_hand", 1, "combat_critical", True),
+            ("selecting_hand", 1, "boss_blunder", True),
+            ("selecting_hand", 1, "combat_panic_sell", True),
+            ("selecting_hand", 1, "missed_lethal_discard", True),
+            ("shop", 3, "shop_decision", False),
+            ("shop", 3, "shop_skip", False),
+            ("pack_opening", 4, "pack_opening", False),
+            ("blind_select", 0, "blind_select", False),
+        ]
+        obs = make_public_obs(global_obs=np.zeros((211,), dtype=np.float32))
+        for phase, phase_idx, category, should_drop in cases:
+            view = DecisionView(
+                seed_id="EXIT_TRAIN_0",
+                stake=8,
+                decision_index=0,
+                phase_idx=phase_idx,
+                phase=phase,
+                orig_action=PointerAction(3, 0, 0x5, 0),
+                p_win_prob=0.3,
+                prev_p_win_prob=0.5,
+                public_obs=obs,
+            )
+            cls = InflectionClassification(
+                triggers=("pwin_drop",),
+                category=category,
+                delta_step_pwin=-0.2,
+            )
+            review = CounterfactualSimulator(AllLostBackend(), cfg).evaluate(
+                view, self._candidates(), classification=cls
+            )
+            if should_drop:
+                self.assertTrue(review.unsolvable_blind, category)
+                kept, dropped = partition_unsolvable_exit_reviews(
+                    [review], drop_unsolvable=True
+                )
+                self.assertEqual(kept, [], category)
+                self.assertEqual(dropped, [review], category)
+            else:
+                self.assertIsNone(review.unsolvable_blind, category)
+                kept, dropped = partition_unsolvable_exit_reviews(
+                    [review], drop_unsolvable=True
+                )
+                self.assertEqual(kept, [review], category)
+                self.assertEqual(dropped, [], category)
+                # Even a forged stale flag must never drop a noncombat category.
+                forged = dataclasses.replace(review, unsolvable_blind=True)
+                kept2, dropped2 = partition_unsolvable_exit_reviews(
+                    [forged], drop_unsolvable=True
+                )
+                self.assertEqual(kept2, [forged], category)
+                self.assertEqual(dropped2, [], category)
 
     def test_finalize_pool_style_full_results_applies_prefix_plan(self) -> None:
         from balatro_fsd.review.postgame_review import (

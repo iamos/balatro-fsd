@@ -1,11 +1,13 @@
 """0-Heuristic adaptive rollout early-stop prototype.
 
-Uses only calibrated candidate rollout scores and their empirical standard
-errors. No phase, action-type, or game-rule heuristics participate in stopping.
-Defaults are OFF; when enabled the review path requests staged rollout prefixes
-and only stops when:
-  * clear_winner: mean_top1 - mean_top2 > z * sqrt(se1^2 + se2^2)
-  * all_hopeless: max_i(mean_i + z * se_i) < floor_eps
+Uses only calibrated candidate rollout scores and bounded-statistic Wilson
+score intervals (safe at 0/n and n/n boundaries). No phase, action-type, or
+game-rule heuristics participate in stopping. Defaults are OFF; when enabled
+the review path requests staged rollout prefixes and only stops when:
+  * clear_winner: Wald z-test for non-degenerate samples; disjoint Wilson
+    score intervals when either top-1/top-2 sample has zero Wald SE
+  * all_hopeless: max_i(bounded_upper_i) < floor_eps and candidate gap ~ 0
+    (Wilson upper replaces Wald at se == 0 / 0-n / n-n collapse)
 """
 
 from __future__ import annotations
@@ -54,26 +56,72 @@ def sample_mean_se(scores: Sequence[float]) -> tuple[float | None, float | None,
     return mean, math.sqrt(max(0.0, var / float(n))), n
 
 
+def wilson_bounds(mean: float, n: int, z: float) -> tuple[float, float]:
+    """Wilson score interval for a bounded [0,1] sample mean/proportion.
+
+    Used at 0/n and n/n boundaries where the Wald SE collapses to zero.
+    """
+    if int(n) <= 0:
+        return 0.0, 1.0
+    p = min(1.0, max(0.0, float(mean)))
+    zf = float(z)
+    z2 = zf * zf
+    nf = float(n)
+    denom = 1.0 + z2 / nf
+    center = (p + z2 / (2.0 * nf)) / denom
+    half = (zf / denom) * math.sqrt(
+        max(0.0, p * (1.0 - p) / nf + z2 / (4.0 * nf * nf))
+    )
+    return max(0.0, center - half), min(1.0, center + half)
+
+
+def wilson_upper(mean: float, n: int, z: float) -> float:
+    return float(wilson_bounds(mean, n, z)[1])
+
+
+def wilson_lower(mean: float, n: int, z: float) -> float:
+    return float(wilson_bounds(mean, n, z)[0])
+
+
+def bounded_upper(mean: float, se: float, n: int, z: float) -> float:
+    """Upper confidence bound for a [0,1] bounded sample mean.
+
+    Wald ``mean + z*se`` is kept for non-degenerate samples (preserving exact
+    legacy behavior when variance is informative). At 0/n, n/n, or any
+    constant-sample collapse where ``se == 0`` the Wald bound collapses to the
+    sample mean, so we fall back to the Wilson score upper bound instead.
+    """
+    m = float(mean)
+    s = float(se)
+    nf = int(n)
+    if nf <= 0:
+        return 1.0
+    wald = m + float(z) * max(0.0, s)
+    if s <= 1e-12:
+        return max(wald, wilson_upper(m, nf, z))
+    return wald
+
+
 def is_unsolvable_blind(
     candidates: Sequence[Any],
     *,
     z_thresh: float = 3.0,
-    eps: float = 1e-6,
+    eps: float = 0.05,
     gap_eps: float = 1e-6,
 ) -> bool:
     """0-Heuristic unsolvable_blind check over candidate rollout stats.
 
-    Accepts candidate objects/dicts with fields n_cleared/n_rollouts (or
-    clear_rate), mean_pwin, se_pwin. Unsolvable when every candidate's blind
-    clear rate is exactly 0 (and at least one candidate exists), OR when all
-    candidate pwin upper bounds mean + z*se are below eps and the max-min
-    candidate gap is <= gap_eps.
+    Uses Wilson score upper bounds so 0/n and n/n samples cannot collapse to
+    zero uncertainty. Unsolvable when every candidate's clear-rate upper bound
+    is below eps, OR all candidate pwin upper bounds are below eps and the
+    max-min candidate gap is <= gap_eps. Candidates without valid n/sample
+    evidence are treated conservatively (not proven unsolvable).
     """
     if not candidates:
         return False
-    clear_rates: list[float] = []
-    means: list[float] = []
-    upper_bounds: list[float] = []
+    clear_uppers: list[float] = []
+    pwin_means: list[float] = []
+    pwin_uppers: list[float] = []
     for cand in candidates:
         if isinstance(cand, Mapping):
             n_clear = cand.get("n_cleared")
@@ -87,20 +135,47 @@ def is_unsolvable_blind(
             clear_rate = getattr(cand, "clear_rate", None)
             mean = getattr(cand, "mean_pwin", None)
             se = getattr(cand, "se_pwin", None)
+        n_int = (
+            int(n_roll)
+            if isinstance(n_roll, (int, float))
+            and not isinstance(n_roll, bool)
+            and n_roll > 0
+            else 0
+        )
+        rate: float | None = None
         if clear_rate is not None and isinstance(clear_rate, (int, float)):
-            clear_rates.append(float(clear_rate))
-        elif isinstance(n_clear, (int, float)) and isinstance(n_roll, (int, float)) and n_roll > 0:
-            clear_rates.append(float(n_clear) / float(n_roll))
-        if isinstance(mean, (int, float)) and isinstance(se, (int, float)):
-            m, s = float(mean), float(se)
-            if math.isfinite(m) and math.isfinite(s) and s >= 0.0:
-                means.append(m)
-                upper_bounds.append(m + float(z_thresh) * s)
-    if clear_rates and all(rate == 0.0 for rate in clear_rates):
+            rate = float(clear_rate)
+        elif (
+            isinstance(n_clear, (int, float))
+            and n_int > 0
+            and n_clear >= 0
+        ):
+            rate = float(n_clear) / float(n_int)
+        if rate is not None and n_int > 0:
+            clear_uppers.append(wilson_upper(rate, n_int, z_thresh))
+        if (
+            isinstance(mean, (int, float))
+            and math.isfinite(float(mean))
+            and n_int > 0
+        ):
+            se_val = (
+                float(se)
+                if isinstance(se, (int, float)) and math.isfinite(float(se)) and float(se) >= 0.0
+                else 0.0
+            )
+            pwin_means.append(float(mean))
+            pwin_uppers.append(
+                bounded_upper(float(mean), se_val, n_int, float(z_thresh))
+            )
+    if (
+        len(clear_uppers) == len(candidates)
+        and clear_uppers
+        and max(clear_uppers) < float(eps)
+    ):
         return True
-    if means and upper_bounds:
-        upper_max = max(upper_bounds)
-        gap = max(means) - min(means)
+    if len(pwin_uppers) == len(candidates) and pwin_uppers:
+        upper_max = max(pwin_uppers)
+        gap = max(pwin_means) - min(pwin_means)
         if upper_max < float(eps) and gap <= float(gap_eps):
             return True
     return False
@@ -112,7 +187,7 @@ def evaluate_early_stop(
     z_thresh: float,
     min_rollouts: int,
     max_rollouts: int,
-    floor_eps: float = 1e-6,
+    floor_eps: float = 0.05,
     floor_gap_eps: float = 1e-6,
 ) -> AdaptiveRolloutDecision:
     """Evaluate one staged prefix of candidate rollout scores."""
@@ -179,6 +254,18 @@ def evaluate_early_stop(
         else None
     )
     z_score = None
+    bounds_by_idx: dict[int, tuple[float, float]] = {}
+    for idx, mean, _se, n in valid:
+        bounds_by_idx[idx] = wilson_bounds(mean, n, z_thresh)
+    upper_by_idx: dict[int, float] = {}
+    for idx, mean, se, n in valid:
+        upper_by_idx[idx] = bounded_upper(mean, se, n, z_thresh)
+    top1_lower, top1_upper = bounds_by_idx[int(top1_idx)]
+    top2_lower, top2_upper = (
+        bounds_by_idx[int(top2_idx)]
+        if top2_idx is not None and int(top2_idx) in bounds_by_idx
+        else (0.0, 1.0)
+    )
     if top2 is not None and combined_se is not None:
         gap = top1_mean - (top2_mean if top2_mean is not None else 0.0)
         if combined_se > 1e-12:
@@ -187,14 +274,23 @@ def evaluate_early_stop(
             z_score = math.copysign(float("inf"), gap)
         else:
             z_score = 0.0
-    upper_bound_max = max(mean + float(z_thresh) * se for _, mean, se, _ in valid)
+    upper_bound_max = max(upper_by_idx.values())
     mean_gap = max(mean for _, mean, _, _ in valid) - min(
         mean for _, mean, _, _ in valid
     )
     n_used = int(min_n)
     if top2 is not None and combined_se is not None:
         gap = top1_mean - float(top2_mean or 0.0)
-        if gap > float(z_thresh) * combined_se:
+        both_non_degenerate = (
+            float(top1_se) > 1e-12 and float(top2_se or 0.0) > 1e-12
+        )
+        clear_by_wald = (
+            both_non_degenerate
+            and float(combined_se) > 1e-12
+            and gap > float(z_thresh) * float(combined_se)
+        )
+        clear_by_wilson = gap > 0.0 and top1_lower > top2_upper
+        if clear_by_wald or (not both_non_degenerate and clear_by_wilson):
             return AdaptiveRolloutDecision(
                 stop=True,
                 reason=REASON_CLEAR_WINNER,
@@ -266,7 +362,7 @@ def adaptive_prefix_plan(
     min_rollouts: int,
     max_rollouts: int,
     step_size: int | None = None,
-    floor_eps: float = 1e-6,
+    floor_eps: float = 0.05,
 ) -> dict[str, Any]:
     """Simulate staged early stopping from already available rollout sequences.
 

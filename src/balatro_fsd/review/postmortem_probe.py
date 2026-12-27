@@ -1,6 +1,8 @@
 """CPU-only postmortem solvability probe (solvable_blind vs unsolvable_blind).
 
-Replays a saved postmortem action prefix to the final decision, runs the same
+Replays a saved postmortem action prefix to the target decision (default:
+first selecting_hand state of the death blind; ``final`` is also supported),
+runs the same
 public-state-only PIMC candidate rollouts as post-game review (n_min worlds per
 candidate, deterministic public-seed deck reshuffle), and classifies the loss:
 
@@ -52,6 +54,8 @@ def probe_postmortem_records(
     min_delta_pwin: float = 0.05,
     z_sig: float = 1.645,
     z_unsolvable: float = 3.0,
+    decision_position: str = "blind_entry",
+    include_physics_candidate: bool = True,
 ) -> list[dict[str, Any]]:
     _require_cpu_torch()
     if str(device).strip().lower() != "cpu":
@@ -96,6 +100,8 @@ def probe_postmortem_records(
                 min_delta_pwin=float(min_delta_pwin),
                 z_sig=float(z_sig),
                 z_unsolvable=float(z_unsolvable),
+                decision_position=str(decision_position),
+                include_physics_candidate=bool(include_physics_candidate),
             )
         except Exception as exc:  # keep record but mark probe error
             probe = {
@@ -143,6 +149,8 @@ def _probe_one(
     min_delta_pwin: float,
     z_sig: float,
     z_unsolvable: float,
+    decision_position: str = "blind_entry",
+    include_physics_candidate: bool = True,
 ) -> dict[str, Any]:
     action_history = list(rec.get("action_history") or [])
     if not action_history:
@@ -152,27 +160,33 @@ def _probe_one(
             "solvable_blind": None,
             "reason": "empty_action_history",
         }
-    prefix = action_history[:-1]
+    position = str(decision_position or "blind_entry").strip().lower()
+    if position not in ("final", "blind_entry"):
+        raise ValueError(f"unsupported decision_position: {decision_position!r}")
     stake = int(rec.get("stake", 8))
     deck = str(rec.get("deck", "b_red"))
     back = rec.get("back")
-    arena = NativeEvalArena(
-        n_games=1,
-        seed_prefix="",
-        seed_offset=0,
-        stake=stake,
-        n_slots=1,
-        n_threads=1,
-        max_steps=int(rec.get("max_steps", 2000)),
-        num_macro_actions=36,
-        stop_on_win=bool(rec.get("stop_on_win", True)),
-        optimize_order=bool(rec.get("optimize_order", False)),
-        obs_version=obs_version,
-        deck=deck,
-        back=back,
-        hard_seeds=[str(rec.get("seed", ""))],
-    )
-    for act in prefix:
+    seed = str(rec.get("seed", ""))
+
+    def _new_arena() -> Any:
+        return NativeEvalArena(
+            n_games=1,
+            seed_prefix="",
+            seed_offset=0,
+            stake=stake,
+            n_slots=1,
+            n_threads=1,
+            max_steps=int(rec.get("max_steps", 2000)),
+            num_macro_actions=36,
+            stop_on_win=bool(rec.get("stop_on_win", True)),
+            optimize_order=bool(rec.get("optimize_order", False)),
+            obs_version=obs_version,
+            deck=deck,
+            back=back,
+            hard_seeds=[seed],
+        )
+
+    def _step(arena: Any, act: Mapping[str, Any]) -> None:
         arena.step_batch_pointer(
             np.asarray([int(act.get("action_type", 0))], dtype=np.uint8),
             np.asarray([int(act.get("entity_slot", 0))], dtype=np.uint8),
@@ -180,12 +194,62 @@ def _probe_one(
             np.asarray([int(act.get("target_mask", 0))], dtype=np.uint32),
             batch_latency_ms=0.0,
         )
+
+    final_idx = len(action_history) - 1
+    target_idx = final_idx
+    if position == "blind_entry":
+        scan_arena = _new_arena()
+        scan_buf = pr._run_obs_buffers(1, obs_version)
+        scan_obs = np.empty((1, hybrid_obs_dim), dtype=np.float32)
+        scan_mask = np.empty((1, 36), dtype=np.uint8)
+        phases: list[int] = []
+        for idx in range(final_idx):
+            if scan_arena.is_done or not scan_arena.active_seeds():
+                break
+            if int(scan_arena.write_batch_into(scan_obs, scan_mask)) != 1:
+                break
+            scan_arena.write_token_batch_into(
+                scan_buf["global"],
+                scan_buf["group"],
+                scan_buf["cat"],
+                scan_buf["pad"],
+            )
+            phases.append(int(np.argmax(scan_buf["global"][0, :6])))
+            _step(scan_arena, action_history[idx])
+        if (
+            not scan_arena.is_done
+            and scan_arena.active_seeds()
+            and int(scan_arena.write_batch_into(scan_obs, scan_mask)) == 1
+        ):
+            scan_arena.write_token_batch_into(
+                scan_buf["global"],
+                scan_buf["group"],
+                scan_buf["cat"],
+                scan_buf["pad"],
+            )
+            phases.append(int(np.argmax(scan_buf["global"][0, :6])))
+        if len(phases) == len(action_history) and phases[-1] == 1:
+            entry = len(phases) - 1
+            while entry > 0 and phases[entry - 1] == 1:
+                entry -= 1
+            target_idx = int(entry)
+
+    arena = _new_arena()
+    for act in action_history[:target_idx]:
         if arena.is_done or not arena.active_seeds():
             return {
                 "solvability": "unknown",
                 "unsolvable_blind": None,
                 "solvable_blind": None,
-                "reason": "episode_ended_before_final_decision",
+                "reason": "episode_ended_before_target_decision",
+            }
+        _step(arena, act)
+        if arena.is_done or not arena.active_seeds():
+            return {
+                "solvability": "unknown",
+                "unsolvable_blind": None,
+                "solvable_blind": None,
+                "reason": "episode_ended_before_target_decision",
             }
     buffers = pr._run_obs_buffers(1, obs_version)
     obs = np.empty((1, hybrid_obs_dim), dtype=np.float32)
@@ -267,6 +331,7 @@ def _probe_one(
         cfg=cfg,
         card_target_lookup=card_lookup,
         orig_card_logp=orig_logp,
+        include_physics_play=bool(include_physics_candidate),
     )
     if not candidates:
         return {
@@ -278,7 +343,7 @@ def _probe_one(
     view = pr.DecisionView(
         seed_id=str(rec.get("seed", "")),
         stake=stake,
-        decision_index=len(prefix),
+        decision_index=int(target_idx),
         phase_idx=int(meta["phase_idx"]),
         phase=str(meta["phase"]),
         orig_action=orig,
@@ -356,10 +421,28 @@ def _probe_one(
         solvability = "unsolvable_blind"
     else:
         solvability = "unknown"
+    top_physics_mask: int | None = None
+    physics_candidate_present = False
+    play_count = int(public_obs.play_counts)
+    if int(meta["phase_idx"]) == 1 and play_count > 0:
+        top_physics_slot = int(
+            np.argmax(np.asarray(public_obs.play_feats)[:play_count, 0])
+        )
+        top_physics_mask = int(np.asarray(public_obs.play_masks)[top_physics_slot]) & 0xFFFF
+        physics_candidate_present = any(
+            int(cand.action.action_type) == 3
+            and (int(cand.action.card_mask) & 0xFFFF) == top_physics_mask
+            for cand in candidates
+        )
     return {
         "solvability": solvability,
         "unsolvable_blind": bool(unsolvable) if solvability != "solvable_blind" else False,
         "solvable_blind": bool(solvability == "solvable_blind"),
+        "decision_position": position,
+        "decision_index": int(target_idx),
+        "include_physics_candidate": bool(include_physics_candidate),
+        "top_physics_mask": top_physics_mask,
+        "physics_candidate_present": bool(physics_candidate_present),
         "any_clear": bool(any_clear),
         "alternative_clear": bool(alternative_clear),
         "significant_pwin_gain": bool(sig_alt),

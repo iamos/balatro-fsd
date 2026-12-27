@@ -276,6 +276,53 @@ class TestExitDatasetAudit(unittest.TestCase):
                 combat["checks"]["noncombat_sell_joker"]["best_sell_joker_count"], 0
             )
 
+    def test_all_rows_vs_is_accepted_metric_split(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            n = 500
+            phases = ["shop"] * n
+            orig = [10] * n
+            best = [10] * n
+            accepted = [0] * n
+            # 12 accepted rows, all induced SellJoker; all rows share is only 2.4%.
+            for i in range(12):
+                accepted[i] = 1
+                best[i] = 13
+            path = _write_dataset(
+                Path(td) / "split.npz",
+                n=n,
+                phases=phases,
+                orig_at=orig,
+                best_at=best,
+                accepted=accepted,
+                categories=["shop_decision"] * n,
+            )
+            _write_guard_report(path, 0)
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "FAIL", report)
+            nc = report["checks"]["noncombat_sell_joker"]
+            self.assertEqual(nc["scope_default"], "all_rows")
+            self.assertEqual(nc["all_rows"]["orig_non_sell_to_best_sell"], 12)
+            self.assertEqual(nc["all_rows"]["noncombat_rows"], 500)
+            self.assertEqual(nc["accepted_rows"]["orig_non_sell_to_best_sell"], 12)
+            self.assertEqual(nc["accepted_rows"]["noncombat_rows"], 12)
+            self.assertEqual(nc["accepted_rows"]["orig_non_sell_to_best_sell_share"], 1.0)
+            scopes = report["checks"]["row_scopes"]
+            self.assertEqual(scopes["all_rows"]["n_rows"], 500)
+            self.assertEqual(scopes["accepted_rows"]["n_rows"], 12)
+            self.assertEqual(scopes["accepted_rows"]["category_counts"]["shop_decision"], 12)
+            failures = [
+                f for f in report["failures"] if f["code"] == "noncombat_sell_joker_surge"
+            ]
+            self.assertTrue(failures)
+            self.assertTrue(
+                any(f["details"].get("scope") == "accepted_rows" for f in failures)
+            )
+            # Human summary renders both scopes explicitly.
+            text = format_human_summary(report)
+            self.assertIn("noncombat_sell_joker[all_rows]", text)
+            self.assertIn("noncombat_sell_joker[accepted_rows]", text)
+            self.assertIn("row_scopes", report["summary"])
+
     def test_aborted_frac_and_guard_overrides_and_seed_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(test)]
+pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 pub(super) struct EvalSlot {
     pub(super) active: bool,
     pub(super) optimize_order: bool,
@@ -1164,6 +1167,8 @@ impl EvalSlot {
         };
         let end_jokers = game.gs.areas.jokers().len();
         if self.capture_postmortem {
+            #[cfg(test)]
+            POSTMORTEM_CAPTURE_BRANCH_COUNT.fetch_add(1, Ordering::Relaxed);
             let snapshot = extract_snapshot(game);
             let snapshot_json = serde_json::to_value(snapshot).unwrap_or(Value::Null);
             self.postmortem_records.push(json!({

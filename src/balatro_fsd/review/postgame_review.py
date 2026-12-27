@@ -34,6 +34,7 @@ import json
 import math
 import threading
 import time
+import warnings
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -161,6 +162,22 @@ OPT_IN_CATEGORIES: tuple[str, ...] = (
     CATEGORY_SHOP_DECISION,
     CATEGORY_PACK_OPENING,
     CATEGORY_BLIND_SELECT,
+)
+COMBAT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        CATEGORY_COMBAT_PANIC_SELL,
+        CATEGORY_MISSED_LETHAL_DISCARD,
+        CATEGORY_BOSS_BLUNDER,
+        CATEGORY_COMBAT_CRITICAL,
+    }
+)
+NON_COMBAT_CATEGORIES: frozenset[str] = frozenset(
+    {
+        CATEGORY_SHOP_DECISION,
+        CATEGORY_PACK_OPENING,
+        CATEGORY_BLIND_SELECT,
+        CATEGORY_SHOP_SKIP,
+    }
 )
 REQUIRED_CATEGORIES: tuple[str, ...] = (
     CATEGORY_COMBAT_PANIC_SELL,
@@ -1299,6 +1316,7 @@ class ReviewConfig:
     adaptive_rollout_z: float | None = None
     adaptive_min_rollouts: int = 0
     drop_unsolvable_exit_rows: bool = False
+    pwin_floor_eps: float = 0.05
 
     def validate(self) -> None:
         _validate_exit_seed_max_index(self.exit_seed_max_index)
@@ -1349,6 +1367,14 @@ class ReviewConfig:
         elif int(self.adaptive_min_rollouts) != 0:
             raise ValueError(
                 "adaptive_min_rollouts requires adaptive_rollout_z"
+            )
+        if (
+            not math.isfinite(float(self.pwin_floor_eps))
+            or float(self.pwin_floor_eps) <= 0.0
+            or float(self.pwin_floor_eps) > 1.0
+        ):
+            raise ValueError(
+                f"pwin_floor_eps must be finite and in (0, 1], got {self.pwin_floor_eps}"
             )
         if not math.isfinite(float(self.min_delta_pwin)) or self.min_delta_pwin < 0.0:
             raise ValueError("min_delta_pwin must be finite and >= 0")
@@ -1457,9 +1483,16 @@ class CounterfactualSimulator:
         prev_n = 0
         n = min(k_full, n_min)
         decision = None
+        fixed_stride = bool(
+            getattr(self.backend, "supports_fixed_world_stride", False)
+        )
         while True:
             stage_size = n - prev_n
             stage_schedule = [list(grp[prev_n:n]) for grp in schedule]
+            stage_kwargs: dict[str, Any] = {}
+            if fixed_stride:
+                stage_kwargs["world_stride"] = int(k_full)
+                stage_kwargs["world_k_offset"] = int(prev_n)
             stage_results = self.backend.simulate(
                 view,
                 candidates,
@@ -1467,6 +1500,7 @@ class CounterfactualSimulator:
                 horizon_play_actions=int(self.config.horizon_play_actions),
                 horizon_steps=int(self.config.horizon_steps),
                 budget_ms=float(self.config.budget_ms),
+                **stage_kwargs,
             )
             if len(stage_results) != m_candidates:
                 raise RuntimeError(
@@ -1506,6 +1540,7 @@ class CounterfactualSimulator:
                 z_thresh=z_thresh,
                 min_rollouts=n_min,
                 max_rollouts=k_full,
+                floor_eps=float(self.config.pwin_floor_eps),
             )
             if decision.stop or n >= k_full:
                 break
@@ -1589,6 +1624,7 @@ class CounterfactualSimulator:
                 min_rollouts=int(self.config.adaptive_min_rollouts),
                 max_rollouts=int(self.config.rollouts_k),
                 step_size=int(self.config.adaptive_min_rollouts),
+                floor_eps=float(self.config.pwin_floor_eps),
             )
             used_n = int(plan["n_used"])
             schedule = [list(grp[:used_n]) for grp in schedule]
@@ -1685,16 +1721,24 @@ class CounterfactualSimulator:
                 )
             )
         unsolvable_blind: bool | None = None
+        is_combat_row = bool(
+            str(view.phase) == "selecting_hand"
+            and str(cls.category) in COMBAT_CATEGORIES
+        )
         if (
             bool(self.config.drop_unsolvable_exit_rows)
             or self.config.adaptive_rollout_z is not None
-        ) and str(view.phase) == "selecting_hand":
+        ) and is_combat_row:
             z_judge = (
                 float(self.config.adaptive_rollout_z)
                 if self.config.adaptive_rollout_z is not None
                 else 3.0
             )
-            unsolvable_blind = is_unsolvable_blind(stats, z_thresh=z_judge)
+            unsolvable_blind = is_unsolvable_blind(
+                stats,
+                z_thresh=z_judge,
+                eps=float(self.config.pwin_floor_eps),
+            )
         orig_idx = next((i for i, c in enumerate(stats) if c.is_original), 0)
         valid_indices = [
             i for i, c in enumerate(stats) if c.valid and math.isfinite(c.mean_pwin)
@@ -2107,6 +2151,8 @@ class _ModelMeta:
 class NativeClosedLoopBackend:
     """Thin adapter over `NativeEvalArena.start_closed_loop_rollout`."""
 
+    supports_fixed_world_stride = True
+
     def __init__(
         self,
         *,
@@ -2138,6 +2184,8 @@ class NativeClosedLoopBackend:
         horizon_play_actions: int,
         horizon_steps: int,
         budget_ms: float,
+        world_stride: int | None = None,
+        world_k_offset: int = 0,
     ) -> list[CandidateRolloutResult]:
         _require_torch_deps()
         from balatro_fsd.training.token_online import sample_pointer_policy
@@ -2185,20 +2233,38 @@ class NativeClosedLoopBackend:
         )
         counts = np.asarray([n_candidates], dtype=np.uint8)
         t0 = time.monotonic()
-        rollout = self.arena.start_closed_loop_rollout(
-            mode,
-            [self.row_index],
-            np.ascontiguousarray(at_arr),
-            np.ascontiguousarray(slot_arr),
-            np.ascontiguousarray(cm_arr),
-            np.ascontiguousarray(tm_arr),
-            np.ascontiguousarray(counts),
-            n_candidates,
-            k_rollouts,
-            int(horizon_play_actions),
-            int(effective_horizon_steps),
-            float(budget_ms),
-        )
+        if world_stride is None and int(world_k_offset) == 0:
+            rollout = self.arena.start_closed_loop_rollout(
+                mode,
+                [self.row_index],
+                np.ascontiguousarray(at_arr),
+                np.ascontiguousarray(slot_arr),
+                np.ascontiguousarray(cm_arr),
+                np.ascontiguousarray(tm_arr),
+                np.ascontiguousarray(counts),
+                n_candidates,
+                k_rollouts,
+                int(horizon_play_actions),
+                int(effective_horizon_steps),
+                float(budget_ms),
+            )
+        else:
+            rollout = self.arena.start_closed_loop_rollout(
+                mode,
+                [self.row_index],
+                np.ascontiguousarray(at_arr),
+                np.ascontiguousarray(slot_arr),
+                np.ascontiguousarray(cm_arr),
+                np.ascontiguousarray(tm_arr),
+                np.ascontiguousarray(counts),
+                n_candidates,
+                k_rollouts,
+                int(horizon_play_actions),
+                int(effective_horizon_steps),
+                float(budget_ms),
+                world_stride=int(world_stride) if world_stride is not None else None,
+                world_k_offset=int(world_k_offset),
+            )
         n_worlds = int(rollout.world_count)
         buffers = _rollout_obs_buffers(n_worlds, self.obs_version)
         at_bits = np.arange(NUM_POINTER_ACTION_TYPES, dtype=np.uint32)
@@ -2508,6 +2574,7 @@ def _build_review_candidates_for_row(
     cfg: ReviewConfig,
     card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
     orig_card_logp: float | None = None,
+    include_physics_play: bool = True,
 ) -> list[CandidateSpec]:
     """Build top-M candidates + top-physics PlayHand injection for one row."""
     at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
@@ -2544,7 +2611,8 @@ def _build_review_candidates_for_row(
     )
     play_cnt_now = int(public_obs.play_counts)
     if (
-        int(phase_idx) == 1
+        bool(include_physics_play)
+        and int(phase_idx) == 1
         and phase == "selecting_hand"
         and play_cnt_now > 0
         and int(public_obs.action_type_mask) & (1 << POINTER_PLAY)
@@ -2674,6 +2742,15 @@ class PooledClosedLoopBackend:
         self.task_records: dict[tuple[int, int], dict[str, Any]] = {}
         self.pending_records: deque[dict[str, Any]] = deque()
         self.ready: list[tuple[tuple[int, int], InflectionReview]] = []
+        if cfg.adaptive_rollout_z is not None:
+            warnings.warn(
+                "review_lost_games: pooled backend runs full K rollouts per task; "
+                "adaptive early-stop uses post-hoc prefix selection in "
+                "finalize_results (compute savings are telemetry-only, not skipped "
+                "Rust pool worlds)",
+                RuntimeWarning,
+                stacklevel=2,
+            )
         self.simulator = CounterfactualSimulator(self, cfg)
         self.stats: dict[str, int] = {
             "pool_steps": 0,
@@ -4616,6 +4693,7 @@ def build_autopsy_report(
         report["config"]["adaptive_min_rollouts"] = int(
             config.adaptive_min_rollouts
         )
+        report["config"]["pwin_floor_eps"] = float(config.pwin_floor_eps)
         adaptive_decisions = [
             r.adaptive_rollout
             for r in reviews
@@ -4626,6 +4704,7 @@ def build_autopsy_report(
         )
     if bool(config.drop_unsolvable_exit_rows):
         report["config"]["drop_unsolvable_exit_rows"] = True
+        report["config"]["pwin_floor_eps"] = float(config.pwin_floor_eps)
     return _json_safe(report)
 
 
@@ -5027,7 +5106,13 @@ def partition_unsolvable_exit_reviews(
     kept: list[InflectionReview] = []
     dropped: list[InflectionReview] = []
     for review in reviews:
-        if bool(review.unsolvable_blind):
+        category = str(review.category)
+        is_combat = bool(
+            str(review.phase) == "selecting_hand"
+            and category not in NON_COMBAT_CATEGORIES
+            and category in COMBAT_CATEGORIES
+        )
+        if is_combat and bool(review.unsolvable_blind):
             dropped.append(review)
         else:
             kept.append(review)
@@ -5153,6 +5238,18 @@ def run_postgame_review(
         "npz": dataset_paths["npz"].name,
         "records": int(len([r for r in dataset_reviews if r.accepted])),
     }
+    if config.adaptive_rollout_z is not None:
+        adaptive_stats = report.get("adaptive_rollout")
+        if isinstance(adaptive_stats, dict):
+            adaptive_stats["backend"] = str(config.rollout_engine).strip().lower()
+            adaptive_stats["actual_early_stop"] = (
+                str(config.rollout_engine).strip().lower() != "pool"
+            )
+            if str(config.rollout_engine).strip().lower() == "pool":
+                adaptive_stats["note"] = (
+                    "pool backend runs full K worlds; adaptive prefix selection "
+                    "is applied post-hoc in finalize_results"
+                )
     if bool(config.drop_unsolvable_exit_rows):
         analyzed = len(reviews)
         report["unsolvable_exit_drop"] = {

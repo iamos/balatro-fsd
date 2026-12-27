@@ -135,6 +135,102 @@ def _resolve_review_report(
     return None
 
 
+def _row_scope_metrics(
+    *,
+    phases: Sequence[str],
+    categories: Sequence[str],
+    orig_at: Sequence[int],
+    best_at: Sequence[int],
+    indices: Sequence[int],
+) -> dict[str, Any]:
+    """Compute scope-specific action/transition/noncombat metrics for row subsets."""
+    n = len(indices)
+    orig_counts: dict[int, int] = {}
+    best_counts: dict[int, int] = {}
+    cat_counts: dict[str, int] = {}
+    trans_counts: dict[str, int] = {}
+    phase_counts: dict[str, dict[str, int]] = {}
+    noncombat_rows = 0
+    best_sell = 0
+    orig_sell = 0
+    non_sell = 0
+    induced = 0
+    for i in indices:
+        o = int(orig_at[i])
+        b = int(best_at[i])
+        phase = str(phases[i])
+        cat = str(categories[i])
+        orig_counts[o] = orig_counts.get(o, 0) + 1
+        best_counts[b] = best_counts.get(b, 0) + 1
+        cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        key = f"{o}->{b}"
+        trans_counts[key] = trans_counts.get(key, 0) + 1
+        if phase in NON_COMBAT_PHASES:
+            noncombat_rows += 1
+            if b == POINTER_SELL_JOKER:
+                best_sell += 1
+            if o == POINTER_SELL_JOKER:
+                orig_sell += 1
+            else:
+                non_sell += 1
+                if b == POINTER_SELL_JOKER:
+                    induced += 1
+            ps = phase_counts.setdefault(
+                phase,
+                {
+                    "count": 0,
+                    "best_sell_joker": 0,
+                    "orig_sell_joker": 0,
+                    "orig_non_sell_to_best_sell": 0,
+                },
+            )
+            ps["count"] += 1
+            if b == POINTER_SELL_JOKER:
+                ps["best_sell_joker"] += 1
+            if o == POINTER_SELL_JOKER:
+                ps["orig_sell_joker"] += 1
+            elif b == POINTER_SELL_JOKER:
+                ps["orig_non_sell_to_best_sell"] += 1
+    top_best = (
+        max(best_counts, key=lambda k: (best_counts[k], k)) if best_counts else None
+    )
+    top_trans = (
+        max(trans_counts, key=lambda k: (trans_counts[k], k)) if trans_counts else None
+    )
+    sell_share = float(best_sell) / float(noncombat_rows) if noncombat_rows else 0.0
+    induced_share = float(induced) / float(non_sell) if non_sell else 0.0
+    return {
+        "n_rows": int(n),
+        "category_counts": dict(sorted(cat_counts.items())),
+        "orig_action_bits": round(_entropy_bits(orig_counts), 6),
+        "best_action_bits": round(_entropy_bits(best_counts), 6),
+        "top_best_action": int(top_best) if top_best is not None else None,
+        "top_best_action_name": _action_name(int(top_best)) if top_best is not None else None,
+        "top_best_action_share": (
+            round(float(best_counts[top_best]) / float(n), 6)
+            if top_best is not None and n
+            else 0.0
+        ),
+        "top_transition": top_trans,
+        "top_transition_share": (
+            round(float(trans_counts[top_trans]) / float(n), 6)
+            if top_trans is not None and n
+            else 0.0
+        ),
+        "top_best_action_counts": {str(k): v for k, v in sorted(best_counts.items())},
+        "noncombat_sell_joker": {
+            "noncombat_rows": int(noncombat_rows),
+            "best_sell_joker_count": int(best_sell),
+            "orig_sell_joker_count": int(orig_sell),
+            "orig_non_sell_rows": int(non_sell),
+            "orig_non_sell_to_best_sell": int(induced),
+            "best_sell_joker_share": round(sell_share, 6),
+            "orig_non_sell_to_best_sell_share": round(induced_share, 6),
+            "by_phase": {k: phase_counts[k] for k in sorted(phase_counts)},
+        },
+    }
+
+
 def _load_report_guard_overrides(report_path: Path | None) -> dict[str, Any]:
     if report_path is None:
         return {"available": False, "source": None, "value": None}
@@ -738,82 +834,103 @@ def _audit_rows_npz(
                 )
             )
 
-    # --- Non-combat SellJoker surge ---
-    noncombat_mask = np.isin(phases, list(NON_COMBAT_PHASES))
-    noncombat_count = int(noncombat_mask.sum())
-    noncombat_best_sell = int(np.sum(noncombat_mask & (best_at == POINTER_SELL_JOKER)))
-    noncombat_orig_sell = int(np.sum(noncombat_mask & (orig_at == POINTER_SELL_JOKER)))
-    noncombat_non_sell = int(
-        np.sum(noncombat_mask & (orig_at != POINTER_SELL_JOKER))
+    # --- Non-combat SellJoker surge (all rows vs is_accepted rows) ---
+    phases_list = [str(x) for x in phases.tolist()]
+    categories_list = [str(x) for x in categories.tolist()]
+    orig_list = [int(x) for x in orig_at.tolist()]
+    best_list = [int(x) for x in best_at.tolist()]
+    all_indices = list(range(n))
+    accepted_indices = (
+        [int(i) for i in np.flatnonzero(accepted_mask).tolist()]
+        if accepted_mask is not None
+        else None
     )
-    noncombat_induced_sell = int(
-        np.sum(noncombat_mask & (orig_at != POINTER_SELL_JOKER) & (best_at == POINTER_SELL_JOKER))
+    all_scope = _row_scope_metrics(
+        phases=phases_list,
+        categories=categories_list,
+        orig_at=orig_list,
+        best_at=best_list,
+        indices=all_indices,
     )
-    sell_share = (
-        float(noncombat_best_sell) / float(noncombat_count) if noncombat_count > 0 else 0.0
+    accepted_scope = (
+        _row_scope_metrics(
+            phases=phases_list,
+            categories=categories_list,
+            orig_at=orig_list,
+            best_at=best_list,
+            indices=accepted_indices,
+        )
+        if accepted_indices is not None
+        else None
     )
-    induced_share = (
-        float(noncombat_induced_sell) / float(noncombat_non_sell)
-        if noncombat_non_sell > 0
-        else 0.0
-    )
-    phase_breakdown: dict[str, dict[str, int]] = {}
-    for phase in sorted(set(phases.tolist())):
-        m = phases == phase
-        phase_breakdown[phase] = {
-            "count": int(m.sum()),
-            "best_sell_joker": int(np.sum(m & (best_at == POINTER_SELL_JOKER))),
-            "orig_sell_joker": int(np.sum(m & (orig_at == POINTER_SELL_JOKER))),
-            "orig_non_sell_to_best_sell": int(
-                np.sum(m & (orig_at != POINTER_SELL_JOKER) & (best_at == POINTER_SELL_JOKER))
-            ),
-        }
-    checks["noncombat_sell_joker"] = {
-        "noncombat_rows": noncombat_count,
-        "best_sell_joker_count": noncombat_best_sell,
-        "orig_sell_joker_count": noncombat_orig_sell,
-        "orig_non_sell_rows": noncombat_non_sell,
-        "orig_non_sell_to_best_sell": noncombat_induced_sell,
-        "best_sell_joker_share": round(sell_share, 6),
-        "orig_non_sell_to_best_sell_share": round(induced_share, 6),
-        "by_phase": phase_breakdown,
+    checks["row_scopes"] = {
+        "all_rows": all_scope,
+        "accepted_rows": accepted_scope,
+        "scope_note": (
+            "noncombat_sell_joker legacy keys report all_rows; accepted_rows "
+            "reports the is_accepted subset separately"
+        ),
     }
-    if noncombat_non_sell > 0 and (
-        noncombat_induced_sell >= int(thresholds.noncombat_sell_fail_count)
-        or induced_share >= float(thresholds.noncombat_sell_fail_share)
+    all_nc = all_scope["noncombat_sell_joker"]
+    checks["noncombat_sell_joker"] = {
+        "scope_default": "all_rows",
+        **all_nc,
+        "all_rows": all_nc,
+        "accepted_rows": (
+            accepted_scope["noncombat_sell_joker"] if accepted_scope is not None else None
+        ),
+    }
+    for scope_name, scope_data in (
+        ("all_rows", all_nc),
+        (
+            "accepted_rows",
+            accepted_scope["noncombat_sell_joker"] if accepted_scope is not None else None,
+        ),
     ):
-        failures.append(
-            _issue(
-                "noncombat_sell_joker_surge",
-                f"non-combat orig!=SellJoker -> best SellJoker={noncombat_induced_sell} "
-                f"({induced_share:.1%} of {noncombat_non_sell} non-combat non-sell rows)",
-                {
-                    "count": noncombat_induced_sell,
-                    "share": round(induced_share, 6),
-                    "noncombat_rows": noncombat_count,
-                    "noncombat_non_sell_rows": noncombat_non_sell,
-                    "best_sell_joker_count": noncombat_best_sell,
-                },
+        if scope_data is None:
+            continue
+        nc_rows = int(scope_data["noncombat_rows"])
+        nc_non_sell = int(scope_data["orig_non_sell_rows"])
+        nc_induced = int(scope_data["orig_non_sell_to_best_sell"])
+        nc_share = float(scope_data["orig_non_sell_to_best_sell_share"])
+        if nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_fail_count)
+            or nc_share >= float(thresholds.noncombat_sell_fail_share)
+        ):
+            failures.append(
+                _issue(
+                    "noncombat_sell_joker_surge",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
             )
-        )
-    elif noncombat_non_sell > 0 and (
-        noncombat_induced_sell >= int(thresholds.noncombat_sell_warn_count)
-        or induced_share >= float(thresholds.noncombat_sell_warn_share)
-    ):
-        warnings.append(
-            _issue(
-                "noncombat_sell_joker_warning",
-                f"non-combat orig!=SellJoker -> best SellJoker={noncombat_induced_sell} "
-                f"({induced_share:.1%} of {noncombat_non_sell} non-combat non-sell rows)",
-                {
-                    "count": noncombat_induced_sell,
-                    "share": round(induced_share, 6),
-                    "noncombat_rows": noncombat_count,
-                    "noncombat_non_sell_rows": noncombat_non_sell,
-                    "best_sell_joker_count": noncombat_best_sell,
-                },
+        elif nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_warn_count)
+            or nc_share >= float(thresholds.noncombat_sell_warn_share)
+        ):
+            warnings.append(
+                _issue(
+                    "noncombat_sell_joker_warning",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
             )
-        )
 
     # --- valid_mask invalid rate ---
     valid_summary: dict[str, Any] = {"available": False}
@@ -1006,6 +1123,28 @@ def _audit_rows_npz(
             },
             "nonfinite_active": nonfinite["active_candidate_nonfinite_total"],
             "nonfinite_core": nonfinite["core_nonfinite_total"],
+            "row_scopes": {
+                "all_rows": {
+                    "n_rows": all_scope["n_rows"],
+                    "noncombat_sell_joker_count": all_nc["orig_non_sell_to_best_sell"],
+                    "noncombat_sell_joker_share": all_nc[
+                        "orig_non_sell_to_best_sell_share"
+                    ],
+                },
+                "accepted_rows": (
+                    {
+                        "n_rows": accepted_scope["n_rows"],
+                        "noncombat_sell_joker_count": accepted_scope[
+                            "noncombat_sell_joker"
+                        ]["orig_non_sell_to_best_sell"],
+                        "noncombat_sell_joker_share": accepted_scope[
+                            "noncombat_sell_joker"
+                        ]["orig_non_sell_to_best_sell_share"],
+                    }
+                    if accepted_scope is not None
+                    else None
+                ),
+            },
         },
     }
 
@@ -1232,50 +1371,84 @@ def _audit_rows_jsonl(
             )[:20]
         ]
     }
-    # Valid mask / aborted / noncombat sell from JSONL rows
-    noncombat_idx = [i for i, p in enumerate(phases) if p in NON_COMBAT_PHASES]
-    nb = len(noncombat_idx)
-    nb_sell = sum(1 for i in noncombat_idx if best_at[i] == POINTER_SELL_JOKER)
-    nb_non_sell = sum(
-        1 for i in noncombat_idx if orig_at[i] != POINTER_SELL_JOKER
+    # Valid mask / aborted / noncombat sell from JSONL rows (all vs accepted)
+    all_indices = list(range(n))
+    accepted_indices = [i for i, acc in enumerate(accepted) if int(acc) != 0]
+    all_scope = _row_scope_metrics(
+        phases=phases,
+        categories=categories,
+        orig_at=orig_at,
+        best_at=best_at,
+        indices=all_indices,
     )
-    nb_induced = sum(
-        1
-        for i in noncombat_idx
-        if orig_at[i] != POINTER_SELL_JOKER and best_at[i] == POINTER_SELL_JOKER
+    accepted_scope = _row_scope_metrics(
+        phases=phases,
+        categories=categories,
+        orig_at=orig_at,
+        best_at=best_at,
+        indices=accepted_indices,
     )
-    share = nb_sell / nb if nb else 0.0
-    induced_share = nb_induced / nb_non_sell if nb_non_sell else 0.0
-    checks["noncombat_sell_joker"] = {
-        "noncombat_rows": nb,
-        "best_sell_joker_count": nb_sell,
-        "best_sell_joker_share": round(share, 6),
-        "orig_non_sell_rows": nb_non_sell,
-        "orig_non_sell_to_best_sell": nb_induced,
-        "orig_non_sell_to_best_sell_share": round(induced_share, 6),
+    checks["row_scopes"] = {
+        "all_rows": all_scope,
+        "accepted_rows": accepted_scope,
+        "scope_note": (
+            "all row metrics include rejected reviews; accepted_rows restricts "
+            "to is_accepted (accepted) rows"
+        ),
     }
-    if nb_non_sell > 0 and (
-        nb_induced >= int(thresholds.noncombat_sell_fail_count)
-        or induced_share >= float(thresholds.noncombat_sell_fail_share)
+    all_nc = all_scope["noncombat_sell_joker"]
+    checks["noncombat_sell_joker"] = {
+        "scope_default": "all_rows",
+        **all_nc,
+        "all_rows": all_nc,
+        "accepted_rows": accepted_scope["noncombat_sell_joker"],
+    }
+    for scope_name, scope_data in (
+        ("all_rows", all_nc),
+        ("accepted_rows", accepted_scope["noncombat_sell_joker"]),
     ):
-        failures.append(
-            _issue(
-                "noncombat_sell_joker_surge",
-                f"non-combat orig!=SellJoker -> best SellJoker={nb_induced} "
-                f"({induced_share:.1%})",
+        nc_rows = int(scope_data["noncombat_rows"])
+        nc_non_sell = int(scope_data["orig_non_sell_rows"])
+        nc_induced = int(scope_data["orig_non_sell_to_best_sell"])
+        nc_share = float(scope_data["orig_non_sell_to_best_sell_share"])
+        if nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_fail_count)
+            or nc_share >= float(thresholds.noncombat_sell_fail_share)
+        ):
+            failures.append(
+                _issue(
+                    "noncombat_sell_joker_surge",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
             )
-        )
-    elif nb_non_sell > 0 and (
-        nb_induced >= int(thresholds.noncombat_sell_warn_count)
-        or induced_share >= float(thresholds.noncombat_sell_warn_share)
-    ):
-        warnings.append(
-            _issue(
-                "noncombat_sell_joker_warning",
-                f"non-combat orig!=SellJoker -> best SellJoker={nb_induced} "
-                f"({induced_share:.1%})",
+        elif nc_non_sell > 0 and (
+            nc_induced >= int(thresholds.noncombat_sell_warn_count)
+            or nc_share >= float(thresholds.noncombat_sell_warn_share)
+        ):
+            warnings.append(
+                _issue(
+                    "noncombat_sell_joker_warning",
+                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
+                    {
+                        "scope": scope_name,
+                        "count": nc_induced,
+                        "share": round(nc_share, 6),
+                        "noncombat_rows": nc_rows,
+                        "noncombat_non_sell_rows": nc_non_sell,
+                        "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                    },
+                )
             )
-        )
     if candidate_valid:
         invalid = 0
         total = 0
@@ -1383,6 +1556,22 @@ def _audit_rows_jsonl(
             "accepted": int(acc_total),
             "acceptance_rate": round(float(acc_total) / float(n), 6),
             "category_counts": cat_counts,
+            "row_scopes": {
+                "all_rows": {
+                    "n_rows": all_scope["n_rows"],
+                    "noncombat_sell_joker_count": all_nc["orig_non_sell_to_best_sell"],
+                    "noncombat_sell_joker_share": all_nc["orig_non_sell_to_best_sell_share"],
+                },
+                "accepted_rows": {
+                    "n_rows": accepted_scope["n_rows"],
+                    "noncombat_sell_joker_count": accepted_scope[
+                        "noncombat_sell_joker"
+                    ]["orig_non_sell_to_best_sell"],
+                    "noncombat_sell_joker_share": accepted_scope[
+                        "noncombat_sell_joker"
+                    ]["orig_non_sell_to_best_sell_share"],
+                },
+            },
         },
     }
 
@@ -1518,11 +1707,21 @@ def format_human_summary(report: Mapping[str, Any]) -> str:
         )
     noncombat = checks.get("noncombat_sell_joker", {}) or {}
     if noncombat:
+        all_nc = noncombat.get("all_rows") or noncombat
+        acc_nc = noncombat.get("accepted_rows")
         lines.append(
-            f"noncombat_sell_joker={noncombat.get('best_sell_joker_count')} "
-            f"share={noncombat.get('best_sell_joker_share')} "
-            f"rows={noncombat.get('noncombat_rows')}"
+            f"noncombat_sell_joker[all_rows]={all_nc.get('best_sell_joker_count')} "
+            f"induced={all_nc.get('orig_non_sell_to_best_sell')} "
+            f"share={all_nc.get('orig_non_sell_to_best_sell_share')} "
+            f"rows={all_nc.get('noncombat_rows')}"
         )
+        if isinstance(acc_nc, Mapping):
+            lines.append(
+                f"noncombat_sell_joker[accepted_rows]={acc_nc.get('best_sell_joker_count')} "
+                f"induced={acc_nc.get('orig_non_sell_to_best_sell')} "
+                f"share={acc_nc.get('orig_non_sell_to_best_sell_share')} "
+                f"rows={acc_nc.get('noncombat_rows')}"
+            )
     lines.extend(
         f"FAIL {item.get('code')}: {item.get('message')}"
         for item in (report.get("failures", []) or [])

@@ -1402,6 +1402,61 @@ fn test_native_lookahead_bounds_and_checked_mul_reject_unbounded_inputs() {
 }
 
 #[test]
+fn eval_arena_postmortem_default_off_zero_capture_work() {
+    POSTMORTEM_CAPTURE_BRANCH_COUNT.store(0, Ordering::Relaxed);
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        2,
+        0,
+        "PM_OFF_TEST_".to_string(),
+        1,
+        2,
+        1,
+        20,
+        36,
+        true,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    assert!(arena.slots.iter().all(|slot| !slot.capture_postmortem));
+    assert!(
+        arena
+            .slots
+            .iter()
+            .all(|slot| slot.postmortem_records.is_empty()
+                && slot.postmortem_records.capacity() == 0)
+    );
+    let max_slots = arena.max_slots();
+    let mut obs = vec![0.0f32; max_slots * HYBRID_OBS_DIM];
+    let mut masks = vec![0u8; max_slots * 36];
+    let mut batches = 0usize;
+    while !arena.is_done() {
+        let k = arena.write_batch_into(&mut obs, &mut masks).expect("write");
+        if k == 0 {
+            break;
+        }
+        let acts: Vec<usize> = (0..k)
+            .map(|row| {
+                let row_mask = &masks[row * 36..(row + 1) * 36];
+                row_mask.iter().position(|&b| b != 0).unwrap_or(0)
+            })
+            .collect();
+        arena.step_batch(&acts, 0.0).expect("step");
+        batches += 1;
+    }
+    assert!(batches > 0);
+    assert_eq!(arena.take_postmortem_records_json(), "[]");
+    assert_eq!(POSTMORTEM_CAPTURE_BRANCH_COUNT.load(Ordering::Relaxed), 0);
+    assert!(
+        arena
+            .slots
+            .iter()
+            .all(|slot| slot.postmortem_records.is_empty()
+                && slot.postmortem_records.capacity() == 0)
+    );
+}
+
+#[test]
 fn eval_arena_postmortem_capture_and_replay_helpers_opt_in() {
     let mut arena = NativeEvalArenaCore::new_with_order(
         2,

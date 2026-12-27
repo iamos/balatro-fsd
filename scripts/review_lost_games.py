@@ -121,6 +121,15 @@ def build_parser() -> argparse.ArgumentParser:
             "(default OFF; value/GRVC/PPO learning data untouched)."
         ),
     )
+    parser.add_argument(
+        "--pwin-floor-eps",
+        type=float,
+        default=0.05,
+        help=(
+            "Bounded-statistic p_win floor for adaptive all_hopeless / "
+            "unsolvable_blind Wilson upper bound tests (default 0.05)."
+        ),
+    )
     parser.add_argument("--min-delta-pwin", type=float, default=0.05)
     parser.add_argument(
         "--min-orig-pwin",
@@ -291,6 +300,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         drop_unsolvable_exit_rows=bool(
             getattr(args, "drop_unsolvable_exit_rows", False)
         ),
+        pwin_floor_eps=float(getattr(args, "pwin_floor_eps", 0.05)),
     )
 
 

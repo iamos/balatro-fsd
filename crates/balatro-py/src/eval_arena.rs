@@ -140,7 +140,7 @@ impl NativeEvalArena {
     #[pyo3(signature = (
         mode, row_indices, action_types, entity_slots, card_masks, target_masks, counts,
         max_candidates, worlds_per_candidate, max_play_actions = 4, max_steps = 32,
-        budget_ms = 100.0
+        budget_ms = 100.0, world_stride = None, world_k_offset = 0
     ))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_closed_loop_rollout(
@@ -158,6 +158,8 @@ impl NativeEvalArena {
         max_play_actions: u32,
         max_steps: u32,
         budget_ms: f64,
+        world_stride: Option<usize>,
+        world_k_offset: usize,
     ) -> PyResult<NativeClosedLoopRollout> {
         let k = row_indices.len();
         let active_count = self.inner.active_count();
@@ -193,9 +195,10 @@ impl NativeEvalArena {
         let cnt = readable(&counts, k, "counts")?.to_vec();
         let mode = parse_closed_loop_mode(mode)?;
         let inner = &self.inner;
+        let stride = world_stride.unwrap_or(worlds_per_candidate);
         let rollout = py
             .detach(|| {
-                inner.start_closed_loop_rollout(
+                inner.start_closed_loop_rollout_strided(
                     mode,
                     &row_indices,
                     &at,
@@ -208,6 +211,8 @@ impl NativeEvalArena {
                     max_play_actions,
                     max_steps,
                     budget_ms,
+                    stride,
+                    world_k_offset,
                 )
             })
             .map_err(value_error)?;

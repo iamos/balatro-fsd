@@ -502,6 +502,42 @@ impl NativeEvalArenaCore {
         max_steps: u32,
         budget_ms: f64,
     ) -> Result<crate::closed_loop::ClosedLoopRollout, String> {
+        self.start_closed_loop_rollout_strided(
+            mode,
+            row_indices,
+            action_types,
+            entity_slots,
+            card_masks,
+            target_masks,
+            counts,
+            max_candidates,
+            worlds_per_candidate,
+            max_play_actions,
+            max_steps,
+            budget_ms,
+            worlds_per_candidate,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_closed_loop_rollout_strided(
+        &self,
+        mode: crate::closed_loop::ClosedLoopMode,
+        row_indices: &[usize],
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+        counts: &[u8],
+        max_candidates: usize,
+        worlds_per_candidate: usize,
+        max_play_actions: u32,
+        max_steps: u32,
+        budget_ms: f64,
+        world_stride: usize,
+        world_k_offset: usize,
+    ) -> Result<crate::closed_loop::ClosedLoopRollout, String> {
         let rows: Vec<crate::closed_loop::ClosedLoopRow<'_>> = row_indices
             .iter()
             .map(|&row_idx| {
@@ -525,7 +561,7 @@ impl NativeEvalArenaCore {
                 }
             })
             .collect();
-        crate::closed_loop::start_closed_loop_rollout(
+        crate::closed_loop::start_closed_loop_rollout_strided(
             &rows,
             self.token_version,
             mode,
@@ -539,6 +575,8 @@ impl NativeEvalArenaCore {
             max_play_actions,
             max_steps,
             budget_ms,
+            world_stride,
+            world_k_offset,
         )
     }
 

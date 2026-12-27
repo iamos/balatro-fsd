@@ -41,6 +41,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--use-ema", action="store_true", default=False)
     parser.add_argument("--torch-threads", type=int, default=2)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--decision-position",
+        choices=("blind_entry", "final"),
+        default="blind_entry",
+        help=(
+            "Decision state to probe: blind_entry = first selecting_hand of the "
+            "death blind (default), final = last recorded decision."
+        ),
+    )
+    parser.add_argument(
+        "--no-physics-candidate",
+        action="store_true",
+        default=False,
+        help="Disable top-physics PlayHand candidate injection (default: included).",
+    )
     parser.add_argument("--json-summary-out", default=None)
     return parser
 
@@ -63,6 +78,8 @@ def main(argv: list[str] | None = None) -> int:
             use_ema=bool(args.use_ema),
             torch_threads=int(args.torch_threads),
             device="cpu",
+            decision_position=str(args.decision_position),
+            include_physics_candidate=not bool(args.no_physics_candidate),
         )
     except Exception as exc:
         print(f"[solvability-probe] failed: {type(exc).__name__}: {exc}", file=sys.stderr)
