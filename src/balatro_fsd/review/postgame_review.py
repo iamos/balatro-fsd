@@ -1946,17 +1946,20 @@ class NativeClosedLoopBackend:
             raise ValueError("candidates and rollout seeds must be non-empty")
         if any(len(ids) != k_rollouts for ids in rollout_seed_ids):
             raise ValueError("rollout seed schedule must have uniform K")
-        if int(view.phase_idx) == 1:
-            if int(self.sell_multi_round_blinds) > 1 and any(
-                int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
-            ):
-                mode = f"combat_multi:{int(self.sell_multi_round_blinds)}"
-                effective_horizon_steps = max(
-                    int(horizon_steps), int(self.sell_multi_round_blinds) * 48
-                )
-            else:
-                mode = "combat"
-                effective_horizon_steps = int(horizon_steps)
+        sell_multi_round = int(self.sell_multi_round_blinds) > 1 and any(
+            int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+        )
+        if sell_multi_round:
+            # SellJoker is evaluated over multi-round blind survival for every
+            # phase (Combat, Shop, PackOpening, BlindSelect) instead of an
+            # immediate exit that makes cash-only gains look attractive.
+            mode = f"combat_multi:{int(self.sell_multi_round_blinds)}"
+            effective_horizon_steps = max(
+                int(horizon_steps), int(self.sell_multi_round_blinds) * 48
+            )
+        elif int(view.phase_idx) == 1:
+            mode = "combat"
+            effective_horizon_steps = int(horizon_steps)
         elif int(view.phase_idx) == 4:
             mode = "pack"
             effective_horizon_steps = int(horizon_steps)
@@ -2273,17 +2276,17 @@ def _select_rollout_mode_and_steps(
     cfg: ReviewConfig,
 ) -> tuple[str, int]:
     """Mirror NativeClosedLoopBackend mode/horizon selection for one task."""
+    if int(cfg.sell_multi_round_blinds) > 1 and any(
+        int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
+    ):
+        return (
+            f"combat_multi:{int(cfg.sell_multi_round_blinds)}",
+            max(
+                int(cfg.horizon_steps),
+                int(cfg.sell_multi_round_blinds) * 48,
+            ),
+        )
     if int(phase_idx) == 1:
-        if int(cfg.sell_multi_round_blinds) > 1 and any(
-            int(c.action.action_type) == POINTER_SELL_JOKER for c in candidates
-        ):
-            return (
-                f"combat_multi:{int(cfg.sell_multi_round_blinds)}",
-                max(
-                    int(cfg.horizon_steps),
-                    int(cfg.sell_multi_round_blinds) * 48,
-                ),
-            )
         return "combat", int(cfg.horizon_steps)
     if int(phase_idx) == 4:
         return "pack", int(cfg.horizon_steps)

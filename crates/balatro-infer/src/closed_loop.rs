@@ -1692,6 +1692,82 @@ mod tests {
     }
 
     #[test]
+    fn closed_loop_combat_multi_counts_blinds_when_started_from_shop_pack_or_blind() {
+        let base = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_MULTI_NONCOMBAT_START".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        let starts = [Phase::Shop, Phase::PackOpening, Phase::BlindSelect];
+        for start in starts {
+            let mut game = base.clone();
+            game.gs.phase = start;
+            let mut world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+            world.game = Some(game);
+            let mut step = |prev: Phase, next: Phase, status: u8, cleared: u32, steps: u32| {
+                let game = world.game.as_mut().expect("game");
+                game.gs.phase = next;
+                world.steps_done = steps;
+                update_world_status(&mut world, ClosedLoopMode::CombatMulti(2), prev, 4, 128);
+                assert_eq!(
+                    world.status, status,
+                    "start={start:?} prev={prev:?} next={next:?}"
+                );
+                assert_eq!(
+                    world.blinds_cleared, cleared,
+                    "start={start:?} prev={prev:?} next={next:?}"
+                );
+            };
+            match start {
+                Phase::Shop => {
+                    // SellJoker / other shop actions keep the world RUNNING.
+                    step(Phase::Shop, Phase::Shop, CL_STATUS_RUNNING, 0, 1);
+                    step(Phase::Shop, Phase::BlindSelect, CL_STATUS_RUNNING, 0, 2);
+                }
+                Phase::PackOpening => {
+                    // Picking/skipping a pack leaves PackOpening into Shop, not CLEARED.
+                    step(Phase::PackOpening, Phase::Shop, CL_STATUS_RUNNING, 0, 1);
+                    step(Phase::Shop, Phase::BlindSelect, CL_STATUS_RUNNING, 0, 2);
+                }
+                Phase::BlindSelect => {
+                    // Selecting/skipping a blind alone does not count a blind clear.
+                    step(
+                        Phase::BlindSelect,
+                        Phase::SelectingHand,
+                        CL_STATUS_RUNNING,
+                        0,
+                        1,
+                    );
+                }
+                _ => unreachable!(),
+            }
+            if start != Phase::BlindSelect {
+                step(
+                    Phase::BlindSelect,
+                    Phase::SelectingHand,
+                    CL_STATUS_RUNNING,
+                    0,
+                    3,
+                );
+            }
+            // First actual blind clear keeps RUNNING for CombatMulti(2).
+            step(Phase::SelectingHand, Phase::Shop, CL_STATUS_RUNNING, 1, 4);
+            // Second blind via next shop -> blind select -> hand keeps counting.
+            step(Phase::Shop, Phase::BlindSelect, CL_STATUS_RUNNING, 1, 5);
+            step(
+                Phase::BlindSelect,
+                Phase::SelectingHand,
+                CL_STATUS_RUNNING,
+                1,
+                6,
+            );
+            step(Phase::SelectingHand, Phase::Shop, CL_STATUS_CLEARED, 2, 7);
+        }
+    }
+
+    #[test]
     fn closed_loop_shop_pack_blind_modes_have_bounded_terminal_conditions() {
         let mut game = Game::new_run(&jackdaw_core::run::RunSpec {
             back: jackdaw_data::centers::B_RED,

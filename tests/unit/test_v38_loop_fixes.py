@@ -233,6 +233,125 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
             ("combat_multi:2", max(57, 96)),
         )
 
+    def test_sell_joker_noncombat_phases_route_to_combat_multi(self) -> None:
+        cfg = ReviewConfig(horizon_steps=40, sell_multi_round_blinds=2)
+        sell_cands = [
+            CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
+            CandidateSpec(action=PointerAction(13, 18, 0, 0)),
+        ]
+        no_sell = [CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True)]
+        for phase_idx, normal_mode in ((3, "shop"), (4, "pack"), (0, "blind")):
+            self.assertEqual(
+                _select_rollout_mode_and_steps(phase_idx, sell_cands, cfg),
+                ("combat_multi:2", 96),
+            )
+            self.assertEqual(
+                _select_rollout_mode_and_steps(phase_idx, no_sell, cfg),
+                (normal_mode, 40),
+            )
+        cfg_single = ReviewConfig(horizon_steps=40, sell_multi_round_blinds=1)
+        self.assertEqual(
+            _select_rollout_mode_and_steps(3, sell_cands, cfg_single),
+            ("shop", 40),
+        )
+        self.assertEqual(
+            _select_rollout_mode_and_steps(4, sell_cands, cfg_single),
+            ("pack", 40),
+        )
+        self.assertEqual(
+            _select_rollout_mode_and_steps(0, sell_cands, cfg_single),
+            ("blind", 40),
+        )
+
+    @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+    def test_native_backend_noncombat_sell_routes_to_combat_multi(self) -> None:
+        from balatro_fsd.review.postgame_review import NativeClosedLoopBackend
+
+        obs = _obs(3)
+        calls: list[tuple[str, int]] = []
+
+        class FakeRollout:
+            def __init__(self, world_count: int) -> None:
+                self.world_count = world_count
+
+            def write_obs(self, status, *rest) -> None:
+                status[:] = CL_LOST
+
+            def abort_running(self) -> None:
+                pass
+
+        class FakeArena:
+            def start_closed_loop_rollout(
+                self,
+                mode,
+                _row_indices,
+                at_arr,
+                slot_arr,
+                cm_arr,
+                tm_arr,
+                counts,
+                n_candidates,
+                k_rollouts,
+                horizon_play_actions,
+                horizon_steps,
+                budget_ms,
+            ):
+                calls.append((str(mode), int(horizon_steps)))
+                return FakeRollout(int(n_candidates) * int(k_rollouts))
+
+        cands = [
+            CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
+            CandidateSpec(action=PointerAction(13, 18, 0, 0)),
+        ]
+        no_sell = [CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True)]
+        for phase_idx, phase, normal_mode in (
+            (3, "shop", "shop"),
+            (4, "pack_opening", "pack"),
+            (0, "blind_select", "blind"),
+        ):
+            view = DecisionView(
+                seed_id="EXIT_TRAIN_0",
+                stake=8,
+                decision_index=0,
+                phase_idx=phase_idx,
+                phase=phase,
+                orig_action=PointerAction(3, 0, 3, 0),
+                p_win_prob=0.5,
+                prev_p_win_prob=0.5,
+                public_obs=obs,
+            )
+            backend = NativeClosedLoopBackend(
+                arena=FakeArena(),
+                row_index=0,
+                model=None,
+                device=torch.device("cpu"),
+                obs_version="v9_all_deck",
+                physics_skip=False,
+                physics_skip_dim=0,
+                sell_multi_round_blinds=2,
+            )
+            seeds = [[f"FRESH_{c}_{r}" for r in range(2)] for c in range(len(cands))]
+            calls.clear()
+            backend.simulate(
+                view,
+                cands,
+                seeds,
+                horizon_play_actions=8,
+                horizon_steps=32,
+                budget_ms=1000.0,
+            )
+            self.assertEqual(calls, [("combat_multi:2", 96)])
+            calls.clear()
+            backend.simulate(
+                view,
+                no_sell,
+                [[f"FRESH_0_{r}" for r in range(2)]],
+                horizon_play_actions=8,
+                horizon_steps=32,
+                budget_ms=1000.0,
+            )
+            self.assertEqual(calls, [(normal_mode, 32)])
+
     def test_max_aborted_frac_gate_and_candidate_recording(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator
 
