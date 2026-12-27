@@ -4,7 +4,9 @@ pub mod closed_loop;
 pub mod closed_loop_pool;
 pub mod eval_arena;
 pub mod hybrid_env;
+pub mod live_order;
 pub mod lookahead;
+pub use live_order::{JokerReorderPlan, joker_reorder_from_snapshot, public_game_from_snapshot};
 pub mod server;
 
 /// Upper bounds for Python-callable native entry points. These are intentionally well above

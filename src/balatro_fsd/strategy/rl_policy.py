@@ -44,6 +44,7 @@ from balatro_fsd.training.token_encoder import (
     TOKEN_GROUPS,
     encode_entity_tokens,
 )
+from balatro_fsd.strategy.joker_reorder import compute_joker_reorder
 from balatro_fsd.training.token_model import (
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
@@ -382,6 +383,10 @@ class TokenTransformerPolicy:
     @property
     def name(self) -> str:
         return "entity-token-transformer"
+
+    def compute_joker_reorder(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Return the Rust-solver parity joker reorder plan for ``snapshot``."""
+        return compute_joker_reorder(snapshot)
 
     def _p_win_from_out(self, out: dict[str, torch.Tensor]) -> float:
         if "p_win_prob" in out:

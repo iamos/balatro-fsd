@@ -249,6 +249,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--seed <seed>` | 없음 | `--auto-restart` 시 선택적 고정 시드 |
 | `--hud-dir <dir>` | 자동 감지 | `BalatroFSD_HUD` JSON 디렉터리(기본 `%APPDATA%\Balatro\Mods\BalatroFSD_HUD`) |
 | `--hud-state-path <json>` | 없음 | `fsd_hud_state.json` 명시 경로 |
+| `--auto-joker-reorder` / `--no-auto-joker-reorder` | 켜짐 | PlayHand 직전에 Rust 물리 solver와 동일한 `sol.joker_swaps`로 조커를 자동 정렬(`rearrange {"jokers": [...]}` 1회). 최적 순서/조커 0~1장이면 RPC 0회 no-op; RPC 실패/타임아웃은 경고 후 PlayHand 계속 |
 | `--dump-gamestate <json>` | 없음 | 원본 `gamestate` JSON 1회 저장 후 종료 |
 | `--dry-run` | 꺼짐 | 실제 액션 RPC 없이 선택 액션/지연시간(ms)만 출력 |
 | `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 |
@@ -467,6 +468,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `["SellCard", "consumables", i]` | `("sell", {"consumable": i})` | `selecting_hand`/`shop`, `sellable_consumable_indices` |
 | `["UseConsumable", i, targets]` | `("use", {"consumable": i, "cards":[...]?})` | `selecting_hand`/`shop`, `usable_consumable_choices`; 타겟 요구 카드는 타겟 검증/기본 채움 |
 | `["SwapJokersRight"/"Left", i]` | `("rearrange", {"jokers": permutation})` | `selecting_hand`/`shop`/`pack_opening`, 조커 2개 이상; 모델 pointer 정책은 일반적으로 사용하지 않음 |
+| (자동 PlayHand 전처리) | `("rearrange", {"jokers": target_order})` → `("play", {"cards": [...]})` | `--auto-joker-reorder` 기본 ON. Rust `joker_reorder_json` solver 결과 `target_order`(0-based old-index permutation)가 현재 순서와 다를 때만 1회 호출. 로그 `[JOKER_REORDER] before=[...] -> after=[...] (swaps=N, est_score=old->new)` 및 카운터 `joker_reorders_{attempted,succeeded,failed,noop}` 기록. Lua 프로토콜/HUD 수정 없음 |
 | `["RerollBoss"]` | 없음 | balatrobot 엔드포인트 없음 → `UnsupportedActionError`, 절대 전송 안 함 |
 | 모델 출력 dict | 위 표 참조 | `{"macro": "PlayHand", "subset_cards":[...]}`, `{"macro_id":4, "pointer_card_indices":[...]}`, `{"action":["Discard",...], "subset_mask": bitmask}` 등 지원 |
 

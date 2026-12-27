@@ -106,6 +106,10 @@ impl NativeEvalArena {
         self.inner.is_done()
     }
 
+    pub(super) fn disable_auto_joker_swaps(&mut self) {
+        self.inner.disable_auto_joker_swaps();
+    }
+
     pub(super) fn enable_postmortem_capture(&mut self) {
         self.inner.enable_postmortem_capture();
     }

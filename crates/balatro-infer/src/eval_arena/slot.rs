@@ -8,6 +8,8 @@ pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::ne
 pub(super) struct EvalSlot {
     pub(super) active: bool,
     pub(super) optimize_order: bool,
+    pub(super) disable_auto_joker_swaps: bool,
+    pub(super) auto_swap_this_hand: bool,
     pub(super) game: Option<Game>,
     pub(super) solver_scratch: SolverScratch,
     pub(super) steps: u64,
@@ -80,6 +82,8 @@ impl EvalSlot {
         Self {
             active: false,
             optimize_order: false,
+            disable_auto_joker_swaps: false,
+            auto_swap_this_hand: false,
             game: None,
             solver_scratch: SolverScratch::default(),
             steps: 0,
@@ -164,6 +168,7 @@ impl EvalSlot {
             self.steps = 0;
             self.blinds_beaten = 0;
             self.swaps_this_hand = 0;
+            self.auto_swap_this_hand = false;
             self.rerolls_this_shop = 0;
             self.last_phase = None;
             self.recorded_ante4_jokers = false;
@@ -218,6 +223,9 @@ impl EvalSlot {
             if stop_on_win && game.gs.won {
                 break;
             }
+            if self.swaps_this_hand == 0 {
+                self.auto_swap_this_hand = false;
+            }
             if repair_deadlocked_pack(game) {
                 continue;
             }
@@ -252,12 +260,42 @@ impl EvalSlot {
                     &mut play_subsets,
                 );
                 play_candidates = cands;
+                if !self.optimize_order && !self.disable_auto_joker_swaps && !check_swaps {
+                    // Audit-only diagnostic: would a 5th greedy swap still improve?
+                    let mut diag_scratch = SolverScratch::default();
+                    if balatro_solver::solve_combat_with_scratch(game, true, &mut diag_scratch)
+                        .is_some_and(|s| !s.joker_swaps.is_empty())
+                    {
+                        self.metrics.auto_swap_cap_blocked += 1;
+                    }
+                }
                 if !self.optimize_order
+                    && !self.disable_auto_joker_swaps
                     && check_swaps
                     && let Some(ref s) = sol
                     && let Some(&swap_idx) = s.joker_swaps.first()
                     && game.step(&Action::SwapJokersRight(swap_idx)).is_ok()
                 {
+                    // Equivalent-center duplicates can make a non-canonical solver
+                    // sequence start by swapping identical jokers; count for audit.
+                    let same_pair = game
+                        .gs
+                        .areas
+                        .jokers()
+                        .get(swap_idx)
+                        .zip(game.gs.areas.jokers().get(swap_idx + 1))
+                        .is_some_and(|(a, b)| a.center == b.center);
+                    if same_pair {
+                        self.metrics.auto_swap_identical_events += 1;
+                    }
+                    if self.swaps_this_hand == 0 {
+                        self.metrics.auto_swap_hands += 1;
+                    }
+                    if self.swaps_this_hand == 3 {
+                        self.metrics.auto_swap_cap_hits += 1;
+                    }
+                    self.metrics.auto_swap_events += 1;
+                    self.auto_swap_this_hand = true;
                     self.steps += 1;
                     self.swaps_this_hand += 1;
                     continue;
@@ -966,9 +1004,24 @@ impl EvalSlot {
         if card_mask_fallback {
             self.metrics.card_mask_fallbacks += 1;
         }
+        let played_hand = matches!(&action, Action::PlayHand(_));
+        let discarded_hand = matches!(&action, Action::Discard(_));
         match step_result {
             Ok(()) => {
                 self.steps += 1;
+                if played_hand && let Some(score) = game.gs.sim.last_score {
+                    self.metrics.hand_score_sum += score.total;
+                    self.metrics.hand_score_count += 1;
+                }
+                if self.auto_swap_this_hand {
+                    if played_hand {
+                        self.metrics.auto_swap_hands_played += 1;
+                        self.auto_swap_this_hand = false;
+                    } else if discarded_hand {
+                        self.metrics.auto_swap_hands_discarded += 1;
+                        self.auto_swap_this_hand = false;
+                    }
+                }
                 if let Some((key, name)) = &pick_offer {
                     record_card_pick(&mut self.metrics, key, name);
                 }

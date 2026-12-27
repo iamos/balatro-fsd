@@ -396,6 +396,14 @@ impl NativeEvalArenaCore {
         self.active_slot_indices.is_empty()
     }
 
+    /// Opt-in audit switch: disable legacy auto `SwapJokersRight` loop.
+    /// Default OFF (auto swaps ON) preserves existing evaluation behavior.
+    pub fn disable_auto_joker_swaps(&mut self) {
+        for slot in &mut self.slots {
+            slot.disable_auto_joker_swaps = true;
+        }
+    }
+
     /// Opt-in postmortem capture: record the final canonical StateSnapshot for
     /// every completed episode. Default OFF keeps existing evaluation behavior.
     pub fn enable_postmortem_capture(&mut self) {
@@ -1393,8 +1401,45 @@ impl NativeEvalArenaCore {
             "card_rearrangement_rate_pct": (agg.order_card_rearranged_hands as f64 / order_played) * 100.0,
             "mean_score_gain_ratio": agg.order_score_gain_ratio_sum / order_improved,
         });
+        let hand_actions = agg.hand_play_count + agg.hand_discard_count;
+        let auto_swap_rate_played = if agg.hand_play_count > 0 {
+            (agg.auto_swap_hands_played as f64 / agg.hand_play_count as f64) * 100.0
+        } else {
+            0.0
+        };
+        let auto_swap_rate_actions = if hand_actions > 0 {
+            (agg.auto_swap_hands as f64 / hand_actions as f64) * 100.0
+        } else {
+            0.0
+        };
+        let auto_joker_swap = json!({
+            "enabled": !self.slots.first().is_some_and(|s| s.disable_auto_joker_swaps),
+            "events": agg.auto_swap_events,
+            "swap_hands": agg.auto_swap_hands,
+            "played_hands_with_swap": agg.auto_swap_hands_played,
+            "discarded_hands_with_swap": agg.auto_swap_hands_discarded,
+            "played_hands": agg.hand_play_count,
+            "discarded_hands": agg.hand_discard_count,
+            "hand_actions": hand_actions,
+            "swap_hand_rate_pct_vs_played_hands": auto_swap_rate_played,
+            "swap_hand_rate_pct_vs_hand_actions": auto_swap_rate_actions,
+            "cap_hits": agg.auto_swap_cap_hits,
+            "cap_blocked": agg.auto_swap_cap_blocked,
+            "identical_key_events": agg.auto_swap_identical_events,
+        });
+        let hand_score = json!({
+            "played_hands": agg.hand_score_count,
+            "sum": agg.hand_score_sum,
+            "mean": if agg.hand_score_count > 0 {
+                agg.hand_score_sum / agg.hand_score_count as f64
+            } else {
+                0.0
+            },
+        });
         let summary = json!({
             "order_optimization": order_optimization,
+            "auto_joker_swap": auto_joker_swap,
+            "hand_score": hand_score,
             "token_truncation": {
                 "total": token_trunc_total,
                 "counts": token_trunc_counts,
