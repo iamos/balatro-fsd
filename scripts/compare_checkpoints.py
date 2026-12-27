@@ -447,7 +447,7 @@ def parse_steering_report(path: str | Path) -> dict[str, Any]:
         return {"available": False, "reason": "file_missing", "source": p.name}
     try:
         text = p.read_text(encoding="utf-8")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return {
             "available": False,
             "reason": f"read_error:{type(exc).__name__}",
@@ -752,6 +752,15 @@ def evaluate_promotion_gate(
                     )
                 )
                 audit = None
+            if audit is not None and not isinstance(audit, dict):
+                aux_checks.append(
+                    _gate_check(
+                        "exit_audit_status",
+                        "WARN",
+                        f"exit audit unreadable: root must be a JSON object "
+                        f"(got {type(audit).__name__})",
+                    )
+                )
             if isinstance(audit, dict):
                 audit_status = str(audit.get("status", "UNKNOWN")).upper()
                 if audit_status == "PASS":
@@ -1034,14 +1043,23 @@ def evaluate_checkpoint(
         raise ValueError("seeds_start must be >= 0")
     torch.set_num_threads(max(1, int(torch_threads)))
     device = torch.device(device_name)
-    model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
-        Path(checkpoint),
-        device=device,
-        dropout=0.0,
-        enable_subset_scorer=True,
-        policy_head_mode="pointer_v1",
-        use_ema=bool(use_ema),
-    )
+    try:
+        model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+            Path(checkpoint),
+            device=device,
+            dropout=0.0,
+            enable_subset_scorer=True,
+            policy_head_mode="pointer_v1",
+            use_ema=bool(use_ema),
+        )
+    except Exception as exc:
+        detail = str(exc)
+        if len(detail) > 240:
+            detail = detail[:240] + "..."
+        raise ValueError(
+            f"failed to load checkpoint {Path(str(checkpoint)).name}: "
+            f"{type(exc).__name__}: {detail}"
+        ) from exc
     if str(getattr(model, "policy_head_mode", "")) != "pointer_v1":
         raise ValueError("compare_checkpoints requires pointer_v1 checkpoints")
     model.use_bf16_autocast = False
@@ -1328,8 +1346,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         baseline = evaluate_checkpoint(checkpoint=args.baseline_ckpt, **common)
         candidate = evaluate_checkpoint(checkpoint=args.candidate_ckpt, **common)
-    except ValueError as exc:
-        print(f"[compare] rejected: {exc}", file=sys.stderr)
+    except Exception as exc:
+        detail = str(exc)
+        if len(detail) > 240:
+            detail = detail[:240] + "..."
+        print(
+            f"[compare] rejected: {type(exc).__name__}: {detail}",
+            file=sys.stderr,
+        )
         return 2
     gate = None
     if bool(args.promotion_gate):

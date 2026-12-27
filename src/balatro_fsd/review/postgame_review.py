@@ -6922,22 +6922,93 @@ def write_exit_dataset(
 def load_exit_dataset(
     out_path: str | Path,
 ) -> dict[str, Any]:
-    """Load a written ExIt dataset (JSONL records + NPZ arrays)."""
+    """Load a written ExIt dataset (JSONL records + NPZ arrays).
+
+    Both components are required parts of a written dataset pair: a missing
+    JSONL or NPZ file raises ``FileNotFoundError``, and malformed JSONL/NPZ
+    content raises a file/line-context ``ValueError``. Callers needing only one
+    component should read that file directly instead of relying on silent
+    partial loads.
+    """
     if np is None:
         raise RuntimeError("numpy is required to load the ExIt dataset")
     jsonl_path, npz_path = _dataset_paths(out_path)
+    missing_files = [
+        p for p in (jsonl_path, npz_path) if not p.exists()
+    ]
+    if missing_files:
+        raise FileNotFoundError(
+            "ExIt dataset is missing required file(s): "
+            + ", ".join(p.name for p in missing_files)
+        )
     records: list[dict[str, Any]] = []
-    if jsonl_path.exists():
-        records = [
-            json.loads(line)
-            for line in jsonl_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+    try:
+        jsonl_text = jsonl_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"failed to read ExIt dataset JSONL {jsonl_path.name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    for line_no, line in enumerate(jsonl_text.splitlines(), start=1):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            record = json.loads(text)
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise ValueError(
+                f"ExIt dataset JSONL {jsonl_path.name}:{line_no}: invalid JSON: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        if not isinstance(record, dict):
+            raise ValueError(
+                f"ExIt dataset JSONL {jsonl_path.name}:{line_no}: record must be a "
+                f"JSON object, got {type(record).__name__}"
+            )
+        if record.get("schema") != SCHEMA_EXIT_RECORD:
+            raise ValueError(
+                f"ExIt dataset JSONL {jsonl_path.name}:{line_no}: unsupported schema "
+                f"{record.get('schema')!r} (expected {SCHEMA_EXIT_RECORD!r})"
+            )
+        records.append(record)
     arrays: dict[str, Any] = {}
-    if npz_path.exists():
-        with np.load(npz_path, allow_pickle=False) as payload:
-            for key in payload.files:
-                arrays[key] = payload[key]
+    try:
+        with npz_path.open("rb") as fh:
+            with np.load(fh, allow_pickle=False) as payload:
+                for key in payload.files:
+                    arrays[key] = payload[key]
+    except Exception as exc:
+        raise ValueError(
+            f"failed to load ExIt dataset NPZ {npz_path.name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if "schema" not in arrays:
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path.name}: missing required 'schema' array"
+        )
+    schema_arr = np.asarray(arrays["schema"])
+    if schema_arr.size != 1 or schema_arr.dtype.kind not in ("U", "S"):
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path.name}: invalid schema array "
+            f"(shape={schema_arr.shape}, dtype={schema_arr.dtype})"
+        )
+    schema_val = str(schema_arr.reshape(-1)[0])
+    if schema_val not in (SCHEMA_EXIT_DATASET, SCHEMA_EXIT_RECORD):
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path.name}: unsupported schema {schema_val!r} "
+            f"(expected {SCHEMA_EXIT_DATASET!r})"
+        )
+    if "n_records" in arrays:
+        n_arr = np.asarray(arrays["n_records"])
+        if n_arr.ndim > 1 or n_arr.size != 1 or n_arr.dtype.kind not in "iu":
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path.name}: n_records must be a scalar "
+                f"integer, got shape={n_arr.shape} dtype={n_arr.dtype}"
+            )
+        if int(n_arr.reshape(-1)[0]) < 0:
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path.name}: n_records must be >= 0"
+            )
     return {
         "jsonl_path": jsonl_path,
         "npz_path": npz_path,

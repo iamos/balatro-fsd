@@ -10,6 +10,7 @@ import os
 import random
 import threading
 import uuid
+import warnings
 import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -424,24 +425,50 @@ def checkpoint_value_support(ckpt: Mapping[str, Any]) -> dict[str, Any]:
     (old v_min from ``critic_vmin`` or 0.0) so a requested new v_min cannot
     silently load into mismatched bin centers.
     """
-    cfg = ckpt.get("config") if isinstance(ckpt.get("config"), Mapping) else {}
-    if "value_v_min" in ckpt or "value_v_max" in ckpt:
-        vmin = float(
-            ckpt.get("value_v_min", cfg.get("value_v_min", cfg.get("critic_vmin", 0.0)))
+    raw_cfg = ckpt.get("config")
+    if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+        raise CheckpointFormatError(
+            "checkpoint config must be a mapping, got "
+            f"{type(raw_cfg).__name__}"
         )
-        vmax = float(
-            ckpt.get("value_v_max", cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)))
+    cfg = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+    if "value_v_min" in ckpt or "value_v_max" in ckpt:
+        vmin = _require_finite_number(
+            ckpt.get("value_v_min", cfg.get("value_v_min", cfg.get("critic_vmin", 0.0))),
+            source="checkpoint",
+            key="value_v_min",
+        )
+        vmax = _require_finite_number(
+            ckpt.get("value_v_max", cfg.get("value_v_max", cfg.get("critic_vmax", 1.0))),
+            source="checkpoint",
+            key="value_v_max",
         )
         source = "top_level_value_v"
         explicit = True
     elif "value_v_min" in cfg or "value_v_max" in cfg:
-        vmin = float(cfg.get("value_v_min", cfg.get("critic_vmin", 0.0)))
-        vmax = float(cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)))
+        vmin = _require_finite_number(
+            cfg.get("value_v_min", cfg.get("critic_vmin", 0.0)),
+            source="checkpoint config",
+            key="value_v_min",
+        )
+        vmax = _require_finite_number(
+            cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)),
+            source="checkpoint config",
+            key="value_v_max",
+        )
         source = "config_value_v"
         explicit = True
     elif "critic_vmin" in cfg or "critic_vmax" in cfg:
-        vmin = float(cfg.get("critic_vmin", 0.0))
-        vmax = float(cfg.get("critic_vmax", 1.0))
+        vmin = _require_finite_number(
+            cfg.get("critic_vmin", 0.0),
+            source="checkpoint config",
+            key="critic_vmin",
+        )
+        vmax = _require_finite_number(
+            cfg.get("critic_vmax", 1.0),
+            source="checkpoint config",
+            key="critic_vmax",
+        )
         source = "legacy_critic_vmin"
         explicit = False
     else:
@@ -804,6 +831,299 @@ def reproject_hl_gauss_value_head(
     return metrics
 
 
+class CheckpointFormatError(ValueError):
+    """Fail-fast validation error for malformed or unsafe checkpoint payloads."""
+
+
+_STRICT_BOOL_CONFIG_KEYS: tuple[str, ...] = (
+    "use_pos_embedding",
+    "use_catalog_embeddings",
+    "detach_value_trunk",
+    "use_privileged_critic",
+    "enable_subset_scorer",
+    "context_key_visible",
+    "use_bf16_autocast",
+    "use_post_readout_queries",
+    "use_split_phase_heads",
+    "use_physics_skip",
+    "separate_physics_skip_heads",
+    "use_nonlinear_physics_skip",
+    "use_context_conditioned_physics_skip",
+    "use_aux_survival_head",
+    "use_p_win_head",
+    "use_mean_pool_readout_skip",
+    "use_l2_readout_skip",
+    "use_dual_privileged_critic",
+)
+
+_STRICT_POSITIVE_INT_CONFIG_KEYS: tuple[str, ...] = (
+    "d_model",
+    "nhead",
+    "num_layers",
+    "dim_feedforward",
+    "num_actions",
+    "priv_dim",
+    "critic_hidden_dim",
+    "global_token_dim",
+    "token_seq_len",
+    "num_readout_queries",
+    "critic_num_bins",
+)
+
+_STRICT_FLOAT_CONFIG_KEYS: tuple[str, ...] = (
+    "dropout",
+    "play_score_prior_init",
+    "critic_sigma_ratio",
+    "p_win_trunk_grad_scale",
+    "critic_vmin",
+    "critic_vmax",
+    "value_v_min",
+    "value_v_max",
+)
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(float(value))
+
+
+def _checkpoint_field_error(source: str, key: str, expected: str, value: Any) -> CheckpointFormatError:
+    return CheckpointFormatError(
+        f"checkpoint {source}: {key} must be {expected}, got {value!r} "
+        f"({type(value).__name__})"
+    )
+
+
+def _require_finite_number(value: Any, *, source: str, key: str) -> float:
+    if not _is_finite_number(value):
+        raise _checkpoint_field_error(source, key, "a finite number", value)
+    return float(value)
+
+
+def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
+    for key in _STRICT_BOOL_CONFIG_KEYS:
+        if key in cfg and not isinstance(cfg[key], bool):
+            raise _checkpoint_field_error(source, f"config.{key}", "a bool", cfg[key])
+
+    for key in _STRICT_POSITIVE_INT_CONFIG_KEYS:
+        if key not in cfg:
+            continue
+        value = cfg[key]
+        if not _is_strict_int(value) or int(value) <= 0:
+            raise _checkpoint_field_error(
+                source, f"config.{key}", "a positive integer", value
+            )
+
+    if "physics_skip_dim" in cfg:
+        value = cfg["physics_skip_dim"]
+        if not _is_strict_int(value) or int(value) < 0 or int(value) > int(PHYSICS_SUMMARY_DIM):
+            raise _checkpoint_field_error(
+                source,
+                "config.physics_skip_dim",
+                f"an integer in 0..{int(PHYSICS_SUMMARY_DIM)}",
+                value,
+            )
+        if bool(cfg.get("use_physics_skip", False)) and int(value) <= 0:
+            raise _checkpoint_field_error(
+                source,
+                "config.physics_skip_dim",
+                "a positive integer when use_physics_skip is true",
+                value,
+            )
+
+    for key in _STRICT_FLOAT_CONFIG_KEYS:
+        if key in cfg:
+            value = _require_finite_number(cfg[key], source=source, key=f"config.{key}")
+            if key == "dropout" and not (0.0 <= value < 1.0):
+                raise _checkpoint_field_error(source, f"config.{key}", "in [0, 1)", cfg[key])
+            elif key == "play_score_prior_init" and value < 0.0:
+                raise _checkpoint_field_error(source, f"config.{key}", ">= 0", cfg[key])
+            elif key == "p_win_trunk_grad_scale" and value < 0.0:
+                raise _checkpoint_field_error(source, f"config.{key}", ">= 0", cfg[key])
+            elif key == "critic_sigma_ratio" and value <= 0.0:
+                raise _checkpoint_field_error(source, f"config.{key}", "> 0", cfg[key])
+
+    for min_key, max_key in (
+        ("critic_vmin", "critic_vmax"),
+        ("value_v_min", "value_v_max"),
+    ):
+        if min_key in cfg and max_key in cfg:
+            lo = float(cfg[min_key])
+            hi = float(cfg[max_key])
+            if not hi > lo:
+                raise CheckpointFormatError(
+                    f"checkpoint {source}: config.{max_key} must be > config.{min_key} "
+                    f"({hi} <= {lo})"
+                )
+
+    if "obs_version" in cfg:
+        value = cfg["obs_version"]
+        if not isinstance(value, str):
+            raise _checkpoint_field_error(source, "config.obs_version", "a string", value)
+        try:
+            normalize_obs_version(value)
+        except ValueError as exc:
+            raise CheckpointFormatError(
+                f"checkpoint {source}: invalid config.obs_version {value!r}"
+            ) from exc
+
+    if "policy_head_mode" in cfg:
+        value = cfg["policy_head_mode"]
+        if not isinstance(value, str) or value not in POLICY_HEAD_MODES:
+            raise _checkpoint_field_error(
+                source,
+                "config.policy_head_mode",
+                f"one of {POLICY_HEAD_MODES}",
+                value,
+            )
+
+    if "critic_mode" in cfg:
+        value = cfg["critic_mode"]
+        if not isinstance(value, str) or value not in ("scalar", "hl_gauss"):
+            raise _checkpoint_field_error(
+                source, "config.critic_mode", "'scalar' or 'hl_gauss'", value
+            )
+
+    if "readout_fuse_mode" in cfg:
+        value = cfg["readout_fuse_mode"]
+        if not isinstance(value, str) or value not in ("add", "concat"):
+            raise _checkpoint_field_error(
+                source, "config.readout_fuse_mode", "'add' or 'concat'", value
+            )
+
+    for key in ("deck", "back", "model_type"):
+        if key in cfg and cfg[key] is not None and not isinstance(cfg[key], str):
+            raise _checkpoint_field_error(source, f"config.{key}", "a string or null", cfg[key])
+
+    if "d_model" in cfg and "nhead" in cfg:
+        d_model = int(cfg["d_model"])
+        nhead = int(cfg["nhead"])
+        if d_model % nhead != 0:
+            raise CheckpointFormatError(
+                f"checkpoint {source}: config.d_model={d_model} must be divisible by "
+                f"config.nhead={nhead}"
+            )
+        if d_model // nhead < 32:
+            raise CheckpointFormatError(
+                f"checkpoint {source}: config.d_model/config.nhead="
+                f"{d_model}/{nhead} must be >= 32"
+            )
+
+    if (
+        "critic_num_bins" in cfg
+        and str(cfg.get("critic_mode", "scalar")) == "hl_gauss"
+        and int(cfg["critic_num_bins"]) < 2
+    ):
+        raise CheckpointFormatError(
+            f"checkpoint {source}: config.critic_num_bins must be >= 2 for hl_gauss"
+        )
+
+    if "group_dims" in cfg or "group_max_slots" in cfg:
+        if "group_dims" not in cfg or "group_max_slots" not in cfg:
+            raise CheckpointFormatError(
+                f"checkpoint {source}: config must provide both group_dims and group_max_slots"
+            )
+        for key in ("group_dims", "group_max_slots"):
+            mapping = cfg[key]
+            if not isinstance(mapping, Mapping) or not mapping:
+                raise _checkpoint_field_error(source, f"config.{key}", "a non-empty mapping", mapping)
+            for sub_key, sub_value in mapping.items():
+                if not isinstance(sub_key, str) or not sub_key:
+                    raise CheckpointFormatError(
+                        f"checkpoint {source}: config.{key} keys must be non-empty strings"
+                    )
+                if not _is_strict_int(sub_value) or int(sub_value) <= 0:
+                    raise _checkpoint_field_error(
+                        source,
+                        f"config.{key}[{sub_key!r}]",
+                        "a positive integer",
+                        sub_value,
+                    )
+
+    for key in ("token_groups", "cat_fields", "context_groups"):
+        if key not in cfg:
+            continue
+        value = cfg[key]
+        if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+            raise _checkpoint_field_error(source, f"config.{key}", "a list of strings", value)
+
+
+def _validate_state_dict_mapping(
+    state: Any,
+    *,
+    source: str,
+    key: str,
+    check_finite: bool = True,
+) -> dict[str, torch.Tensor]:
+    if not isinstance(state, Mapping):
+        raise _checkpoint_field_error(source, key, "a mapping of tensors", state)
+    out: dict[str, torch.Tensor] = {}
+    for tensor_key, value in state.items():
+        if not isinstance(tensor_key, str):
+            raise CheckpointFormatError(
+                f"checkpoint {source}: {key} keys must be strings, got {type(tensor_key).__name__}"
+            )
+        if not isinstance(value, torch.Tensor):
+            raise CheckpointFormatError(
+                f"checkpoint {source}: {key}[{tensor_key!r}] must be a torch.Tensor, "
+                f"got {type(value).__name__}"
+            )
+        if check_finite and (value.is_floating_point() or value.is_complex()):
+            if not bool(torch.isfinite(value).all().item()):
+                raise CheckpointFormatError(
+                    f"checkpoint {source}: non-finite values (NaN/Inf) in "
+                    f"{key}[{tensor_key!r}]"
+                )
+        out[tensor_key] = value
+    return out
+
+
+def _validate_checkpoint_stats_and_online(
+    ckpt: Mapping[str, Any], *, source: str
+) -> tuple[dict[str, Any], float, float, dict[str, Any]]:
+    raw_stats = ckpt.get("stats")
+    if raw_stats is None:
+        stats: dict[str, Any] = {}
+    elif isinstance(raw_stats, Mapping):
+        stats = dict(raw_stats)
+    else:
+        raise _checkpoint_field_error(source, "stats", "a mapping", raw_stats)
+    raw_distill = stats.get("distill")
+    if raw_distill is None:
+        distill: Mapping[str, Any] = {}
+    elif isinstance(raw_distill, Mapping):
+        distill = raw_distill
+    else:
+        raise _checkpoint_field_error(
+            source, "stats.distill", "a mapping", raw_distill
+        )
+    value_mean = _require_finite_number(
+        distill.get("value_mean", 0.0), source=source, key="stats.distill.value_mean"
+    )
+    value_std = _require_finite_number(
+        distill.get("value_std", 1.0), source=source, key="stats.distill.value_std"
+    )
+    if value_std <= 0.0:
+        raise CheckpointFormatError(
+            f"checkpoint {source}: stats.distill.value_std must be > 0, got {value_std!r}"
+        )
+    raw_online = ckpt.get("online_state")
+    if raw_online is None:
+        online_state: dict[str, Any] = {}
+    elif isinstance(raw_online, Mapping):
+        online_state = dict(raw_online)
+    else:
+        raise _checkpoint_field_error(
+            source, "online_state", "a mapping", raw_online
+        )
+    return stats, value_mean, value_std, online_state
+
+
 def load_token_checkpoint(
     path: Path | str,
     device: torch.device | str = "cpu",
@@ -849,8 +1169,56 @@ def load_token_checkpoint(
     ``global_proj.0.weight``. Returns
     ``(model, config, stats, value_mean, value_std, online_state)``.
     """
-    ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    cfg = dict(ckpt.get("config") or {})
+    try:
+        ckpt = torch.load(path, map_location="cpu", weights_only=True)
+    except FileNotFoundError:
+        raise
+    except Exception as exc:
+        raise CheckpointFormatError(
+            f"checkpoint {path}: failed to safely load payload: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    source = str(path)
+    if not isinstance(ckpt, Mapping):
+        raise CheckpointFormatError(
+            f"checkpoint {source}: top-level payload must be a mapping, "
+            f"got {type(ckpt).__name__}"
+        )
+    if "config" not in ckpt:
+        raise CheckpointFormatError(f"checkpoint {source}: missing required 'config' mapping")
+    raw_cfg = ckpt["config"]
+    if not isinstance(raw_cfg, Mapping):
+        raise _checkpoint_field_error(source, "config", "a mapping", raw_cfg)
+    _validate_checkpoint_config(raw_cfg, source=source)
+    for key in ("value_v_min", "value_v_max"):
+        if key in ckpt:
+            _require_finite_number(
+                ckpt[key], source=source, key=f"top-level {key}"
+            )
+    cfg = dict(raw_cfg)
+    stats, value_mean, value_std, online_state = _validate_checkpoint_stats_and_online(
+        ckpt, source=source
+    )
+    if use_ema:
+        if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
+            raise CheckpointFormatError(
+                f"checkpoint {source}: does not contain ema_state_dict"
+            )
+        state_dict = _validate_state_dict_mapping(
+            ckpt["ema_state_dict"], source=source, key="ema_state_dict"
+        )
+    else:
+        if "state_dict" not in ckpt or ckpt["state_dict"] is None:
+            raise CheckpointFormatError(
+                f"checkpoint {source}: missing required 'state_dict'"
+            )
+        state_dict = _validate_state_dict_mapping(
+            ckpt["state_dict"], source=source, key="state_dict"
+        )
+    if "ema_state_dict" in ckpt and ckpt["ema_state_dict"] is not None and not use_ema:
+        _validate_state_dict_mapping(
+            ckpt["ema_state_dict"], source=source, key="ema_state_dict"
+        )
     support_info = checkpoint_value_support(ckpt)
     ckpt_v_min = float(support_info["v_min"])
     ckpt_v_max = float(support_info["v_max"])
@@ -965,12 +1333,6 @@ def load_token_checkpoint(
         kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
         cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
     model = BalatroEntityTokenTransformer(**kwargs)
-    if use_ema:
-        if "ema_state_dict" not in ckpt or ckpt["ema_state_dict"] is None:
-            raise ValueError(f"Checkpoint does not contain ema_state_dict: {path}")
-        state_dict = dict(ckpt["ema_state_dict"])
-    else:
-        state_dict = dict(ckpt["state_dict"])
     if upgrade_v8_to_v9:
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
     if (
@@ -1136,13 +1498,6 @@ def load_token_checkpoint(
                 model.critic_mlp.residual[-1].bias.zero_()
     model.to(device)
     model.eval()
-    stats = dict(ckpt.get("stats") or {})
-    distill = dict(stats.get("distill") or {})
-    value_mean = float(distill.get("value_mean", 0.0))
-    value_std = float(distill.get("value_std", 1.0))
-    if not math.isfinite(value_std) or abs(value_std) < 1e-6:
-        value_std = 1.0
-    online_state = dict(ckpt.get("online_state") or {})
     if upgrade_v8_to_v9:
         online_state["warm_start"] = {
             "from": source_version,
@@ -1213,46 +1568,90 @@ def capture_rng_state() -> dict[str, Any]:
     }
 
 
-def restore_rng_state(state: dict[str, Any] | None) -> bool:
-    """Restore RNG state if present; returns True when any component was restored."""
-    if not isinstance(state, dict):
+def restore_rng_state(
+    state: Mapping[str, Any] | None,
+    *,
+    strict: bool = True,
+) -> bool:
+    """Restore RNG state if present; returns True when any component was restored.
+
+    Missing state returns False. Malformed state components are not silently
+    ignored: with ``strict=True`` (default) they raise ``CheckpointFormatError``;
+    with ``strict=False`` they emit a ``RuntimeWarning`` and return the restore
+    status of any valid components.
+    """
+    if state is None:
+        return False
+    if not isinstance(state, Mapping):
+        msg = (
+            "Invalid RNG state: expected a mapping, got "
+            f"{type(state).__name__}"
+        )
+        if strict:
+            raise CheckpointFormatError(msg)
+        warnings.warn(msg + "; skipping RNG restore", RuntimeWarning, stacklevel=2)
         return False
     restored = False
+    errors: list[str] = []
     if "python" in state:
         try:
             random.setstate(_from_rng_sequence(_from_rng_sequence(state["python"])))
             restored = True
-        except Exception:
-            pass
-    if isinstance(state.get("numpy"), dict):
-        try:
-            ns = state["numpy"]
-            np.random.set_state(
-                (
-                    str(ns.get("name", "MT19937")),
-                    np.asarray(ns.get("keys", []), dtype=np.uint32),
-                    int(ns.get("pos", 0)),
-                    int(ns.get("has_gauss", 0)),
-                    float(ns.get("cached_gaussian", 0.0)),
-                )
+        except Exception as exc:
+            errors.append(f"python: {type(exc).__name__}: {exc}")
+    if "numpy" in state:
+        ns_raw = state["numpy"]
+        if not isinstance(ns_raw, Mapping):
+            errors.append(
+                f"numpy: expected mapping, got {type(ns_raw).__name__}"
             )
-            restored = True
-        except Exception:
-            pass
+        else:
+            try:
+                np.random.set_state(
+                    (
+                        str(ns_raw.get("name", "MT19937")),
+                        np.asarray(ns_raw.get("keys", []), dtype=np.uint32),
+                        int(ns_raw.get("pos", 0)),
+                        int(ns_raw.get("has_gauss", 0)),
+                        float(ns_raw.get("cached_gaussian", 0.0)),
+                    )
+                )
+                restored = True
+            except Exception as exc:
+                errors.append(f"numpy: {type(exc).__name__}: {exc}")
     if "torch_cpu" in state:
         try:
             t = state["torch_cpu"]
-            if isinstance(t, torch.Tensor):
-                torch.set_rng_state(t.detach().to("cpu", dtype=torch.uint8))
-                restored = True
-        except Exception:
-            pass
+            if not isinstance(t, torch.Tensor):
+                raise TypeError(f"expected torch.Tensor, got {type(t).__name__}")
+            torch.set_rng_state(t.detach().to("cpu", dtype=torch.uint8))
+            restored = True
+        except Exception as exc:
+            errors.append(f"torch_cpu: {type(exc).__name__}: {exc}")
+    if errors:
+        msg = "Invalid RNG state: " + "; ".join(errors)
+        if strict:
+            raise CheckpointFormatError(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
     return restored
 
 
 def load_training_resume_state(path: Path | str) -> dict[str, Any]:
     """Read optional optimizer/RNG/cycle metadata from a checkpoint (legacy keys absent)."""
-    payload = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except FileNotFoundError:
+        raise
+    except Exception as exc:
+        raise CheckpointFormatError(
+            f"checkpoint {path}: failed to safely load payload: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(payload, Mapping):
+        raise CheckpointFormatError(
+            f"checkpoint {path}: top-level payload must be a mapping, "
+            f"got {type(payload).__name__}"
+        )
     out: dict[str, Any] = {}
     for key in (
         "optimizer_state_dict",

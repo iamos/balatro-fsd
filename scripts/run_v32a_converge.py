@@ -526,7 +526,12 @@ def parse_steering_jsonl_metrics(
 
 
 def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]:
-    """Read v32a-relevant `online_state` fields from a checkpoint (CPU-only, lazy torch)."""
+    """Read v32a-relevant `online_state` fields from a checkpoint (CPU-only, lazy torch).
+
+    ``None`` or a missing optional checkpoint path returns ``{}``. Existing corrupt
+    or malformed checkpoints fail fast instead of being silently treated as empty:
+    checkpoints are loaded with ``weights_only=True`` and validated as mappings.
+    """
     if ckpt_path is None:
         return {}
     p = Path(ckpt_path)
@@ -534,12 +539,48 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
         return {}
     try:
         import torch  # lazy so lightweight python3 tests run without torch
-
-        payload = torch.load(p, map_location="cpu", weights_only=False)
-    except Exception:
-        return {}
-    online = payload.get("online_state") or {}
-    last_metrics = online.get("ppo_last_metrics") or {}
+    except ImportError as exc:
+        raise RuntimeError(
+            f"torch is required to read checkpoint metadata: {p.name}"
+        ) from exc
+    try:
+        payload = torch.load(p, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise ValueError(
+            f"failed to safely load checkpoint {p.name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise ValueError(
+            f"checkpoint {p.name}: top-level payload must be a dict, "
+            f"got {type(payload).__name__}"
+        )
+    online_raw = payload.get("online_state")
+    if online_raw is None:
+        online: dict[str, Any] = {}
+    elif isinstance(online_raw, dict):
+        online = online_raw
+    else:
+        raise ValueError(
+            f"checkpoint {p.name}: online_state must be a dict, "
+            f"got {type(online_raw).__name__}"
+        )
+    last_raw = online.get("ppo_last_metrics")
+    if last_raw is None:
+        last_metrics: dict[str, Any] = {}
+    elif isinstance(last_raw, dict):
+        last_metrics = last_raw
+    else:
+        raise ValueError(
+            f"checkpoint {p.name}: online_state.ppo_last_metrics must be a dict, "
+            f"got {type(last_raw).__name__}"
+        )
+    config_raw = payload.get("config")
+    if config_raw is not None and not isinstance(config_raw, dict):
+        raise ValueError(
+            f"checkpoint {p.name}: config must be a dict, "
+            f"got {type(config_raw).__name__}"
+        )
     ppo_cycle = online.get("ppo_cycle")
     if ppo_cycle is None:
         ppo_cycle = payload.get("global_cycle", payload.get("cycle"))
@@ -603,7 +644,7 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
         ),
         "kl_anchor_checkpoint": online.get("kl_anchor_checkpoint"),
         "obs_version": payload.get("obs_version")
-        or (payload.get("config") or {}).get("obs_version"),
+        or (config_raw or {}).get("obs_version"),
     }
 
 

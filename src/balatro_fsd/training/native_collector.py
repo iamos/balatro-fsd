@@ -225,18 +225,61 @@ def _stake_cycle_telemetry(
 
 
 def load_config_file(path: Path | None) -> tuple[dict[str, float], dict[str, Any]]:
-    if path is None or not path.exists():
+    """Load an optional reward/PPO JSON config file.
+
+    ``None`` or a missing path keeps the documented optional-file semantics and
+    returns ``({}, {})``. Existing files with corrupt JSON, a non-object root,
+    malformed ``reward_config``/``ppo`` sections, or non-finite reward numbers
+    fail fast with a file-context ``ValueError``.
+    """
+    if path is None:
         return {}, {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    p = Path(path)
+    if not p.exists():
+        return {}, {}
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid config JSON {p.name}: {type(exc).__name__}: {exc}"
+        ) from exc
     if not isinstance(raw, dict):
-        return {}, {}
-    reward = raw.get("reward_config")
-    if not isinstance(reward, dict):
-        reward = raw
-    ppo = raw.get("ppo")
-    if not isinstance(ppo, dict):
-        ppo = {}
-    return {str(k): float(v) for k, v in reward.items() if isinstance(v, (int, float))}, ppo
+        raise ValueError(
+            f"invalid config JSON {p.name}: root must be an object, "
+            f"got {type(raw).__name__}"
+        )
+    if "reward_config" in raw and raw["reward_config"] is not None:
+        reward = raw["reward_config"]
+        if not isinstance(reward, dict):
+            raise ValueError(
+                f"invalid config JSON {p.name}: 'reward_config' must be an object, "
+                f"got {type(reward).__name__}"
+            )
+    else:
+        reward = raw.get("reward_config")
+        if not isinstance(reward, dict):
+            reward = raw
+    ppo_raw = raw.get("ppo")
+    if ppo_raw is None:
+        ppo: dict[str, Any] = {}
+    elif isinstance(ppo_raw, dict):
+        ppo = ppo_raw
+    else:
+        raise ValueError(
+            f"invalid config JSON {p.name}: 'ppo' must be an object, "
+            f"got {type(ppo_raw).__name__}"
+        )
+    reward_out: dict[str, float] = {}
+    for key, value in reward.items():
+        if isinstance(value, (int, float)):
+            numeric = float(value)
+            if not math.isfinite(numeric):
+                raise ValueError(
+                    f"invalid config JSON {p.name}: reward_config[{key!r}] must be "
+                    f"finite, got {value!r}"
+                )
+            reward_out[str(key)] = numeric
+    return reward_out, ppo
 
 
 def load_hard_seeds(path: Path | None) -> list[str] | None:
