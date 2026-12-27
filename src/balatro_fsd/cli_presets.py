@@ -257,7 +257,7 @@ def _train_v38c_auto_preset(device: str) -> dict[str, Any]:
         "critic_sigma_ratio": 0.75,
         "init_from_ema": True,
         "ema_decay": 0.9985,
-        "amp_bf16": False,
+        "amp_bf16": True,
         "torch_threads": 2,
         "n_envs": 256,
         "rollout_steps": 32768,
@@ -395,6 +395,100 @@ def parser_dest_set(parser: argparse.ArgumentParser) -> set[str]:
         for action in parser._actions  # noqa: SLF001
         if action.dest is not argparse.SUPPRESS
     }
+
+
+def explicit_dest_set(
+    parser: argparse.ArgumentParser, argv: list[str] | None
+) -> set[str]:
+    """Return argparse destinations explicitly supplied in ``argv``.
+
+    Used by thin drivers that layer a preset underneath explicit CLI overrides.
+    Handles ``--flag value``, ``--flag=value``, and optional boolean flags.
+    """
+    if argv is None:
+        return set()
+    actions_by_option: dict[str, argparse.Action] = {}
+    for action in parser._actions:  # noqa: SLF001
+        for option in action.option_strings:
+            actions_by_option[str(option)] = action
+    dests: set[str] = set()
+    tokens = [str(t) for t in argv]
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == "--":
+            break
+        option, sep, _value = token.partition("=")
+        action = actions_by_option.get(option)
+        if action is None:
+            i += 1
+            continue
+        dests.add(str(action.dest))
+        if not sep and action.nargs != 0:
+            # Skip the option value token (append/action may still consume one).
+            i += 2
+            continue
+        i += 1
+    return dests
+
+
+def preset_to_cli_flags(
+    parser: argparse.ArgumentParser,
+    preset_dict: dict[str, Any],
+    *,
+    skip_dests: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """Render a validated preset dict as explicit CLI flags for ``parser``.
+
+    BooleanOptionalAction keys always render either ``--flag`` or ``--no-flag`` so
+    an explicit False override is preserved. ``store_true``/``store_false`` keys
+    render only when they differ from the action's implicit default behavior.
+    """
+    skip = {str(x) for x in (skip_dests or set())}
+    actions_by_dest: dict[str, argparse.Action] = {}
+    for action in parser._actions:  # noqa: SLF001
+        if action.dest is argparse.SUPPRESS:
+            continue
+        actions_by_dest.setdefault(str(action.dest), action)
+    flags: list[str] = []
+    for key, value in preset_dict.items():
+        dest = str(key)
+        if dest in skip:
+            continue
+        action = actions_by_dest.get(dest)
+        if action is None:
+            raise ValueError(
+                f"preset key {dest!r} does not match any parser destination"
+            )
+        options = [str(opt) for opt in action.option_strings if str(opt)]
+        if not options:
+            raise ValueError(f"preset key {dest!r} has no CLI option string")
+        if isinstance(action, argparse.BooleanOptionalAction):
+            positive = next((o for o in options if not o.startswith("--no-")), options[0])
+            negative = next((o for o in options if o.startswith("--no-")), None)
+            if negative is None:
+                negative = f"--no-{positive.lstrip('-')}"
+            flags.append(positive if bool(value) else negative)
+            continue
+        if action.nargs == 0:
+            # store_true / store_false / count-like flags.
+            const = getattr(action, "const", True)
+            emit = bool(value) if bool(const) else not bool(value)
+            if emit:
+                flags.append(options[0])
+            continue
+        if value is None:
+            continue
+        if isinstance(value, Path):
+            rendered = str(value)
+        elif isinstance(value, bool):
+            rendered = "true" if value else "false"
+        elif isinstance(value, float):
+            rendered = repr(float(value))
+        else:
+            rendered = str(value)
+        flags.extend([options[0], rendered])
+    return flags
 
 
 def validate_preset_keys(

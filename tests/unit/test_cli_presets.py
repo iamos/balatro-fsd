@@ -412,7 +412,8 @@ class TestTrainPresetArgparse(unittest.TestCase):
         self.assertEqual(auto.policy_head_mode, "pointer_v1")
         self.assertTrue(auto.enable_subset_scorer)
         self.assertEqual(auto.exit_coef, 0.12)
-        self.assertFalse(auto.amp_bf16)
+        self.assertTrue(auto.amp_bf16)
+        self.assertIs(cli_presets.STANDARD_DEFAULTS["amp_bf16"], True)
         merged = _parse(
             self.train.build_parser(),
             [

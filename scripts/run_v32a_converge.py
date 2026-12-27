@@ -21,6 +21,7 @@ Features:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -37,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from balatro_fsd import cli_presets  # noqa: E402
 from balatro_fsd.training.segment_runner import (  # noqa: E402
     CommandTimeoutError,
     SegmentSpec,
@@ -894,6 +896,211 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
     os.replace(tmp, target)
 
 
+_PRESET_HANDLED_KEYS: frozenset[str] = frozenset(
+    {
+        "device",
+        "obs_version",
+        "deck",
+        "policy_head_mode",
+        "enable_subset_scorer",
+        "reward_mode",
+        "stake_mixture",
+        "seed_prefix",
+        "lr",
+        "kl_beta0",
+        "gamma",
+        "gae_lambda",
+        "shop_ent_mult",
+        "play_score_prior_init",
+        "n_envs",
+        "rollout_steps",
+        "minibatch_size",
+        "n_epochs",
+        "target_kl",
+        "cycles",
+        "ppo_total_cycles",
+        "critic_mode",
+        "critic_num_bins",
+        "critic_sigma_ratio",
+        "shop_ent_target",
+        "ema_decay",
+        "init_from_ema",
+        "torch_threads",
+        "n_threads",
+        "async_ring_buffer",
+        "stop_on_win",
+        "preset",
+    }
+)
+
+# Converge CLI dest -> train preset key mapping (explicit CLI overrides preset).
+_PRESET_TO_CONVERGE_DEST: tuple[tuple[str, str], ...] = (
+    ("obs_version", "obs_version"),
+    ("deck", "deck"),
+    ("stake_mix", "stake_mixture"),
+    ("seed_prefix", "seed_prefix"),
+    ("critic_mode", "critic_mode"),
+    ("critic_num_bins", "critic_num_bins"),
+    ("critic_sigma_ratio", "critic_sigma_ratio"),
+    ("kl_beta0", "kl_beta0"),
+    ("play_score_prior_init", "play_score_prior_init"),
+    ("shop_ent_target", "shop_ent_target"),
+    ("shop_ent_mult", "shop_ent_mult"),
+    ("n_envs", "n_envs"),
+    ("rollout_steps", "rollout_steps"),
+    ("minibatch_size", "minibatch_size"),
+    ("n_epochs", "n_epochs"),
+    ("gamma", "gamma"),
+    ("gae_lambda", "gae_lambda"),
+    ("target_kl", "target_kl"),
+    ("cycles_per_segment", "cycles"),
+    ("ppo_total_cycles", "ppo_total_cycles"),
+    ("base_lr", "lr"),
+    ("device", "device"),
+    ("ema_decay", "ema_decay"),
+    ("torch_threads", "torch_threads"),
+    ("n_threads", "n_threads"),
+)
+
+_TRAIN_PARSER_CACHE: argparse.ArgumentParser | None = None
+
+
+def _load_train_parser() -> argparse.ArgumentParser:
+    """Lazily load train_token_ppo.build_parser for preset key/flag validation."""
+    global _TRAIN_PARSER_CACHE
+    if _TRAIN_PARSER_CACHE is not None:
+        return _TRAIN_PARSER_CACHE
+    path = ROOT / "scripts" / "train_token_ppo.py"
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "_v32a_train_parser_mod", path
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError("could not create module spec")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        parser = module.build_parser()
+    except Exception as exc:
+        raise ValueError(
+            f"unable to load train_token_ppo parser for --preset validation: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    _TRAIN_PARSER_CACHE = parser
+    return parser
+
+
+def _validate_extra_train_flag_tokens(
+    parser: argparse.ArgumentParser, tokens: list[str]
+) -> None:
+    known_options = {
+        str(opt)
+        for action in parser._actions  # noqa: SLF001 - argparse inspection
+        for opt in action.option_strings
+    }
+    for raw in tokens:
+        tok = str(raw)
+        if not tok.startswith("--"):
+            continue
+        name = tok.split("=", 1)[0]
+        if name not in known_options:
+            raise ValueError(
+                f"unsupported --extra-train-flag option for train_token_ppo: {name!r}"
+            )
+
+
+def resolve_converge_preset_args(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    argv: list[str] | None,
+    *,
+    torch_module: Any | None = None,
+    physical_cores: int | None = None,
+) -> argparse.Namespace:
+    """Resolve ``--preset`` onto converge args (explicit CLI flags win)."""
+    preset_name = getattr(args, "preset", None)
+    explicit = cli_presets.explicit_dest_set(parser, argv)
+    extra_tokens = [str(x) for x in (getattr(args, "extra_train_flag", None) or [])]
+    if preset_name and str(preset_name) != "legacy":
+        preset = cli_presets.get_preset(
+            cli_presets.TRAIN_SCRIPT,
+            str(preset_name),
+            torch_module=torch_module,
+            physical_cores=physical_cores,
+        )
+        train_parser = _load_train_parser()
+        cli_presets.validate_preset_keys(
+            cli_presets.TRAIN_SCRIPT, str(preset_name), preset, train_parser
+        )
+        for dest, key in _PRESET_TO_CONVERGE_DEST:
+            if key in preset and dest not in explicit:
+                setattr(args, dest, preset[key])
+        if "device" not in explicit:
+            args.device = str(preset.get("device", args.device)) if preset.get("device") else args.device
+        # Direct-train parity for train defaults that converge historically
+        # overrode with legacy values.
+        if "kl_anchor_checkpoint" not in explicit:
+            args.kl_anchor_checkpoint = (
+                str(preset["kl_anchor_checkpoint"])
+                if preset.get("kl_anchor_checkpoint") is not None
+                else None
+            )
+        if "kl_kickstart_steps" not in explicit:
+            args.kl_kickstart_steps = int(preset.get("kl_kickstart_steps", 0) or 0)
+        if "lr_min_frac" not in explicit:
+            args.lr_min_frac = float(preset.get("lr_min_frac", 1.0) or 1.0)
+        if "lr_floor" not in explicit:
+            base_lr = float(args.base_lr)
+            if base_lr <= 0.0 or not math.isfinite(base_lr):
+                raise ValueError(f"preset lr must be finite and > 0, got {args.base_lr!r}")
+            args.lr_floor = min(DEFAULT_LR_FLOOR, base_lr * 0.15)
+        if "start_checkpoint_use_ema" not in explicit:
+            args.start_checkpoint_use_ema = bool(preset.get("init_from_ema", False))
+        if "use_ema_eval" not in explicit:
+            args.use_ema_eval = bool(
+                preset.get("init_from_ema", False)
+                or float(preset.get("ema_decay", 0.0) or 0.0) > 0.0
+            )
+        preset_extra = cli_presets.preset_to_cli_flags(
+            train_parser,
+            preset,
+            skip_dests=_PRESET_HANDLED_KEYS,
+        )
+        if extra_tokens:
+            _validate_extra_train_flag_tokens(train_parser, extra_tokens)
+        args._resolved_preset = dict(preset)
+        args._resolved_preset_name = str(preset_name)
+        args._preset_extra_train_flags = list(preset_extra)
+    else:
+        if extra_tokens:
+            train_parser = _load_train_parser()
+            _validate_extra_train_flag_tokens(train_parser, extra_tokens)
+        args._resolved_preset = {}
+        args._resolved_preset_name = str(preset_name) if preset_name else None
+        args._preset_extra_train_flags = []
+    return args
+
+
+def parse_converge_args(
+    argv: list[str] | None = None,
+    *,
+    parser: argparse.ArgumentParser | None = None,
+    torch_module: Any | None = None,
+    physical_cores: int | None = None,
+) -> argparse.Namespace:
+    """Parse converge argv and resolve optional train preset defaults."""
+    actual_parser = parser or build_parser()
+    argv_list = list(sys.argv[1:] if argv is None else argv)
+    args = actual_parser.parse_args(argv_list)
+    return resolve_converge_preset_args(
+        actual_parser,
+        args,
+        argv_list,
+        torch_module=torch_module,
+        physical_cores=physical_cores,
+    )
+
+
 def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     flags = [
         "--critic-mode",
@@ -902,8 +1109,6 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
         str(int(args.critic_num_bins)),
         "--critic-sigma-ratio",
         repr(float(args.critic_sigma_ratio)),
-        "--kl-anchor-checkpoint",
-        str(args.kl_anchor_checkpoint),
         "--kl-kickstart-steps",
         str(int(args.kl_kickstart_steps)),
         "--shop-ent-target",
@@ -913,8 +1118,11 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
         "--shop-ent-mult-max",
         repr(float(args.shop_ent_mult_max)),
     ]
+    if getattr(args, "kl_anchor_checkpoint", None) not in (None, ""):
+        flags.extend(["--kl-anchor-checkpoint", str(args.kl_anchor_checkpoint)])
     if float(getattr(args, "ema_decay", 0.0) or 0.0) > 0.0:
         flags.extend(["--ema-decay", repr(float(args.ema_decay))])
+    flags.extend(str(x) for x in getattr(args, "_preset_extra_train_flags", []) or [])
     flags.extend(str(x) for x in (args.extra_train_flag or []))
     return flags
 
@@ -937,6 +1145,15 @@ def build_v32a_segment_spec(
         ckpt_in = segments_dir / f"{prefix}_seg{seg_num - 1}.pt"
     eval_stem = f"eval_{prefix}_seg{seg_num}"
     online = read_checkpoint_online_state(ckpt_in)
+    resolved_preset = getattr(args, "_resolved_preset", {}) or {}
+    policy_head_mode = str(
+        resolved_preset.get("policy_head_mode", DEFAULT_POLICY_HEAD_MODE)
+    )
+    reward_mode = str(resolved_preset.get("reward_mode", DEFAULT_REWARD_MODE))
+    enable_subset_scorer = bool(
+        resolved_preset.get("enable_subset_scorer", True)
+    )
+    async_ring_buffer = bool(resolved_preset.get("async_ring_buffer", True))
     return SegmentSpec(
         segment_index=int(seg_num),
         checkpoint_in=ckpt_in,
@@ -952,15 +1169,15 @@ def build_v32a_segment_spec(
         ppo_total_cycles=int(args.ppo_total_cycles),
         lr=float(lr),
         lr_min_frac=float(lr_min_frac),
-        reward_mode=DEFAULT_REWARD_MODE,
+        reward_mode=reward_mode,
         stake_mix=str(args.stake_mix),
         obs_version=str(args.obs_version),
         deck=str(args.deck),
         back=args.back,
-        policy_head_mode=DEFAULT_POLICY_HEAD_MODE,
-        enable_subset_scorer=True,
+        policy_head_mode=policy_head_mode,
+        enable_subset_scorer=enable_subset_scorer,
         optimize_order=False,
-        async_ring_buffer=True,
+        async_ring_buffer=async_ring_buffer,
         auto_hw=True,
         seed_prefix=str(args.seed_prefix),
         reward_config=str(args.reward_config),
@@ -978,6 +1195,12 @@ def build_v32a_segment_spec(
         play_score_prior_init=float(args.play_score_prior_init),
         resume_partial=False,
         device=args.device,
+        torch_threads=(
+            int(args.torch_threads) if getattr(args, "torch_threads", None) is not None else None
+        ),
+        n_threads=(
+            int(args.n_threads) if getattr(args, "n_threads", None) is not None else None
+        ),
         eval_device=str(args.eval_device),
         eval_n_slots=int(args.eval_n_slots),
         eval_n_threads=int(args.eval_n_threads),
@@ -1292,16 +1515,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--white-guard-pct", type=float, default=DEFAULT_WHITE_GUARD_PCT)
 
     p.add_argument("--device", default=None)
+    p.add_argument("--torch-threads", type=int, default=None)
+    p.add_argument("--n-threads", type=int, default=None)
     p.add_argument("--eval-device", default="cpu")
     p.add_argument("--eval-n-slots", type=int, default=64)
     p.add_argument("--eval-n-threads", type=int, default=16)
     p.add_argument("--eval-torch-threads", type=int, default=2)
     p.add_argument("--cutoff-time", default=None)
     p.add_argument("--ema-decay", type=float, default=0.0)
-    p.add_argument("--use-ema-eval", action="store_true", default=False)
-    p.add_argument("--start-checkpoint-use-ema", action="store_true", default=False)
+    p.add_argument("--use-ema-eval", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument(
+        "--start-checkpoint-use-ema",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+    )
     p.add_argument("--reset-exit-schedule-on-start", action="store_true", default=False)
     p.add_argument("--extra-train-flag", action="append", default=[])
+    p.add_argument(
+        "--preset",
+        choices=cli_presets.TRAIN_PRESET_NAMES,
+        default=None,
+        help="Named train preset propagated to child train/eval commands.",
+    )
     p.add_argument("--dry-run", action="store_true")
     return p
 
@@ -1344,7 +1579,7 @@ def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    args = parse_converge_args(argv)
     if args.end_segment < args.start_segment:
         raise ValueError("--end-segment must be >= --start-segment")
     segments_dir = Path(args.segments_dir)

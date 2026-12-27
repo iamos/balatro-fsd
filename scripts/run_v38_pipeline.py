@@ -37,12 +37,18 @@ from balatro_fsd.cli_presets import (  # noqa: E402,F401
     FIGHTING_SPIRIT_DEFAULTS,
     STANDARD_DEFAULTS,
 )
+from balatro_fsd.review.postgame_review import (  # noqa: E402
+    CATEGORIES as REVIEW_CATEGORIES,
+    DEFAULT_REVIEW_CATEGORIES,
+)
 
 PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
 REVIEW_PRESETS: tuple[str, ...] = ("v38c-auto", "v38c-mps", "v38c-cuda", "v38c-cpu")
 DEFAULT_SEEDS_START = int(STANDARD_DEFAULTS["seeds_start"])
 DEFAULT_NUM_SEEDS = int(STANDARD_DEFAULTS["num_seeds"])
 DEFAULT_MAX_INFLECTIONS = int(STANDARD_DEFAULTS["max_inflections"])
+DEFAULT_CATEGORIES: tuple[str, ...] = tuple(DEFAULT_REVIEW_CATEGORIES)
+DEFAULT_CATEGORIES_STR = ",".join(DEFAULT_CATEGORIES)
 # Mirrors EXIT_TRAIN_MAX_INDEX in balatro_fsd.review.postgame_review.
 DEFAULT_EXIT_SEED_MAX_INDEX = int(STANDARD_DEFAULTS["exit_seed_max_index"])
 DEFAULT_GRVC_VAL_SEEDS = 200
@@ -127,6 +133,30 @@ def _resolve_seed_window(
         "exit_start": start,
         "exit_end": review_end,
     }
+
+
+def _resolve_review_categories(categories: Any) -> tuple[str, ...]:
+    if categories is None:
+        cats = list(DEFAULT_CATEGORIES)
+    elif isinstance(categories, str):
+        cats = [part.strip() for part in categories.split(",") if part.strip()]
+    else:
+        cats = [str(part).strip() for part in categories if str(part).strip()]
+    if not cats:
+        raise ValueError("review categories must be non-empty")
+    unknown = [c for c in cats if c not in REVIEW_CATEGORIES]
+    if unknown:
+        raise ValueError(
+            f"unknown review categories {unknown}; allowed: {list(REVIEW_CATEGORIES)}"
+        )
+    # Preserve order while deduplicating.
+    seen: set[str] = set()
+    out: list[str] = []
+    for c in cats:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return tuple(out)
 
 
 def _validate_fighting_spirit_overrides(
@@ -253,6 +283,7 @@ def build_pipeline_plan(
     noncombat_exploration_injection: bool | None = None,
     noncombat_candidates_m: int | None = None,
     max_inflections: int | None = None,
+    categories: Any = None,
     pwin_tie_score_ratio: bool | None = None,
     cps_single_blind_aux: bool | None = None,
     audit_exit_dataset: bool | None = None,
@@ -328,6 +359,8 @@ def build_pipeline_plan(
     )
     if max_infl < 1:
         raise ValueError(f"max_inflections must be >= 1, got {max_infl}")
+    categories_tuple = _resolve_review_categories(categories)
+    categories_arg = ",".join(categories_tuple)
     pwin_tie = bool(
         std["pwin_tie_score_ratio"]
         if pwin_tie_score_ratio is None
@@ -511,6 +544,8 @@ def build_pipeline_plan(
             str(noncombat_m),
             "--max-inflections",
             str(max_infl),
+            "--categories",
+            categories_arg,
             *_bool_flag("pwin-tie-score-ratio", pwin_tie),
             *_bool_flag("cps-single-blind-aux", cps_aux),
             "--out-dataset",
@@ -614,6 +649,8 @@ def build_pipeline_plan(
                 str(converge_progress),
                 "--steering-report-out",
                 str(converge_report),
+                "--preset",
+                preset_name,
                 "--obs-version",
                 "v9_all_deck",
                 "--deck",
@@ -689,6 +726,7 @@ def build_pipeline_plan(
         "noncombat_exploration_injection": noncombat_inject,
         "noncombat_candidates_m": noncombat_m,
         "max_inflections": max_infl,
+        "categories": list(categories_tuple),
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
@@ -721,6 +759,7 @@ def build_pipeline_plan(
         "noncombat_exploration_injection": noncombat_inject,
         "noncombat_candidates_m": noncombat_m,
         "max_inflections": max_infl,
+        "categories": list(categories_tuple),
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
@@ -1025,6 +1064,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--categories",
+        type=str,
+        default=DEFAULT_CATEGORIES_STR,
+        help=(
+            "Comma-separated review category filter propagated to "
+            f"review_lost_games.py (default: {DEFAULT_CATEGORIES_STR})."
+        ),
+    )
+    parser.add_argument(
         "--pwin-tie-score-ratio",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["pwin_tie_score_ratio"]),
@@ -1108,6 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
             ),
             noncombat_candidates_m=int(args.noncombat_candidates_m),
             max_inflections=int(args.max_inflections),
+            categories=args.categories,
             pwin_tie_score_ratio=bool(args.pwin_tie_score_ratio),
             cps_single_blind_aux=bool(args.cps_single_blind_aux),
             audit_exit_dataset=bool(args.audit_exit_dataset),

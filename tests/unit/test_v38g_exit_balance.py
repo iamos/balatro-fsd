@@ -1253,7 +1253,7 @@ class TestV38gDefaultOffGolden(unittest.TestCase):
             )
             self.assertEqual(
                 records_sha,
-                "81614512ffb475534140e088a9daa67721468f2038032003e82bf229a5854739",
+                "7721fef8b44e60941307ee3ae983be5da5631e6215e581a41a43caa07ade531d",
             )
             self.assertEqual(
                 arrays_sha,

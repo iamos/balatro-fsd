@@ -279,7 +279,12 @@ class TestGISEAndPlasticity(unittest.TestCase):
             self.assertEqual(int(arrays["candidate_count"].shape[0]), 2)
             self.assertEqual(int(np.sum(arrays["is_accepted"])), 1)
             self.assertEqual(len(loaded["records"]), 2)
-            self.assertNotIn("is_accepted", _make_record_legacy(tmp))
+            # Legacy accepted-only JSONL still carries explicit acceptance metadata.
+            legacy_rec = _make_record_legacy(tmp)
+            self.assertIn("accepted", legacy_rec)
+            self.assertIn("is_accepted", legacy_rec)
+            self.assertTrue(legacy_rec["accepted"])
+            self.assertTrue(legacy_rec["is_accepted"])
 
             ds = ExitDistillationDataset(gise_path)
             self.assertTrue(ds.has_gise_candidates)

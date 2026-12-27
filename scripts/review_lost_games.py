@@ -39,11 +39,14 @@ from balatro_fsd.cli_presets import (  # noqa: E402
     parse_args_with_preset,
 )
 from balatro_fsd.review.postgame_review import (  # noqa: E402
+    DEFAULT_REVIEW_CATEGORIES,
     EXIT_TRAIN_MAX_INDEX,
     ReviewConfig,
     run_postgame_review,
     validate_exit_train_seed_range,
 )
+
+_DEFAULT_CATEGORIES_STR = ",".join(DEFAULT_REVIEW_CATEGORIES)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -75,12 +78,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--categories",
         type=str,
-        default=None,
+        default=_DEFAULT_CATEGORIES_STR,
         help=(
-            "optional comma-separated inflection category filter "
-            "(legacy: boss_blunder,combat_critical,missed_lethal_discard,"
-            "combat_panic_sell,shop_skip,other; opt-in non-combat expansion: "
-            "shop_decision,pack_opening,blind_select)"
+            "comma-separated inflection category filter "
+            f"(default: {_DEFAULT_CATEGORIES_STR}; shop_decision remains opt-in)"
         ),
     )
     parser.add_argument(
