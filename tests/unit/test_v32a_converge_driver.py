@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "scripts" / "run_v32a_converge.py"
@@ -333,15 +334,18 @@ class TestV32AConvergeDriver(unittest.TestCase):
                 )
                 return {"win_rate_pct": gp, "mean_ante": ga, "nan_count": 0, "inf_count": 0}
 
-            result = self.mod.run_driver(
-                args,
-                progress_path=progress_path,
-                report_path=report_path,
-                segments_dir=td,
-                train_fn=fake_train,
-                eval_fn=fake_eval,
-                log_fn=lambda _m: None,
-            )
+            with mock.patch.object(
+                self.mod, "read_checkpoint_online_state", return_value={}
+            ):
+                result = self.mod.run_driver(
+                    args,
+                    progress_path=progress_path,
+                    report_path=report_path,
+                    segments_dir=td,
+                    train_fn=fake_train,
+                    eval_fn=fake_eval,
+                    log_fn=lambda _m: None,
+                )
             self.assertEqual(result["status"], "completed")
             self.assertEqual(result["convergence"]["best_segment"], 4)
             self.assertAlmostEqual(result["convergence"]["best_gold_win_pct"], 19.5, places=3)

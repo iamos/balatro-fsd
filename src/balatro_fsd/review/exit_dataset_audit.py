@@ -619,20 +619,50 @@ def _balanced_extraction_truncation_check(
 def _load_npz_arrays(npz_path: Path) -> dict[str, Any]:
     if np is None:
         raise RuntimeError("numpy is required for audit_exit_dataset")
-    with np.load(npz_path, allow_pickle=False) as payload:
-        return {key: payload[key] for key in payload.files}
+    try:
+        with npz_path.open("rb") as fh:
+            with np.load(fh, allow_pickle=False) as payload:
+                return {key: payload[key] for key in payload.files}
+    except Exception as exc:
+        raise ValueError(
+            f"failed to load NPZ dataset {_display_path(npz_path)}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 def _load_jsonl_rows(jsonl_path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    with jsonl_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            if isinstance(row, dict):
+    try:
+        with jsonl_path.open("r", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise ValueError(
+                        f"{_display_path(jsonl_path)}:{line_no}: invalid JSONL line: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                if not isinstance(row, dict):
+                    raise ValueError(
+                        f"{_display_path(jsonl_path)}:{line_no}: JSONL line must be a "
+                        f"JSON object, got {type(row).__name__}"
+                    )
                 rows.append(row)
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"failed to read JSONL dataset {_display_path(jsonl_path)}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(
+            f"failed to read JSONL dataset {_display_path(jsonl_path)}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
     return rows
 
 
@@ -1486,7 +1516,23 @@ def _audit_rows_npz(
         failures.append(_issue("missing_n_records", "NPZ is missing n_records"))
         n = 0
     else:
-        n = int(np.asarray(n_records_arr).reshape(-1)[0])
+        n_arr = np.asarray(n_records_arr)
+        if (
+            n_arr.ndim > 1
+            or n_arr.size != 1
+            or n_arr.dtype.kind not in "iu"
+        ):
+            failures.append(
+                _issue(
+                    "invalid_n_records",
+                    "NPZ n_records must be a scalar integer "
+                    f"(got shape={n_arr.shape}, dtype={n_arr.dtype})",
+                    {"shape": list(n_arr.shape), "dtype": str(n_arr.dtype)},
+                )
+            )
+            n = 0
+        else:
+            n = int(n_arr.reshape(-1)[0])
     if n < int(thresholds.min_records):
         failures.append(
             _issue(

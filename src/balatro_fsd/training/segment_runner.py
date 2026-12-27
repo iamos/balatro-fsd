@@ -11,6 +11,7 @@ import collections
 import contextlib
 import copy
 import json
+import math
 import os
 import signal
 import subprocess
@@ -18,7 +19,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -684,36 +685,197 @@ def build_eval_cmd(
     return cmd
 
 
-def summary_from_eval_json(path: Path | str) -> dict[str, Any]:
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    student = (raw.get("results") or {}).get("student") or {}
-    sla = student.get("sla") or {}
+def _eval_summary_error(name: str, message: str) -> ValueError:
+    return ValueError(f"eval JSON {name}: {message}")
+
+
+def _require_eval_float(student: Mapping[str, Any], key: str, name: str) -> float:
+    if key not in student:
+        raise _eval_summary_error(
+            name, f"missing required key 'results.student.{key}'"
+        )
+    value = student[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _eval_summary_error(
+            name,
+            f"results.student.{key} must be a finite number, got {value!r} "
+            f"({type(value).__name__})",
+        )
+    if not math.isfinite(float(value)):
+        raise _eval_summary_error(
+            name, f"results.student.{key} must be finite, got {value!r}"
+        )
+    return float(value)
+
+
+def _require_eval_int(
+    student: Mapping[str, Any],
+    key: str,
+    name: str,
+    *,
+    optional: bool = False,
+    default: int = 0,
+) -> int:
+    if key not in student:
+        if optional:
+            return int(default)
+        raise _eval_summary_error(
+            name, f"missing required key 'results.student.{key}'"
+        )
+    value = student[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _eval_summary_error(
+            name,
+            f"results.student.{key} must be a non-negative integer, got {value!r} "
+            f"({type(value).__name__})",
+        )
+    if int(value) < 0:
+        raise _eval_summary_error(
+            name, f"results.student.{key} must be >= 0, got {value!r}"
+        )
+    return int(value)
+
+
+def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise _eval_summary_error(
+            name,
+            f"root must be a JSON object, got {type(raw).__name__}",
+        )
+    results = raw.get("results")
+    if not isinstance(results, dict):
+        raise _eval_summary_error(
+            name,
+            f"'results' must be a JSON object, got {type(results).__name__}",
+        )
+    student = results.get("student")
+    if not isinstance(student, dict):
+        raise _eval_summary_error(
+            name,
+            f"'results.student' must be a JSON object, got {type(student).__name__}",
+        )
+    win_rate = _require_eval_float(student, "win_rate_pct", name)
+    mean_ante = _require_eval_float(student, "mean_ante", name)
+    wins = _require_eval_int(student, "wins", name)
+    games = _require_eval_int(student, "games", name)
+    refused = _require_eval_int(student, "refused_actions", name)
+    softlocks = _require_eval_int(student, "softlocks", name)
+    sla_raw = student.get("sla")
+    if sla_raw is None:
+        sla: dict[str, Any] = {}
+    elif isinstance(sla_raw, dict):
+        sla = dict(sla_raw)
+    else:
+        raise _eval_summary_error(
+            name,
+            f"'results.student.sla' must be a JSON object, got {type(sla_raw).__name__}",
+        )
+    if "passed" in sla and not isinstance(sla["passed"], bool):
+        raise _eval_summary_error(
+            name,
+            f"'results.student.sla.passed' must be a bool, got {sla['passed']!r}",
+        )
+    nan_count = _require_eval_int(student, "nan_count", name, optional=True)
+    inf_count = _require_eval_int(student, "inf_count", name, optional=True)
+    policy_head_mode = raw.get("policy_head_mode")
+    if policy_head_mode is not None and not isinstance(policy_head_mode, str):
+        raise _eval_summary_error(
+            name,
+            f"'policy_head_mode' must be a string or null, got "
+            f"{type(policy_head_mode).__name__}",
+        )
+    config_raw = raw.get("config")
+    if config_raw is not None and not isinstance(config_raw, dict):
+        raise _eval_summary_error(
+            name,
+            f"'config' must be a JSON object or null, got {type(config_raw).__name__}",
+        )
+    obs_version = raw.get("obs_version") or (config_raw or {}).get("obs_version")
+    if obs_version is not None and not isinstance(obs_version, str):
+        raise _eval_summary_error(
+            name,
+            f"'obs_version' must be a string or null, got {type(obs_version).__name__}",
+        )
     return {
-        "eval_json": str(path),
-        "win_rate_pct": float(student.get("win_rate_pct", 0.0) or 0.0),
-        "mean_ante": float(student.get("mean_ante", 0.0) or 0.0),
-        "wins": int(student.get("wins", 0) or 0),
-        "games": int(student.get("games", 0) or 0),
-        "refused_actions": int(student.get("refused_actions", 0) or 0),
-        "softlocks": int(student.get("softlocks", 0) or 0),
+        "win_rate_pct": win_rate,
+        "mean_ante": mean_ante,
+        "wins": wins,
+        "games": games,
+        "refused_actions": refused,
+        "softlocks": softlocks,
         "sla": sla,
-        "sla_passed": bool(sla.get("passed", True)) if isinstance(sla, dict) else True,
-        "nan_count": int(student.get("nan_count", 0) or 0),
-        "inf_count": int(student.get("inf_count", 0) or 0),
-        "policy_head_mode": raw.get("policy_head_mode"),
-        "obs_version": raw.get("obs_version")
-        or (raw.get("config") or {}).get("obs_version"),
+        "sla_passed": bool(sla.get("passed", True)),
+        "nan_count": nan_count,
+        "inf_count": inf_count,
+        "policy_head_mode": policy_head_mode,
+        "obs_version": obs_version,
     }
 
 
-def _valid_json_file(path: Path) -> bool:
-    if not path.exists():
+def summary_from_eval_json(path: Path | str) -> dict[str, Any]:
+    p = Path(path)
+    name = p.name
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(
+            f"failed to read eval JSON {name}: {type(exc).__name__}: {exc}"
+        ) from exc
+    summary = _summarize_eval_payload(raw, name)
+    summary["eval_json"] = str(path)
+    return {
+        "eval_json": summary["eval_json"],
+        "win_rate_pct": summary["win_rate_pct"],
+        "mean_ante": summary["mean_ante"],
+        "wins": summary["wins"],
+        "games": summary["games"],
+        "refused_actions": summary["refused_actions"],
+        "softlocks": summary["softlocks"],
+        "sla": summary["sla"],
+        "sla_passed": summary["sla_passed"],
+        "nan_count": summary["nan_count"],
+        "inf_count": summary["inf_count"],
+        "policy_head_mode": summary["policy_head_mode"],
+        "obs_version": summary["obs_version"],
+    }
+
+
+def _valid_summary_json_payload(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    if "stage" not in raw or "elapsed_s" not in raw:
+        return False
+    if not isinstance(raw["stage"], str):
+        return False
+    elapsed = raw["elapsed_s"]
+    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
+        return False
+    return math.isfinite(float(elapsed))
+
+
+def _valid_json_file(path: Path, *, kind: str | None = None) -> bool:
+    p = Path(path)
+    if not p.exists():
         return False
     try:
-        json.loads(path.read_text(encoding="utf-8"))
-        return True
+        raw = json.loads(p.read_text(encoding="utf-8"))
     except Exception:
         return False
+    if kind == "eval":
+        try:
+            _summarize_eval_payload(raw, p.name)
+            return True
+        except ValueError:
+            return False
+    if kind == "summary":
+        return _valid_summary_json_payload(raw)
+    if isinstance(raw, dict) and "results" in raw:
+        try:
+            _summarize_eval_payload(raw, p.name)
+            return True
+        except ValueError:
+            return False
+    return _valid_summary_json_payload(raw)
 
 
 def _log_has_nonfinite(path: Path) -> bool:
@@ -741,16 +903,34 @@ def run_train_segment(
     spec.summary_out.parent.mkdir(parents=True, exist_ok=True)
     spec.checkpoint_out.parent.mkdir(parents=True, exist_ok=True)
     log = log or (lambda _m: None)
-    if _valid_json_file(spec.summary_out) and spec.checkpoint_out.exists():
+    if _valid_json_file(spec.summary_out, kind="summary") and spec.checkpoint_out.exists():
         log(f"reusing existing summary/checkpoint {spec.summary_out.name}")
         try:
             raw = json.loads(spec.summary_out.read_text(encoding="utf-8"))
-        except Exception:
-            raw = {}
+        except Exception as exc:
+            raise ValueError(
+                f"failed to read summary JSON {spec.summary_out.name}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"summary JSON {spec.summary_out.name} must be an object, "
+                f"got {type(raw).__name__}"
+            )
+        elapsed_s = raw.get("elapsed_s", 0.0)
+        if (
+            isinstance(elapsed_s, bool)
+            or not isinstance(elapsed_s, (int, float))
+            or not math.isfinite(float(elapsed_s))
+        ):
+            raise ValueError(
+                f"summary JSON {spec.summary_out.name}: elapsed_s must be a finite "
+                f"number, got {elapsed_s!r}"
+            )
         return {
             "reused": True,
             "partial_resume": False,
-            "train_wall_s": float(raw.get("elapsed_s", 0.0) or 0.0),
+            "train_wall_s": float(elapsed_s or 0.0),
             "summary_json": rel_path(spec.summary_out, root_p),
             "checkpoint": rel_path(spec.checkpoint_out, root_p),
             "nan_found": False,
@@ -851,7 +1031,7 @@ def ensure_eval(
     root_p = Path(root)
     out_json = spec.eval_white_out if which == "white" else spec.eval_gold_out
     log_path = spec.eval_white_log if which == "white" else spec.eval_gold_log
-    if not _valid_json_file(out_json):
+    if not _valid_json_file(out_json, kind="eval"):
         if out_json.exists():
             with contextlib.suppress(Exception):
                 out_json.unlink()
@@ -866,7 +1046,7 @@ def ensure_eval(
             timeout=timeout,
             check=True,
         )
-    if not _valid_json_file(out_json):
+    if not _valid_json_file(out_json, kind="eval"):
         raise RuntimeError(f"eval {which} did not produce valid JSON: {out_json}")
     summary = summary_from_eval_json(out_json)
     summary["log"] = rel_path(log_path, root_p)

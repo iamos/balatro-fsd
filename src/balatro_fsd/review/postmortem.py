@@ -551,19 +551,46 @@ def load_postmortem_records(path: str | Path) -> list[dict[str, Any]]:
     if not p.exists():
         raise FileNotFoundError(f"postmortem file not found: {p.name}")
     records: list[dict[str, Any]] = []
-    with gzip.open(p, "rt", encoding="utf-8") as fh:
-        for line_no, line in enumerate(fh, start=1):
-            text = line.strip()
-            if not text:
-                continue
-            obj = json.loads(text)
-            if not isinstance(obj, dict):
-                raise ValueError(f"postmortem line {line_no} is not a JSON object")
-            if obj.get("schema") != SCHEMA_POSTMORTEM:
-                raise ValueError(
-                    f"postmortem line {line_no} has unsupported schema {obj.get('schema')!r}"
-                )
-            records.append(obj)
+    last_line = 0
+    try:
+        with gzip.open(p, "rt", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, start=1):
+                last_line = line_no
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except (json.JSONDecodeError, ValueError) as exc:
+                    raise ValueError(
+                        f"postmortem file {p.name} line {line_no}: invalid JSON: "
+                        f"{type(exc).__name__}: {exc}"
+                    ) from exc
+                if not isinstance(obj, dict):
+                    raise ValueError(
+                        f"postmortem file {p.name} line {line_no}: line is not a "
+                        f"JSON object (got {type(obj).__name__})"
+                    )
+                if obj.get("schema") != SCHEMA_POSTMORTEM:
+                    raise ValueError(
+                        f"postmortem file {p.name} line {line_no}: unsupported "
+                        f"schema {obj.get('schema')!r}"
+                    )
+                records.append(obj)
+    except UnicodeDecodeError as exc:
+        line_ctx = f" line {last_line}:" if last_line > 0 else ""
+        raise ValueError(
+            f"postmortem file {p.name}:{line_ctx} corrupt or unreadable "
+            f"gzip/JSONL: {type(exc).__name__}: {exc}"
+        ) from exc
+    except ValueError:
+        raise
+    except (OSError, EOFError, gzip.BadGzipFile) as exc:
+        line_ctx = f" line {last_line}:" if last_line > 0 else ""
+        raise ValueError(
+            f"postmortem file {p.name}:{line_ctx} corrupt or unreadable "
+            f"gzip/JSONL: {type(exc).__name__}: {exc}"
+        ) from exc
     return records
 
 

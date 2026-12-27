@@ -25,13 +25,23 @@ from balatro_fsd.training.policy_math import (
     pointer_entity_log_prob_and_entropy,
 )
 from balatro_fsd.training.token_encoder import (
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
     GROUP_DIMS_V8,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
 )
-from balatro_fsd.training.token_model import POINTER_ENTITY_SEQ_LEN
+from balatro_fsd.training.token_model import (
+    POINTER_ENTITY_SEQ_LEN,
+    POINTER_NUM_ACTION_TYPES,
+    POINTER_NUM_CARD_ENTITIES,
+    SUBSET_FEAT_DIM,
+    SUBSET_MAX,
+)
 
 _ENTITY_ACTION_SET = frozenset(int(x) for x in POINTER_ENTITY_ACTION_TYPES)
 _PTR_PLAY = 3
@@ -159,6 +169,113 @@ def _parse_dataset_weights(weights: Any) -> list[float] | None:
     return out
 
 
+_EXPECTED_GROUP_FLAT_DIM = sum(
+    int(GROUP_MAX_SLOTS[name]) * int(GROUP_DIMS_V8[name]) for name in TOKEN_GROUPS
+)
+_FLOAT_DTYPE_KINDS = frozenset("f")
+_INT_DTYPE_KINDS = frozenset("iu")
+_MASK_DTYPE_KINDS = frozenset("bui")
+_DATASET_REQUIRED_ARRAYS: tuple[str, ...] = (
+    "n_records",
+    "global_obs",
+    "group_obs",
+    "cat_ids",
+    "pad_mask",
+    "action_type_mask",
+    "entity_mask",
+    "card_active",
+    "card_min",
+    "card_max",
+    "card_allowed",
+    "card_forced",
+    "play_masks",
+    "play_feats",
+    "play_counts",
+    "disc_masks",
+    "disc_feats",
+    "disc_counts",
+    "best_action_type",
+    "best_entity_slot",
+    "best_target_mask",
+)
+_GISE_REQUIRED_KEYS: tuple[str, ...] = (
+    "candidate_action_types",
+    "candidate_entity_slots",
+    "candidate_card_masks",
+    "candidate_target_masks",
+    "candidate_mean_pwin",
+    "candidate_se_pwin",
+    "candidate_prior_logp",
+    "candidate_valid_mask",
+    "candidate_count",
+)
+_GISE_OPTIONAL_FLOAT_KEYS: tuple[str, ...] = (
+    "candidate_aborted_frac",
+    "candidate_final_score_ratio",
+    "candidate_clear_rate",
+)
+
+
+def _load_exit_npz_data(npz_path: Path) -> dict[str, Any]:
+    try:
+        with npz_path.open("rb") as fh:
+            with np.load(fh, allow_pickle=False) as payload:
+                return {k: payload[k] for k in payload.files}
+    except Exception as exc:
+        raise ValueError(
+            f"failed to load ExIt dataset NPZ {npz_path}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def _validate_exit_array(
+    data: dict[str, Any],
+    key: str,
+    *,
+    npz_path: Path,
+    n: int,
+    ndims: int,
+    tails: tuple[tuple[int, ...], ...] | None,
+    dtype_kinds: frozenset[str],
+    finite: bool = False,
+    active_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    arr = np.asarray(data[key])
+    if arr.ndim != ndims:
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path}: array {key!r} has invalid ndim "
+            f"{arr.ndim} (expected {ndims}, shape={arr.shape}, dtype={arr.dtype})"
+        )
+    if arr.shape[0] != n:
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path}: array {key!r} row count mismatch: "
+            f"shape={arr.shape}, expected n_records={n}"
+        )
+    if tails is not None and tuple(arr.shape[1:]) not in tails:
+        expected = ", ".join(str((n,) + tail) for tail in tails)
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path}: array {key!r} trailing shape mismatch: "
+            f"got {arr.shape}, expected one of {expected}"
+        )
+    if arr.dtype.kind not in dtype_kinds:
+        raise ValueError(
+            f"ExIt dataset NPZ {npz_path}: array {key!r} has invalid dtype "
+            f"{arr.dtype} (expected dtype kind in {sorted(dtype_kinds)})"
+        )
+    if finite:
+        bad = ~np.isfinite(arr)
+        if active_mask is not None:
+            bad = bad & active_mask
+        count = int(np.count_nonzero(bad))
+        if count:
+            bad_rows = np.unique(np.nonzero(bad)[0])[:8].tolist()
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path}: non-finite values (NaN/Inf) in "
+                f"array {key!r} at row(s) {bad_rows} (count={count})"
+            )
+    return arr
+
+
 class ExitDistillationDataset:
     """In-memory public-state-only ExIt counterfactual dataset loaded from NPZ.
 
@@ -237,11 +354,26 @@ class ExitDistillationDataset:
             raise FileNotFoundError(f"ExIt dataset NPZ not found: {npz_path}")
         self.npz_path = npz_path
         self.npz_paths = [npz_path]
-        with np.load(npz_path, allow_pickle=False) as payload:
-            data = {k: payload[k] for k in payload.files}
-        n = int(data["n_records"]) if "n_records" in data else int(data["global_obs"].shape[0])
+        data = _load_exit_npz_data(npz_path)
+        missing = [k for k in _DATASET_REQUIRED_ARRAYS if k not in data]
+        if missing:
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path}: missing required array(s): "
+                f"{', '.join(missing)}"
+            )
+        n_raw = np.asarray(data["n_records"])
+        if (
+            n_raw.ndim > 1
+            or n_raw.size != 1
+            or n_raw.dtype.kind not in _INT_DTYPE_KINDS
+        ):
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path}: n_records must be a scalar integer, "
+                f"got shape={n_raw.shape} dtype={n_raw.dtype}"
+            )
+        n = int(n_raw.reshape(-1)[0])
         if n <= 0:
-            raise ValueError(f"ExIt dataset has 0 records: {npz_path}")
+            raise ValueError(f"ExIt dataset has {n} records: {npz_path}")
         self.size = n
 
         # Enforce strict EXIT_TRAIN_ isolation on every loaded record.
@@ -249,7 +381,13 @@ class ExitDistillationDataset:
             raise ValueError(
                 f"ExIt dataset NPZ is missing required seed_ids array: {npz_path}"
             )
-        seed_ids_arr = np.asarray(data["seed_ids"]).reshape(-1)
+        seed_ids_raw = np.asarray(data["seed_ids"])
+        if seed_ids_raw.ndim != 1 or seed_ids_raw.dtype.kind not in ("U", "S"):
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path}: array 'seed_ids' must be a 1-D string "
+                f"array, got shape={seed_ids_raw.shape} dtype={seed_ids_raw.dtype}"
+            )
+        seed_ids_arr = seed_ids_raw.reshape(-1)
         if int(seed_ids_arr.shape[0]) != int(n):
             raise ValueError(
                 f"ExIt dataset seed_ids length mismatch: got {seed_ids_arr.shape[0]}, "
@@ -265,6 +403,180 @@ class ExitDistillationDataset:
             if not sid.startswith(EXIT_TRAIN_PREFIX):
                 raise ValueError(
                     f"ExIt dataset seed must start with {EXIT_TRAIN_PREFIX!r}: {sid!r}"
+                )
+
+        # Fail-fast schema/shape/dtype/finiteness validation at the NPZ boundary.
+        _validate_exit_array(
+            data,
+            "global_obs",
+            npz_path=npz_path,
+            n=n,
+            ndims=2,
+            tails=(
+                (GLOBAL_TOKEN_DIM,),
+                (GLOBAL_TOKEN_DIM_V8,),
+                (GLOBAL_TOKEN_DIM_V9,),
+            ),
+            dtype_kinds=_FLOAT_DTYPE_KINDS,
+            finite=True,
+        )
+        _validate_exit_array(
+            data,
+            "group_obs",
+            npz_path=npz_path,
+            n=n,
+            ndims=2,
+            tails=((_EXPECTED_GROUP_FLAT_DIM,),),
+            dtype_kinds=_FLOAT_DTYPE_KINDS,
+            finite=True,
+        )
+        cat_arr = np.asarray(data["cat_ids"])
+        if cat_arr.dtype.kind not in _INT_DTYPE_KINDS:
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path}: array 'cat_ids' has invalid dtype "
+                f"{cat_arr.dtype} (expected integer dtype)"
+            )
+        if cat_arr.ndim == 2:
+            expected_flat = (TOKEN_SEQ_LEN - 1) * NUM_CAT_FIELDS
+            if cat_arr.shape != (n, expected_flat):
+                raise ValueError(
+                    f"ExIt dataset NPZ {npz_path}: array 'cat_ids' shape mismatch: "
+                    f"got {cat_arr.shape}, expected ({n}, {expected_flat})"
+                )
+        elif cat_arr.ndim == 3:
+            if cat_arr.shape != (n, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS):
+                raise ValueError(
+                    f"ExIt dataset NPZ {npz_path}: array 'cat_ids' trailing shape "
+                    f"mismatch: got {cat_arr.shape}, expected "
+                    f"({n}, {TOKEN_SEQ_LEN - 1}, {NUM_CAT_FIELDS})"
+                )
+        else:
+            raise ValueError(
+                f"ExIt dataset NPZ {npz_path}: array 'cat_ids' has invalid ndim "
+                f"{cat_arr.ndim} (expected 2 or 3, shape={cat_arr.shape})"
+            )
+        _validate_exit_array(
+            data,
+            "pad_mask",
+            npz_path=npz_path,
+            n=n,
+            ndims=2,
+            tails=((TOKEN_SEQ_LEN,),),
+            dtype_kinds=_MASK_DTYPE_KINDS,
+        )
+        if "physics_summary" in data:
+            _validate_exit_array(
+                data,
+                "physics_summary",
+                npz_path=npz_path,
+                n=n,
+                ndims=2,
+                tails=((PHYSICS_SUMMARY_DIM,),),
+                dtype_kinds=_FLOAT_DTYPE_KINDS,
+                finite=True,
+            )
+        _validate_exit_array(
+            data,
+            "action_type_mask",
+            npz_path=npz_path,
+            n=n,
+            ndims=1,
+            tails=None,
+            dtype_kinds=_INT_DTYPE_KINDS,
+        )
+        _validate_exit_array(
+            data,
+            "entity_mask",
+            npz_path=npz_path,
+            n=n,
+            ndims=2,
+            tails=((POINTER_NUM_ACTION_TYPES,),),
+            dtype_kinds=_INT_DTYPE_KINDS,
+        )
+        for key in (
+            "card_active",
+            "card_min",
+            "card_max",
+            "card_allowed",
+            "card_forced",
+        ):
+            _validate_exit_array(
+                data,
+                key,
+                npz_path=npz_path,
+                n=n,
+                ndims=2,
+                tails=((POINTER_NUM_CARD_ENTITIES,),),
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+        for mask_key in ("play_masks", "disc_masks"):
+            _validate_exit_array(
+                data,
+                mask_key,
+                npz_path=npz_path,
+                n=n,
+                ndims=2,
+                tails=((SUBSET_MAX,),),
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+        for feats_key in ("play_feats", "disc_feats"):
+            _validate_exit_array(
+                data,
+                feats_key,
+                npz_path=npz_path,
+                n=n,
+                ndims=3,
+                tails=((SUBSET_MAX, SUBSET_FEAT_DIM),),
+                dtype_kinds=_FLOAT_DTYPE_KINDS,
+                finite=True,
+            )
+        for count_key in ("play_counts", "disc_counts"):
+            _validate_exit_array(
+                data,
+                count_key,
+                npz_path=npz_path,
+                n=n,
+                ndims=1,
+                tails=None,
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+        for best_key in (
+            "best_action_type",
+            "best_entity_slot",
+            "best_target_mask",
+        ):
+            _validate_exit_array(
+                data,
+                best_key,
+                npz_path=npz_path,
+                n=n,
+                ndims=1,
+                tails=None,
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+        if "best_card_mask" in data:
+            _validate_exit_array(
+                data,
+                "best_card_mask",
+                npz_path=npz_path,
+                n=n,
+                ndims=1,
+                tails=None,
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+        for text_key in ("phases", "categories"):
+            if text_key not in data:
+                continue
+            arr = np.asarray(data[text_key])
+            if arr.ndim != 1 or arr.shape[0] != n:
+                raise ValueError(
+                    f"ExIt dataset NPZ {npz_path}: array {text_key!r} shape/row "
+                    f"mismatch: got {arr.shape}, expected ({n},)"
+                )
+            if arr.dtype.kind not in ("U", "S"):
+                raise ValueError(
+                    f"ExIt dataset NPZ {npz_path}: array {text_key!r} has invalid "
+                    f"dtype {arr.dtype} (expected string dtype)"
                 )
 
         self.global_obs = np.ascontiguousarray(data["global_obs"], dtype=np.float32)
@@ -323,20 +635,127 @@ class ExitDistillationDataset:
         )
 
         # Optional GISE candidate arrays (absent in legacy hard-only v38a/v38b NPZ).
-        candidate_required = (
-            "candidate_action_types",
-            "candidate_entity_slots",
-            "candidate_card_masks",
-            "candidate_target_masks",
-            "candidate_mean_pwin",
-            "candidate_se_pwin",
-            "candidate_prior_logp",
-            "candidate_valid_mask",
-            "candidate_count",
+        candidate_present = sorted(
+            str(k) for k in data if str(k).startswith("candidate_")
         )
-        self.has_gise_candidates = all(k in data for k in candidate_required)
+        if candidate_present:
+            missing_cand = [k for k in _GISE_REQUIRED_KEYS if k not in data]
+            if missing_cand:
+                raise ValueError(
+                    f"ExIt dataset NPZ {npz_path}: partial GISE candidate schema; "
+                    f"missing keys: {missing_cand}; present keys: {candidate_present}"
+                )
+        self.has_gise_candidates = bool(candidate_present)
         self.candidate_m = 0
         if self.has_gise_candidates:
+            cand_at_raw = _validate_exit_array(
+                data,
+                "candidate_action_types",
+                npz_path=npz_path,
+                n=n,
+                ndims=2,
+                tails=None,
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+            cand_m = int(cand_at_raw.shape[1])
+            cand_tail = ((cand_m,),)
+            for int_key in (
+                "candidate_entity_slots",
+                "candidate_card_masks",
+                "candidate_target_masks",
+            ):
+                _validate_exit_array(
+                    data,
+                    int_key,
+                    npz_path=npz_path,
+                    n=n,
+                    ndims=2,
+                    tails=cand_tail,
+                    dtype_kinds=_INT_DTYPE_KINDS,
+                )
+            cand_count_raw = _validate_exit_array(
+                data,
+                "candidate_count",
+                npz_path=npz_path,
+                n=n,
+                ndims=1,
+                tails=None,
+                dtype_kinds=_INT_DTYPE_KINDS,
+            )
+            if bool(np.any(cand_count_raw < 0)) or bool(np.any(cand_count_raw > cand_m)):
+                raise ValueError(
+                    f"ExIt dataset NPZ {npz_path}: candidate_count values must be "
+                    f"within 0..{cand_m}"
+                )
+            _validate_exit_array(
+                data,
+                "candidate_valid_mask",
+                npz_path=npz_path,
+                n=n,
+                ndims=2,
+                tails=cand_tail,
+                dtype_kinds=_MASK_DTYPE_KINDS,
+            )
+            for float_key in ("candidate_mean_pwin", "candidate_se_pwin"):
+                _validate_exit_array(
+                    data,
+                    float_key,
+                    npz_path=npz_path,
+                    n=n,
+                    ndims=2,
+                    tails=cand_tail,
+                    dtype_kinds=_FLOAT_DTYPE_KINDS,
+                    finite=True,
+                )
+            # Inactive padding slots for prior_logp are legitimately NaN; only
+            # active candidate slots (slot < candidate_count) must be finite.
+            slot_idx = np.arange(cand_m, dtype=np.int64)[None, :]
+            active_mask = slot_idx < np.asarray(cand_count_raw, dtype=np.int64).reshape(-1, 1)
+            _validate_exit_array(
+                data,
+                "candidate_prior_logp",
+                npz_path=npz_path,
+                n=n,
+                ndims=2,
+                tails=cand_tail,
+                dtype_kinds=_FLOAT_DTYPE_KINDS,
+                finite=True,
+                active_mask=active_mask,
+            )
+            for opt_key in _GISE_OPTIONAL_FLOAT_KEYS:
+                if opt_key in data:
+                    _validate_exit_array(
+                        data,
+                        opt_key,
+                        npz_path=npz_path,
+                        n=n,
+                        ndims=2,
+                        tails=cand_tail,
+                        dtype_kinds=_FLOAT_DTYPE_KINDS,
+                        finite=True,
+                    )
+            for acc_key in ("is_accepted", "accepted"):
+                if acc_key in data:
+                    _validate_exit_array(
+                        data,
+                        acc_key,
+                        npz_path=npz_path,
+                        n=n,
+                        ndims=1,
+                        tails=None,
+                        dtype_kinds=_MASK_DTYPE_KINDS,
+                    )
+            if "best_z_score" in data:
+                _validate_exit_array(
+                    data,
+                    "best_z_score",
+                    npz_path=npz_path,
+                    n=n,
+                    ndims=1,
+                    tails=None,
+                    dtype_kinds=_FLOAT_DTYPE_KINDS,
+                    finite=True,
+                )
             cand_at = np.ascontiguousarray(data["candidate_action_types"], dtype=np.int64)
             cand_es = np.ascontiguousarray(data["candidate_entity_slots"], dtype=np.int64)
             cand_cm = np.ascontiguousarray(data["candidate_card_masks"], dtype=np.int64)

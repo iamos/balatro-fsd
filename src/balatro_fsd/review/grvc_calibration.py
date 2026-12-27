@@ -481,6 +481,26 @@ def extract_pwin_features_and_probs(
     return probs, feats, logits
 
 
+def _safe_load_checkpoint_payload(ckpt_path: Path) -> dict[str, Any]:
+    """Load checkpoint metadata with weights_only=True (no arbitrary pickle)."""
+    if torch is None:
+        raise RuntimeError("torch is required to load checkpoint payloads")
+    p = Path(ckpt_path)
+    try:
+        raw = torch.load(p, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise ValueError(
+            f"failed to safely load checkpoint {p.name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"checkpoint {p.name}: top-level payload must be a dict, "
+            f"got {type(raw).__name__}"
+        )
+    return raw
+
+
 def calibrate_pwin_head(
     *,
     checkpoint: str | Path,
@@ -647,12 +667,15 @@ def calibrate_pwin_head(
             raise AssertionError(f"p_win head shape changed for {name}")
 
     # Save a new checkpoint without overwriting the source.
-    raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    if not isinstance(raw, dict):
-        raise RuntimeError("unexpected checkpoint payload")
+    raw = _safe_load_checkpoint_payload(ckpt_path)
     target_key = "ema_state_dict" if use_ema else "state_dict"
     if target_key not in raw or raw[target_key] is None:
-        raise ValueError(f"checkpoint missing {target_key}")
+        raise ValueError(f"checkpoint {ckpt_path.name} missing {target_key}")
+    if not isinstance(raw[target_key], dict):
+        raise ValueError(
+            f"checkpoint {ckpt_path.name}: {target_key} must be a dict, "
+            f"got {type(raw[target_key]).__name__}"
+        )
     target_sd = dict(raw[target_key])
     for k, v in head.state_dict().items():
         target_sd[f"p_win_calib_head.{k}"] = v.detach().cpu().float().clone()
