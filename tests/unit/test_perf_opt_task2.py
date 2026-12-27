@@ -27,7 +27,7 @@ class TestCardTargetMaxStepsParity(unittest.TestCase):
         return BalatroEntityTokenTransformer(
             d_model=D_MODEL,
             nhead=4,
-            num_layers=1,
+            num_layers=4,
             dim_feedforward=1024,
             policy_head_mode="pointer_v1",
             enable_subset_scorer=True,
