@@ -1346,5 +1346,207 @@ class TestV38SmokeCLI(unittest.TestCase):
         self.assertFalse(cfg_custom.exempt_panic_sell_min_pwin)
 
 
+@unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
+class TestV39aPoolGuardOverridePersistence(unittest.TestCase):
+    def _make_varied_review(self, idx: int) -> InflectionReview:
+        from balatro_fsd.review.postgame_review import CandidateStat
+
+        actions = (3, 4, 5, 10, 12)
+        orig_action = PointerAction(actions[idx % len(actions)], 0, 0, 0)
+        best_action = PointerAction(actions[(idx + 2) % len(actions)], 0, 0, 0)
+        g = np.zeros((211,), dtype=np.float32)
+        g[1] = 1.0
+        g[6] = 0.375
+        g[8] = 1.0
+        g[9] = 3.0 / 25.0
+        g[10] = float((idx % 6) + 1) / 6.0
+        obs = make_public_obs(
+            global_obs=g,
+            group_obs=np.linspace(0.0, 1.0, 825, dtype=np.float32),
+            cat_ids=(np.arange(336, dtype=np.int64) + idx) % 7,
+            pad_mask=np.zeros((49,), dtype=np.uint8),
+            physics_summary=np.linspace(0.0, 0.5, 64, dtype=np.float32),
+            action_type_mask=sum(1 << a for a in actions),
+            entity_mask=np.zeros((17,), dtype=np.uint64),
+            play_masks=np.asarray([3, 5] + [0] * 254, dtype=np.uint16),
+            play_feats=np.zeros((256, 10), dtype=np.float32),
+            play_counts=2,
+            macro_action_mask=np.ones((36,), dtype=np.uint8),
+        )
+        digest = public_obs_digest(obs)
+        cand_orig = CandidateStat(
+            action=orig_action,
+            mean_pwin=0.2,
+            se_pwin=0.05,
+            n_rollouts=4,
+            n_cleared=1,
+            n_lost=3,
+            n_aborted=0,
+            n_invalid=0,
+            rollout_seed_ids=tuple(fresh_rollout_seed_ids(digest, 0, 4)),
+            policy_logp=-0.5,
+            is_original=True,
+            valid=True,
+            scores=(0.2, 0.2, 0.2, 0.2),
+        )
+        cand_best = CandidateStat(
+            action=best_action,
+            mean_pwin=0.7,
+            se_pwin=0.05,
+            n_rollouts=4,
+            n_cleared=3,
+            n_lost=1,
+            n_aborted=0,
+            n_invalid=0,
+            rollout_seed_ids=tuple(fresh_rollout_seed_ids(digest, 1, 4)),
+            policy_logp=-0.8,
+            valid=True,
+            scores=(0.7, 0.7, 0.7, 0.7),
+        )
+        return InflectionReview(
+            seed_id=f"EXIT_TRAIN_{idx}",
+            stake=8,
+            decision_index=idx + 1,
+            phase="selecting_hand",
+            category=("combat_critical" if idx % 2 == 0 else "boss_blunder"),
+            triggers=("combat_sell_joker",),
+            orig_action=orig_action,
+            best_action=best_action,
+            candidates=(cand_orig, cand_best),
+            best_index=1,
+            delta_pwin=0.5,
+            orig_mean_pwin=0.2,
+            orig_se_pwin=0.05,
+            best_mean_pwin=0.7,
+            best_se_pwin=0.05,
+            combined_se=0.07,
+            z_score=4.0,
+            accepted=True,
+            reject_reason="accepted",
+            meta={"phase": "selecting_hand"},
+            public_obs=obs,
+        )
+
+    def test_metrics_out_persists_report_npz_and_audit_passes(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.review import postgame_review as pg
+        from balatro_fsd.review.exit_dataset_audit import audit_exit_dataset
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out_dataset = tmp / "exit.jsonl"
+            out_report = tmp / "report.json"
+            cfg = ReviewConfig(
+                seeds_start=0,
+                num_seeds=10,
+                max_inflections=10,
+                max_inflections_per_seed=4,
+                candidates_m=2,
+                rollouts_k=4,
+                device="cpu",
+                rollout_engine="pool",
+                balanced_extraction=False,
+                save_all_candidates=True,
+                torch_threads=1,
+            )
+            metrics: dict[str, float] = {}
+
+            def fake_outcomes(**_kwargs):
+                return [
+                    {"seed": f"EXIT_TRAIN_{i}", "won": False, "ante": 4}
+                    for i in range(10)
+                ]
+
+            def fake_replay(**kwargs):
+                replay_metrics = kwargs.get("metrics")
+                self.assertIs(replay_metrics, metrics)
+                replay_metrics["pool_total_capacity"] = 64.0
+                return [self._make_varied_review(i) for i in range(10)]
+
+            with (
+                mock.patch.object(pg, "_require_torch_deps", lambda: None),
+                mock.patch.object(
+                    pg,
+                    "load_review_model",
+                    return_value=(object(), {}, "v9_all_deck", False, 0),
+                ),
+                mock.patch.object(pg, "_run_seed_outcomes", side_effect=fake_outcomes),
+                mock.patch.object(
+                    pg, "_replay_lost_seeds_pooled", side_effect=fake_replay
+                ),
+            ):
+                report = pg.run_postgame_review(
+                    config=cfg,
+                    checkpoint="artifacts/dummy.pt",
+                    out_dataset=out_dataset,
+                    out_report=out_report,
+                    metrics_out=metrics,
+                )
+
+            self.assertEqual(metrics["pool_guard_overrides"], 0.0)
+            on_disk = json.loads(out_report.read_text(encoding="utf-8"))
+            self.assertEqual(on_disk["pool_metrics"]["pool_guard_overrides"], 0.0)
+            self.assertEqual(on_disk["pool_metrics"]["pool_total_capacity"], 64.0)
+            self.assertEqual(report["pool_metrics"]["pool_guard_overrides"], 0.0)
+
+            loaded = load_exit_dataset(out_dataset)
+            self.assertIn("pool_guard_overrides", loaded["arrays"])
+            guard_arr = np.asarray(loaded["arrays"]["pool_guard_overrides"])
+            self.assertEqual(guard_arr.size, 1)
+            self.assertEqual(float(guard_arr.reshape(-1)[0]), 0.0)
+
+            audit = audit_exit_dataset(out_dataset)
+            self.assertEqual(audit["status"], "PASS", audit)
+            self.assertEqual(audit["failures"], [])
+            self.assertNotIn(
+                "guard_overrides_unavailable",
+                [w["code"] for w in audit["warnings"]],
+            )
+            self.assertEqual(audit["checks"]["guard_overrides"]["value"], 0)
+            self.assertEqual(
+                audit["checks"]["guard_overrides"]["source"],
+                "npz:pool_guard_overrides",
+            )
+
+            import contextlib
+            import importlib.util
+            import io
+
+            audit_path = REPO / "scripts" / "audit_exit_dataset.py"
+            spec = importlib.util.spec_from_file_location(
+                "_test_v39a_audit_cli", audit_path
+            )
+            assert spec is not None and spec.loader is not None
+            audit_script = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = audit_script
+            spec.loader.exec_module(audit_script)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = audit_script.main(
+                    [
+                        str(out_dataset),
+                        "--review-report",
+                        str(out_report),
+                        "--fail-on-warn",
+                        "--json-only",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cli_payload = json.loads(buf.getvalue())
+            self.assertEqual(cli_payload["status"], "PASS", cli_payload)
+            self.assertNotIn(
+                "guard_overrides_unavailable",
+                [w["code"] for w in cli_payload["warnings"]],
+            )
+
+            # Backward compatibility: without pool_metrics the legacy schema is unchanged.
+            legacy_out = tmp / "legacy.jsonl"
+            old = self._make_varied_review(0)
+            pg.write_exit_dataset([old], legacy_out, save_all_candidates=True)
+            legacy_arrays = load_exit_dataset(legacy_out)["arrays"]
+            self.assertNotIn("pool_guard_overrides", legacy_arrays)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6601,6 +6601,7 @@ def write_exit_dataset(
     exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
     include_progress_metrics: bool = False,
     include_aux_fields: bool = False,
+    pool_metrics: Mapping[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Write verified ExIt dataset JSONL metadata + NPZ public arrays.
 
@@ -6608,6 +6609,11 @@ def write_exit_dataset(
     inflections (accepted and rejected) are saved with the full M-candidate
     action/value/uncertainty/prior arrays. Default False preserves the legacy
     accepted-only hard-CE dataset schema exactly.
+
+    ``pool_metrics`` is an optional pooled-backend metrics mapping; when
+    provided, ``pool_guard_overrides`` is persisted as a scalar NPZ metadata
+    array (including 0.0) so the pre-training audit can verify it from the
+    dataset itself. Default None preserves the legacy NPZ schema exactly.
     """
     if np is None:
         raise RuntimeError("numpy is required to write the ExIt dataset")
@@ -6818,6 +6824,17 @@ def write_exit_dataset(
         "schema": np.asarray(SCHEMA_EXIT_DATASET),
         "n_records": np.asarray(len(records), dtype=np.int64),
     }
+    if pool_metrics is not None:
+        guard_overrides = 0.0
+        if isinstance(pool_metrics, Mapping):
+            raw_guard = pool_metrics.get("pool_guard_overrides", 0.0)
+            if isinstance(raw_guard, (int, float)) and not isinstance(raw_guard, bool):
+                candidate_guard = float(raw_guard)
+                if math.isfinite(candidate_guard) and candidate_guard >= 0.0:
+                    guard_overrides = candidate_guard
+        npz_payload["pool_guard_overrides"] = np.asarray(
+            guard_overrides, dtype=np.float64
+        )
     if save_all_candidates:
         arrays.update(candidate_arrays)
     for key, values in arrays.items():
@@ -7038,6 +7055,7 @@ def run_postgame_review(
             config.pwin_tie_score_ratio or config.cps_single_blind_aux
         ),
         include_aux_fields=bool(config.cps_single_blind_aux),
+        pool_metrics=metrics_out,
     )
     report = build_autopsy_report(
         config=config,
@@ -7051,6 +7069,10 @@ def run_postgame_review(
         "npz": dataset_paths["npz"].name,
         "records": int(len([r for r in dataset_reviews if r.accepted])),
     }
+    if metrics_out is not None:
+        report["pool_metrics"] = _json_safe(
+            {str(key): float(value) for key, value in metrics_out.items()}
+        )
     if bool(config.balanced_extraction):
         balanced_stats = dict(review_stats)
         if not reviews and "lost_seeds_total" not in balanced_stats:

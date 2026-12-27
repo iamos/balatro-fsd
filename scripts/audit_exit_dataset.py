@@ -103,6 +103,33 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-mean-pwin-gain-warn", type=float, default=0.01)
     parser.add_argument("--min-non-top1-override-rate-warn", type=float, default=0.10)
     parser.add_argument("--teacher-gap-tie-pwin-eps", type=float, default=1.0e-4)
+    parser.add_argument(
+        "--min-lost-seed-coverage",
+        type=float,
+        default=0.80,
+        help=(
+            "Large-scale balanced-extraction review minimum lost-seed coverage "
+            "(default 0.80; lower for small smoke/unit flows)."
+        ),
+    )
+    parser.add_argument(
+        "--min-balanced-total-rows",
+        type=int,
+        default=1000,
+        help=(
+            "Large-scale balanced-extraction review minimum total dataset rows "
+            "(default 1000; lower for small smoke/unit flows)."
+        ),
+    )
+    parser.add_argument(
+        "--balanced-scale-min-seeds",
+        type=int,
+        default=500,
+        help=(
+            "Review scale (max of config.num_seeds and lost_seeds_total) at which "
+            "the balanced-extraction truncation gate is enforced (default 500)."
+        ),
+    )
     return parser
 
 
@@ -140,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
         ),
         teacher_gap_tie_pwin_eps=float(args.teacher_gap_tie_pwin_eps),
         max_runtime_s=float(args.max_runtime_s),
+        min_lost_seed_coverage=float(args.min_lost_seed_coverage),
+        min_balanced_total_rows=max(0, int(args.min_balanced_total_rows)),
+        balanced_scale_min_seeds=max(0, int(args.balanced_scale_min_seeds)),
     )
     try:
         payload: dict[str, Any] = audit_exit_datasets(

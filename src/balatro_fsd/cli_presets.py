@@ -78,6 +78,8 @@ STANDARD_DEFAULTS: dict[str, Any] = {
     "ante_stratified_noncombat": True,
     "noncombat_exploration_injection": True,
     "noncombat_candidates_m": 8,
+    # Large balanced-extraction review budget; 32 silently truncated v39a Stage 2.
+    "max_inflections": 12000,
     "pwin_tie_score_ratio": True,
     "pwin_tie_se_mult": 1.0,
     "pwin_tie_metric": "score_ratio",

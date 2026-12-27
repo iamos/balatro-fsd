@@ -42,6 +42,7 @@ PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
 REVIEW_PRESETS: tuple[str, ...] = ("v38c-auto", "v38c-mps", "v38c-cuda", "v38c-cpu")
 DEFAULT_SEEDS_START = int(STANDARD_DEFAULTS["seeds_start"])
 DEFAULT_NUM_SEEDS = int(STANDARD_DEFAULTS["num_seeds"])
+DEFAULT_MAX_INFLECTIONS = int(STANDARD_DEFAULTS["max_inflections"])
 # Mirrors EXIT_TRAIN_MAX_INDEX in balatro_fsd.review.postgame_review.
 DEFAULT_EXIT_SEED_MAX_INDEX = int(STANDARD_DEFAULTS["exit_seed_max_index"])
 DEFAULT_GRVC_VAL_SEEDS = 200
@@ -251,6 +252,7 @@ def build_pipeline_plan(
     ante_stratified_noncombat: bool | None = None,
     noncombat_exploration_injection: bool | None = None,
     noncombat_candidates_m: int | None = None,
+    max_inflections: int | None = None,
     pwin_tie_score_ratio: bool | None = None,
     cps_single_blind_aux: bool | None = None,
     audit_exit_dataset: bool | None = None,
@@ -321,6 +323,11 @@ def build_pipeline_plan(
     )
     if noncombat_m < 2:
         raise ValueError(f"noncombat_candidates_m must be >= 2, got {noncombat_m}")
+    max_infl = int(
+        std["max_inflections"] if max_inflections is None else max_inflections
+    )
+    if max_infl < 1:
+        raise ValueError(f"max_inflections must be >= 1, got {max_infl}")
     pwin_tie = bool(
         std["pwin_tie_score_ratio"]
         if pwin_tie_score_ratio is None
@@ -502,6 +509,8 @@ def build_pipeline_plan(
             *_bool_flag("noncombat-exploration-injection", noncombat_inject),
             "--noncombat-candidates-m",
             str(noncombat_m),
+            "--max-inflections",
+            str(max_infl),
             *_bool_flag("pwin-tie-score-ratio", pwin_tie),
             *_bool_flag("cps-single-blind-aux", cps_aux),
             "--out-dataset",
@@ -537,6 +546,8 @@ def build_pipeline_plan(
             str(exit_npz),
             "--out",
             str(exit_audit_report),
+            "--review-report",
+            str(review_report),
             "--fail-on-warn",
             "--exit-seed-max-index",
             max_index_s,
@@ -677,6 +688,7 @@ def build_pipeline_plan(
         "ante_stratified_noncombat": ante_strat,
         "noncombat_exploration_injection": noncombat_inject,
         "noncombat_candidates_m": noncombat_m,
+        "max_inflections": max_infl,
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
@@ -708,6 +720,7 @@ def build_pipeline_plan(
         "ante_stratified_noncombat": ante_strat,
         "noncombat_exploration_injection": noncombat_inject,
         "noncombat_candidates_m": noncombat_m,
+        "max_inflections": max_infl,
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
@@ -1003,6 +1016,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--max-inflections",
+        type=int,
+        default=DEFAULT_MAX_INFLECTIONS,
+        help=(
+            "Review inflection budget propagated to review_lost_games.py "
+            f"(standard default {DEFAULT_MAX_INFLECTIONS})."
+        ),
+    )
+    parser.add_argument(
         "--pwin-tie-score-ratio",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["pwin_tie_score_ratio"]),
@@ -1085,6 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.noncombat_exploration_injection
             ),
             noncombat_candidates_m=int(args.noncombat_candidates_m),
+            max_inflections=int(args.max_inflections),
             pwin_tie_score_ratio=bool(args.pwin_tie_score_ratio),
             cps_single_blind_aux=bool(args.cps_single_blind_aux),
             audit_exit_dataset=bool(args.audit_exit_dataset),

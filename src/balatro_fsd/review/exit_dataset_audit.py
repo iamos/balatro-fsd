@@ -112,6 +112,12 @@ class ExitDatasetAuditThresholds:
     min_non_top1_override_rate_warn: float = 0.10
     teacher_gap_tie_pwin_eps: float = 1.0e-4
     max_runtime_s: float = 10.0
+    # Large-scale balanced-extraction truncation defense (v39a Stage 2 fix).
+    min_lost_seed_coverage: float = 0.80
+    min_balanced_total_rows: int = 1000
+    # Reviews with at least this many seeds/lost seeds are treated as large-scale;
+    # smaller smoke/unit reviews remain compatible with the production defaults.
+    balanced_scale_min_seeds: int = 500
 
 
 def _action_name(action_type: int) -> str:
@@ -352,6 +358,156 @@ def _extract_npz_guard_overrides(arrays: Mapping[str, Any]) -> dict[str, Any]:
                 value = int(np.nansum(arr).item())
                 return {"available": True, "source": f"npz:{key}", "value": value}
     return {"available": False, "source": None, "value": None}
+
+
+def _load_review_report_json(report_path: Path | None) -> dict[str, Any] | None:
+    if report_path is None or not report_path.exists():
+        return None
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def _balanced_extraction_truncation_check(
+    report_path: Path | None,
+    *,
+    total_rows: int,
+    thresholds: ExitDatasetAuditThresholds,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Fail large-scale balanced-extraction reviews that were silently truncated."""
+    check: dict[str, Any] = {
+        "available": False,
+        "source": _display_path(report_path) if report_path is not None else None,
+        "balanced_extraction": False,
+        "large_scale": False,
+        "enforced": False,
+        "passed": None,
+        "review_seeds": None,
+        "lost_seeds_total": None,
+        "seeds_with_selected": None,
+        "lost_seed_coverage": None,
+        "total_rows": int(total_rows),
+        "thresholds": {
+            "min_lost_seed_coverage": float(thresholds.min_lost_seed_coverage),
+            "min_balanced_total_rows": int(thresholds.min_balanced_total_rows),
+            "balanced_scale_min_seeds": int(thresholds.balanced_scale_min_seeds),
+        },
+    }
+    failures: list[dict[str, Any]] = []
+    report = _load_review_report_json(report_path)
+    if report is None:
+        return check, failures
+
+    def _finite_int(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)) and math.isfinite(float(value)):
+            return int(value)
+        return None
+
+    config = report.get("config")
+    config = config if isinstance(config, Mapping) else {}
+    balanced_raw = report.get("balanced_extraction")
+    balanced_stats = balanced_raw if isinstance(balanced_raw, Mapping) else None
+    balanced_enabled = bool(
+        config.get("balanced_extraction") is True or balanced_stats is not None
+    )
+    check["available"] = True
+    check["balanced_extraction"] = balanced_enabled
+    if not balanced_enabled:
+        check["passed"] = True
+        return check, failures
+
+    review_seeds = _finite_int(config.get("num_seeds"))
+    lost_total = (
+        _finite_int(balanced_stats.get("lost_seeds_total"))
+        if balanced_stats is not None
+        else None
+    )
+    seeds_selected = (
+        _finite_int(balanced_stats.get("seeds_with_selected"))
+        if balanced_stats is not None
+        else None
+    )
+    check["review_seeds"] = review_seeds
+    check["lost_seeds_total"] = lost_total
+    check["seeds_with_selected"] = seeds_selected
+
+    scale_candidates = [
+        value
+        for value in (review_seeds, lost_total)
+        if value is not None and value > 0
+    ]
+    scale_basis = max(scale_candidates) if scale_candidates else 0
+    large_scale = scale_basis >= max(0, int(thresholds.balanced_scale_min_seeds))
+    check["large_scale"] = bool(large_scale)
+    if not large_scale:
+        check["passed"] = True
+        return check, failures
+
+    check["enforced"] = True
+    coverage: float | None = None
+    if lost_total == 0:
+        coverage = 1.0
+    elif lost_total is not None and lost_total > 0 and seeds_selected is not None:
+        coverage = float(seeds_selected) / float(lost_total)
+    elif balanced_stats is not None:
+        pct = balanced_stats.get("covered_seed_pct")
+        if (
+            isinstance(pct, (int, float))
+            and not isinstance(pct, bool)
+            and math.isfinite(float(pct))
+        ):
+            coverage = float(pct) / 100.0
+    check["lost_seed_coverage"] = (
+        round(coverage, 6) if coverage is not None else None
+    )
+
+    passed = True
+    min_coverage = float(thresholds.min_lost_seed_coverage)
+    if coverage is not None and coverage < min_coverage:
+        passed = False
+        failures.append(
+            _issue(
+                "balanced_extraction_truncated_lost_seed_coverage",
+                (
+                    f"balanced review lost_seed_coverage={coverage:.4f} < "
+                    f"{min_coverage:.4f} (seeds_with_selected={seeds_selected}, "
+                    f"lost_seeds_total={lost_total})"
+                ),
+                {
+                    "lost_seed_coverage": round(coverage, 6),
+                    "min_lost_seed_coverage": min_coverage,
+                    "seeds_with_selected": seeds_selected,
+                    "lost_seeds_total": lost_total,
+                    "review_seeds": review_seeds,
+                    "source": check["source"],
+                },
+            )
+        )
+    min_rows = max(0, int(thresholds.min_balanced_total_rows))
+    if int(total_rows) < min_rows:
+        passed = False
+        failures.append(
+            _issue(
+                "balanced_extraction_truncated_total_rows",
+                (
+                    f"balanced review total_rows={int(total_rows)} < "
+                    f"{min_rows} minimum"
+                ),
+                {
+                    "total_rows": int(total_rows),
+                    "min_balanced_total_rows": min_rows,
+                    "review_seeds": review_seeds,
+                    "lost_seeds_total": lost_total,
+                    "source": check["source"],
+                },
+            )
+        )
+    check["passed"] = passed
+    return check, failures
 
 
 def _load_npz_arrays(npz_path: Path) -> dict[str, Any]:
@@ -1752,6 +1908,15 @@ def _audit_rows_npz(
         )
     checks["guard_overrides"] = guard_summary
 
+    # --- Large-scale balanced-extraction truncation defense ---
+    trunc_check, trunc_failures = _balanced_extraction_truncation_check(
+        review_report_path,
+        total_rows=int(n),
+        thresholds=thresholds,
+    )
+    checks["balanced_extraction_truncation"] = trunc_check
+    failures.extend(trunc_failures)
+
     # --- delta_pwin sanity ---
     if "delta_pwin" in arrays:
         dp = np.asarray(arrays["delta_pwin"], dtype=np.float64).reshape(-1)
@@ -1823,6 +1988,7 @@ def _audit_rows_jsonl(
     thresholds: ExitDatasetAuditThresholds,
     *,
     exit_seed_max_index: int | None,
+    review_report_path: Path | None = None,
 ) -> dict[str, Any]:
     warnings: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
@@ -2220,6 +2386,13 @@ def _audit_rows_jsonl(
     gap_summary, gap_warnings = _compute_teacher_student_gap_jsonl(rows, thresholds)
     checks["teacher_student_gap"] = gap_summary
     warnings.extend(gap_warnings)
+    trunc_check, trunc_failures = _balanced_extraction_truncation_check(
+        review_report_path,
+        total_rows=int(n),
+        thresholds=thresholds,
+    )
+    checks["balanced_extraction_truncation"] = trunc_check
+    failures.extend(trunc_failures)
     status = "FAIL" if failures else ("WARN" if warnings else "PASS")
     return {
         "status": status,
@@ -2279,10 +2452,12 @@ def audit_exit_dataset(
         dataset_path = npz_path
     else:
         rows = _load_jsonl_rows(jsonl_path)
+        resolved_report = _resolve_review_report(jsonl_path, review_report)
         result = _audit_rows_jsonl(
             rows,
             thr,
             exit_seed_max_index=exit_seed_max_index,
+            review_report_path=resolved_report,
         )
         dataset_path = jsonl_path
         input_kind = "jsonl"

@@ -738,6 +738,162 @@ class TestExitDatasetAudit(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(HAS_NUMPY, "numpy required")
+class TestV39aBalancedTruncationGate(unittest.TestCase):
+    def _write_report(
+        self,
+        dataset_path: Path,
+        *,
+        num_seeds: int,
+        lost_seeds_total: int,
+        seeds_with_selected: int,
+    ) -> Path:
+        report_path = dataset_path.with_suffix(".review_report.json")
+        covered_pct = (
+            100.0 * float(seeds_with_selected) / float(lost_seeds_total)
+            if lost_seeds_total
+            else 100.0
+        )
+        report_path.write_text(
+            json.dumps(
+                {
+                    "pool_metrics": {"pool_guard_overrides": 0},
+                    "config": {
+                        "balanced_extraction": True,
+                        "num_seeds": int(num_seeds),
+                    },
+                    "balanced_extraction": {
+                        "lost_seeds_total": int(lost_seeds_total),
+                        "seeds_with_selected": int(seeds_with_selected),
+                        "covered_seed_pct": covered_pct,
+                        "selected_rows": int(seeds_with_selected),
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return report_path
+
+    def test_large_balanced_low_coverage_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = _write_dataset(Path(td) / "low_cov.npz", n=1000)
+            self._write_report(
+                path,
+                num_seeds=2000,
+                lost_seeds_total=1200,
+                seeds_with_selected=96,  # 8% coverage
+            )
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "FAIL", report)
+            codes = [f["code"] for f in report["failures"]]
+            self.assertIn(
+                "balanced_extraction_truncated_lost_seed_coverage", codes
+            )
+            self.assertNotIn("balanced_extraction_truncated_total_rows", codes)
+            trunc = report["checks"]["balanced_extraction_truncation"]
+            self.assertTrue(trunc["enforced"])
+            self.assertFalse(trunc["passed"])
+            self.assertAlmostEqual(trunc["lost_seed_coverage"], 0.08, places=6)
+
+    def test_large_balanced_low_total_rows_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = _write_dataset(Path(td) / "low_rows.npz", n=32)
+            self._write_report(
+                path,
+                num_seeds=2000,
+                lost_seeds_total=1200,
+                seeds_with_selected=1000,  # high coverage, but only 32 rows
+            )
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "FAIL", report)
+            codes = [f["code"] for f in report["failures"]]
+            self.assertIn("balanced_extraction_truncated_total_rows", codes)
+            self.assertNotIn(
+                "balanced_extraction_truncated_lost_seed_coverage", codes
+            )
+            trunc = report["checks"]["balanced_extraction_truncation"]
+            self.assertTrue(trunc["enforced"])
+            self.assertEqual(trunc["total_rows"], 32)
+            self.assertGreaterEqual(trunc["lost_seed_coverage"], 0.80)
+
+    def test_small_smoke_review_compatible_and_options_configurable(self) -> None:
+        script = _load_script("audit_exit_dataset")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            path = _write_dataset(tmp / "smoke.npz", n=32)
+            self._write_report(
+                path,
+                num_seeds=100,
+                lost_seeds_total=80,
+                seeds_with_selected=16,  # 20% coverage, but small-scale smoke
+            )
+            # Default production thresholds do not reject 100-seed smoke scale.
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "PASS", report)
+            trunc = report["checks"]["balanced_extraction_truncation"]
+            self.assertFalse(trunc["large_scale"])
+            self.assertFalse(trunc["enforced"])
+
+            # Explicit stricter scale option catches the same truncated review.
+            strict = audit_exit_dataset(
+                path,
+                thresholds=ExitDatasetAuditThresholds(balanced_scale_min_seeds=50),
+            )
+            self.assertEqual(strict["status"], "FAIL", strict)
+            strict_codes = [f["code"] for f in strict["failures"]]
+            self.assertIn(
+                "balanced_extraction_truncated_lost_seed_coverage", strict_codes
+            )
+            self.assertIn(
+                "balanced_extraction_truncated_total_rows", strict_codes
+            )
+
+            # Explicit smaller thresholds remain compatible for small smoke/unit flows.
+            relaxed = audit_exit_dataset(
+                path,
+                thresholds=ExitDatasetAuditThresholds(
+                    balanced_scale_min_seeds=50,
+                    min_lost_seed_coverage=0.20,
+                    min_balanced_total_rows=32,
+                ),
+            )
+            self.assertEqual(relaxed["status"], "PASS", relaxed)
+            self.assertTrue(
+                relaxed["checks"]["balanced_extraction_truncation"]["enforced"]
+            )
+
+            # CLI exposes the same explicit options.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_strict = script.main(
+                    [
+                        str(path),
+                        "--balanced-scale-min-seeds",
+                        "50",
+                        "--json-only",
+                    ]
+                )
+            self.assertEqual(rc_strict, 1)
+            self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc_relaxed = script.main(
+                    [
+                        str(path),
+                        "--balanced-scale-min-seeds",
+                        "50",
+                        "--min-lost-seed-coverage",
+                        "0.20",
+                        "--min-balanced-total-rows",
+                        "32",
+                        "--json-only",
+                    ]
+                )
+            self.assertEqual(rc_relaxed, 0)
+            self.assertEqual(json.loads(buf2.getvalue())["status"], "PASS")
+
+
 class TestPipelineMustPassGate(unittest.TestCase):
     def test_must_pass_gate_requires_pass_report_and_planned_interpreter(self) -> None:
         pipeline = _load_script("run_v38_pipeline")

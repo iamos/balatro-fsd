@@ -1055,5 +1055,84 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             self.assertFalse(ok)
 
 
+class TestV39aMaxInflectionsDefaults(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pipeline = _load_script("run_v38_pipeline")
+        cls.review = _load_script("review_lost_games")
+
+    def test_standard_default_is_12000_and_reaches_review_command(self) -> None:
+        self.assertEqual(cli_presets.STANDARD_DEFAULTS["max_inflections"], 12000)
+        self.assertEqual(self.pipeline.DEFAULT_MAX_INFLECTIONS, 12000)
+        self.assertEqual(
+            self.pipeline.build_parser()
+            .parse_args(["--checkpoint", "artifacts/ckpt.pt"])
+            .max_inflections,
+            12000,
+        )
+        plan = self.pipeline.build_pipeline_plan(
+            parent_ckpt="artifacts/parent.pt",
+            gen_tag="v39a",
+            preset="v38c-cpu",
+        )
+        self.assertEqual(plan["max_inflections"], 12000)
+        self.assertEqual(plan["resolved"]["max_inflections"], 12000)
+        review_cmd = plan["stages"][1]["commands"][0]["command"]
+        self.assertEqual(review_cmd[review_cmd.index("--max-inflections") + 1], "12000")
+
+    def test_override_propagates_via_plan_and_cli_dry_run(self) -> None:
+        plan = self.pipeline.build_pipeline_plan(
+            parent_ckpt="artifacts/parent.pt",
+            gen_tag="v39a",
+            preset="v38c-cpu",
+            max_inflections=4321,
+        )
+        self.assertEqual(plan["max_inflections"], 4321)
+        self.assertEqual(plan["resolved"]["max_inflections"], 4321)
+        review_cmd = plan["stages"][1]["commands"][0]["command"]
+        self.assertEqual(review_cmd[review_cmd.index("--max-inflections") + 1], "4321")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.pipeline.main(
+                [
+                    "--checkpoint",
+                    "artifacts/ckpt.pt",
+                    "--run-name",
+                    "v39a",
+                    "--preset",
+                    "v38c-cpu",
+                    "--max-inflections",
+                    "777",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["max_inflections"], 777)
+        self.assertEqual(payload["resolved"]["max_inflections"], 777)
+        cli_review_cmd = payload["stages"][1]["commands"][0]["command"]
+        self.assertEqual(
+            cli_review_cmd[cli_review_cmd.index("--max-inflections") + 1], "777"
+        )
+        with self.assertRaises(ValueError):
+            self.pipeline.build_pipeline_plan(
+                checkpoint="artifacts/ckpt.pt",
+                run_name="v39a",
+                max_inflections=0,
+            )
+
+    def test_review_cli_default_matches_standard_default(self) -> None:
+        parser = self.review.build_parser()
+        args = parser.parse_args(["--checkpoint", "artifacts/ckpt.pt"])
+        self.assertEqual(args.max_inflections, 12000)
+        cfg = self.review.args_to_config(args)
+        self.assertEqual(cfg.max_inflections, 12000)
+        custom = parser.parse_args(
+            ["--checkpoint", "artifacts/ckpt.pt", "--max-inflections", "999"]
+        )
+        self.assertEqual(self.review.args_to_config(custom).max_inflections, 999)
+
+
 if __name__ == "__main__":
     unittest.main()

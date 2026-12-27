@@ -57,7 +57,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seeds-start", type=int, default=0)
     parser.add_argument("--num-seeds", type=int, default=10)
     parser.add_argument("--stake", type=int, default=8)
-    parser.add_argument("--max-inflections", type=int, default=32)
+    parser.add_argument(
+        "--max-inflections",
+        type=int,
+        default=int(STANDARD_DEFAULTS["max_inflections"]),
+        help=(
+            "Global inflection budget for balanced extraction "
+            f"(standard default {STANDARD_DEFAULTS['max_inflections']})."
+        ),
+    )
     parser.add_argument(
         "--max-inflections-per-seed",
         type=int,
@@ -467,11 +475,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = args_to_config(args)
         config.validate()
+        pool_metrics: dict[str, float] = {}
         report = run_postgame_review(
             config=config,
             checkpoint=args.checkpoint,
             out_dataset=args.out_dataset,
             out_report=args.out_report,
+            metrics_out=pool_metrics,
         )
     except ValueError as exc:
         print(f"[review] rejected: {exc}", file=sys.stderr)
@@ -515,6 +525,7 @@ def main(argv: list[str] | None = None) -> int:
         "seed_namespace": f"EXIT_TRAIN_0..{config.exit_seed_max_index}",
         "max_aborted_frac": config.max_aborted_frac,
         "device": str(config.device).strip().lower(),
+        "pool_metrics": dict(pool_metrics),
     }
     if "adaptive_rollout" in report:
         summary["adaptive_rollout"] = report["adaptive_rollout"]
