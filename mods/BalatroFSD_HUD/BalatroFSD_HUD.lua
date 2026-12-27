@@ -18,6 +18,7 @@ HUD.AUTO_SYNC_SCRIPT_REL = "scripts\\win11\\sync_and_launch_live.ps1"
 HUD.LOCK_FILE = "fsd_agent.lock"
 HUD.VBS_FILE = "launch_agent.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
+HUD.MAX_JSON_BYTES = 131072
 HUD.POLL_INTERVAL_S = 0.20
 HUD.STALE_TIMEOUT_S = 10.0
 HUD.HEARTBEAT_FRESH_S = 16.0
@@ -253,9 +254,97 @@ local function parse_candidates_array(text)
     return out
 end
 
+local function is_complete_json_object(text)
+    if type(text) ~= "string" or #text == 0 then
+        return false
+    end
+    local n = #text
+    local i = 1
+    while i <= n do
+        local ch = text:sub(i, i)
+        if ch ~= " " and ch ~= "\t" and ch ~= "\r" and ch ~= "\n" then
+            break
+        end
+        i = i + 1
+    end
+    if i > n or text:sub(i, i) ~= "{" then
+        return false
+    end
+    local stack = {}
+    local in_str = false
+    local escaped = false
+    local ended = false
+    while i <= n do
+        local ch = text:sub(i, i)
+        if in_str then
+            if escaped then
+                escaped = false
+            elseif ch == "\\" then
+                escaped = true
+            elseif ch == '"' then
+                in_str = false
+            elseif ch == "\n" or ch == "\r" then
+                return false
+            end
+        else
+            if ended then
+                if ch ~= " " and ch ~= "\t" and ch ~= "\r" and ch ~= "\n" then
+                    return false
+                end
+            elseif ch == '"' then
+                in_str = true
+            elseif ch == "," then
+                local j = i + 1
+                while j <= n and text:sub(j, j):match("%s") do
+                    j = j + 1
+                end
+                if j <= n then
+                    local nxt = text:sub(j, j)
+                    if nxt == "}" or nxt == "]" then
+                        return false
+                    end
+                end
+            elseif ch == ":" then
+                local j = i + 1
+                while j <= n and text:sub(j, j):match("%s") do
+                    j = j + 1
+                end
+                if j > n then
+                    return false
+                end
+                local nxt = text:sub(j, j)
+                if nxt == "}" or nxt == "]" or nxt == "," then
+                    return false
+                end
+            elseif ch == "{" then
+                stack[#stack + 1] = "}"
+            elseif ch == "[" then
+                stack[#stack + 1] = "]"
+            elseif ch == "}" or ch == "]" then
+                local want = stack[#stack]
+                if want == nil or want ~= ch then
+                    return false
+                end
+                stack[#stack] = nil
+                if #stack == 0 then
+                    ended = true
+                end
+            end
+        end
+        i = i + 1
+    end
+    if in_str or escaped or not ended or #stack ~= 0 then
+        return false
+    end
+    return text:find(":", 1, true) ~= nil
+end
+
 -- Safe JSON parser supporting flat keys plus rich HUD arrays (no external deps).
 local function parse_json_flat(text)
     if type(text) ~= "string" or #text == 0 then
+        return nil
+    end
+    if not is_complete_json_object(text) then
         return nil
     end
     local ok_mod, mod = pcall(function() return json end)
@@ -299,6 +388,11 @@ local function parse_json_flat(text)
             out[k] = nil
         end
     end
+    if next(out) == nil and not text:find('"target_indices"%s*:%s*%[')
+        and not text:find('"top_candidates"%s*:%s*%[')
+        and not text:find('"recent_actions"%s*:%s*%[') then
+        return nil
+    end
     out.target_indices = parse_int_array(text, "target_indices")
     out.recent_actions = parse_string_array(text, "recent_actions")
     out.top_candidates = parse_candidates_array(text)
@@ -312,14 +406,34 @@ local function read_json_file(name)
         if not fh then
             return
         end
-        local content = fh:read("*a")
+        local content = fh:read(HUD.MAX_JSON_BYTES + 1)
         fh:close()
+        if type(content) ~= "string" or #content == 0 or #content > HUD.MAX_JSON_BYTES then
+            return
+        end
         local parsed = parse_json_flat(content)
         if type(parsed) == "table" then
             result = parsed
         end
     end)
     return result
+end
+
+local function finite_number(value, default, min_v, max_v)
+    local n = tonumber(value)
+    if n == nil then
+        return default
+    end
+    if n ~= n or n == math.huge or n == -math.huge then
+        return default
+    end
+    if min_v ~= nil and n < min_v then
+        n = min_v
+    end
+    if max_v ~= nil and n > max_v then
+        n = max_v
+    end
+    return n
 end
 
 local function load_config()
@@ -345,12 +459,18 @@ local function load_ui_prefs()
             HUD.control.compact = ctrl.compact
         end
         if type(ctrl.hud_x) == "number" then
-            HUD.ui.x = ctrl.hud_x
-            HUD.control.hud_x = ctrl.hud_x
+            local v = finite_number(ctrl.hud_x, nil, -10000, 10000)
+            if v ~= nil then
+                HUD.ui.x = v
+                HUD.control.hud_x = v
+            end
         end
         if type(ctrl.hud_y) == "number" then
-            HUD.ui.y = ctrl.hud_y
-            HUD.control.hud_y = ctrl.hud_y
+            local v = finite_number(ctrl.hud_y, nil, -10000, 10000)
+            if v ~= nil then
+                HUD.ui.y = v
+                HUD.control.hud_y = v
+            end
         end
         if type(ctrl.paused) == "boolean" then
             HUD.control.paused = ctrl.paused
@@ -359,7 +479,10 @@ local function load_ui_prefs()
             HUD.control.auto_restart = ctrl.auto_restart
         end
         if type(ctrl.seq) == "number" then
-            HUD.control.seq = ctrl.seq
+            local v = finite_number(ctrl.seq, nil, 0, 1000000000)
+            if v ~= nil then
+                HUD.control.seq = math.floor(v)
+            end
         end
     end
 end
@@ -370,15 +493,20 @@ local function is_agent_active()
         wall_now = os.time and os.time() or 0
     end)
     if HUD.state and HUD.state.status and HUD.state.status ~= "DISCONNECTED" and HUD.state.status ~= "LAUNCHING..." then
-        local upd = tonumber(HUD.state.updated_at) or 0
+        local upd = finite_number(HUD.state.updated_at, 0, 0, 1000000000000)
         if upd > 0 and wall_now > 0 and (wall_now - upd) < HUD.HEARTBEAT_FRESH_S then
             return true
         end
     end
     local lock = read_json_file(HUD.LOCK_FILE)
     if type(lock) == "table" then
-        local started = tonumber(lock.started_at) or 0
-        local updated = tonumber(lock.updated_at) or tonumber(lock.heartbeat_at) or 0
+        local started = finite_number(lock.started_at, 0, 0, 1000000000000)
+        local updated = finite_number(
+            tonumber(lock.updated_at) or tonumber(lock.heartbeat_at) or 0,
+            0,
+            0,
+            1000000000000
+        )
         local ref = started
         if updated > ref then
             ref = updated
@@ -402,8 +530,16 @@ end
 
 local function win_quote(s)
     local str = tostring(s or "")
-    str = str:gsub('"', "")
+    str = str:gsub('[%c"]', "")
     return '"' .. str .. '"'
+end
+
+local function is_safe_win_arg(value)
+    local s = tostring(value or "")
+    if s:find('[%c"%%&|<>%^!]') then
+        return false
+    end
+    return true
 end
 
 local function normalize_win_dir(p)
@@ -544,6 +680,10 @@ local function maybe_launch_auto_sync()
         end
         local repo_win = normalize_win_dir(repo_root)
         local script_path = repo_win .. "\\" .. HUD.AUTO_SYNC_SCRIPT_REL
+        if not is_safe_win_arg(repo_win) or not is_safe_win_arg(script_path) then
+            append_launch_log("auto_sync skip: unsafe command characters in repo path")
+            return
+        end
         if not file_exists(script_path) then
             append_launch_log(
                 "auto_sync skip: launcher script not found at repo-relative " .. HUD.AUTO_SYNC_SCRIPT_REL
@@ -552,6 +692,10 @@ local function maybe_launch_auto_sync()
         end
         HUD._auto_sync_handled = true
         local mod_win = normalize_win_dir(resolve_mod_dir() or "")
+        if #mod_win > 0 and not is_safe_win_arg(mod_win) then
+            append_launch_log("auto_sync skip: unsafe command characters in HudDir path")
+            return
+        end
         local cmd = string.format(
             'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
             win_quote(script_path),
@@ -598,6 +742,10 @@ local function launch_agent(manual)
 
         local mod_win = normalize_win_dir(resolve_mod_dir() or "")
         local vbs_path = mod_win .. "\\" .. HUD.VBS_FILE
+        if not is_safe_win_arg(mod_win) or not is_safe_win_arg(vbs_path) then
+            append_launch_log("error: unsafe command characters in Mods directory path")
+            return
+        end
         if file_exists(vbs_path) then
             local cmd = "wscript.exe //B //Nologo " .. win_quote(vbs_path)
             append_launch_log(
@@ -634,9 +782,26 @@ local function launch_agent(manual)
         local log_path = mod_win .. "\\fsd_agent.log"
         local url = tostring(cfg.url or "http://127.0.0.1:12346")
         local device = tostring(cfg.device or "auto")
-        local delay_ms = tonumber(cfg.delay_ms) or 400
+        local delay_ms = math.floor(finite_number(cfg.delay_ms, 400, 0, 600000))
         local deck = tostring(cfg.deck or "RED")
         local stake = tostring(cfg.stake or "WHITE")
+        for _, arg_value in ipairs({
+            repo_win,
+            pythonw,
+            ckpt,
+            script_path,
+            lock_path,
+            log_path,
+            url,
+            device,
+            deck,
+            stake,
+        }) do
+            if not is_safe_win_arg(arg_value) then
+                append_launch_log("error: unsafe command characters rejected for launch arguments")
+                return
+            end
+        end
 
         local extra = ""
         if cfg.auto_restart ~= false then
@@ -679,13 +844,17 @@ local function launch_agent(manual)
 end
 
 HUD.launch_agent = launch_agent
+HUD._read_json_file = read_json_file
 
 local function write_control_file()
     local ok = pcall(function()
-        HUD.control.seq = (HUD.control.seq or 0) + 1
-        local ts = os.time and os.time() or 0
-        local x_str = (type(HUD.ui.x) == "number") and tostring(math.floor(HUD.ui.x)) or "null"
-        local y_str = (type(HUD.ui.y) == "number") and tostring(math.floor(HUD.ui.y)) or "null"
+        local next_seq = finite_number((HUD.control.seq or 0) + 1, 1, 0, 1000000000)
+        HUD.control.seq = math.floor(next_seq)
+        local ts = math.floor(finite_number(os.time and os.time() or 0, 0, 0, 1000000000000))
+        local x_val = finite_number(HUD.ui.x, nil, -10000, 10000)
+        local y_val = finite_number(HUD.ui.y, nil, -10000, 10000)
+        local x_str = (x_val ~= nil) and tostring(math.floor(x_val)) or "null"
+        local y_str = (y_val ~= nil) and tostring(math.floor(y_val)) or "null"
         local payload = string.format(
             '{"paused":%s,"auto_restart":%s,"compact":%s,"hud_x":%s,"hud_y":%s,"seq":%d,"updated_at":%d}',
             HUD.control.paused and "true" or "false",
@@ -811,24 +980,23 @@ local function poll_state_file()
         if type(parsed) ~= "table" then
             if now < (HUD._launching_until_t or 0) then
                 HUD.state.status = "LAUNCHING..."
-            else
-                HUD.state.status = "DISCONNECTED"
             end
+            -- Keep last valid HUD state on missing/malformed/corrupt JSON.
             return
         end
         local status = tostring(parsed.status or "DISCONNECTED")
-        local updated_at = tonumber(parsed.updated_at) or 0
+        local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
         local wall_now = os.time and os.time() or 0
-        if updated_at > 0 and wall_now > 0 and (wall_now - updated_at) > HUD.STALE_TIMEOUT_S then
+        if updated_at <= 0 or (wall_now > 0 and (wall_now - updated_at) > HUD.STALE_TIMEOUT_S) then
             status = "DISCONNECTED"
         end
         if status == "DISCONNECTED" and now < (HUD._launching_until_t or 0) then
             status = "LAUNCHING..."
         end
-        local new_step = tonumber(parsed.step) or 0
+        local new_step = math.floor(finite_number(parsed.step, 0, 0, 1000000000))
         HUD.state.status = status
         HUD.state.step = new_step
-        HUD.state.p_win = tonumber(parsed.p_win)
+        HUD.state.p_win = finite_number(parsed.p_win, nil, 0, 1)
         HUD.state.last_action = tostring(parsed.last_action or "-")
         HUD.state.action_kind = tostring(parsed.action_kind or "other")
         HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or "-")
@@ -837,11 +1005,11 @@ local function poll_state_file()
         HUD.state.top_candidates = type(parsed.top_candidates) == "table" and parsed.top_candidates or {}
         HUD.state.recent_actions = type(parsed.recent_actions) == "table" and parsed.recent_actions or {}
         HUD.state.phase = tostring(parsed.phase or "-")
-        HUD.state.ante = tonumber(parsed.ante) or HUD.state.ante
-        HUD.state.round = tonumber(parsed.round) or HUD.state.round
-        HUD.state.wins = tonumber(parsed.wins) or 0
-        HUD.state.losses = tonumber(parsed.losses) or 0
-        HUD.state.inference_ms = tonumber(parsed.inference_ms) or 0
+        HUD.state.ante = finite_number(parsed.ante, HUD.state.ante, 1, 1000)
+        HUD.state.round = finite_number(parsed.round, HUD.state.round, 0, 10000)
+        HUD.state.wins = math.floor(finite_number(parsed.wins, 0, 0, 1000000000))
+        HUD.state.losses = math.floor(finite_number(parsed.losses, 0, 0, 1000000000))
+        HUD.state.inference_ms = finite_number(parsed.inference_ms, 0, 0, 10000000)
         HUD.state.updated_at = updated_at
         if type(parsed.auto_restart) == "boolean" then
             HUD.state.auto_restart = parsed.auto_restart
@@ -865,6 +1033,7 @@ local function poll_state_file()
         HUD.state.status = "DISCONNECTED"
     end
 end
+HUD._poll_state_file = poll_state_file
 
 local function maybe_auto_launch(dt)
     pcall(function()

@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import sys
 import time
@@ -32,6 +33,7 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     BalatroBotRPCError,
     BalatroBotTransportError,
     RPCCommand,
+    StateTranslationError,
     StateTranslator,
     raw_gamestate_state,
     snapshot_has_pack_cards,
@@ -47,6 +49,14 @@ from balatro_fsd.strategy.joker_reorder import (
 
 HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
+MAX_HUD_CONTROL_BYTES = 64 * 1024
+REFUSAL_BACKOFF_BASE_S = 0.02
+REFUSAL_BACKOFF_MAX_S = 0.25
+IDLE_BACKOFF_MIN_S = 0.05
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -368,10 +378,27 @@ def read_hud_control(path: Path | None) -> dict[str, Any] | None:
     try:
         if not path.is_file():
             return None
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            return raw
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        with path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_HUD_CONTROL_BYTES + 1)
+        if len(raw_bytes) > MAX_HUD_CONTROL_BYTES:
+            return None
+        text = raw_bytes.decode("utf-8")
+        if not text.strip():
+            return None
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
+        if isinstance(parsed, dict):
+            return parsed
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        TypeError,
+        RecursionError,
+        MemoryError,
+    ):
+        return None
+    except Exception:
         return None
     return None
 
@@ -1152,30 +1179,37 @@ def run_agent(argv: list[str] | None = None) -> int:
             log_orig_out, log_orig_err, log_handles = _configure_stdio_logging(args.log_file)
         if args.max_steps < 0:
             parser.error("--max-steps must be >= 0")
-        if args.delay_ms < 0:
-            parser.error("--delay-ms must be >= 0")
-        if args.timeout_s <= 0:
-            parser.error("--timeout-s must be > 0")
-        if args.restart_delay_s < 0:
-            parser.error("--restart-delay-s must be >= 0")
-        if args.menu_wait_s < 0:
-            parser.error("--menu-wait-s must be >= 0")
-        if args.menu_poll_s < 0:
-            parser.error("--menu-poll-s must be >= 0")
         if args.menu_stable_polls < 1:
             parser.error("--menu-stable-polls must be >= 1")
-        if args.menu_cooldown_s < 0:
-            parser.error("--menu-cooldown-s must be >= 0")
-        if args.post_start_cooldown_s < 0:
-            parser.error("--post-start-cooldown-s must be >= 0")
-        if args.pack_wait_s < 0:
-            parser.error("--pack-wait-s must be >= 0")
-        if args.pack_poll_s <= 0:
-            parser.error("--pack-poll-s must be > 0")
-        if args.wait_for_server_timeout_s < 0:
-            parser.error("--wait-for-server-timeout-s must be >= 0")
         if args.disconnect_threshold < 1:
             parser.error("--disconnect-threshold must be >= 1")
+
+        def _validate_float_arg(flag: str, value: float, *, positive: bool) -> None:
+            if not math.isfinite(value):
+                parser.error(f"{flag} must be a finite number")
+            if positive:
+                if value <= 0:
+                    parser.error(f"{flag} must be > 0")
+            elif value < 0:
+                parser.error(f"{flag} must be >= 0")
+
+        _validate_float_arg("--delay-ms", args.delay_ms, positive=False)
+        _validate_float_arg("--timeout-s", args.timeout_s, positive=True)
+        _validate_float_arg("--restart-delay-s", args.restart_delay_s, positive=False)
+        _validate_float_arg("--menu-wait-s", args.menu_wait_s, positive=False)
+        _validate_float_arg("--menu-poll-s", args.menu_poll_s, positive=False)
+        _validate_float_arg("--menu-cooldown-s", args.menu_cooldown_s, positive=False)
+        _validate_float_arg(
+            "--post-start-cooldown-s", args.post_start_cooldown_s, positive=False
+        )
+        _validate_float_arg("--pack-wait-s", args.pack_wait_s, positive=False)
+        _validate_float_arg("--pack-poll-s", args.pack_poll_s, positive=True)
+        _validate_float_arg(
+            "--wait-for-server-timeout-s", args.wait_for_server_timeout_s, positive=False
+        )
+        _validate_float_arg(
+            "--wait-for-server-poll-s", args.wait_for_server_poll_s, positive=True
+        )
 
         lock: SingleInstanceLock | None = None
         if args.single_instance_lock:
@@ -1506,6 +1540,33 @@ def _run_agent_locked(
                 continue
             try:
                 snapshot, mask = state_translator.translate(gamestate)
+            except StateTranslationError as exc:
+                print(
+                    f"[balatrobot] unsupported gamestate phase/state (fail-safe wait): "
+                    f"raw_state={raw_state or 'UNKNOWN'}: {exc}",
+                    file=sys.stderr,
+                )
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": {"phase": raw_state.lower() if raw_state else "unknown"},
+                        "action": None,
+                        "wait": "unsupported_gamestate_phase",
+                        "raw_state": raw_state,
+                        "error": f"state_translation: {type(exc).__name__}: {exc}",
+                        "dry_run": bool(args.dry_run),
+                    },
+                )
+                if args.dry_run:
+                    break
+                wait_s = max(
+                    IDLE_BACKOFF_MIN_S,
+                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
+                )
+                time.sleep(min(wait_s, 1.0))
+                continue
             except Exception as exc:
                 print(
                     f"[balatrobot] state translation failed: {type(exc).__name__}: {exc}",
@@ -1720,6 +1781,7 @@ def _run_agent_locked(
                                 "raw_state": raw_state,
                             },
                         )
+                        time.sleep(IDLE_BACKOFF_MIN_S)
                         continue
                     if args.restart_delay_s > 0:
                         time.sleep(args.restart_delay_s)
@@ -2095,8 +2157,15 @@ def _run_agent_locked(
                     },
                 )
                 if refusal_error is not None:
-                    # Non-fatal RPC refusal: remember for this state and try next legal action.
+                    # Non-fatal RPC refusal: remember for this state and try next legal
+                    # action after a short bounded backoff to avoid a hot-loop.
                     rejected_actions.add(_action_key(chosen_action))
+                    backoff_s = min(
+                        REFUSAL_BACKOFF_MAX_S,
+                        REFUSAL_BACKOFF_BASE_S * float(_attempt + 1),
+                    )
+                    if backoff_s > 0:
+                        time.sleep(backoff_s)
                     continue
                 if transport_error is not None:
                     transport_failed = True
@@ -2148,8 +2217,11 @@ def _run_agent_locked(
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
                 rejected_actions.clear()
-                if args.mode == "auto" and args.delay_ms > 0:
-                    time.sleep(args.delay_ms / 1000.0)
+                pacing_s = max(
+                    IDLE_BACKOFF_MIN_S,
+                    (args.delay_ms / 1000.0) if args.mode == "auto" else IDLE_BACKOFF_MIN_S,
+                )
+                time.sleep(min(pacing_s, 1.0))
                 continue
             if args.mode == "auto" and args.delay_ms > 0:
                 time.sleep(args.delay_ms / 1000.0)
