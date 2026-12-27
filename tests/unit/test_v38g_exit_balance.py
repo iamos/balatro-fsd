@@ -146,17 +146,30 @@ class TestV38gConfigAndCli(unittest.TestCase):
         cfg_default = review_lost_games.args_to_config(
             parser.parse_args(["--checkpoint", "artifacts/dummy.pt"])
         )
-        self.assertFalse(cfg_default.balanced_extraction)
-        self.assertFalse(cfg_default.pwin_tie_score_ratio)
-        self.assertFalse(cfg_default.cps_single_blind_aux)
+        self.assertTrue(cfg_default.balanced_extraction)
+        self.assertTrue(cfg_default.pwin_tie_score_ratio)
+        self.assertTrue(cfg_default.cps_single_blind_aux)
+        self.assertEqual(cfg_default.rollout_engine, "pool")
         self.assertEqual(cfg_default.cps_max_per_blind, 2)
+        cfg_optout = review_lost_games.args_to_config(
+            parser.parse_args(
+                [
+                    "--checkpoint",
+                    "artifacts/dummy.pt",
+                    "--no-balanced-extraction",
+                    "--no-pwin-tie-score-ratio",
+                    "--no-cps-single-blind-aux",
+                ]
+            )
+        )
+        self.assertFalse(cfg_optout.balanced_extraction)
+        self.assertFalse(cfg_optout.pwin_tie_score_ratio)
+        self.assertFalse(cfg_optout.cps_single_blind_aux)
         cfg_custom = review_lost_games.args_to_config(
             parser.parse_args(
                 [
                     "--checkpoint",
                     "artifacts/dummy.pt",
-                    "--rollout-engine",
-                    "pool",
                     "--balanced-extraction",
                     "--cps-max-per-blind",
                     "1",
@@ -178,6 +191,7 @@ class TestV38gConfigAndCli(unittest.TestCase):
             )
         )
         self.assertTrue(cfg_custom.balanced_extraction)
+        self.assertEqual(cfg_custom.rollout_engine, "pool")
         self.assertEqual(cfg_custom.cps_max_per_blind, 1)
         self.assertEqual(cfg_custom.cps_reserved_slots, 30)
         self.assertAlmostEqual(cfg_custom.balanced_combat_frac, 0.6)

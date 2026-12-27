@@ -19,6 +19,7 @@ if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
 from balatro_fsd.cli_presets import (  # noqa: E402
+    FIGHTING_SPIRIT_DEFAULTS,
     TRAIN_PRESET_NAMES,
     TRAIN_SCRIPT,
     effective_config_json,
@@ -49,7 +50,7 @@ from balatro_fsd.training.ppo_trainer import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", choices=["dryrun", "critic", "ppo"], required=True)
+    parser.add_argument("--stage", choices=["ppo"], default="ppo")
     parser.add_argument(
         "--obs-version",
         choices=["v7", "v8_physics", "v9_all_deck"],
@@ -110,12 +111,6 @@ def build_parser() -> argparse.ArgumentParser:
             "(default: <out>.steering.jsonl during PPO)."
         ),
     )
-    parser.add_argument("--teacher", type=Path, default=Path("artifacts/mlp_v2_pbt_champion.zip"))
-    parser.add_argument(
-        "--infer-bin",
-        type=Path,
-        default=Path(__file__).resolve().parents[1] / "target" / "release" / "balatro-infer",
-    )
     parser.add_argument("--reward-config", type=Path, default=Path("configs/v15_transformer.json"))
     parser.add_argument(
         "--reward-mode",
@@ -156,7 +151,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--stake", type=int, default=1)
     parser.add_argument(
-        "--stake-mixture",
         "--stake-mix",
         dest="stake_mixture",
         type=str,
@@ -408,12 +402,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pwin-tie-score-ratio",
-        action="store_true",
-        default=False,
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "GISE opt-in P0-2: on combat rows with tied candidate p_win, use "
+            "GISE P0-2: on combat rows with tied candidate p_win, use "
             "candidate_final_score_ratio as the soft-target Q when gain >= "
-            "--score-ratio-min-delta (default OFF)."
+            "--score-ratio-min-delta (validated default ON; opt-out with "
+            "--no-pwin-tie-score-ratio)."
         ),
     )
     parser.add_argument(
@@ -431,16 +426,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--score-ratio-tie-tau",
         type=float,
-        default=None,
+        default=FIGHTING_SPIRIT_DEFAULTS["score_ratio_tie_tau"],
         help=(
             "Optional GISE P0-2 score-ratio tie-break-only softmax temperature "
-            "(default None = reuse --gise-tau, bit-identical legacy behavior)."
+            "(standard default from FIGHTING_SPIRIT_DEFAULTS; None = reuse --gise-tau)."
         ),
     )
     parser.add_argument(
         "--loss-terminal-score-coef",
         type=float,
-        default=0.0,
+        default=FIGHTING_SPIRIT_DEFAULTS["loss_terminal_score_coef"],
         help=(
             "Opt-in negative terminal-loss score penalty coefficient applied on "
             "non-refused terminal losses only: reward += -coef * "
@@ -551,7 +546,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Torch device (legacy default: cpu; overridden by --auto-hw unless set explicitly).",
     )
-    parser.add_argument("--teacher-device", default="cpu")
     parser.add_argument(
         "--torch-threads",
         type=int,
@@ -568,8 +562,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
-    # Dry-run / rollout sizing
-    parser.add_argument("--games", type=int, default=100, help="Games for dryrun stage.")
+    # Rollout sizing
     parser.add_argument("--rollout-steps", type=int, default=16384)
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--eval-batch-size", type=int, default=4096)
@@ -587,13 +580,6 @@ def build_parser() -> argparse.ArgumentParser:
             "Rust env pool worker threads (legacy default 24, 0 = native auto clamp; "
             "--auto-hw proposes a host-sized count unless set explicitly)."
         ),
-    )
-
-    # Critic warm-up
-    parser.add_argument("--critic-lr", type=float, default=3e-4)
-    parser.add_argument("--critic-epochs", type=int, default=4)
-    parser.add_argument(
-        "--critic-action-mode", choices=["sample", "argmax"], default="sample"
     )
 
     # PPO / shared optimization
@@ -619,7 +605,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--amp-bf16",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=None,
         help=(
             "Apply torch.amp.autocast(bfloat16) only to PPO minibatch forward/loss on "
@@ -666,20 +652,6 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable bf16 autocast in the async rollout producer on MPS/CUDA (default True).",
-    )
-    parser.add_argument(
-        "--producer-pingpong",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help=(
-            "Enable double-buffered A/B ping-pong (N/2 + N/2 envs) inside the async "
-            "rollout producer to overlap GPU forward with Rust step (zero Speed Bias)."
-        ),
-    )
-    parser.add_argument(
-        "--producer-compile",
-        action="store_true",
-        help="Wrap async producer inference forward with torch.compile (experimental, default off).",
     )
     parser.add_argument(
         "--fdr-mix-ratio",
@@ -731,14 +703,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--detach-value-trunk",
         action="store_true",
         help="Stop value-loss gradients at the shared Transformer trunk (critic head only).",
-    )
-    parser.add_argument(
-        "--use-privileged-critic",
-        action="store_true",
-        help=(
-            "Enable the training-only asymmetric critic reading [cls_out.detach(), "
-            "privileged_vec] from the Rust native env. Actor logits remain public-token only."
-        ),
     )
     parser.add_argument("--ent-coef", type=float, default=0.012)
     parser.add_argument(
@@ -813,27 +777,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--critic-burnin-cycles",
-        type=int,
-        default=0,
-        help=(
-            "For the first N PPO cycles, freeze encoder/actor/subset scorers and train "
-            "only the critic head on PureWin returns; cycle N+1 onward unfreezes the "
-            "whole model for end-to-end PPO."
-        ),
-    )
-    parser.add_argument(
-        "--freeze-macro-trunk",
-        action="store_true",
-        help=(
-            "Keep encoder + 36-macro trunk (and aux heads) frozen for the whole PPO run: "
-            "only value_head/critic_mlp train during critic burn-in, then play_scorer/"
-            "disc_scorer are also unfrozen. Macro entropy/KL terms are excluded from the "
-            "loss so only subset policy/entropy + critic value loss update. Requires "
-            "--enable-subset-scorer. Records macro_trunk_hash_changed in the summary."
-        ),
-    )
-    parser.add_argument(
         "--value-mean-override",
         type=float,
         default=None,
@@ -863,7 +806,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--value-v-min",
         type=float,
-        default=None,
+        default=FIGHTING_SPIRIT_DEFAULTS["value_v_min"],
         help=(
             "Opt-in HL-Gauss value support lower bound (default None preserves the "
             "checkpoint's support, or 0.0 for fresh init). When changing an existing "
@@ -874,7 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--critic-warmup-updates",
         type=int,
-        default=0,
+        default=FIGHTING_SPIRIT_DEFAULTS["critic_warmup_updates"],
         help=(
             "If > 0, freeze actor/encoder/subset parameters for the first N PPO "
             "optimizer updates while only the critic head trains (default 0 = OFF)."
@@ -1018,12 +961,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Teacher KL schedule
     parser.add_argument("--kl-beta0", type=float, default=0.05)
-    parser.add_argument(
-        "--phase-kl-mode",
-        choices=["sample", "macro"],
-        default="sample",
-        help="Teacher-KL reduction: sample-weighted (legacy) or equal budget per active phase.",
-    )
     parser.add_argument("--kl-temp", type=float, default=1.5)
     parser.add_argument("--kl-decay-fraction", type=float, default=0.25)
     parser.add_argument(
@@ -1044,101 +981,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--kl-stable-approx-kl", type=float, default=0.02)
     parser.add_argument("--kl-stable-ev", type=float, default=0.60)
-    parser.add_argument(
-        "--enable-plr",
-        action="store_true",
-        help=(
-            "Enable Prioritized Level Replay: schedule explicit (seed, stake) "
-            "resets from a priority buffer keyed by completed-episode mean |GAE|."
-        ),
-    )
-    parser.add_argument(
-        "--plr-replay-prob",
-        type=float,
-        default=0.30,
-        help="Probability of replaying a buffered (seed, stake) once buffer >= ready size.",
-    )
-    parser.add_argument(
-        "--plr-buffer-size",
-        type=int,
-        default=4096,
-        help="Max buffered (seed, stake) episodes for PLR (legacy alias for --plr-capacity).",
-    )
-    parser.add_argument(
-        "--plr-capacity",
-        type=int,
-        default=None,
-        help=(
-            "Total PLR buffer capacity (evenly split across stakes when "
-            "--plr-stratified; overrides --plr-buffer-size when set)."
-        ),
-    )
-    parser.add_argument(
-        "--plr-staleness-coef",
-        type=float,
-        default=0.30,
-        help="Mix weight rho for staleness distribution in PLR replay sampling.",
-    )
-    parser.add_argument(
-        "--plr-temperature",
-        type=float,
-        default=1.0,
-        help=(
-            "Rank-prioritized PLR temperature T (paper default 1.0 -> rank^-1); "
-            "used unless the legacy --plr-temp flag is explicitly supplied."
-        ),
-    )
-    parser.add_argument(
-        "--plr-temp",
-        type=float,
-        default=None,
-        help="Legacy alias for --plr-temperature; overrides it when explicitly set.",
-    )
-    parser.add_argument(
-        "--plr-ready-size",
-        type=int,
-        default=512,
-        help=(
-            "Total warmup episode count before PLR replay sampling activates "
-            "(split evenly per stake when stratified; legacy alias for --plr-warmup-seeds)."
-        ),
-    )
-    parser.add_argument(
-        "--plr-warmup-seeds",
-        type=int,
-        default=None,
-        help=(
-            "Total warmup episode count before PLR replay sampling activates "
-            "(overrides --plr-ready-size when set; split evenly per stake when "
-            "--plr-stratified, e.g. 512 / 4 stakes = 128 per stake)."
-        ),
-    )
-    parser.add_argument(
-        "--plr-stratified",
-        action="store_true",
-        help=(
-            "Use independent per-stake PLR buffers: replay picks a stake from "
-            "--stake-mix then samples only within that stake's buffer."
-        ),
-    )
-    parser.add_argument(
-        "--plr-max-replays",
-        type=int,
-        default=8,
-        help=(
-            "Evict and block re-entry for a (seed, stake) PLR entry after this many "
-            "replays (<= 0 disables the limit)."
-        ),
-    )
-    parser.add_argument(
-        "--plr-score-mode",
-        choices=["abs_gae", "pvl"],
-        default="abs_gae",
-        help=(
-            "PLR episode priority score: abs_gae = mean(|GAE|) (legacy), "
-            "pvl = mean(max(GAE, 0)) (Positive Value Loss)."
-        ),
-    )
     parser.add_argument("--ppo-total-cycles", type=int, default=6)
     parser.add_argument(
         "--preset",
@@ -1243,12 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
         reward_cfg = dict(reward_cfg)
         reward_cfg["loss_terminal_score_coef"] = loss_terminal_score_coef
 
-    if args.stage == "dryrun":
-        run_dryrun(args, device=device, reward_cfg=reward_cfg)
-    elif args.stage == "critic":
-        run_critic(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
-    else:
-        run_ppo(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
+    run_ppo(args, device=device, reward_cfg=reward_cfg, ppo_cfg=ppo_cfg)
     return 0
 
 

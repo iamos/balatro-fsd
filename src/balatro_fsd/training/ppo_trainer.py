@@ -2231,8 +2231,8 @@ def run_dryrun(
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
-    teacher_policy = make_teacher(args, torch.device(args.teacher_device))
-    teacher_device = torch.device(args.teacher_device)
+    teacher_policy = make_teacher(args, torch.device(getattr(args, "teacher_device", "cpu")))
+    teacher_device = torch.device(getattr(args, "teacher_device", "cpu"))
 
     before_hash = weights_hash(model)
     reset_truncation_counters()
@@ -2340,11 +2340,11 @@ def run_dryrun(
     summary = {
         "stage": "dryrun",
         "checkpoint": str(args.checkpoint),
-        "teacher": str(args.teacher),
-        "infer_bin": str(args.infer_bin),
+        "teacher": str(getattr(args, "teacher", "artifacts/mlp_v2_pbt_champion.zip")),
+        "infer_bin": str(getattr(args, "infer_bin", "")),
         "seed_prefix": args.seed_prefix,
         "seed_start": args.seed_start,
-        "games": args.games,
+        "games": int(getattr(args, "games", 100)),
         "stake": args.stake,
         "max_steps": args.max_steps,
         "value_mean": value_mean,
@@ -2582,7 +2582,7 @@ def run_critic(
         cfg["critic_hidden_dim"] = int(model.critic_hidden_dim)
     stats_snapshot = json.dumps(stats, sort_keys=True)
     scale_before = _checkpoint_stats_scale_bits(stats)
-    teacher_device = torch.device(args.teacher_device)
+    teacher_device = torch.device(getattr(args, "teacher_device", "cpu"))
     kl_anchor_checkpoint = getattr(args, "kl_anchor_checkpoint", None)
     if kl_anchor_checkpoint is not None:
         anchor_model, _a_cfg, _a_stats, _am, _av, _ast = load_token_checkpoint(
@@ -2614,7 +2614,7 @@ def run_critic(
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable,
-        lr=float(args.critic_lr),
+        lr=float(getattr(args, "critic_lr", 3e-4)),
         weight_decay=0.0,
         fused=(device.type in ("mps", "cuda")),
     )
@@ -2710,7 +2710,7 @@ def run_critic(
             max_steps=int(args.max_steps),
             reward_mode=str(args.reward_mode),
             reward_cfg=reward_cfg,
-            action_mode=args.critic_action_mode,
+            action_mode=getattr(args, "critic_action_mode", "sample"),
             generator=generator,
             value_std=value_std,
             obs_version=requested_version,
@@ -2786,7 +2786,7 @@ def run_critic(
         model.eval()
         losses: list[float] = []
         n = buffer.size
-        for _epoch in range(args.critic_epochs):
+        for _epoch in range(int(getattr(args, "critic_epochs", 4))):
             perm = torch.randperm(n, device=device)
             for start in range(0, n, args.minibatch_size):
                 mb_idx = perm[start : start + args.minibatch_size]
@@ -3633,7 +3633,7 @@ def run_ppo(
     )
     if runtime_cfg["probe"]:
         print(f"[runtime] microbatch_probe={runtime_cfg['probe']}", flush=True)
-    teacher_device = torch.device(args.teacher_device)
+    teacher_device = torch.device(getattr(args, "teacher_device", "cpu"))
     kl_anchor_checkpoint = getattr(args, "kl_anchor_checkpoint", None)
     anchor_model = None
     if kl_anchor_checkpoint is not None:

@@ -661,8 +661,6 @@ class TestClosedLoopPoolConfig(unittest.TestCase):
                 [
                     "--checkpoint",
                     "artifacts/dummy.pt",
-                    "--rollout-engine",
-                    "pool",
                     "--replay-slots",
                     "64",
                     "--pool-slots",

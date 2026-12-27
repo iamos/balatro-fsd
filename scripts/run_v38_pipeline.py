@@ -5,11 +5,13 @@ Safety:
 - Pure Python orchestration only.
 - GRVC gate must pass before Pool Reanalyze / training proceeds:
     val_ece < 0.08, |train_ece - val_ece| <= 0.025, policy_logits_max_abs_diff == 0.0
+- STANDARD_DEFAULTS is the single source of truth; CLI flags override only supplied keys.
 - Seed windows are parameterized by --seeds-start / --num-seeds / --exit-seed-max-index;
   defaults reproduce the historical 0..1999 v38c plan and artifact names.
 - Interpreter resolves from TORCH_PY else sys.executable; --preset propagates to all stages.
-- Opt-in --audit-exit-dataset runs with --fail-on-warn and enforces report status PASS.
-- Use --dry-run to print all resolved stage commands and expected outputs without
+- --audit-exit-dataset is ON by default (--no-audit-exit-dataset opt-out) and enforces
+  report status PASS with --fail-on-warn.
+- Use --dry-run to print all resolved stage commands and resolved config without
   creating files or launching any training process.
 """
 
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -30,17 +33,25 @@ if str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from balatro_fsd import cli_presets  # noqa: E402
+from balatro_fsd.cli_presets import (  # noqa: E402,F401
+    FIGHTING_SPIRIT_DEFAULTS,
+    STANDARD_DEFAULTS,
+)
 
 PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
 REVIEW_PRESETS: tuple[str, ...] = ("v38c-auto", "v38c-mps", "v38c-cuda", "v38c-cpu")
-DEFAULT_SEEDS_START = 0
-DEFAULT_NUM_SEEDS = 2000
+DEFAULT_SEEDS_START = int(STANDARD_DEFAULTS["seeds_start"])
+DEFAULT_NUM_SEEDS = int(STANDARD_DEFAULTS["num_seeds"])
 # Mirrors EXIT_TRAIN_MAX_INDEX in balatro_fsd.review.postgame_review.
-DEFAULT_EXIT_SEED_MAX_INDEX = 1999
+DEFAULT_EXIT_SEED_MAX_INDEX = int(STANDARD_DEFAULTS["exit_seed_max_index"])
 DEFAULT_GRVC_VAL_SEEDS = 200
 GRVC_GATE_VAL_ECE_MAX = cli_presets.GRVC_GATE_VAL_ECE_MAX
 GRVC_GATE_TRAIN_VAL_GAP_MAX = cli_presets.GRVC_GATE_ABS_TRAIN_VAL_ECE_GAP_MAX
 GRVC_GATE_POLICY_LOGIT_DIFF = cli_presets.GRVC_GATE_POLICY_LOGITS_MAX_ABS_DIFF
+
+
+def _bool_flag(name: str, enabled: bool) -> list[str]:
+    return [f"--{name}" if enabled else f"--no-{name}"]
 
 
 def _device_for_preset(preset: str, torch_module: Any | None = None) -> str:
@@ -117,6 +128,99 @@ def _resolve_seed_window(
     }
 
 
+def _validate_fighting_spirit_overrides(
+    *,
+    loss_terminal_score_coef: float | None,
+    value_v_min: float | None,
+    critic_warmup_updates: int | None,
+    score_ratio_tie_tau: float | None,
+) -> dict[str, Any]:
+    coef = float(
+        STANDARD_DEFAULTS["loss_terminal_score_coef"]
+        if loss_terminal_score_coef is None
+        else loss_terminal_score_coef
+    )
+    if not math.isfinite(coef) or coef < 0.0 or coef >= 1.0:
+        raise ValueError(
+            "loss_terminal_score_coef must be finite with 0 <= coef < 1.0, "
+            f"got {coef}"
+        )
+    vmin = (
+        STANDARD_DEFAULTS["value_v_min"]
+        if value_v_min is None
+        else float(value_v_min)
+    )
+    if vmin is not None and (not math.isfinite(float(vmin)) or float(vmin) >= 1.0):
+        raise ValueError(f"value_v_min must be finite and < 1.0, got {vmin}")
+    warmup = int(
+        STANDARD_DEFAULTS["critic_warmup_updates"]
+        if critic_warmup_updates is None
+        else critic_warmup_updates
+    )
+    if warmup < 0:
+        raise ValueError(f"critic_warmup_updates must be >= 0, got {warmup}")
+    tau = (
+        STANDARD_DEFAULTS["score_ratio_tie_tau"]
+        if score_ratio_tie_tau is None
+        else float(score_ratio_tie_tau)
+    )
+    if tau is not None and (not math.isfinite(float(tau)) or float(tau) <= 0.0):
+        raise ValueError(f"score_ratio_tie_tau must be finite and > 0, got {tau}")
+    return {
+        "loss_terminal_score_coef": coef,
+        "value_v_min": None if vmin is None else float(vmin),
+        "critic_warmup_updates": warmup,
+        "score_ratio_tie_tau": None if tau is None else float(tau),
+    }
+
+
+def _train_override_flags(
+    *,
+    standard: dict[str, Any],
+    fighting: dict[str, Any],
+    pwin_tie_score_ratio: bool,
+    amp_bf16: bool,
+    max_index_s: str,
+    exit_dataset_arg: str,
+) -> list[str]:
+    flags: list[str] = [
+        "--policy-head-mode",
+        str(standard["policy_head_mode"]),
+        "--enable-subset-scorer",
+        *_bool_flag("amp-bf16", bool(amp_bf16)),
+        "--gae-lambda-combat",
+        repr(float(standard["gae_lambda_combat"])),
+        "--gae-lambda-macro",
+        repr(float(standard["gae_lambda_macro"])),
+        "--fdr-mix-ratio",
+        repr(float(standard["fdr_mix_ratio"])),
+        "--fdr-min-ante",
+        str(int(standard["fdr_min_ante"])),
+        "--fdr-max-ante",
+        str(int(standard["fdr_max_ante"])),
+        "--fdr-ring-cap",
+        str(int(standard["fdr_ring_cap"])),
+        "--fdr-max-replays",
+        str(int(standard["fdr_max_replays"])),
+        "--exit-dataset",
+        exit_dataset_arg,
+        "--exit-seed-max-index",
+        max_index_s,
+        "--loss-terminal-score-coef",
+        repr(float(fighting["loss_terminal_score_coef"])),
+        "--critic-warmup-updates",
+        str(int(fighting["critic_warmup_updates"])),
+        *_bool_flag("pwin-tie-score-ratio", bool(pwin_tie_score_ratio)),
+    ]
+    if fighting["value_v_min"] is not None:
+        flags.extend(["--value-v-min", repr(float(fighting["value_v_min"]))])
+    if fighting["score_ratio_tie_tau"] is not None:
+        flags.extend(
+            ["--score-ratio-tie-tau", repr(float(fighting["score_ratio_tie_tau"]))]
+        )
+    return flags
+
+
 def _cmd_entry(cmd: list[str], *, label: str, expected_outputs: list[str]) -> dict[str, Any]:
     return {
         "label": label,
@@ -128,17 +232,34 @@ def _cmd_entry(cmd: list[str], *, label: str, expected_outputs: list[str]) -> di
 
 def build_pipeline_plan(
     *,
-    checkpoint: str | Path,
-    run_name: str,
+    checkpoint: str | Path | None = None,
+    run_name: str = "v38c",
     preset: str = "v38c-auto",
     from_step: str = "grvc",
-    seeds_start: int = DEFAULT_SEEDS_START,
-    num_seeds: int = DEFAULT_NUM_SEEDS,
-    exit_seed_max_index: int = DEFAULT_EXIT_SEED_MAX_INDEX,
+    gen_tag: str | None = None,
+    parent_ckpt: str | Path | None = None,
+    seeds_start: int | None = None,
+    num_seeds: int | None = None,
+    exit_seed_max_index: int | None = None,
+    prev_exit_dataset: str | Path | None = None,
+    end_segment: int | None = None,
+    loss_terminal_score_coef: float | None = None,
+    value_v_min: float | None = None,
+    critic_warmup_updates: int | None = None,
+    score_ratio_tie_tau: float | None = None,
+    balanced_extraction: bool | None = None,
+    pwin_tie_score_ratio: bool | None = None,
+    cps_single_blind_aux: bool | None = None,
+    audit_exit_dataset: bool | None = None,
+    amp_bf16: bool | None = None,
     torch_module: Any | None = None,
-    audit_exit_dataset: bool = False,
 ) -> dict[str, Any]:
-    """Build the deterministic 3-stage execution plan without touching disk."""
+    """Build the deterministic pipeline plan without touching disk.
+
+    STANDARD_DEFAULTS is the single source of truth; each CLI/build argument is an
+    optional override applied only when explicitly supplied (non-None / bool).
+    """
+    std = dict(STANDARD_DEFAULTS)
     preset_name = str(preset).strip().lower()
     if preset_name not in REVIEW_PRESETS:
         raise ValueError(
@@ -149,7 +270,8 @@ def build_pipeline_plan(
         raise ValueError(
             f"unsupported from_step {from_step!r}; expected one of {list(PIPELINE_STEPS)}"
         )
-    rn = str(run_name).strip()
+    tag_source = gen_tag if gen_tag is not None else run_name
+    rn = str(tag_source).strip()
     if (
         not rn
         or Path(rn).name != rn
@@ -157,21 +279,59 @@ def build_pipeline_plan(
         or "/" in rn
         or "\\" in rn
     ):
-        raise ValueError(f"run_name must be a simple file-safe name, got {run_name!r}")
-    checkpoint_s = str(checkpoint)
-    if not checkpoint_s.strip():
-        raise ValueError("checkpoint must be non-empty")
+        raise ValueError(f"gen_tag/run_name must be a simple file-safe name, got {tag_source!r}")
+    ckpt_source = parent_ckpt if parent_ckpt is not None else checkpoint
+    if ckpt_source is None or not str(ckpt_source).strip():
+        raise ValueError("parent_ckpt/checkpoint must be non-empty")
+    checkpoint_s = str(ckpt_source)
     device = _device_for_preset(preset_name, torch_module)
     if device not in ("mps", "cuda", "cpu"):
         raise ValueError(f"resolved unsupported device: {device!r}")
 
     window = _resolve_seed_window(
-        seeds_start=seeds_start,
-        num_seeds=num_seeds,
-        exit_seed_max_index=exit_seed_max_index,
+        seeds_start=int(std["seeds_start"] if seeds_start is None else seeds_start),
+        num_seeds=int(std["num_seeds"] if num_seeds is None else num_seeds),
+        exit_seed_max_index=int(
+            std["exit_seed_max_index"]
+            if exit_seed_max_index is None
+            else exit_seed_max_index
+        ),
     )
     max_index_s = str(window["exit_seed_max_index"])
+    balanced = bool(
+        std["balanced_extraction"] if balanced_extraction is None else balanced_extraction
+    )
+    pwin_tie = bool(
+        std["pwin_tie_score_ratio"]
+        if pwin_tie_score_ratio is None
+        else pwin_tie_score_ratio
+    )
+    cps_aux = bool(
+        std["cps_single_blind_aux"]
+        if cps_single_blind_aux is None
+        else cps_single_blind_aux
+    )
+    audit_enabled = bool(
+        std["audit_exit_dataset"] if audit_exit_dataset is None else audit_exit_dataset
+    )
+    amp = bool(std["amp_bf16"] if amp_bf16 is None else amp_bf16)
+    end_seg = None if end_segment is None else int(end_segment)
+    if end_seg is not None and end_seg < 1:
+        raise ValueError(f"end_segment must be >= 1, got {end_seg}")
+    fighting = _validate_fighting_spirit_overrides(
+        loss_terminal_score_coef=loss_terminal_score_coef,
+        value_v_min=value_v_min,
+        critic_warmup_updates=critic_warmup_updates,
+        score_ratio_tie_tau=score_ratio_tie_tau,
+    )
+    prev_s = (
+        str(prev_exit_dataset).strip()
+        if prev_exit_dataset is not None and str(prev_exit_dataset).strip()
+        else None
+    )
+
     run_dir = Path("artifacts") / rn
+    artifact_prefix = f"entity_token_{rn}"
     grvc_train_npz = run_dir / (
         f"grvc_train_{window['grvc_train_start']}_{window['grvc_train_end']}.npz"
     )
@@ -184,9 +344,28 @@ def build_pipeline_plan(
     exit_npz = run_dir / f"{rn}_exit_all_candidates.npz"
     review_report = run_dir / f"{rn}_review_report.json"
     exit_audit_report = run_dir / f"{rn}_exit_audit.json"
-    final_ckpt = run_dir / f"entity_token_{rn}_final.pt"
-    final_summary = run_dir / f"entity_token_{rn}_final.summary.json"
-    final_steering = run_dir / f"entity_token_{rn}_final.steering.jsonl"
+    exit_dataset_arg = f"{prev_s},{exit_jsonl}" if prev_s else str(exit_jsonl)
+    if end_seg is None:
+        final_ckpt = run_dir / f"{artifact_prefix}_final.pt"
+        final_summary = run_dir / f"{artifact_prefix}_final.summary.json"
+        final_steering = run_dir / f"{artifact_prefix}_final.steering.jsonl"
+        converge_progress = None
+        converge_report = None
+    else:
+        final_ckpt = run_dir / f"{artifact_prefix}_seg{end_seg}.pt"
+        final_summary = run_dir / f"{artifact_prefix}_seg{end_seg}.summary.json"
+        final_steering = run_dir / f"{artifact_prefix}_seg{end_seg}.steering.jsonl"
+        converge_progress = run_dir / f"{rn}_converge_progress.json"
+        converge_report = run_dir / f"{rn}_steering_report.txt"
+
+    train_flags = _train_override_flags(
+        standard=std,
+        fighting=fighting,
+        pwin_tie_score_ratio=pwin_tie,
+        amp_bf16=amp,
+        max_index_s=max_index_s,
+        exit_dataset_arg=exit_dataset_arg,
+    )
 
     start_index = PIPELINE_STEPS.index(step)
     stages: list[dict[str, Any]] = []
@@ -298,6 +477,9 @@ def build_pipeline_plan(
             str(window["num_seeds"]),
             "--exit-seed-max-index",
             max_index_s,
+            *_bool_flag("balanced-extraction", balanced),
+            *_bool_flag("pwin-tie-score-ratio", pwin_tie),
+            *_bool_flag("cps-single-blind-aux", cps_aux),
             "--out-dataset",
             str(exit_jsonl),
             "--out-report",
@@ -325,7 +507,7 @@ def build_pipeline_plan(
             }
         )
 
-    if audit_exit_dataset:
+    if audit_enabled:
         audit_cmd = _stage_cmd(
             "scripts/audit_exit_dataset.py",
             str(exit_npz),
@@ -348,52 +530,84 @@ def build_pipeline_plan(
                 "expected_outputs": [str(exit_audit_report)],
                 "gate": {
                     "report": str(exit_audit_report),
-                    "must_pass": True,
+                    "must_pass": bool(std["audit_exit_dataset_must_pass"]),
                 },
             }
         )
 
     if start_index <= 2:
-        train_cmd = _stage_cmd(
-            "scripts/train_token_ppo.py",
-            "--stage",
-            "ppo",
-            "--preset",
-            preset_name,
-            "--device",
-            device,
-            "--checkpoint",
-            active_checkpoint,
-            "--exit-dataset",
-            str(exit_jsonl),
-            "--exit-seed-max-index",
-            max_index_s,
-            "--out",
-            str(final_ckpt),
-            "--summary-out",
-            str(final_summary),
-            "--steering-log",
-            str(final_steering),
-        )
+        if end_seg is None:
+            train_cmd = _stage_cmd(
+                "scripts/train_token_ppo.py",
+                "--stage",
+                "ppo",
+                "--preset",
+                preset_name,
+                "--device",
+                device,
+                "--checkpoint",
+                active_checkpoint,
+                "--out",
+                str(final_ckpt),
+                "--summary-out",
+                str(final_summary),
+                "--steering-log",
+                str(final_steering),
+                *train_flags,
+            )
+            train_expected = [
+                str(final_ckpt),
+                str(final_summary),
+                str(final_steering),
+            ]
+            train_label = "gise_train"
+        else:
+            extra = [f"--extra-train-flag={tok}" for tok in train_flags]
+            train_cmd = _stage_cmd(
+                "scripts/run_v32a_converge.py",
+                "--start-segment",
+                "1",
+                "--end-segment",
+                str(end_seg),
+                "--start-checkpoint",
+                active_checkpoint,
+                "--artifact-prefix",
+                artifact_prefix,
+                "--segments-dir",
+                str(run_dir),
+                "--progress-out",
+                str(converge_progress),
+                "--steering-report-out",
+                str(converge_report),
+                "--obs-version",
+                "v9_all_deck",
+                "--deck",
+                "b_red",
+                "--seed-prefix",
+                f"TOKEN_TRAIN_{rn.upper().replace('-', '_')}_",
+                "--device",
+                device,
+                *extra,
+            )
+            train_expected = [
+                str(final_ckpt),
+                str(final_summary),
+                str(final_steering),
+                str(converge_progress),
+                str(converge_report),
+            ]
+            train_label = "v32a_segment_train"
         stages.append(
             {
                 "name": "train",
                 "commands": [
                     _cmd_entry(
                         train_cmd,
-                        label="gise_train",
-                        expected_outputs=[
-                            str(final_ckpt),
-                            str(final_summary),
-                            str(final_steering),
-                        ],
+                        label=train_label,
+                        expected_outputs=train_expected,
                     )
                 ],
-                "expected_outputs": [
-                    str(final_ckpt),
-                    str(final_summary),
-                    str(final_steering),
-                ],
+                "expected_outputs": train_expected,
             }
         )
 
@@ -410,11 +624,46 @@ def build_pipeline_plan(
         "final_summary": str(final_summary),
         "final_steering_log": str(final_steering),
     }
-    if audit_exit_dataset:
+    if prev_s:
+        paths["prev_exit_dataset"] = prev_s
+    if audit_enabled:
         paths["exit_audit_report"] = str(exit_audit_report)
+    if converge_progress is not None:
+        paths["converge_progress"] = str(converge_progress)
+        paths["converge_steering_report"] = str(converge_report)
+
+    resolved = {
+        **std,
+        "architecture": {
+            "num_layers": int(std["num_layers"]),
+            "d_model": int(std["d_model"]),
+            "nhead": int(std["nhead"]),
+        },
+        "gen_tag": rn,
+        "parent_ckpt": checkpoint_s,
+        "preset": preset_name,
+        "resolved_device": device,
+        "from_step": step,
+        "seeds_start": window["seeds_start"],
+        "num_seeds": window["num_seeds"],
+        "exit_seed_max_index": window["exit_seed_max_index"],
+        "prev_exit_dataset": prev_s,
+        "end_segment": end_seg,
+        "balanced_extraction": balanced,
+        "pwin_tie_score_ratio": pwin_tie,
+        "cps_single_blind_aux": cps_aux,
+        "audit_exit_dataset": audit_enabled,
+        "audit_exit_dataset_must_pass": bool(std["audit_exit_dataset_must_pass"]),
+        "amp_bf16": amp,
+        **fighting,
+        "exit_dataset_train_arg": exit_dataset_arg,
+        "train_override_flags": list(train_flags),
+    }
     return {
         "schema": "v38c_pipeline_plan_v1",
         "checkpoint": checkpoint_s,
+        "parent_ckpt": checkpoint_s,
+        "gen_tag": rn,
         "run_name": rn,
         "preset": preset_name,
         "resolved_device": device,
@@ -422,12 +671,24 @@ def build_pipeline_plan(
         "seeds_start": window["seeds_start"],
         "num_seeds": window["num_seeds"],
         "exit_seed_max_index": window["exit_seed_max_index"],
+        "prev_exit_dataset": prev_s,
+        "end_segment": end_seg,
+        "loss_terminal_score_coef": fighting["loss_terminal_score_coef"],
+        "value_v_min": fighting["value_v_min"],
+        "critic_warmup_updates": fighting["critic_warmup_updates"],
+        "score_ratio_tie_tau": fighting["score_ratio_tie_tau"],
+        "balanced_extraction": balanced,
+        "pwin_tie_score_ratio": pwin_tie,
+        "cps_single_blind_aux": cps_aux,
+        "audit_exit_dataset": audit_enabled,
+        "defaults": dict(STANDARD_DEFAULTS),
+        "resolved": resolved,
+        "resolved_config": resolved,
         "run_dir": str(run_dir),
         "paths": paths,
         "stages": stages,
         "expected_outputs": [p for stage in stages for p in stage["expected_outputs"]],
     }
-
 
 def _finite_float(value: Any) -> float | None:
     try:
@@ -633,10 +894,12 @@ def execute_pipeline(plan: dict[str, Any]) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="One-command v38c pipeline: GRVC -> Pool Reanalyze -> GISE training"
+        description="One-command v38c pipeline: GRVC -> Pool Reanalyze -> GISE/segment training"
     )
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--run-name", default="v38c")
+    parser.add_argument("--checkpoint", default=None, help="Parent checkpoint (alias for --parent-ckpt).")
+    parser.add_argument("--parent-ckpt", default=None, help="Parent checkpoint path.")
+    parser.add_argument("--run-name", default=None, help="Generation run name (alias for --gen-tag).")
+    parser.add_argument("--gen-tag", default=None, help="Generation tag (artifact run directory name).")
     parser.add_argument(
         "--preset",
         choices=REVIEW_PRESETS,
@@ -651,28 +914,87 @@ def build_parser() -> argparse.ArgumentParser:
         "--seeds-start",
         type=int,
         default=DEFAULT_SEEDS_START,
-        help="First EXIT_TRAIN seed index (default 0).",
+        help="First EXIT_TRAIN seed index (standard default 0).",
     )
     parser.add_argument(
         "--num-seeds",
         type=int,
         default=DEFAULT_NUM_SEEDS,
-        help="Total EXIT_TRAIN review seeds; GRVC uses 10%% (capped 200) as validation (default 2000).",
+        help="Total EXIT_TRAIN review seeds; GRVC uses 10%% (capped 200) as validation.",
     )
     parser.add_argument(
         "--exit-seed-max-index",
         type=int,
         default=DEFAULT_EXIT_SEED_MAX_INDEX,
-        help="Maximum allowed EXIT_TRAIN seed index (default 1999).",
+        help="Maximum allowed EXIT_TRAIN seed index (standard default 1999).",
+    )
+    parser.add_argument(
+        "--prev-exit-dataset",
+        default=None,
+        help="Previous-generation ExIt dataset path (prepended to the new dataset for training).",
+    )
+    parser.add_argument(
+        "--end-segment",
+        type=int,
+        default=None,
+        help="Optional final segment; when set, train stage runs run_v32a_converge.py segments 1..N.",
+    )
+    parser.add_argument(
+        "--balanced-extraction",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["balanced_extraction"]),
+        help="Review balanced extraction (standard default ON; opt-out with --no-balanced-extraction).",
+    )
+    parser.add_argument(
+        "--pwin-tie-score-ratio",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["pwin_tie_score_ratio"]),
+        help="GISE/review p_win tie score-ratio (standard default ON; opt-out with --no-pwin-tie-score-ratio).",
+    )
+    parser.add_argument(
+        "--cps-single-blind-aux",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["cps_single_blind_aux"]),
+        help="Review cSell single-blind aux (standard default ON; opt-out with --no-cps-single-blind-aux).",
     )
     parser.add_argument(
         "--audit-exit-dataset",
-        action="store_true",
-        default=False,
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["audit_exit_dataset"]),
         help=(
-            "Opt-in hard gate: run scripts/audit_exit_dataset.py with --fail-on-warn "
-            "and require report status PASS before training."
+            "Standard PASS gate on scripts/audit_exit_dataset.py (--fail-on-warn + "
+            "must_pass status PASS); opt-out with --no-audit-exit-dataset."
         ),
+    )
+    parser.add_argument(
+        "--amp-bf16",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["amp_bf16"]),
+        help="Standard AMP bf16 flag for training (default ON; --no-amp-bf16 to disable).",
+    )
+    parser.add_argument(
+        "--loss-terminal-score-coef",
+        type=float,
+        default=float(FIGHTING_SPIRIT_DEFAULTS["loss_terminal_score_coef"]),
+        help="Fighting-Spirit terminal-loss penalty (default from FIGHTING_SPIRIT_DEFAULTS).",
+    )
+    parser.add_argument(
+        "--value-v-min",
+        type=float,
+        default=FIGHTING_SPIRIT_DEFAULTS["value_v_min"],
+        help="Fighting-Spirit HL-Gauss v_min override (default from FIGHTING_SPIRIT_DEFAULTS).",
+    )
+    parser.add_argument(
+        "--critic-warmup-updates",
+        type=int,
+        default=int(FIGHTING_SPIRIT_DEFAULTS["critic_warmup_updates"]),
+        help="Fighting-Spirit critic warmup updates (default from FIGHTING_SPIRIT_DEFAULTS).",
+    )
+    parser.add_argument(
+        "--score-ratio-tie-tau",
+        type=float,
+        default=FIGHTING_SPIRIT_DEFAULTS["score_ratio_tie_tau"],
+        help="Fighting-Spirit score-ratio tie temperature (default from FIGHTING_SPIRIT_DEFAULTS).",
     )
     parser.add_argument("--dry-run", action="store_true")
     return parser
@@ -680,16 +1002,35 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    checkpoint = args.parent_ckpt if args.parent_ckpt is not None else args.checkpoint
+    if checkpoint is None or not str(checkpoint).strip():
+        print(
+            "[pipeline] rejected: --parent-ckpt or --checkpoint is required",
+            file=sys.stderr,
+        )
+        return 2
     try:
         plan = build_pipeline_plan(
-            checkpoint=args.checkpoint,
-            run_name=args.run_name,
+            checkpoint=checkpoint,
+            parent_ckpt=args.parent_ckpt,
+            run_name=args.run_name or "v38c",
+            gen_tag=args.gen_tag,
             preset=args.preset,
             from_step=args.from_step,
             seeds_start=args.seeds_start,
             num_seeds=args.num_seeds,
             exit_seed_max_index=args.exit_seed_max_index,
+            prev_exit_dataset=args.prev_exit_dataset,
+            end_segment=args.end_segment,
+            balanced_extraction=bool(args.balanced_extraction),
+            pwin_tie_score_ratio=bool(args.pwin_tie_score_ratio),
+            cps_single_blind_aux=bool(args.cps_single_blind_aux),
             audit_exit_dataset=bool(args.audit_exit_dataset),
+            amp_bf16=bool(args.amp_bf16),
+            loss_terminal_score_coef=args.loss_terminal_score_coef,
+            value_v_min=args.value_v_min,
+            critic_warmup_updates=args.critic_warmup_updates,
+            score_ratio_tie_tau=args.score_ratio_tie_tau,
         )
     except ValueError as exc:
         print(f"[pipeline] rejected: {exc}", file=sys.stderr)

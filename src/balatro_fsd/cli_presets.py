@@ -49,6 +49,42 @@ _PRESET_NAMES: dict[str, tuple[str, ...]] = {
 
 AUTO_DEVICE = "auto"
 
+# Single source of truth for Fighting-Spirit opt-in CLI defaults.
+# Kept OFF/current until v38h validation; promote by editing only this mapping.
+FIGHTING_SPIRIT_DEFAULTS: dict[str, Any] = {
+    "loss_terminal_score_coef": 0.0,
+    "value_v_min": None,
+    "critic_warmup_updates": 0,
+    "score_ratio_tie_tau": None,
+}
+
+# Single source of truth for generation/pipeline standard defaults.
+# CLI arguments only override keys explicitly supplied by the caller.
+STANDARD_DEFAULTS: dict[str, Any] = {
+    "num_layers": 4,
+    "d_model": 256,
+    "nhead": 4,
+    "policy_head_mode": "pointer_v1",
+    "enable_subset_scorer": True,
+    "amp_bf16": True,
+    "gae_lambda_combat": 0.88,
+    "gae_lambda_macro": 0.975,
+    "fdr_mix_ratio": 0.25,
+    "fdr_min_ante": 2,
+    "fdr_max_ante": 5,
+    "fdr_ring_cap": 512,
+    "fdr_max_replays": 4,
+    "balanced_extraction": True,
+    "pwin_tie_score_ratio": True,
+    "cps_single_blind_aux": True,
+    "audit_exit_dataset": True,
+    "audit_exit_dataset_must_pass": True,
+    "seeds_start": 0,
+    "num_seeds": 2000,
+    "exit_seed_max_index": 1999,
+    **FIGHTING_SPIRIT_DEFAULTS,
+}
+
 # Validated GRVC acceptance gate: val_ece < 0.08 and abs(train_ece - val_ece) <= 0.025.
 GRVC_GATE_VAL_ECE_MAX = 0.08
 GRVC_GATE_ABS_TRAIN_VAL_ECE_GAP_MAX = 0.025
@@ -146,7 +182,6 @@ def _review_v38c_preset(device: str, *, rayon_threads: int) -> dict[str, Any]:
         raise ValueError(f"unsupported v38c review device: {device!r}")
     return {
         "device": device,
-        "rollout_engine": "pool",
         "pool_subpools": int(pool_subpools),
         "pool_slots": int(pool_slots),
         "cuda_copy_stream": bool(cuda_copy_stream),

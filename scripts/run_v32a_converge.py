@@ -952,12 +952,12 @@ def build_v32a_segment_spec(
         ppo_total_cycles=int(args.ppo_total_cycles),
         lr=float(lr),
         lr_min_frac=float(lr_min_frac),
-        reward_mode=str(args.reward_mode),
+        reward_mode=DEFAULT_REWARD_MODE,
         stake_mix=str(args.stake_mix),
         obs_version=str(args.obs_version),
         deck=str(args.deck),
         back=args.back,
-        policy_head_mode=str(args.policy_head_mode),
+        policy_head_mode=DEFAULT_POLICY_HEAD_MODE,
         enable_subset_scorer=True,
         optimize_order=False,
         async_ring_buffer=True,
@@ -1257,8 +1257,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--obs-version", default=DEFAULT_OBS_VERSION)
     p.add_argument("--deck", default=DEFAULT_DECK)
     p.add_argument("--back", default=None)
-    p.add_argument("--policy-head-mode", default=DEFAULT_POLICY_HEAD_MODE)
-    p.add_argument("--reward-mode", default=DEFAULT_REWARD_MODE)
     p.add_argument("--reward-config", default=DEFAULT_REWARD_CONFIG)
     p.add_argument("--stake-mix", default=DEFAULT_STAKE_MIX)
     p.add_argument("--seed-prefix", default=DEFAULT_SEED_PREFIX)

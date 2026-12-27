@@ -133,12 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-delta-pwin", type=float, default=0.05)
     parser.add_argument(
         "--balanced-extraction",
-        action="store_true",
-        default=False,
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Opt-in P0-1 balanced extraction: round-robin all lost seeds, "
-            "combat/noncombat per-seed quota, cPS blind dedup, and crisis-cPS "
-            "reserved slots (default OFF; requires --rollout-engine pool)."
+            "P0-1 balanced extraction: round-robin all lost seeds, combat/noncombat "
+            "per-seed quota, cPS blind dedup, and crisis-cPS reserved slots "
+            "(v38g-validated default ON; opt-out with --no-balanced-extraction; "
+            "requires --rollout-engine pool)."
         ),
     )
     parser.add_argument(
@@ -164,12 +165,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--pwin-tie-score-ratio",
-        action="store_true",
-        default=False,
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Opt-in P0-2: save candidate_final_score_ratio/candidate_clear_rate "
-            "and apply final-score-ratio tie-break for combat p_win=0 ties "
-            "(default OFF)."
+            "P0-2: save candidate_final_score_ratio/candidate_clear_rate and apply "
+            "final-score-ratio tie-break for combat p_win ties (v38g-validated "
+            "default ON; opt-out with --no-pwin-tie-score-ratio)."
         ),
     )
     parser.add_argument(
@@ -186,11 +187,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--cps-single-blind-aux",
-        action="store_true",
-        default=False,
+        action=argparse.BooleanOptionalAction,
+        default=True,
         help=(
-            "Opt-in P1-1: rescue combat_panic_sell Type A via single-blind "
-            "candidate_clear_rate delta/z gate (default OFF)."
+            "P1-1: rescue combat_panic_sell Type A via single-blind "
+            "candidate_clear_rate delta/z gate (v38g-validated default ON; "
+            "opt-out with --no-cps-single-blind-aux)."
         ),
     )
     parser.add_argument(
@@ -241,12 +243,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--n-threads", type=int, default=4)
     parser.add_argument("--torch-threads", type=int, default=2)
     parser.add_argument(
-        "--rollout-engine",
-        choices=("legacy", "pool"),
-        default="legacy",
-        help="legacy per-inflection rollout loop or fixed-capacity continuous pool",
-    )
-    parser.add_argument(
         "--replay-slots",
         type=int,
         default=1,
@@ -288,6 +284,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print final resolved config as sorted JSON and exit 0 without running.",
     )
+    parser.set_defaults(rollout_engine="pool")
     return parser
 
 
@@ -369,7 +366,7 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         n_threads=n_threads,
         torch_threads=int(args.torch_threads),
         deck=str(args.deck),
-        rollout_engine=str(args.rollout_engine),
+        rollout_engine="pool",
         replay_slots=replay_slots,
         pool_slots=pool_slots,
         pool_subpools=pool_subpools,

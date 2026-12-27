@@ -559,8 +559,6 @@ def build_train_cmd(
             rel_path(spec.steering_out, root_p),
             "--reward-mode",
             str(spec.reward_mode),
-            "--critic-burnin-cycles",
-            str(int(spec.critic_burnin_cycles)),
             "--reward-config",
             str(spec.reward_config),
             "--stake-mix",

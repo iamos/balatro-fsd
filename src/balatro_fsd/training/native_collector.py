@@ -289,7 +289,7 @@ def native_outcome_seed(
 
 def make_env(args: argparse.Namespace, reward_cfg: dict[str, float]) -> BalatroHybridEnv:
     return BalatroHybridEnv(
-        infer_bin=args.infer_bin,
+        infer_bin=getattr(args, "infer_bin", ""),
         stake=args.stake,
         seed_prefix=args.seed_prefix,
         max_steps=args.max_steps,
@@ -301,7 +301,7 @@ def make_env(args: argparse.Namespace, reward_cfg: dict[str, float]) -> BalatroH
 def make_teacher(args: argparse.Namespace, device: torch.device) -> Any:
     from sb3_contrib import MaskablePPO
 
-    teacher = MaskablePPO.load(str(args.teacher), device=device)
+    teacher = MaskablePPO.load(str(getattr(args, "teacher", "artifacts/mlp_v2_pbt_champion.zip")), device=device)
     teacher.policy.eval()
     for p in teacher.policy.parameters():
         p.requires_grad_(False)

@@ -164,7 +164,10 @@ class TestReviewPresetArgparse(unittest.TestCase):
         p1 = self.review.build_parser()
         a1 = p1.parse_args(["--checkpoint", "ckpt.pt"])
         self.assertEqual(_without_preset_fields(a1)["device"], "cpu")
-        self.assertEqual(_without_preset_fields(a1)["rollout_engine"], "legacy")
+        self.assertEqual(_without_preset_fields(a1)["rollout_engine"], "pool")
+        self.assertTrue(_without_preset_fields(a1)["balanced_extraction"])
+        self.assertTrue(_without_preset_fields(a1)["pwin_tie_score_ratio"])
+        self.assertTrue(_without_preset_fields(a1)["cps_single_blind_aux"])
         self.assertEqual(_without_preset_fields(a1)["pool_subpools"], 1)
         self.assertEqual(_without_preset_fields(a1)["pool_slots"], 1024)
         self.assertEqual(_without_preset_fields(a1)["replay_slots"], 1)
@@ -232,8 +235,9 @@ class TestReviewPresetArgparse(unittest.TestCase):
                 "256",
                 "--pool-subpools",
                 "1",
-                "--rollout-engine",
-                "legacy",
+                "--no-balanced-extraction",
+                "--no-pwin-tie-score-ratio",
+                "--no-cps-single-blind-aux",
                 "--candidates-m",
                 "2",
                 "--rayon-threads",
@@ -245,7 +249,9 @@ class TestReviewPresetArgparse(unittest.TestCase):
         self.assertEqual(ns.device, "cpu")
         self.assertEqual(ns.pool_slots, 256)
         self.assertEqual(ns.pool_subpools, 1)
-        self.assertEqual(ns.rollout_engine, "legacy")
+        self.assertFalse(ns.balanced_extraction)
+        self.assertFalse(ns.pwin_tie_score_ratio)
+        self.assertFalse(ns.cps_single_blind_aux)
         self.assertEqual(ns.candidates_m, 2)
         self.assertEqual(ns.rayon_threads, 3)
         # auto preset resolves mocked devices
@@ -643,7 +649,8 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             self.assertEqual(gate["val_ece_lt"], 0.08)
             self.assertEqual(gate["abs_train_val_ece_lte"], 0.025)
             self.assertEqual(
-                [s["name"] for s in plan["stages"]], ["grvc", "reanalyze", "train"]
+                [s["name"] for s in plan["stages"]],
+                ["grvc", "reanalyze", "audit_exit_dataset", "train"],
             )
             grvc_cmds = [c["command"] for c in plan["stages"][0]["commands"]]
             expected_python = self.pipeline._resolve_python_executable()
@@ -674,14 +681,34 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             self.assertEqual(
                 review_cmd[review_cmd.index("--num-seeds") + 1], "2000"
             )
+            self.assertIn("--balanced-extraction", review_cmd)
+            self.assertIn("--pwin-tie-score-ratio", review_cmd)
+            self.assertIn("--cps-single-blind-aux", review_cmd)
             self.assertNotIn("--save-all-candidates", review_cmd)
-            train_cmd = plan["stages"][2]["commands"][0]["command"]
+            audit_stage = plan["stages"][2]
+            self.assertEqual(audit_stage["name"], "audit_exit_dataset")
+            self.assertTrue(audit_stage["gate"]["must_pass"])
+            train_cmd = plan["stages"][3]["commands"][0]["command"]
             self.assertEqual(train_cmd[1], "scripts/train_token_ppo.py")
             self.assertEqual(train_cmd[train_cmd.index("--stage") + 1], "ppo")
             self.assertEqual(train_cmd[train_cmd.index("--preset") + 1], preset)
             self.assertEqual(train_cmd[train_cmd.index("--device") + 1], dev)
             self.assertEqual(
                 train_cmd[train_cmd.index("--exit-seed-max-index") + 1], "1999"
+            )
+            self.assertIn("--amp-bf16", train_cmd)
+            self.assertIn("--policy-head-mode", train_cmd)
+            self.assertEqual(
+                train_cmd[train_cmd.index("--policy-head-mode") + 1], "pointer_v1"
+            )
+            self.assertEqual(
+                train_cmd[train_cmd.index("--gae-lambda-combat") + 1], "0.88"
+            )
+            self.assertEqual(
+                train_cmd[train_cmd.index("--gae-lambda-macro") + 1], "0.975"
+            )
+            self.assertEqual(
+                train_cmd[train_cmd.index("--fdr-mix-ratio") + 1], "0.25"
             )
             for cmd in (grvc_cmds[0], grvc_cmds[1], grvc_cmds[2], review_cmd, train_cmd):
                 self.assertEqual(
@@ -710,6 +737,7 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
                 all(
                     "--preset" in c["command"]
                     for s in plan["stages"]
+                    if s["name"] != "audit_exit_dataset"
                     for c in s["commands"]
                 )
             )
@@ -721,7 +749,10 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             preset="v38c-cpu",
             from_step="reanalyze",
         )
-        self.assertEqual([s["name"] for s in plan_re["stages"]], ["reanalyze", "train"])
+        self.assertEqual(
+            [s["name"] for s in plan_re["stages"]],
+            ["reanalyze", "audit_exit_dataset", "train"],
+        )
         review_cmd = plan_re["stages"][0]["commands"][0]["command"]
         self.assertIn("artifacts/v38c/v38c_grvc_calibrated.pt", review_cmd)
         plan_tr = self.pipeline.build_pipeline_plan(
@@ -730,8 +761,11 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             preset="v38c-cpu",
             from_step="train",
         )
-        self.assertEqual([s["name"] for s in plan_tr["stages"]], ["train"])
-        train_cmd = plan_tr["stages"][0]["commands"][0]["command"]
+        self.assertEqual(
+            [s["name"] for s in plan_tr["stages"]],
+            ["audit_exit_dataset", "train"],
+        )
+        train_cmd = plan_tr["stages"][-1]["commands"][0]["command"]
         self.assertIn("artifacts/v38c/v38c_grvc_calibrated.pt", train_cmd)
         self.assertIn("artifacts/v38c/v38c_exit_all_candidates.jsonl", train_cmd)
         buf = io.StringIO()
@@ -750,12 +784,16 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["resolved_device"], "cuda")
-        self.assertEqual(len(payload["stages"]), 3)
+        self.assertEqual(len(payload["stages"]), 4)
+        self.assertIn("resolved", payload)
+        self.assertEqual(payload["resolved"]["resolved_device"], "cuda")
         self.assertEqual(
             payload["stages"][0]["commands"][0]["command"][0],
             self.pipeline._resolve_python_executable(),
         )
         for stage in payload["stages"]:
+            if stage["name"] == "audit_exit_dataset":
+                continue
             for entry in stage["commands"]:
                 cmd = entry["command"]
                 self.assertEqual(cmd[cmd.index("--preset") + 1], "v38c-cuda")
@@ -845,6 +883,69 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
                 num_seeds=2000,
                 exit_seed_max_index=7000,
             )
+        # Core generation overrides and single-source standard defaults.
+        gen_plan = self.pipeline.build_pipeline_plan(
+            parent_ckpt="artifacts/v38h_seg12.pt",
+            gen_tag="v39a",
+            preset="v38c-cpu",
+            seeds_start=6000,
+            num_seeds=2000,
+            exit_seed_max_index=7999,
+            prev_exit_dataset="artifacts/v38h_exit.npz",
+            end_segment=12,
+            loss_terminal_score_coef=0.01,
+            value_v_min=-0.1,
+            critic_warmup_updates=2,
+            score_ratio_tie_tau=0.03,
+            balanced_extraction=False,
+            pwin_tie_score_ratio=False,
+            cps_single_blind_aux=False,
+            audit_exit_dataset=True,
+            amp_bf16=True,
+            torch_module=_fake_torch(),
+        )
+        self.assertEqual(gen_plan["gen_tag"], "v39a")
+        self.assertEqual(gen_plan["parent_ckpt"], "artifacts/v38h_seg12.pt")
+        self.assertEqual(gen_plan["end_segment"], 12)
+        self.assertEqual(gen_plan["prev_exit_dataset"], "artifacts/v38h_exit.npz")
+        self.assertEqual(gen_plan["loss_terminal_score_coef"], 0.01)
+        self.assertEqual(gen_plan["value_v_min"], -0.1)
+        self.assertEqual(gen_plan["critic_warmup_updates"], 2)
+        self.assertEqual(gen_plan["score_ratio_tie_tau"], 0.03)
+        self.assertEqual(gen_plan["resolved"]["architecture"]["num_layers"], 4)
+        self.assertEqual(gen_plan["resolved"]["architecture"]["d_model"], 256)
+        self.assertEqual(gen_plan["resolved"]["architecture"]["nhead"], 4)
+        self.assertTrue(gen_plan["resolved"]["amp_bf16"])
+        self.assertEqual(gen_plan["resolved"]["gae_lambda_combat"], 0.88)
+        self.assertEqual(gen_plan["resolved"]["gae_lambda_macro"], 0.975)
+        self.assertEqual(gen_plan["resolved"]["fdr_mix_ratio"], 0.25)
+        self.assertTrue(gen_plan["resolved"]["audit_exit_dataset_must_pass"])
+        self.assertEqual(gen_plan["resolved"]["balanced_extraction"], False)
+        self.assertEqual(gen_plan["resolved"]["pwin_tie_score_ratio"], False)
+        self.assertEqual(gen_plan["resolved"]["cps_single_blind_aux"], False)
+        self.assertIn("artifacts/v39a", gen_plan["paths"]["run_dir"])
+        review = gen_plan["stages"][1]["commands"][0]["command"]
+        self.assertIn("--no-balanced-extraction", review)
+        self.assertIn("--no-pwin-tie-score-ratio", review)
+        self.assertIn("--no-cps-single-blind-aux", review)
+        train = gen_plan["stages"][-1]["commands"][0]["command"]
+        self.assertEqual(train[1], "scripts/run_v32a_converge.py")
+        self.assertEqual(train[train.index("--end-segment") + 1], "12")
+        self.assertIn("--extra-train-flag=--loss-terminal-score-coef", train)
+        self.assertIn("--extra-train-flag=0.01", train)
+        self.assertIn("--extra-train-flag=--value-v-min", train)
+        self.assertIn("--extra-train-flag=-0.1", train)
+        self.assertIn("--extra-train-flag=--critic-warmup-updates", train)
+        self.assertIn("--extra-train-flag=2", train)
+        self.assertIn("--extra-train-flag=--score-ratio-tie-tau", train)
+        self.assertIn("--extra-train-flag=0.03", train)
+        self.assertIn(
+            "--extra-train-flag=--exit-dataset", train
+        )
+        self.assertIn(
+            "--extra-train-flag=artifacts/v38h_exit.npz,artifacts/v39a/v39a_exit_all_candidates.jsonl",
+            train,
+        )
         with self.assertRaises(ValueError):
             self.pipeline.build_pipeline_plan(
                 checkpoint="artifacts/ckpt.pt",

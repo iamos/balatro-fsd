@@ -468,9 +468,9 @@ class TestExitDatasetAudit(unittest.TestCase):
         )
         self.assertEqual(
             [s["name"] for s in default_plan["stages"]],
-            ["grvc", "reanalyze", "train"],
+            ["grvc", "reanalyze", "audit_exit_dataset", "train"],
         )
-        self.assertNotIn("exit_audit_report", default_plan["paths"])
+        self.assertIn("exit_audit_report", default_plan["paths"])
         gated_plan = pipeline.build_pipeline_plan(
             checkpoint="artifacts/ckpt.pt",
             run_name="v38f",
