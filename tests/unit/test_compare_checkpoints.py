@@ -60,10 +60,10 @@ class TestStandardDefaults(unittest.TestCase):
         self.assertEqual(
             cli_presets.FIGHTING_SPIRIT_DEFAULTS,
             {
-                "loss_terminal_score_coef": 0.0,
-                "value_v_min": None,
-                "critic_warmup_updates": 0,
-                "score_ratio_tie_tau": None,
+                "loss_terminal_score_coef": 0.01,
+                "value_v_min": -0.1,
+                "critic_warmup_updates": 2,
+                "score_ratio_tie_tau": 0.03,
             },
         )
         for key, value in cli_presets.FIGHTING_SPIRIT_DEFAULTS.items():

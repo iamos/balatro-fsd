@@ -49,13 +49,13 @@ _PRESET_NAMES: dict[str, tuple[str, ...]] = {
 
 AUTO_DEVICE = "auto"
 
-# Single source of truth for Fighting-Spirit opt-in CLI defaults.
-# Kept OFF/current until v38h validation; promote by editing only this mapping.
+# Single source of truth for Fighting-Spirit CLI defaults.
+# Validated by v38h (seg7 PROMOTE over v38g_seg11) and promoted to standard.
 FIGHTING_SPIRIT_DEFAULTS: dict[str, Any] = {
-    "loss_terminal_score_coef": 0.0,
-    "value_v_min": None,
-    "critic_warmup_updates": 0,
-    "score_ratio_tie_tau": None,
+    "loss_terminal_score_coef": 0.01,
+    "value_v_min": -0.1,
+    "critic_warmup_updates": 2,
+    "score_ratio_tie_tau": 0.03,
 }
 
 # Single source of truth for generation/pipeline standard defaults.

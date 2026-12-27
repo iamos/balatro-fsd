@@ -81,7 +81,7 @@ flowchart TD
 
 - **모델 (`token_model.py`)**: `4L d=256 EntityTokenTransformer` (legacy v31/v32 기준 `state_dict` 기본 `165`키, `play_score_prior` 포함 시 `166`키; `aux_survival_head`/`p_win_calib_head`/physics-skip 등 선택 head는 활성화 시 키 추가, 상수 버퍼 `persistent=False`).
 - **정책 헤드**: **`pointer_v1`** (17-way Action Type + 49-token Entity Pointer + Autoregressive Hand-Card Target Pointer) + **`SubsetScorerHead`** (`10-dim` 순수 물리 Play/Discard 서브셋 선택 + `play_score_prior`). Calibrated win 확률은 `p_win_calib_head`(`--use-p-win-head`, `p_win_prob`)가 담당하고 `p_win_head`(`p_win_logit`)와 구분합니다.
-- **Fighting-spirit 옵션 (`caba9ce`)**: `--loss-terminal-score-coef`(기본 0.0 OFF), `--value-v-min`(기본 None, 기존 checkpoint support 보존), `--critic-warmup-updates`(기본 0 OFF), `--score-ratio-tie-tau`(기본 None = `--gise-tau` 재사용) — 모두 기본 OFF로 v38g 연장 학습과 100% 하위 호환.
+- **Fighting-spirit 기본값 (v38h 승격)**: v38h seg7 `PROMOTE` 판정에 따라 `FIGHTING_SPIRIT_DEFAULTS`가 표준 기본값으로 승격됨 — `--loss-terminal-score-coef=0.01`, `--value-v-min=-0.1`, `--critic-warmup-updates=2`, `--score-ratio-tie-tau=0.03`. 각 값은 명시적 CLI override로 조정 가능(`0.0`, `0.0`, `0`, `0.15` 등)하며 checkpoint support 전환은 metadata 검증을 거침.
 
 ## Quickstart
 

@@ -206,14 +206,33 @@ class TestFightingSpiritAux(unittest.TestCase):
             self.assertEqual(meta["old_v_min"], 0.0)
             self.assertEqual(meta["new_v_min"], -0.5)
 
-        # CLI defaults: all new flags default OFF / preserve legacy behavior.
+        # CLI defaults: v38h-promoted Fighting-Spirit values, opt-out via CLI.
         import train_token_ppo as trainer  # type: ignore[import-not-found]
 
-        args = trainer.build_parser().parse_args(["--stage", "ppo"])
-        self.assertEqual(args.loss_terminal_score_coef, 0.0)
-        self.assertIsNone(args.value_v_min)
-        self.assertEqual(args.critic_warmup_updates, 0)
-        self.assertIsNone(args.score_ratio_tie_tau)
+        parser = trainer.build_parser()
+        args = parser.parse_args(["--stage", "ppo"])
+        self.assertEqual(args.loss_terminal_score_coef, 0.01)
+        self.assertEqual(args.value_v_min, -0.1)
+        self.assertEqual(args.critic_warmup_updates, 2)
+        self.assertEqual(args.score_ratio_tie_tau, 0.03)
+        opt_out = parser.parse_args(
+            [
+                "--stage",
+                "ppo",
+                "--loss-terminal-score-coef",
+                "0.0",
+                "--value-v-min",
+                "0.0",
+                "--critic-warmup-updates",
+                "0",
+                "--score-ratio-tie-tau",
+                "0.15",
+            ]
+        )
+        self.assertEqual(opt_out.loss_terminal_score_coef, 0.0)
+        self.assertEqual(opt_out.value_v_min, 0.0)
+        self.assertEqual(opt_out.critic_warmup_updates, 0)
+        self.assertEqual(opt_out.score_ratio_tie_tau, 0.15)
 
     def test_negative_support_precision_monotonic_and_critic_gradient(self) -> None:
         from balatro_fsd.training.policy_math import (
