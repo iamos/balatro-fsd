@@ -6,12 +6,20 @@ import contextlib
 import importlib.util
 import io
 import json
+import math
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
+
 from balatro_fsd import cli_presets
+from balatro_fsd.diagnostics.eval_diversity import (
+    EvalDiversityTracker,
+    summarize_diversity,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO / "scripts"
@@ -173,6 +181,247 @@ class TestCompareCheckpoints(unittest.TestCase):
         self.assertEqual(args.num_seeds, 50)
         self.assertEqual(args.device, "cpu")
         self.assertTrue(args.stop_on_win)
+        self.assertFalse(args.promotion_gate)
+        self.assertIsNone(args.exit_audit_json)
+        self.assertIsNone(args.steering_report)
+
+    def test_diversity_four_metrics_and_tracker(self) -> None:
+        summary = summarize_diversity({3: 3, 4: 1}, {1: 2, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1})
+        self.assertEqual(summary["unique_jokers_held"], 6)
+        self.assertAlmostEqual(summary["top5_joker_share"], 6.0 / 7.0, places=5)
+        self.assertAlmostEqual(
+            summary["joker_entropy_bits"],
+            -(2 / 7 * math.log2(2 / 7) + 5 * (1 / 7 * math.log2(1 / 7))),
+            places=5,
+        )
+        self.assertAlmostEqual(
+            summary["action_type_entropy_bits"],
+            -(0.75 * math.log2(0.75) + 0.25 * math.log2(0.25)),
+            places=5,
+        )
+        # End-to-end tracker with synthetic token slots: 2 completed episodes.
+        n_steps, slots = 2, 2
+        cat_f = np.zeros((slots, 48 * 7), dtype=np.int64)
+        pad_f = np.ones((slots, 49), dtype=np.uint8)
+        # Seed 0 sees jokers 11 and 12; seed 1 sees joker 11 only.
+        for row, joker_ids in enumerate(((11, 12), (11,))):
+            for j, jid in enumerate(joker_ids):
+                token = 1 + 16 + j
+                pad_f[row, token] = 0
+                cat_f[row, 16 * 7 + j * 7] = jid
+        tracker = EvalDiversityTracker()
+        tracker.record_batch(
+            ["GOLD_BENCH_0", "GOLD_BENCH_1"],
+            np.asarray([3, 4], dtype=np.int64),
+            cat_f=cat_f,
+            pad_f=pad_f,
+        )
+        tracker.record_batch(
+            ["GOLD_BENCH_0", "GOLD_BENCH_1"],
+            np.asarray([3, 4], dtype=np.int64),
+            cat_f=cat_f,
+            pad_f=pad_f,
+        )
+        div = tracker.finalize(
+            [
+                {"seed": "GOLD_BENCH_0", "won": False, "ante": 2},
+                {"seed": "GOLD_BENCH_1", "won": False, "ante": 3},
+            ]
+        )
+        self.assertTrue(div["available"])
+        self.assertEqual(div["unique_jokers_held"], 2)
+        self.assertAlmostEqual(div["top5_joker_share"], 1.0, places=6)
+        self.assertAlmostEqual(div["joker_entropy_bits"], 0.918296, places=5)
+        self.assertAlmostEqual(div["action_type_entropy_bits"], 1.0, places=6)
+        # Incomplete seeds are excluded by completed-episode filtering.
+        tracker2 = EvalDiversityTracker()
+        tracker2.record_batch(
+            ["GOLD_BENCH_0", "GOLD_BENCH_1"],
+            np.asarray([3, 4], dtype=np.int64),
+            cat_f=cat_f,
+            pad_f=pad_f,
+        )
+        partial = tracker2.finalize([{"seed": "GOLD_BENCH_0", "won": False}])
+        self.assertEqual(partial["action_count_total"], 1)
+        self.assertEqual(partial["unique_jokers_held"], 2)
+
+    def _gate_result(
+        self,
+        *,
+        win_rate_pct: float,
+        mean_ante: float = 5.0,
+        effort_retained: float = 0.5,
+        joker_drop: float = 0.2,
+        csell_ratio: float = 0.1,
+        unique_jokers: int = 10,
+        joker_entropy: float = 2.5,
+        top5_share: float = 0.5,
+        action_entropy: float = 3.0,
+    ) -> dict[str, object]:
+        return {
+            "games": 50,
+            "wins": int(round(win_rate_pct / 2.0)),
+            "losses": 50 - int(round(win_rate_pct / 2.0)),
+            "win_rate_pct": win_rate_pct,
+            "mean_ante": mean_ante,
+            "d1_3_count": 10,
+            "d1_3_ratio": 0.2,
+            "d1_3_pct": 20.0,
+            "csell_events": 5,
+            "csell_runs": 5,
+            "csell_run_ratio": csell_ratio,
+            "csell_run_pct": csell_ratio * 100.0,
+            "effort_metrics": {
+                "final_blind_score_ratio": {"count": 10, "mean": 0.5, "median": 0.5, "lt_0.5_ratio": 0.5},
+                "final_hand_effort_current": {"count": 10, "mean": 0.5, "median": 0.5, "lt_0.5_ratio": 0.5},
+                "final_hand_effort_retained": {"count": 10, "mean": effort_retained, "median": effort_retained, "lt_0.5_ratio": 0.5},
+                "joker_count_drop": {"count": 10, "mean": joker_drop, "median": joker_drop, "lt_0.5_ratio": 0.5},
+            },
+            "diversity": {
+                "available": True,
+                "unique_jokers_held": unique_jokers,
+                "joker_entropy_bits": joker_entropy,
+                "top5_joker_share": top5_share,
+                "action_type_entropy_bits": action_entropy,
+            },
+        }
+
+    def test_promotion_gate_promote_hold_reject(self) -> None:
+        base = self._gate_result(win_rate_pct=40.0)
+        promote_cand = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            effort_retained=0.52,
+            joker_drop=0.18,
+            csell_ratio=0.09,
+            unique_jokers=10,
+            joker_entropy=2.6,
+            top5_share=0.48,
+        )
+        promote = self.cmp.evaluate_promotion_gate(base, promote_cand)
+        self.assertEqual(promote["verdict"], "PROMOTE", promote)
+        self.assertEqual(promote["active_checks"], 8)
+        table = self.cmp.format_promotion_gate(promote)
+        self.assertIn("Promotion Gate", table)
+        self.assertIn("PROMOTE", table)
+        self.assertIn("PASS", table)
+
+        hold_cand = self._gate_result(win_rate_pct=38.5, mean_ante=5.0)
+        hold = self.cmp.evaluate_promotion_gate(base, hold_cand)
+        self.assertEqual(hold["verdict"], "HOLD", hold)
+        self.assertTrue(
+            any(c["status"] == "WARN" for c in hold["axes"][0]["checks"])
+        )
+
+        reject_cand = self._gate_result(
+            win_rate_pct=30.0,
+            mean_ante=4.9,
+            unique_jokers=4,
+            joker_entropy=1.0,
+            top5_share=0.9,
+        )
+        reject = self.cmp.evaluate_promotion_gate(base, reject_cand)
+        self.assertEqual(reject["verdict"], "REJECT", reject)
+        self.assertTrue(
+            any(
+                c["status"] == "FAIL"
+                for axis in reject["axes"]
+                for c in axis["checks"]
+            )
+        )
+
+        # Dignity/diversity-only failure also rejects even with growing win rate.
+        collapse_cand = self._gate_result(
+            win_rate_pct=45.0,
+            effort_retained=0.30,
+            csell_ratio=0.30,
+            unique_jokers=5,
+            joker_entropy=1.2,
+        )
+        collapse = self.cmp.evaluate_promotion_gate(base, collapse_cand)
+        self.assertEqual(collapse["verdict"], "REJECT", collapse)
+
+    def test_promotion_gate_aux_files_and_main_output(self) -> None:
+        base = self._gate_result(win_rate_pct=40.0)
+        cand = self._gate_result(win_rate_pct=41.0)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            audit_path = tmp / "exit_audit.json"
+            audit_path.write_text(
+                json.dumps(
+                    {
+                        "status": "PASS",
+                        "checks": {
+                            "teacher_student_gap": {
+                                "available": True,
+                                "mean_pwin_gain": 0.05,
+                                "non_top1_override_rate": 0.8,
+                            }
+                        },
+                        "warnings": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            steering_path = tmp / "steering_report.txt"
+            steering_path.write_text(
+                "\n".join(
+                    [
+                        "=== v32a Convergence Steering Report ===",
+                        "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% | mEnt sEnt pEnt shM shopEnt packEnt | m1sM% hl1F cSell clsE90 polE90 valE90 clsR bsCos | dorm% evB evS valECE valECEp | fdrEp fdrW% | beta lr kl1 preEV vf valM | s/cyc col_s | Flags",
+                        "  2 |  *   |  90.0% (8.10) |  35.0% (5.50) |  20.0 20.0 10.0 90.0 | 0.3 1.0 0.08 1.5 0.50 0.20 | 93.0 200 500 9 18 20 0.47 0.87 | 1.0 0.92 0.91 0.18 0.21 | 7000 15.0 | 0.0000 1.00e-05 0.000 0.92 4.3 0.32 | 8.0 6.7 | CLS_COLLAPSE",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            gate = self.cmp.evaluate_promotion_gate(
+                base,
+                cand,
+                exit_audit_json=audit_path,
+                steering_report=steering_path,
+            )
+            self.assertEqual(gate["verdict"], "PROMOTE", gate)
+            aux_axis = gate["axes"][-1]
+            self.assertEqual(aux_axis["axis"], "aux_health")
+            self.assertEqual(aux_axis["status"], "PASS")
+            # Corrupt / fail audit turns auxiliary axis FAIL -> REJECT.
+            audit_path.write_text(
+                json.dumps({"status": "FAIL", "checks": {}, "warnings": []}),
+                encoding="utf-8",
+            )
+            bad = self.cmp.evaluate_promotion_gate(
+                base,
+                cand,
+                exit_audit_json=audit_path,
+                steering_report=steering_path,
+            )
+            self.assertEqual(bad["verdict"], "REJECT", bad)
+            # main() --promotion-gate JSON path prints gate payload.
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=[base, cand]
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = self.cmp.main(
+                        [
+                            "--baseline-ckpt",
+                            "base.pt",
+                            "--candidate-ckpt",
+                            "cand.pt",
+                            "--seed-prefix",
+                            "TEST_CMP_",
+                            "--num-seeds",
+                            "2",
+                            "--promotion-gate",
+                            "--exit-audit-json",
+                            str(audit_path),
+                            "--json",
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertIn("promotion_gate", payload)
+            self.assertIn(payload["promotion_gate"]["verdict"], ("HOLD", "REJECT"))
 
     def test_holdout_prefixes_are_blocked(self) -> None:
         for bad in (
@@ -262,6 +511,10 @@ class TestCompareCheckpoints(unittest.TestCase):
             "final_hand_effort_current median",
             "final_hand_effort_retained <0.5 ratio",
             "joker_count_drop",
+            "unique_jokers_held",
+            "joker_entropy_bits",
+            "top5_joker_share",
+            "action_type_entropy_bits",
         ):
             self.assertIn(needle, text)
 

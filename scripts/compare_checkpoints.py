@@ -18,6 +18,7 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import sys
 import time
@@ -35,6 +36,10 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
+from balatro_fsd.diagnostics.eval_diversity import (  # noqa: E402
+    EvalDiversityTracker,
+    default_diversity_summary,
+)
 from balatro_fsd.diagnostics.repr_health import MissedOneshotTracker  # noqa: E402
 from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
 from balatro_fsd.training.checkpoint import (  # noqa: E402
@@ -74,6 +79,44 @@ EFFORT_METRICS = (
     "final_hand_effort_retained",
     "joker_count_drop",
 )
+DIVERSITY_METRICS = (
+    "unique_jokers_held",
+    "joker_entropy_bits",
+    "top5_joker_share",
+    "action_type_entropy_bits",
+)
+
+# Multi-axis promotion gate thresholds (see evaluate_promotion_gate).
+PROMOTION_GATE_THRESHOLDS: dict[str, float] = {
+    # Growth axis: candidate must not materially regress win rate / mean ante.
+    "growth_win_rate_warn_pp": -1.0,
+    "growth_win_rate_fail_pp": -5.0,
+    "growth_mean_ante_warn": -0.05,
+    "growth_mean_ante_fail": -0.20,
+    # Dignity axis: effort retained / joker drop / cSell run ratio non-worsening.
+    "dignity_effort_warn_drop": 0.02,
+    "dignity_effort_fail_drop": 0.05,
+    "dignity_joker_drop_warn": 0.05,
+    "dignity_joker_drop_fail": 0.15,
+    "dignity_csell_warn_delta": 0.02,
+    "dignity_csell_fail_delta": 0.05,
+    # Diversity axis: >20% entropy/unique collapse or top5 share surge.
+    "diversity_relative_fail": 0.80,
+    "diversity_relative_warn": 0.90,
+    "diversity_top5_warn_delta": 0.05,
+    "diversity_top5_fail_delta": 0.10,
+    "diversity_top5_warn_ratio": 1.15,
+    "diversity_top5_fail_ratio": 1.25,
+    # Auxiliary health axis (optional files).
+    "steering_white_pass_pct": 82.0,
+    "steering_white_warn_pct": 75.0,
+    "steering_pol_e90_pass": 15.0,
+    "steering_pol_e90_warn": 10.0,
+    "steering_dorm_pass_pct": 5.0,
+    "steering_dorm_warn_pct": 20.0,
+    "exit_gap_min_mean_pwin_gain": 0.01,
+    "exit_gap_min_override_rate": 0.10,
+}
 
 
 def validate_compare_seed_prefix(seed_prefix: str) -> str:
@@ -114,6 +157,7 @@ def summarize_checkpoint_result(
     csell_events: int | None = None,
     csell_runs: int | None = None,
     games: int | None = None,
+    diversity: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate one checkpoint's outcomes and loss-postmortem records.
 
@@ -180,6 +224,14 @@ def summarize_checkpoint_result(
             if val is not None:
                 metric_values[metric].append(val)
     effort = {metric: _metric_summary(metric_values[metric]) for metric in EFFORT_METRICS}
+    if isinstance(diversity, dict):
+        div = dict(diversity)
+        for key in DIVERSITY_METRICS:
+            if key not in div:
+                div[key] = default_diversity_summary()[key]
+        div.setdefault("available", True)
+    else:
+        div = default_diversity_summary()
     return {
         "games": n_games,
         "wins": wins,
@@ -194,6 +246,7 @@ def summarize_checkpoint_result(
         "csell_run_ratio": round(csell_run_count / max(1, n_games), 6),
         "csell_run_pct": round(100.0 * csell_run_count / max(1, n_games), 2),
         "effort_metrics": effort,
+        "diversity": div,
     }
 
 
@@ -275,6 +328,659 @@ def format_scorecard(
             lines.append(
                 f"| {metric} {label} | {_fmt_num(display_b)}{suffix} | "
                 f"{_fmt_num(display_c)}{suffix} | {_fmt_num(delta)}{suffix} |"
+            )
+    b_div = baseline.get("diversity") or {}
+    c_div = candidate.get("diversity") or {}
+    for metric in DIVERSITY_METRICS:
+        b_val = _finite(b_div.get(metric))
+        c_val = _finite(c_div.get(metric))
+        is_share = metric == "top5_joker_share"
+        is_count = metric == "unique_jokers_held"
+        if is_share:
+            b_disp = b_val * 100.0 if b_val is not None else None
+            c_disp = c_val * 100.0 if c_val is not None else None
+            delta = (
+                (c_val - b_val) * 100.0
+                if b_val is not None and c_val is not None
+                else None
+            )
+            lines.append(
+                f"| {metric} | {_fmt_num(b_disp, digits=2)}% | "
+                f"{_fmt_num(c_disp, digits=2)}% | {_fmt_num(delta, digits=2)}pp |"
+            )
+        elif is_count:
+            delta = (
+                int(c_val) - int(b_val)
+                if b_val is not None and c_val is not None
+                else None
+            )
+            lines.append(
+                f"| {metric} | {int(b_val) if b_val is not None else 'n/a'} | "
+                f"{int(c_val) if c_val is not None else 'n/a'} | "
+                f"{delta if delta is not None else 'n/a'} |"
+            )
+        else:
+            delta = (
+                c_val - b_val
+                if b_val is not None and c_val is not None
+                else None
+            )
+            lines.append(
+                f"| {metric} | {_fmt_num(b_val, digits=3)} | "
+                f"{_fmt_num(c_val, digits=3)} | {_fmt_num(delta, digits=3)} |"
+            )
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Multi-axis promotion gate (positive-feedback growth + negative-feedback
+# dignity/diversity/aux safety brakes)
+# ---------------------------------------------------------------------------
+def _gate_check(
+    name: str,
+    status: str,
+    reason: str,
+    *,
+    baseline: Any = None,
+    candidate: Any = None,
+    delta: Any = None,
+) -> dict[str, Any]:
+    return {
+        "name": name,
+        "status": status,
+        "reason": reason,
+        "baseline": baseline,
+        "candidate": candidate,
+        "delta": delta,
+    }
+
+
+def _gate_from_thresholds(
+    name: str,
+    baseline: float | None,
+    candidate: float | None,
+    *,
+    warn_value: float,
+    fail_value: float,
+    higher_is_better: bool,
+    reason: str,
+    missing_reason: str,
+) -> dict[str, Any]:
+    if baseline is None or candidate is None:
+        return _gate_check(
+            name,
+            "WARN",
+            missing_reason,
+            baseline=baseline,
+            candidate=candidate,
+            delta=None,
+        )
+    delta = float(candidate) - float(baseline)
+    if higher_is_better:
+        if delta <= fail_value:
+            status = "FAIL"
+        elif delta <= warn_value:
+            status = "WARN"
+        else:
+            status = "PASS"
+    else:
+        if delta >= fail_value:
+            status = "FAIL"
+        elif delta >= warn_value:
+            status = "WARN"
+        else:
+            status = "PASS"
+    return _gate_check(
+        name,
+        status,
+        reason,
+        baseline=round(float(baseline), 6),
+        candidate=round(float(candidate), 6),
+        delta=round(delta, 6),
+    )
+
+
+def parse_steering_report(path: str | Path) -> dict[str, Any]:
+    """Parse the latest segment row from a convergence steering report (.txt)."""
+    p = Path(path)
+    if not p.exists():
+        return {"available": False, "reason": "file_missing", "source": p.name}
+    try:
+        text = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "available": False,
+            "reason": f"read_error:{type(exc).__name__}",
+            "source": p.name,
+        }
+    rows: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 12 or not parts[0].isdigit():
+            continue
+        try:
+            seg = int(parts[0])
+        except ValueError:
+            continue
+        white_match = re.search(r"(\d+(?:\.\d+)?)\s*%", parts[2])
+        white_pct = float(white_match.group(1)) if white_match else None
+        health = parts[6].split()
+        dorm_parts = parts[7].split()
+        pol_e90 = None
+        if len(health) >= 5:
+            try:
+                pol_e90 = float(health[4])
+            except ValueError:
+                pol_e90 = None
+        dorm_pct = None
+        if dorm_parts:
+            try:
+                dorm_pct = float(dorm_parts[0])
+            except ValueError:
+                dorm_pct = None
+        flags = [
+            f.strip() for f in parts[11].split(",") if f.strip()
+        ]
+        rows.append(
+            {
+                "segment": seg,
+                "best": bool(parts[1].strip().startswith("*")),
+                "white_win_pct": white_pct,
+                "pol_e90": pol_e90,
+                "dormant_pct": dorm_pct,
+                "flags": flags,
+            }
+        )
+    if not rows:
+        return {"available": False, "reason": "no_rows", "source": p.name}
+    latest = max(rows, key=lambda r: int(r["segment"]))
+    best_rows = [r for r in rows if r["best"]]
+    best = max(best_rows, key=lambda r: int(r["segment"])) if best_rows else None
+    out = {
+        "available": True,
+        "source": p.name,
+        "n_segments": len(rows),
+        "latest_segment": int(latest["segment"]),
+        "latest": latest,
+        "best": best,
+    }
+    return out
+
+
+def evaluate_promotion_gate(
+    baseline: dict[str, Any],
+    candidate: dict[str, Any],
+    *,
+    exit_audit_json: str | Path | None = None,
+    steering_report: str | Path | None = None,
+    thresholds: dict[str, float] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the 4-axis promotion gate and return PROMOTE / HOLD / REJECT."""
+    thr = dict(PROMOTION_GATE_THRESHOLDS)
+    if thresholds:
+        thr.update(thresholds)
+    axes: list[dict[str, Any]] = []
+
+    # 1. Growth axis (positive feedback).
+    growth_checks = [
+        _gate_from_thresholds(
+            "win_rate_pct",
+            _finite(baseline.get("win_rate_pct")),
+            _finite(candidate.get("win_rate_pct")),
+            warn_value=float(thr["growth_win_rate_warn_pp"]),
+            fail_value=float(thr["growth_win_rate_fail_pp"]),
+            higher_is_better=True,
+            reason=(
+                f"candidate win rate delta vs baseline: warn<={thr['growth_win_rate_warn_pp']}pp, "
+                f"fail<={thr['growth_win_rate_fail_pp']}pp"
+            ),
+            missing_reason="win_rate_pct unavailable",
+        ),
+        _gate_from_thresholds(
+            "mean_ante",
+            _finite(baseline.get("mean_ante")),
+            _finite(candidate.get("mean_ante")),
+            warn_value=float(thr["growth_mean_ante_warn"]),
+            fail_value=float(thr["growth_mean_ante_fail"]),
+            higher_is_better=True,
+            reason=(
+                f"candidate mean ante delta vs baseline: warn<={thr['growth_mean_ante_warn']}, "
+                f"fail<={thr['growth_mean_ante_fail']}"
+            ),
+            missing_reason="mean_ante unavailable",
+        ),
+    ]
+    axes.append(
+        {
+            "axis": "growth",
+            "label": "성장 축 (양의 피드백)",
+            "checks": growth_checks,
+        }
+    )
+
+    # 2. Dignity axis (negative feedback: combat quality).
+    b_eff = (baseline.get("effort_metrics") or {}).get(
+        "final_hand_effort_retained"
+    ) or {}
+    c_eff = (candidate.get("effort_metrics") or {}).get(
+        "final_hand_effort_retained"
+    ) or {}
+    dignity_checks = [
+        _gate_from_thresholds(
+            "final_hand_effort_retained",
+            _finite(b_eff.get("mean")),
+            _finite(c_eff.get("mean")),
+            warn_value=-float(thr["dignity_effort_warn_drop"]),
+            fail_value=-float(thr["dignity_effort_fail_drop"]),
+            higher_is_better=True,
+            reason=(
+                "final_hand_effort_retained mean must not worsen: "
+                f"warn drop>{thr['dignity_effort_warn_drop']}, "
+                f"fail drop>{thr['dignity_effort_fail_drop']}"
+            ),
+            missing_reason="final_hand_effort_retained mean unavailable",
+        )
+    ]
+    b_jd = (baseline.get("effort_metrics") or {}).get("joker_count_drop") or {}
+    c_jd = (candidate.get("effort_metrics") or {}).get("joker_count_drop") or {}
+    dignity_checks.append(
+        _gate_from_thresholds(
+            "joker_count_drop",
+            _finite(b_jd.get("mean")),
+            _finite(c_jd.get("mean")),
+            warn_value=float(thr["dignity_joker_drop_warn"]),
+            fail_value=float(thr["dignity_joker_drop_fail"]),
+            higher_is_better=False,
+            reason=(
+                "joker_count_drop mean must not worsen: "
+                f"warn delta>{thr['dignity_joker_drop_warn']}, "
+                f"fail delta>{thr['dignity_joker_drop_fail']}"
+            ),
+            missing_reason="joker_count_drop mean unavailable",
+        )
+    )
+    dignity_checks.append(
+        _gate_from_thresholds(
+            "csell_run_ratio",
+            _finite(baseline.get("csell_run_ratio")),
+            _finite(candidate.get("csell_run_ratio")),
+            warn_value=float(thr["dignity_csell_warn_delta"]),
+            fail_value=float(thr["dignity_csell_fail_delta"]),
+            higher_is_better=False,
+            reason=(
+                "cSell combat panic-sell run ratio must not surge: "
+                f"warn delta>{thr['dignity_csell_warn_delta']}, "
+                f"fail delta>{thr['dignity_csell_fail_delta']}"
+            ),
+            missing_reason="csell_run_ratio unavailable",
+        )
+    )
+    axes.append(
+        {
+            "axis": "dignity",
+            "label": "품격 축 (음의 피드백)",
+            "checks": dignity_checks,
+        }
+    )
+
+    # 3. Diversity axis (mode-collapse prevention).
+    b_div = baseline.get("diversity") or {}
+    c_div = candidate.get("diversity") or {}
+    div_checks: list[dict[str, Any]] = []
+    for metric in ("joker_entropy_bits", "unique_jokers_held"):
+        b_val = _finite(b_div.get(metric))
+        c_val = _finite(c_div.get(metric))
+        if b_val is None or c_val is None or b_val <= 0.0:
+            if b_val is not None and c_val is not None and b_val == 0.0 and c_val == 0.0:
+                div_checks.append(
+                    _gate_check(
+                        metric,
+                        "WARN",
+                        "no joker diversity samples (baseline and candidate are zero)",
+                        baseline=b_val,
+                        candidate=c_val,
+                        delta=0.0,
+                    )
+                )
+            else:
+                div_checks.append(
+                    _gate_check(
+                        metric,
+                        "WARN",
+                        "diversity metric unavailable",
+                        baseline=b_val,
+                        candidate=c_val,
+                        delta=None,
+                    )
+                )
+            continue
+        ratio = float(c_val) / float(b_val)
+        if ratio < float(thr["diversity_relative_fail"]):
+            status = "FAIL"
+        elif ratio < float(thr["diversity_relative_warn"]):
+            status = "WARN"
+        else:
+            status = "PASS"
+        div_checks.append(
+            _gate_check(
+                metric,
+                status,
+                (
+                    f"relative ratio={ratio:.3f} vs baseline "
+                    f"(fail<{thr['diversity_relative_fail']}, "
+                    f"warn<{thr['diversity_relative_warn']})"
+                ),
+                baseline=round(float(b_val), 6),
+                candidate=round(float(c_val), 6),
+                delta=round(float(c_val) - float(b_val), 6),
+            )
+        )
+    b_top5 = _finite(b_div.get("top5_joker_share"))
+    c_top5 = _finite(c_div.get("top5_joker_share"))
+    if b_top5 is None or c_top5 is None:
+        div_checks.append(
+            _gate_check(
+                "top5_joker_share",
+                "WARN",
+                "top5_joker_share unavailable",
+                baseline=b_top5,
+                candidate=c_top5,
+                delta=None,
+            )
+        )
+    else:
+        top5_delta = float(c_top5) - float(b_top5)
+        top5_ratio = (
+            float(c_top5) / float(b_top5) if float(b_top5) > 0.0 else None
+        )
+        if top5_delta >= float(thr["diversity_top5_fail_delta"]) or (
+            top5_ratio is not None
+            and top5_ratio >= float(thr["diversity_top5_fail_ratio"])
+        ):
+            status = "FAIL"
+        elif top5_delta >= float(thr["diversity_top5_warn_delta"]) or (
+            top5_ratio is not None
+            and top5_ratio >= float(thr["diversity_top5_warn_ratio"])
+        ):
+            status = "WARN"
+        else:
+            status = "PASS"
+        div_checks.append(
+            _gate_check(
+                "top5_joker_share",
+                status,
+                (
+                    f"delta={top5_delta:.3f}, ratio="
+                    f"{top5_ratio if top5_ratio is not None else 'n/a'}; "
+                    f"fail delta>={thr['diversity_top5_fail_delta']} or "
+                    f"ratio>={thr['diversity_top5_fail_ratio']}"
+                ),
+                baseline=round(float(b_top5), 6),
+                candidate=round(float(c_top5), 6),
+                delta=round(top5_delta, 6),
+            )
+        )
+    axes.append(
+        {
+            "axis": "diversity",
+            "label": "다양성 축 (붕괴 방지)",
+            "checks": div_checks,
+        }
+    )
+
+    # 4. Auxiliary health axis (optional files only).
+    aux_checks: list[dict[str, Any]] = []
+    if exit_audit_json is not None:
+        audit_path = Path(exit_audit_json)
+        if not audit_path.exists():
+            aux_checks.append(
+                _gate_check(
+                    "exit_audit_status",
+                    "WARN",
+                    f"exit audit file missing: {audit_path.name}",
+                )
+            )
+        else:
+            try:
+                audit = json.loads(audit_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                aux_checks.append(
+                    _gate_check(
+                        "exit_audit_status",
+                        "WARN",
+                        f"exit audit unreadable: {type(exc).__name__}",
+                    )
+                )
+                audit = None
+            if isinstance(audit, dict):
+                audit_status = str(audit.get("status", "UNKNOWN")).upper()
+                if audit_status == "PASS":
+                    st = "PASS"
+                elif audit_status == "WARN":
+                    st = "WARN"
+                else:
+                    st = "FAIL"
+                audit_warnings = [
+                    str(w.get("code")) for w in (audit.get("warnings") or [])
+                    if isinstance(w, dict)
+                ]
+                aux_checks.append(
+                    _gate_check(
+                        "exit_audit_status",
+                        st,
+                        f"exit audit status={audit_status}; warnings={audit_warnings[:5]}",
+                        candidate=audit_status,
+                    )
+                )
+                gap = (audit.get("checks") or {}).get("teacher_student_gap")
+                if isinstance(gap, dict) and gap.get("available"):
+                    mean_gain = _finite(gap.get("mean_pwin_gain"))
+                    override_rate = _finite(
+                        gap.get("non_top1_override_rate")
+                    )
+                    low = (
+                        "TEACHER_GAP_LOW" in audit_warnings
+                        or (
+                            mean_gain is not None
+                            and mean_gain < float(thr["exit_gap_min_mean_pwin_gain"])
+                        )
+                        or (
+                            override_rate is not None
+                            and override_rate
+                            < float(thr["exit_gap_min_override_rate"])
+                        )
+                    )
+                    aux_checks.append(
+                        _gate_check(
+                            "teacher_student_gap",
+                            "WARN" if low else "PASS",
+                            (
+                                f"mean_pwin_gain={mean_gain}, "
+                                f"non_top1_override_rate={override_rate} "
+                                f"(min mean gain={thr['exit_gap_min_mean_pwin_gain']}, "
+                                f"min override={thr['exit_gap_min_override_rate']})"
+                            ),
+                            baseline=float(thr["exit_gap_min_mean_pwin_gain"]),
+                            candidate=mean_gain,
+                        )
+                    )
+                else:
+                    aux_checks.append(
+                        _gate_check(
+                            "teacher_student_gap",
+                            "WARN",
+                            "teacher_student_gap unavailable in exit audit JSON",
+                        )
+                    )
+    if steering_report is not None:
+        parsed = parse_steering_report(steering_report)
+        if not parsed.get("available"):
+            aux_checks.append(
+                _gate_check(
+                    "steering_report",
+                    "WARN",
+                    f"steering report unavailable ({parsed.get('reason')})",
+                )
+            )
+        else:
+            latest = parsed.get("latest") or {}
+            white = _finite(latest.get("white_win_pct"))
+            pol = _finite(latest.get("pol_e90"))
+            dorm = _finite(latest.get("dormant_pct"))
+            if white is None:
+                white_status = "WARN"
+                white_reason = "White-100 unavailable"
+            elif white < float(thr["steering_white_warn_pct"]):
+                white_status = "FAIL"
+                white_reason = (
+                    f"White-100={white:.1f}% < "
+                    f"{thr['steering_white_warn_pct']}%"
+                )
+            elif white < float(thr["steering_white_pass_pct"]):
+                white_status = "WARN"
+                white_reason = (
+                    f"White-100={white:.1f}% < guard "
+                    f"{thr['steering_white_pass_pct']}%"
+                )
+            else:
+                white_status = "PASS"
+                white_reason = f"White-100={white:.1f}%"
+            aux_checks.append(
+                _gate_check(
+                    "steering_white_100",
+                    white_status,
+                    white_reason,
+                    candidate=white,
+                )
+            )
+            if pol is None:
+                pol_status = "WARN"
+                pol_reason = "polE90 unavailable"
+            elif pol < float(thr["steering_pol_e90_warn"]):
+                pol_status = "FAIL"
+                pol_reason = (
+                    f"polE90={pol:.2f} < {thr['steering_pol_e90_warn']}"
+                )
+            elif pol < float(thr["steering_pol_e90_pass"]):
+                pol_status = "WARN"
+                pol_reason = (
+                    f"polE90={pol:.2f} < {thr['steering_pol_e90_pass']}"
+                )
+            else:
+                pol_status = "PASS"
+                pol_reason = f"polE90={pol:.2f}"
+            aux_checks.append(
+                _gate_check(
+                    "steering_pol_e90",
+                    pol_status,
+                    pol_reason,
+                    candidate=pol,
+                )
+            )
+            if dorm is None:
+                dorm_status = "WARN"
+                dorm_reason = "dorm% unavailable"
+            elif dorm >= float(thr["steering_dorm_warn_pct"]):
+                dorm_status = "FAIL"
+                dorm_reason = (
+                    f"dorm%={dorm:.2f} >= {thr['steering_dorm_warn_pct']}"
+                )
+            elif dorm >= float(thr["steering_dorm_pass_pct"]):
+                dorm_status = "WARN"
+                dorm_reason = (
+                    f"dorm%={dorm:.2f} >= {thr['steering_dorm_pass_pct']}"
+                )
+            else:
+                dorm_status = "PASS"
+                dorm_reason = f"dorm%={dorm:.2f}"
+            aux_checks.append(
+                _gate_check(
+                    "steering_dorm",
+                    dorm_status,
+                    dorm_reason,
+                    candidate=dorm,
+                )
+            )
+    if aux_checks:
+        axes.append(
+            {
+                "axis": "aux_health",
+                "label": "보조 건전성 축 (선택 파일)",
+                "checks": aux_checks,
+            }
+        )
+    else:
+        axes.append(
+            {
+                "axis": "aux_health",
+                "label": "보조 건전성 축 (선택 파일)",
+                "checks": [
+                    _gate_check(
+                        "optional_files",
+                        "SKIP",
+                        "exit-audit-json / steering-report not provided",
+                    )
+                ],
+            }
+        )
+
+    for axis in axes:
+        statuses = [str(c.get("status")) for c in axis["checks"]]
+        if "FAIL" in statuses:
+            axis["status"] = "FAIL"
+        elif "WARN" in statuses:
+            axis["status"] = "WARN"
+        elif statuses and all(s == "SKIP" for s in statuses):
+            axis["status"] = "SKIP"
+        else:
+            axis["status"] = "PASS"
+    active_statuses = [
+        str(c.get("status"))
+        for axis in axes
+        for c in axis["checks"]
+        if str(c.get("status")) != "SKIP"
+    ]
+    if "FAIL" in active_statuses:
+        verdict = "REJECT"
+    elif "WARN" in active_statuses:
+        verdict = "HOLD"
+    else:
+        verdict = "PROMOTE"
+    reasons = [
+        f"{axis['axis']}/{check['name']}={check['status']}: {check['reason']}"
+        for axis in axes
+        for check in axis["checks"]
+        if str(check.get("status")) != "PASS"
+    ]
+    return {
+        "verdict": verdict,
+        "active_checks": len(active_statuses),
+        "axes": axes,
+        "reasons": reasons,
+        "thresholds": {
+            k: thr[k]
+            for k in sorted(thr)
+        },
+    }
+
+
+def format_promotion_gate(gate: dict[str, Any]) -> str:
+    """Render the multi-axis promotion gate as a markdown table."""
+    lines = [
+        "## Promotion Gate",
+        f"- Verdict: **{gate.get('verdict')}**",
+        f"- Active checks: {int(gate.get('active_checks', 0) or 0)}",
+        "",
+        "| Axis | Check | Status | Baseline | Candidate | Delta | Reason |",
+        "| --- | --- | --- | ---: | ---: | ---: | --- |",
+    ]
+    for axis in gate.get("axes") or []:
+        for check in axis.get("checks") or []:
+            lines.append(
+                f"| {axis.get('axis')} | {check.get('name')} | "
+                f"{check.get('status')} | {_fmt_num(check.get('baseline'))} | "
+                f"{_fmt_num(check.get('candidate'))} | {_fmt_num(check.get('delta'))} | "
+                f"{check.get('reason')} |"
             )
     return "\n".join(lines)
 
@@ -409,6 +1115,7 @@ def evaluate_checkpoint(
         else -1
     )
     tracker = MissedOneshotTracker()
+    diversity_tracker = EvalDiversityTracker()
     while not arena.is_done:
         k = int(arena.write_batch_into(obs, masks))
         if k <= 0:
@@ -513,8 +1220,9 @@ def evaluate_checkpoint(
                 is_verdant_leaf_k = (
                     group_f[:k, boss_group_offset + verdant_leaf_feat_idx] >= 0.5
                 ) & (group_f[:k, boss_group_offset + 57] < 0.5)
+            active_seeds_k = arena.active_seeds()
             tracker.record_batch(
-                arena.active_seeds(),
+                active_seeds_k,
                 phases_k,
                 play_f[:k],
                 play_c[:k],
@@ -522,6 +1230,12 @@ def evaluate_checkpoint(
                 chosen_play_slot_by_row,
                 hands_left_k,
                 is_verdant_leaf=is_verdant_leaf_k,
+            )
+            diversity_tracker.record_batch(
+                active_seeds_k,
+                actions_np,
+                cat_f=cat_f[:k],
+                pad_f=pad_f[:k],
             )
             batch_ms = 0.0
         arena.step_batch_pointer(
@@ -534,6 +1248,7 @@ def evaluate_checkpoint(
     summary = json.loads(arena.summary_json())
     outcomes = summary.get("outcomes") or []
     missed = tracker.finalize(outcomes)
+    diversity = diversity_tracker.finalize(outcomes)
     raw_records = json.loads(arena.take_postmortem_records_json())
     result = summarize_checkpoint_result(
         outcomes,
@@ -541,6 +1256,7 @@ def evaluate_checkpoint(
         csell_events=int(missed.get("combat_sell_joker_count", 0)),
         csell_runs=int(missed.get("combat_sell_joker_runs", 0)),
         games=int(summary.get("games", num_seeds)),
+        diversity=diversity,
     )
     result["checkpoint"] = str(checkpoint)
     result["seed_prefix"] = prefix
@@ -571,6 +1287,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--optimize-order", action="store_true", default=False)
     parser.add_argument("--use-ema", action="store_true", default=False)
+    parser.add_argument(
+        "--promotion-gate",
+        action="store_true",
+        default=False,
+        help="Run the 4-axis PROMOTE/HOLD/REJECT gate on the scorecard.",
+    )
+    parser.add_argument(
+        "--exit-audit-json",
+        default=None,
+        help="Optional exit_dataset_audit.py JSON for the auxiliary health axis.",
+    )
+    parser.add_argument(
+        "--steering-report",
+        default=None,
+        help="Optional steering report .txt for White-100/polE90/dorm%% health.",
+    )
     parser.add_argument("--json", action="store_true", default=False)
     return parser
 
@@ -599,24 +1331,39 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"[compare] rejected: {exc}", file=sys.stderr)
         return 2
+    gate = None
+    if bool(args.promotion_gate):
+        gate = evaluate_promotion_gate(
+            baseline,
+            candidate,
+            exit_audit_json=args.exit_audit_json,
+            steering_report=args.steering_report,
+        )
     if bool(args.json):
+        payload: dict[str, Any] = {
+            "baseline": baseline,
+            "candidate": candidate,
+        }
+        if gate is not None:
+            payload["promotion_gate"] = gate
         print(
             json.dumps(
-                {"baseline": baseline, "candidate": candidate},
+                payload,
                 indent=2,
                 sort_keys=True,
                 ensure_ascii=False,
             )
         )
     else:
-        print(
-            format_scorecard(
-                baseline,
-                candidate,
-                baseline_name=Path(str(args.baseline_ckpt)).name,
-                candidate_name=Path(str(args.candidate_ckpt)).name,
-            )
+        text = format_scorecard(
+            baseline,
+            candidate,
+            baseline_name=Path(str(args.baseline_ckpt)).name,
+            candidate_name=Path(str(args.candidate_ckpt)).name,
         )
+        if gate is not None:
+            text = text + "\n\n" + format_promotion_gate(gate)
+        print(text)
     return 0
 
 

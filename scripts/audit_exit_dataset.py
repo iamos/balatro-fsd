@@ -37,7 +37,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Fail-fast pre-training health gate for ExIt NPZ/JSONL datasets: "
             "NaN/Inf, valid_mask invalid rate, aborted_frac, guard_overrides, "
-            "seed isolation, action collapse, and non-combat SellJoker surge."
+            "seed isolation, action collapse, non-combat SellJoker surge, and "
+            "Teacher-Student Gap saturation (TEACHER_GAP_LOW)."
         )
     )
     parser.add_argument(
@@ -98,6 +99,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-best-action-share-warn", type=float, default=0.65)
     parser.add_argument("--max-top-transition-share-warn", type=float, default=0.90)
     parser.add_argument("--max-category-transition-share-warn", type=float, default=0.98)
+    parser.add_argument("--min-teacher-gap-samples", type=int, default=20)
+    parser.add_argument("--min-mean-pwin-gain-warn", type=float, default=0.01)
+    parser.add_argument("--min-non-top1-override-rate-warn", type=float, default=0.10)
+    parser.add_argument("--teacher-gap-tie-pwin-eps", type=float, default=1.0e-4)
     return parser
 
 
@@ -128,6 +133,12 @@ def main(argv: list[str] | None = None) -> int:
         max_category_transition_share_warn=float(
             args.max_category_transition_share_warn
         ),
+        min_teacher_gap_samples=max(0, int(args.min_teacher_gap_samples)),
+        min_mean_pwin_gain_warn=float(args.min_mean_pwin_gain_warn),
+        min_non_top1_override_rate_warn=float(
+            args.min_non_top1_override_rate_warn
+        ),
+        teacher_gap_tie_pwin_eps=float(args.teacher_gap_tie_pwin_eps),
         max_runtime_s=float(args.max_runtime_s),
     )
     try:

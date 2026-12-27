@@ -490,6 +490,149 @@ class TestExitDatasetAudit(unittest.TestCase):
             gated_plan["paths"]["exit_audit_report"],
         )
 
+    def _write_gap_dataset(
+        self, path: Path, *, saturated_gain: bool = False, saturated_override: bool = False
+    ) -> Path:
+        n = 30
+        accepted = [1] * 20 + [0] * 10
+        categories = (
+            ["combat_critical"] * 10
+            + ["shop_decision"] * 10
+            + ["boss_blunder"] * 10
+        )
+        action_types = np.tile(np.asarray([3, 4], dtype=np.uint8), (n, 1))
+        if saturated_override:
+            prior = np.tile(np.asarray([-0.9, -0.1], dtype=np.float32), (n, 1))
+        else:
+            prior = np.tile(np.asarray([-0.1, -0.9], dtype=np.float32), (n, 1))
+        mean_pwin = np.zeros((n, 2), dtype=np.float32)
+        orig_p = np.zeros((n,), dtype=np.float64)
+        best_p = np.zeros((n,), dtype=np.float64)
+        clear = np.zeros((n, 2), dtype=np.float32)
+        ratio = np.zeros((n, 2), dtype=np.float32)
+        # 20 accepted rows: 10 combat + 10 shop.
+        if saturated_gain:
+            mean_pwin[:20, 0] = 0.20
+            mean_pwin[:20, 1] = 0.2005
+            orig_p[:20] = 0.20
+            best_p[:20] = 0.2005
+        else:
+            mean_pwin[:20, 0] = 0.20
+            mean_pwin[:20, 1] = 0.25
+            orig_p[:20] = 0.20
+            best_p[:20] = 0.25
+        clear[:10, 0] = 0.20
+        clear[:10, 1] = 0.40
+        ratio[:20, 0] = 0.10
+        ratio[:20, 1] = 0.20
+        # 10 rejected combat p_win=0 tie rows (Type B).
+        mean_pwin[20:, 0] = 0.0
+        mean_pwin[20:, 1] = 0.0
+        clear[10:20, :] = 0.0
+        ratio[20:, 0] = 0.20
+        ratio[20:, 1] = 0.50
+        extra = {
+            "categories": np.asarray(categories, dtype=str),
+            "accepted": np.asarray(accepted, dtype=np.uint8),
+            "is_accepted": np.asarray(accepted, dtype=np.uint8),
+            "orig_mean_pwin": orig_p,
+            "best_mean_pwin": best_p,
+            "candidate_mean_pwin": mean_pwin,
+            "candidate_clear_rate": clear,
+            "candidate_final_score_ratio": ratio,
+            "best_action_type": np.full((n,), 4, dtype=np.uint8),
+            "orig_action_type": np.full((n,), 3, dtype=np.uint8),
+        }
+        path = _write_dataset(
+            path,
+            n=n,
+            accepted=accepted,
+            action_types=action_types,
+            prior_logp=prior,
+            categories=categories,
+            extra=extra,
+        )
+        _write_guard_report(path, 0)
+        return path
+
+    def test_teacher_student_gap_metrics_and_teacher_gap_low_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            thr = ExitDatasetAuditThresholds(
+                max_best_action_share_warn=1.01,
+                max_top_transition_share_warn=1.01,
+                max_category_transition_share_warn=1.01,
+            )
+            normal_path = self._write_gap_dataset(tmp / "gap_normal.npz")
+            normal = audit_exit_dataset(normal_path, thresholds=thr)
+            self.assertEqual(normal["status"], "PASS", normal)
+            gap = normal["checks"]["teacher_student_gap"]
+            self.assertTrue(gap["available"])
+            self.assertEqual(gap["accepted_samples"], 20)
+            self.assertAlmostEqual(gap["mean_pwin_gain"], 0.05, places=6)
+            self.assertAlmostEqual(gap["median_pwin_gain"], 0.05, places=6)
+            self.assertEqual(gap["override_samples"], 20)
+            self.assertAlmostEqual(gap["non_top1_override_rate"], 1.0, places=6)
+            self.assertEqual(gap["combat_accepted_samples"], 10)
+            self.assertAlmostEqual(gap["clear_rate_lift"], 0.2, places=6)
+            self.assertEqual(gap["tie_score_ratio_samples"], 10)
+            self.assertAlmostEqual(gap["tie_score_ratio_lift"], 0.3, places=6)
+            self.assertNotIn(
+                "TEACHER_GAP_LOW",
+                [w["code"] for w in normal["warnings"]],
+            )
+            text = format_human_summary(normal)
+            self.assertIn("teacher_student_gap", text)
+            self.assertIn("mean_pwin_gain=0.05", text)
+
+            low_gain_path = self._write_gap_dataset(
+                tmp / "gap_low_gain.npz", saturated_gain=True
+            )
+            low_gain = audit_exit_dataset(low_gain_path, thresholds=thr)
+            self.assertEqual(low_gain["status"], "WARN", low_gain)
+            low_gap = low_gain["checks"]["teacher_student_gap"]
+            self.assertAlmostEqual(low_gap["mean_pwin_gain"], 0.0005, places=6)
+            self.assertTrue(
+                any(w["code"] == "TEACHER_GAP_LOW" for w in low_gain["warnings"])
+            )
+
+            low_override_path = self._write_gap_dataset(
+                tmp / "gap_low_override.npz", saturated_override=True
+            )
+            low_override = audit_exit_dataset(low_override_path, thresholds=thr)
+            self.assertEqual(low_override["status"], "WARN", low_override)
+            low_ov = low_override["checks"]["teacher_student_gap"]
+            self.assertAlmostEqual(low_ov["non_top1_override_rate"], 0.0, places=6)
+            self.assertTrue(
+                any(w["code"] == "TEACHER_GAP_LOW" for w in low_override["warnings"])
+            )
+            # CLI threshold override can silence the saturation warning.
+            script = _load_script("audit_exit_dataset")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = script.main(
+                    [
+                        str(low_gain_path),
+                        "--min-mean-pwin-gain-warn",
+                        "0.0",
+                        "--min-non-top1-override-rate-warn",
+                        "0.0",
+                        "--max-best-action-share-warn",
+                        "1.01",
+                        "--max-top-transition-share-warn",
+                        "1.01",
+                        "--max-category-transition-share-warn",
+                        "1.01",
+                        "--json-only",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertNotIn(
+                "TEACHER_GAP_LOW",
+                [w["code"] for w in payload["warnings"]],
+            )
+
     def test_jsonl_fallback_and_optional_thresholds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

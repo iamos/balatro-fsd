@@ -65,6 +65,15 @@ FORBIDDEN_SEED_MARKERS = (
 )
 _EXIT_SEED_RE = re.compile(r"^EXIT_TRAIN_(0|[1-9][0-9]*)$")
 
+COMBAT_CATEGORIES = frozenset(
+    {
+        "combat_panic_sell",
+        "missed_lethal_discard",
+        "boss_blunder",
+        "combat_critical",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ExitDatasetAuditThresholds:
@@ -85,6 +94,11 @@ class ExitDatasetAuditThresholds:
     max_top_transition_share_warn: float = 0.90
     max_category_transition_share_warn: float = 0.98
     min_category_transition_samples: int = 20
+    # Teacher-Student Gap saturation warning thresholds (TEACHER_GAP_LOW).
+    min_teacher_gap_samples: int = 20
+    min_mean_pwin_gain_warn: float = 0.01
+    min_non_top1_override_rate_warn: float = 0.10
+    teacher_gap_tie_pwin_eps: float = 1.0e-4
     max_runtime_s: float = 10.0
 
 
@@ -383,6 +397,494 @@ def _issue(code: str, message: str, details: Mapping[str, Any] | None = None) ->
     if details:
         out["details"] = dict(details)
     return out
+
+
+def _teacher_gap_template() -> dict[str, Any]:
+    return {
+        "available": False,
+        "source": None,
+        "accepted_samples": 0,
+        "mean_pwin_gain": None,
+        "median_pwin_gain": None,
+        "non_top1_override_rate": None,
+        "override_samples": 0,
+        "combat_accepted_samples": 0,
+        "clear_rate_lift": None,
+        "tie_score_ratio_samples": 0,
+        "tie_score_ratio_lift": None,
+        "thresholds": None,
+    }
+
+
+def _summarize_mean_median(values: list[float]) -> tuple[float | None, float | None]:
+    clean = [float(v) for v in values if math.isfinite(float(v))]
+    if not clean:
+        return None, None
+    arr = np.asarray(clean, dtype=np.float64)
+    return round(float(arr.mean()), 6), round(float(np.median(arr)), 6)
+
+
+def _teacher_gap_warnings(
+    gap: Mapping[str, Any], thresholds: ExitDatasetAuditThresholds
+) -> list[dict[str, Any]]:
+    if not bool(gap.get("available")):
+        return []
+    samples = int(gap.get("accepted_samples", 0) or 0)
+    if samples < max(1, int(thresholds.min_teacher_gap_samples)):
+        return []
+    mean_gain = gap.get("mean_pwin_gain")
+    override_rate = gap.get("non_top1_override_rate")
+    low_reasons: list[str] = []
+    if mean_gain is not None and float(mean_gain) < float(
+        thresholds.min_mean_pwin_gain_warn
+    ):
+        low_reasons.append(
+            f"mean_pwin_gain={float(mean_gain):.6f} < "
+            f"{float(thresholds.min_mean_pwin_gain_warn):.6f}"
+        )
+    if override_rate is not None and float(override_rate) < float(
+        thresholds.min_non_top1_override_rate_warn
+    ):
+        low_reasons.append(
+            f"non_top1_override_rate={float(override_rate):.6f} < "
+            f"{float(thresholds.min_non_top1_override_rate_warn):.6f}"
+        )
+    if not low_reasons:
+        return []
+    return [
+        _issue(
+            "TEACHER_GAP_LOW",
+            "Teacher-Student gap is abnormally low (search engine saturation): "
+            + "; ".join(low_reasons),
+            {
+                "accepted_samples": samples,
+                "mean_pwin_gain": mean_gain,
+                "non_top1_override_rate": override_rate,
+                "min_mean_pwin_gain_warn": float(
+                    thresholds.min_mean_pwin_gain_warn
+                ),
+                "min_non_top1_override_rate_warn": float(
+                    thresholds.min_non_top1_override_rate_warn
+                ),
+            },
+        )
+    ]
+
+
+def _compute_teacher_student_gap_npz(
+    arrays: Mapping[str, Any],
+    thresholds: ExitDatasetAuditThresholds,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compute Teacher-Student Gap metrics from NPZ candidate/row arrays.
+
+    Definitions:
+      * mean/median_pwin_gain (accepted): teacher best_mean_pwin minus
+        student orig_mean_pwin.
+      * non_top1_override_rate (accepted): teacher best action tuple differs
+        from the student top-1 candidate (argmax candidate_prior_logp over
+        active valid candidates). Action tuple fields are (action_type,
+        entity_slot, card_mask, target_mask) when present, else action_type.
+      * clear_rate_lift (combat accepted): candidate_clear_rate[best] -
+        candidate_clear_rate[orig].
+      * tie_score_ratio_lift (combat p_win=0 tie rows): best minus original
+        candidate_final_score_ratio among rows whose active candidate p_win
+        spread is below teacher_gap_tie_pwin_eps with max p_win <= 0.
+    """
+    out = _teacher_gap_template()
+    out["source"] = "npz"
+    out["thresholds"] = {
+        "min_teacher_gap_samples": int(thresholds.min_teacher_gap_samples),
+        "min_mean_pwin_gain_warn": float(thresholds.min_mean_pwin_gain_warn),
+        "min_non_top1_override_rate_warn": float(
+            thresholds.min_non_top1_override_rate_warn
+        ),
+        "tie_pwin_eps": float(thresholds.teacher_gap_tie_pwin_eps),
+    }
+    if "candidate_mean_pwin" not in arrays or "candidate_prior_logp" not in arrays:
+        return out, []
+    mean_pwin = np.asarray(arrays["candidate_mean_pwin"], dtype=np.float64)
+    prior = np.asarray(arrays["candidate_prior_logp"], dtype=np.float64)
+    if mean_pwin.ndim != 2 or prior.ndim != 2 or mean_pwin.shape != prior.shape:
+        return out, []
+    n, m = int(mean_pwin.shape[0]), int(mean_pwin.shape[1])
+    if n <= 0 or m <= 0:
+        return out, []
+    out["available"] = True
+    if "candidate_action_types" in arrays:
+        action_types = np.asarray(arrays["candidate_action_types"], dtype=np.int64)
+        if action_types.shape != mean_pwin.shape:
+            action_types = np.zeros_like(mean_pwin, dtype=np.int64)
+    else:
+        action_types = np.zeros_like(mean_pwin, dtype=np.int64)
+    valid = (
+        np.asarray(arrays["candidate_valid_mask"], dtype=np.int64) > 0
+        if "candidate_valid_mask" in arrays
+        and np.asarray(arrays["candidate_valid_mask"]).shape == mean_pwin.shape
+        else np.ones(mean_pwin.shape, dtype=bool)
+    )
+    if "candidate_count" in arrays:
+        cc = np.asarray(arrays["candidate_count"], dtype=np.int64).reshape(-1)
+        if cc.size == n:
+            cols = np.arange(m, dtype=np.int64)[None, :]
+            valid = valid & (cols < np.maximum(0, cc)[:, None])
+    row_idx = np.arange(n)
+
+    optional_pairs = (
+        ("candidate_entity_slots", "orig_entity_slot", "best_entity_slot"),
+        ("candidate_card_masks", "orig_card_mask", "best_card_mask"),
+        ("candidate_target_masks", "orig_target_mask", "best_target_mask"),
+    )
+    present_optional: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for cand_key, orig_key, best_key in optional_pairs:
+        if (
+            cand_key in arrays
+            and np.asarray(arrays[cand_key]).shape == mean_pwin.shape
+            and orig_key in arrays
+            and best_key in arrays
+        ):
+            present_optional.append(
+                (
+                    np.asarray(arrays[cand_key], dtype=np.int64),
+                    np.asarray(arrays[orig_key], dtype=np.int64).reshape(-1),
+                    np.asarray(arrays[best_key], dtype=np.int64).reshape(-1),
+                )
+            )
+
+    orig_at = (
+        np.asarray(arrays["orig_action_type"], dtype=np.int64).reshape(-1)
+        if "orig_action_type" in arrays and np.asarray(arrays["orig_action_type"]).size == n
+        else None
+    )
+    best_at = (
+        np.asarray(arrays["best_action_type"], dtype=np.int64).reshape(-1)
+        if "best_action_type" in arrays and np.asarray(arrays["best_action_type"]).size == n
+        else None
+    )
+    if orig_at is not None:
+        orig_match = valid & (action_types == orig_at[:, None])
+        for cand_arr, orig_arr, _best_arr in present_optional:
+            orig_match &= cand_arr == orig_arr[:, None]
+        has_orig_match = orig_match.any(axis=1)
+        orig_idx = np.where(has_orig_match, np.argmax(orig_match, axis=1), 0)
+    else:
+        orig_idx = np.zeros(n, dtype=np.int64)
+    if best_at is not None:
+        best_match = valid & (action_types == best_at[:, None])
+        for cand_arr, _orig_arr, best_arr in present_optional:
+            best_match &= cand_arr == best_arr[:, None]
+        has_best_match = best_match.any(axis=1)
+        best_mean_row = (
+            np.asarray(arrays["best_mean_pwin"], dtype=np.float64).reshape(-1)
+            if "best_mean_pwin" in arrays and np.asarray(arrays["best_mean_pwin"]).size == n
+            else None
+        )
+        if best_mean_row is not None:
+            diff = np.where(
+                best_match,
+                np.abs(mean_pwin - best_mean_row[:, None]),
+                np.inf,
+            )
+            matched_idx = np.argmin(diff, axis=1)
+        else:
+            matched_idx = np.argmax(best_match, axis=1)
+    else:
+        has_best_match = np.zeros(n, dtype=bool)
+        matched_idx = np.zeros(n, dtype=np.int64)
+    has_valid_row = valid.any(axis=1)
+    fallback_best_idx = np.argmax(
+        np.where(valid & np.isfinite(mean_pwin), mean_pwin, -np.inf), axis=1
+    )
+    best_idx = np.where(
+        has_best_match,
+        matched_idx,
+        np.where(has_valid_row, fallback_best_idx, 0),
+    )
+    has_best = has_best_match | has_valid_row
+
+    if "is_accepted" in arrays and np.asarray(arrays["is_accepted"]).size == n:
+        accepted_mask = np.asarray(arrays["is_accepted"], dtype=np.int64).reshape(-1) != 0
+    elif "accepted" in arrays and np.asarray(arrays["accepted"]).size == n:
+        accepted_mask = np.asarray(arrays["accepted"], dtype=np.int64).reshape(-1) != 0
+    else:
+        accepted_mask = np.zeros(n, dtype=bool)
+
+    # 1) mean/median p_win gain on accepted rows.
+    orig_p = (
+        np.asarray(arrays["orig_mean_pwin"], dtype=np.float64).reshape(-1)
+        if "orig_mean_pwin" in arrays and np.asarray(arrays["orig_mean_pwin"]).size == n
+        else mean_pwin[row_idx, orig_idx]
+    )
+    best_p = (
+        np.asarray(arrays["best_mean_pwin"], dtype=np.float64).reshape(-1)
+        if "best_mean_pwin" in arrays and np.asarray(arrays["best_mean_pwin"]).size == n
+        else mean_pwin[row_idx, best_idx]
+    )
+    gain_mask = accepted_mask & has_best & np.isfinite(orig_p) & np.isfinite(best_p)
+    gains = (best_p - orig_p)[gain_mask]
+    mean_gain, median_gain = _summarize_mean_median(gains.tolist())
+    out["accepted_samples"] = int(gains.size)
+    out["mean_pwin_gain"] = mean_gain
+    out["median_pwin_gain"] = median_gain
+
+    # 2) non-top1 override rate on accepted rows.
+    legal_prior = valid & np.isfinite(prior)
+    has_top1 = legal_prior.any(axis=1)
+    top1_idx = np.argmax(
+        np.where(legal_prior, prior, -np.inf), axis=1
+    )
+    override_mask = accepted_mask & has_best & has_top1
+    override_rows = override_mask.copy()
+    best_at_row = action_types[row_idx, best_idx]
+    top1_at_row = action_types[row_idx, top1_idx]
+    override = best_at_row != top1_at_row
+    for cand_arr, _orig_arr, _best_arr in present_optional:
+        override |= cand_arr[row_idx, best_idx] != cand_arr[row_idx, top1_idx]
+    override &= override_mask
+    override_samples = int(override_mask.sum())
+    out["override_samples"] = override_samples
+    out["non_top1_override_rate"] = (
+        round(float(override.sum()) / float(override_samples), 6)
+        if override_samples
+        else None
+    )
+
+    categories = (
+        np.asarray(arrays["categories"]).reshape(-1).astype(str)
+        if "categories" in arrays and np.asarray(arrays["categories"]).size == n
+        else np.zeros((n,), dtype=str)
+    )
+    combat = np.isin(categories, np.asarray(sorted(COMBAT_CATEGORIES), dtype=str))
+
+    # 3) clear_rate_lift on combat accepted rows.
+    if "candidate_clear_rate" in arrays and np.asarray(arrays["candidate_clear_rate"]).shape == mean_pwin.shape:
+        clear_rate = np.asarray(arrays["candidate_clear_rate"], dtype=np.float64)
+        clear_best = clear_rate[row_idx, best_idx]
+        clear_orig = clear_rate[row_idx, orig_idx]
+        clear_mask = (
+            accepted_mask
+            & combat
+            & has_best
+            & np.isfinite(clear_best)
+            & np.isfinite(clear_orig)
+        )
+        clear_lifts = (clear_best - clear_orig)[clear_mask]
+        out["combat_accepted_samples"] = int(clear_lifts.size)
+        out["clear_rate_lift"] = (
+            round(float(clear_lifts.mean()), 6) if clear_lifts.size else None
+        )
+
+    # 4) tie_score_ratio_lift on combat p_win=0 tie rows.
+    if (
+        "candidate_final_score_ratio" in arrays
+        and np.asarray(arrays["candidate_final_score_ratio"]).shape == mean_pwin.shape
+    ):
+        final_ratio = np.asarray(
+            arrays["candidate_final_score_ratio"], dtype=np.float64
+        )
+        max_p = np.where(valid & np.isfinite(mean_pwin), mean_pwin, -np.inf).max(axis=1)
+        min_p = np.where(valid & np.isfinite(mean_pwin), mean_pwin, np.inf).min(axis=1)
+        tie_zero = (
+            combat
+            & has_best
+            & has_valid_row
+            & (max_p <= 1.0e-9)
+            & ((max_p - min_p) < float(thresholds.teacher_gap_tie_pwin_eps))
+        )
+        ratio_best = final_ratio[row_idx, best_idx]
+        ratio_orig = final_ratio[row_idx, orig_idx]
+        tie_mask = tie_zero & np.isfinite(ratio_best) & np.isfinite(ratio_orig)
+        tie_lifts = (ratio_best - ratio_orig)[tie_mask]
+        out["tie_score_ratio_samples"] = int(tie_lifts.size)
+        out["tie_score_ratio_lift"] = (
+            round(float(tie_lifts.mean()), 6) if tie_lifts.size else None
+        )
+
+    warnings = _teacher_gap_warnings(out, thresholds)
+    return out, warnings
+
+
+def _action_tuple_from_dict(action: Any) -> tuple[int, int, int, int]:
+    if not isinstance(action, Mapping):
+        return (0, 0, 0, 0)
+    return (
+        int(action.get("action_type", 0) or 0),
+        int(action.get("entity_slot", 0) or 0),
+        int(action.get("card_mask", 0) or 0),
+        int(action.get("target_mask", 0) or 0),
+    )
+
+
+def _compute_teacher_student_gap_jsonl(
+    rows: Sequence[Mapping[str, Any]],
+    thresholds: ExitDatasetAuditThresholds,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    out = _teacher_gap_template()
+    out["source"] = "jsonl"
+    out["thresholds"] = {
+        "min_teacher_gap_samples": int(thresholds.min_teacher_gap_samples),
+        "min_mean_pwin_gain_warn": float(thresholds.min_mean_pwin_gain_warn),
+        "min_non_top1_override_rate_warn": float(
+            thresholds.min_non_top1_override_rate_warn
+        ),
+        "tie_pwin_eps": float(thresholds.teacher_gap_tie_pwin_eps),
+    }
+    gains: list[float] = []
+    overrides = 0
+    override_samples = 0
+    clear_lifts: list[float] = []
+    tie_lifts: list[float] = []
+    saw_gap_arrays = False
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        cands_raw = row.get("candidates")
+        if not isinstance(cands_raw, list) or not cands_raw:
+            continue
+        candidates: list[dict[str, Any]] = []
+        for c in cands_raw:
+            if not isinstance(c, Mapping):
+                continue
+            stats = {
+                "action": _action_tuple_from_dict(c.get("action")),
+                "mean_pwin": (
+                    float(c["mean_pwin"])
+                    if isinstance(c.get("mean_pwin"), (int, float))
+                    and math.isfinite(float(c["mean_pwin"]))
+                    else None
+                ),
+                "policy_logp": (
+                    float(c["policy_logp"])
+                    if isinstance(c.get("policy_logp"), (int, float))
+                    and math.isfinite(float(c["policy_logp"]))
+                    else None
+                ),
+                "valid": bool(c.get("valid", False)),
+                "is_original": bool(c.get("is_original", False)),
+                "clear_rate": (
+                    float(c["clear_rate"])
+                    if isinstance(c.get("clear_rate"), (int, float))
+                    and math.isfinite(float(c["clear_rate"]))
+                    else None
+                ),
+                "final_score_ratio": (
+                    float(c["final_score_ratio"])
+                    if isinstance(c.get("final_score_ratio"), (int, float))
+                    and math.isfinite(float(c["final_score_ratio"]))
+                    else None
+                ),
+            }
+            candidates.append(stats)
+        if not candidates:
+            continue
+        saw_gap_arrays = True
+        accepted = bool(row.get("is_accepted", row.get("accepted", False)))
+        category = str(row.get("category", ""))
+        combat = category in COMBAT_CATEGORIES
+        orig_action = _action_tuple_from_dict(row.get("orig_action"))
+        best_action = _action_tuple_from_dict(row.get("best_action"))
+        orig_idx = next(
+            (i for i, c in enumerate(candidates) if c["is_original"]), None
+        )
+        if orig_idx is None:
+            orig_idx = next(
+                (i for i, c in enumerate(candidates) if c["action"] == orig_action), 0
+            )
+        valid_indices = [i for i, c in enumerate(candidates) if c["valid"]]
+        best_matches = [
+            i
+            for i in valid_indices
+            if candidates[i]["action"] == best_action
+        ]
+        best_idx = best_matches[0] if best_matches else None
+        if best_idx is None and valid_indices:
+            valid_pwin = [
+                i for i in valid_indices if candidates[i]["mean_pwin"] is not None
+            ]
+            if valid_pwin:
+                best_idx = max(
+                    valid_pwin,
+                    key=lambda i: (float(candidates[i]["mean_pwin"]), -i),
+                )
+        top1_candidates = [
+            i
+            for i in valid_indices
+            if candidates[i]["policy_logp"] is not None
+        ]
+        top1_idx = (
+            max(
+                top1_candidates,
+                key=lambda i: (float(candidates[i]["policy_logp"]), -i),
+            )
+            if top1_candidates
+            else None
+        )
+        if accepted:
+            orig_p = row.get("orig_mean_pwin")
+            best_p = row.get("best_mean_pwin")
+            if not (
+                isinstance(orig_p, (int, float))
+                and isinstance(best_p, (int, float))
+                and math.isfinite(float(orig_p))
+                and math.isfinite(float(best_p))
+            ):
+                orig_p = candidates[orig_idx]["mean_pwin"]
+                best_p = (
+                    candidates[best_idx]["mean_pwin"]
+                    if best_idx is not None
+                    else None
+                )
+            if (
+                isinstance(orig_p, (int, float))
+                and isinstance(best_p, (int, float))
+                and math.isfinite(float(orig_p))
+                and math.isfinite(float(best_p))
+            ):
+                gains.append(float(best_p) - float(orig_p))
+            if best_idx is not None and top1_idx is not None:
+                override_samples += 1
+                if candidates[best_idx]["action"] != candidates[top1_idx]["action"]:
+                    overrides += 1
+            if combat and best_idx is not None:
+                cb = candidates[best_idx]["clear_rate"]
+                co = candidates[orig_idx]["clear_rate"]
+                if cb is not None and co is not None:
+                    clear_lifts.append(float(cb) - float(co))
+        if combat and best_idx is not None and valid_indices:
+            pvals = [
+                float(candidates[i]["mean_pwin"])
+                for i in valid_indices
+                if candidates[i]["mean_pwin"] is not None
+            ]
+            if (
+                pvals
+                and max(pvals) <= 1.0e-9
+                and (max(pvals) - min(pvals))
+                < float(thresholds.teacher_gap_tie_pwin_eps)
+            ):
+                rb = candidates[best_idx]["final_score_ratio"]
+                ro = candidates[orig_idx]["final_score_ratio"]
+                if rb is not None and ro is not None:
+                    tie_lifts.append(float(rb) - float(ro))
+    out["available"] = saw_gap_arrays
+    mean_gain, median_gain = _summarize_mean_median(gains)
+    out["accepted_samples"] = len(gains)
+    out["mean_pwin_gain"] = mean_gain
+    out["median_pwin_gain"] = median_gain
+    out["override_samples"] = override_samples
+    out["non_top1_override_rate"] = (
+        round(float(overrides) / float(override_samples), 6)
+        if override_samples
+        else None
+    )
+    out["combat_accepted_samples"] = len(clear_lifts)
+    out["clear_rate_lift"] = (
+        round(float(sum(clear_lifts) / len(clear_lifts)), 6) if clear_lifts else None
+    )
+    out["tie_score_ratio_samples"] = len(tie_lifts)
+    out["tie_score_ratio_lift"] = (
+        round(float(sum(tie_lifts) / len(tie_lifts)), 6) if tie_lifts else None
+    )
+    return out, _teacher_gap_warnings(out, thresholds)
 
 
 def _scan_nonfinite(
@@ -1106,6 +1608,12 @@ def _audit_rows_npz(
             "negative": int(np.sum(finite < 0.0)),
             "zero": int(np.sum(finite == 0.0)),
         }
+
+    # --- Teacher-Student Gap (positive-feedback search engine health) ---
+    gap_summary, gap_warnings = _compute_teacher_student_gap_npz(arrays, thresholds)
+    checks["teacher_student_gap"] = gap_summary
+    warnings.extend(gap_warnings)
+
     # --- summary / status ---
     status = "FAIL" if failures else ("WARN" if warnings else "PASS")
     return {
@@ -1545,6 +2053,9 @@ def _audit_rows_jsonl(
                 "guard_overrides metric not found in JSONL input",
             )
         )
+    gap_summary, gap_warnings = _compute_teacher_student_gap_jsonl(rows, thresholds)
+    checks["teacher_student_gap"] = gap_summary
+    warnings.extend(gap_warnings)
     status = "FAIL" if failures else ("WARN" if warnings else "PASS")
     return {
         "status": status,
@@ -1704,6 +2215,16 @@ def format_human_summary(report: Mapping[str, Any]) -> str:
         lines.append(
             f"top_best_action={trans.get('top_best_action_name')} "
             f"share={trans.get('top_best_action_share')}"
+        )
+    gap = checks.get("teacher_student_gap", {}) or {}
+    if gap.get("available"):
+        lines.append(
+            "teacher_student_gap: "
+            f"mean_pwin_gain={gap.get('mean_pwin_gain')} "
+            f"median_pwin_gain={gap.get('median_pwin_gain')} "
+            f"non_top1_override_rate={gap.get('non_top1_override_rate')} "
+            f"clear_rate_lift={gap.get('clear_rate_lift')} "
+            f"tie_score_ratio_lift={gap.get('tie_score_ratio_lift')}"
         )
     noncombat = checks.get("noncombat_sell_joker", {}) or {}
     if noncombat:
