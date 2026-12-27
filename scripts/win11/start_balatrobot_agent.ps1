@@ -39,6 +39,10 @@ param(
 
     [switch]$AutoRestart,
 
+    [switch]$NoAutoRestart,
+
+    [switch]$NoRepeatLastRun,
+
     [double]$RestartDelayS = 2.0,
 
     [string]$Deck = "RED",
@@ -112,8 +116,16 @@ $AgentArgs = @(
     "--deck", $Deck,
     "--stake", $Stake
 )
-if ($AutoRestart) {
+$AutoRestartEnabled = -not $NoAutoRestart
+if ($PSBoundParameters.ContainsKey("AutoRestart") -and (-not $AutoRestart)) {
+    $AutoRestartEnabled = $false
+}
+$RepeatLastRunEnabled = (-not $NoRepeatLastRun) -and $AutoRestartEnabled
+if ($AutoRestartEnabled) {
     $AgentArgs += "--auto-restart"
+}
+if ($RepeatLastRunEnabled) {
+    $AgentArgs += "--repeat-last-run"
 }
 if ($Seed) {
     $AgentArgs += @("--seed", $Seed)
@@ -146,6 +158,6 @@ if ($LogJsonl) {
     $AgentArgs += @("--log-jsonl", $LogJsonl)
 }
 
-Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestart checkpoint=$Checkpoint"
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled checkpoint=$Checkpoint"
 & $Python -u @AgentArgs
 exit $LASTEXITCODE

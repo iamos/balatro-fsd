@@ -113,6 +113,85 @@ PHASE_ALIASES: dict[str, str] = {
 
 TERMINAL_RAW_STATES: frozenset[str] = frozenset({"GAME_OVER", "GAME_WON"})
 NON_TERMINAL_RAW_STATES: frozenset[str] = frozenset({"MENU", "UNKNOWN"})
+ACTIVE_RUN_PHASES: frozenset[str] = frozenset(
+    {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
+)
+STAKE_LEVEL_TO_NAME: dict[int, str] = {
+    level: name for name, level in STAKE_NAME_TO_LEVEL.items()
+}
+
+
+def normalize_deck_for_start(value: Any) -> str | None:
+    """Normalize a public snapshot back key / deck name to BalatroBot start enum."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    upper = text.upper()
+    if upper in DECK_NAME_TO_KEY:
+        return upper
+    lower = text.lower()
+    if lower in DECK_KEY_TO_NAME:
+        return DECK_KEY_TO_NAME[lower]
+    suffix_stripped = re.sub(r"\s+DECK$", "", upper)
+    if suffix_stripped in DECK_NAME_TO_KEY:
+        return suffix_stripped
+    return None
+
+
+def normalize_stake_for_start(value: Any) -> str | None:
+    """Normalize a stake level/name to BalatroBot start enum (WHITE..GOLD)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and (
+            not math.isfinite(value) or not value.is_integer()
+        ):
+            return None
+        try:
+            level = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return STAKE_LEVEL_TO_NAME.get(level)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        upper = text.upper()
+        if upper in STAKE_NAME_TO_LEVEL:
+            return upper
+        try:
+            level = int(text, 10)
+        except (ValueError, OverflowError):
+            return None
+        return STAKE_LEVEL_TO_NAME.get(level)
+    return None
+
+
+def run_identity_from_snapshot(
+    snapshot: Mapping[str, Any] | None,
+) -> tuple[str | None, str | None]:
+    """Extract normalized BalatroBot start (deck, stake) from a public snapshot."""
+    if not isinstance(snapshot, Mapping):
+        return None, None
+    raw_deck = snapshot.get("back")
+    if raw_deck is None:
+        raw_deck = snapshot.get("deck_key", snapshot.get("deck"))
+    return (
+        normalize_deck_for_start(raw_deck),
+        normalize_stake_for_start(snapshot.get("stake")),
+    )
+
+
+def is_active_run_raw_state(raw_state: Any) -> bool:
+    raw = str(raw_state or "").strip()
+    if not raw:
+        return False
+    mapped = PHASE_ALIASES.get(raw)
+    if mapped is None:
+        mapped = PHASE_ALIASES.get(raw.upper())
+    return mapped in ACTIVE_RUN_PHASES
 
 
 def raw_gamestate_state(gamestate: Mapping[str, Any] | None) -> str:
@@ -842,7 +921,13 @@ class BalatroBotRPCClient:
         return self._mapping_call("gamestate", {})
 
     def start(self, deck: str, stake: str, seed: str | None = None) -> dict[str, Any]:
-        params: dict[str, Any] = {"deck": deck, "stake": stake}
+        deck_norm = normalize_deck_for_start(deck)
+        stake_norm = normalize_stake_for_start(stake)
+        if deck_norm is None:
+            raise ValueError(f"invalid deck enum for start RPC: {deck!r}")
+        if stake_norm is None:
+            raise ValueError(f"invalid stake enum for start RPC: {stake!r}")
+        params: dict[str, Any] = {"deck": deck_norm, "stake": stake_norm}
         if seed is not None:
             params["seed"] = seed
         return self._mapping_call("start", params)

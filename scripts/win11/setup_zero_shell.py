@@ -154,6 +154,7 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     ]
     if config.get("auto_restart", True):
         args.append("--auto-restart")
+        args.append("--repeat-last-run")
     if config.get("start_paused", False):
         args.append("--start-paused")
 

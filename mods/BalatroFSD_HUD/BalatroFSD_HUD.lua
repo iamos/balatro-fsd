@@ -805,7 +805,7 @@ local function launch_agent(manual)
 
         local extra = ""
         if cfg.auto_restart ~= false then
-            extra = extra .. " --auto-restart"
+            extra = extra .. " --auto-restart --repeat-last-run"
         end
         if cfg.start_paused == true then
             extra = extra .. " --start-paused"
@@ -1126,6 +1126,10 @@ local function status_color(status)
         return 0.24, 0.84, 0.48
     elseif status == "PAUSED" then
         return 0.96, 0.76, 0.22
+    elseif status == "AUTO_OFF" or status == "AUTO:OFF" then
+        return 0.96, 0.56, 0.20
+    elseif status == "IDLE" or status == "WAITING" then
+        return 0.34, 0.78, 0.98
     elseif status == "LAUNCHING..." then
         return 0.34, 0.78, 0.98
     end

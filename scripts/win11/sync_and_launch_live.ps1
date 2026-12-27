@@ -47,12 +47,16 @@ param(
     [string]$Python = "",
     [string]$HudDir = "",
     [string]$LogFile = "",
-    [string]$LockFile = ""
+    [string]$LockFile = "",
+    [switch]$NoAutoRestart,
+    [switch]$NoRepeatLastRun
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $script:DryRun = [bool]$DryRun
+$script:NoAutoRestart = [bool]$NoAutoRestart
+$script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 
 function Write-LiveLog {
     param(
@@ -841,11 +845,16 @@ function Build-AgentArguments {
         "--auto-joker-reorder",
         "--use-ema",
         "--mode", "auto",
-        "--auto-restart",
         "--delay-ms", "400",
         "--wait-for-server",
         "--exit-on-disconnect"
     )
+    if (-not $script:NoAutoRestart) {
+        $agentArgs += "--auto-restart"
+    }
+    if (-not $script:NoRepeatLastRun) {
+        $agentArgs += "--repeat-last-run"
+    }
     if ($HudDirectory) {
         $agentArgs += @("--hud-dir", $HudDirectory)
         $agentLockPath = Join-Path $HudDirectory "fsd_agent.lock"
