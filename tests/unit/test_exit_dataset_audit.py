@@ -1,0 +1,498 @@
+"""Unit tests for the CPU-only pre-training ExIt dataset health gate."""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+try:
+    import numpy as np
+
+    HAS_NUMPY = True
+except ImportError:  # pragma: no cover - lightweight python env
+    np = None  # type: ignore[assignment]
+    HAS_NUMPY = False
+
+from balatro_fsd.review.exit_dataset_audit import (
+    ExitDatasetAuditThresholds,
+    audit_exit_dataset,
+    audit_exit_datasets,
+    format_human_summary,
+)
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def _load_script(name: str):
+    path = REPO / "scripts" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_test_script_{name}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_dataset(
+    path: Path,
+    *,
+    n: int = 60,
+    phases: list[str] | None = None,
+    categories: list[str] | None = None,
+    orig_at: list[int] | None = None,
+    best_at: list[int] | None = None,
+    accepted: list[int] | None = None,
+    seed_ids: list[str] | None = None,
+    valid_mask: Any | None = None,
+    action_types: Any | None = None,
+    candidate_count: Any | None = None,
+    prior_logp: Any | None = None,
+    aborted_frac: Any | None = None,
+    extra: dict[str, Any] | None = None,
+) -> Path:
+    phases = phases or ["selecting_hand"] * n
+    categories = categories or ["boss_blunder"] * (n // 2) + ["shop_decision"] * (n - n // 2)
+    cycle_orig = [3, 4, 10, 12, 5]
+    cycle_best = [3, 10, 4, 12, 5]
+    orig_at = orig_at or [cycle_orig[i % 5] for i in range(n)]
+    best_at = best_at or [cycle_best[i % 5] for i in range(n)]
+    accepted = accepted or [1 if i % 5 == 0 else 0 for i in range(n)]
+    seed_ids = seed_ids or [f"EXIT_TRAIN_{i}" for i in range(n)]
+    if action_types is None:
+        action_types = np.tile(np.asarray([3, 4], dtype=np.uint8), (n, 1))
+    m_tensors = int(np.asarray(action_types).shape[1])
+    if candidate_count is None:
+        candidate_count = np.full((n,), m_tensors, dtype=np.int32)
+    if valid_mask is None:
+        valid_mask = np.ones((n, m_tensors), dtype=np.uint8)
+    if prior_logp is None:
+        prior_logp = np.tile(
+            np.asarray([-0.4, -0.9], dtype=np.float32), (n, (m_tensors + 1) // 2)
+        )[:, :m_tensors]
+    if aborted_frac is None:
+        aborted_frac = np.zeros((n, m_tensors), dtype=np.float32)
+    m_tensors = max(
+        m_tensors,
+        int(np.asarray(valid_mask).shape[1]),
+        int(np.asarray(prior_logp).shape[1]),
+        int(np.asarray(aborted_frac).shape[1]),
+    )
+    se_base = np.asarray([0.01, 0.02], dtype=np.float32)
+    candidate_se = np.tile(se_base, (n, (m_tensors + 1) // 2))[:, :m_tensors]
+    payload: dict[str, Any] = {
+        "schema": np.asarray("v38_exit_review_dataset_v1"),
+        "n_records": np.asarray(n, dtype=np.int64),
+        "seed_ids": np.asarray(seed_ids, dtype=str),
+        "phases": np.asarray(phases, dtype=str),
+        "categories": np.asarray(categories, dtype=str),
+        "orig_action_type": np.asarray(orig_at, dtype=np.uint8),
+        "best_action_type": np.asarray(best_at, dtype=np.uint8),
+        "accepted": np.asarray(accepted, dtype=np.uint8),
+        "is_accepted": np.asarray(accepted, dtype=np.uint8),
+        "delta_pwin": np.full((n,), 0.05, dtype=np.float64),
+        "z_score": np.full((n,), 2.0, dtype=np.float64),
+        "orig_se_pwin": np.full((n,), 0.01, dtype=np.float64),
+        "best_se_pwin": np.full((n,), 0.02, dtype=np.float64),
+        "global_obs": np.zeros((n, 4), dtype=np.float32),
+        "candidate_count": np.asarray(candidate_count, dtype=np.int32),
+        "candidate_action_types": np.asarray(action_types, dtype=np.uint8),
+        "candidate_valid_mask": np.asarray(valid_mask, dtype=np.uint8),
+        "candidate_prior_logp": np.asarray(prior_logp, dtype=np.float32),
+        "candidate_se_pwin": candidate_se,
+        "candidate_aborted_frac": np.asarray(aborted_frac, dtype=np.float32),
+    }
+    if extra:
+        payload.update(extra)
+    np.savez_compressed(path, **payload)
+    return path
+
+
+def _write_guard_report(dataset_path: Path, guard_overrides: int = 0) -> Path:
+    report_path = dataset_path.with_suffix(".review_report.json")
+    report_path.write_text(
+        json.dumps(
+            {"dataset": {"pool_metrics": {"pool_guard_overrides": guard_overrides}}}
+        ),
+        encoding="utf-8",
+    )
+    return report_path
+
+
+@unittest.skipUnless(HAS_NUMPY, "numpy required")
+class TestExitDatasetAudit(unittest.TestCase):
+    def test_clean_dataset_passes_with_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = _write_dataset(Path(td) / "clean.npz")
+            _write_guard_report(path, 0)
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "PASS", report)
+            self.assertEqual(report["failures"], [])
+            self.assertEqual(report["summary"]["n_records"], 60)
+            self.assertAlmostEqual(report["summary"]["acceptance_rate"], 12 / 60, places=5)
+            self.assertIn("boss_blunder", report["checks"]["categories"])
+            self.assertIn("candidate_prior_nats_mean", report["checks"]["entropy"])
+            self.assertIn("candidate_se_pwin", report["checks"]["se"])
+            self.assertEqual(report["checks"]["valid_mask"]["invalid_active_slots"], 0)
+            self.assertEqual(
+                report["checks"]["noncombat_sell_joker"]["best_sell_joker_count"], 0
+            )
+            transitions = report["checks"]["transitions"]
+            self.assertEqual(len(transitions["matrix_counts"]), 17)
+            self.assertTrue(transitions["top_transitions"])
+            self.assertLess(report["elapsed_s"], 5.0)
+            self.assertIn("status=PASS", format_human_summary(report))
+
+    def test_padding_nan_ignored_but_active_nan_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            n = 20
+            prior = np.tile(np.asarray([-0.4, -0.9, np.nan], dtype=np.float32), (n, 1))
+            cc = np.full((n,), 2, dtype=np.int32)
+            valid = np.ones((n, 3), dtype=np.uint8)
+            action_types = np.tile(np.asarray([3, 4, 3], dtype=np.uint8), (n, 1))
+            path = _write_dataset(
+                tmp / "pad.npz",
+                n=n,
+                candidate_count=cc,
+                prior_logp=prior,
+                action_types=action_types,
+                valid_mask=valid,
+            )
+            _write_guard_report(path, 0)
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "PASS", report)
+            prior_bad = prior.copy()
+            prior_bad[0, 0] = np.nan
+            bad_path = _write_dataset(
+                tmp / "bad_nan.npz",
+                n=n,
+                candidate_count=cc,
+                prior_logp=prior_bad,
+                action_types=action_types,
+                valid_mask=valid,
+            )
+            bad = audit_exit_dataset(bad_path)
+            self.assertEqual(bad["status"], "FAIL")
+            codes = [f["code"] for f in bad["failures"]]
+            self.assertIn("nonfinite_values", codes)
+            details = next(
+                f for f in bad["failures"] if f["code"] == "nonfinite_values"
+            )
+            self.assertEqual(
+                details["details"]["nonfinite_by_array"]["candidate_prior_logp"], 1
+            )
+            # Core observation NaN must also fail fast.
+            core_bad = _write_dataset(
+                tmp / "bad_core.npz",
+                n=n,
+                extra={"global_obs": np.full((n, 4), np.nan, dtype=np.float32)},
+            )
+            core_report = audit_exit_dataset(core_bad)
+            self.assertEqual(core_report["status"], "FAIL")
+            self.assertTrue(
+                any(f["code"] == "nonfinite_values" for f in core_report["failures"])
+            )
+
+    def test_use_consumable_invalid_mask_rate_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            n = 30
+            m = 2
+            at = np.tile(np.asarray([15, 4], dtype=np.uint8), (n, 1))
+            vm = np.ones((n, m), dtype=np.uint8)
+            # 45/60 UseConsumable candidates invalid (75%).
+            vm[:23, 0] = 0  # 23 rows + row? use 23 => 76.7% of 30
+            path = _write_dataset(
+                Path(td) / "bad_mask.npz",
+                n=n,
+                action_types=at,
+                valid_mask=vm,
+            )
+            report = audit_exit_dataset(path)
+            self.assertEqual(report["status"], "FAIL")
+            codes = [f["code"] for f in report["failures"]]
+            self.assertIn("valid_mask_invalid_rate_action", codes)
+            per_action = report["checks"]["valid_mask"]["per_action"]["15"]
+            self.assertEqual(per_action["name"], "use_consumable")
+            self.assertGreater(per_action["invalid_rate"], 0.15)
+            self.assertEqual(report["checks"]["valid_mask"]["per_action"]["4"]["invalid"], 0)
+
+    def test_noncombat_sell_joker_warning_and_surge_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 6/300 noncombat SellJoker = 2% -> warning (below 5% fail share, count < 50).
+            n = 300
+            phases = ["shop"] * n
+            best = [13] * 6 + [10] * (n - 6)
+            orig = [10] * n
+            warn_path = _write_dataset(
+                tmp / "sell_warn.npz",
+                n=n,
+                phases=phases,
+                best_at=best,
+                orig_at=orig,
+                categories=["shop_decision"] * n,
+            )
+            warn = audit_exit_dataset(warn_path)
+            self.assertEqual(warn["status"], "WARN", warn)
+            self.assertTrue(
+                any(w["code"] == "noncombat_sell_joker_warning" for w in warn["warnings"])
+            )
+            self.assertFalse(
+                any(f["code"] == "noncombat_sell_joker_surge" for f in warn["failures"])
+            )
+            # 6/100 noncombat SellJoker = 6% -> fail share gate.
+            n2 = 100
+            fail_path = _write_dataset(
+                tmp / "sell_fail.npz",
+                n=n2,
+                phases=["pack_opening"] * n2,
+                best_at=[13] * 6 + [12] * (n2 - 6),
+                orig_at=[11] * n2,
+                categories=["pack_opening"] * n2,
+            )
+            fail = audit_exit_dataset(fail_path)
+            self.assertEqual(fail["status"], "FAIL")
+            self.assertTrue(
+                any(f["code"] == "noncombat_sell_joker_surge" for f in fail["failures"])
+            )
+            # Combat SellJoker is normal and must not trigger non-combat check.
+            combat_path = _write_dataset(
+                tmp / "combat_sell.npz",
+                n=100,
+                phases=["selecting_hand"] * 100,
+                best_at=[13] * 100,
+                orig_at=[13] * 100,
+                categories=["combat_panic_sell"] * 100,
+            )
+            combat = audit_exit_dataset(combat_path)
+            self.assertEqual(
+                combat["checks"]["noncombat_sell_joker"]["best_sell_joker_count"], 0
+            )
+
+    def test_aborted_frac_and_guard_overrides_and_seed_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            aborted = np.zeros((20, 2), dtype=np.float32)
+            aborted[0, 0] = 0.5
+            ab_path = _write_dataset(
+                tmp / "aborted.npz", n=20, aborted_frac=aborted
+            )
+            ab_report = audit_exit_dataset(ab_path)
+            self.assertEqual(ab_report["status"], "FAIL")
+            self.assertTrue(
+                any(f["code"] == "aborted_frac_exceeded" for f in ab_report["failures"])
+            )
+
+            clean = _write_dataset(tmp / "clean_guard.npz", n=20)
+            report = {
+                "dataset": {
+                    "pool_metrics": {
+                        "pool_guard_overrides": 2,
+                        "pool_total_capacity": 1024,
+                    }
+                }
+            }
+            (tmp / "clean_guard.review_report.json").write_text(
+                json.dumps(report), encoding="utf-8"
+            )
+            guard = audit_exit_dataset(clean)
+            self.assertEqual(guard["status"], "FAIL")
+            self.assertTrue(
+                any(f["code"] == "guard_overrides_exceeded" for f in guard["failures"])
+            )
+            self.assertTrue(guard["checks"]["guard_overrides"]["available"])
+            # Zero guard overrides passes without an unavailable warning.
+            clean2 = _write_dataset(tmp / "clean_guard2.npz", n=20)
+            (tmp / "clean_guard2.review_report.json").write_text(
+                json.dumps({"dataset": {"pool_metrics": {"pool_guard_overrides": 0}}}),
+                encoding="utf-8",
+            )
+            guard_ok = audit_exit_dataset(clean2)
+            self.assertEqual(guard_ok["status"], "PASS", guard_ok)
+            self.assertEqual(guard_ok["checks"]["guard_overrides"]["value"], 0)
+
+            bad_seed = _write_dataset(
+                tmp / "bad_seed.npz",
+                n=10,
+                seed_ids=["GOLD_BENCH_0"] + [f"EXIT_TRAIN_{i}" for i in range(1, 10)],
+            )
+            seed_report = audit_exit_dataset(bad_seed)
+            self.assertEqual(seed_report["status"], "FAIL")
+            self.assertTrue(
+                any(
+                    f["code"] == "seed_namespace_violation"
+                    for f in seed_report["failures"]
+                )
+            )
+
+    def test_action_collapse_warning_and_cli_exit_codes(self) -> None:
+        script = _load_script("audit_exit_dataset")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            n = 100
+            collapse = _write_dataset(
+                tmp / "collapse.npz",
+                n=n,
+                orig_at=[3] * n,
+                best_at=[3] * n,
+                categories=["combat_critical"] * n,
+                extra={"candidate_valid_mask": np.ones((n, 2), dtype=np.uint8)},
+            )
+            (tmp / "collapse.review_report.json").write_text(
+                json.dumps({"pool_metrics": {"pool_guard_overrides": 0}}),
+                encoding="utf-8",
+            )
+            report = audit_exit_dataset(collapse)
+            self.assertEqual(report["status"], "WARN")
+            self.assertTrue(
+                any(w["code"] == "action_collapse_warning" for w in report["warnings"])
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_warn = script.main([str(collapse), "--json-only"])
+            self.assertEqual(rc_warn, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["status"], "WARN")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc_strict = script.main([str(collapse), "--fail-on-warn", "--json-only"])
+            self.assertEqual(rc_strict, 1)
+
+            clean = _write_dataset(
+                tmp / "clean_cli.npz",
+                n=20,
+                extra={
+                    "global_obs": np.zeros((20, 4), dtype=np.float32),
+                },
+            )
+            (tmp / "clean_cli.review_report.json").write_text(
+                json.dumps({"pool_metrics": {"pool_guard_overrides": 0}}),
+                encoding="utf-8",
+            )
+            buf3 = io.StringIO()
+            with contextlib.redirect_stdout(buf3):
+                rc_ok = script.main([str(clean), "--json-only"])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(json.loads(buf3.getvalue())["status"], "PASS")
+
+    def test_multi_dataset_batch_and_pipeline_opt_in_hook(self) -> None:
+        script = _load_script("audit_exit_dataset")
+        pipeline = _load_script("run_v38_pipeline")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            clean = _write_dataset(tmp / "clean_multi.npz", n=20)
+            _write_guard_report(clean, 0)
+            bad = _write_dataset(
+                tmp / "bad_multi.npz",
+                n=20,
+                phases=["shop"] * 20,
+                best_at=[13] * 20,
+                orig_at=[10] * 20,
+                categories=["shop_decision"] * 20,
+            )
+            batch = audit_exit_datasets([clean, bad])
+            self.assertEqual(batch["schema"], "v38_exit_dataset_audit_batch_v1")
+            self.assertEqual(batch["status"], "FAIL")
+            self.assertEqual(batch["n_datasets"], 2)
+            self.assertTrue(
+                any(
+                    f["code"] == "noncombat_sell_joker_surge"
+                    for f in batch["failures"]
+                )
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = script.main([str(clean), str(bad), "--json-only"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+        default_plan = pipeline.build_pipeline_plan(
+            checkpoint="artifacts/ckpt.pt",
+            run_name="v38f",
+            preset="v38c-cpu",
+        )
+        self.assertEqual(
+            [s["name"] for s in default_plan["stages"]],
+            ["grvc", "reanalyze", "train"],
+        )
+        self.assertNotIn("exit_audit_report", default_plan["paths"])
+        gated_plan = pipeline.build_pipeline_plan(
+            checkpoint="artifacts/ckpt.pt",
+            run_name="v38f",
+            preset="v38c-cpu",
+            audit_exit_dataset=True,
+        )
+        self.assertEqual(
+            [s["name"] for s in gated_plan["stages"]],
+            ["grvc", "reanalyze", "audit_exit_dataset", "train"],
+        )
+        audit_stage = gated_plan["stages"][2]
+        audit_cmd = audit_stage["commands"][0]["command"]
+        self.assertEqual(audit_cmd[1], "scripts/audit_exit_dataset.py")
+        self.assertIn("--out", audit_cmd)
+        self.assertIn(
+            "artifacts/v38f/v38f_exit_audit.json",
+            gated_plan["paths"]["exit_audit_report"],
+        )
+
+    def test_jsonl_fallback_and_optional_thresholds(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            records = [
+                {
+                    "seed_id": f"EXIT_TRAIN_{i}",
+                    "phase": "selecting_hand",
+                    "category": "combat_critical",
+                    "orig_action": {"action_type": 3},
+                    "best_action": {"action_type": 3},
+                    "is_accepted": bool(i % 4 == 0),
+                    "candidates": [
+                        {
+                            "action": {"action_type": 3},
+                            "valid": True,
+                            "policy_logp": -0.5,
+                            "se_pwin": 0.01,
+                            "aborted_frac": 0.0,
+                        },
+                        {
+                            "action": {"action_type": 4},
+                            "valid": True,
+                            "policy_logp": -0.8,
+                            "se_pwin": 0.02,
+                            "aborted_frac": 0.0,
+                        },
+                    ],
+                }
+                for i in range(25)
+            ]
+            path = tmp / "dataset.jsonl"
+            path.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+            report = audit_exit_dataset(path)
+            self.assertIn(report["status"], ("PASS", "WARN"))
+            self.assertEqual(report["summary"]["n_records"], 25)
+            self.assertNotIn(
+                "valid_mask_invalid_rate_action",
+                [f["code"] for f in report["failures"]],
+            )
+            # Threshold override tightens runtime/records gate.
+            tiny = audit_exit_dataset(
+                path,
+                thresholds=ExitDatasetAuditThresholds(min_records=100),
+            )
+            self.assertEqual(tiny["status"], "FAIL")
+            self.assertTrue(
+                any(f["code"] == "insufficient_records" for f in tiny["failures"])
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
