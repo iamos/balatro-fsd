@@ -15,6 +15,9 @@ except ImportError:  # pragma: no cover - lightweight Python env
     HAS_TORCH = False
 
 
+D_MODEL = 256
+
+
 @unittest.skipUnless(HAS_TORCH, "torch required")
 class TestCardTargetMaxStepsParity(unittest.TestCase):
     def _model(self):
@@ -22,10 +25,10 @@ class TestCardTargetMaxStepsParity(unittest.TestCase):
 
         torch.manual_seed(7)
         return BalatroEntityTokenTransformer(
-            d_model=64,
-            nhead=2,
+            d_model=D_MODEL,
+            nhead=4,
             num_layers=1,
-            dim_feedforward=128,
+            dim_feedforward=1024,
             policy_head_mode="pointer_v1",
             enable_subset_scorer=True,
             obs_version="v9_all_deck",
@@ -34,8 +37,8 @@ class TestCardTargetMaxStepsParity(unittest.TestCase):
 
     def _direct_inputs(self, bsz: int = 16, active: int = 4):
         rng = torch.Generator().manual_seed(99)
-        encoded = torch.randn(bsz, 49, 64, generator=rng)
-        hand_out = torch.randn(bsz, 16, 64, generator=rng)
+        encoded = torch.randn(bsz, 49, D_MODEL, generator=rng)
+        hand_out = torch.randn(bsz, 16, D_MODEL, generator=rng)
         pad_mask = torch.zeros(bsz, 49, dtype=torch.bool)
         at = torch.full((bsz,), 15, dtype=torch.long)
         slot = torch.full((bsz,), 39, dtype=torch.long)
@@ -135,9 +138,9 @@ class TestCardTargetMaxStepsParity(unittest.TestCase):
         torch.manual_seed(11)
         out = {
             "policy_logits": torch.full((bsz, 17), -10.0),
-            "features": torch.randn(bsz, 64),
-            "pointer_encoded": torch.randn(bsz, 49, 64),
-            "pointer_hand_out": torch.randn(bsz, 16, 64),
+            "features": torch.randn(bsz, D_MODEL),
+            "pointer_encoded": torch.randn(bsz, 49, D_MODEL),
+            "pointer_hand_out": torch.randn(bsz, 16, D_MODEL),
         }
         out["policy_logits"][:, 15] = 20.0
         at_mask = torch.zeros(bsz, 17, dtype=torch.bool)
