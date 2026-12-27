@@ -400,14 +400,25 @@ def _extract_npz_rollout_worlds(arrays: Mapping[str, Any]) -> dict[str, Any]:
     return {"available": False, "source": None, "value": None}
 
 
-def _load_review_report_json(report_path: Path | None) -> dict[str, Any] | None:
-    if report_path is None or not report_path.exists():
-        return None
+def _load_review_report_with_reason(
+    report_path: Path | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if report_path is None:
+        return None, "report_not_provided"
+    if not report_path.exists():
+        return None, "report_missing"
     try:
         report = json.loads(report_path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return report if isinstance(report, dict) else None
+    except Exception as exc:
+        return None, f"invalid_report:{type(exc).__name__}"
+    if not isinstance(report, dict):
+        return None, "report_not_object"
+    return report, None
+
+
+def _load_review_report_json(report_path: Path | None) -> dict[str, Any] | None:
+    report, _reason = _load_review_report_with_reason(report_path)
+    return report
 
 
 def _balanced_extraction_truncation_check(
@@ -424,10 +435,12 @@ def _balanced_extraction_truncation_check(
         "large_scale": False,
         "enforced": False,
         "passed": None,
+        "reason": None,
         "review_seeds": None,
         "lost_seeds_total": None,
         "seeds_with_selected": None,
         "lost_seed_coverage": None,
+        "scale_basis": 0,
         "total_rows": int(total_rows),
         "thresholds": {
             "min_lost_seed_coverage": float(thresholds.min_lost_seed_coverage),
@@ -436,9 +449,7 @@ def _balanced_extraction_truncation_check(
         },
     }
     failures: list[dict[str, Any]] = []
-    report = _load_review_report_json(report_path)
-    if report is None:
-        return check, failures
+    report, report_error = _load_review_report_with_reason(report_path)
 
     def _finite_int(value: Any) -> int | None:
         if isinstance(value, bool):
@@ -447,47 +458,86 @@ def _balanced_extraction_truncation_check(
             return int(value)
         return None
 
-    config = report.get("config")
+    config = report.get("config") if report is not None else None
     config = config if isinstance(config, Mapping) else {}
-    balanced_raw = report.get("balanced_extraction")
+    balanced_raw = report.get("balanced_extraction") if report is not None else None
     balanced_stats = balanced_raw if isinstance(balanced_raw, Mapping) else None
     balanced_enabled = bool(
         config.get("balanced_extraction") is True or balanced_stats is not None
     )
-    check["available"] = True
+    check["available"] = report is not None
     check["balanced_extraction"] = balanced_enabled
-    if not balanced_enabled:
-        check["passed"] = True
-        return check, failures
-
-    review_seeds = _finite_int(config.get("num_seeds"))
-    lost_total = (
+    check["review_seeds"] = _finite_int(config.get("num_seeds"))
+    check["lost_seeds_total"] = (
         _finite_int(balanced_stats.get("lost_seeds_total"))
         if balanced_stats is not None
         else None
     )
-    seeds_selected = (
+    check["seeds_with_selected"] = (
         _finite_int(balanced_stats.get("seeds_with_selected"))
         if balanced_stats is not None
         else None
     )
-    check["review_seeds"] = review_seeds
-    check["lost_seeds_total"] = lost_total
-    check["seeds_with_selected"] = seeds_selected
 
     scale_candidates = [
         value
-        for value in (review_seeds, lost_total)
-        if value is not None and value > 0
+        for value in (
+            check["review_seeds"],
+            check["lost_seeds_total"],
+            int(total_rows),
+        )
+        if value is not None and int(value) > 0
     ]
     scale_basis = max(scale_candidates) if scale_candidates else 0
+    check["scale_basis"] = int(scale_basis)
     large_scale = scale_basis >= max(0, int(thresholds.balanced_scale_min_seeds))
     check["large_scale"] = bool(large_scale)
     if not large_scale:
         check["passed"] = True
+        check["reason"] = report_error
         return check, failures
 
     check["enforced"] = True
+    if report is None:
+        check["passed"] = False
+        check["reason"] = report_error or "report_unavailable"
+        failures.append(
+            _issue(
+                "balanced_extraction_report_unavailable",
+                "large-scale dataset cannot verify balanced-extraction truncation "
+                f"coverage: review report {check['reason']} "
+                f"(scale_basis={scale_basis}, total_rows={int(total_rows)})",
+                {
+                    "reason": check["reason"],
+                    "scale_basis": int(scale_basis),
+                    "total_rows": int(total_rows),
+                    "source": check["source"],
+                    "thresholds": dict(check["thresholds"]),
+                },
+            )
+        )
+        return check, failures
+    if not balanced_enabled or balanced_stats is None:
+        check["passed"] = False
+        check["reason"] = "balanced_stats_unavailable"
+        failures.append(
+            _issue(
+                "balanced_extraction_stats_unavailable",
+                "large-scale review report lacks balanced_extraction statistics; "
+                "truncation coverage cannot be verified "
+                f"(scale_basis={scale_basis}, total_rows={int(total_rows)})",
+                {
+                    "scale_basis": int(scale_basis),
+                    "total_rows": int(total_rows),
+                    "source": check["source"],
+                    "thresholds": dict(check["thresholds"]),
+                },
+            )
+        )
+        return check, failures
+
+    lost_total = check["lost_seeds_total"]
+    seeds_selected = check["seeds_with_selected"]
     coverage: float | None = None
     if lost_total == 0:
         coverage = 1.0
@@ -504,6 +554,22 @@ def _balanced_extraction_truncation_check(
     check["lost_seed_coverage"] = (
         round(coverage, 6) if coverage is not None else None
     )
+    if coverage is None:
+        check["passed"] = False
+        check["reason"] = "lost_seed_coverage_unavailable"
+        failures.append(
+            _issue(
+                "balanced_extraction_stats_unavailable",
+                "large-scale review balanced_extraction stats lack lost_seed_coverage "
+                f"(lost_seeds_total={lost_total}, seeds_with_selected={seeds_selected})",
+                {
+                    "lost_seeds_total": lost_total,
+                    "seeds_with_selected": seeds_selected,
+                    "source": check["source"],
+                },
+            )
+        )
+        return check, failures
 
     passed = True
     min_coverage = float(thresholds.min_lost_seed_coverage)
@@ -522,7 +588,7 @@ def _balanced_extraction_truncation_check(
                     "min_lost_seed_coverage": min_coverage,
                     "seeds_with_selected": seeds_selected,
                     "lost_seeds_total": lost_total,
-                    "review_seeds": review_seeds,
+                    "review_seeds": check["review_seeds"],
                     "source": check["source"],
                 },
             )
@@ -540,7 +606,7 @@ def _balanced_extraction_truncation_check(
                 {
                     "total_rows": int(total_rows),
                     "min_balanced_total_rows": min_rows,
-                    "review_seeds": review_seeds,
+                    "review_seeds": check["review_seeds"],
                     "lost_seeds_total": lost_total,
                     "source": check["source"],
                 },
@@ -1543,34 +1609,62 @@ def _audit_rows_npz(
 
     # --- Seed namespace isolation ---
     seeds_summary: dict[str, Any] = {"available": False}
-    if "seed_ids" in arrays:
-        seeds = [str(x) for x in _col("seed_ids").tolist()]
-        bad_seeds: list[str] = []
-        for seed in seeds:
-            if any(marker in seed for marker in FORBIDDEN_SEED_MARKERS):
-                bad_seeds.append(seed)
-                continue
-            m = _EXIT_SEED_RE.match(seed)
-            if m is None:
-                bad_seeds.append(seed)
-                continue
-            if exit_seed_max_index is not None and int(m.group(1)) > int(exit_seed_max_index):
-                bad_seeds.append(seed)
-        seeds_summary = {
-            "available": True,
-            "unique": len(set(seeds)),
-            "n_rows": len(seeds),
-            "bad_count": len(bad_seeds),
-            "bad_examples": bad_seeds[:5],
-        }
-        if bad_seeds:
+    if "seed_ids" not in arrays:
+        seeds_summary = {"available": False, "reason": "missing_seed_ids"}
+        failures.append(
+            _issue(
+                "missing_seed_ids",
+                "NPZ is missing required seed_ids array; seed isolation cannot be verified",
+                {"n_records": int(n)},
+            )
+        )
+    else:
+        seed_arr = _col("seed_ids")
+        if seed_arr.size == 0:
+            seeds_summary = {"available": False, "reason": "empty_seed_ids"}
             failures.append(
                 _issue(
-                    "seed_namespace_violation",
-                    f"{len(bad_seeds)} seed id(s) violate EXIT_TRAIN isolation",
-                    {"bad_examples": bad_seeds[:5]},
+                    "empty_seed_ids",
+                    f"NPZ seed_ids array is empty for n_records={n}",
+                    {"n_records": int(n)},
                 )
             )
+        else:
+            seeds = [str(x) for x in seed_arr.tolist()]
+            bad_seeds: list[str] = []
+            for seed in seeds:
+                if any(marker in seed for marker in FORBIDDEN_SEED_MARKERS):
+                    bad_seeds.append(seed)
+                    continue
+                m = _EXIT_SEED_RE.match(seed)
+                if m is None:
+                    bad_seeds.append(seed)
+                    continue
+                if exit_seed_max_index is not None and int(m.group(1)) > int(exit_seed_max_index):
+                    bad_seeds.append(seed)
+            seeds_summary = {
+                "available": int(seed_arr.size) == int(n),
+                "unique": len(set(seeds)),
+                "n_rows": len(seeds),
+                "bad_count": len(bad_seeds),
+                "bad_examples": bad_seeds[:5],
+            }
+            if int(seed_arr.size) != int(n):
+                failures.append(
+                    _issue(
+                        "seed_ids_row_mismatch",
+                        f"seed_ids has {int(seed_arr.size)} rows, expected n_records={n}",
+                        {"rows": int(seed_arr.size), "n_records": int(n)},
+                    )
+                )
+            if bad_seeds:
+                failures.append(
+                    _issue(
+                        "seed_namespace_violation",
+                        f"{len(bad_seeds)} seed id(s) violate EXIT_TRAIN isolation",
+                        {"bad_examples": bad_seeds[:5]},
+                    )
+                )
     checks["seeds"] = seeds_summary
 
     # --- Category counts & acceptance ---
@@ -2162,7 +2256,14 @@ def _audit_rows_jsonl(
             best = row.get("best_action") or {}
             orig_at.append(int(orig.get("action_type", 0)))
             best_at.append(int(best.get("action_type", 0)))
-            accepted.append(1 if bool(row.get("is_accepted", row.get("accepted", False))) else 0)
+            if "is_accepted" in row:
+                accepted.append(1 if bool(row.get("is_accepted")) else 0)
+            elif "accepted" in row:
+                accepted.append(1 if bool(row.get("accepted")) else 0)
+            else:
+                # Legacy accepted-only JSONL records omitted acceptance metadata;
+                # the legacy writer filtered rejected rows out, so treat as accepted.
+                accepted.append(1)
             seeds.append(str(row.get("seed_id", "")))
         except Exception as exc:
             failures.append(

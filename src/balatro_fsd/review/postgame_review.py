@@ -227,6 +227,19 @@ CATEGORIES: tuple[str, ...] = (
     CATEGORY_OTHER,
     *OPT_IN_CATEGORIES,
 )
+# Default review extraction used by the pipeline and review CLI. Includes the
+# legacy shop_skip taxonomy plus pack_opening/blind_select; shop_decision remains
+# an explicit opt-in alias that extracts every shop decision row.
+DEFAULT_REVIEW_CATEGORIES: tuple[str, ...] = (
+    CATEGORY_COMBAT_PANIC_SELL,
+    CATEGORY_MISSED_LETHAL_DISCARD,
+    CATEGORY_SHOP_SKIP,
+    CATEGORY_BOSS_BLUNDER,
+    CATEGORY_COMBAT_CRITICAL,
+    CATEGORY_OTHER,
+    CATEGORY_PACK_OPENING,
+    CATEGORY_BLIND_SELECT,
+)
 
 SCHEMA_REPORT = "v38_postgame_review_report_v1"
 SCHEMA_EXIT_RECORD = "v38_exit_review_v1"
@@ -6580,10 +6593,13 @@ def _record_from_review(
         ),
         "reject_reason": review.reject_reason,
         "rollouts_k": int(rollouts_k),
+        # Acceptance metadata is always persisted so audit can distinguish
+        # accepted-only legacy JSONL records from rejected rows.
+        "accepted": bool(review.accepted),
+        "is_accepted": bool(review.accepted),
         "candidates": candidates_json,
     }
     if include_candidate_meta:
-        record["is_accepted"] = bool(review.accepted)
         record["best_z_score"] = _round_or_none(review.z_score)
         record["candidate_count"] = int(len(review.candidates))
     if include_aux_fields:

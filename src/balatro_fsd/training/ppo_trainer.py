@@ -2489,6 +2489,164 @@ def _save_cycle_checkpoint(
     return mpath
 
 
+def _collect_value_support_probe_batch(
+    *,
+    model: Any,
+    args: argparse.Namespace,
+    device: torch.device,
+    reward_cfg: dict[str, float],
+    requested_version: str,
+    pointer_mode: bool,
+    probe_prefix: str,
+    stake_mixture: list[tuple[int, float]] | None,
+    probe_seed: int,
+) -> dict[str, Any]:
+    """Collect a tiny discarded public-state probe batch before first training rollout.
+
+    Only observations are retained for HL-Gauss value-head reprojection; the probe
+    state/actions/GAE are never fed into training or online_state.
+    """
+    probe_n_envs = max(1, min(int(getattr(args, "n_envs", 1) or 1), 16))
+    target_steps = 1024
+    requested_rollout = int(getattr(args, "rollout_steps", target_steps) or target_steps)
+    probe_rollout_steps = max(probe_n_envs, min(requested_rollout, target_steps))
+    model_use_skip = bool(getattr(model, "use_physics_skip", False))
+    physics_dim = int(getattr(model, "physics_skip_dim", 0) or PHYSICS_SUMMARY_DIM)
+    probe_state = NativeTokenRolloutState(
+        n_envs=probe_n_envs,
+        n_threads=int(getattr(args, "n_threads", None) or 4),
+        stake=int(getattr(args, "stake", 1) or 1),
+        seed_prefix=probe_prefix,
+        max_steps=int(getattr(args, "max_steps", 2000) or 2000),
+        reward_mode=str(getattr(args, "reward_mode", "pure_win")),
+        reward_cfg=reward_cfg,
+        hard_seeds=None,
+        stop_on_win=bool(getattr(args, "stop_on_win", False)),
+        stake_mixture=stake_mixture,
+        enable_subset_scorer=bool(
+            getattr(args, "enable_subset_scorer", False) or pointer_mode
+        ),
+        pointer_mode=bool(pointer_mode),
+        optimize_order=bool(getattr(args, "optimize_order", False)),
+        obs_version=requested_version,
+        deck=str(getattr(args, "deck", "b_red") or "b_red"),
+        back=getattr(args, "back", None),
+        fdr_mix_ratio=0.0,
+        use_physics_skip=model_use_skip,
+        physics_skip_dim=physics_dim if model_use_skip else PHYSICS_SUMMARY_DIM,
+    )
+    try:
+        from balatro_fsd.training import native_collector as _probe_native
+
+        generator = torch.Generator().manual_seed(int(probe_seed))
+        buffer, _advantages, _returns, _info = _probe_native.collect_rollout_native(
+            model=model,
+            teacher_policy=None,
+            device=device,
+            teacher_device=torch.device("cpu"),
+            n_envs=probe_n_envs,
+            n_threads=int(getattr(args, "n_threads", None) or 4),
+            rollout_steps=probe_rollout_steps,
+            cycle_prefix=probe_prefix,
+            stake=int(getattr(args, "stake", 1) or 1),
+            max_steps=int(getattr(args, "max_steps", 2000) or 2000),
+            reward_mode=str(getattr(args, "reward_mode", "pure_win")),
+            reward_cfg=reward_cfg,
+            action_mode="sample",
+            generator=generator,
+            value_std=1.0,
+            gamma=float(getattr(args, "gamma", 0.99) or 0.99),
+            gae_lambda=float(getattr(args, "gae_lambda", 0.95) or 0.95),
+            hard_seeds=None,
+            state=probe_state,
+            stop_on_win=bool(getattr(args, "stop_on_win", False)),
+            stake_mixture=stake_mixture,
+            pin_buffer=False,
+            enable_subset_scorer=bool(
+                getattr(args, "enable_subset_scorer", False) or pointer_mode
+            ),
+            pointer_mode=bool(pointer_mode),
+            plr_manager=None,
+            optimize_order=bool(getattr(args, "optimize_order", False)),
+            obs_version=requested_version,
+            deck=str(getattr(args, "deck", "b_red") or "b_red"),
+            back=getattr(args, "back", None),
+            value_std_state=None,
+            defer_gae=True,
+            profile_collector=False,
+            use_physics_skip=model_use_skip,
+            physics_skip_dim=physics_dim if model_use_skip else None,
+        )
+        n = int(buffer.size)
+        if n <= 0:
+            raise RuntimeError("value-support probe rollout produced 0 transitions")
+        probe_n = min(2048, n)
+        probe_idx = np.linspace(0, n - 1, probe_n).astype(np.int64)
+        return buffer.batch_tensors(
+            probe_idx,
+            device=device,
+            include_subsets=False,
+            include_pointer=False,
+            include_privileged=False,
+        )
+    finally:
+        try:
+            probe_state.env.close()
+        except Exception:
+            pass
+
+
+def _reproject_pending_value_support(
+    *,
+    model: Any,
+    online_state: dict[str, Any] | None,
+    transition_meta: dict[str, Any],
+    pending: bool,
+    probe_batch: dict[str, Any],
+    device: torch.device,
+    steps: int,
+    lr: float,
+    log_label: str,
+) -> tuple[bool, dict[str, Any]]:
+    """Safely distill old-support V(s) into the new HL-Gauss support before rollout."""
+    if not pending:
+        return False, transition_meta
+    if not isinstance(probe_batch, dict) or not probe_batch:
+        raise RuntimeError(
+            "HL-Gauss value support transition pending but probe batch is empty"
+        )
+    old_ref_model = clone_model_with_value_support(
+        model,
+        float(transition_meta.get("old_v_min", 0.0)),
+        float(transition_meta.get("old_v_max", 1.0)),
+    )
+    reproj = reproject_hl_gauss_value_head(
+        old_ref_model,
+        model,
+        probe_batch,
+        device=device,
+        steps=int(steps),
+        lr=float(lr),
+        eval_batch=probe_batch,
+        max_samples=2048,
+    )
+    print(
+        f"[value-support] {log_label} mae={reproj.get('mae'):.6g} "
+        f"max_abs_diff={reproj.get('max_abs_diff'):.6g} "
+        f"steps={reproj.get('steps_run')} "
+        f"old=[{reproj.get('old_v_min')},{reproj.get('old_v_max')}] "
+        f"new=[{reproj.get('new_v_min')},{reproj.get('new_v_max')}]",
+        flush=True,
+    )
+    new_meta = dict(transition_meta)
+    new_meta["pending"] = False
+    new_meta["reprojection"] = dict(reproj)
+    if isinstance(online_state, dict):
+        online_state["value_support_transition"] = dict(new_meta)
+    old_ref_model = None
+    return False, new_meta
+
+
 def run_critic(
     args: argparse.Namespace,
     *,
@@ -2673,6 +2831,31 @@ def run_critic(
     run_hard_seeds = (
         rotate_hard_seeds(hard_seeds, critic_cycle, int(args.n_envs)) if hard_seeds else None
     )
+    if critic_value_transition_pending:
+        probe_batch = _collect_value_support_probe_batch(
+            model=model,
+            args=args,
+            device=device,
+            reward_cfg=reward_cfg,
+            requested_version=requested_version,
+            pointer_mode=bool(pointer_mode),
+            probe_prefix=f"{env_prefix}VSPROBE_",
+            stake_mixture=stake_mixture,
+            probe_seed=int(getattr(args, "seed", 0) or 0) + 930_000 + int(critic_cycle),
+        )
+        critic_value_transition_pending, critic_value_transition_meta = (
+            _reproject_pending_value_support(
+                model=model,
+                online_state=online_state,
+                transition_meta=critic_value_transition_meta,
+                pending=critic_value_transition_pending,
+                probe_batch=probe_batch,
+                device=device,
+                steps=400,
+                lr=1.0e-2,
+                log_label="critic_safe_reprojection",
+            )
+        )
     rollout_state = NativeTokenRolloutState(
         n_envs=int(args.n_envs),
         n_threads=int(args.n_threads),
@@ -2737,43 +2920,6 @@ def run_critic(
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
         )
-        if critic_value_transition_pending and int(buffer.size) > 0:
-            probe_n = min(2048, int(buffer.size))
-            probe_idx = np.linspace(0, int(buffer.size) - 1, probe_n).astype(np.int64)
-            probe_batch = buffer.batch_tensors(
-                probe_idx,
-                device=device,
-                include_subsets=False,
-                include_pointer=False,
-                include_privileged=False,
-            )
-            old_ref = clone_model_with_value_support(
-                model,
-                float(critic_value_transition_meta.get("old_v_min", 0.0)),
-                float(critic_value_transition_meta.get("old_v_max", 1.0)),
-            )
-            reproj = reproject_hl_gauss_value_head(
-                old_ref,
-                model,
-                probe_batch,
-                device=device,
-                steps=400,
-                lr=1.0e-2,
-                eval_batch=probe_batch,
-                max_samples=2048,
-            )
-            print(
-                f"[value-support] critic_safe_reprojection mae={reproj.get('mae'):.6g} "
-                f"max_abs_diff={reproj.get('max_abs_diff'):.6g}",
-                flush=True,
-            )
-            critic_value_transition_pending = False
-            critic_value_transition_meta = dict(critic_value_transition_meta)
-            critic_value_transition_meta["pending"] = False
-            critic_value_transition_meta["reprojection"] = dict(reproj)
-            if isinstance(online_state, dict):
-                online_state["value_support_transition"] = dict(critic_value_transition_meta)
-            old_ref = None
         next_seed += 1
         fill_anchor_logits(
             anchor_model,
@@ -2902,6 +3048,10 @@ def run_critic(
         }
         if warm_start_meta:
             online_state["warm_start"] = warm_start_meta
+        if critic_value_transition_meta:
+            online_state["value_support_transition"] = dict(
+                critic_value_transition_meta
+            )
         _save_cycle_checkpoint(
             args,
             model,
@@ -4020,6 +4170,32 @@ def run_ppo(
     steering_log_path.parent.mkdir(parents=True, exist_ok=True)
     prev_stake_totals = _empty_stake_bucket_totals()
 
+    if value_transition_pending:
+        probe_batch = _collect_value_support_probe_batch(
+            model=model,
+            args=args,
+            device=device,
+            reward_cfg=reward_cfg,
+            requested_version=requested_version,
+            pointer_mode=bool(pointer_mode),
+            probe_prefix=f"{env_prefix}VSPROBE_",
+            stake_mixture=stake_mixture,
+            probe_seed=int(getattr(args, "seed", 0) or 0) + 930_000 + int(ppo_cycle),
+        )
+        value_transition_pending, value_transition_meta = (
+            _reproject_pending_value_support(
+                model=model,
+                online_state=online_state,
+                transition_meta=value_transition_meta,
+                pending=value_transition_pending,
+                probe_batch=probe_batch,
+                device=device,
+                steps=200,
+                lr=5.0e-3,
+                log_label="safe_reprojection",
+            )
+        )
+
     async_requested = bool(getattr(args, "async_ring_buffer", False))
     async_fallback_reason: str | None = None
     if async_requested:
@@ -4810,48 +4986,6 @@ def run_ppo(
                 if exit_dataset is not None and not critic_only_cycle
                 else 0.0
             )
-            if value_transition_pending and int(buffer.size) > 0:
-                probe_n = min(2048, int(buffer.size))
-                probe_idx = np.linspace(
-                    0, int(buffer.size) - 1, probe_n
-                ).astype(np.int64)
-                probe_batch = buffer.batch_tensors(
-                    probe_idx,
-                    device=device,
-                    include_subsets=False,
-                    include_pointer=False,
-                    include_privileged=False,
-                )
-                old_ref_model = clone_model_with_value_support(
-                    model,
-                    float(value_transition_meta.get("old_v_min", 0.0)),
-                    float(value_transition_meta.get("old_v_max", 1.0)),
-                )
-                reproj = reproject_hl_gauss_value_head(
-                    old_ref_model,
-                    model,
-                    probe_batch,
-                    device=device,
-                    steps=200,
-                    lr=5.0e-3,
-                    eval_batch=probe_batch,
-                    max_samples=2048,
-                )
-                print(
-                    f"[value-support] safe_reprojection mae={reproj.get('mae'):.6g} "
-                    f"max_abs_diff={reproj.get('max_abs_diff'):.6g} "
-                    f"steps={reproj.get('steps_run')} "
-                    f"old=[{reproj.get('old_v_min')},{reproj.get('old_v_max')}] "
-                    f"new=[{reproj.get('new_v_min')},{reproj.get('new_v_max')}]",
-                    flush=True,
-                )
-                value_transition_meta = dict(value_transition_meta)
-                value_transition_meta["pending"] = False
-                value_transition_meta["reprojection"] = dict(reproj)
-                if isinstance(online_state, dict):
-                    online_state["value_support_transition"] = dict(value_transition_meta)
-                value_transition_pending = False
-                old_ref_model = None
             ppo_stats = ppo_update(
                 model=model,
                 optimizer=optimizer,
@@ -5403,6 +5537,10 @@ def run_ppo(
                 online_state["plr"] = plr_manager.state_dict()
             if warm_start_meta:
                 online_state["warm_start"] = warm_start_meta
+            if value_transition_meta:
+                online_state["value_support_transition"] = dict(
+                    value_transition_meta
+                )
             if kl_kickstart_steps > 0:
                 online_state["kl_kickstart_steps_done"] = int(kl_kickstart_steps_done)
             if shop_ent_target > 0.0:

@@ -245,18 +245,27 @@ class ExitDistillationDataset:
         self.size = n
 
         # Enforce strict EXIT_TRAIN_ isolation on every loaded record.
-        if "seed_ids" in data:
-            for sid_raw in data["seed_ids"]:
-                sid = str(sid_raw)
-                validate_exit_train_seed(sid, max_index=int(exit_seed_max_index))
-                if any(marker in sid for marker in FORBIDDEN_SEED_MARKERS):
-                    raise ValueError(
-                        f"Forbidden benchmark/holdout seed in ExIt dataset: {sid!r}"
-                    )
-                if not sid.startswith(EXIT_TRAIN_PREFIX):
-                    raise ValueError(
-                        f"ExIt dataset seed must start with {EXIT_TRAIN_PREFIX!r}: {sid!r}"
-                    )
+        if "seed_ids" not in data:
+            raise ValueError(
+                f"ExIt dataset NPZ is missing required seed_ids array: {npz_path}"
+            )
+        seed_ids_arr = np.asarray(data["seed_ids"]).reshape(-1)
+        if int(seed_ids_arr.shape[0]) != int(n):
+            raise ValueError(
+                f"ExIt dataset seed_ids length mismatch: got {seed_ids_arr.shape[0]}, "
+                f"expected n_records={n} ({npz_path})"
+            )
+        for sid_raw in seed_ids_arr:
+            sid = str(sid_raw)
+            validate_exit_train_seed(sid, max_index=int(exit_seed_max_index))
+            if any(marker in sid for marker in FORBIDDEN_SEED_MARKERS):
+                raise ValueError(
+                    f"Forbidden benchmark/holdout seed in ExIt dataset: {sid!r}"
+                )
+            if not sid.startswith(EXIT_TRAIN_PREFIX):
+                raise ValueError(
+                    f"ExIt dataset seed must start with {EXIT_TRAIN_PREFIX!r}: {sid!r}"
+                )
 
         self.global_obs = np.ascontiguousarray(data["global_obs"], dtype=np.float32)
         self.group_obs = np.ascontiguousarray(data["group_obs"], dtype=np.float32)
@@ -307,9 +316,7 @@ class ExitDistillationDataset:
                 )
         self.best_play_slot = best_play_slot
         self.best_disc_slot = best_disc_slot
-        self.seed_ids = (
-            [str(c) for c in data["seed_ids"]] if "seed_ids" in data else []
-        )
+        self.seed_ids = [str(c) for c in seed_ids_arr]
         self.phases = [str(c) for c in data["phases"]] if "phases" in data else []
         self.categories = (
             [str(c) for c in data["categories"]] if "categories" in data else []
@@ -1090,88 +1097,113 @@ def compute_gise_soft_target(
         if bool(pwin_tie_score_ratio):
             categories = batch.get("categories")
             if tie_metric == "clear_rate":
-                tie_raw = batch.get("candidate_clear_rate")
+                tie_key = "candidate_clear_rate"
                 min_delta = float(pwin_tie_clear_rate_min_delta)
             else:
-                tie_raw = batch.get("candidate_final_score_ratio")
+                tie_key = "candidate_final_score_ratio"
                 min_delta = float(score_ratio_min_delta)
-            if tie_raw is not None and categories is not None:
-                tie_vals = tie_raw.to(device=device, dtype=torch.float32)
-                if tuple(tie_vals.shape) == tuple(q_vals.shape):
-                    tie_vals = torch.where(
-                        torch.isfinite(tie_vals), tie_vals, torch.zeros_like(tie_vals)
+            if categories is None or isinstance(categories, (str, bytes)):
+                raise ValueError(
+                    "pwin_tie_score_ratio=True requires batch['categories'] "
+                    "(per-row review categories such as 'combat_panic_sell'); "
+                    "missing categories would silently disable the tie-break. "
+                    "Ensure the ExIt dataset carries phases/categories metadata."
+                )
+            try:
+                cats_list = [str(x) for x in list(categories)]
+            except TypeError as exc:
+                raise ValueError(
+                    "pwin_tie_score_ratio=True requires an iterable batch['categories']"
+                ) from exc
+            if len(cats_list) != bsz:
+                raise ValueError(
+                    "pwin_tie_score_ratio=True categories length mismatch: "
+                    f"got {len(cats_list)}, expected batch size {bsz}"
+                )
+            tie_raw = batch.get(tie_key)
+            if tie_raw is None:
+                raise ValueError(
+                    f"pwin_tie_score_ratio=True with pwin_tie_metric={tie_metric!r} "
+                    f"requires batch[{tie_key!r}]; missing tie-break array would "
+                    "silently disable the score-ratio tie-break. Re-run review with "
+                    "--pwin-tie-score-ratio and --save-all-candidates."
+                )
+            tie_vals = tie_raw.to(device=device, dtype=torch.float32)
+            if tuple(tie_vals.shape) != tuple(q_vals.shape):
+                raise ValueError(
+                    f"pwin_tie_score_ratio=True {tie_key} shape mismatch: "
+                    f"got {tuple(tie_vals.shape)}, expected {tuple(q_vals.shape)}"
+                )
+            tie_vals = torch.where(
+                torch.isfinite(tie_vals), tie_vals, torch.zeros_like(tie_vals)
+            )
+            neg_inf = torch.full_like(q_vals, -1.0e30)
+            pos_inf = torch.full_like(q_vals, 1.0e30)
+            masked_q_max = torch.where(legal, q_vals, neg_inf)
+            masked_q_min = torch.where(legal, q_vals, pos_inf)
+            q_max = masked_q_max.max(dim=1).values
+            q_min = masked_q_min.min(dim=1).values
+            q_max_idx = masked_q_max.argmax(dim=1)
+            q_min_idx = masked_q_min.argmin(dim=1)
+            has_legal = legal.any(dim=1)
+            se_raw = batch.get("candidate_se_pwin")
+            if se_raw is not None:
+                se_t = se_raw.to(device=device, dtype=torch.float32)
+                if tuple(se_t.shape) == tuple(q_vals.shape):
+                    se_t = torch.where(
+                        torch.isfinite(se_t),
+                        se_t.abs(),
+                        torch.zeros_like(se_t),
                     )
-                    neg_inf = torch.full_like(q_vals, -1.0e30)
-                    pos_inf = torch.full_like(q_vals, 1.0e30)
-                    masked_q_max = torch.where(legal, q_vals, neg_inf)
-                    masked_q_min = torch.where(legal, q_vals, pos_inf)
-                    q_max = masked_q_max.max(dim=1).values
-                    q_min = masked_q_min.min(dim=1).values
-                    q_max_idx = masked_q_max.argmax(dim=1)
-                    q_min_idx = masked_q_min.argmin(dim=1)
-                    has_legal = legal.any(dim=1)
-                    se_raw = batch.get("candidate_se_pwin")
-                    if se_raw is not None:
-                        se_t = se_raw.to(device=device, dtype=torch.float32)
-                        if tuple(se_t.shape) == tuple(q_vals.shape):
-                            se_t = torch.where(
-                                torch.isfinite(se_t),
-                                se_t.abs(),
-                                torch.zeros_like(se_t),
-                            )
-                            se_max = se_t.gather(
-                                1, q_max_idx.unsqueeze(1)
-                            ).squeeze(1)
-                            se_min = se_t.gather(
-                                1, q_min_idx.unsqueeze(1)
-                            ).squeeze(1)
-                            combined_se = torch.sqrt(
-                                (se_max * se_max + se_min * se_min).clamp(min=0.0)
-                            )
-                        else:
-                            combined_se = torch.zeros(
-                                (bsz,), dtype=torch.float32, device=device
-                            )
-                    else:
-                        combined_se = torch.zeros(
-                            (bsz,), dtype=torch.float32, device=device
-                        )
-                    tie_threshold = torch.maximum(
-                        torch.full_like(combined_se, float(pwin_tie_eps)),
-                        float(pwin_tie_se_mult) * combined_se,
-                    )
-                    pwin_tie = has_legal & ((q_max - q_min) <= tie_threshold)
-                    cats_list = [str(x) for x in list(categories)]
-                    if len(cats_list) == bsz:
-                        combat = torch.tensor(
-                            [c in COMBAT_CATEGORIES for c in cats_list],
-                            dtype=torch.bool,
-                            device=device,
-                        )
-                    else:
-                        combat = torch.zeros((bsz,), dtype=torch.bool, device=device)
-                    first_legal = legal.long().argmax(dim=1, keepdim=True)
-                    orig_cols = torch.zeros(
-                        (bsz, 1), dtype=torch.long, device=device
-                    )
-                    orig_idx = torch.where(
-                        legal[:, :1], orig_cols, first_legal
+                    se_max = se_t.gather(
+                        1, q_max_idx.unsqueeze(1)
                     ).squeeze(1)
-                    orig_tie = tie_vals.gather(1, orig_idx.unsqueeze(1)).squeeze(1)
-                    best_tie = torch.where(
-                        legal, tie_vals, neg_inf
-                    ).max(dim=1).values
-                    tie_gain = best_tie - orig_tie
-                    apply_mask = (
-                        combat
-                        & pwin_tie
-                        & has_legal
-                        & (tie_gain >= min_delta)
+                    se_min = se_t.gather(
+                        1, q_min_idx.unsqueeze(1)
+                    ).squeeze(1)
+                    combined_se = torch.sqrt(
+                        (se_max * se_max + se_min * se_min).clamp(min=0.0)
                     )
-                    apply = apply_mask
-                    if bool(apply_mask.any().item()):
-                        tie_masked = torch.where(legal, tie_vals, q_vals)
-                        q_eff = torch.where(apply_mask.unsqueeze(1), tie_masked, q_vals)
+                else:
+                    combined_se = torch.zeros(
+                        (bsz,), dtype=torch.float32, device=device
+                    )
+            else:
+                combined_se = torch.zeros(
+                    (bsz,), dtype=torch.float32, device=device
+                )
+            tie_threshold = torch.maximum(
+                torch.full_like(combined_se, float(pwin_tie_eps)),
+                float(pwin_tie_se_mult) * combined_se,
+            )
+            pwin_tie = has_legal & ((q_max - q_min) <= tie_threshold)
+            combat = torch.tensor(
+                [c in COMBAT_CATEGORIES for c in cats_list],
+                dtype=torch.bool,
+                device=device,
+            )
+            first_legal = legal.long().argmax(dim=1, keepdim=True)
+            orig_cols = torch.zeros(
+                (bsz, 1), dtype=torch.long, device=device
+            )
+            orig_idx = torch.where(
+                legal[:, :1], orig_cols, first_legal
+            ).squeeze(1)
+            orig_tie = tie_vals.gather(1, orig_idx.unsqueeze(1)).squeeze(1)
+            best_tie = torch.where(
+                legal, tie_vals, neg_inf
+            ).max(dim=1).values
+            tie_gain = best_tie - orig_tie
+            apply_mask = (
+                combat
+                & pwin_tie
+                & has_legal
+                & (tie_gain >= min_delta)
+            )
+            apply = apply_mask
+            if bool(apply_mask.any().item()):
+                tie_masked = torch.where(legal, tie_vals, q_vals)
+                q_eff = torch.where(apply_mask.unsqueeze(1), tie_masked, q_vals)
         v_mix = (pi_prior * q_eff).sum(dim=-1, keepdim=True)
         if (
             apply is not None
