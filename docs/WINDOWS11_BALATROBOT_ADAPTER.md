@@ -23,10 +23,12 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
 - `scripts/win11/install.ps1` (Windows 11 멱등 원라인 설치 스크립트)
 - `scripts/win11/bootstrap_win11.py` (Python 3.14 `.venv` / PyTorch / `_native.pyd` / Release SHA-256 / Zero-Shell HUD 부트스트랩)
 - `scripts/win11/start_balatrobot_agent.ps1` (Windows 11 PowerShell 래퍼)
-- `scripts/win11/install_hud_mod.ps1` (`BalatroFSD_HUD` 동반 모드 원클릭 설치)
+- `scripts/win11/sync_and_launch_live.ps1` (Windows 11 백그라운드 자동 동기화 / 최신 Release 체크포인트 / 조건부 `_native.pyd` 재빌드 / 에이전트 실행)
+- `scripts/win11/install_hud_mod.ps1` (`BalatroFSD_HUD` 동반 모드 원클릭 설치 + repo-root 설정/메타데이터 기록)
 - `scripts/win11/setup_zero_shell.py` (Zero-Shell HUD 설정 생성)
-- `mods/BalatroFSD_HUD/` (`BalatroFSD_HUD.json`, `BalatroFSD_HUD.lua` — 게임 내부 통합 HUD)
+- `mods/BalatroFSD_HUD/` (`BalatroFSD_HUD.json`, `BalatroFSD_HUD.lua` — 게임 내부 통합 HUD + Windows 자동 동기화 훅)
 - `tests/unit/test_balatrobot_adapter.py` (CPU-only 단위/Mock E2E/한국어 로케일/HUD/auto-restart 테스트)
+- `tests/unit/test_win11_live_autolaunch.py` (자동 동기화/런처 DryRun·오프라인 fallback·재빌드 게이트·단일 인스턴스 락·Lua 훅 테스트)
 - `tests/unit/test_rl_policy_parity.py` (CPU-only 0-ULP 패리티 및 Red Deck White Stake 롤아웃 테스트)
 - `tests/unit/test_win11_bootstrap.py` (설치 스크립트 정적 검증 / SHA-256 동기화 / dry-run·check-only 테스트)
 
@@ -144,6 +146,39 @@ python scripts\win11\setup_zero_shell.py
 백그라운드(`--wait-for-server --exit-on-disconnect --single-instance-lock`)로 자동 실행됩니다.
 `F7`(Compact/Full 전환), `F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF),
 `F10`(수동 재기동) 핫키와 헤더 드래그 이동을 지원합니다.
+
+### 2.6 Windows 11 자동 동기화/런처 (HUD 로드 훅, 기본 ON)
+
+Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지 않도록 숨김 백그라운드로
+`start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File <repo>\scripts\win11\sync_and_launch_live.ps1 -RepoRoot <repo> -HudDir <mod>`
+를 실행합니다(비 Windows 환경에서는 no-op). 동작 순서:
+
+1. `artifacts\live_autolaunch.log`에 진행/오류를 기록하고 `artifacts\live_autolaunch.lock` PID 락으로
+   Balatro 재시작/Lua 모드 리로드 시 중복 `run_balatrobot_agent.py` 실행을 방지합니다(죽은 PID는 안전하게 회수).
+2. 작업 트리가 깨끗할 때만(`git status --porcelain` 비어 있음) `git pull --ff-only origin main`을 시도하고,
+   실패/오프라인은 경고 로그 후 계속 진행합니다.
+3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `.pt` 자산이
+   `artifacts\`에 없으면 `gh release download <tag> ... --dir artifacts\.tmp` 후 atomic rename으로 배치합니다.
+   gh/네트워크 실패(offline) 시 `artifacts\`에서 가장 최신 로컬 `.pt`로 fallback합니다.
+4. `git rev-parse HEAD:crates` 트리 해시를 `artifacts\.native_crates_tree` 스탬프와 비교해 crates가
+   실제로 변경되었거나 스탬프/`_native.pyd`가 누락된 경우에만 `cargo build --release -p balatro-py --features pyo3/extension-module`을
+   실행하고 `target\release\_native.dll`을 `src\balatro_fsd\_native.pyd`로 복사합니다. 변경이 없으면 빌드를 0s로 건너뜁니다.
+   빌드 실패는 경고만 기록하고 기존 `_native.pyd`를 유지합니다.
+5. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
+   (추가로 `--mode auto --wait-for-server --exit-on-disconnect --single-instance-lock ... --log-file artifacts\live_agent.log`)를
+   백그라운드로 실행합니다.
+
+- 저장소 루트 해석: `BALATRO_FSD_REPO` / `BALATRO_FSD_REPO_DIR` 환경변수 -> `fsd_hud_config.json`의
+  `repo_dir` -> 모드 폴더의 `fsd_repo_root.txt` -> `%LOCALAPPDATA%\balatro-fsd\repo_root.txt`.
+  `install.ps1`/`setup_zero_shell.py`와 `install_hud_mod.ps1`이 설치 시 `repo_dir`와 메타데이터를 기록합니다.
+- 비활성화(opt-out): `fsd_hud_config.json`에 `"auto_sync_launch": false`를 설정하거나
+  `python scripts\win11\setup_zero_shell.py --no-auto-sync-launch`를 사용합니다. `auto_launch: false`도
+  자동 실행을 비활성화하며, 동기화 훅이 비활성/미설정이면 기존 `launch_agent.vbs` 경로가 그대로 동작합니다.
+- DryRun(네트워크/빌드/락/실행 없음):
+  `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\win11\sync_and_launch_live.ps1 -DryRun`
+  -> repo root, 최신 Release/체크포인트 계획, resolved `.pt`, rebuild needed/skipped, lock status, agent command 출력 후 exit 0.
+- 로그: `artifacts\live_autolaunch.log`, 에이전트 로그 `artifacts\live_agent.log`, HUD 훅 로그 `fsd_hud_launch.log`.
+- 참고: `gh`는 로그인된 인증 컨텍스트를 사용하므로 저장소/계정 이름을 스크립트에 하드코딩하지 않습니다.
 
 ### 3. Python + PyTorch + 저장소/체크포인트
 

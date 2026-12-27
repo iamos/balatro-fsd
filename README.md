@@ -205,5 +205,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 | `_native.pyd` | 누락 시 또는 `-RebuildNative` 지정 시에만 `PYO3_PYTHON=<venv_python> cargo build --release -p balatro-py` 후 `target/release/*.dll` 복사 |
 | Release SHA-256 | 최신(또는 `-ReleaseTag`) 릴리스를 `gh release view --json tagName,body,assets`(API fallback)로 조회해 본문/`.sha256` 자산의 해시를 `artifacts/<asset>`과 비교, 일치 시 다운로드 생략, 불일치/누락 시 다운로드 후 재검증(불일치 시 즉시 실패) |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 (`BalatroFSD_HUD` + 자동 실행 설정) |
+| 자동 동기화/런처 | HUD 로드 시 `scripts/win11/sync_and_launch_live.ps1`를 숨김 백그라운드 실행(기본 ON, `auto_sync_launch: false`로 opt-out): clean 시 `git pull --ff-only`, 최신 Release `.pt` 동기화(오프라인 시 최신 로컬 `.pt` fallback), `artifacts\.native_crates_tree` 스탬프 대비 crates 트리 해시 변경 시에만 `_native.pyd` 재빌드, `artifacts\live_autolaunch.log` 기록. `-DryRun`으로 계획만 확인 가능 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개, `F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를 마우스로 드래그해 위치 이동.
