@@ -894,6 +894,280 @@ class TestV39aBalancedTruncationGate(unittest.TestCase):
             self.assertEqual(json.loads(buf2.getvalue())["status"], "PASS")
 
 
+@unittest.skipUnless(HAS_NUMPY, "numpy required")
+class TestV39aGuardOverrideRateAndShopSkipAnte(unittest.TestCase):
+    def test_guard_override_rate_boundary_pass_fail_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Rate exactly 0.05 passes with a nonzero raw count reported.
+            pass_path = _write_dataset(
+                tmp / "rate_pass.npz",
+                extra={
+                    "pool_guard_overrides": np.asarray(5.0, dtype=np.float64),
+                    "pool_rollout_worlds": np.asarray(100.0, dtype=np.float64),
+                },
+            )
+            passed = audit_exit_dataset(pass_path)
+            self.assertEqual(passed["status"], "PASS", passed)
+            guard = passed["checks"]["guard_overrides"]
+            self.assertEqual(guard["value"], 5)
+            self.assertEqual(guard["rollout_worlds"], 100.0)
+            self.assertEqual(guard["denominator"], 100.0)
+            self.assertEqual(guard["rate"], 0.05)
+            self.assertEqual(guard["threshold"], 0.05)
+            self.assertEqual(guard["max_guard_override_rate"], 0.05)
+            self.assertEqual(guard["criterion"], "rate")
+            self.assertTrue(guard["passed"])
+            self.assertEqual(guard["source"], "npz:pool_guard_overrides")
+            self.assertEqual(
+                guard["rollout_worlds_source"], "npz:pool_rollout_worlds"
+            )
+            self.assertIn("guard_overrides=5", format_human_summary(passed))
+
+            # Rate > 0.05 fails even when a legacy raw-count threshold would pass.
+            fail_path = _write_dataset(
+                tmp / "rate_fail.npz",
+                extra={
+                    "pool_guard_overrides": np.asarray(6.0, dtype=np.float64),
+                    "pool_rollout_worlds": np.asarray(100.0, dtype=np.float64),
+                },
+            )
+            failed = audit_exit_dataset(
+                fail_path,
+                thresholds=ExitDatasetAuditThresholds(max_guard_overrides=1000),
+            )
+            self.assertEqual(failed["status"], "FAIL", failed)
+            failures = [
+                f
+                for f in failed["failures"]
+                if f["code"] == "guard_overrides_exceeded"
+            ]
+            self.assertEqual(len(failures), 1)
+            details = failures[0]["details"]
+            self.assertEqual(details["guard_overrides"], 6)
+            self.assertEqual(details["rollout_worlds"], 100.0)
+            self.assertAlmostEqual(details["rate"], 0.06, places=8)
+            self.assertEqual(details["max_guard_override_rate"], 0.05)
+            self.assertEqual(details["criterion"], "rate")
+            guard_fail = failed["checks"]["guard_overrides"]
+            self.assertEqual(guard_fail["criterion"], "rate")
+            self.assertFalse(guard_fail["passed"])
+            self.assertAlmostEqual(guard_fail["rate"], 0.06, places=8)
+
+            # CLI exposes --max-guard-override-rate (default 0.05).
+            script = _load_script("audit_exit_dataset")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_default = script.main([str(fail_path), "--json-only"])
+            self.assertEqual(rc_default, 1)
+            self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc_relaxed = script.main(
+                    [
+                        str(fail_path),
+                        "--max-guard-override-rate",
+                        "0.10",
+                        "--json-only",
+                    ]
+                )
+            self.assertEqual(rc_relaxed, 0)
+            self.assertEqual(json.loads(buf2.getvalue())["status"], "PASS")
+
+    def test_legacy_missing_or_zero_denominator_falls_back_compatibly(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            clean = _write_dataset(
+                tmp / "legacy_clean.npz",
+                extra={"pool_guard_overrides": np.asarray(0.0, dtype=np.float64)},
+            )
+            clean_report = audit_exit_dataset(clean)
+            self.assertEqual(clean_report["status"], "PASS", clean_report)
+            guard = clean_report["checks"]["guard_overrides"]
+            self.assertEqual(guard["value"], 0)
+            self.assertEqual(guard["criterion"], "legacy_count")
+            self.assertIsNone(guard["rate"])
+            self.assertIsNone(guard["rollout_worlds"])
+            self.assertFalse(guard["denominator_available"])
+            self.assertTrue(guard["passed"])
+
+            # Zero denominator also falls back without divide-by-zero.
+            zero_den = _write_dataset(
+                tmp / "legacy_zero_den.npz",
+                extra={
+                    "pool_guard_overrides": np.asarray(0.0, dtype=np.float64),
+                    "pool_rollout_worlds": np.asarray(0.0, dtype=np.float64),
+                },
+            )
+            zreport = audit_exit_dataset(zero_den)
+            self.assertEqual(zreport["status"], "PASS", zreport)
+            self.assertEqual(
+                zreport["checks"]["guard_overrides"]["criterion"], "legacy_count"
+            )
+            self.assertIsNone(zreport["checks"]["guard_overrides"]["rate"])
+
+            # Legacy report-only nonzero count fails the raw-count fallback.
+            bad = _write_dataset(tmp / "legacy_bad.npz")
+            (tmp / "legacy_bad.review_report.json").write_text(
+                json.dumps({"pool_metrics": {"pool_guard_overrides": 2}}),
+                encoding="utf-8",
+            )
+            breport = audit_exit_dataset(bad)
+            self.assertEqual(breport["status"], "FAIL", breport)
+            failures = [
+                f
+                for f in breport["failures"]
+                if f["code"] == "guard_overrides_exceeded"
+            ]
+            self.assertTrue(failures)
+            self.assertEqual(failures[0]["details"]["criterion"], "legacy_count")
+            self.assertEqual(
+                breport["checks"]["guard_overrides"]["criterion"], "legacy_count"
+            )
+
+    def test_report_denominator_fallback_and_jsonl_rate_consistency(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # NPZ has no scalar metadata; the review report supplies both values.
+            npz_path = _write_dataset(tmp / "report_only.npz")
+            npz_path.with_suffix(".review_report.json").write_text(
+                json.dumps(
+                    {
+                        "pool_metrics": {
+                            "pool_guard_overrides": 6,
+                            "pool_rollout_worlds": 100,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = audit_exit_dataset(npz_path)
+            self.assertEqual(report["status"], "FAIL", report)
+            guard = report["checks"]["guard_overrides"]
+            self.assertEqual(
+                guard["source"],
+                "report_only.review_report.json:pool_metrics.pool_guard_overrides",
+            )
+            self.assertEqual(
+                guard["rollout_worlds_source"],
+                "report_only.review_report.json:pool_metrics.pool_rollout_worlds",
+            )
+            self.assertEqual(guard["rollout_worlds"], 100.0)
+            self.assertEqual(guard["criterion"], "rate")
+            self.assertAlmostEqual(guard["rate"], 0.06, places=8)
+
+            # JSONL audit path uses the same rate criterion/report fallback.
+            records = [
+                {
+                    "seed_id": f"EXIT_TRAIN_{i}",
+                    "phase": "shop",
+                    "category": "shop_skip",
+                    "orig_action": {"action_type": 10},
+                    "best_action": {"action_type": 10},
+                    "is_accepted": bool(i % 4 == 0),
+                    "candidates": [
+                        {
+                            "action": {"action_type": 10},
+                            "valid": True,
+                            "policy_logp": -0.5,
+                            "se_pwin": 0.01,
+                            "aborted_frac": 0.0,
+                        },
+                        {
+                            "action": {"action_type": 5},
+                            "valid": True,
+                            "policy_logp": -0.8,
+                            "se_pwin": 0.02,
+                            "aborted_frac": 0.0,
+                        },
+                    ],
+                }
+                for i in range(25)
+            ]
+            jsonl_path = tmp / "dataset.jsonl"
+            jsonl_path.write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n",
+                encoding="utf-8",
+            )
+            jsonl_path.with_suffix(".review_report.json").write_text(
+                json.dumps(
+                    {
+                        "pool_metrics": {
+                            "pool_guard_overrides": 5,
+                            "pool_rollout_worlds": 100,
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            jreport = audit_exit_dataset(jsonl_path)
+            jguard = jreport["checks"]["guard_overrides"]
+            self.assertEqual(jguard["value"], 5)
+            self.assertEqual(jguard["rollout_worlds"], 100.0)
+            self.assertEqual(jguard["rate"], 0.05)
+            self.assertEqual(jguard["criterion"], "rate")
+            self.assertTrue(jguard["passed"])
+            self.assertNotIn(
+                "guard_overrides_exceeded",
+                [f["code"] for f in jreport["failures"]],
+            )
+
+    def test_shop_skip_noncombat_ante_populates_buckets_and_early_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            n = 12
+            phases = ["shop"] * n
+            categories = ["shop_skip"] * n
+            obs = np.zeros((n, 7), dtype=np.float32)
+            obs[:, 6] = 3.0 / 8.0  # all Ante 3
+            mixed_path = _write_dataset(
+                tmp / "shop_skip_mixed.npz",
+                n=n,
+                phases=phases,
+                categories=categories,
+                extra={"global_obs": obs},
+            )
+            mixed = audit_exit_dataset(mixed_path)
+            self.assertNotIn(
+                "NONCOMBAT_EARLY_ANTE_ONLY",
+                [w["code"] for w in mixed["warnings"]],
+            )
+            na = mixed["checks"]["noncombat_ante"]
+            self.assertTrue(na["available"])
+            self.assertIn("shop_skip", na["categories"])
+            shop_skip = na["categories"]["shop_skip"]
+            self.assertEqual(shop_skip["count"], 12)
+            self.assertEqual(shop_skip["ante_known"], 12)
+            self.assertEqual(shop_skip["buckets"]["ante_3"], 12)
+            self.assertEqual(shop_skip["ante_3_5plus"], 12)
+            self.assertEqual(shop_skip["ante_3_plus_share"], 1.0)
+            self.assertIn("shop_skip:ante3+=", format_human_summary(mixed))
+
+            early_obs = np.zeros((n, 7), dtype=np.float32)
+            early_obs[:, 6] = 1.0 / 8.0  # all Ante 1
+            early_path = _write_dataset(
+                tmp / "shop_skip_early.npz",
+                n=n,
+                phases=phases,
+                categories=categories,
+                extra={"global_obs": early_obs},
+            )
+            early = audit_exit_dataset(early_path)
+            self.assertEqual(early["status"], "WARN", early)
+            early_warnings = [
+                w
+                for w in early["warnings"]
+                if w["code"] == "NONCOMBAT_EARLY_ANTE_ONLY"
+            ]
+            self.assertTrue(early_warnings)
+            self.assertEqual(early_warnings[0]["details"]["category"], "shop_skip")
+            early_shop = early["checks"]["noncombat_ante"]["categories"]["shop_skip"]
+            self.assertEqual(early_shop["count"], 12)
+            self.assertEqual(early_shop["ante_1_2"], 12)
+            self.assertEqual(early_shop["ante_3_5plus"], 0)
+            self.assertEqual(early_shop["ante_3_plus_share"], 0.0)
+
+
 class TestPipelineMustPassGate(unittest.TestCase):
     def test_must_pass_gate_requires_pass_report_and_planned_interpreter(self) -> None:
         pipeline = _load_script("run_v38_pipeline")

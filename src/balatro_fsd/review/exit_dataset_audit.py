@@ -75,6 +75,7 @@ COMBAT_CATEGORIES = frozenset(
 )
 NONCOMBAT_ANTE_CATEGORIES: tuple[str, ...] = (
     "shop_decision",
+    "shop_skip",
     "pack_opening",
     "blind_select",
 )
@@ -98,6 +99,7 @@ class ExitDatasetAuditThresholds:
     max_aborted_frac_mean: float = 0.05
     max_aborted_frac_max: float = 0.25
     max_guard_overrides: int = 0
+    max_guard_override_rate: float = 0.05
     noncombat_sell_warn_count: int = 5
     noncombat_sell_warn_share: float = 0.01
     noncombat_sell_fail_count: int = 50
@@ -263,7 +265,13 @@ def _row_scope_metrics(
     }
 
 
-def _load_report_guard_overrides(report_path: Path | None) -> dict[str, Any]:
+def _extract_report_metric(
+    report_path: Path | None,
+    *,
+    keys: tuple[str, ...],
+    walk_substring: str,
+    as_int: bool,
+) -> dict[str, Any]:
     if report_path is None:
         return {"available": False, "source": None, "value": None}
     if not report_path.exists():
@@ -290,44 +298,44 @@ def _load_report_guard_overrides(report_path: Path | None) -> dict[str, Any]:
             "reason": "report_not_object",
         }
 
-    def _finite_int(value: Any) -> int | None:
+    def _finite(value: Any) -> int | float | None:
         if isinstance(value, bool):
-            return int(value)
+            return None
         if isinstance(value, (int, float)) and math.isfinite(float(value)):
-            return int(value)
+            return int(value) if as_int else float(value)
         return None
 
     for container_name in ("pool_metrics", "metrics"):
         container = report.get(container_name)
         if isinstance(container, dict):
-            for key in ("pool_guard_overrides", "guard_overrides"):
+            for key in keys:
                 if key in container:
-                    value = _finite_int(container.get(key))
+                    value = _finite(container.get(key))
                     if value is not None:
                         return {
                             "available": True,
                             "source": f"{_display_path(report_path)}:{container_name}.{key}",
-                            "value": int(value),
+                            "value": value,
                         }
-    for key in ("pool_guard_overrides", "guard_overrides"):
+    for key in keys:
         if key in report:
-            value = _finite_int(report.get(key))
+            value = _finite(report.get(key))
             if value is not None:
                 return {
                     "available": True,
                     "source": f"{_display_path(report_path)}:{key}",
-                    "value": int(value),
+                    "value": value,
                 }
-    found: list[tuple[str, int]] = []
+    found: list[tuple[str, int | float]] = []
 
     def _walk(obj: Any, prefix: str = "") -> None:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 p = f"{prefix}.{k}" if prefix else str(k)
-                if "guard_overrides" in str(k).lower():
-                    iv = _finite_int(v)
-                    if iv is not None:
-                        found.append((p, int(iv)))
+                if walk_substring in str(k).lower():
+                    fv = _finite(v)
+                    if fv is not None:
+                        found.append((p, fv))
                 if isinstance(v, (dict, list)):
                     _walk(v, p)
         elif isinstance(obj, list):
@@ -340,14 +348,32 @@ def _load_report_guard_overrides(report_path: Path | None) -> dict[str, Any]:
         return {
             "available": True,
             "source": f"{_display_path(report_path)}:{found[0][0]}",
-            "value": int(found[0][1]),
+            "value": found[0][1],
         }
     return {
         "available": False,
         "source": _display_path(report_path),
         "value": None,
-        "reason": "guard_overrides_not_in_report",
+        "reason": f"{walk_substring}_not_in_report",
     }
+
+
+def _load_report_guard_overrides(report_path: Path | None) -> dict[str, Any]:
+    return _extract_report_metric(
+        report_path,
+        keys=("pool_guard_overrides", "guard_overrides"),
+        walk_substring="guard_overrides",
+        as_int=True,
+    )
+
+
+def _load_report_rollout_worlds(report_path: Path | None) -> dict[str, Any]:
+    return _extract_report_metric(
+        report_path,
+        keys=("pool_rollout_worlds",),
+        walk_substring="rollout_worlds",
+        as_int=False,
+    )
 
 
 def _extract_npz_guard_overrides(arrays: Mapping[str, Any]) -> dict[str, Any]:
@@ -357,6 +383,20 @@ def _extract_npz_guard_overrides(arrays: Mapping[str, Any]) -> dict[str, Any]:
             if getattr(arr, "size", 0) and getattr(arr.dtype, "kind", "") in "fiu":
                 value = int(np.nansum(arr).item())
                 return {"available": True, "source": f"npz:{key}", "value": value}
+    return {"available": False, "source": None, "value": None}
+
+
+def _extract_npz_rollout_worlds(arrays: Mapping[str, Any]) -> dict[str, Any]:
+    if "pool_rollout_worlds" in arrays:
+        arr = arrays["pool_rollout_worlds"]
+        if getattr(arr, "size", 0) and getattr(arr.dtype, "kind", "") in "fiu":
+            value = float(np.nansum(arr).item())
+            if math.isfinite(value):
+                return {
+                    "available": True,
+                    "source": "npz:pool_rollout_worlds",
+                    "value": value,
+                }
     return {"available": False, "source": None, "value": None}
 
 
@@ -567,6 +607,119 @@ def _issue(code: str, message: str, details: Mapping[str, Any] | None = None) ->
     return out
 
 
+def _evaluate_guard_overrides(
+    *,
+    guard: Mapping[str, Any],
+    rollout_worlds: Mapping[str, Any] | None,
+    thresholds: ExitDatasetAuditThresholds,
+    n_records: int,
+    failures: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Judge guard overrides by rate when the rollout-world denominator exists.
+
+    Legacy datasets without ``pool_rollout_worlds`` (or with a non-positive
+    denominator) fall back to the legacy raw-count threshold so existing
+    fixtures remain compatible without divide-by-zero.
+    """
+    guard_summary = dict(guard)
+    if not guard.get("available"):
+        warnings.append(
+            _issue(
+                "guard_overrides_unavailable",
+                "guard_overrides metric not found in dataset or review report",
+                {"source": guard.get("source")},
+            )
+        )
+        return guard_summary
+    value = int(guard["value"])
+    max_rate = float(thresholds.max_guard_override_rate)
+    max_count = int(thresholds.max_guard_overrides)
+    worlds_val: float | None = None
+    worlds_source: str | None = None
+    if rollout_worlds is not None and rollout_worlds.get("available"):
+        raw_worlds = rollout_worlds.get("value")
+        if isinstance(raw_worlds, (int, float)) and not isinstance(raw_worlds, bool):
+            candidate = float(raw_worlds)
+            if math.isfinite(candidate):
+                worlds_val = candidate
+                worlds_source = rollout_worlds.get("source")
+    guard_summary["value"] = value
+    guard_summary["rollout_worlds"] = worlds_val
+    guard_summary["denominator"] = worlds_val
+    guard_summary["rollout_worlds_source"] = worlds_source
+    guard_summary["max_guard_override_rate"] = max_rate
+    guard_summary["max_guard_overrides"] = max_count
+    guard_summary["thresholds"] = {
+        "max_guard_override_rate": max_rate,
+        "max_guard_overrides": max_count,
+    }
+    guard_summary["rate_per_record"] = (
+        round(float(value) / float(n_records), 6) if n_records > 0 else 0.0
+    )
+    if worlds_val is not None and worlds_val > 0.0:
+        rate = float(value) / worlds_val
+        guard_summary["criterion"] = "rate"
+        guard_summary["rate"] = round(rate, 8)
+        guard_summary["threshold"] = max_rate
+        guard_summary["passed"] = bool(rate <= max_rate)
+        if rate > max_rate:
+            failures.append(
+                _issue(
+                    "guard_overrides_exceeded",
+                    f"guard_override_rate={rate:.6f} > allowed {max_rate} "
+                    f"(guard_overrides={value}, rollout_worlds={worlds_val:.0f})",
+                    {
+                        "guard_overrides": value,
+                        "rollout_worlds": worlds_val,
+                        "rate": round(rate, 8),
+                        "max_guard_override_rate": max_rate,
+                        "source": guard.get("source"),
+                        "rollout_worlds_source": worlds_source,
+                        "criterion": "rate",
+                    },
+                )
+            )
+    else:
+        guard_summary["criterion"] = "legacy_count"
+        guard_summary["rate"] = None
+        guard_summary["threshold"] = max_count
+        guard_summary["denominator_available"] = False
+        guard_summary["passed"] = bool(value <= max_count)
+        if value > max_count:
+            failures.append(
+                _issue(
+                    "guard_overrides_exceeded",
+                    f"guard_overrides={value} > allowed {max_count} "
+                    "(legacy raw-count fallback: pool_rollout_worlds missing or <=0)",
+                    {
+                        "guard_overrides": value,
+                        "max_allowed": max_count,
+                        "max_guard_override_rate": max_rate,
+                        "rollout_worlds": worlds_val,
+                        "source": guard.get("source"),
+                        "criterion": "legacy_count",
+                    },
+                )
+            )
+        elif value > 0:
+            warnings.append(
+                _issue(
+                    "guard_overrides_legacy_denominator_missing",
+                    f"guard_overrides={value} checked with legacy raw-count "
+                    f"threshold because pool_rollout_worlds is missing or <=0 "
+                    f"(max_allowed={max_count})",
+                    {
+                        "guard_overrides": value,
+                        "max_allowed": max_count,
+                        "max_guard_override_rate": max_rate,
+                        "rollout_worlds": worlds_val,
+                    },
+                )
+            )
+    return guard_summary
+
+
 def _summarize_noncombat_ante(
     categories: Sequence[str] | Any,
     ante_values: Sequence[int] | Any | None,
@@ -579,8 +732,8 @@ def _summarize_noncombat_ante(
         "source": source,
         "categories": {},
         "warning_rule": (
-            "NONCOMBAT_EARLY_ANTE_ONLY when shop_decision has known Ante rows "
-            "and Ante 3-5+ share is 0%"
+            "NONCOMBAT_EARLY_ANTE_ONLY when shop_decision or shop_skip has "
+            "known Ante rows and Ante 3-5+ share is 0%"
         ),
     }
     warnings: list[dict[str, Any]] = []
@@ -621,11 +774,11 @@ def _summarize_noncombat_ante(
             "buckets": buckets,
         }
         out["categories"][cat] = stats
-        if cat == "shop_decision" and n_known > 0 and ante35 == 0:
+        if cat in ("shop_decision", "shop_skip") and n_known > 0 and ante35 == 0:
             warnings.append(
                 _issue(
                     "NONCOMBAT_EARLY_ANTE_ONLY",
-                    f"shop_decision has {n_known} known-Ante rows but 0.0% at "
+                    f"{cat} has {n_known} known-Ante rows but 0.0% at "
                     "Ante 3-5+ (all Ante 1-2)",
                     {
                         "category": cat,
@@ -1879,34 +2032,22 @@ def _audit_rows_npz(
             or report_guard.get("reason") != "report_missing"
         ):
             guard = report_guard
-    guard_summary = dict(guard)
-    if guard.get("available"):
-        value = int(guard["value"])
-        guard_summary["rate_per_record"] = (
-            round(float(value) / float(n), 6) if n > 0 else 0.0
-        )
-        max_allowed = int(thresholds.max_guard_overrides)
-        if value > max_allowed:
-            failures.append(
-                _issue(
-                    "guard_overrides_exceeded",
-                    f"guard_overrides={value} > allowed {max_allowed}",
-                    {
-                        "guard_overrides": value,
-                        "max_allowed": max_allowed,
-                        "source": guard.get("source"),
-                    },
-                )
-            )
+    npz_worlds = _extract_npz_rollout_worlds(arrays)
+    if npz_worlds.get("available") and float(npz_worlds["value"]) > 0.0:
+        rollout_worlds = npz_worlds
     else:
-        warnings.append(
-            _issue(
-                "guard_overrides_unavailable",
-                "guard_overrides metric not found in NPZ or review report",
-                {"source": guard.get("source")},
-            )
+        report_worlds = _load_report_rollout_worlds(review_report_path)
+        rollout_worlds = (
+            report_worlds if report_worlds.get("available") else npz_worlds
         )
-    checks["guard_overrides"] = guard_summary
+    checks["guard_overrides"] = _evaluate_guard_overrides(
+        guard=guard,
+        rollout_worlds=rollout_worlds,
+        thresholds=thresholds,
+        n_records=int(n),
+        failures=failures,
+        warnings=warnings,
+    )
 
     # --- Large-scale balanced-extraction truncation defense ---
     trunc_check, trunc_failures = _balanced_extraction_truncation_check(
@@ -2359,27 +2500,39 @@ def _audit_rows_jsonl(
                 and math.isfinite(float(raw))
             ):
                 guard_value = (guard_value or 0) + int(raw)
-    guard_rec = {
-        "available": guard_value is not None,
-        "source": "jsonl" if guard_value is not None else None,
-        "value": guard_value,
-    }
-    checks["guard_overrides"] = guard_rec
     if guard_value is not None:
-        if guard_value > int(thresholds.max_guard_overrides):
-            failures.append(
-                _issue(
-                    "guard_overrides_exceeded",
-                    f"guard_overrides={guard_value} > allowed {thresholds.max_guard_overrides}",
-                )
-            )
+        guard_rec = {
+            "available": True,
+            "source": "jsonl",
+            "value": guard_value,
+        }
     else:
-        warnings.append(
-            _issue(
-                "guard_overrides_unavailable",
-                "guard_overrides metric not found in JSONL input",
-            )
-        )
+        guard_rec = _load_report_guard_overrides(review_report_path)
+    worlds_value: float | None = None
+    for row in rows:
+        raw_worlds = row.get("pool_rollout_worlds")
+        if (
+            isinstance(raw_worlds, (int, float))
+            and not isinstance(raw_worlds, bool)
+            and math.isfinite(float(raw_worlds))
+        ):
+            worlds_value = (worlds_value or 0.0) + float(raw_worlds)
+    if worlds_value is not None:
+        worlds_rec = {
+            "available": True,
+            "source": "jsonl",
+            "value": worlds_value,
+        }
+    else:
+        worlds_rec = _load_report_rollout_worlds(review_report_path)
+    checks["guard_overrides"] = _evaluate_guard_overrides(
+        guard=guard_rec,
+        rollout_worlds=worlds_rec,
+        thresholds=thresholds,
+        n_records=int(n),
+        failures=failures,
+        warnings=warnings,
+    )
     noncombat_ante, ante_warnings = _noncombat_ante_jsonl(rows, categories)
     checks["noncombat_ante"] = noncombat_ante
     warnings.extend(ante_warnings)
@@ -2564,6 +2717,14 @@ def format_human_summary(report: Mapping[str, Any]) -> str:
                 f"{cat}:ante3+={st.get('ante_3_plus_share')}"
             )
         lines.append("noncombat_ante: " + " ".join(parts))
+    guard = checks.get("guard_overrides", {}) or {}
+    if guard.get("available"):
+        lines.append(
+            f"guard_overrides={guard.get('value')} "
+            f"rollout_worlds={guard.get('rollout_worlds')} "
+            f"rate={guard.get('rate')} criterion={guard.get('criterion')} "
+            f"max_rate={guard.get('max_guard_override_rate')}"
+        )
     gap = checks.get("teacher_student_gap", {}) or {}
     if gap.get("available"):
         lines.append(

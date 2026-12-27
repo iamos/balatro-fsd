@@ -91,7 +91,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-action-invalid-samples", type=int, default=20)
     parser.add_argument("--max-aborted-frac-mean", type=float, default=0.05)
     parser.add_argument("--max-aborted-frac-max", type=float, default=0.25)
-    parser.add_argument("--max-guard-overrides", type=int, default=0)
+    parser.add_argument(
+        "--max-guard-overrides",
+        type=int,
+        default=0,
+        help=(
+            "Legacy raw-count guard_override threshold used only when "
+            "pool_rollout_worlds denominator is missing or <=0 (default 0)."
+        ),
+    )
+    parser.add_argument(
+        "--max-guard-override-rate",
+        type=float,
+        default=0.05,
+        help=(
+            "Maximum allowed pool_guard_overrides / pool_rollout_worlds rate "
+            "(default 0.05 = 5 percent)."
+        ),
+    )
     parser.add_argument("--noncombat-sell-warn-count", type=int, default=5)
     parser.add_argument("--noncombat-sell-warn-share", type=float, default=0.01)
     parser.add_argument("--noncombat-sell-fail-count", type=int, default=50)
@@ -151,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
         max_aborted_frac_mean=float(args.max_aborted_frac_mean),
         max_aborted_frac_max=float(args.max_aborted_frac_max),
         max_guard_overrides=max(0, int(args.max_guard_overrides)),
+        max_guard_override_rate=max(0.0, float(args.max_guard_override_rate)),
         noncombat_sell_warn_count=max(0, int(args.noncombat_sell_warn_count)),
         noncombat_sell_warn_share=float(args.noncombat_sell_warn_share),
         noncombat_sell_fail_count=max(0, int(args.noncombat_sell_fail_count)),

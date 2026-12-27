@@ -1462,6 +1462,7 @@ class TestV39aPoolGuardOverridePersistence(unittest.TestCase):
                 replay_metrics = kwargs.get("metrics")
                 self.assertIs(replay_metrics, metrics)
                 replay_metrics["pool_total_capacity"] = 64.0
+                replay_metrics["pool_rollout_worlds"] = 40.0
                 return [self._make_varied_review(i) for i in range(10)]
 
             with (
@@ -1485,16 +1486,23 @@ class TestV39aPoolGuardOverridePersistence(unittest.TestCase):
                 )
 
             self.assertEqual(metrics["pool_guard_overrides"], 0.0)
+            self.assertEqual(metrics["pool_rollout_worlds"], 40.0)
             on_disk = json.loads(out_report.read_text(encoding="utf-8"))
             self.assertEqual(on_disk["pool_metrics"]["pool_guard_overrides"], 0.0)
+            self.assertEqual(on_disk["pool_metrics"]["pool_rollout_worlds"], 40.0)
             self.assertEqual(on_disk["pool_metrics"]["pool_total_capacity"], 64.0)
             self.assertEqual(report["pool_metrics"]["pool_guard_overrides"], 0.0)
+            self.assertEqual(report["pool_metrics"]["pool_rollout_worlds"], 40.0)
 
             loaded = load_exit_dataset(out_dataset)
             self.assertIn("pool_guard_overrides", loaded["arrays"])
             guard_arr = np.asarray(loaded["arrays"]["pool_guard_overrides"])
             self.assertEqual(guard_arr.size, 1)
             self.assertEqual(float(guard_arr.reshape(-1)[0]), 0.0)
+            self.assertIn("pool_rollout_worlds", loaded["arrays"])
+            worlds_arr = np.asarray(loaded["arrays"]["pool_rollout_worlds"])
+            self.assertEqual(worlds_arr.size, 1)
+            self.assertEqual(float(worlds_arr.reshape(-1)[0]), 40.0)
 
             audit = audit_exit_dataset(out_dataset)
             self.assertEqual(audit["status"], "PASS", audit)
@@ -1508,6 +1516,9 @@ class TestV39aPoolGuardOverridePersistence(unittest.TestCase):
                 audit["checks"]["guard_overrides"]["source"],
                 "npz:pool_guard_overrides",
             )
+            self.assertEqual(audit["checks"]["guard_overrides"]["rollout_worlds"], 40.0)
+            self.assertEqual(audit["checks"]["guard_overrides"]["criterion"], "rate")
+            self.assertEqual(audit["checks"]["guard_overrides"]["rate"], 0.0)
 
             import contextlib
             import importlib.util
@@ -1546,6 +1557,24 @@ class TestV39aPoolGuardOverridePersistence(unittest.TestCase):
             pg.write_exit_dataset([old], legacy_out, save_all_candidates=True)
             legacy_arrays = load_exit_dataset(legacy_out)["arrays"]
             self.assertNotIn("pool_guard_overrides", legacy_arrays)
+            self.assertNotIn("pool_rollout_worlds", legacy_arrays)
+            # Explicit zero pool metrics still persist both scalars.
+            zero_out = tmp / "zero_metrics.jsonl"
+            pg.write_exit_dataset(
+                [old],
+                zero_out,
+                save_all_candidates=True,
+                pool_metrics={"pool_guard_overrides": 0.0},
+            )
+            zero_arrays = load_exit_dataset(zero_out)["arrays"]
+            self.assertEqual(
+                float(np.asarray(zero_arrays["pool_guard_overrides"]).reshape(-1)[0]),
+                0.0,
+            )
+            self.assertEqual(
+                float(np.asarray(zero_arrays["pool_rollout_worlds"]).reshape(-1)[0]),
+                0.0,
+            )
 
 
 if __name__ == "__main__":

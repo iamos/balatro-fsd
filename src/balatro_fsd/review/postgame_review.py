@@ -161,14 +161,18 @@ CATEGORY_BLIND_SELECT = "blind_select"
 NONCOMBAT_EXPLORATION_CATEGORIES: frozenset[str] = frozenset(
     {
         CATEGORY_SHOP_DECISION,
+        CATEGORY_SHOP_SKIP,
         CATEGORY_PACK_OPENING,
         CATEGORY_BLIND_SELECT,
     }
 )
 # 0-heuristic non-sell action-type universe for non-combat exploration
 # (public phase + legal mask only; no joker name/tier/price rules).
+# shop_skip is the legacy shop-phase category emitted when --categories is
+# omitted; it shares the same legal non-sell universe as shop_decision.
 NONCOMBAT_EXPLORATION_ACTION_TYPES: dict[str, frozenset[int]] = {
     CATEGORY_SHOP_DECISION: frozenset({5, 7, 8, 9, 10}),
+    CATEGORY_SHOP_SKIP: frozenset({5, 7, 8, 9, 10}),
     CATEGORY_PACK_OPENING: frozenset({11, 12}),
     CATEGORY_BLIND_SELECT: frozenset({0, 1}),
 }
@@ -995,7 +999,7 @@ def _inject_noncombat_exploration_candidates(
         return []
 
     required_types: list[int] = []
-    if category_s == CATEGORY_SHOP_DECISION:
+    if category_s in (CATEGORY_SHOP_DECISION, CATEGORY_SHOP_SKIP):
         required_types = [10, 9, 7, 5, 8]  # LeaveShop/reroll/voucher/buy_shop/buy_pack
     elif category_s == CATEGORY_PACK_OPENING:
         required_types = [12, 11]  # skip_pack/pick_pack_item
@@ -1132,8 +1136,9 @@ def build_policy_candidates(
     total log-probability (type + entity + card-target + subset), matching
     ``ExitDistillationDataset`` / GISE total logp.
 
-    When ``noncombat_category`` is one of shop_decision/pack_opening/blind_select
-    and ``noncombat_exploration_injection=True``, the candidate budget expands to
+    When ``noncombat_category`` is one of
+    shop_decision/shop_skip/pack_opening/blind_select and
+    ``noncombat_exploration_injection=True``, the candidate budget expands to
     ``max(candidates_m, noncombat_candidates_m)``, non-original candidates are
     restricted to the 0-heuristic non-sell legal action-type universe
     (``NONCOMBAT_EXPLORATION_ACTION_TYPES``; original action always retained),
@@ -3414,6 +3419,7 @@ class PooledClosedLoopBackend:
             "pool_initialized_slots": 0,
             "pool_stale_actions": 0,
             "pool_guard_overrides": 0,
+            "pool_rollout_worlds": 0,
             "pool_tasks_completed": 0,
         }
         self.last_active_slots = 0
@@ -3456,6 +3462,9 @@ class PooledClosedLoopBackend:
         )
         self.metrics["pool_guard_overrides"] = float(
             self.stats.get("pool_guard_overrides", 0)
+        )
+        self.metrics["pool_rollout_worlds"] = float(
+            self.stats.get("pool_rollout_worlds", 0)
         )
         for idx, sub in enumerate(self.subpools):
             self.metrics[f"pool_{idx}_assigned_tasks"] = float(sub.assigned_tasks)
@@ -3611,6 +3620,7 @@ class PooledClosedLoopBackend:
             record["completed_count"] += 1
             sub.outstanding_worlds = max(0, sub.outstanding_worlds - 1)
             if record["completed_count"] == m * k:
+                self.stats["pool_rollout_worlds"] += int(record["total_worlds"])
                 results = [
                     CandidateRolloutResult(
                         action=record["candidates"][c].action,
@@ -6611,9 +6621,11 @@ def write_exit_dataset(
     accepted-only hard-CE dataset schema exactly.
 
     ``pool_metrics`` is an optional pooled-backend metrics mapping; when
-    provided, ``pool_guard_overrides`` is persisted as a scalar NPZ metadata
-    array (including 0.0) so the pre-training audit can verify it from the
-    dataset itself. Default None preserves the legacy NPZ schema exactly.
+    provided, ``pool_guard_overrides`` and its denominator
+    ``pool_rollout_worlds`` are persisted as scalar NPZ metadata arrays
+    (including 0.0) so the pre-training audit can verify the override rate
+    from the dataset itself. Default None preserves the legacy NPZ schema
+    exactly.
     """
     if np is None:
         raise RuntimeError("numpy is required to write the ExIt dataset")
@@ -6825,15 +6837,21 @@ def write_exit_dataset(
         "n_records": np.asarray(len(records), dtype=np.int64),
     }
     if pool_metrics is not None:
-        guard_overrides = 0.0
-        if isinstance(pool_metrics, Mapping):
-            raw_guard = pool_metrics.get("pool_guard_overrides", 0.0)
-            if isinstance(raw_guard, (int, float)) and not isinstance(raw_guard, bool):
-                candidate_guard = float(raw_guard)
-                if math.isfinite(candidate_guard) and candidate_guard >= 0.0:
-                    guard_overrides = candidate_guard
+        def _metric_nonneg_float(key: str) -> float:
+            value = 0.0
+            if isinstance(pool_metrics, Mapping):
+                raw = pool_metrics.get(key, 0.0)
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                    candidate = float(raw)
+                    if math.isfinite(candidate) and candidate >= 0.0:
+                        value = candidate
+            return value
+
         npz_payload["pool_guard_overrides"] = np.asarray(
-            guard_overrides, dtype=np.float64
+            _metric_nonneg_float("pool_guard_overrides"), dtype=np.float64
+        )
+        npz_payload["pool_rollout_worlds"] = np.asarray(
+            _metric_nonneg_float("pool_rollout_worlds"), dtype=np.float64
         )
     if save_all_candidates:
         arrays.update(candidate_arrays)
@@ -6964,6 +6982,7 @@ def run_postgame_review(
             "pool_peak_slot_occupancy_pct",
             "pool_min_slot_occupancy_pct",
             "pool_guard_overrides",
+            "pool_rollout_worlds",
         ):
             metrics_out[key] = 0.0
     if timing_out is not None:
