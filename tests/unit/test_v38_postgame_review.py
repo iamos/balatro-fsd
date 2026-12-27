@@ -575,6 +575,119 @@ class TestV38InflectionAndCandidates(unittest.TestCase):
         self.assertIn("shop_high_leverage", cls.triggers)
         self.assertEqual(cls.category, "shop_skip")
 
+    def test_noncombat_exploration_injection_reserves_legal_space(self) -> None:
+        # Shop row: legal LeaveShop/reroll/voucher/buy_shop/buy_pack all exist,
+        # but policy top-M only selects the high-probability buy_shop slot.
+        ent = np.zeros((17,), dtype=np.uint64)
+        ent[5] = (1 << 0) | (1 << 1)  # two legal buy_shop slots
+        ent[7] = 1 << 0  # buy_voucher
+        ent[8] = 1 << 1  # buy_pack
+        at_mask = (1 << 5) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10)
+        obs = make_public_obs(
+            global_obs=np.zeros((211,), dtype=np.float32),
+            action_type_mask=at_mask,
+            entity_mask=ent,
+        )
+        lp_type = np.full((17,), -10.0, dtype=np.float64)
+        lp_type[5] = 5.0
+        lp_type[7] = -5.0
+        lp_type[8] = -6.0
+        lp_type[9] = -7.0
+        lp_type[10] = -8.0
+        lp_ent = np.full((17, 49), -10.0, dtype=np.float64)
+        lp_ent[5, 0] = 2.0
+        lp_ent[5, 1] = 1.0
+        lp_ent[7, 0] = 0.0
+        lp_ent[8, 1] = 0.0
+        orig = PointerAction(5, 0, 0, 0)
+        kwargs = dict(
+            orig_action=orig,
+            lp_type=lp_type,
+            lp_ent=lp_ent,
+            play_logits=np.full((256,), -10.0, dtype=np.float64),
+            play_masks=np.zeros((256,), dtype=np.uint16),
+            play_count=0,
+            disc_logits=np.full((256,), -10.0, dtype=np.float64),
+            disc_masks=np.zeros((256,), dtype=np.uint16),
+            disc_count=0,
+            action_type_mask=at_mask,
+            entity_mask=ent,
+        )
+        base = build_policy_candidates(**kwargs, candidates_m=2)
+        base_types = {c.action.action_type for c in base}
+        self.assertFalse({10, 9, 7, 8}.issubset(base_types))
+        injected = build_policy_candidates(
+            **kwargs,
+            candidates_m=2,
+            noncombat_category="shop_decision",
+            noncombat_candidates_m=8,
+            noncombat_exploration_injection=True,
+            public_obs=obs,
+        )
+        injected_types = {c.action.action_type for c in injected}
+        self.assertTrue({10, 9, 7, 5, 8}.issubset(injected_types))
+        self.assertTrue(injected[0].is_original)
+        self.assertEqual(injected[0].action, orig)
+        self.assertLessEqual(len(injected), 8)
+        # orig + top policy candidate are kept before injected tail slots.
+        self.assertEqual(injected[1].action.action_type, 5)
+        self.assertTrue(all(c.policy_logp is not None for c in injected))
+
+        # Pack row: all legal pick_pack_item slots and skip_pack are injected.
+        ent_pack = np.zeros((17,), dtype=np.uint64)
+        ent_pack[11] = (1 << 0) | (1 << 1) | (1 << 2)
+        at_pack = (1 << 11) | (1 << 12)
+        obs_pack = make_public_obs(
+            global_obs=np.zeros((211,), dtype=np.float32),
+            action_type_mask=at_pack,
+            entity_mask=ent_pack,
+        )
+        lp_type_pack = np.full((17,), -10.0, dtype=np.float64)
+        lp_type_pack[11] = 2.0
+        lp_type_pack[12] = -5.0
+        lp_ent_pack = np.full((17, 49), -10.0, dtype=np.float64)
+        lp_ent_pack[11, :3] = [0.0, -2.0, -4.0]
+        pack_base = build_policy_candidates(
+            orig_action=PointerAction(11, 0, 0, 0),
+            lp_type=lp_type_pack,
+            lp_ent=lp_ent_pack,
+            play_logits=np.full((256,), -10.0, dtype=np.float64),
+            play_masks=np.zeros((256,), dtype=np.uint16),
+            play_count=0,
+            disc_logits=np.full((256,), -10.0, dtype=np.float64),
+            disc_masks=np.zeros((256,), dtype=np.uint16),
+            disc_count=0,
+            action_type_mask=at_pack,
+            entity_mask=ent_pack,
+            candidates_m=2,
+        )
+        self.assertNotIn(12, {c.action.action_type for c in pack_base})
+        pack_injected = build_policy_candidates(
+            orig_action=PointerAction(11, 0, 0, 0),
+            lp_type=lp_type_pack,
+            lp_ent=lp_ent_pack,
+            play_logits=np.full((256,), -10.0, dtype=np.float64),
+            play_masks=np.zeros((256,), dtype=np.uint16),
+            play_count=0,
+            disc_logits=np.full((256,), -10.0, dtype=np.float64),
+            disc_masks=np.zeros((256,), dtype=np.uint16),
+            disc_count=0,
+            action_type_mask=at_pack,
+            entity_mask=ent_pack,
+            candidates_m=2,
+            noncombat_category="pack_opening",
+            noncombat_candidates_m=8,
+            noncombat_exploration_injection=True,
+            public_obs=obs_pack,
+        )
+        pick_slots = {
+            int(c.action.entity_slot)
+            for c in pack_injected
+            if int(c.action.action_type) == 11
+        }
+        self.assertEqual(pick_slots, {0, 1, 2})
+        self.assertIn(12, {c.action.action_type for c in pack_injected})
+
     def test_candidate_builder_forces_playhand_for_sell_and_discard(self) -> None:
         at_mask = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 13)
         ent = np.zeros((17,), dtype=np.uint64)

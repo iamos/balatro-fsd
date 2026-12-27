@@ -633,6 +633,59 @@ class TestExitDatasetAudit(unittest.TestCase):
                 [w["code"] for w in payload["warnings"]],
             )
 
+    def test_noncombat_ante_stratification_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            n = 12
+            categories = (
+                ["shop_decision"] * 4
+                + ["pack_opening"] * 4
+                + ["blind_select"] * 4
+            )
+            early_obs = np.zeros((n, 7), dtype=np.float32)
+            early_obs[:, 6] = 1.0 / 8.0  # Ante 1 for all rows
+            early_path = _write_dataset(
+                tmp / "ante_early.npz",
+                n=n,
+                categories=categories,
+                extra={"global_obs": early_obs},
+            )
+            _write_guard_report(early_path, 0)
+            early = audit_exit_dataset(early_path)
+            self.assertEqual(early["status"], "WARN", early)
+            codes = [w["code"] for w in early["warnings"]]
+            self.assertIn("NONCOMBAT_EARLY_ANTE_ONLY", codes)
+            na = early["checks"]["noncombat_ante"]
+            self.assertTrue(na["available"])
+            self.assertEqual(na["source"], "global_obs[6]")
+            shop = na["categories"]["shop_decision"]
+            self.assertEqual(shop["count"], 4)
+            self.assertEqual(shop["ante_1_2"], 4)
+            self.assertEqual(shop["ante_3_5plus"], 0)
+            self.assertEqual(shop["share_ante_3_5plus"], 0.0)
+            self.assertIn("noncombat_ante:", format_human_summary(early))
+
+            mixed_obs = early_obs.copy()
+            mixed_obs[:4, 6] = 3.0 / 8.0  # shop_decision rows at Ante 3
+            mixed_path = _write_dataset(
+                tmp / "ante_mixed.npz",
+                n=n,
+                categories=categories,
+                extra={"global_obs": mixed_obs},
+            )
+            _write_guard_report(mixed_path, 0)
+            mixed = audit_exit_dataset(mixed_path)
+            mixed_codes = [w["code"] for w in mixed["warnings"]]
+            self.assertNotIn("NONCOMBAT_EARLY_ANTE_ONLY", mixed_codes)
+            mixed_shop = mixed["checks"]["noncombat_ante"]["categories"]["shop_decision"]
+            self.assertEqual(mixed_shop["ante_1_2"], 0)
+            self.assertEqual(mixed_shop["ante_3_5plus"], 4)
+            self.assertEqual(mixed_shop["share_ante_3_5plus"], 1.0)
+            self.assertEqual(mixed_shop["buckets"]["ante_3"], 4)
+            pack = mixed["checks"]["noncombat_ante"]["categories"]["pack_opening"]
+            self.assertEqual(pack["ante_1_2"], 4)
+            self.assertEqual(pack["share_ante_3_5plus"], 0.0)
+
     def test_jsonl_fallback_and_optional_thresholds(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)

@@ -73,6 +73,18 @@ COMBAT_CATEGORIES = frozenset(
         "combat_critical",
     }
 )
+NONCOMBAT_ANTE_CATEGORIES: tuple[str, ...] = (
+    "shop_decision",
+    "pack_opening",
+    "blind_select",
+)
+ANTE_BUCKET_LABELS: tuple[str, ...] = (
+    "ante_1",
+    "ante_2",
+    "ante_3",
+    "ante_4",
+    "ante_5plus",
+)
 
 
 @dataclass(frozen=True)
@@ -397,6 +409,150 @@ def _issue(code: str, message: str, details: Mapping[str, Any] | None = None) ->
     if details:
         out["details"] = dict(details)
     return out
+
+
+def _summarize_noncombat_ante(
+    categories: Sequence[str] | Any,
+    ante_values: Sequence[int] | Any | None,
+    *,
+    source: str | None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Non-combat category Ante 1-2 vs 3-5+ distribution + early-only warning."""
+    out: dict[str, Any] = {
+        "available": False,
+        "source": source,
+        "categories": {},
+        "warning_rule": (
+            "NONCOMBAT_EARLY_ANTE_ONLY when shop_decision has known Ante rows "
+            "and Ante 3-5+ share is 0%"
+        ),
+    }
+    warnings: list[dict[str, Any]] = []
+    if ante_values is None:
+        return out, warnings
+    cats = [str(c) for c in list(categories)]
+    antes = [int(a) for a in list(ante_values)]
+    if len(cats) != len(antes):
+        return out, warnings
+    valid_total = sum(1 for a in antes if a >= 1)
+    if valid_total <= 0:
+        return out, warnings
+    out["available"] = True
+    for cat in NONCOMBAT_ANTE_CATEGORIES:
+        rows = [(c, a) for c, a in zip(cats, antes, strict=True) if c == cat]
+        known = [a for _, a in rows if a >= 1]
+        buckets = {label: 0 for label in ANTE_BUCKET_LABELS}
+        for ante in known:
+            b = min(5, max(1, int(ante)))
+            buckets[ANTE_BUCKET_LABELS[b - 1]] += 1
+        n_known = len(known)
+        ante12 = buckets["ante_1"] + buckets["ante_2"]
+        ante35 = buckets["ante_3"] + buckets["ante_4"] + buckets["ante_5plus"]
+        stats = {
+            "count": int(len(rows)),
+            "ante_known": int(n_known),
+            "ante_1_2": int(ante12),
+            "ante_3_5plus": int(ante35),
+            "share_ante_1_2": (
+                round(float(ante12) / float(n_known), 6) if n_known else None
+            ),
+            "share_ante_3_5plus": (
+                round(float(ante35) / float(n_known), 6) if n_known else None
+            ),
+            "ante_3_plus_share": (
+                round(float(ante35) / float(n_known), 6) if n_known else None
+            ),
+            "buckets": buckets,
+        }
+        out["categories"][cat] = stats
+        if cat == "shop_decision" and n_known > 0 and ante35 == 0:
+            warnings.append(
+                _issue(
+                    "NONCOMBAT_EARLY_ANTE_ONLY",
+                    f"shop_decision has {n_known} known-Ante rows but 0.0% at "
+                    "Ante 3-5+ (all Ante 1-2)",
+                    {
+                        "category": cat,
+                        "ante_known": int(n_known),
+                        "ante_1_2": int(ante12),
+                        "ante_3_5plus": 0,
+                        "buckets": buckets,
+                    },
+                )
+            )
+    return out, warnings
+
+
+def _noncombat_ante_npz(
+    arrays: Mapping[str, Any], categories: Any, n: int
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    source = None
+    values: Any | None = None
+    if "ante" in arrays:
+        arr = np.asarray(arrays["ante"], dtype=np.float64).reshape(-1)
+        if arr.size == n:
+            clean = np.where(np.isfinite(arr), np.rint(arr).astype(np.int64), 0)
+            if int(np.sum(clean >= 1)) > 0:
+                values = clean
+                source = "ante"
+    if values is None and "global_obs" in arrays:
+        go = np.asarray(arrays["global_obs"], dtype=np.float64)
+        if go.ndim == 2 and go.shape[0] == n and go.shape[1] > 6:
+            raw = go[:, 6]
+            clean = np.where(
+                np.isfinite(raw), np.rint(raw * 8.0).astype(np.int64), 0
+            )
+            if int(np.sum(clean >= 1)) > 0:
+                values = clean
+                source = "global_obs[6]"
+    if values is None:
+        return _summarize_noncombat_ante(categories, None, source=None)
+    return _summarize_noncombat_ante(categories, values.tolist(), source=source)
+
+
+def _noncombat_ante_jsonl(
+    rows: Sequence[Mapping[str, Any]], categories: Sequence[str]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    values: list[int | None] = []
+    source = None
+    for row in rows:
+        ante_v: int | None = None
+        raw_ante = row.get("ante")
+        if (
+            isinstance(raw_ante, (int, float))
+            and not isinstance(raw_ante, bool)
+            and math.isfinite(float(raw_ante))
+            and float(raw_ante) >= 1.0
+        ):
+            ante_v = int(round(float(raw_ante)))
+            source = "row.ante"
+        if ante_v is None:
+            public = row.get("public_obs")
+            if isinstance(public, Mapping):
+                b64 = public.get("global_b64")
+                if isinstance(b64, str) and b64 and np is not None:
+                    try:
+                        import base64
+
+                        arr = np.frombuffer(
+                            base64.b64decode(b64), dtype=np.float32
+                        ).reshape(-1)
+                        if arr.size > 6 and math.isfinite(float(arr[6])):
+                            val = int(round(float(arr[6]) * 8.0))
+                            if val >= 1:
+                                ante_v = val
+                                source = "public_obs.global_b64[6]"
+                    except Exception:
+                        ante_v = None
+        values.append(ante_v)
+    if not any(v is not None for v in values):
+        return _summarize_noncombat_ante(categories, None, source=None)
+    # Rows with unknown ante are represented as 0 so only known rows count.
+    return _summarize_noncombat_ante(
+        categories,
+        [0 if v is None else int(v) for v in values],
+        source=source,
+    )
 
 
 def _teacher_gap_template() -> dict[str, Any]:
@@ -1609,6 +1765,11 @@ def _audit_rows_npz(
             "zero": int(np.sum(finite == 0.0)),
         }
 
+    # --- Non-combat Ante distribution (Ante 1-2 vs 3-5+) ---
+    noncombat_ante, ante_warnings = _noncombat_ante_npz(arrays, categories, n)
+    checks["noncombat_ante"] = noncombat_ante
+    warnings.extend(ante_warnings)
+
     # --- Teacher-Student Gap (positive-feedback search engine health) ---
     gap_summary, gap_warnings = _compute_teacher_student_gap_npz(arrays, thresholds)
     checks["teacher_student_gap"] = gap_summary
@@ -2053,6 +2214,9 @@ def _audit_rows_jsonl(
                 "guard_overrides metric not found in JSONL input",
             )
         )
+    noncombat_ante, ante_warnings = _noncombat_ante_jsonl(rows, categories)
+    checks["noncombat_ante"] = noncombat_ante
+    warnings.extend(ante_warnings)
     gap_summary, gap_warnings = _compute_teacher_student_gap_jsonl(rows, thresholds)
     checks["teacher_student_gap"] = gap_summary
     warnings.extend(gap_warnings)
@@ -2216,6 +2380,15 @@ def format_human_summary(report: Mapping[str, Any]) -> str:
             f"top_best_action={trans.get('top_best_action_name')} "
             f"share={trans.get('top_best_action_share')}"
         )
+    noncombat_ante = checks.get("noncombat_ante", {}) or {}
+    if noncombat_ante.get("available"):
+        parts = []
+        for cat in NONCOMBAT_ANTE_CATEGORIES:
+            st = (noncombat_ante.get("categories") or {}).get(cat) or {}
+            parts.append(
+                f"{cat}:ante3+={st.get('ante_3_plus_share')}"
+            )
+        lines.append("noncombat_ante: " + " ".join(parts))
     gap = checks.get("teacher_student_gap", {}) or {}
     if gap.get("available"):
         lines.append(

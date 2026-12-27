@@ -248,6 +248,9 @@ def build_pipeline_plan(
     critic_warmup_updates: int | None = None,
     score_ratio_tie_tau: float | None = None,
     balanced_extraction: bool | None = None,
+    ante_stratified_noncombat: bool | None = None,
+    noncombat_exploration_injection: bool | None = None,
+    noncombat_candidates_m: int | None = None,
     pwin_tie_score_ratio: bool | None = None,
     cps_single_blind_aux: bool | None = None,
     audit_exit_dataset: bool | None = None,
@@ -301,6 +304,23 @@ def build_pipeline_plan(
     balanced = bool(
         std["balanced_extraction"] if balanced_extraction is None else balanced_extraction
     )
+    ante_strat = bool(
+        std["ante_stratified_noncombat"]
+        if ante_stratified_noncombat is None
+        else ante_stratified_noncombat
+    )
+    noncombat_inject = bool(
+        std["noncombat_exploration_injection"]
+        if noncombat_exploration_injection is None
+        else noncombat_exploration_injection
+    )
+    noncombat_m = int(
+        std["noncombat_candidates_m"]
+        if noncombat_candidates_m is None
+        else noncombat_candidates_m
+    )
+    if noncombat_m < 2:
+        raise ValueError(f"noncombat_candidates_m must be >= 2, got {noncombat_m}")
     pwin_tie = bool(
         std["pwin_tie_score_ratio"]
         if pwin_tie_score_ratio is None
@@ -478,6 +498,10 @@ def build_pipeline_plan(
             "--exit-seed-max-index",
             max_index_s,
             *_bool_flag("balanced-extraction", balanced),
+            *_bool_flag("ante-stratified-noncombat", ante_strat),
+            *_bool_flag("noncombat-exploration-injection", noncombat_inject),
+            "--noncombat-candidates-m",
+            str(noncombat_m),
             *_bool_flag("pwin-tie-score-ratio", pwin_tie),
             *_bool_flag("cps-single-blind-aux", cps_aux),
             "--out-dataset",
@@ -650,6 +674,9 @@ def build_pipeline_plan(
         "prev_exit_dataset": prev_s,
         "end_segment": end_seg,
         "balanced_extraction": balanced,
+        "ante_stratified_noncombat": ante_strat,
+        "noncombat_exploration_injection": noncombat_inject,
+        "noncombat_candidates_m": noncombat_m,
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
@@ -678,6 +705,9 @@ def build_pipeline_plan(
         "critic_warmup_updates": fighting["critic_warmup_updates"],
         "score_ratio_tie_tau": fighting["score_ratio_tie_tau"],
         "balanced_extraction": balanced,
+        "ante_stratified_noncombat": ante_strat,
+        "noncombat_exploration_injection": noncombat_inject,
+        "noncombat_candidates_m": noncombat_m,
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
@@ -946,6 +976,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Review balanced extraction (standard default ON; opt-out with --no-balanced-extraction).",
     )
     parser.add_argument(
+        "--ante-stratified-noncombat",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["ante_stratified_noncombat"]),
+        help=(
+            "Review non-combat Ante-bucket stratified extraction "
+            "(standard default ON; opt-out with --no-ante-stratified-noncombat)."
+        ),
+    )
+    parser.add_argument(
+        "--noncombat-exploration-injection",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["noncombat_exploration_injection"]),
+        help=(
+            "Review non-combat legal-action exploration injection "
+            "(standard default ON; opt-out with --no-noncombat-exploration-injection)."
+        ),
+    )
+    parser.add_argument(
+        "--noncombat-candidates-m",
+        type=int,
+        default=int(STANDARD_DEFAULTS["noncombat_candidates_m"]),
+        help=(
+            "Non-combat candidate budget under exploration injection "
+            f"(standard default {STANDARD_DEFAULTS['noncombat_candidates_m']})."
+        ),
+    )
+    parser.add_argument(
         "--pwin-tie-score-ratio",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["pwin_tie_score_ratio"]),
@@ -1023,6 +1080,11 @@ def main(argv: list[str] | None = None) -> int:
             prev_exit_dataset=args.prev_exit_dataset,
             end_segment=args.end_segment,
             balanced_extraction=bool(args.balanced_extraction),
+            ante_stratified_noncombat=bool(args.ante_stratified_noncombat),
+            noncombat_exploration_injection=bool(
+                args.noncombat_exploration_injection
+            ),
+            noncombat_candidates_m=int(args.noncombat_candidates_m),
             pwin_tie_score_ratio=bool(args.pwin_tie_score_ratio),
             cps_single_blind_aux=bool(args.cps_single_blind_aux),
             audit_exit_dataset=bool(args.audit_exit_dataset),

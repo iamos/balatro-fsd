@@ -50,6 +50,9 @@ class TestStandardDefaults(unittest.TestCase):
         self.assertEqual(std["gae_lambda_macro"], 0.975)
         self.assertEqual(std["fdr_mix_ratio"], 0.25)
         self.assertTrue(std["balanced_extraction"])
+        self.assertTrue(std["ante_stratified_noncombat"])
+        self.assertTrue(std["noncombat_exploration_injection"])
+        self.assertEqual(std["noncombat_candidates_m"], 8)
         self.assertTrue(std["pwin_tie_score_ratio"])
         self.assertTrue(std["cps_single_blind_aux"])
         self.assertTrue(std["audit_exit_dataset"])
@@ -132,6 +135,15 @@ class TestStandardDefaults(unittest.TestCase):
         self.assertEqual(resolved["gae_lambda_macro"], 0.975)
         self.assertEqual(resolved["fdr_mix_ratio"], 0.25)
         self.assertTrue(resolved["audit_exit_dataset_must_pass"])
+        self.assertTrue(resolved["ante_stratified_noncombat"])
+        self.assertTrue(resolved["noncombat_exploration_injection"])
+        self.assertEqual(resolved["noncombat_candidates_m"], 8)
+        review_cmd = plan["stages"][1]["commands"][0]["command"]
+        self.assertIn("--ante-stratified-noncombat", review_cmd)
+        self.assertIn("--noncombat-exploration-injection", review_cmd)
+        self.assertEqual(
+            review_cmd[review_cmd.index("--noncombat-candidates-m") + 1], "8"
+        )
         self.assertEqual(resolved["end_segment"], 6)
         self.assertEqual(resolved["prev_exit_dataset"], "artifacts/prev_exit.npz")
         self.assertEqual(resolved["loss_terminal_score_coef"], 0.01)
@@ -148,6 +160,26 @@ class TestStandardDefaults(unittest.TestCase):
             "artifacts/v39a/v39a_exit_all_candidates.jsonl",
             train_cmd,
         )
+        opt_plan = pipeline.build_pipeline_plan(
+            parent_ckpt="artifacts/parent.pt",
+            preset="v38c-cpu",
+            ante_stratified_noncombat=False,
+            noncombat_exploration_injection=False,
+            noncombat_candidates_m=6,
+        )
+        self.assertFalse(opt_plan["resolved"]["ante_stratified_noncombat"])
+        self.assertFalse(opt_plan["resolved"]["noncombat_exploration_injection"])
+        self.assertEqual(opt_plan["resolved"]["noncombat_candidates_m"], 6)
+        opt_review = opt_plan["stages"][1]["commands"][0]["command"]
+        self.assertIn("--no-ante-stratified-noncombat", opt_review)
+        self.assertIn("--no-noncombat-exploration-injection", opt_review)
+        self.assertEqual(
+            opt_review[opt_review.index("--noncombat-candidates-m") + 1], "6"
+        )
+        with self.assertRaises(ValueError):
+            pipeline.build_pipeline_plan(
+                checkpoint="artifacts/parent.pt", noncombat_candidates_m=1
+            )
         # Invalid Fighting-Spirit override values fail fast at plan time.
         with self.assertRaises(ValueError):
             pipeline.build_pipeline_plan(

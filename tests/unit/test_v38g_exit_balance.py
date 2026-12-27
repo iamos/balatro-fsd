@@ -89,6 +89,7 @@ def _event(
     *,
     lethal: bool = False,
     blind: int = 0,
+    ante: int = 1,
 ) -> dict[str, object]:
     return {
         "seed_id": f"EXIT_TRAIN_{seed_index}",
@@ -96,7 +97,7 @@ def _event(
         "decision_index": int(decision_index),
         "category": category,
         "lethal_play_available": bool(lethal),
-        "ante": 1,
+        "ante": int(ante),
         "round": int(blind),
         "is_boss": False,
         "boss_key": None,
@@ -107,6 +108,9 @@ class TestV38gConfigAndCli(unittest.TestCase):
     def test_defaults_are_opt_in_off(self) -> None:
         cfg = ReviewConfig()
         self.assertFalse(cfg.balanced_extraction)
+        self.assertTrue(cfg.ante_stratified_noncombat)
+        self.assertTrue(cfg.noncombat_exploration_injection)
+        self.assertEqual(cfg.noncombat_candidates_m, 8)
         self.assertEqual(cfg.cps_max_per_blind, 2)
         self.assertEqual(cfg.cps_reserved_slots, 0)
         self.assertAlmostEqual(cfg.balanced_combat_frac, 0.5)
@@ -126,6 +130,8 @@ class TestV38gConfigAndCli(unittest.TestCase):
         ReviewConfig(
             balanced_extraction=True, rollout_engine="pool"
         ).validate()
+        with self.assertRaises(ValueError):
+            ReviewConfig(noncombat_candidates_m=1).validate()
         with self.assertRaises(ValueError):
             ReviewConfig(cps_max_per_blind=0).validate()
         with self.assertRaises(ValueError):
@@ -156,6 +162,9 @@ class TestV38gConfigAndCli(unittest.TestCase):
             parser.parse_args(["--checkpoint", "artifacts/dummy.pt"])
         )
         self.assertTrue(cfg_default.balanced_extraction)
+        self.assertTrue(cfg_default.ante_stratified_noncombat)
+        self.assertTrue(cfg_default.noncombat_exploration_injection)
+        self.assertEqual(cfg_default.noncombat_candidates_m, 8)
         self.assertTrue(cfg_default.pwin_tie_score_ratio)
         self.assertAlmostEqual(cfg_default.pwin_tie_se_mult, 1.0)
         self.assertEqual(cfg_default.pwin_tie_metric, "score_ratio")
@@ -222,6 +231,21 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertTrue(cfg_custom.cps_single_blind_aux)
         self.assertAlmostEqual(cfg_custom.cps_clear_rate_min_delta, 0.1)
         self.assertAlmostEqual(cfg_custom.cps_clear_rate_z, 2.0)
+        cfg_optout_noncombat = review_lost_games.args_to_config(
+            parser.parse_args(
+                [
+                    "--checkpoint",
+                    "artifacts/dummy.pt",
+                    "--no-ante-stratified-noncombat",
+                    "--no-noncombat-exploration-injection",
+                    "--noncombat-candidates-m",
+                    "6",
+                ]
+            )
+        )
+        self.assertFalse(cfg_optout_noncombat.ante_stratified_noncombat)
+        self.assertFalse(cfg_optout_noncombat.noncombat_exploration_injection)
+        self.assertEqual(cfg_optout_noncombat.noncombat_candidates_m, 6)
 
 
 class TestV38gBalancedExtraction(unittest.TestCase):
@@ -266,6 +290,98 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         self.assertEqual(len(selected), 6)
         # Noncombat slots are balanced across categories too.
         self.assertIn("blind_select", cats)
+
+    def test_ante_stratified_noncombat_round_robin_distribution(self) -> None:
+        events: list[dict[str, object]] = []
+        # Early Ante-1 events dominate decision order per non-combat category.
+        decision = 0
+        for layer in range(5):
+            for cat in ("blind_select", "pack_opening", "shop_decision"):
+                events.append(_event(1, decision, cat, ante=1))
+                decision += 1
+        # Sparse later-ante opportunities per category/bucket.
+        for idx, cat in enumerate(("shop_decision", "pack_opening", "blind_select")):
+            for ante in (3, 4, 5, 6):
+                events.append(_event(1, 100 + idx * 10 + ante, cat, ante=ante))
+        events.extend(
+            [
+                _event(1, 300, "combat_panic_sell", blind=1),
+                _event(1, 301, "combat_critical", blind=2),
+                _event(1, 302, "boss_blunder", blind=3),
+                _event(1, 303, "missed_lethal_discard", blind=4),
+            ]
+        )
+        selected_old, _ = _select_balanced_seed_events(
+            events,
+            max_per_seed=8,
+            combat_frac=0.5,
+            cps_max_per_blind=2,
+            ante_stratified_noncombat=False,
+        )
+        _old_nc = [
+            e for e in selected_old
+            if e["category"] in ("blind_select", "pack_opening", "shop_decision")
+        ]
+        self.assertEqual(sum(1 for e in _old_nc if int(e["ante"]) >= 3), 0)
+        selected_new, stats = _select_balanced_seed_events(
+            events,
+            max_per_seed=8,
+            combat_frac=0.5,
+            cps_max_per_blind=2,
+            ante_stratified_noncombat=True,
+        )
+        new_nc = [
+            e for e in selected_new
+            if e["category"] in ("blind_select", "pack_opening", "shop_decision")
+        ]
+        self.assertEqual(len(new_nc), 4)
+        self.assertGreaterEqual(sum(1 for e in new_nc if int(e["ante"]) >= 3), 3)
+        self.assertGreaterEqual(
+            len({int(e["ante"]) for e in new_nc if int(e["ante"]) >= 3}), 3
+        )
+        cats = {str(e["category"]) for e in new_nc}
+        self.assertEqual(cats, {"shop_decision", "pack_opening", "blind_select"})
+        combat_selected = [
+            e for e in selected_new
+            if e["category"] in ("combat_panic_sell", "combat_critical", "boss_blunder", "missed_lethal_discard")
+        ]
+        self.assertEqual(len(combat_selected), 4)
+        self.assertEqual(sum(stats["selected_noncombat_ante_buckets"].values()), 4)
+
+    def test_global_ante_rotation_spreads_late_ante_noncombat(self) -> None:
+        per_seed: dict[int, dict[str, object]] = {}
+        for si in range(4):
+            evs = [
+                _event(si, 10, "combat_critical"),
+                _event(si, 20, "shop_decision", ante=1),
+                _event(si, 21, "pack_opening", ante=3),
+                _event(si, 22, "blind_select", ante=5),
+            ]
+            per_seed[si] = {"seed_id": f"EXIT_TRAIN_{si}", "events": evs}
+        selected_old, _ = _select_balanced_global_events(
+            per_seed,
+            max_inflections=8,
+            cps_reserved_slots=0,
+            ante_stratified_noncombat=False,
+        )
+        old_nc = [
+            e for e in selected_old
+            if e["category"] in ("shop_decision", "pack_opening", "blind_select")
+        ]
+        self.assertEqual(sum(1 for e in old_nc if int(e["ante"]) >= 3), 0)
+        selected_new, stats = _select_balanced_global_events(
+            per_seed,
+            max_inflections=8,
+            cps_reserved_slots=0,
+            ante_stratified_noncombat=True,
+        )
+        new_nc = [
+            e for e in selected_new
+            if e["category"] in ("shop_decision", "pack_opening", "blind_select")
+        ]
+        self.assertGreaterEqual(sum(1 for e in new_nc if int(e["ante"]) >= 3), 2)
+        self.assertEqual(stats["seeds_with_selected"], 4)
+        self.assertEqual(sum(stats["selected_noncombat_ante_buckets"].values()), len(new_nc))
 
     def test_global_round_robin_covers_all_seeds_and_cps_quota(self) -> None:
         per_seed: dict[int, dict[str, object]] = {}

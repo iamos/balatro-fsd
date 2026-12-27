@@ -158,6 +158,14 @@ CATEGORY_OTHER = "other"
 CATEGORY_SHOP_DECISION = "shop_decision"
 CATEGORY_PACK_OPENING = "pack_opening"
 CATEGORY_BLIND_SELECT = "blind_select"
+NONCOMBAT_EXPLORATION_CATEGORIES: frozenset[str] = frozenset(
+    {
+        CATEGORY_SHOP_DECISION,
+        CATEGORY_PACK_OPENING,
+        CATEGORY_BLIND_SELECT,
+    }
+)
+NONCOMBAT_ANTE_BUCKETS: tuple[int, ...] = (1, 2, 3, 4, 5)  # 5 means 5+
 
 BALANCED_COMBAT_CATEGORIES: frozenset[str] = frozenset(
     {
@@ -897,6 +905,197 @@ def _action_policy_logp(
     return base
 
 
+def _entity_action_with_target(
+    action_type: int,
+    entity_slot: int,
+    card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None,
+) -> PointerAction:
+    target_mask = 0
+    if (
+        int(action_type) in POINTER_CARD_TARGET_ACTION_TYPES
+        and card_target_lookup is not None
+    ):
+        entry = card_target_lookup.get((int(action_type), int(entity_slot)))
+        if entry is not None:
+            target_mask = int(entry[0]) & 0xFFFF
+    return PointerAction(
+        action_type=int(action_type),
+        entity_slot=int(entity_slot),
+        card_mask=0,
+        target_mask=target_mask,
+    )
+
+
+def _inject_noncombat_exploration_candidates(
+    chosen: Sequence[CandidateSpec],
+    *,
+    orig_action: PointerAction,
+    public_obs: PublicObs,
+    category: str,
+    max_candidates: int,
+    lp_type: Any,
+    lp_ent: Any,
+    play_lp: Any,
+    play_masks: Any,
+    disc_lp: Any,
+    disc_masks: Any,
+    card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
+) -> list[CandidateSpec]:
+    """Legal-action-space stratification for non-combat review candidates.
+
+    0-heuristic: uses only legal action-type/entity masks and deterministic
+    round-robin/first-legal-slot selection. No joker/price/strategy policy.
+    """
+    category_s = str(category)
+    if category_s not in NONCOMBAT_EXPLORATION_CATEGORIES:
+        return list(chosen)
+    m = max(2, int(max_candidates))
+    result = list(chosen[:m])
+    if not result:
+        return result
+    at_legal = _decode_action_type_mask(int(public_obs.action_type_mask))
+    ent_legal = _decode_entity_masks(public_obs.entity_mask)
+    orig_tuple = orig_action.as_tuple()
+    protected_indices: set[int] = set()
+    for i, cand in enumerate(result):
+        if cand.is_original or cand.action.as_tuple() == orig_tuple:
+            protected_indices.add(i)
+            break
+    existing_tuples = {c.action.as_tuple() for c in result}
+
+    def _protect_existing_type(action_type: int) -> bool:
+        for i, cand in enumerate(result):
+            if int(cand.action.action_type) == int(action_type):
+                protected_indices.add(i)
+                return True
+        return False
+
+    def _legal_slots(action_type: int) -> list[int]:
+        if not bool(at_legal[action_type]):
+            return []
+        return [int(x) for x in np.flatnonzero(ent_legal[action_type]).tolist()]
+
+    def _legal_actions_for_type(action_type: int) -> list[PointerAction]:
+        if action_type in (5, 6, 7, 8, 11):
+            return [
+                _entity_action_with_target(
+                    action_type, slot, card_target_lookup
+                )
+                for slot in _legal_slots(action_type)
+            ]
+        if bool(at_legal[action_type]):
+            return [PointerAction(action_type, 0, 0, 0)]
+        return []
+
+    required_types: list[int] = []
+    if category_s == CATEGORY_SHOP_DECISION:
+        required_types = [10, 9, 7, 5, 8]  # LeaveShop/reroll/voucher/buy_shop/buy_pack
+    elif category_s == CATEGORY_PACK_OPENING:
+        required_types = [12, 11]  # skip_pack/pick_pack_item
+    elif category_s == CATEGORY_BLIND_SELECT:
+        required_types = [0, 1, 16]  # select_blind/skip_blind/reroll_boss
+
+    mandatory_actions: list[PointerAction] = []
+    extra_actions: list[PointerAction] = []
+    for action_type in required_types:
+        legal_actions = _legal_actions_for_type(action_type)
+        if not legal_actions:
+            continue
+        existing_for_type = [
+            c for c in result if int(c.action.action_type) == action_type
+        ]
+        if action_type == POINTER_PICK_PACK_ITEM:
+            legal_tuples = {a.as_tuple() for a in legal_actions}
+            for i, cand in enumerate(result):
+                if (
+                    int(cand.action.action_type) == action_type
+                    and cand.action.as_tuple() in legal_tuples
+                ):
+                    protected_indices.add(i)
+            mandatory_actions.extend(
+                a for a in legal_actions if a.as_tuple() not in existing_tuples
+            )
+            continue
+        if existing_for_type:
+            _protect_existing_type(action_type)
+        else:
+            mandatory_actions.append(legal_actions[0])
+        # Stratified extra slots (additional legal slots of the same action type)
+        # fill any remaining removable capacity after mandatory coverage.
+        for a in legal_actions:
+            if a.as_tuple() not in existing_tuples:
+                extra_actions.append(a)
+
+    mandatory_missing: list[PointerAction] = []
+    seen_actions = set(existing_tuples)
+    for action in mandatory_actions:
+        if action.as_tuple() in seen_actions:
+            continue
+        seen_actions.add(action.as_tuple())
+        mandatory_missing.append(action)
+    # Preserve orig + top policy candidates while guaranteeing mandatory coverage.
+    available_for_top = max(
+        0, m - len(protected_indices) - len(mandatory_missing)
+    )
+    top_keep = min(2, available_for_top)
+    kept_top = 0
+    for i, cand in enumerate(result):
+        if kept_top >= top_keep:
+            break
+        if i in protected_indices or cand.is_original:
+            continue
+        protected_indices.add(i)
+        kept_top += 1
+    inject_actions: list[PointerAction] = list(mandatory_missing)
+    for action in extra_actions:
+        if action.as_tuple() not in seen_actions:
+            seen_actions.add(action.as_tuple())
+            inject_actions.append(action)
+
+    existing_tuples = {c.action.as_tuple() for c in result}
+    injected_specs: list[CandidateSpec] = []
+    for action in inject_actions:
+        if action.as_tuple() in existing_tuples:
+            continue
+        existing_tuples.add(action.as_tuple())
+        logp = _action_policy_logp(
+            action,
+            lp_type=lp_type,
+            lp_ent=lp_ent,
+            play_lp=play_lp,
+            play_masks=play_masks,
+            disc_lp=disc_lp,
+            disc_masks=disc_masks,
+            card_target_lookup=card_target_lookup,
+            card_logp_override=None,
+        )
+        injected_specs.append(
+            CandidateSpec(
+                action=PointerAction(*action.as_tuple()),
+                policy_logp=logp,
+                is_original=False,
+            )
+        )
+    for spec in injected_specs:
+        if len(result) < m:
+            result.append(spec)
+            protected_indices.add(len(result) - 1)
+            continue
+        replace_idx = next(
+            (
+                i
+                for i in range(len(result) - 1, -1, -1)
+                if i not in protected_indices and not result[i].is_original
+            ),
+            None,
+        )
+        if replace_idx is None:
+            break
+        result[replace_idx] = spec
+        protected_indices.add(replace_idx)
+    return result[:m]
+
+
 def build_policy_candidates(
     *,
     orig_action: PointerAction,
@@ -913,6 +1112,10 @@ def build_policy_candidates(
     candidates_m: int = 4,
     card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
     orig_card_logp: float | None = None,
+    noncombat_category: str | None = None,
+    noncombat_candidates_m: int | None = None,
+    noncombat_exploration_injection: bool = False,
+    public_obs: PublicObs | None = None,
 ) -> list[CandidateSpec]:
     """Select top-M legal policy candidates, forcing PlayHand for Sell/Discard.
 
@@ -921,12 +1124,25 @@ def build_policy_candidates(
     UseConsumable actions. The resulting candidate logp is the exact factorized
     total log-probability (type + entity + card-target + subset), matching
     ``ExitDistillationDataset`` / GISE total logp.
+
+    When ``noncombat_category`` is one of shop_decision/pack_opening/blind_select
+    and ``noncombat_exploration_injection=True``, the candidate budget expands to
+    ``max(candidates_m, noncombat_candidates_m)`` and missing legal-space actions
+    are injected without strategy heuristics (requires ``public_obs``).
     """
     if np is None:
         raise RuntimeError("numpy is required for candidate selection")
     m = int(candidates_m)
     if m < 1:
         raise ValueError(f"candidates_m must be >= 1, got {m}")
+    noncombat_enabled = bool(
+        noncombat_exploration_injection
+        and noncombat_category is not None
+        and str(noncombat_category) in NONCOMBAT_EXPLORATION_CATEGORIES
+        and public_obs is not None
+    )
+    if noncombat_enabled:
+        m = max(m, int(noncombat_candidates_m or m))
     lp_type_arr = np.asarray(lp_type, dtype=np.float64).reshape(-1)
     lp_ent_arr = np.asarray(lp_ent, dtype=np.float64).reshape(
         NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN
@@ -1055,6 +1271,21 @@ def build_policy_candidates(
                 chosen.append(best_play)
             elif len(chosen) >= 2:
                 chosen[-1] = best_play
+    if noncombat_enabled and public_obs is not None and noncombat_category is not None:
+        chosen = _inject_noncombat_exploration_candidates(
+            chosen,
+            orig_action=orig_action,
+            public_obs=public_obs,
+            category=str(noncombat_category),
+            max_candidates=m,
+            lp_type=lp_type_arr,
+            lp_ent=lp_ent_arr,
+            play_lp=play_lp,
+            play_masks=play_masks_arr,
+            disc_lp=disc_lp,
+            disc_masks=disc_masks_arr,
+            card_target_lookup=card_target_lookup,
+        )
     return chosen[:m]
 
 
@@ -1364,6 +1595,9 @@ class ReviewConfig:
     drop_unsolvable_exit_rows: bool = False
     pwin_floor_eps: float = 0.05
     balanced_extraction: bool = False
+    ante_stratified_noncombat: bool = True
+    noncombat_exploration_injection: bool = True
+    noncombat_candidates_m: int = 8
     cps_max_per_blind: int = 2
     cps_reserved_slots: int = 0
     balanced_combat_frac: float = 0.5
@@ -1409,6 +1643,11 @@ class ReviewConfig:
                 )
         if int(self.candidates_m) < 2:
             raise ValueError(f"candidates_m must be >= 2, got {self.candidates_m}")
+        if int(self.noncombat_candidates_m) < 2:
+            raise ValueError(
+                "noncombat_candidates_m must be >= 2, got "
+                f"{self.noncombat_candidates_m}"
+            )
         if int(self.rollouts_k) < 2:
             raise ValueError(f"rollouts_k must be >= 2, got {self.rollouts_k}")
         if self.adaptive_rollout_z is not None:
@@ -2960,11 +3199,12 @@ def _build_review_candidates_for_row(
     phase_idx: int,
     phase: str,
     cfg: ReviewConfig,
+    category: str | None = None,
     card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
     orig_card_logp: float | None = None,
     include_physics_play: bool = True,
 ) -> list[CandidateSpec]:
-    """Build top-M candidates + top-physics PlayHand injection for one row."""
+    """Build top-M candidates + top-physics PlayHand / noncombat legal injection."""
     at_mask_bool = _decode_action_type_mask(public_obs.action_type_mask)
     ent_mask_bool = _decode_entity_masks(public_obs.entity_mask)
     lp_type = _masked_log_softmax_1d(
@@ -2996,7 +3236,17 @@ def _build_review_candidates_for_row(
         candidates_m=int(cfg.candidates_m),
         card_target_lookup=card_target_lookup,
         orig_card_logp=orig_card_logp,
+        noncombat_category=category,
+        noncombat_candidates_m=int(cfg.noncombat_candidates_m),
+        noncombat_exploration_injection=bool(
+            cfg.noncombat_exploration_injection
+        ),
+        public_obs=public_obs,
     )
+    max_candidates = max(int(cfg.candidates_m), int(cfg.noncombat_candidates_m)) if (
+        bool(cfg.noncombat_exploration_injection)
+        and str(category or "") in NONCOMBAT_EXPLORATION_CATEGORIES
+    ) else int(cfg.candidates_m)
     play_cnt_now = int(public_obs.play_counts)
     if (
         bool(include_physics_play)
@@ -3027,7 +3277,7 @@ def _build_review_candidates_for_row(
             top_spec = CandidateSpec(
                 action=top_play_action, policy_logp=top_play_logp, is_original=False
             )
-            if len(candidates) < int(cfg.candidates_m):
+            if len(candidates) < max_candidates:
                 candidates.append(top_spec)
             else:
                 replace_idx = next(
@@ -3963,13 +4213,67 @@ def _balanced_round_robin_by_category(
     return out
 
 
+def _ante_bucket(ante: Any) -> int:
+    """Public-state Ante bucket: 1/2/3/4/5+ (5 represents 5 or higher)."""
+    try:
+        value = int(ante)
+    except (TypeError, ValueError):
+        value = 1
+    return min(5, max(1, value))
+
+
+def _balanced_round_robin_noncombat_by_ante(
+    events: Sequence[dict[str, Any]],
+    category_order: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Ante-stratified round-robin for non-combat categories.
+
+    Buckets are (Ante bucket x category); selection walks both dimensions with
+    a deterministic diagonal round-robin so Ante 1 does not monopolize quotas.
+    """
+    cells: dict[tuple[int, str], list[dict[str, Any]]] = {}
+    for event in sorted(events, key=lambda e: int(e["decision_index"])):
+        key = (_ante_bucket(event.get("ante", 1)), str(event["category"]))
+        cells.setdefault(key, []).append(event)
+    if not cells:
+        return []
+    bucket_keys = sorted({b for b, _ in cells})
+    present_cats = {c for _, c in cells}
+    cat_keys = [c for c in category_order if c in present_cats]
+    cat_keys.extend(sorted(c for c in present_cats if c not in cat_keys))
+    positions = {key: 0 for key in cells}
+    out: list[dict[str, Any]] = []
+    total = sum(len(v) for v in cells.values())
+    nb = len(bucket_keys)
+    nc = len(cat_keys)
+    for step in range(total):
+        picked: tuple[int, str] | None = None
+        for bo in range(nb):
+            bucket = bucket_keys[(step + bo) % nb]
+            for co in range(nc):
+                cat = cat_keys[(step + co) % nc]
+                key = (bucket, cat)
+                if positions.get(key, 0) < len(cells.get(key, ())):
+                    picked = key
+                    break
+            if picked is not None:
+                break
+        if picked is None:
+            break
+        pos = positions[picked]
+        out.append(cells[picked][pos])
+        positions[picked] = pos + 1
+    return out
+
+
 def _select_balanced_seed_events(
     events: Sequence[dict[str, Any]],
     *,
     max_per_seed: int,
     combat_frac: float,
     cps_max_per_blind: int,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    ante_stratified_noncombat: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Per-seed extraction: cPS blind dedup + combat/noncombat balanced quota."""
     ordered = sorted(events, key=lambda e: (int(e["decision_index"])))
     deduped: list[dict[str, Any]] = []
@@ -4023,9 +4327,14 @@ def _select_balanced_seed_events(
         sorted(BALANCED_COMBAT_CATEGORIES - {CATEGORY_COMBAT_PANIC_SELL}),
     )
     combat_order = crisis_cps + other_combat_order + lethal_cps
-    noncombat_order = _balanced_round_robin_by_category(
-        noncombat_events, sorted(BALANCED_NONCOMBAT_CATEGORIES)
-    )
+    if bool(ante_stratified_noncombat):
+        noncombat_order = _balanced_round_robin_noncombat_by_ante(
+            noncombat_events, sorted(BALANCED_NONCOMBAT_CATEGORIES)
+        )
+    else:
+        noncombat_order = _balanced_round_robin_by_category(
+            noncombat_events, sorted(BALANCED_NONCOMBAT_CATEGORIES)
+        )
     max_per_seed = max(1, int(max_per_seed))
     combat_target = max(
         0,
@@ -4082,6 +4391,17 @@ def _select_balanced_seed_events(
                 if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
             )
         ),
+        "selected_noncombat_ante_buckets": {
+            str(b): int(
+                sum(
+                    1
+                    for e in selected
+                    if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
+                    and _ante_bucket(e.get("ante", 1)) == b
+                )
+            )
+            for b in NONCOMBAT_ANTE_BUCKETS
+        },
     }
     return selected, stats
 
@@ -4091,6 +4411,7 @@ def _select_balanced_global_events(
     *,
     max_inflections: int,
     cps_reserved_slots: int,
+    ante_stratified_noncombat: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Global round-robin seed coverage with reserved crisis cSell quota."""
     seed_indices = sorted(int(si) for si in per_seed)
@@ -4166,8 +4487,44 @@ def _select_balanced_global_events(
             for e in per_seed[si]["events"]
             if (si, int(e["decision_index"])) not in selected_keys
         ]
-        if evs:
-            remaining_order.append((si, evs))
+        if not evs:
+            continue
+        if bool(ante_stratified_noncombat):
+            combat_evs = [
+                e
+                for e in evs
+                if str(e["category"]) in BALANCED_COMBAT_CATEGORIES
+            ]
+            noncombat_evs = [
+                e
+                for e in evs
+                if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
+            ]
+            if noncombat_evs:
+                rot = int(si) % len(noncombat_evs)
+                noncombat_evs = (
+                    noncombat_evs[rot:] + noncombat_evs[:rot]
+                )
+            if noncombat_evs and combat_evs:
+                interleaved: list[dict[str, Any]] = []
+                ci = 0
+                ni = 0
+                take_combat = True
+                while ci < len(combat_evs) or ni < len(noncombat_evs):
+                    if take_combat and ci < len(combat_evs):
+                        interleaved.append(combat_evs[ci])
+                        ci += 1
+                    elif ni < len(noncombat_evs):
+                        interleaved.append(noncombat_evs[ni])
+                        ni += 1
+                    elif ci < len(combat_evs):
+                        interleaved.append(combat_evs[ci])
+                        ci += 1
+                    take_combat = not take_combat
+                evs = interleaved
+            elif noncombat_evs:
+                evs = noncombat_evs
+        remaining_order.append((si, evs))
     layer = 0
     while remaining > 0:
         progressed = False
@@ -4232,6 +4589,17 @@ def _select_balanced_global_events(
                 and bool(e.get("lethal_play_available", False))
             )
         ),
+        "selected_noncombat_ante_buckets": {
+            str(b): int(
+                sum(
+                    1
+                    for e in selected_sorted
+                    if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
+                    and _ante_bucket(e.get("ante", 1)) == b
+                )
+            )
+            for b in NONCOMBAT_ANTE_BUCKETS
+        },
     }
     return selected_sorted, stats
 
@@ -4441,6 +4809,9 @@ def _collect_balanced_events_pooled(
                 max_per_seed=int(cfg.max_inflections_per_seed),
                 combat_frac=float(cfg.balanced_combat_frac),
                 cps_max_per_blind=int(cfg.cps_max_per_blind),
+                ante_stratified_noncombat=bool(
+                    cfg.ante_stratified_noncombat
+                ),
             )
             agg["triggers"] += stats["triggers"]
             agg["after_dedup"] += stats["after_dedup"]
@@ -4669,6 +5040,7 @@ def _replay_balanced_selected_pooled(
                             phase_idx=phase_idx,
                             phase=phase,
                             cfg=cfg,
+                            category=str(classification.category),
                             card_target_lookup=card_target_lookup,
                             orig_card_logp=orig_card_logp,
                         )
@@ -4804,6 +5176,7 @@ def _replay_lost_seeds_balanced_pooled(
         per_seed,
         max_inflections=int(cfg.max_inflections),
         cps_reserved_slots=int(cfg.cps_reserved_slots),
+        ante_stratified_noncombat=bool(cfg.ante_stratified_noncombat),
     )
     if review_stats_out is not None:
         review_stats_out.update(pass1_stats)
@@ -5073,6 +5446,7 @@ def _replay_lost_seeds_pooled(
                             phase_idx=phase_idx,
                             phase=phase,
                             cfg=cfg,
+                            category=str(classification.category),
                             card_target_lookup=card_target_lookup,
                             orig_card_logp=orig_card_logp,
                         )
@@ -5707,6 +6081,7 @@ def _replay_lost_seed(
                 phase_idx=phase_idx,
                 phase=phase,
                 cfg=cfg,
+                category=str(classification.category),
                 card_target_lookup=card_target_lookup,
                 orig_card_logp=orig_card_logp,
             )
@@ -6041,6 +6416,15 @@ def build_autopsy_report(
         report["config"]["pwin_floor_eps"] = float(config.pwin_floor_eps)
     if bool(config.balanced_extraction):
         report["config"]["balanced_extraction"] = True
+        report["config"]["ante_stratified_noncombat"] = bool(
+            config.ante_stratified_noncombat
+        )
+        report["config"]["noncombat_exploration_injection"] = bool(
+            config.noncombat_exploration_injection
+        )
+        report["config"]["noncombat_candidates_m"] = int(
+            config.noncombat_candidates_m
+        )
         report["config"]["cps_max_per_blind"] = int(config.cps_max_per_blind)
         report["config"]["cps_reserved_slots"] = int(config.cps_reserved_slots)
         report["config"]["balanced_combat_frac"] = float(

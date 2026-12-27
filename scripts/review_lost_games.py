@@ -144,6 +144,35 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--ante-stratified-noncombat",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["ante_stratified_noncombat"]),
+        help=(
+            "Balanced extraction: stratify non-combat categories across Ante "
+            "buckets (1/2/3/4/5+) round-robin (standard default ON; opt-out "
+            "with --no-ante-stratified-noncombat)."
+        ),
+    )
+    parser.add_argument(
+        "--noncombat-exploration-injection",
+        action=argparse.BooleanOptionalAction,
+        default=bool(STANDARD_DEFAULTS["noncombat_exploration_injection"]),
+        help=(
+            "Inject missing legal non-combat action-space candidates for "
+            "shop/pack/blind_select (standard default ON; opt-out with "
+            "--no-noncombat-exploration-injection)."
+        ),
+    )
+    parser.add_argument(
+        "--noncombat-candidates-m",
+        type=int,
+        default=int(STANDARD_DEFAULTS["noncombat_candidates_m"]),
+        help=(
+            "Non-combat candidate budget when exploration injection is enabled "
+            f"(standard default {STANDARD_DEFAULTS['noncombat_candidates_m']})."
+        ),
+    )
+    parser.add_argument(
         "--cps-max-per-blind",
         type=int,
         default=2,
@@ -376,6 +405,11 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         sell_multi_round_blinds=int(args.sell_multi_round_blinds),
         exempt_panic_sell_min_pwin=bool(args.exempt_panic_sell_min_pwin),
         balanced_extraction=bool(args.balanced_extraction),
+        ante_stratified_noncombat=bool(args.ante_stratified_noncombat),
+        noncombat_exploration_injection=bool(
+            args.noncombat_exploration_injection
+        ),
+        noncombat_candidates_m=int(args.noncombat_candidates_m),
         cps_max_per_blind=int(args.cps_max_per_blind),
         cps_reserved_slots=int(args.cps_reserved_slots),
         balanced_combat_frac=float(args.balanced_combat_frac),
