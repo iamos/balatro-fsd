@@ -134,7 +134,10 @@ fn push_hand_card(
     sort_id: u32,
     hands_played: f64,
 ) {
-    let hidden = view.rank.is_none() || view.suit.is_none();
+    let is_stone = view.enhancement.as_deref() == Some("m_stone");
+    // Stone cards publicly have no rank/suit but still carry m_stone; only true
+    // face-down cards (no rank/suit/enhancement) use the hidden placeholder.
+    let hidden = !is_stone && (view.rank.is_none() || view.suit.is_none());
     let enhancement = view
         .enhancement
         .as_deref()
@@ -146,6 +149,10 @@ fn push_hand_card(
             centers::C_BASE,
             Some(Base::front_for(Suit::Hearts, Rank::Two)),
         )
+    } else if is_stone {
+        // Engine stone cards keep a placeholder base for sort/nominal calls; the
+        // stone center makes is_stone/is_suit/get_id ignore it and score via bonus.
+        (enhancement, Some(Base::front_for(Suit::Hearts, Rank::Two)))
     } else {
         let suit = suit_value(view.suit.as_deref()).unwrap_or(Suit::Hearts);
         let rank = rank_value(view.rank.as_deref()).unwrap_or(Rank::Two);
@@ -166,7 +173,10 @@ fn push_hand_card(
     card.debuff = view.debuffed;
     card.ability.forced_selection = view.forced_selection;
     card.added_to_deck = true;
-    if !hidden && view.base_chips.is_finite() && view.base_chips > 0.0 {
+    if is_stone && view.base_chips.is_finite() && view.base_chips > 0.0 {
+        // extract_snapshot stores stone base_chips as ability.bonus + perma_bonus.
+        card.ability.bonus = view.base_chips.max(0.0);
+    } else if !hidden && view.base_chips.is_finite() && view.base_chips > 0.0 {
         let nominal = card.base.as_ref().map_or(0.0, Base::nominal);
         if view.base_chips >= nominal {
             card.ability.bonus = view.base_chips - nominal;

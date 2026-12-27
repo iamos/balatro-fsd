@@ -169,6 +169,56 @@ class TestV37aPwinReadoutSubent(unittest.TestCase):
         np.testing.assert_array_equal(v[1, 2:], [0.0, 0.0, 0.0])
         np.testing.assert_array_equal(v[2], np.zeros(5))
 
+        # Terminal-loss progress bonus (<0.5) must never be labelled as a win;
+        # >=0.5 win reward and refused -1 keep exact semantics.
+        from balatro_fsd.training.policy_math import (
+            compute_aux_survival_targets_2d,
+            compute_mc_pwin_advantages_2d,
+        )
+
+        dones_bonus = np.array(
+            [
+                [False, True],
+                [False, True],
+                [False, True],
+                [False, True],
+            ],
+            dtype=bool,
+        )
+        rewards_bonus = np.array(
+            [
+                [0.0, -0.01],  # coef=0.01 negative penalty -> loss
+                [0.0, -0.5],   # large negative penalty -> loss
+                [0.0, 1.0],    # win reward -> win
+                [0.0, -1.0],   # refused loss -> loss
+            ],
+            dtype=np.float32,
+        )
+        t_b, v_b = compute_undiscounted_win_targets_2d(dones_bonus, rewards_bonus)
+        np.testing.assert_array_equal(t_b[:, 0], [0.0, 0.0, 1.0, 0.0])
+        np.testing.assert_array_equal(t_b[:, 1], [0.0, 0.0, 1.0, 0.0])
+        np.testing.assert_array_equal(v_b[:, 0], [1.0, 1.0, 1.0, 1.0])
+        # Full-MC advantage stays <= 0 on all lost terminals (including penalty/refusal).
+        pwin = np.full((4, 2), 0.4, dtype=np.float32)
+        adv_b, valid_b = compute_mc_pwin_advantages_2d(
+            dones_bonus, rewards_bonus, pwin
+        )
+        np.testing.assert_array_equal(valid_b[:, 1], [1.0, 1.0, 1.0, 1.0])
+        self.assertTrue(np.all(adv_b[[0, 1, 3], 1] <= 0.0))
+        np.testing.assert_allclose(adv_b[:, 1], [-0.4, -0.4, 0.6, -0.4], atol=1e-6)
+        # Aux survival targets treat loss-terminal bonus as a loss (not win).
+        global_2d = np.zeros((4, 2, 211), dtype=np.float32)
+        global_2d[:, :, 6] = 0.25  # ante 2
+        global_2d[:, :, 7] = 0.5   # round 12
+        aux_t, aux_v = compute_aux_survival_targets_2d(
+            global_2d, dones_bonus, rewards_bonus
+        )
+        np.testing.assert_array_equal(aux_t[0, :, :], np.zeros((2, 2)))
+        np.testing.assert_array_equal(aux_t[1, :, :], np.zeros((2, 2)))
+        np.testing.assert_array_equal(aux_t[3, :, :], np.zeros((2, 2)))
+        np.testing.assert_array_equal(aux_t[2, :, :], np.ones((2, 2)))
+        np.testing.assert_array_equal(aux_v[:, :, :], np.ones((4, 2, 2)))
+
         # fp32 BCE gradient flows into p_win_calib_head, and priv grad never leaks.
         g, groups, cats, pad, phys, priv = _make_dummy_inputs(model, batch_size=8)
         model.zero_grad(set_to_none=True)

@@ -959,6 +959,7 @@ def compute_gise_soft_target(
     pwin_tie_score_ratio: bool = False,
     pwin_tie_eps: float = 1.0e-4,
     score_ratio_min_delta: float = 0.02,
+    score_ratio_tie_tau: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute fp32 Gumbel-improved candidate target distribution.
 
@@ -976,6 +977,15 @@ def compute_gise_soft_target(
     """
     if not float(gise_tau) > 0.0:
         raise ValueError(f"gise_tau must be > 0, got {gise_tau}")
+    if score_ratio_tie_tau is not None:
+        if (
+            not math.isfinite(float(score_ratio_tie_tau))
+            or float(score_ratio_tie_tau) <= 0.0
+        ):
+            raise ValueError(
+                "score_ratio_tie_tau must be finite and > 0, got "
+                f"{score_ratio_tie_tau}"
+            )
     if bool(pwin_tie_score_ratio):
         if not math.isfinite(float(pwin_tie_eps)) or float(pwin_tie_eps) < 0.0:
             raise ValueError(f"pwin_tie_eps must be finite and >= 0, got {pwin_tie_eps}")
@@ -998,6 +1008,7 @@ def compute_gise_soft_target(
     safe_at = cand_at.clamp(0, max(0, n_types - 1))
     row_idx = torch.arange(bsz, device=device).unsqueeze(1).expand(bsz, m)
     legal = legal & at_mask[row_idx, safe_at]
+    apply: torch.Tensor | None = None
     with torch.no_grad():
         prior = batch["candidate_prior_logp"].to(device=device, dtype=torch.float32)
         finite_legal = torch.isfinite(prior) & legal
@@ -1057,17 +1068,28 @@ def compute_gise_soft_target(
                         legal, fr, neg_inf
                     ).max(dim=1).values
                     ratio_gain = best_ratio - orig_ratio
-                    apply = (
+                    apply_mask = (
                         combat
                         & pwin_tie
                         & has_legal
                         & (ratio_gain >= float(score_ratio_min_delta))
                     )
-                    if bool(apply.any().item()):
+                    apply = apply_mask
+                    if bool(apply_mask.any().item()):
                         ratio_masked = torch.where(legal, fr, q_vals)
-                        q_eff = torch.where(apply.unsqueeze(1), ratio_masked, q_vals)
+                        q_eff = torch.where(apply_mask.unsqueeze(1), ratio_masked, q_vals)
         v_mix = (pi_prior * q_eff).sum(dim=-1, keepdim=True)
-        adv = ((q_eff - v_mix) / float(gise_tau)).clamp(-5.0, 5.0)
+        if (
+            apply is not None
+            and score_ratio_tie_tau is not None
+            and bool(apply.any().item())
+        ):
+            tie_tau = torch.full_like(q_eff, float(score_ratio_tie_tau))
+            gise_tau_t = torch.full_like(q_eff, float(gise_tau))
+            tau_eff = torch.where(apply.unsqueeze(1), tie_tau, gise_tau_t)
+            adv = ((q_eff - v_mix) / tau_eff).clamp(-5.0, 5.0)
+        else:
+            adv = ((q_eff - v_mix) / float(gise_tau)).clamp(-5.0, 5.0)
         imp_logits = torch.where(
             legal, log_prior + adv, torch.full_like(log_prior, -1.0e9)
         )
@@ -1089,6 +1111,7 @@ def _compute_gise_soft_kl_loss_and_acc(
     pwin_tie_score_ratio: bool = False,
     pwin_tie_eps: float = 1.0e-4,
     score_ratio_min_delta: float = 0.02,
+    score_ratio_tie_tau: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """fp32 Gumbel-improved soft-policy KL + accepted hard-CE anchor."""
     total_lp, legal, row_has_valid = _gise_candidate_total_logprobs(
@@ -1102,6 +1125,7 @@ def _compute_gise_soft_kl_loss_and_acc(
         pwin_tie_score_ratio=bool(pwin_tie_score_ratio),
         pwin_tie_eps=float(pwin_tie_eps),
         score_ratio_min_delta=float(score_ratio_min_delta),
+        score_ratio_tie_tau=score_ratio_tie_tau,
     )
 
     logp_theta = F.log_softmax(
@@ -1168,6 +1192,7 @@ def compute_exit_ce_loss_and_acc(
     pwin_tie_score_ratio: bool = False,
     pwin_tie_eps: float = 1.0e-4,
     score_ratio_min_delta: float = 0.02,
+    score_ratio_tie_tau: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Public-State-Only fp32 masked CE loss and greedy accuracy on ExIt batch.
 
@@ -1192,6 +1217,7 @@ def compute_exit_ce_loss_and_acc(
             pwin_tie_score_ratio=bool(pwin_tie_score_ratio),
             pwin_tie_eps=float(pwin_tie_eps),
             score_ratio_min_delta=float(score_ratio_min_delta),
+            score_ratio_tie_tau=score_ratio_tie_tau,
         )
     best_at = batch["best_action_type"].to(device=device, dtype=torch.long)
     best_slot = batch["best_entity_slot"].to(device=device, dtype=torch.long)

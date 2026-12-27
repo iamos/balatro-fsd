@@ -215,6 +215,104 @@ class TestPostmortemPure(unittest.TestCase):
         self.assertIn("Solvability distribution", format_summary_text(summary))
         self.assertIn("Top-3 p_win drops", format_single_record_text(unsolvable))
 
+    def test_physical_effort_metrics_and_summary(self) -> None:
+        blind_entry = {
+            "joker_count": 3,
+            "jokers": [
+                {
+                    "key": "j_abstract",
+                    "name": "Abstract Joker",
+                    "edition": "polychrome",
+                    "eternal": True,
+                    "perishable": False,
+                    "rental": False,
+                    "debuffed": False,
+                    "chips_val": 0.0,
+                    "mult_val": 0.0,
+                    "x_mult_val": 1.5,
+                    "is_scaling": False,
+                    "scaling_counter": 0.0,
+                    "perish_tally": 0.0,
+                },
+                {"key": "j_joker", "name": "Joker", "eternal": False},
+            ],
+            "poker_hands": [{"name": "Pair", "level": 4, "chips": 20.0, "mult": 8.0}],
+        }
+        last_hand_entry = {
+            "actual_score": 5000.0,
+            "max_score_current": 5000.0,
+            "max_score_retained": 10000.0,
+            "hand": [{"rank": "Ace", "suit": "Spades"}],
+            "jokers": [{"key": "j_joker", "name": "Joker"}],
+        }
+        record = build_postmortem_record(
+            seed="EXIT_TRAIN_40",
+            deck="b_red",
+            stake=8,
+            obs_version="v9_all_deck",
+            max_steps=2000,
+            stop_on_win=True,
+            optimize_order=False,
+            action_history=[],
+            trajectory=[],
+            raw_snapshot=_raw_snapshot(chips=1500.0, blind_chips=1200.0),
+            blind_entry=blind_entry,
+            last_hand_entry=last_hand_entry,
+            final_blind_score_ratio=0.999,
+            final_hand_effort_current=1.0,
+            final_hand_effort_retained=0.5,
+            joker_count_drop=1,
+        )
+        self.assertAlmostEqual(record["final_blind_score_ratio"], 0.999)
+        self.assertAlmostEqual(record["final_hand_effort_current"], 1.0)
+        self.assertAlmostEqual(record["final_hand_effort_retained"], 0.5)
+        self.assertEqual(record["joker_count_drop"], 1)
+        self.assertEqual(record["blind_entry"]["joker_count"], 3)
+        self.assertEqual(record["blind_entry"]["jokers"][0]["edition"], "polychrome")
+        self.assertTrue(record["blind_entry"]["jokers"][0]["eternal"])
+        self.assertEqual(record["last_hand_entry"]["actual_score"], 5000.0)
+        self.assertIn("hand", record["snapshot"])
+
+        # Fallbacks: score ratio clamps to [0,1] and joker drop derives from blind entry.
+        clamped = build_postmortem_record(
+            seed="EXIT_TRAIN_41",
+            deck="b_red",
+            stake=8,
+            obs_version="v9_all_deck",
+            max_steps=2000,
+            stop_on_win=True,
+            optimize_order=False,
+            action_history=[],
+            trajectory=[],
+            raw_snapshot=_raw_snapshot(chips=1500.0, blind_chips=1200.0),
+            blind_entry=blind_entry,
+            last_hand_entry=last_hand_entry,
+            final_hand_effort_current=0.25,
+            final_hand_effort_retained=0.75,
+        )
+        self.assertEqual(clamped["final_blind_score_ratio"], 1.0)
+        self.assertEqual(clamped["joker_count_drop"], 2)
+        summary = summarize_postmortem([record, clamped])
+        self.assertEqual(summary["final_blind_score_ratio_distribution"]["count"], 2)
+        self.assertEqual(
+            summary["final_blind_score_ratio_distribution"]["lt_count"], 0
+        )
+        self.assertEqual(
+            summary["final_hand_effort_current_distribution"]["count"], 2
+        )
+        self.assertEqual(
+            summary["final_hand_effort_current_distribution"]["lt_count"], 1
+        )
+        self.assertEqual(summary["joker_count_drop_distribution"]["gt_0_count"], 2)
+        self.assertEqual(summary["effort_gap_summary"]["paired_count"], 2)
+        self.assertEqual(len(summary["effort_gap_cases"]), 2)
+        text = format_summary_text(summary)
+        self.assertIn("Physical effort metrics", text)
+        self.assertIn("final_hand_effort_retained", text)
+        self.assertIn("gap_case", text)
+        single = format_single_record_text(record)
+        self.assertIn("final_hand_effort_retained=0.5", single)
+
     def test_diff_and_cli_modes(self) -> None:
         old = [_sample_record(seed="EXIT_TRAIN_30")]
         new = [
@@ -354,6 +452,13 @@ class TestPostmortemEvalIntegration(unittest.TestCase):
             self.assertTrue(pm_path.exists())
             records = load_postmortem_records(pm_path)
             self.assertGreaterEqual(len(records), 1)
+            for rec in records:
+                self.assertIn("final_blind_score_ratio", rec)
+                self.assertIn("final_hand_effort_current", rec)
+                self.assertIn("final_hand_effort_retained", rec)
+                self.assertIn("joker_count_drop", rec)
+                self.assertIn("blind_entry", rec)
+                self.assertIn("last_hand_entry", rec)
             result = json.loads(out_json.read_text(encoding="utf-8"))
             self.assertEqual(
                 result["results"]["student"]["postmortem"]["lost_records"],

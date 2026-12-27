@@ -7,6 +7,7 @@ Core implementation lives in `balatro_fsd.training.{hardware,native_collector,pp
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -428,6 +429,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="GISE P0-2 minimum final-score-ratio gain (default 0.02).",
     )
     parser.add_argument(
+        "--score-ratio-tie-tau",
+        type=float,
+        default=None,
+        help=(
+            "Optional GISE P0-2 score-ratio tie-break-only softmax temperature "
+            "(default None = reuse --gise-tau, bit-identical legacy behavior)."
+        ),
+    )
+    parser.add_argument(
+        "--loss-terminal-score-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Opt-in negative terminal-loss score penalty coefficient applied on "
+            "non-refused terminal losses only: reward += -coef * "
+            "(1 - clamp(chips/blind_chips, 0, 1)) in [-coef, 0.0]; default 0.0 "
+            "(OFF, bit-exact). Must satisfy 0 <= coef < 1.0 so a non-refused loss "
+            "stays strictly above the refused -1.0 penalty."
+        ),
+    )
+    parser.add_argument(
         "--subset-ent-floor",
         type=float,
         default=0.0,
@@ -836,7 +858,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--critic-mode",
         choices=["scalar", "hl_gauss"],
         default="scalar",
-        help="Critic value head parameterization: legacy scalar MSE or 51-bin HL-Gauss CE on [0,1].",
+        help="Critic value head parameterization: legacy scalar MSE or 51-bin HL-Gauss CE.",
+    )
+    parser.add_argument(
+        "--value-v-min",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in HL-Gauss value support lower bound (default None preserves the "
+            "checkpoint's support, or 0.0 for fresh init). When changing an existing "
+            "checkpoint support, metadata-checked safe value-head reprojection is "
+            "required to prevent silent bin mismatch."
+        ),
+    )
+    parser.add_argument(
+        "--critic-warmup-updates",
+        type=int,
+        default=0,
+        help=(
+            "If > 0, freeze actor/encoder/subset parameters for the first N PPO "
+            "optimizer updates while only the critic head trains (default 0 = OFF)."
+        ),
     )
     parser.add_argument(
         "--critic-num-bins",
@@ -1137,6 +1179,41 @@ def main(argv: list[str] | None = None) -> int:
         getattr(args, "resume_partial", False)
     ):
         raise ValueError("--init-from-ema and --resume-partial cannot be used together.")
+    loss_terminal_score_coef = float(
+        getattr(args, "loss_terminal_score_coef", 0.0) or 0.0
+    )
+    if (
+        not math.isfinite(loss_terminal_score_coef)
+        or loss_terminal_score_coef < 0.0
+        or loss_terminal_score_coef >= 1.0
+    ):
+        raise ValueError(
+            "--loss-terminal-score-coef must be finite with 0 <= coef < 1.0 "
+            f"(to stay distinct from refused -1.0), got {loss_terminal_score_coef}"
+        )
+    value_v_min_arg = getattr(args, "value_v_min", None)
+    if value_v_min_arg is not None:
+        if not math.isfinite(float(value_v_min_arg)) or float(value_v_min_arg) >= 1.0:
+            raise ValueError(
+                "--value-v-min must be finite and < 1.0, got "
+                f"{value_v_min_arg}"
+            )
+    critic_warmup_updates = int(getattr(args, "critic_warmup_updates", 0) or 0)
+    if critic_warmup_updates < 0:
+        raise ValueError(
+            "--critic-warmup-updates must be >= 0, got "
+            f"{critic_warmup_updates}"
+        )
+    score_ratio_tie_tau = getattr(args, "score_ratio_tie_tau", None)
+    if score_ratio_tie_tau is not None:
+        if (
+            not math.isfinite(float(score_ratio_tie_tau))
+            or float(score_ratio_tie_tau) <= 0.0
+        ):
+            raise ValueError(
+                "--score-ratio-tie-tau must be finite and > 0, "
+                f"got {score_ratio_tie_tau}"
+            )
     auto_hw_record = finalize_hardware_args(args)
     if auto_hw_record.get("enabled"):
         detected = auto_hw_record.get("detected") or {}
@@ -1162,6 +1239,9 @@ def main(argv: list[str] | None = None) -> int:
             int(device.index) if device.index is not None else torch.cuda.current_device(),
         )
     reward_cfg, ppo_cfg = load_config_file(args.reward_config)
+    if loss_terminal_score_coef > 0.0:
+        reward_cfg = dict(reward_cfg)
+        reward_cfg["loss_terminal_score_coef"] = loss_terminal_score_coef
 
     if args.stage == "dryrun":
         run_dryrun(args, device=device, reward_cfg=reward_cfg)

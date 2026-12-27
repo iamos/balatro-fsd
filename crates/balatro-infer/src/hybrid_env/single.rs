@@ -1571,6 +1571,21 @@ impl HybridEnvCore {
             }
         }
 
+        // Opt-in negative terminal-loss score penalty (default coef=0.0 = exact OFF).
+        // Wins keep +1.0, refused stays -1.0, non-terminal stays unchanged.
+        if !refused && done && !won && cfg.loss_terminal_score_coef > 0.0 {
+            let loss_snap = if next_snap.blind_chips > 0.0 {
+                next_snap
+            } else {
+                prev_snap
+            };
+            reward += loss_terminal_score_penalty(
+                cfg.loss_terminal_score_coef,
+                loss_snap.blind_chips,
+                loss_snap.chips,
+            );
+        }
+
         // Telemetry-only counters (observation/reward/policy paths above are unchanged).
         if self.mask.can_reroll_boss {
             self.run_reroll_boss_available_decisions += 1;

@@ -534,6 +534,69 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
         self.assertAlmostEqual(float(q_sg[0, 0]), 0.0, places=6)
         self.assertAlmostEqual(float(pi_sg[0, 0]), 0.5, places=5)
 
+    def test_gise_score_ratio_tie_tau_default_exact_and_sharpening(self) -> None:
+        from balatro_fsd.training.exit_distill import compute_gise_soft_target
+
+        batch = self._gise_batch(
+            category="combat_panic_sell", ratios=[0.50, 0.70], pwin=[0.0, 0.0]
+        )
+        base = compute_gise_soft_target(
+            batch,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+        )
+        # Default None must be bit-identical to the legacy gise_tau path.
+        default_none = compute_gise_soft_target(
+            batch,
+            device=torch.device("cpu"),
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+            score_ratio_tie_tau=None,
+        )
+        for a, b in zip(base, default_none, strict=True):
+            self.assertTrue(torch.equal(a, b))
+        explicit_same = compute_gise_soft_target(
+            batch,
+            device=torch.device("cpu"),
+            gise_tau=0.15,
+            pwin_tie_score_ratio=True,
+            pwin_tie_eps=1.0e-4,
+            score_ratio_min_delta=0.02,
+            score_ratio_tie_tau=0.15,
+        )
+        self.assertTrue(torch.allclose(base[0], explicit_same[0], atol=1e-6))
+
+        # Lower tie tau sharpens the ratio target onto the non-sell candidate.
+        probs_by_tau = {}
+        for tau in (0.15, 0.05, 0.03):
+            pi, log_pi, q, _v = compute_gise_soft_target(
+                batch,
+                device=torch.device("cpu"),
+                gise_tau=0.15,
+                pwin_tie_score_ratio=True,
+                pwin_tie_eps=1.0e-4,
+                score_ratio_min_delta=0.02,
+                score_ratio_tie_tau=tau,
+            )
+            probs_by_tau[tau] = float(pi[0, 1])
+            self.assertAlmostEqual(float(q[0, 1]), 0.70, places=5)
+            self.assertTrue(torch.isfinite(log_pi).all())
+        self.assertGreater(probs_by_tau[0.05], probs_by_tau[0.15])
+        self.assertGreater(probs_by_tau[0.03], probs_by_tau[0.05])
+
+        # Invalid tau values are rejected.
+        for bad_tau in (0.0, -0.1, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                compute_gise_soft_target(
+                    batch,
+                    device=torch.device("cpu"),
+                    pwin_tie_score_ratio=True,
+                    score_ratio_tie_tau=bad_tau,
+                )
+
     def test_gise_tiebreak_backward_suppresses_sell_and_boosts_play(self) -> None:
         from balatro_fsd.training.exit_distill import (
             ExitDistillationDataset,

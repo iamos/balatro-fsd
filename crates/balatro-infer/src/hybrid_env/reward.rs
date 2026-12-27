@@ -18,6 +18,10 @@ pub struct RewardConfig {
     pub boss_clear_bonus: f64,
     pub win_bonus: f64,
     pub zero_discard_penalty: f64,
+    /// Opt-in negative terminal-loss score penalty coefficient (default 0.0 = OFF).
+    /// At a non-refused terminal loss, rewards
+    /// `-coef * (1 - clamp(chips / blind_chips, 0, 1))` in `[-coef, 0.0]`.
+    pub loss_terminal_score_coef: f64,
 }
 
 impl Default for RewardConfig {
@@ -36,6 +40,7 @@ impl Default for RewardConfig {
             boss_clear_bonus: 4.0,
             win_bonus: 100.0,
             zero_discard_penalty: 0.0,
+            loss_terminal_score_coef: 0.0,
         }
     }
 }
@@ -86,6 +91,25 @@ pub(super) fn convex_progress_partial_reward(
     }
     let frac = ((1.0 + chips_scored).ln() / denom).min(0.95);
     convex_progress_clear_reward(ante, slot, is_boss) * frac
+}
+
+/// Opt-in negative terminal-loss score penalty (pure-physics score progress).
+/// Returns `-coef * (1 - clamp(chips/required, 0, 1))` in `[-coef, 0.0]`.
+#[inline]
+pub(super) fn loss_terminal_score_penalty(
+    coef: f64,
+    blind_required: f64,
+    chips_scored: f64,
+) -> f64 {
+    if !coef.is_finite() || coef <= 0.0 {
+        return 0.0;
+    }
+    let ratio = if blind_required > 0.0 && chips_scored > 0.0 {
+        (chips_scored / blind_required).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    -(coef * (1.0 - ratio))
 }
 
 #[inline]

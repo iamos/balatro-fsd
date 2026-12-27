@@ -165,6 +165,23 @@ def normalize_board_snapshot(raw: Mapping[str, Any]) -> dict[str, Any]:
                     "sell_cost": int(item.get("sell_cost", 0) or 0),
                 }
             )
+    hand: list[dict[str, Any]] = []
+    raw_hand = raw.get("hand")
+    if isinstance(raw_hand, Sequence) and not isinstance(raw_hand, (str, bytes)):
+        for item in raw_hand:
+            if not isinstance(item, Mapping):
+                continue
+            hand.append(
+                {
+                    "rank": item.get("rank"),
+                    "suit": item.get("suit"),
+                    "enhancement": item.get("enhancement"),
+                    "edition": item.get("edition"),
+                    "seal": item.get("seal"),
+                    "debuffed": bool(item.get("debuffed", False)),
+                    "base_chips": float(_finite_float(item.get("base_chips")) or 0.0),
+                }
+            )
     hand_levels: dict[str, int] = {}
     raw_hands = raw.get("poker_hands")
     if isinstance(raw_hands, Sequence) and not isinstance(raw_hands, (str, bytes)):
@@ -192,6 +209,7 @@ def normalize_board_snapshot(raw: Mapping[str, Any]) -> dict[str, Any]:
         "discards_left": int(raw.get("discards_left", 0) or 0),
         "jokers": jokers,
         "consumables": consumables,
+        "hand": hand,
         "hand_levels": hand_levels,
         "joker_slots": int(raw.get("joker_limit", 0) or 0),
         "consumable_slots": int(raw.get("consumable_limit", 0) or 0),
@@ -294,6 +312,92 @@ def classify_cause_tags(
     return ordered, primary
 
 
+def _normalize_entry_joker(item: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "key": str(item.get("key", "")),
+        "name": str(item.get("name", "")),
+        "edition": item.get("edition"),
+        "eternal": bool(item.get("eternal", False)),
+        "perishable": bool(item.get("perishable", False)),
+        "rental": bool(item.get("rental", False)),
+        "debuffed": bool(item.get("debuffed", False)),
+        "chips_val": float(_finite_float(item.get("chips_val")) or 0.0),
+        "mult_val": float(_finite_float(item.get("mult_val")) or 0.0),
+        "x_mult_val": float(_finite_float(item.get("x_mult_val")) or 1.0),
+        "is_scaling": bool(item.get("is_scaling", False)),
+        "scaling_counter": float(_finite_float(item.get("scaling_counter")) or 0.0),
+        "perish_tally": float(_finite_float(item.get("perish_tally")) or 0.0),
+    }
+
+
+def normalize_blind_entry(raw_entry: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw_entry, Mapping):
+        return None
+    jokers_raw = raw_entry.get("jokers")
+    jokers = [
+        _normalize_entry_joker(item)
+        for item in (jokers_raw or [])
+        if isinstance(item, Mapping)
+    ]
+    hands: list[dict[str, Any]] = []
+    hands_raw = raw_entry.get("poker_hands")
+    if isinstance(hands_raw, Sequence) and not isinstance(hands_raw, (str, bytes)):
+        for item in hands_raw:
+            if not isinstance(item, Mapping):
+                continue
+            hands.append(
+                {
+                    "name": str(item.get("name", "")),
+                    "level": int(item.get("level", 0) or 0),
+                    "chips": float(_finite_float(item.get("chips")) or 0.0),
+                    "mult": float(_finite_float(item.get("mult")) or 0.0),
+                    "played": int(item.get("played", 0) or 0),
+                }
+            )
+    joker_count = raw_entry.get("joker_count")
+    if joker_count is None:
+        joker_count = len(jokers)
+    return {
+        "joker_count": int(joker_count),
+        "jokers": jokers,
+        "poker_hands": hands,
+    }
+
+
+def normalize_last_hand_entry(raw_entry: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw_entry, Mapping):
+        return None
+    jokers_raw = raw_entry.get("jokers")
+    jokers = [
+        _normalize_entry_joker(item)
+        for item in (jokers_raw or [])
+        if isinstance(item, Mapping)
+    ]
+    hand_raw = raw_entry.get("hand")
+    hand: list[dict[str, Any]] = []
+    if isinstance(hand_raw, Sequence) and not isinstance(hand_raw, (str, bytes)):
+        for item in hand_raw:
+            if not isinstance(item, Mapping):
+                continue
+            hand.append(
+                {
+                    "rank": item.get("rank"),
+                    "suit": item.get("suit"),
+                    "enhancement": item.get("enhancement"),
+                    "edition": item.get("edition"),
+                    "seal": item.get("seal"),
+                    "debuffed": bool(item.get("debuffed", False)),
+                }
+            )
+    return {
+        "actual_score": _finite_float(raw_entry.get("actual_score")),
+        "max_score_current": _finite_float(raw_entry.get("max_score_current")),
+        "max_score_retained": _finite_float(raw_entry.get("max_score_retained")),
+        "hand": hand,
+        "jokers": jokers,
+    }
+
+
 def build_postmortem_record(
     *,
     seed: str,
@@ -312,6 +416,12 @@ def build_postmortem_record(
     unsolvable_blind: bool | None = None,
     solvable_blind: bool | None = None,
     solvability_probe: Mapping[str, Any] | None = None,
+    blind_entry: Mapping[str, Any] | None = None,
+    last_hand_entry: Mapping[str, Any] | None = None,
+    final_blind_score_ratio: float | None = None,
+    final_hand_effort_current: float | None = None,
+    final_hand_effort_retained: float | None = None,
+    joker_count_drop: int | None = None,
 ) -> dict[str, Any]:
     actions = [_normalize_action(a) for a in action_history]
     snapshot = normalize_board_snapshot(raw_snapshot)
@@ -366,6 +476,41 @@ def build_postmortem_record(
     }
     if solvability_probe is not None:
         record["solvability_probe"] = dict(solvability_probe)
+    blind_entry_norm = normalize_blind_entry(blind_entry)
+    last_hand_norm = normalize_last_hand_entry(last_hand_entry)
+    if final_blind_score_ratio is None:
+        ratio_raw = _finite_float(snapshot.get("score_ratio"))
+        final_blind_score_ratio = (
+            min(1.0, max(0.0, float(ratio_raw))) if ratio_raw is not None else 0.0
+        )
+    if joker_count_drop is None:
+        if blind_entry_norm is not None:
+            joker_count_drop = max(
+                0,
+                int(blind_entry_norm["joker_count"]) - len(snapshot["jokers"]),
+            )
+        else:
+            joker_count_drop = 0
+    record["final_blind_score_ratio"] = round(
+        float(final_blind_score_ratio), 6
+    )
+    record["final_hand_effort_current"] = (
+        round(float(final_hand_effort_current), 6)
+        if final_hand_effort_current is not None
+        and _finite_float(final_hand_effort_current) is not None
+        else None
+    )
+    record["final_hand_effort_retained"] = (
+        round(float(final_hand_effort_retained), 6)
+        if final_hand_effort_retained is not None
+        and _finite_float(final_hand_effort_retained) is not None
+        else None
+    )
+    record["joker_count_drop"] = int(joker_count_drop)
+    if blind_entry_norm is not None:
+        record["blind_entry"] = blind_entry_norm
+    if last_hand_norm is not None:
+        record["last_hand_entry"] = last_hand_norm
     return record
 
 
@@ -410,6 +555,11 @@ def summarize_postmortem(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
     max_drops: list[float] = []
     no_timeline = 0
     solvability_dist: Counter[str] = Counter()
+    final_ratio_values: list[float] = []
+    effort_current_values: list[float] = []
+    effort_retained_values: list[float] = []
+    joker_drop_values: list[int] = []
+    gap_cases: list[dict[str, Any]] = []
     for rec in records:
         snap = rec.get("snapshot") if isinstance(rec.get("snapshot"), Mapping) else {}
         solv = str(rec.get("solvability") or "")
@@ -434,6 +584,45 @@ def summarize_postmortem(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         ratio = _finite_float(snap.get("score_ratio"))
         if ratio is not None:
             score_ratios.append(float(ratio))
+        fr = _finite_float(rec.get("final_blind_score_ratio"))
+        if fr is None and ratio is not None:
+            fr = min(1.0, max(0.0, float(ratio)))
+        if fr is not None:
+            final_ratio_values.append(float(fr))
+        ec = _finite_float(rec.get("final_hand_effort_current"))
+        er = _finite_float(rec.get("final_hand_effort_retained"))
+        if ec is not None:
+            effort_current_values.append(float(ec))
+        if er is not None:
+            effort_retained_values.append(float(er))
+        jd_raw = rec.get("joker_count_drop")
+        if isinstance(jd_raw, (int, float)) and not isinstance(jd_raw, bool):
+            joker_drop_values.append(int(jd_raw))
+        if ec is not None and er is not None:
+            lh = rec.get("last_hand_entry")
+            lh_map = lh if isinstance(lh, Mapping) else {}
+            gap_cases.append(
+                {
+                    "seed": str(rec.get("seed", "")),
+                    "ante": int(snap.get("ante", 0) or 0),
+                    "blind_name": str(snap.get("blind_name") or "Unknown"),
+                    "final_hand_effort_current": round(float(ec), 6),
+                    "final_hand_effort_retained": round(float(er), 6),
+                    "gap_retained_minus_current": round(float(er) - float(ec), 6),
+                    "joker_count_drop": int(
+                        rec.get("joker_count_drop", 0) or 0
+                    ),
+                    "actual_last_hand_score": _finite_float(
+                        lh_map.get("actual_score")
+                    ),
+                    "max_score_current": _finite_float(
+                        lh_map.get("max_score_current")
+                    ),
+                    "max_score_retained": _finite_float(
+                        lh_map.get("max_score_retained")
+                    ),
+                }
+            )
         timeline = rec.get("pwin_drop_timeline")
         if isinstance(timeline, Sequence) and timeline:
             top = timeline[0] if isinstance(timeline[0], Mapping) else None
@@ -462,6 +651,45 @@ def summarize_postmortem(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
             }
             for key, count in sorted(counter.items())
         }
+    def _dist(values: list[float], *, lt: float = 0.5) -> dict[str, Any]:
+        if not values:
+            return {
+                "count": 0,
+                "mean": None,
+                "median": None,
+                "lt_threshold": lt,
+                "lt_count": 0,
+                "lt_pct": 0.0,
+                "min": None,
+                "max": None,
+            }
+        vals = sorted(float(v) for v in values)
+        m = len(vals)
+        med = vals[m // 2] if (m % 2) else 0.5 * (vals[m // 2 - 1] + vals[m // 2])
+        lt_count = sum(1 for v in vals if v < lt)
+        return {
+            "count": m,
+            "mean": round(sum(vals) / m, 6),
+            "median": round(float(med), 6),
+            "lt_threshold": lt,
+            "lt_count": int(lt_count),
+            "lt_pct": round(100.0 * lt_count / m, 2),
+            "min": round(vals[0], 6),
+            "max": round(vals[-1], 6),
+        }
+    gap_cases.sort(
+        key=lambda c: (
+            -abs(float(c["gap_retained_minus_current"])),
+            -float(c["gap_retained_minus_current"]),
+            c["seed"],
+        )
+    )
+    positive_gaps = [
+        c for c in gap_cases if float(c["gap_retained_minus_current"]) > 1e-9
+    ]
+    negative_gaps = [
+        c for c in gap_cases if float(c["gap_retained_minus_current"]) < -1e-9
+    ]
     n = len(records)
     return {
         "total_lost": n,
@@ -516,6 +744,37 @@ def summarize_postmortem(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]
         if max_drops
         else None,
         "no_timeline_count": int(no_timeline),
+        "final_blind_score_ratio_distribution": _dist(final_ratio_values),
+        "final_hand_effort_current_distribution": _dist(effort_current_values),
+        "final_hand_effort_retained_distribution": _dist(effort_retained_values),
+        "joker_count_drop_distribution": {
+            **_dist([float(v) for v in joker_drop_values], lt=0.5),
+            "gt_0_count": int(sum(1 for v in joker_drop_values if v > 0)),
+            "gt_0_pct": round(
+                100.0 * sum(1 for v in joker_drop_values if v > 0) / len(joker_drop_values),
+                2,
+            )
+            if joker_drop_values
+            else 0.0,
+        },
+        "effort_gap_summary": {
+            "paired_count": int(len(gap_cases)),
+            "positive_gap_count": int(len(positive_gaps)),
+            "positive_gap_pct": round(
+                100.0 * len(positive_gaps) / max(1, len(gap_cases)), 2
+            )
+            if gap_cases
+            else 0.0,
+            "negative_gap_count": int(len(negative_gaps)),
+            "mean_gap": round(
+                sum(float(c["gap_retained_minus_current"]) for c in gap_cases)
+                / max(1, len(gap_cases)),
+                6,
+            )
+            if gap_cases
+            else None,
+        },
+        "effort_gap_cases": gap_cases[:5],
     }
 
 
@@ -556,6 +815,42 @@ def format_summary_text(summary: Mapping[str, Any]) -> str:
         lines.append("Phase x round-distance crosstab:")
         for key, count in cross.items():
             lines.append(f"  {key:<24} {int(count):>5}")
+    lines.append("Physical effort metrics (offline diagnostics only):")
+    for label, key in (
+        ("final_blind_score_ratio", "final_blind_score_ratio_distribution"),
+        ("final_hand_effort_current", "final_hand_effort_current_distribution"),
+        ("final_hand_effort_retained", "final_hand_effort_retained_distribution"),
+    ):
+        dist = summary.get(key, {}) or {}
+        lines.append(
+            f"  {label:<30} mean={dist.get('mean')} median={dist.get('median')} "
+            f"<0.5={dist.get('lt_pct', 0.0)}% "
+            f"({int(dist.get('lt_count', 0))}/{int(dist.get('count', 0))})"
+        )
+    jd = summary.get("joker_count_drop_distribution", {}) or {}
+    lines.append(
+        f"  joker_count_drop               mean={jd.get('mean')} "
+        f"median={jd.get('median')} >0={jd.get('gt_0_pct', 0.0)}% "
+        f"({int(jd.get('gt_0_count', 0))}/{int(jd.get('count', 0))})"
+    )
+    gap = summary.get("effort_gap_summary", {}) or {}
+    lines.append(
+        f"  effort_gap(retained-current)   positive={gap.get('positive_gap_count')}"
+        f"/{gap.get('paired_count')} ({gap.get('positive_gap_pct', 0.0)}%) "
+        f"mean={gap.get('mean_gap')}"
+    )
+    for case in summary.get("effort_gap_cases", []) or []:
+        lines.append(
+            f"    gap_case seed={case.get('seed')} ante={case.get('ante')} "
+            f"blind={case.get('blind_name')} "
+            f"current={case.get('final_hand_effort_current')} "
+            f"retained={case.get('final_hand_effort_retained')} "
+            f"gap={case.get('gap_retained_minus_current')} "
+            f"joker_drop={case.get('joker_count_drop')} "
+            f"actual={case.get('actual_last_hand_score')} "
+            f"max_cur={case.get('max_score_current')} "
+            f"max_ret={case.get('max_score_retained')}"
+        )
     return "\n".join(lines)
 
 
@@ -579,6 +874,11 @@ def format_single_record_text(record: Mapping[str, Any]) -> str:
         "hand_levels=" + json.dumps(snap.get("hand_levels", {}), sort_keys=True),
         f"primary_cause={record.get('primary_cause')} cause_tags={record.get('cause_tags')} "
         f"solvability={record.get('solvability', 'unknown')}",
+        f"final_blind_score_ratio={record.get('final_blind_score_ratio')} "
+        f"final_hand_effort_current={record.get('final_hand_effort_current')} "
+        f"final_hand_effort_retained={record.get('final_hand_effort_retained')} "
+        f"joker_count_drop={record.get('joker_count_drop')}",
+        f"last_hand_entry={json.dumps(record.get('last_hand_entry', {}), sort_keys=True)}",
         f"replay_key={json.dumps(record.get('replay_key', {}), sort_keys=True)}",
         "Top-3 p_win drops:",
     ]

@@ -809,6 +809,8 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.critic_num_bins = int(critic_num_bins)
         self.critic_vmin = float(critic_vmin)
         self.critic_vmax = float(critic_vmax)
+        self.value_v_min = float(critic_vmin)
+        self.value_v_max = float(critic_vmax)
         self.critic_sigma_ratio = float(critic_sigma_ratio)
         v_out_dim = self.critic_num_bins if self.critic_mode == "hl_gauss" else 1
         if self.critic_mode == "hl_gauss":
@@ -2659,8 +2661,12 @@ def model_kwargs_from_config(
         "play_score_prior_init": float(cfg.get("play_score_prior_init", 0.0)),
         "critic_mode": str(cfg.get("critic_mode", "scalar")),
         "critic_num_bins": int(cfg.get("critic_num_bins", 51)),
-        "critic_vmin": float(cfg.get("critic_vmin", 0.0)),
-        "critic_vmax": float(cfg.get("critic_vmax", 1.0)),
+        "critic_vmin": float(
+            cfg.get("value_v_min", cfg.get("critic_vmin", 0.0))
+        ),
+        "critic_vmax": float(
+            cfg.get("value_v_max", cfg.get("critic_vmax", 1.0))
+        ),
         "critic_sigma_ratio": float(cfg.get("critic_sigma_ratio", 0.75)),
         "use_post_readout_queries": bool(cfg.get("use_post_readout_queries", False)),
         "num_readout_queries": int(cfg.get("num_readout_queries", 4)),

@@ -5,6 +5,18 @@ use super::*;
 #[cfg(test)]
 pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pure-physics best one-hand score from a public snapshot (read-only, postmortem only).
+fn snapshot_max_hand_score(snapshot: &StateSnapshot) -> Option<f64> {
+    let mut work = snapshot.clone();
+    work.phase = PhaseKind::SelectingHand;
+    work.hands_left = work.hands_left.max(1);
+    let game = crate::public_game_from_snapshot(&work).ok()?;
+    let mut scratch = SolverScratch::default();
+    let mut subsets = PlaySubsets::default();
+    solve_combat_with_subsets_opt(&game, true, false, &mut scratch, &mut subsets)
+        .map(|sol| sol.expected_score)
+}
+
 pub(super) struct EvalSlot {
     pub(super) active: bool,
     pub(super) optimize_order: bool,
@@ -45,6 +57,9 @@ pub(super) struct EvalSlot {
     pub(super) current_seed: String,
     pub(super) capture_postmortem: bool,
     pub(super) postmortem_records: Vec<Value>,
+    pub(super) postmortem_blind_entry: Option<StateSnapshot>,
+    pub(super) postmortem_last_hand_entry: Option<StateSnapshot>,
+    pub(super) postmortem_last_hand_score: Option<f64>,
 
     pub(super) snap: Option<StateSnapshot>,
     pub(super) mask: Option<ActionMask>,
@@ -119,6 +134,9 @@ impl EvalSlot {
             current_seed: String::new(),
             capture_postmortem: false,
             postmortem_records: Vec::new(),
+            postmortem_blind_entry: None,
+            postmortem_last_hand_entry: None,
+            postmortem_last_hand_score: None,
             snap: None,
             mask: None,
             pointer_mask: None,
@@ -196,6 +214,9 @@ impl EvalSlot {
             self.run_held_consumables.clear();
             self.last_obs_phase = None;
             self.shop_offers_pending = false;
+            self.postmortem_blind_entry = None;
+            self.postmortem_last_hand_entry = None;
+            self.postmortem_last_hand_score = None;
             self.game = Some(game);
 
             if self.prepare_decision(cfg.max_steps, cfg.num_macro_actions, cfg.stop_on_win)? {
@@ -237,6 +258,9 @@ impl EvalSlot {
                     self.rerolls_this_shop = 0;
                 }
                 self.last_phase = Some(game.gs.phase);
+            }
+            if self.capture_postmortem && game.gs.phase != Phase::SelectingHand {
+                self.postmortem_blind_entry = None;
             }
 
             if game.gs.phase == Phase::RoundEval {
@@ -306,6 +330,12 @@ impl EvalSlot {
             };
 
             let snap = extract_snapshot(game);
+            if self.capture_postmortem
+                && game.gs.phase == Phase::SelectingHand
+                && self.postmortem_blind_entry.is_none()
+            {
+                self.postmortem_blind_entry = Some(snap.clone());
+            }
             let (mask, pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(game);
             if let Some(sol) = combat.as_mut() {
                 enrich_combat_features(&snap, &mask, sol);
@@ -985,6 +1015,11 @@ impl EvalSlot {
         next_idx: &AtomicUsize,
         cfg: ArenaCfg<'_>,
     ) -> Result<bool, String> {
+        let pre_action_snapshot = if self.capture_postmortem && cur_phase == Phase::SelectingHand {
+            self.snap.clone()
+        } else {
+            None
+        };
         let Some(ref mut game) = self.game else {
             return Ok(false);
         };
@@ -1012,6 +1047,12 @@ impl EvalSlot {
                 if played_hand && let Some(score) = game.gs.sim.last_score {
                     self.metrics.hand_score_sum += score.total;
                     self.metrics.hand_score_count += 1;
+                    if self.capture_postmortem {
+                        if let Some(ref entry) = pre_action_snapshot {
+                            self.postmortem_last_hand_entry = Some(entry.clone());
+                        }
+                        self.postmortem_last_hand_score = Some(score.total);
+                    }
                 }
                 if self.auto_swap_this_hand {
                     if played_hand {
@@ -1223,11 +1264,67 @@ impl EvalSlot {
             #[cfg(test)]
             POSTMORTEM_CAPTURE_BRANCH_COUNT.fetch_add(1, Ordering::Relaxed);
             let snapshot = extract_snapshot(game);
+            let final_blind_score_ratio = if blind_chips > 0.0 {
+                (final_score / blind_chips).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let final_joker_count = snapshot.jokers.len();
+            let current_max_score = self
+                .postmortem_last_hand_entry
+                .as_ref()
+                .and_then(snapshot_max_hand_score);
+            let retained_max_score = match (
+                self.postmortem_last_hand_entry.as_ref(),
+                self.postmortem_blind_entry.as_ref(),
+            ) {
+                (Some(last), Some(entry)) => {
+                    let mut retained = last.clone();
+                    retained.jokers = entry.jokers.clone();
+                    snapshot_max_hand_score(&retained)
+                }
+                _ => None,
+            };
+            let actual_last_hand_score = self.postmortem_last_hand_score;
+            let effort_current = actual_last_hand_score
+                .zip(current_max_score)
+                .and_then(|(actual, max_score)| (max_score > 0.0).then_some(actual / max_score));
+            let effort_retained = actual_last_hand_score
+                .zip(retained_max_score)
+                .and_then(|(actual, max_score)| (max_score > 0.0).then_some(actual / max_score));
+            let joker_count_drop = self
+                .postmortem_blind_entry
+                .as_ref()
+                .map(|entry| entry.jokers.len().saturating_sub(final_joker_count))
+                .unwrap_or(0);
+            let blind_entry_json = self.postmortem_blind_entry.as_ref().map(|entry| {
+                json!({
+                    "joker_count": entry.jokers.len(),
+                    "jokers": serde_json::to_value(&entry.jokers).unwrap_or(Value::Null),
+                    "poker_hands": serde_json::to_value(&entry.poker_hands).unwrap_or(Value::Null),
+                })
+            });
+            let last_hand_entry_json = self.postmortem_last_hand_entry.as_ref().map(|entry| {
+                json!({
+                    "actual_score": actual_last_hand_score,
+                    "max_score_current": current_max_score,
+                    "max_score_retained": retained_max_score,
+                    "hand": serde_json::to_value(&entry.hand).unwrap_or(Value::Null),
+                    "jokers": serde_json::to_value(&entry.jokers).unwrap_or(Value::Null),
+                    "poker_hands": serde_json::to_value(&entry.poker_hands).unwrap_or(Value::Null),
+                })
+            });
             let snapshot_json = serde_json::to_value(snapshot).unwrap_or(Value::Null);
             self.postmortem_records.push(json!({
                 "seed": self.current_seed.clone(),
                 "won": won,
                 "snapshot": snapshot_json,
+                "final_blind_score_ratio": final_blind_score_ratio,
+                "final_hand_effort_current": effort_current,
+                "final_hand_effort_retained": effort_retained,
+                "joker_count_drop": joker_count_drop,
+                "blind_entry": blind_entry_json,
+                "last_hand_entry": last_hand_entry_json,
             }));
         }
         self.metrics.outcomes.push(GameOutcome {

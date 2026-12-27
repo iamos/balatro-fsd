@@ -29,7 +29,7 @@ use balatro_solver::{
     CombatCandidates, CombatSolution, K_PLAY, PhysicsProbeCache, PlaySubset, PlaySubsets,
     SUBSET_MAX, SolverScratch, compute_physics_hint_cached_with_detail,
     estimate_boss_impact_detail, optimize_hand_order_with_scratch,
-    solve_combat_with_subsets_and_candidates_opt,
+    solve_combat_with_subsets_and_candidates_opt, solve_combat_with_subsets_opt,
 };
 #[cfg(test)]
 use balatro_solver::{compute_physics_hint_cached, estimate_boss_impact};

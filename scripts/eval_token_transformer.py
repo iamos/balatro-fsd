@@ -748,6 +748,12 @@ def _run_student_pointer_native(
                 trajectory=trajectory,
                 raw_snapshot=snapshot,
                 pwin_source=pm_source,
+                blind_entry=rec.get("blind_entry"),
+                last_hand_entry=rec.get("last_hand_entry"),
+                final_blind_score_ratio=rec.get("final_blind_score_ratio"),
+                final_hand_effort_current=rec.get("final_hand_effort_current"),
+                final_hand_effort_retained=rec.get("final_hand_effort_retained"),
+                joker_count_drop=rec.get("joker_count_drop"),
             )
             write_postmortem_record(pm_fh, pm_record)
             pm_written += 1

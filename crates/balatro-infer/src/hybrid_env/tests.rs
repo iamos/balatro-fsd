@@ -750,6 +750,95 @@ fn convex_progress_win_reward_mode_pays_clear_win_and_loss_partial_only() {
 }
 
 #[test]
+fn loss_terminal_score_coef_opt_in_penalty_is_safe_and_terminal_only() {
+    // Pure helper contract: -coef * (1 - clamp(chips/required, 0, 1)) in [-coef, 0].
+    assert_eq!(loss_terminal_score_penalty(0.0, 100.0, 50.0), 0.0);
+    assert_eq!(loss_terminal_score_penalty(0.01, 0.0, 50.0), -0.01);
+    assert_eq!(loss_terminal_score_penalty(0.01, 100.0, -5.0), -0.01);
+    assert_eq!(loss_terminal_score_penalty(0.01, 100.0, 0.0), -0.01);
+    assert!((loss_terminal_score_penalty(0.01, 100.0, 50.0) + 0.005).abs() < 1e-12);
+    assert!((loss_terminal_score_penalty(0.01, 100.0, 100.0) - 0.0).abs() < 1e-12);
+    assert!((loss_terminal_score_penalty(0.01, 100.0, 150.0) - 0.0).abs() < 1e-12);
+
+    let run_loss = |coef: f64| -> f32 {
+        let mut env = env_at_selecting_hand("pure_win", 0);
+        env.reward_config.loss_terminal_score_coef = coef;
+        let g = env.game.as_mut().expect("game");
+        if let Some(blind) = g.gs.blind.as_mut() {
+            blind.chips = 1_000_000.0;
+        }
+        g.gs.chips = 0.0;
+        g.gs.current_round.hands_left = 1.0;
+        let out = env
+            .step_with_card_mask(3, 1, false)
+            .expect("terminal loss step");
+        assert!(!out.refused, "loss step refused: {:?}", out.refused_error);
+        assert!(!out.won);
+        assert!(out.done, "expected terminal loss");
+        out.reward
+    };
+    let off_reward = run_loss(0.0);
+    assert_eq!(
+        off_reward, 0.0,
+        "default OFF must keep pure_win loss reward 0"
+    );
+    let on_reward = run_loss(0.01);
+    assert!(on_reward < 0.0, "coef=0.01 loss penalty must be negative");
+    assert!(
+        on_reward >= -0.01 - 1e-6,
+        "coef=0.01 loss penalty must be >= -coef, got {on_reward}"
+    );
+
+    // Win remains exactly +1.0 even with coef enabled.
+    let mut win_env = env_at_selecting_hand("pure_win", 0);
+    win_env.reward_config.loss_terminal_score_coef = 0.01;
+    win_env.game.as_mut().expect("game").gs.won = true;
+    let out_win = win_env
+        .step_with_card_mask(3, 1, false)
+        .expect("winning step");
+    assert!(out_win.won);
+    assert_eq!(out_win.reward, 1.0);
+
+    // Non-terminal step remains 0.0.
+    let mut mid = env_at_selecting_hand("pure_win", 0);
+    mid.reward_config.loss_terminal_score_coef = 0.01;
+    let mid_out = mid
+        .step_with_card_mask(3, 1, false)
+        .expect("non-terminal step");
+    assert!(!mid_out.done);
+    assert_eq!(mid_out.reward, 0.0);
+
+    // Refused action keeps exactly -1.0 even with coef enabled (distinct from loss penalty).
+    for seed in 0..50u64 {
+        let mut bad = HybridEnvCore::new(
+            1,
+            Vec::new(),
+            "HYBRID_PUREWIN_COEF_REFUSED_".to_string(),
+            500,
+            "pure_win",
+            RewardConfig {
+                loss_terminal_score_coef: 0.01,
+                ..RewardConfig::default()
+            },
+            Vec::new(),
+            NUM_MACRO_ACTIONS,
+            false,
+            false,
+            TokenVersion::V7,
+        )
+        .expect("env init");
+        bad.reset(Some(seed)).expect("reset");
+        if bad.snapshot.phase == PhaseKind::BlindSelect {
+            let refused = bad.step(4, false).expect("refused macro");
+            assert!(refused.refused);
+            assert_eq!(refused.reward, -1.0);
+            return;
+        }
+    }
+    panic!("no seed began at BlindSelect");
+}
+
+#[test]
 fn pure_win_reward_only_pays_on_win_transition() {
     let mut env = env_at_selecting_hand("pure_win", 0);
     let out = env

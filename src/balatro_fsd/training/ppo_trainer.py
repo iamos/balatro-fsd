@@ -137,7 +137,11 @@ from balatro_fsd.training.token_online import (
     update_running_std,
     weights_hash,
 )
-from balatro_fsd.training.checkpoint import CRITIC_PARAM_PREFIXES
+from balatro_fsd.training.checkpoint import (
+    CRITIC_PARAM_PREFIXES,
+    clone_model_with_value_support,
+    reproject_hl_gauss_value_head,
+)
 from balatro_fsd.training.policy_math import update_adaptive_sub_ent_coef
 
 
@@ -643,6 +647,7 @@ def ppo_update(
     device: torch.device,
     non_blocking_staging: bool = False,
     critic_only: bool = False,
+    critic_warmup_updates_remaining: int = 0,
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
     shop_ent_mult_override: float | None = None,
@@ -925,6 +930,9 @@ def ppo_update(
             p_win_targets_t.float() - p_win_probs_t.detach().float().clamp(0.0, 1.0)
         ) * mc_adv_valid_t
     cur_ema_warmup_step = int(ema_warmup_step)
+    critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
+    critic_warmup_frozen_now = False
+    critic_warmup_applied_any = False
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -940,6 +948,21 @@ def ppo_update(
             mb_count = int(mb_idx.numel())
             if mb_count <= 0:
                 continue
+            warmup_active = bool(
+                (not critic_only) and critic_warmup_remaining > 0
+            )
+            mb_critic_only = bool(critic_only or warmup_active)
+            if warmup_active:
+                set_cycle_trainable(
+                    model, critic_only=True, freeze_macro_trunk=freeze_macro_trunk
+                )
+                critic_warmup_frozen_now = True
+                critic_warmup_applied_any = True
+            elif critic_warmup_frozen_now and not critic_only:
+                set_cycle_trainable(
+                    model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
+                )
+                critic_warmup_frozen_now = False
             # Advantage normalization is defined over the full logical minibatch so
             # splitting it into gradient-accumulation microbatches keeps the same math.
             adv_mb = adv_t[mb_idx]
@@ -1268,7 +1291,7 @@ def ppo_update(
                 entropy_loss = -(ent_weights * entropy_rows).mean()
 
                 kl_needs_grad = (
-                    (not critic_only)
+                    (not mb_critic_only)
                     and (not freeze_macro_trunk)
                     and (float(beta) != 0.0)
                 )
@@ -1375,8 +1398,8 @@ def ppo_update(
                     if subset_ent_coef_override is not None
                     else float(getattr(args, "subset_ent_coef", 0.002))
                 )
-                if critic_only:
-                    # Actor/encoder/subset are frozen during burn-in and only the
+                if mb_critic_only:
+                    # Actor/encoder/subset are frozen during burn-in/warmup and only the
                     # PureWin critic objective contributes to the loss.
                     loss_raw = float(args.vf_coef) * value_loss
                 elif freeze_macro_trunk:
@@ -1400,6 +1423,7 @@ def ppo_update(
                 aux_surv_loss = logits.new_zeros(())
                 if (
                     aux_surv_active
+                    and not mb_critic_only
                     and aux_surv_targets_t is not None
                     and aux_surv_valid_t is not None
                     and "aux_survival_logits" in out
@@ -1416,6 +1440,7 @@ def ppo_update(
                 p_win_loss = logits.new_zeros(())
                 if (
                     p_win_active
+                    and not mb_critic_only
                     and p_win_targets_t is not None
                     and p_win_valid_t is not None
                     and "p_win_calib_logit" in out
@@ -1476,7 +1501,14 @@ def ppo_update(
                 logp_parts.append(logp_act.detach())
                 old_lp_parts.append(old_lp.detach())
 
-            if exit_active and end >= n and exit_dataset is not None and exit_rng is not None:
+            if (
+                exit_active
+                and not critic_only
+                and critic_warmup_remaining <= 0
+                and end >= n
+                and exit_dataset is not None
+                and exit_rng is not None
+            ):
                 exit_batch = exit_dataset.sample_batch(
                     exit_batch_size, device=device, rng=exit_rng, model=model
                 )
@@ -1498,6 +1530,11 @@ def ppo_update(
                     pwin_tie_eps=float(getattr(args, "pwin_tie_eps", 1.0e-4)),
                     score_ratio_min_delta=float(
                         getattr(args, "score_ratio_min_delta", 0.02)
+                    ),
+                    score_ratio_tie_tau=(
+                        None
+                        if getattr(args, "score_ratio_tie_tau", None) is None
+                        else float(args.score_ratio_tie_tau)
                     ),
                 )
                 mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
@@ -1521,6 +1558,16 @@ def ppo_update(
                             g_sq[grp] += float(torch.sum(gv * gv).item())
                     last_mod_grad_sq = g_sq
             optimizer.step()
+            if warmup_active:
+                critic_warmup_remaining -= 1
+                if critic_warmup_remaining <= 0:
+                    if critic_warmup_frozen_now and not critic_only:
+                        set_cycle_trainable(
+                            model,
+                            critic_only=False,
+                            freeze_macro_trunk=freeze_macro_trunk,
+                        )
+                        critic_warmup_frozen_now = False
             if ema_state_dict is not None and float(ema_decay) > 0.0:
                 update_ema_state_dict(
                     ema_state_dict,
@@ -1653,8 +1700,14 @@ def ppo_update(
                 module_update_ratios[g] = float(f"{ratio:.6e}")
     del w_before
 
+    if critic_warmup_frozen_now and not critic_only:
+        set_cycle_trainable(
+            model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
+        )
+        critic_warmup_frozen_now = False
     result = {
         "epochs_run": epochs_run,
+        "critic_warmup_updates_remaining": int(critic_warmup_remaining),
         "policy_loss": _mean(policy_losses),
         "value_loss": _mean(value_losses),
         "val_calib_loss": _mean(val_calib_losses),
@@ -2502,6 +2555,18 @@ def run_critic(
             f"Unsupported --policy-head-mode {requested_head_mode!r}; "
             "expected 'phase_multi' or 'pointer_v1'"
         )
+    value_v_min_arg = getattr(args, "value_v_min", None)
+    if value_v_min_arg is not None:
+        value_v_min_arg = float(value_v_min_arg)
+        if not math.isfinite(value_v_min_arg) or value_v_min_arg >= 1.0:
+            raise ValueError(
+                f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}"
+            )
+    critic_warmup_total = int(getattr(args, "critic_warmup_updates", 0) or 0)
+    if critic_warmup_total < 0:
+        raise ValueError(
+            f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
+        )
     if requested_head_mode == "pointer_v1" and not bool(
         getattr(args, "enable_subset_scorer", False)
     ):
@@ -2530,6 +2595,8 @@ def run_critic(
             if bool(getattr(args, "use_physics_skip", False))
             else None
         ),
+        value_v_min=value_v_min_arg,
+        allow_value_support_transition=True,
     )
     pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
     if pointer_mode != bool(requested_head_mode == "pointer_v1"):
@@ -2550,6 +2617,19 @@ def run_critic(
     cfg["back"] = getattr(args, "back", None)
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
+    cfg["critic_vmin"] = float(getattr(model, "critic_vmin", 0.0))
+    cfg["critic_vmax"] = float(getattr(model, "critic_vmax", 1.0))
+    cfg["value_v_min"] = cfg["critic_vmin"]
+    cfg["value_v_max"] = cfg["critic_vmax"]
+    critic_value_transition_meta = (
+        dict(online_state.get("value_support_transition") or {})
+        if isinstance(online_state, dict)
+        else {}
+    )
+    critic_value_transition_pending = bool(
+        critic_value_transition_meta.get("pending", False)
+        and getattr(model, "critic_mode", "scalar") == "hl_gauss"
+    )
     warm_start_meta = online_state.get("warm_start")
     if getattr(args, "value_mean_override", None) is not None:
         value_mean = float(args.value_mean_override)
@@ -2709,6 +2789,43 @@ def run_critic(
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
         )
+        if critic_value_transition_pending and int(buffer.size) > 0:
+            probe_n = min(2048, int(buffer.size))
+            probe_idx = np.linspace(0, int(buffer.size) - 1, probe_n).astype(np.int64)
+            probe_batch = buffer.batch_tensors(
+                probe_idx,
+                device=device,
+                include_subsets=False,
+                include_pointer=False,
+                include_privileged=False,
+            )
+            old_ref = clone_model_with_value_support(
+                model,
+                float(critic_value_transition_meta.get("old_v_min", 0.0)),
+                float(critic_value_transition_meta.get("old_v_max", 1.0)),
+            )
+            reproj = reproject_hl_gauss_value_head(
+                old_ref,
+                model,
+                probe_batch,
+                device=device,
+                steps=400,
+                lr=1.0e-2,
+                eval_batch=probe_batch,
+                max_samples=2048,
+            )
+            print(
+                f"[value-support] critic_safe_reprojection mae={reproj.get('mae'):.6g} "
+                f"max_abs_diff={reproj.get('max_abs_diff'):.6g}",
+                flush=True,
+            )
+            critic_value_transition_pending = False
+            critic_value_transition_meta = dict(critic_value_transition_meta)
+            critic_value_transition_meta["pending"] = False
+            critic_value_transition_meta["reprojection"] = dict(reproj)
+            if isinstance(online_state, dict):
+                online_state["value_support_transition"] = dict(critic_value_transition_meta)
+            old_ref = None
         next_seed += 1
         fill_anchor_logits(
             anchor_model,
@@ -2906,6 +3023,8 @@ def fresh_token_config(
     critic_mode: str = "scalar",
     critic_num_bins: int = 51,
     critic_sigma_ratio: float = 0.75,
+    critic_vmin: float = 0.0,
+    critic_vmax: float = 1.0,
     use_post_readout_queries: bool = False,
     num_readout_queries: int = 4,
     use_split_phase_heads: bool = False,
@@ -2966,8 +3085,10 @@ def fresh_token_config(
         "play_score_prior_init": float(play_score_prior_init),
         "critic_mode": str(critic_mode or "scalar"),
         "critic_num_bins": int(critic_num_bins),
-        "critic_vmin": 0.0,
-        "critic_vmax": 1.0,
+        "critic_vmin": float(critic_vmin),
+        "critic_vmax": float(critic_vmax),
+        "value_v_min": float(critic_vmin),
+        "value_v_max": float(critic_vmax),
         "critic_sigma_ratio": float(critic_sigma_ratio),
         "use_post_readout_queries": bool(use_post_readout_queries),
         "num_readout_queries": int(num_readout_queries),
@@ -3001,6 +3122,8 @@ def init_fresh_token_model(
     critic_mode: str = "scalar",
     critic_num_bins: int = 51,
     critic_sigma_ratio: float = 0.75,
+    critic_vmin: float = 0.0,
+    critic_vmax: float = 1.0,
     use_post_readout_queries: bool = False,
     num_readout_queries: int = 4,
     use_split_phase_heads: bool = False,
@@ -3030,6 +3153,8 @@ def init_fresh_token_model(
         critic_mode=critic_mode,
         critic_num_bins=critic_num_bins,
         critic_sigma_ratio=critic_sigma_ratio,
+        critic_vmin=critic_vmin,
+        critic_vmax=critic_vmax,
         use_post_readout_queries=use_post_readout_queries,
         num_readout_queries=num_readout_queries,
         use_split_phase_heads=use_split_phase_heads,
@@ -3121,6 +3246,18 @@ def run_ppo(
         raise ValueError(
             f"Unsupported --policy-head-mode {requested_head_mode!r}; "
             "expected 'phase_multi' or 'pointer_v1'"
+        )
+    value_v_min_arg = getattr(args, "value_v_min", None)
+    if value_v_min_arg is not None:
+        value_v_min_arg = float(value_v_min_arg)
+        if not math.isfinite(value_v_min_arg) or value_v_min_arg >= 1.0:
+            raise ValueError(
+                f"--value-v-min must be finite and < 1.0, got {value_v_min_arg}"
+            )
+    critic_warmup_total = int(getattr(args, "critic_warmup_updates", 0) or 0)
+    if critic_warmup_total < 0:
+        raise ValueError(
+            f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
         )
     if requested_head_mode == "pointer_v1" and not bool(
         getattr(args, "enable_subset_scorer", False)
@@ -3229,6 +3366,8 @@ def run_ppo(
             critic_mode=str(getattr(args, "critic_mode", "scalar") or "scalar"),
             critic_num_bins=int(getattr(args, "critic_num_bins", 51) or 51),
             critic_sigma_ratio=float(getattr(args, "critic_sigma_ratio", 0.75) or 0.75),
+            critic_vmin=(0.0 if value_v_min_arg is None else float(value_v_min_arg)),
+            critic_vmax=1.0,
             use_post_readout_queries=want_post_readout,
             num_readout_queries=want_num_queries,
             use_split_phase_heads=want_split_heads,
@@ -3293,6 +3432,8 @@ def run_ppo(
             use_mean_pool_readout_skip=True if want_mean_pool_skip else None,
             use_l2_readout_skip=True if want_l2_skip else None,
             use_dual_privileged_critic=True if want_dual_priv else None,
+            value_v_min=value_v_min_arg,
+            allow_value_support_transition=True,
             use_ema=bool(getattr(args, "init_from_ema", False)),
         )
         ensure_obs_version_match(
@@ -3349,6 +3490,27 @@ def run_ppo(
         cfg["priv_dim"] = int(getattr(model, "priv_dim", PRIV_DIM))
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
+    cfg["critic_vmin"] = float(getattr(model, "critic_vmin", 0.0))
+    cfg["critic_vmax"] = float(getattr(model, "critic_vmax", 1.0))
+    cfg["value_v_min"] = cfg["critic_vmin"]
+    cfg["value_v_max"] = cfg["critic_vmax"]
+    value_transition_meta: dict[str, Any] = (
+        dict(online_state.get("value_support_transition") or {})
+        if isinstance(online_state, dict)
+        else {}
+    )
+    value_transition_pending = bool(
+        value_transition_meta.get("pending", False)
+        and getattr(model, "critic_mode", "scalar") == "hl_gauss"
+    )
+    if value_transition_meta:
+        print(
+            f"[value-support] transition_pending={value_transition_pending} "
+            f"old=[{value_transition_meta.get('old_v_min')},{value_transition_meta.get('old_v_max')}] "
+            f"new=[{value_transition_meta.get('new_v_min')},{value_transition_meta.get('new_v_max')}] "
+            f"source={value_transition_meta.get('checkpoint_support_source')}",
+            flush=True,
+        )
     pointer_mode = bool(getattr(model, "policy_head_mode", "") == "pointer_v1")
     if pointer_mode != bool(requested_head_mode == "pointer_v1"):
         raise RuntimeError(
@@ -3450,6 +3612,18 @@ def run_ppo(
     burnin_cycles = int(getattr(args, "critic_burnin_cycles", 0) or 0)
     if burnin_cycles < 0:
         raise ValueError(f"--critic-burnin-cycles must be >= 0, got {burnin_cycles}")
+    critic_warmup_done = int(
+        online_state.get("critic_warmup_updates_done", 0)
+        if isinstance(online_state, dict)
+        else 0
+    )
+    critic_warmup_remaining = max(0, int(critic_warmup_total) - int(critic_warmup_done))
+    if critic_warmup_total > 0:
+        print(
+            f"[critic-warmup] updates_total={critic_warmup_total} "
+            f"remaining={critic_warmup_remaining}",
+            flush=True,
+        )
     for p in model.parameters():
         p.requires_grad_(True)
     optimizer = build_ppo_optimizer(
@@ -4688,6 +4862,48 @@ def run_ppo(
                 if exit_dataset is not None and not critic_only_cycle
                 else 0.0
             )
+            if value_transition_pending and int(buffer.size) > 0:
+                probe_n = min(2048, int(buffer.size))
+                probe_idx = np.linspace(
+                    0, int(buffer.size) - 1, probe_n
+                ).astype(np.int64)
+                probe_batch = buffer.batch_tensors(
+                    probe_idx,
+                    device=device,
+                    include_subsets=False,
+                    include_pointer=False,
+                    include_privileged=False,
+                )
+                old_ref_model = clone_model_with_value_support(
+                    model,
+                    float(value_transition_meta.get("old_v_min", 0.0)),
+                    float(value_transition_meta.get("old_v_max", 1.0)),
+                )
+                reproj = reproject_hl_gauss_value_head(
+                    old_ref_model,
+                    model,
+                    probe_batch,
+                    device=device,
+                    steps=200,
+                    lr=5.0e-3,
+                    eval_batch=probe_batch,
+                    max_samples=2048,
+                )
+                print(
+                    f"[value-support] safe_reprojection mae={reproj.get('mae'):.6g} "
+                    f"max_abs_diff={reproj.get('max_abs_diff'):.6g} "
+                    f"steps={reproj.get('steps_run')} "
+                    f"old=[{reproj.get('old_v_min')},{reproj.get('old_v_max')}] "
+                    f"new=[{reproj.get('new_v_min')},{reproj.get('new_v_max')}]",
+                    flush=True,
+                )
+                value_transition_meta = dict(value_transition_meta)
+                value_transition_meta["pending"] = False
+                value_transition_meta["reprojection"] = dict(reproj)
+                if isinstance(online_state, dict):
+                    online_state["value_support_transition"] = dict(value_transition_meta)
+                value_transition_pending = False
+                old_ref_model = None
             ppo_stats = ppo_update(
                 model=model,
                 optimizer=optimizer,
@@ -4699,6 +4915,7 @@ def run_ppo(
                 device=device,
                 non_blocking_staging=bool(runtime_cfg["non_blocking_staging"]),
                 critic_only=critic_only_cycle,
+                critic_warmup_updates_remaining=critic_warmup_remaining,
                 amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
                 staged=staged_cycle,
                 shop_ent_mult_override=(
@@ -4720,6 +4937,16 @@ def run_ppo(
                 exit_rng=exit_rng,
             )
             ema_warmup_step = int(ppo_stats.get("ema_warmup_step", ema_warmup_step))
+            if critic_warmup_total > 0:
+                critic_warmup_remaining = int(
+                    ppo_stats.get(
+                        "critic_warmup_updates_remaining", critic_warmup_remaining
+                    )
+                )
+                if isinstance(online_state, dict):
+                    online_state["critic_warmup_updates_done"] = int(
+                        critic_warmup_total - critic_warmup_remaining
+                    )
             if exit_dataset is not None and not critic_only_cycle:
                 exit_cycle_idx += 1
                 prev_exit_acc = float(ppo_stats.get("exit_acc", 0.0))
@@ -5389,6 +5616,9 @@ def run_ppo(
         "stop_on_win": bool(args.stop_on_win),
         "reset_critic_head": bool(reset_critic_head_requested),
         "critic_burnin_cycles": int(burnin_cycles),
+        "critic_warmup_updates": int(critic_warmup_total),
+        "value_v_min": float(cfg.get("value_v_min", getattr(model, "critic_vmin", 0.0))),
+        "value_v_max": float(cfg.get("value_v_max", getattr(model, "critic_vmax", 1.0))),
         "critic_burnin_lr": float(getattr(args, "critic_lr", args.lr)),
         "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),
         "steering_log": str(steering_log_path),

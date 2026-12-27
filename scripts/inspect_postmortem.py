@@ -3,6 +3,7 @@
 
 Modes:
   python scripts/inspect_postmortem.py FILE             # summary / measured distributions
+                                                         # incl. 4 offline physical effort metrics
   python scripts/inspect_postmortem.py FILE --seed S    # single episode
   python scripts/inspect_postmortem.py FILE --index I   # single episode by index
   python scripts/inspect_postmortem.py FILE --verify-replay
@@ -38,7 +39,15 @@ from balatro_fsd.review.postmortem import (  # noqa: E402
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", help="Postmortem .jsonl.gz path(s)")
-    parser.add_argument("--summary", action="store_true", help="Print summary mode")
+    parser.add_argument(
+        "--summary",
+        action="store_true",
+        help=(
+            "Print summary mode (includes final_blind_score_ratio, "
+            "final_hand_effort_current/retained distributions, joker_count_drop, "
+            "and effort gap cases)"
+        ),
+    )
     parser.add_argument("--seed", default=None, help="Single episode by seed")
     parser.add_argument("--index", type=int, default=None, help="Single episode by 0-based index")
     parser.add_argument(

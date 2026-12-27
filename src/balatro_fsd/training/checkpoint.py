@@ -14,7 +14,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import torch
@@ -126,7 +126,12 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
 )
 
 
-from balatro_fsd.training.policy_math import POLICY_HEAD_MODES, TeacherKlSchedule
+from balatro_fsd.training.policy_math import (
+    POLICY_HEAD_MODES,
+    TeacherKlSchedule,
+    hl_gauss_bin_edges_and_centers,
+    hl_gauss_target_probs,
+)
 
 def weights_hash(
     model: torch.nn.Module,
@@ -411,6 +416,406 @@ def adapt_state_dict_for_v33a_warmstart(
     return out
 
 
+VALUE_SUPPORT_METADATA_KEYS: tuple[str, str] = ("value_v_min", "value_v_max")
+PUBLIC_VALUE_HEAD_PARAM_PREFIXES: tuple[str, ...] = (
+    "value_head.",
+    "value_head_combat.",
+    "value_head_shop.",
+    "value_skip_combat.",
+    "value_skip_shop.",
+    "value_skip_mlp_combat.",
+    "value_skip_mlp_shop.",
+)
+
+
+def checkpoint_value_support(ckpt: Mapping[str, Any]) -> dict[str, Any]:
+    """Resolve HL-Gauss value support from checkpoint metadata.
+
+    New checkpoints persist top-level/config ``value_v_min``/``value_v_max``.
+    Legacy checkpoints without those keys are explicitly classified as legacy
+    (old v_min from ``critic_vmin`` or 0.0) so a requested new v_min cannot
+    silently load into mismatched bin centers.
+    """
+    cfg = ckpt.get("config") if isinstance(ckpt.get("config"), Mapping) else {}
+    if "value_v_min" in ckpt or "value_v_max" in ckpt:
+        vmin = float(
+            ckpt.get("value_v_min", cfg.get("value_v_min", cfg.get("critic_vmin", 0.0)))
+        )
+        vmax = float(
+            ckpt.get("value_v_max", cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)))
+        )
+        source = "top_level_value_v"
+        explicit = True
+    elif "value_v_min" in cfg or "value_v_max" in cfg:
+        vmin = float(cfg.get("value_v_min", cfg.get("critic_vmin", 0.0)))
+        vmax = float(cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)))
+        source = "config_value_v"
+        explicit = True
+    elif "critic_vmin" in cfg or "critic_vmax" in cfg:
+        vmin = float(cfg.get("critic_vmin", 0.0))
+        vmax = float(cfg.get("critic_vmax", 1.0))
+        source = "legacy_critic_vmin"
+        explicit = False
+    else:
+        vmin = 0.0
+        vmax = 1.0
+        source = "legacy_default_0_1"
+        explicit = False
+    return {
+        "v_min": vmin,
+        "v_max": vmax,
+        "source": source,
+        "explicit": bool(explicit),
+        "old_v_min": vmin,
+        "old_v_max": vmax,
+    }
+
+
+def apply_hl_gauss_value_support(model: Any, v_min: float, v_max: float) -> None:
+    """Set HL-Gauss support + non-persistent bin centers in-place (fp32)."""
+    lo = float(v_min)
+    hi = float(v_max)
+    if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+        raise ValueError(f"Invalid HL-Gauss support [{v_min}, {v_max}]")
+    model.critic_vmin = lo
+    model.critic_vmax = hi
+    if hasattr(model, "value_v_min"):
+        model.value_v_min = lo
+    if hasattr(model, "value_v_max"):
+        model.value_v_max = hi
+    if getattr(model, "critic_mode", "scalar") == "hl_gauss":
+        existing = getattr(model, "_hl_bin_centers", None)
+        center_device = existing.device if isinstance(existing, torch.Tensor) else None
+        _, centers = hl_gauss_bin_edges_and_centers(
+            num_bins=int(model.critic_num_bins),
+            vmin=lo,
+            vmax=hi,
+            device=center_device,
+            dtype=torch.float32,
+        )
+        if hasattr(model, "_hl_bin_centers"):
+            model._hl_bin_centers = centers
+        else:
+            model.register_buffer("_hl_bin_centers", centers, persistent=False)
+
+
+def clone_model_with_value_support(model: Any, v_min: float, v_max: float) -> Any:
+    """Deep-copy a model and switch only its HL-Gauss support/bin centers."""
+    clone = copy.deepcopy(model)
+    apply_hl_gauss_value_support(clone, v_min, v_max)
+    return clone
+
+
+def _public_value_head_params(model: Any) -> list[tuple[str, torch.nn.Parameter]]:
+    out: list[tuple[str, torch.nn.Parameter]] = []
+    for name, param in model.named_parameters():
+        if name.startswith(PUBLIC_VALUE_HEAD_PARAM_PREFIXES):
+            out.append((name, param))
+    if not out:
+        raise ValueError("Model has no public HL-Gauss value head parameters")
+    return out
+
+
+def _public_value_logits_from_cached(
+    model: Any,
+    val_head_in: torch.Tensor,
+    cls_out: torch.Tensor,
+    is_combat: torch.Tensor,
+) -> torch.Tensor:
+    """Recompute public value logits from cached frozen-trunk features."""
+    if bool(getattr(model, "use_privileged_critic", False)):
+        # Backward-compatible public path when privileged=None.
+        return model.value_head(cls_out.detach())
+    value_in = val_head_in
+    if bool(getattr(model, "use_split_phase_heads", False)):
+        assert model.value_head_combat is not None and model.value_head_shop is not None
+        if bool(getattr(model, "separate_physics_skip_heads", False)):
+            vc = F.linear(
+                value_in,
+                torch.cat(
+                    [model.value_head_combat.weight, model.value_skip_combat.weight],
+                    dim=1,
+                ),
+                model.value_head_combat.bias,
+            )
+            vs = F.linear(
+                value_in,
+                torch.cat(
+                    [model.value_head_shop.weight, model.value_skip_shop.weight],
+                    dim=1,
+                ),
+                model.value_head_shop.bias,
+            )
+        else:
+            vc = model.value_head_combat(value_in)
+            vs = model.value_head_shop(value_in)
+        if bool(getattr(model, "use_nonlinear_physics_skip", False)):
+            phys_in = value_in[:, -int(model.physics_skip_dim) :]
+            ctx = cls_out if bool(getattr(model, "use_context_conditioned_physics_skip", False)) else None
+            vc = vc + model.value_skip_mlp_combat(phys_in, ctx=ctx)
+            vs = vs + model.value_skip_mlp_shop(phys_in, ctx=ctx)
+        return torch.where(is_combat.unsqueeze(-1), vc, vs)
+    if model.value_head is None:
+        raise ValueError("Model has neither value_head nor split value heads")
+    return model.value_head(value_in)
+
+
+def _move_batch_to_device(
+    batch: Mapping[str, Any],
+    model: Any,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Normalize a public-state batch mapping into model tensors on device."""
+    g = batch.get("global_feats", batch.get("global"))
+    if g is None:
+        raise ValueError("batch requires global_feats/global")
+    global_t = torch.as_tensor(g, dtype=torch.float32, device=device)
+    groups_raw = batch.get("group_feats", batch.get("groups"))
+    if groups_raw is None:
+        raise ValueError("batch requires group_feats/groups")
+    if isinstance(groups_raw, Mapping):
+        group_ts = [
+            torch.as_tensor(groups_raw[name], dtype=torch.float32, device=device)
+            for name in model.token_groups
+        ]
+    elif isinstance(groups_raw, (list, tuple)):
+        group_ts = [
+            torch.as_tensor(x, dtype=torch.float32, device=device)
+            for x in groups_raw
+        ]
+    else:
+        flat = torch.as_tensor(groups_raw, dtype=torch.float32, device=device)
+        group_ts = []
+        cursor = 0
+        for name in model.token_groups:
+            slots = int(model.group_max_slots[name])
+            dim = int(model.group_dims[name])
+            width = slots * dim
+            group_ts.append(flat[:, cursor : cursor + width].reshape(-1, slots, dim))
+            cursor += width
+    cat_raw = batch.get("cat_ids", batch.get("cats"))
+    if cat_raw is None:
+        raise ValueError("batch requires cat_ids/cats")
+    cat_t = torch.as_tensor(cat_raw, dtype=torch.long, device=device)
+    n = int(global_t.shape[0])
+    if cat_t.ndim == 2:
+        cat_t = cat_t.reshape(n, -1, len(model.cat_fields))
+    pad_raw = batch.get("pad_mask", batch.get("pad"))
+    if pad_raw is None:
+        raise ValueError("batch requires pad_mask/pad")
+    pad_t = torch.as_tensor(pad_raw, dtype=torch.bool, device=device)
+    phys_raw = batch.get("physics_summary", batch.get("physics"))
+    if bool(getattr(model, "use_physics_skip", False)):
+        if phys_raw is None:
+            phys_t = torch.zeros(
+                (n, int(model.physics_skip_dim)), dtype=torch.float32, device=device
+            )
+        else:
+            phys_t = torch.as_tensor(phys_raw, dtype=torch.float32, device=device)
+    else:
+        phys_t = None
+    return {
+        "global": global_t,
+        "groups": group_ts,
+        "cat_ids": cat_t,
+        "pad_mask": pad_t,
+        "physics_summary": phys_t,
+    }
+
+
+def _forward_public_value_cached(
+    model: Any,
+    batch_t: Mapping[str, Any],
+    *,
+    device: torch.device,
+    max_chunk: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return (v, val_head_in, cls_out, is_combat) on the full batch."""
+    model.eval()
+    n = int(batch_t["global"].shape[0])
+    v_parts: list[torch.Tensor] = []
+    vhi_parts: list[torch.Tensor] = []
+    cls_parts: list[torch.Tensor] = []
+    combat_parts: list[torch.Tensor] = []
+    with torch.no_grad():
+        for start in range(0, n, max_chunk):
+            end = min(n, start + max_chunk)
+            g = batch_t["global"][start:end]
+            grp = [x[start:end] for x in batch_t["groups"]]
+            cat = batch_t["cat_ids"][start:end]
+            pad = batch_t["pad_mask"][start:end]
+            phys = (
+                batch_t["physics_summary"][start:end]
+                if batch_t["physics_summary"] is not None
+                else None
+            )
+            out = model(
+                g,
+                grp,
+                cat,
+                pad,
+                privileged=None,
+                compute_pointer_entity=False,
+                compute_aux_heads=False,
+                physics_summary=phys,
+            )
+            vhi = out.get("val_head_in", out.get("head_in"))
+            if vhi is None:
+                raise RuntimeError("model forward did not expose val_head_in/head_in")
+            v_parts.append(out["value"].detach().float().reshape(-1))
+            vhi_parts.append(vhi.detach())
+            cls_parts.append(out["features"].detach())
+            combat_parts.append((g[:, 1] > 0.5).reshape(-1))
+    return (
+        torch.cat(v_parts, dim=0),
+        torch.cat(vhi_parts, dim=0),
+        torch.cat(cls_parts, dim=0),
+        torch.cat(combat_parts, dim=0),
+    )
+
+
+def evaluate_hl_gauss_value_support_shift(
+    old_model: Any,
+    new_model: Any,
+    batch: Mapping[str, Any],
+    *,
+    device: torch.device | str = "cpu",
+) -> dict[str, float]:
+    """Compare V_new(s) - V_old(s) on a public-state batch."""
+    dev = torch.device(device)
+    old_model = old_model.to(dev)
+    new_model = new_model.to(dev)
+    batch_t = _move_batch_to_device(batch, new_model, dev)
+    v_old, _, _, _ = _forward_public_value_cached(old_model, batch_t, device=dev)
+    v_new, _, _, _ = _forward_public_value_cached(new_model, batch_t, device=dev)
+    diff = (v_new - v_old).float()
+    return {
+        "count": int(diff.numel()),
+        "mae": float(diff.abs().mean().item()),
+        "max_abs_diff": float(diff.abs().max().item()) if diff.numel() else 0.0,
+        "mean_old": float(v_old.mean().item()),
+        "mean_new": float(v_new.mean().item()),
+        "mean_diff": float(diff.mean().item()),
+    }
+
+
+def reproject_hl_gauss_value_head(
+    old_model: Any,
+    new_model: Any,
+    batch: Mapping[str, Any],
+    *,
+    device: torch.device | str = "cpu",
+    steps: int = 300,
+    lr: float = 5.0e-3,
+    eval_batch: Mapping[str, Any] | None = None,
+    max_samples: int = 512,
+    seed: int = 0,
+    tol: float = 1.0e-4,
+) -> dict[str, Any]:
+    """Distill old-model public value predictions into a new HL-Gauss support.
+
+    Trains only public value-head parameters of ``new_model`` with fp32 HL-Gauss CE
+    against targets built from ``old_model``'s predicted V(s) on ``batch`` states.
+    Trunk / actor / p_win / privileged critic parameters are untouched.
+    """
+    if getattr(old_model, "critic_mode", None) != "hl_gauss" or getattr(
+        new_model, "critic_mode", None
+    ) != "hl_gauss":
+        raise ValueError("reproject_hl_gauss_value_head requires hl_gauss models")
+    if int(old_model.critic_num_bins) != int(new_model.critic_num_bins):
+        raise ValueError("old/new HL-Gauss bin counts must match")
+    dev = torch.device(device)
+    old_model = old_model.to(dev)
+    new_model = new_model.to(dev)
+    batch_t = _move_batch_to_device(batch, new_model, dev)
+    n = int(batch_t["global"].shape[0])
+    if n > int(max_samples):
+        sel = torch.linspace(0, n - 1, int(max_samples)).long()
+        batch_t = {
+            "global": batch_t["global"].index_select(0, sel),
+            "groups": [x.index_select(0, sel) for x in batch_t["groups"]],
+            "cat_ids": batch_t["cat_ids"].index_select(0, sel),
+            "pad_mask": batch_t["pad_mask"].index_select(0, sel),
+            "physics_summary": (
+                batch_t["physics_summary"].index_select(0, sel)
+                if batch_t["physics_summary"] is not None
+                else None
+            ),
+        }
+    old_was_training = bool(old_model.training)
+    new_was_training = bool(new_model.training)
+    old_model.eval()
+    new_model.eval()
+    with torch.no_grad():
+        v_old, _, _, _ = _forward_public_value_cached(old_model, batch_t, device=dev)
+        targets = hl_gauss_target_probs(
+            v_old,
+            num_bins=int(new_model.critic_num_bins),
+            vmin=float(new_model.critic_vmin),
+            vmax=float(new_model.critic_vmax),
+            sigma_ratio=float(getattr(new_model, "critic_sigma_ratio", 0.75)),
+        ).to(dev, dtype=torch.float32)
+        _, val_head_in, cls_out, is_combat = _forward_public_value_cached(
+            new_model, batch_t, device=dev
+        )
+    params = _public_value_head_params(new_model)
+    param_ids = {id(p) for _, p in params}
+    saved_grad: dict[int, bool] = {}
+    for _, p in new_model.named_parameters():
+        saved_grad[id(p)] = bool(p.requires_grad)
+    for _, p in new_model.named_parameters():
+        p.requires_grad_(id(p) in param_ids)
+    train_params = [p for _, p in params]
+    torch.manual_seed(int(seed))
+    opt = torch.optim.AdamW(train_params, lr=float(lr), weight_decay=0.0)
+    steps_run = 0
+    last_loss = float("nan")
+    try:
+        for step in range(int(steps)):
+            opt.zero_grad(set_to_none=True)
+            logits = _public_value_logits_from_cached(
+                new_model, val_head_in, cls_out, is_combat
+            ).float()
+            logp = F.log_softmax(logits, dim=-1)
+            loss = -(targets * logp).sum(dim=-1).mean()
+            loss.backward()
+            opt.step()
+            steps_run = step + 1
+            last_loss = float(loss.detach().item())
+            if steps_run == 1 or steps_run % 25 == 0:
+                with torch.no_grad():
+                    centers = new_model._hl_bin_centers.to(device=dev, dtype=torch.float32)
+                    v_now = (F.softmax(logits.detach().float(), dim=-1) * centers).sum(
+                        dim=-1
+                    )
+                    mae_now = float((v_now - v_old).abs().mean().item())
+                if mae_now <= float(tol):
+                    break
+    finally:
+        opt.zero_grad(set_to_none=True)
+        for _, p in new_model.named_parameters():
+            p.requires_grad_(saved_grad.get(id(p), True))
+        if old_was_training:
+            old_model.train()
+        if new_was_training:
+            new_model.train()
+    eval_src = eval_batch if eval_batch is not None else batch
+    metrics = evaluate_hl_gauss_value_support_shift(
+        old_model, new_model, eval_src, device=dev
+    )
+    metrics.update(
+        {
+            "steps_run": int(steps_run),
+            "final_train_loss": last_loss,
+            "old_v_min": float(old_model.critic_vmin),
+            "old_v_max": float(old_model.critic_vmax),
+            "new_v_min": float(new_model.critic_vmin),
+            "new_v_max": float(new_model.critic_vmax),
+        }
+    )
+    return metrics
+
+
 def load_token_checkpoint(
     path: Path | str,
     device: torch.device | str = "cpu",
@@ -438,6 +843,9 @@ def load_token_checkpoint(
     use_mean_pool_readout_skip: bool | None = None,
     use_l2_readout_skip: bool | None = None,
     use_dual_privileged_critic: bool | None = None,
+    value_v_min: float | None = None,
+    value_v_max: float | None = None,
+    allow_value_support_transition: bool = False,
     use_ema: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Load a token checkpoint for online training or frozen evaluation.
@@ -455,6 +863,26 @@ def load_token_checkpoint(
     """
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
     cfg = dict(ckpt.get("config") or {})
+    support_info = checkpoint_value_support(ckpt)
+    ckpt_v_min = float(support_info["v_min"])
+    ckpt_v_max = float(support_info["v_max"])
+    target_v_min = ckpt_v_min if value_v_min is None else float(value_v_min)
+    target_v_max = ckpt_v_max if value_v_max is None else float(value_v_max)
+    support_changed = (
+        abs(target_v_min - ckpt_v_min) > 1.0e-12
+        or abs(target_v_max - ckpt_v_max) > 1.0e-12
+    )
+    if not (math.isfinite(target_v_min) and math.isfinite(target_v_max) and target_v_max > target_v_min):
+        raise ValueError(
+            f"Invalid requested HL-Gauss support [{target_v_min}, {target_v_max}]"
+        )
+    if support_changed and not bool(allow_value_support_transition):
+        raise ValueError(
+            "HL-Gauss value support mismatch (silent bin mismatch blocked): "
+            f"checkpoint {path} support=[{ckpt_v_min},{ckpt_v_max}] "
+            f"source={support_info['source']} vs requested "
+            f"[{target_v_min},{target_v_max}]; pass allow_value_support_transition=True"
+        )
     source_version = checkpoint_obs_version(cfg)
     upgrade_v8_to_v9 = False
     if target_obs_version is not None:
@@ -477,6 +905,13 @@ def load_token_checkpoint(
                     allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
                 )
     kwargs = model_kwargs_from_config(cfg, dropout=float(dropout))
+    kwargs["critic_vmin"] = target_v_min
+    kwargs["critic_vmax"] = target_v_max
+    if support_changed:
+        cfg["critic_vmin"] = target_v_min
+        cfg["critic_vmax"] = target_v_max
+        cfg["value_v_min"] = target_v_min
+        cfg["value_v_max"] = target_v_max
     if "policy_head_mode" not in cfg:
         kwargs["policy_head_mode"] = "phase_multi"
     if policy_head_mode is not None:
@@ -726,6 +1161,17 @@ def load_token_checkpoint(
             "to": OBS_VERSION_V9,
             "zero_padded_global_columns": [int(GLOBAL_TOKEN_DIM_V8), int(GLOBAL_TOKEN_DIM_V9)],
             "optimizer_reset": True,
+        }
+    if support_changed:
+        online_state = dict(online_state)
+        online_state["value_support_transition"] = {
+            "pending": True,
+            "old_v_min": ckpt_v_min,
+            "old_v_max": ckpt_v_max,
+            "new_v_min": target_v_min,
+            "new_v_max": target_v_max,
+            "checkpoint_support_source": str(support_info["source"]),
+            "legacy_old_v_min_detected": not bool(support_info["explicit"]),
         }
     return model, cfg, stats, value_mean, value_std, online_state
 
@@ -1077,8 +1523,21 @@ def save_token_checkpoint(
     ema_state_dict: dict[str, Any] | None = None,
 ) -> None:
     path = Path(path)
+    value_v_min = float(
+        getattr(model, "critic_vmin", cfg.get("value_v_min", cfg.get("critic_vmin", 0.0)))
+    )
+    value_v_max = float(
+        getattr(model, "critic_vmax", cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)))
+    )
+    cfg_to_save = dict(cfg)
+    cfg_to_save["value_v_min"] = value_v_min
+    cfg_to_save["value_v_max"] = value_v_max
+    cfg_to_save["critic_vmin"] = value_v_min
+    cfg_to_save["critic_vmax"] = value_v_max
     payload: dict[str, Any] = {
-        "config": dict(cfg),
+        "config": cfg_to_save,
+        "value_v_min": value_v_min,
+        "value_v_max": value_v_max,
         "state_dict": model.state_dict(),
         "stats": dict(stats),
         "online_state": dict(online_state),
