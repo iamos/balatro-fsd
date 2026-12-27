@@ -708,13 +708,19 @@ class InflectionClassification:
 
 
 def classify_inflection(
-    view: DecisionView, *, categories: Sequence[str] | None = None
+    view: DecisionView,
+    *,
+    categories: Sequence[str] | None = None,
+    decoded_meta: dict[str, Any] | None = None,
 ) -> InflectionClassification | None:
     """Return inflection classification if this decision is high-leverage.
 
     Legacy/default behavior is unchanged. Phase-specific Shop/PackOpening/BlindSelect
     categories are opt-in: they only trigger when explicitly present in
     ``categories`` (i.e. ``--categories shop_decision,pack_opening,blind_select``).
+
+    ``decoded_meta`` lets replay fast paths reuse an already-decoded
+    ``decode_global_features(public_obs.global_obs)`` result without decoding twice.
     """
     if np is None:
         raise RuntimeError("numpy is required for inflection detection")
@@ -724,7 +730,11 @@ def classify_inflection(
         else set()
     )
     obs = view.public_obs
-    meta = decode_global_features(obs.global_obs)
+    meta = (
+        dict(decoded_meta)
+        if decoded_meta is not None
+        else decode_global_features(obs.global_obs)
+    )
     phase_idx = int(view.phase_idx)
     phase = view.phase or str(meta.get("phase", "unknown"))
     delta_step: float | None = None
@@ -777,7 +787,6 @@ def classify_inflection(
         category = CATEGORY_BLIND_SELECT
     else:
         category = CATEGORY_OTHER
-    meta = dict(meta)
     meta.update(
         {
             "lethal_play_available": bool(lethal_play),
@@ -801,10 +810,15 @@ def classify_inflection(
 
 
 def detect_inflection(
-    view: DecisionView, *, categories: Sequence[str] | None = None
+    view: DecisionView,
+    *,
+    categories: Sequence[str] | None = None,
+    decoded_meta: dict[str, Any] | None = None,
 ) -> InflectionClassification | None:
     """Alias of `classify_inflection` used by the review runner."""
-    return classify_inflection(view, categories=categories)
+    return classify_inflection(
+        view, categories=categories, decoded_meta=decoded_meta
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -843,29 +857,34 @@ def _masked_log_softmax_rows(logits: Any, mask: Any) -> Any:
         raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
     out = np.full(x.shape, -math.inf, dtype=np.float64)
     for row in range(x.shape[0]):
-        out[row] = _masked_log_softmax_1d(x[row], m[row])
+        xr = x[row]
+        mr = m[row]
+        if not np.any(mr):
+            continue
+        valid = xr[mr]
+        vmax = float(np.max(valid))
+        if not math.isfinite(vmax):
+            # Preserve the exact all -inf safety behavior for NaN/Inf logits.
+            out[row, mr] = -math.inf
+            continue
+        exps = np.exp(valid - vmax)
+        lse = vmax + math.log(float(np.sum(exps)))
+        out[row, mr] = valid - lse
     return out
 
 
 def _decode_action_type_mask(action_type_mask: int) -> Any:
-    bits = int(action_type_mask)
-    return np.asarray(
-        [bool(bits & (1 << t)) for t in range(NUM_POINTER_ACTION_TYPES)],
-        dtype=bool,
-    )
+    bits = int(action_type_mask) & ((1 << NUM_POINTER_ACTION_TYPES) - 1)
+    shifts = np.arange(NUM_POINTER_ACTION_TYPES, dtype=np.uint32)
+    return ((np.uint32(bits) >> shifts) & np.uint32(1)).astype(bool)
 
 
 def _decode_entity_masks(entity_mask: Any) -> Any:
     em = np.asarray(entity_mask, dtype=np.uint64).reshape(NUM_POINTER_ACTION_TYPES)
-    out = np.zeros((NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN), dtype=bool)
-    for t in range(NUM_POINTER_ACTION_TYPES):
-        word = int(em[t])
-        if word == 0:
-            continue
-        for s in range(POINTER_ENTITY_SEQ_LEN):
-            if (word >> s) & 1:
-                out[t, s] = True
-    return out
+    shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
+    return (
+        (em[:, None] >> shifts[None, :]) & np.uint64(1)
+    ).astype(bool)
 
 
 def _action_policy_logp(
@@ -964,6 +983,8 @@ def _inject_noncombat_exploration_candidates(
     disc_lp: Any,
     disc_masks: Any,
     card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
+    at_legal: Any | None = None,
+    ent_legal: Any | None = None,
 ) -> list[CandidateSpec]:
     """Legal-action-space stratification for non-combat review candidates.
 
@@ -977,8 +998,10 @@ def _inject_noncombat_exploration_candidates(
     result = list(chosen[:m])
     if not result:
         return result
-    at_legal = _decode_action_type_mask(int(public_obs.action_type_mask))
-    ent_legal = _decode_entity_masks(public_obs.entity_mask)
+    if at_legal is None:
+        at_legal = _decode_action_type_mask(int(public_obs.action_type_mask))
+    if ent_legal is None:
+        ent_legal = _decode_entity_masks(public_obs.entity_mask)
     orig_tuple = orig_action.as_tuple()
     protected_indices: set[int] = set()
     for i, cand in enumerate(result):
@@ -1140,6 +1163,8 @@ def build_policy_candidates(
     noncombat_candidates_m: int | None = None,
     noncombat_exploration_injection: bool = False,
     public_obs: PublicObs | None = None,
+    at_legal: Any | None = None,
+    ent_legal: Any | None = None,
 ) -> list[CandidateSpec]:
     """Select top-M legal policy candidates, forcing PlayHand for Sell/Discard.
 
@@ -1179,8 +1204,10 @@ def build_policy_candidates(
     lp_ent_arr = np.asarray(lp_ent, dtype=np.float64).reshape(
         NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN
     )
-    at_legal = _decode_action_type_mask(action_type_mask)
-    ent_legal = _decode_entity_masks(entity_mask)
+    if at_legal is None:
+        at_legal = _decode_action_type_mask(action_type_mask)
+    if ent_legal is None:
+        ent_legal = _decode_entity_masks(entity_mask)
     p_count = max(0, min(int(play_count), SUBSET_MAX))
     d_count = max(0, min(int(disc_count), SUBSET_MAX))
     play_masks_arr = np.asarray(play_masks).reshape(-1)
@@ -1309,6 +1336,19 @@ def build_policy_candidates(
             elif len(chosen) >= 2:
                 chosen[-1] = best_play
     if noncombat_enabled and public_obs is not None and noncombat_category is not None:
+        inject_at_legal = (
+            at_legal
+            if int(public_obs.action_type_mask) == int(action_type_mask)
+            else None
+        )
+        inject_ent_legal = (
+            ent_legal
+            if np.array_equal(
+                np.asarray(public_obs.entity_mask, dtype=np.uint64),
+                np.asarray(entity_mask, dtype=np.uint64),
+            )
+            else None
+        )
         chosen = _inject_noncombat_exploration_candidates(
             chosen,
             orig_action=orig_action,
@@ -1322,6 +1362,8 @@ def build_policy_candidates(
             disc_lp=disc_lp,
             disc_masks=disc_masks_arr,
             card_target_lookup=card_target_lookup,
+            at_legal=inject_at_legal,
+            ent_legal=inject_ent_legal,
         )
     return chosen[:m]
 
@@ -3279,6 +3321,8 @@ def _build_review_candidates_for_row(
             cfg.noncombat_exploration_injection
         ),
         public_obs=public_obs,
+        at_legal=at_mask_bool,
+        ent_legal=ent_mask_bool,
     )
     max_candidates = max(int(cfg.candidates_m), int(cfg.noncombat_candidates_m)) if (
         bool(cfg.noncombat_exploration_injection)
@@ -4147,6 +4191,8 @@ def _pool_forward_decode(
                 "(use_p_win_head must be enabled)"
             )
         if check_finite:
+            finite_keys: list[str] = []
+            finite_flags: list[torch.Tensor] = []
             for key in (
                 "policy_logits",
                 "p_win_prob",
@@ -4155,10 +4201,17 @@ def _pool_forward_decode(
                 "pointer_entity_logits",
             ):
                 tensor = out.get(key)
-                if tensor is not None and not bool(torch.isfinite(tensor).all().item()):
-                    raise RuntimeError(
-                        f"non-finite pooled forward output: {key} (including dummy/padded rows)"
-                    )
+                if tensor is not None:
+                    finite_keys.append(key)
+                    finite_flags.append(torch.isfinite(tensor).all())
+            if finite_flags:
+                # One D2H sync for all checked outputs instead of one per tensor.
+                flags = torch.stack(finite_flags).cpu().tolist()
+                for key, ok in zip(finite_keys, flags):
+                    if not bool(ok):
+                        raise RuntimeError(
+                            f"non-finite pooled forward output: {key} (including dummy/padded rows)"
+                        )
         _add_timing("forward_s", time.perf_counter() - t_forward)
         t_sample = time.perf_counter()
         ptr = sample_pointer_policy(
@@ -4176,11 +4229,18 @@ def _pool_forward_decode(
         )
         _add_timing("sample_s", time.perf_counter() - t_sample)
         t_d2h = time.perf_counter()
-        actions = ptr["action_types"].detach().cpu().numpy().astype(np.int64)
-        slots = ptr["entity_slots"].detach().cpu().numpy().astype(np.int64)
-        targets = (
-            ptr["card_targets"].detach().cpu().numpy().astype(np.int64) & 0xFFFF
+        actions = np.asarray(
+            ptr["action_types"].detach().cpu().numpy(), dtype=np.int64
         )
+        slots = np.asarray(
+            ptr["entity_slots"].detach().cpu().numpy(), dtype=np.int64
+        )
+        targets = (
+            np.asarray(
+                ptr["card_targets"].detach().cpu().numpy(), dtype=np.int64
+            )
+            & 0xFFFF
+        ).astype(np.uint32)
         play_logits = (
             out["play_subset_logits"].detach().float().cpu().numpy()
         )
@@ -4192,42 +4252,33 @@ def _pool_forward_decode(
     t_decode = time.perf_counter()
     entity_slots = np.where(
         np.isin(actions, POINTER_ENTITY_ACTION_TYPES), slots, 0
-    ).astype(np.int64)
+    ).astype(np.int64, copy=False)
     card_masks = np.zeros((capacity,), dtype=np.uint32)
+    subset_slots = np.arange(SUBSET_MAX, dtype=np.int64)[None, :]
     play_rows = np.flatnonzero(
         (actions == POINTER_PLAY) & (buffers["play_counts"] > 0)
     )
     if play_rows.size:
         counts = np.minimum(buffers["play_counts"][play_rows], SUBSET_MAX)
-        valid = (
-            np.arange(SUBSET_MAX, dtype=np.int64)[None, :]
-            < counts.astype(np.int64)[:, None]
-        )
+        valid = subset_slots < counts.astype(np.int64)[:, None]
         masked = np.where(valid, play_logits[play_rows], -np.inf)
         choice = np.argmax(masked, axis=1)
-        card_masks[play_rows] = buffers["play_masks"][
-            play_rows, choice
-        ].astype(np.uint32)
+        card_masks[play_rows] = buffers["play_masks"][play_rows, choice]
     disc_rows = np.flatnonzero(
         (actions == POINTER_DISCARD) & (buffers["disc_counts"] > 0)
     )
     if disc_rows.size:
         counts = np.minimum(buffers["disc_counts"][disc_rows], SUBSET_MAX)
-        valid = (
-            np.arange(SUBSET_MAX, dtype=np.int64)[None, :]
-            < counts.astype(np.int64)[:, None]
-        )
+        valid = subset_slots < counts.astype(np.int64)[:, None]
         masked = np.where(valid, disc_logits[disc_rows], -np.inf)
         choice = np.argmax(masked, axis=1)
-        card_masks[disc_rows] = buffers["disc_masks"][
-            disc_rows, choice
-        ].astype(np.uint32)
+        card_masks[disc_rows] = buffers["disc_masks"][disc_rows, choice]
     _add_timing("decode_s", time.perf_counter() - t_decode)
     return {
         "actions": actions,
         "entity_slots": entity_slots,
         "card_masks": card_masks,
-        "target_masks": targets.astype(np.uint32),
+        "target_masks": targets,
         "p_win": np.ascontiguousarray(p_win, dtype=np.float32),
     }
 
@@ -4800,7 +4851,11 @@ def _collect_balanced_events_pooled(
                     prev_p_win_prob=st["prev_pwin"],
                     public_obs=public_obs,
                 )
-                classification = detect_inflection(view, categories=cfg.categories)
+                classification = detect_inflection(
+                    view,
+                    categories=cfg.categories,
+                    decoded_meta=meta_global,
+                )
                 winnable_ok = _passes_min_orig_pwin(
                     pwin,
                     st["prev_pwin"],
@@ -5057,7 +5112,11 @@ def _replay_balanced_selected_pooled(
                         prev_p_win_prob=st["prev_pwin"],
                         public_obs=public_obs,
                     )
-                    classification = detect_inflection(view, categories=cfg.categories)
+                    classification = detect_inflection(
+                        view,
+                        categories=cfg.categories,
+                        decoded_meta=meta_global,
+                    )
                     if (
                         classification is not None
                         and classification.category
@@ -5446,7 +5505,9 @@ def _replay_lost_seeds_pooled(
                         public_obs=public_obs,
                     )
                     classification = detect_inflection(
-                        view, categories=cfg.categories
+                        view,
+                        categories=cfg.categories,
+                        decoded_meta=meta_global,
                     )
                     winnable_ok = _passes_min_orig_pwin(
                         pwin,
@@ -6093,7 +6154,11 @@ def _replay_lost_seed(
             prev_p_win_prob=prev_pwin,
             public_obs=public_obs,
         )
-        classification = detect_inflection(view, categories=cfg.categories)
+        classification = detect_inflection(
+            view,
+            categories=cfg.categories,
+            decoded_meta=meta_global,
+        )
         winnable_ok = _passes_min_orig_pwin(
             pwin,
             prev_pwin,

@@ -31,12 +31,9 @@ from balatro_fsd.training.hardware import _probe_cuda_microbatch, _read_sysctl_i
 from balatro_fsd.training.native_collector import *  # noqa: F401,F403
 from balatro_fsd.training.native_collector import (
     _STAKE_BUCKET_KEYS,
-    _boss_impact_for_snapshot,
-    _bootstrap_value,
     _empty_stake_bucket_totals,
     _stake_bucket_totals,
     _stake_cycle_telemetry,
-    _teacher_step,
 )
 from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
 from balatro_fsd.training.token_encoder import PHYSICS_SUMMARY_DIM

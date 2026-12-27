@@ -16,8 +16,6 @@ from balatro_fsd.review.postgame_review import (
     EXIT_TRAIN_PREFIX,
     FORBIDDEN_SEED_MARKERS,
     POINTER_ENTITY_ACTION_TYPES,
-    pwin_tie_combined_se,
-    pwin_tie_threshold,
     validate_exit_train_seed,
 )
 from balatro_fsd.training.policy_math import (
