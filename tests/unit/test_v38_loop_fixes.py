@@ -61,7 +61,7 @@ def _make_tiny_checkpoint(path: Path) -> Path:
     return make_ckpt(path)
 
 
-def _global(phase_idx: int, *, dollars: int = 10, hands_left: int = 4) -> "np.ndarray":
+def _global(phase_idx: int, *, dollars: int = 10, hands_left: int = 4) -> np.ndarray:
     g = np.zeros((211,), dtype=np.float32)
     g[phase_idx] = 1.0
     g[6] = 0.375

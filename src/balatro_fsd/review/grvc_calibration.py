@@ -604,6 +604,11 @@ def calibrate_pwin_head(
             best_state = {k: v.detach().clone() for k, v in head.state_dict().items()}
     head.load_state_dict(best_state)
     head.eval()
+    with torch.no_grad():
+        train_probs_after = (
+            torch.sigmoid(head(x_train).squeeze(-1).float()).detach().cpu().numpy()
+        )
+    train_after = calibration_metrics(train_probs_after, train_labels)
 
     # after metrics and exact policy-logit invariance check
     val_probs_after, _val_feats_after, val_logits_after = extract_pwin_features_and_probs(
@@ -671,7 +676,10 @@ def calibrate_pwin_head(
             "final_train_bce": round(float(train_losses[-1]) if train_losses else 0.0, 6),
             "train_ece": round(train_ece, 6),
             "after": train_after,
+            "ece": float(train_after["valECE"]),
         },
+        "train_ece": float(train_after["valECE"]),
+        "val_ece": float(after["valECE"]),
         "val": {
             "n_samples": int(val_labels.size),
             "n_seeds": len(val_seeds),

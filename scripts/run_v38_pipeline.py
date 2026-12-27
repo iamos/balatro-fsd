@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""One-command v38c pipeline: GRVC -> Pool Reanalyze -> GISE training.
+
+Safety:
+- Pure Python orchestration only.
+- GRVC gate must pass before Pool Reanalyze / training proceeds:
+    val_ece < 0.08, |train_ece - val_ece| <= 0.025, policy_logits_max_abs_diff == 0.0
+- Use --dry-run to print all resolved stage commands and expected outputs without
+  creating files or launching any training process.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_SRC_DIR = _REPO_ROOT / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from balatro_fsd import cli_presets  # noqa: E402
+
+PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
+REVIEW_PRESETS: tuple[str, ...] = ("v38c-auto", "v38c-mps", "v38c-cuda", "v38c-cpu")
+GRVC_GATE_VAL_ECE_MAX = cli_presets.GRVC_GATE_VAL_ECE_MAX
+GRVC_GATE_TRAIN_VAL_GAP_MAX = cli_presets.GRVC_GATE_ABS_TRAIN_VAL_ECE_GAP_MAX
+GRVC_GATE_POLICY_LOGIT_DIFF = cli_presets.GRVC_GATE_POLICY_LOGITS_MAX_ABS_DIFF
+
+
+def _device_for_preset(preset: str, torch_module: Any | None = None) -> str:
+    name = str(preset).strip().lower()
+    if name in ("v38c-mps", "mps"):
+        return "mps"
+    if name in ("v38c-cuda", "cuda"):
+        return "cuda"
+    if name in ("v38c-cpu", "cpu"):
+        return "cpu"
+    if name in ("v38c-auto", "auto"):
+        return cli_presets.resolve_auto_device(torch_module)
+    raise ValueError(f"unknown pipeline preset: {preset!r}")
+
+
+def _stage_cmd(*args: str) -> list[str]:
+    return ["python", *[str(a) for a in args]]
+
+
+def _cmd_entry(cmd: list[str], *, label: str, expected_outputs: list[str]) -> dict[str, Any]:
+    return {
+        "label": label,
+        "command": cmd,
+        "command_line": shlex.join(cmd),
+        "expected_outputs": expected_outputs,
+    }
+
+
+def build_pipeline_plan(
+    *,
+    checkpoint: str | Path,
+    run_name: str,
+    preset: str = "v38c-auto",
+    from_step: str = "grvc",
+    torch_module: Any | None = None,
+) -> dict[str, Any]:
+    """Build the deterministic 3-stage execution plan without touching disk."""
+    preset_name = str(preset).strip().lower()
+    if preset_name not in REVIEW_PRESETS:
+        raise ValueError(
+            f"unsupported preset {preset!r}; expected one of {list(REVIEW_PRESETS)}"
+        )
+    step = str(from_step).strip().lower()
+    if step not in PIPELINE_STEPS:
+        raise ValueError(
+            f"unsupported from_step {from_step!r}; expected one of {list(PIPELINE_STEPS)}"
+        )
+    rn = str(run_name).strip()
+    if (
+        not rn
+        or Path(rn).name != rn
+        or rn in (".", "..")
+        or "/" in rn
+        or "\\" in rn
+    ):
+        raise ValueError(f"run_name must be a simple file-safe name, got {run_name!r}")
+    checkpoint_s = str(checkpoint)
+    if not checkpoint_s.strip():
+        raise ValueError("checkpoint must be non-empty")
+    device = _device_for_preset(preset_name, torch_module)
+    if device not in ("mps", "cuda", "cpu"):
+        raise ValueError(f"resolved unsupported device: {device!r}")
+
+    run_dir = Path("artifacts") / rn
+    grvc_train_npz = run_dir / "grvc_train_0_1799.npz"
+    grvc_val_npz = run_dir / "grvc_val_1800_1999.npz"
+    grvc_ckpt = run_dir / f"{rn}_grvc_calibrated.pt"
+    grvc_report = run_dir / "grvc_report.json"
+    exit_jsonl = run_dir / f"{rn}_exit_all_candidates.jsonl"
+    exit_npz = run_dir / f"{rn}_exit_all_candidates.npz"
+    review_report = run_dir / f"{rn}_review_report.json"
+    final_ckpt = run_dir / f"entity_token_{rn}_final.pt"
+    final_summary = run_dir / f"entity_token_{rn}_final.summary.json"
+    final_steering = run_dir / f"entity_token_{rn}_final.steering.jsonl"
+
+    start_index = PIPELINE_STEPS.index(step)
+    stages: list[dict[str, Any]] = []
+    active_checkpoint = checkpoint_s if start_index <= 0 else str(grvc_ckpt)
+
+    if start_index <= 0:
+        grvc_commands = [
+            _cmd_entry(
+                _stage_cmd(
+                    "scripts/calibrate_pwin_grvc.py",
+                    "collect",
+                    "--checkpoint",
+                    checkpoint_s,
+                    "--preset",
+                    "v38c-auto",
+                    "--device",
+                    device,
+                    "--out",
+                    str(grvc_train_npz),
+                    "--seeds-start",
+                    "0",
+                    "--num-seeds",
+                    "1800",
+                ),
+                label="grvc_collect_train",
+                expected_outputs=[str(grvc_train_npz)],
+            ),
+            _cmd_entry(
+                _stage_cmd(
+                    "scripts/calibrate_pwin_grvc.py",
+                    "collect",
+                    "--checkpoint",
+                    checkpoint_s,
+                    "--preset",
+                    "v38c-auto",
+                    "--device",
+                    device,
+                    "--out",
+                    str(grvc_val_npz),
+                    "--seeds-start",
+                    "1800",
+                    "--num-seeds",
+                    "200",
+                ),
+                label="grvc_collect_val",
+                expected_outputs=[str(grvc_val_npz)],
+            ),
+            _cmd_entry(
+                _stage_cmd(
+                    "scripts/calibrate_pwin_grvc.py",
+                    "train",
+                    "--checkpoint",
+                    checkpoint_s,
+                    "--preset",
+                    "v38c-auto",
+                    "--device",
+                    device,
+                    "--train-data",
+                    str(grvc_train_npz),
+                    "--val-data",
+                    str(grvc_val_npz),
+                    "--out-checkpoint",
+                    str(grvc_ckpt),
+                    "--out-report",
+                    str(grvc_report),
+                ),
+                label="grvc_train_head",
+                expected_outputs=[str(grvc_ckpt), str(grvc_report)],
+            ),
+        ]
+        stages.append(
+            {
+                "name": "grvc",
+                "commands": grvc_commands,
+                "expected_outputs": [
+                    str(grvc_train_npz),
+                    str(grvc_val_npz),
+                    str(grvc_ckpt),
+                    str(grvc_report),
+                ],
+                "gate": {
+                    "report": str(grvc_report),
+                    "val_ece_lt": GRVC_GATE_VAL_ECE_MAX,
+                    "abs_train_val_ece_lte": GRVC_GATE_TRAIN_VAL_GAP_MAX,
+                    "policy_logits_max_abs_diff": GRVC_GATE_POLICY_LOGIT_DIFF,
+                },
+            }
+        )
+        active_checkpoint = str(grvc_ckpt)
+
+    if start_index <= 1:
+        review_cmd = _stage_cmd(
+            "scripts/review_lost_games.py",
+            "--preset",
+            preset_name,
+            "--device",
+            device,
+            "--checkpoint",
+            active_checkpoint,
+            "--seeds-start",
+            "0",
+            "--num-seeds",
+            "2000",
+            "--out-dataset",
+            str(exit_jsonl),
+            "--out-report",
+            str(review_report),
+        )
+        stages.append(
+            {
+                "name": "reanalyze",
+                "commands": [
+                    _cmd_entry(
+                        review_cmd,
+                        label="pool_reanalyze_review",
+                        expected_outputs=[
+                            str(exit_jsonl),
+                            str(exit_npz),
+                            str(review_report),
+                        ],
+                    )
+                ],
+                "expected_outputs": [
+                    str(exit_jsonl),
+                    str(exit_npz),
+                    str(review_report),
+                ],
+            }
+        )
+
+    if start_index <= 2:
+        train_cmd = _stage_cmd(
+            "scripts/train_token_ppo.py",
+            "--stage",
+            "ppo",
+            "--preset",
+            "v38c-auto",
+            "--device",
+            device,
+            "--checkpoint",
+            active_checkpoint,
+            "--exit-dataset",
+            str(exit_jsonl),
+            "--out",
+            str(final_ckpt),
+            "--summary-out",
+            str(final_summary),
+            "--steering-log",
+            str(final_steering),
+        )
+        stages.append(
+            {
+                "name": "train",
+                "commands": [
+                    _cmd_entry(
+                        train_cmd,
+                        label="gise_train",
+                        expected_outputs=[
+                            str(final_ckpt),
+                            str(final_summary),
+                            str(final_steering),
+                        ],
+                    )
+                ],
+                "expected_outputs": [
+                    str(final_ckpt),
+                    str(final_summary),
+                    str(final_steering),
+                ],
+            }
+        )
+
+    return {
+        "schema": "v38c_pipeline_plan_v1",
+        "checkpoint": checkpoint_s,
+        "run_name": rn,
+        "preset": preset_name,
+        "resolved_device": device,
+        "from_step": step,
+        "run_dir": str(run_dir),
+        "paths": {
+            "run_dir": str(run_dir),
+            "grvc_train_npz": str(grvc_train_npz),
+            "grvc_val_npz": str(grvc_val_npz),
+            "grvc_checkpoint": str(grvc_ckpt),
+            "grvc_report": str(grvc_report),
+            "exit_dataset_jsonl": str(exit_jsonl),
+            "exit_dataset_npz": str(exit_npz),
+            "review_report": str(review_report),
+            "final_checkpoint": str(final_ckpt),
+            "final_summary": str(final_summary),
+            "final_steering_log": str(final_steering),
+        },
+        "stages": stages,
+        "expected_outputs": [p for stage in stages for p in stage["expected_outputs"]],
+    }
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    if out != out or out in (float("inf"), float("-inf")):
+        return None
+    return out
+
+
+def check_grvc_gate(
+    report_path: str | Path | dict[str, Any],
+) -> tuple[bool, dict[str, Any]]:
+    """Check GRVC pass gate from its JSON report."""
+    details: dict[str, Any] = {
+        "report": str(report_path) if not isinstance(report_path, dict) else "<dict>",
+        "val_ece": None,
+        "train_ece": None,
+        "abs_train_val_gap": None,
+        "policy_logits_max_abs_diff": None,
+        "reasons": [],
+    }
+    if isinstance(report_path, dict):
+        report: Any = report_path
+    else:
+        path = Path(report_path)
+        if not path.exists():
+            details["reasons"] = ["missing_grvc_report"]
+            return False, details
+        try:
+            report = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            details["reasons"] = [f"invalid_grvc_report:{type(exc).__name__}"]
+            return False, details
+    if not isinstance(report, dict):
+        details["reasons"] = ["invalid_grvc_report:not_object"]
+        return False, details
+    val_block = report.get("val")
+    after = val_block.get("after") if isinstance(val_block, dict) else None
+    val_ece = _finite_float(after.get("valECE") if isinstance(after, dict) else None)
+    if val_ece is None:
+        for key in ("val_ece", "valECE"):
+            val_ece = _finite_float(report.get(key))
+            if val_ece is not None:
+                break
+    if val_ece is None and isinstance(val_block, dict):
+        for key in ("valECE", "ece"):
+            val_ece = _finite_float(val_block.get(key))
+            if val_ece is not None:
+                break
+    train_block = report.get("train")
+    train_ece = None
+    for key in ("train_ece", "trainECE"):
+        train_ece = _finite_float(report.get(key))
+        if train_ece is not None:
+            break
+    if train_ece is None and isinstance(train_block, dict):
+        train_after = train_block.get("after")
+        if isinstance(train_after, dict):
+            train_ece = _finite_float(train_after.get("valECE"))
+        if train_ece is None:
+            for key in ("trainECE", "valECE", "ece"):
+                train_ece = _finite_float(train_block.get(key))
+                if train_ece is not None:
+                    break
+    raw_diff = report.get("policy_logits_max_abs_diff")
+    if raw_diff is None:
+        policy_block = report.get("policy_logits")
+        if isinstance(policy_block, dict):
+            raw_diff = policy_block.get("max_abs_diff")
+    diff = _finite_float(raw_diff)
+    details["val_ece"] = val_ece
+    details["train_ece"] = train_ece
+    details["policy_logits_max_abs_diff"] = diff
+    reasons: list[str] = []
+    if val_ece is None or train_ece is None or diff is None:
+        reasons.append("missing_or_nonfinite_gate_metrics")
+    else:
+        gap = abs(float(train_ece) - float(val_ece))
+        details["abs_train_val_gap"] = gap
+        if not (val_ece < GRVC_GATE_VAL_ECE_MAX):
+            reasons.append(f"val_ece_not_below_{GRVC_GATE_VAL_ECE_MAX}")
+        if not (gap <= GRVC_GATE_TRAIN_VAL_GAP_MAX):
+            reasons.append(f"train_val_gap_above_{GRVC_GATE_TRAIN_VAL_GAP_MAX}")
+        if diff != GRVC_GATE_POLICY_LOGIT_DIFF:
+            reasons.append("policy_logits_changed")
+    details["reasons"] = reasons
+    return (len(reasons) == 0), details
+
+
+def _print_gate_failure(details: dict[str, Any]) -> None:
+    print(
+        "[pipeline] GRVC gate FAILED: "
+        + json.dumps(details, sort_keys=True, ensure_ascii=False),
+        file=sys.stderr,
+    )
+
+
+def execute_pipeline(plan: dict[str, Any]) -> int:
+    """Execute a built plan; enforce GRVC gate and stop on first failure."""
+    report_path = plan["paths"]["grvc_report"]
+    if plan["from_step"] != "grvc":
+        ok, details = check_grvc_gate(report_path)
+        if not ok:
+            _print_gate_failure(details)
+            return 1
+    for stage in plan["stages"]:
+        name = stage["name"]
+        if name == "grvc":
+            for entry in stage["commands"]:
+                cmd = [sys.executable, *entry["command"][1:]]
+                rc = subprocess.run(cmd, check=False).returncode
+                if rc != 0:
+                    print(
+                        f"[pipeline] stage {name} command {entry['label']} failed rc={rc}",
+                        file=sys.stderr,
+                    )
+                    return int(rc)
+            ok, details = check_grvc_gate(report_path)
+            if not ok:
+                _print_gate_failure(details)
+                return 1
+            print(
+                "[pipeline] GRVC gate PASS: "
+                + json.dumps(
+                    {
+                        "val_ece": details["val_ece"],
+                        "train_ece": details["train_ece"],
+                        "abs_train_val_gap": details["abs_train_val_gap"],
+                        "policy_logits_max_abs_diff": details[
+                            "policy_logits_max_abs_diff"
+                        ],
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+            continue
+        for entry in stage["commands"]:
+            cmd = [sys.executable, *entry["command"][1:]]
+            rc = subprocess.run(cmd, check=False).returncode
+            if rc != 0:
+                print(
+                    f"[pipeline] stage {name} command {entry['label']} failed rc={rc}",
+                    file=sys.stderr,
+                )
+                return int(rc)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="One-command v38c pipeline: GRVC -> Pool Reanalyze -> GISE training"
+    )
+    parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--run-name", default="v38c")
+    parser.add_argument(
+        "--preset",
+        choices=REVIEW_PRESETS,
+        default="v38c-auto",
+    )
+    parser.add_argument(
+        "--from-step",
+        choices=PIPELINE_STEPS,
+        default="grvc",
+    )
+    parser.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        plan = build_pipeline_plan(
+            checkpoint=args.checkpoint,
+            run_name=args.run_name,
+            preset=args.preset,
+            from_step=args.from_step,
+        )
+    except ValueError as exc:
+        print(f"[pipeline] rejected: {exc}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        payload = dict(plan)
+        payload["dry_run"] = True
+        print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
+        return 0
+    return execute_pipeline(plan)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
