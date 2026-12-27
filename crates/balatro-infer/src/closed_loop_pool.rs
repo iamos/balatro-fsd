@@ -52,11 +52,11 @@ pub struct PoolConfig {
     pub capacity: usize,
     pub obs_version: TokenVersion,
     pub rayon_threads: usize,
-    pub seed_max_index: u16,
+    pub seed_max_index: u32,
 }
 
 pub struct ClosedLoopTaskSpec {
-    pub seed_index: u16,
+    pub seed_index: u32,
     pub decision_index: u32,
     pub inflection_idx: u16,
     pub mode: ClosedLoopMode,
@@ -85,6 +85,7 @@ pub struct CompletedRollout {
 pub struct StepReport {
     pub completed: Vec<CompletedRollout>,
     pub stale_actions: usize,
+    pub guard_overrides: usize,
     pub initialized: usize,
     pub active_slots: usize,
 }
@@ -343,7 +344,7 @@ impl ClosedLoopPool {
         }
         let version = self.config.obs_version;
         let mut slots = std::mem::take(&mut self.slots);
-        let consume_outcomes: Vec<(Vec<CompletedRollout>, usize)> =
+        let consume_outcomes: Vec<(Vec<CompletedRollout>, usize, usize)> =
             self.thread_pool.install(|| {
                 slots
                     .par_iter_mut()
@@ -354,9 +355,10 @@ impl ClosedLoopPool {
                     })
                     .collect()
             });
-        for (completed, stale) in consume_outcomes {
+        for (completed, stale, guard_overrides) in consume_outcomes {
             report.completed.extend(completed);
             report.stale_actions += stale;
+            report.guard_overrides += guard_overrides;
         }
         self.slots = slots;
 
@@ -408,6 +410,7 @@ impl ClosedLoopPool {
             self.slots = slots;
             for outcome in init_outcomes {
                 report.completed.extend(outcome.completed);
+                report.guard_overrides += outcome.guard_overrides;
                 report.initialized += usize::from(outcome.active);
             }
         }
@@ -430,6 +433,7 @@ impl ClosedLoopPool {
 #[derive(Default)]
 struct InitOutcome {
     completed: Vec<CompletedRollout>,
+    guard_overrides: usize,
     active: bool,
 }
 
@@ -439,9 +443,9 @@ fn consume_slot(
     slot_idx: usize,
     actions: &ActionRows<'_>,
     version: TokenVersion,
-) -> (Vec<CompletedRollout>, usize) {
+) -> (Vec<CompletedRollout>, usize, usize) {
     match slot.phase {
-        SLOT_PHASE_FREE => (Vec::new(), 0),
+        SLOT_PHASE_FREE => (Vec::new(), 0, 0),
         SLOT_PHASE_AWAIT_PWIN => {
             let score = actions.p_win[slot_idx];
             let completed = CompletedRollout {
@@ -453,7 +457,7 @@ fn consume_slot(
             };
             slot.phase = SLOT_PHASE_FREE;
             slot.world = None;
-            (vec![completed], 0)
+            (vec![completed], 0, 0)
         }
         SLOT_PHASE_RUNNING => {
             if actions.action_gen[slot_idx] != slot.generation {
@@ -467,11 +471,11 @@ fn consume_slot(
                         true,
                     );
                 }
-                return (Vec::new(), 1);
+                return (Vec::new(), 1, 0);
             }
             let Some(world) = slot.world.as_mut() else {
                 slot.phase = SLOT_PHASE_FREE;
-                return (Vec::new(), 0);
+                return (Vec::new(), 0, 0);
             };
             let _ = step_world_pointer(
                 world,
@@ -485,6 +489,7 @@ fn consume_slot(
                 slot.max_steps,
                 slot.deadline,
             );
+            let guard_override = usize::from(world.last_guard_overridden);
             match world.status {
                 CL_STATUS_RUNNING => {
                     write_world_row(
@@ -495,7 +500,7 @@ fn consume_slot(
                         slot.generation,
                         true,
                     );
-                    (Vec::new(), 0)
+                    (Vec::new(), 0, guard_override)
                 }
                 CL_STATUS_CLEARED => {
                     slot.phase = SLOT_PHASE_AWAIT_PWIN;
@@ -508,7 +513,7 @@ fn consume_slot(
                         slot.generation,
                         false,
                     );
-                    (Vec::new(), 0)
+                    (Vec::new(), 0, guard_override)
                 }
                 CL_STATUS_ABORTED if world.snap.is_some() => {
                     slot.phase = SLOT_PHASE_AWAIT_PWIN;
@@ -521,7 +526,7 @@ fn consume_slot(
                         slot.generation,
                         false,
                     );
-                    (Vec::new(), 0)
+                    (Vec::new(), 0, guard_override)
                 }
                 status => {
                     let score = if status == CL_STATUS_INVALID {
@@ -538,11 +543,11 @@ fn consume_slot(
                     };
                     slot.phase = SLOT_PHASE_FREE;
                     slot.world = None;
-                    (vec![completed], 0)
+                    (vec![completed], 0, guard_override)
                 }
             }
         }
-        _ => (Vec::new(), 0),
+        _ => (Vec::new(), 0, 0),
     }
 }
 
@@ -581,6 +586,7 @@ fn init_slot_worker(
                 status: CL_STATUS_INVALID,
                 score: f32::NAN,
             }],
+            guard_overrides: 0,
             active: false,
         };
     }
@@ -621,9 +627,11 @@ fn init_slot_worker(
                 status: CL_STATUS_ABORTED,
                 score: 0.0,
             }],
+            guard_overrides: 0,
             active: false,
         };
     };
+    let guard_overrides = world.guard_overrides as usize;
     match world.status {
         CL_STATUS_RUNNING => {
             write_world_row(
@@ -638,6 +646,7 @@ fn init_slot_worker(
             slot.world = Some(world);
             InitOutcome {
                 completed: Vec::new(),
+                guard_overrides,
                 active: true,
             }
         }
@@ -655,6 +664,7 @@ fn init_slot_worker(
             slot.world = Some(world);
             InitOutcome {
                 completed: Vec::new(),
+                guard_overrides,
                 active: true,
             }
         }
@@ -672,6 +682,7 @@ fn init_slot_worker(
             slot.world = Some(world);
             InitOutcome {
                 completed: Vec::new(),
+                guard_overrides,
                 active: true,
             }
         }
@@ -687,6 +698,7 @@ fn init_slot_worker(
                     0.0
                 },
             }],
+            guard_overrides,
             active: false,
         },
     }

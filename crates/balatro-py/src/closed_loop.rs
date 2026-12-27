@@ -31,6 +31,11 @@ impl NativeClosedLoopRollout {
         self.inner.n_rows()
     }
 
+    #[getter]
+    pub(super) fn guard_overrides(&self) -> usize {
+        self.inner.guard_override_count()
+    }
+
     #[pyo3(signature = (
         status, global_feats, group_feats, cat_ids, pad_mask, physics_summary,
         action_type_mask, entity_mask, card_active, card_min, card_max,
@@ -148,7 +153,7 @@ impl NativeClosedLoopRollout {
 pub(super) fn parse_closed_loop_mode(mode: &str) -> PyResult<ClosedLoopMode> {
     ClosedLoopMode::parse(mode).ok_or_else(|| {
         value_error(format!(
-            "unknown closed-loop mode: {mode} (expected 'combat', 'shop', 'combat_multi', or 'combat_multi:1..8')"
+            "unknown closed-loop mode: {mode} (expected 'combat', 'shop', 'pack', 'blind', 'combat_multi', or 'combat_multi:1..8')"
         ))
     })
 }

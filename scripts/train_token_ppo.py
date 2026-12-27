@@ -29,6 +29,7 @@ from balatro_fsd.training.native_collector import (
     _stake_cycle_telemetry,
     _teacher_step,
 )
+from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
 from balatro_fsd.training.token_encoder import PHYSICS_SUMMARY_DIM
 from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
 from balatro_fsd.training.ppo_trainer import (
@@ -289,8 +290,46 @@ def main() -> None:
         type=str,
         default=None,
         help=(
-            "Path to verified v38 ExIt counterfactual dataset (.npz or .jsonl) "
-            "from EXIT_TRAIN_0..1999 for auxiliary fp32 masked CE distillation."
+            "Path(s) to verified v38 ExIt counterfactual dataset (.npz or .jsonl) "
+            "from EXIT_TRAIN seeds for auxiliary fp32 masked CE distillation. "
+            "Single path remains fully compatible; comma-separated paths mix "
+            "multiple generations (oldest to newest)."
+        ),
+    )
+    parser.add_argument(
+        "--exit-dataset-weights",
+        type=str,
+        default=None,
+        help=(
+            "Optional comma-separated non-negative source weights for multi-generation "
+            "--exit-dataset paths (default: equal source weights)."
+        ),
+    )
+    parser.add_argument(
+        "--exit-dataset-recent-k",
+        type=int,
+        default=None,
+        help=(
+            "Optional recent-K generation window: keep only the last K sources in "
+            "the comma-separated --exit-dataset list."
+        ),
+    )
+    parser.add_argument(
+        "--exit-balanced-sampling",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in phase/category-balanced ExIt batch sampling using loaded "
+            "phases/categories metadata (default off = uniform legacy sampling)."
+        ),
+    )
+    parser.add_argument(
+        "--exit-seed-max-index",
+        type=int,
+        default=EXIT_TRAIN_MAX_INDEX,
+        help=(
+            "Maximum allowed EXIT_TRAIN seed index when loading ExIt datasets "
+            f"(default {EXIT_TRAIN_MAX_INDEX}; benchmark/sealed prefixes remain forbidden)."
         ),
     )
     parser.add_argument(

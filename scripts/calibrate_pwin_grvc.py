@@ -27,6 +27,7 @@ from balatro_fsd.review.grvc_calibration import (  # noqa: E402
     calibrate_pwin_head,
     collect_greedy_calibration,
 )
+from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX  # noqa: E402
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -52,9 +53,11 @@ def build_parser() -> argparse.ArgumentParser:
     collect.add_argument("--max-samples-per-seed", type=int, default=64)
     collect.add_argument("--sample-every", type=int, default=1)
     collect.add_argument("--deck", default="b_red")
+    collect.add_argument("--exit-seed-max-index", type=int, default=EXIT_TRAIN_MAX_INDEX)
 
     train = sub.add_parser("train", help="fine-tune only p_win_calib_head on GRVC NPZ")
     _add_common(train)
+    train.add_argument("--exit-seed-max-index", type=int, default=EXIT_TRAIN_MAX_INDEX)
     train.add_argument("--train-data", required=True)
     train.add_argument("--val-data", required=True)
     train.add_argument("--out-checkpoint", required=True)
@@ -87,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_samples_per_seed=int(args.max_samples_per_seed),
                 sample_every=int(args.sample_every),
                 deck=str(args.deck),
+                exit_seed_max_index=int(args.exit_seed_max_index),
             )
         else:
             summary = calibrate_pwin_head(
@@ -103,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
                 weight_decay=float(args.weight_decay),
                 seed=int(args.seed),
                 torch_threads=int(args.torch_threads),
+                exit_seed_max_index=int(args.exit_seed_max_index),
             )
     except Exception as exc:
         print(f"[grvc] failed: {type(exc).__name__}: {exc}", file=sys.stderr)

@@ -202,7 +202,7 @@ impl NativeEvalArena {
         max_play_actions: u32,
         max_steps: u32,
         budget_ms: f64,
-        seed_index: u16,
+        seed_index: u32,
         decision_index: u32,
         inflection_idx: u16,
     ) -> PyResult<NativeClosedLoopTask> {

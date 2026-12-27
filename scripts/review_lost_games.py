@@ -62,7 +62,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "optional comma-separated inflection category filter "
-            "(e.g. boss_blunder,combat_critical,missed_lethal_discard,combat_panic_sell)"
+            "(legacy: boss_blunder,combat_critical,missed_lethal_discard,"
+            "combat_panic_sell,shop_skip,other; opt-in non-combat expansion: "
+            "shop_decision,pack_opening,blind_select)"
+        ),
+    )
+    parser.add_argument(
+        "--max-aborted-frac",
+        type=float,
+        default=None,
+        help=(
+            "opt-in review acceptance gate: reject a review when original/best "
+            "candidate aborted fraction exceeds this value in [0,1]"
+        ),
+    )
+    parser.add_argument(
+        "--exit-seed-max-index",
+        type=int,
+        default=EXIT_TRAIN_MAX_INDEX,
+        help=(
+            "maximum allowed EXIT_TRAIN seed index (default 1999; benchmark/sealed "
+            "prefix guards remain enforced)"
         ),
     )
     parser.add_argument("--candidates-m", type=int, default=4)
@@ -181,7 +201,12 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         replay_slots = 1
         pool_slots = min(int(args.pool_slots), 64)
         pool_subpools = 1
-    validate_exit_train_seed_range(seeds_start, num_seeds)
+    exit_seed_max_index = int(
+        getattr(args, "exit_seed_max_index", EXIT_TRAIN_MAX_INDEX)
+    )
+    validate_exit_train_seed_range(
+        seeds_start, num_seeds, max_index=exit_seed_max_index
+    )
     return ReviewConfig(
         seeds_start=seeds_start,
         num_seeds=num_seeds,
@@ -214,6 +239,8 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         rayon_threads=int(args.rayon_threads),
         pool_obs_check_finite=not bool(args.no_pool_finite_check),
         save_all_candidates=bool(args.save_all_candidates),
+        max_aborted_frac=getattr(args, "max_aborted_frac", None),
+        exit_seed_max_index=exit_seed_max_index,
     )
 
 
@@ -268,7 +295,8 @@ def main(argv: list[str] | None = None) -> int:
             ),
         },
         "report": _display_path(args.out_report),
-        "seed_namespace": f"EXIT_TRAIN_0..{EXIT_TRAIN_MAX_INDEX}",
+        "seed_namespace": f"EXIT_TRAIN_0..{config.exit_seed_max_index}",
+        "max_aborted_frac": config.max_aborted_frac,
         "device": str(config.device).strip().lower(),
     }
     print(json.dumps(summary, indent=2, ensure_ascii=False))

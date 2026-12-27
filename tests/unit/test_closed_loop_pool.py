@@ -123,6 +123,55 @@ class TestClosedLoopPoolNative(unittest.TestCase):
         self.assertEqual(int(step.active_slots), 2)
         self.assertEqual(list(pool.active_slot_states()).count(1), 2)
 
+    def test_pool_seed_max_index_u32_and_guard_counter_exposed(self) -> None:
+        from balatro_fsd._native import NativeClosedLoopPool
+
+        arena, pm = self._arena_with_task()
+        bits = int(pm[0])
+        at = next(t for t in range(17) if bits & (1 << t))
+        good = arena.create_closed_loop_task(
+            0,
+            "combat",
+            np.asarray([at], dtype=np.uint8),
+            np.asarray([0], dtype=np.uint8),
+            np.asarray([0], dtype=np.uint32),
+            np.asarray([0], dtype=np.uint32),
+            1,
+            1,
+            4,
+            32,
+            60000.0,
+            9000,
+            0,
+            0,
+        )
+        pool = NativeClosedLoopPool(2, "v9_all_deck", 1, 9999)
+        self.assertEqual(pool.enqueue_task(good), 0)
+        obs = _allocate_pool_obs_buffers(2, "v9_all_deck")
+        report = pool.initial_fill(*_pool_obs_args(obs))
+        self.assertEqual(int(report.guard_overrides), 0)
+        self.assertEqual(int(report.active_slots), 1)
+
+        bad = arena.create_closed_loop_task(
+            0,
+            "combat",
+            np.asarray([at], dtype=np.uint8),
+            np.asarray([0], dtype=np.uint8),
+            np.asarray([0], dtype=np.uint32),
+            np.asarray([0], dtype=np.uint32),
+            1,
+            1,
+            4,
+            32,
+            60000.0,
+            2000,
+            0,
+            0,
+        )
+        default_pool = NativeClosedLoopPool(2, "v9_all_deck", 1, 1999)
+        with self.assertRaises(ValueError):
+            default_pool.enqueue_task(bad)
+
     def test_pool_rejects_bad_shape_noncontiguous_and_bad_seed(self) -> None:
         from balatro_fsd._native import NativeClosedLoopPool
 
