@@ -29,7 +29,7 @@ impl NativeClosedLoopTask {
 #[pyclass(name = "NativePoolStepReport", module = "balatro_fsd._native")]
 pub(super) struct NativePoolStepReport {
     #[pyo3(get)]
-    pub(super) completed: Vec<(u64, u8, u16, u8, f32)>,
+    pub(super) completed: Vec<(u64, u8, u16, u8, f32, f32, u8)>,
     #[pyo3(get)]
     pub(super) stale_actions: usize,
     #[pyo3(get)]
@@ -46,7 +46,17 @@ impl From<StepReport> for NativePoolStepReport {
             completed: report
                 .completed
                 .into_iter()
-                .map(|c| (c.task_id, c.candidate_idx, c.rollout_k, c.status, c.score))
+                .map(|c| {
+                    (
+                        c.task_id,
+                        c.candidate_idx,
+                        c.rollout_k,
+                        c.status,
+                        c.score,
+                        c.final_score_ratio,
+                        u8::from(c.single_blind_cleared),
+                    )
+                })
                 .collect(),
             stale_actions: report.stale_actions,
             guard_overrides: report.guard_overrides,

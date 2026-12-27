@@ -34,7 +34,8 @@ use rayon::prelude::*;
 
 use crate::closed_loop::{
     CL_STATUS_ABORTED, CL_STATUS_CLEARED, CL_STATUS_INVALID, CL_STATUS_RUNNING, ClosedLoopBase,
-    ClosedLoopMode, RolloutWorld, init_rollout_world, step_world_pointer,
+    ClosedLoopMode, RolloutWorld, init_rollout_world, step_world_pointer, world_final_score_ratio,
+    world_single_blind_cleared,
 };
 use crate::lookahead::LookaheadLeafScratch;
 use crate::{
@@ -79,6 +80,8 @@ pub struct CompletedRollout {
     pub rollout_k: u16,
     pub status: u8,
     pub score: f32,
+    pub final_score_ratio: f32,
+    pub single_blind_cleared: bool,
 }
 
 #[derive(Default, Debug)]
@@ -454,12 +457,21 @@ fn consume_slot(
         SLOT_PHASE_FREE => (Vec::new(), 0, 0),
         SLOT_PHASE_AWAIT_PWIN => {
             let score = actions.p_win[slot_idx];
+            let (final_score_ratio, single_blind_cleared) =
+                slot.world.as_ref().map_or((0.0, false), |world| {
+                    (
+                        world_final_score_ratio(world),
+                        world_single_blind_cleared(world, slot.mode, slot.result_status),
+                    )
+                });
             let completed = CompletedRollout {
                 task_id: slot.task_id,
                 candidate_idx: slot.candidate_idx,
                 rollout_k: slot.rollout_k,
                 status: slot.result_status,
                 score,
+                final_score_ratio,
+                single_blind_cleared,
             };
             slot.phase = SLOT_PHASE_FREE;
             slot.world = None;
@@ -540,12 +552,16 @@ fn consume_slot(
                     } else {
                         0.0
                     };
+                    let final_score_ratio = world_final_score_ratio(world);
+                    let single_blind_cleared = world_single_blind_cleared(world, slot.mode, status);
                     let completed = CompletedRollout {
                         task_id: slot.task_id,
                         candidate_idx: slot.candidate_idx,
                         rollout_k: slot.rollout_k,
                         status,
                         score,
+                        final_score_ratio,
+                        single_blind_cleared,
                     };
                     slot.phase = SLOT_PHASE_FREE;
                     slot.world = None;
@@ -592,6 +608,8 @@ fn init_slot_worker(
                 rollout_k: request.rollout_k,
                 status: CL_STATUS_INVALID,
                 score: f32::NAN,
+                final_score_ratio: 0.0,
+                single_blind_cleared: false,
             }],
             guard_overrides: 0,
             active: false,
@@ -633,12 +651,16 @@ fn init_slot_worker(
                 rollout_k: request.rollout_k,
                 status: CL_STATUS_ABORTED,
                 score: 0.0,
+                final_score_ratio: 0.0,
+                single_blind_cleared: false,
             }],
             guard_overrides: 0,
             active: false,
         };
     };
     let guard_overrides = world.guard_overrides as usize;
+    let init_final_score_ratio = world_final_score_ratio(&world);
+    let init_single_blind_cleared = world_single_blind_cleared(&world, spec.mode, world.status);
     match world.status {
         CL_STATUS_RUNNING => {
             write_world_row(
@@ -704,6 +726,8 @@ fn init_slot_worker(
                 } else {
                     0.0
                 },
+                final_score_ratio: init_final_score_ratio,
+                single_blind_cleared: init_single_blind_cleared,
             }],
             guard_overrides,
             active: false,
