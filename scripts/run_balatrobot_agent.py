@@ -37,6 +37,7 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     snapshot_pack_cards,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
+from balatro_fsd.strategy.combat_physics import compute_physics_probe_py
 from balatro_fsd.strategy.joker_reorder import (
     compute_joker_reorder,
     format_joker_reorder_log,
@@ -1084,6 +1085,8 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     last_hand_targets: list[int] = []
     last_target_source = "none"
     last_target_mask = 0
+    last_rerolls_this_shop = 0
+    last_reroll_guard_overridden = False
     top_candidates: list[dict[str, Any]] = []
     recent_actions: list[str] = []
     last_inference_ms = 0.0
@@ -1116,6 +1119,8 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 "hand_targets": list(last_hand_targets),
                 "target_source": last_target_source,
                 "target_mask": int(last_target_mask),
+                "rerolls_this_shop": int(last_rerolls_this_shop),
+                "reroll_guard_overridden": bool(last_reroll_guard_overridden),
                 "top_candidates": list(top_candidates),
                 "recent_actions": list(recent_actions),
                 "phase": last_phase,
@@ -1386,11 +1391,14 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
 
             try:
                 t_inf0 = time.perf_counter()
+                physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
                 decision = policy.decide(
                     snapshot,
                     mask,
                     mode=OperationMode.FSD,
                     combat=None,
+                    physics_hint=physics_hint,
+                    probe_detail=probe_detail,
                 )
                 inference_ms = (time.perf_counter() - t_inf0) * 1000.0
             except Exception as exc:
@@ -1415,6 +1423,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 model_target_info = dict(model_target_info)
             else:
                 model_target_info = None
+            reroll_guard_info = getattr(policy, "last_reroll_guard_info", None)
+            if isinstance(reroll_guard_info, Mapping):
+                reroll_guard_info = dict(reroll_guard_info)
+            else:
+                reroll_guard_info = {}
             top_candidates = [
                 {
                     "label": describe_action(list(prop.action), snapshot)["action_label"],
@@ -1516,6 +1529,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         f" target_source={target_telemetry['target_source']}"
                         f" target_mask={target_telemetry['target_mask']}"
                     )
+                if reroll_guard_info:
+                    line += (
+                        f" rerolls_this_shop={int(reroll_guard_info.get('rerolls_this_shop', 0))}"
+                        f" reroll_guard_overridden={bool(reroll_guard_info.get('guard_overridden', False))}"
+                    )
                 if used_fallback:
                     line += f" fallback=({note})"
                 print(line, flush=True)
@@ -1531,6 +1549,12 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     last_hand_targets = list(target_telemetry["hand_targets"])
                     last_target_source = str(target_telemetry["target_source"])
                     last_target_mask = int(target_telemetry["target_mask"])
+                    last_rerolls_this_shop = int(
+                        reroll_guard_info.get("rerolls_this_shop", 0)
+                    )
+                    last_reroll_guard_overridden = bool(
+                        reroll_guard_info.get("guard_overridden", False)
+                    )
                     last_inference_ms = inference_ms
                     recent_actions = [last_action_label, *recent_actions][:3]
                     _emit_hud("PAUSED" if paused else "RUNNING")
@@ -1551,6 +1575,13 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                             "hand_targets": list(target_telemetry["hand_targets"]),
                             "target_source": target_telemetry["target_source"],
                             "target_mask": int(target_telemetry["target_mask"]),
+                            "rerolls_this_shop": int(
+                                reroll_guard_info.get("rerolls_this_shop", 0)
+                            ),
+                            "reroll_guard_overridden": bool(
+                                reroll_guard_info.get("guard_overridden", False)
+                            ),
+                            "reroll_guard": reroll_guard_info,
                             "joker_reorder": joker_reorder_plan,
                             "joker_reorder_counters": dict(joker_reorder_stats),
                             "p_win": decision.p_win,
@@ -1646,6 +1677,13 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         "hand_targets": list(target_telemetry["hand_targets"]),
                         "target_source": target_telemetry["target_source"],
                         "target_mask": int(target_telemetry["target_mask"]),
+                        "rerolls_this_shop": int(
+                            reroll_guard_info.get("rerolls_this_shop", 0)
+                        ),
+                        "reroll_guard_overridden": bool(
+                            reroll_guard_info.get("guard_overridden", False)
+                        ),
+                        "reroll_guard": reroll_guard_info,
                         "joker_reorder": joker_reorder_plan,
                         "joker_reorder_counters": dict(joker_reorder_stats),
                         "p_win": decision.p_win,
@@ -1680,6 +1718,12 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 last_hand_targets = list(target_telemetry["hand_targets"])
                 last_target_source = str(target_telemetry["target_source"])
                 last_target_mask = int(target_telemetry["target_mask"])
+                last_rerolls_this_shop = int(
+                    reroll_guard_info.get("rerolls_this_shop", 0)
+                )
+                last_reroll_guard_overridden = bool(
+                    reroll_guard_info.get("guard_overridden", False)
+                )
                 last_inference_ms = inference_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")

@@ -14,6 +14,7 @@ physics buffers are not supplied (e.g. Windows 11 live BalatroBot inference).
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import struct
 from typing import Any
@@ -1049,6 +1050,440 @@ def estimate_boss_impact_py(
             "joker_count": float(j_count),
         },
     )
+
+
+_PROBE_RANKS: tuple[str, ...] = (
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "10",
+    "Jack",
+    "Queen",
+    "King",
+    "Ace",
+)
+_PROBE_SUITS: tuple[str, ...] = ("Hearts", "Diamonds", "Clubs", "Spades")
+_PROBE_BASELINE_CACHE: dict[str, list[dict[str, Any]]] = {}
+_PROBE_BASELINE_CACHE_MAX = 128
+
+
+def _probe_cache_key(snapshot: dict[str, Any]) -> str:
+    jokers = [
+        {
+            "key": j.get("key"),
+            "chips_val": j.get("chips_val", 0.0),
+            "mult_val": j.get("mult_val", 0.0),
+            "x_mult_val": j.get("x_mult_val", 1.0),
+            "edition": j.get("edition"),
+            "debuffed": j.get("debuffed"),
+            "eternal": j.get("eternal"),
+            "perishable": j.get("perishable"),
+            "perish_tally": j.get("perish_tally"),
+        }
+        for j in (snapshot.get("jokers") or ())
+    ]
+    poker_hands = [
+        {
+            "level": h.get("level"),
+            "chips": h.get("chips"),
+            "mult": h.get("mult"),
+        }
+        for h in (snapshot.get("poker_hands") or ())
+        if isinstance(h, dict)
+    ]
+    payload = {
+        "deck_summary": snapshot.get("deck_summary") or {},
+        "deck_total": snapshot.get("deck_total", 52),
+        "hand_size": snapshot.get("hand_size", len(snapshot.get("hand") or ()) or 8),
+        "back": snapshot.get("back"),
+        "ante": snapshot.get("ante"),
+        "round": snapshot.get("round"),
+        "jokers": jokers,
+        "poker_hands": poker_hands,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _splitmix64(state: int) -> tuple[int, int]:
+    state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return state, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+
+def _probe_seed(snapshot: dict[str, Any]) -> int:
+    h = 0xCBF29CE484222325
+    for token in (
+        str(snapshot.get("ante", 1)),
+        str(snapshot.get("round", 1)),
+        str(snapshot.get("back", "")),
+        _probe_cache_key(snapshot),
+    ):
+        for b in token.encode("utf-8"):
+            h ^= b
+            h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    _, out = _splitmix64(h)
+    return out
+
+
+def _reconstruct_probe_deck(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    ds = snapshot.get("deck_summary") or {}
+    if not isinstance(ds, dict):
+        ds = {}
+    rank_counts_raw = ds.get("full_deck_rank_counts") or []
+    rank_counts = [
+        max(0, int(rank_counts_raw[i])) if i < len(rank_counts_raw) else 4
+        for i in range(13)
+    ]
+    if not any(rank_counts):
+        rank_counts = [4] * 13
+    suit_counts_raw = ds.get("suit_counts") or []
+    suit_counts = [
+        max(0, int(suit_counts_raw[i])) if i < len(suit_counts_raw) else 13
+        for i in range(4)
+    ]
+    if not any(suit_counts):
+        suit_counts = [13] * 4
+    suit_remaining = list(suit_counts)
+    suit_cursor = 0
+    cards: list[dict[str, Any]] = []
+    for rank_idx, count in enumerate(rank_counts):
+        rank = _PROBE_RANKS[rank_idx]
+        for _ in range(count):
+            suit_idx = None
+            for offset in range(4):
+                cand = (suit_cursor + offset) % 4
+                if suit_remaining[cand] > 0:
+                    suit_idx = cand
+                    break
+            if suit_idx is None:
+                break
+            suit_remaining[suit_idx] -= 1
+            suit_cursor = (suit_idx + 1) % 4
+            cards.append(
+                {
+                    "index": len(cards),
+                    "sort_id": len(cards) + 1,
+                    "rank": rank,
+                    "suit": _PROBE_SUITS[suit_idx],
+                    "enhancement": None,
+                    "edition": None,
+                    "seal": None,
+                    "debuffed": False,
+                    "forced_selection": False,
+                    "base_chips": _RANK_NOMINAL_CHIPS.get(rank, 0.0),
+                }
+            )
+    cards.sort(
+        key=lambda c: (
+            _RANK_NUM.get(str(c.get("rank") or ""), 0),
+            _SUIT_CODE_0.get(str(c.get("suit") or ""), 0),
+            str(c.get("enhancement") or ""),
+            str(c.get("edition") or ""),
+            str(c.get("seal") or ""),
+            str(c.get("sort_id")),
+        )
+    )
+    for i, card in enumerate(cards):
+        card["index"] = i
+        card["sort_id"] = i + 1
+    return cards
+
+
+def _probe_snapshot_for_hand(
+    snapshot: dict[str, Any], hand: list[dict[str, Any]]
+) -> dict[str, Any]:
+    probe_snap = dict(snapshot)
+    probe_snap.update(
+        {
+            "phase": "selecting_hand",
+            "hand": hand,
+            "chips": 0.0,
+            "blind_chips": 0.0,
+            "hands_left": 2,
+            "discards_left": 0,
+            "blind": {
+                "key": None,
+                "name": "",
+                "is_boss": False,
+                "disabled": True,
+                "chips_required": 0.0,
+                "mouth_hand": None,
+                "eye_hands": [],
+            },
+        }
+    )
+    return probe_snap
+
+
+def _probe_baseline_hands(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    key = _probe_cache_key(snapshot)
+    cached = _PROBE_BASELINE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    deck = _reconstruct_probe_deck(snapshot)
+    if not deck:
+        _PROBE_BASELINE_CACHE[key] = []
+        return []
+    hand_size_raw = snapshot.get("hand_size")
+    try:
+        hand_size = int(hand_size_raw) if hand_size_raw is not None else 8
+    except (TypeError, ValueError):
+        hand_size = 8
+    hand_len = max(1, min(hand_size, len(deck)))
+    order = list(range(len(deck)))
+    state = _probe_seed(snapshot)
+    for i in range(len(order) - 1, 0, -1):
+        state, rnd = _splitmix64(state)
+        j = rnd % (i + 1)
+        order[i], order[j] = order[j], order[i]
+    hands: list[dict[str, Any]] = []
+    for k in range(4):
+        start = k * hand_len
+        if start + hand_len > len(order):
+            break
+        chosen = [dict(deck[idx]) for idx in order[start : start + hand_len]]
+        for i, card in enumerate(chosen):
+            card["index"] = i
+            card["forced_selection"] = False
+            card["debuffed"] = False
+            card["base_chips"] = _card_base_chips(card)
+        probe_snap = _probe_snapshot_for_hand(snapshot, chosen)
+        subsets = build_play_subsets_py(
+            probe_snap,
+            {"hand_size": len(chosen), "forced_hand_indices": [], "can_play_hand": True},
+        )
+        combat = subsets.get("combat")
+        if not isinstance(combat, dict):
+            continue
+        play_indices = [int(i) for i in (combat.get("play_indices") or [])]
+        if not play_indices:
+            continue
+        hands.append(
+            {
+                "hand": chosen,
+                "play_indices": play_indices,
+                "base_score": max(0.0, float(combat.get("expected_score", 0.0))),
+                "base_chips": max(0.0, float(combat.get("best_chips", 0.0))),
+                "base_mult": max(0.0, float(combat.get("best_mult", 0.0))),
+            }
+        )
+    if len(_PROBE_BASELINE_CACHE) >= _PROBE_BASELINE_CACHE_MAX:
+        _PROBE_BASELINE_CACHE.clear()
+    _PROBE_BASELINE_CACHE[key] = hands
+    return hands
+
+
+def _log_ratio_norm(after: float, base: float) -> float:
+    if not (math.isfinite(after) and math.isfinite(base)):
+        return float("nan")
+    delta = math.log1p(max(0.0, after)) - math.log1p(max(0.0, base))
+    return _clamp(delta, -10.0, 10.0) / 5.0
+
+
+def _probe_delta(
+    snapshot: dict[str, Any],
+    baseline: list[dict[str, Any]],
+    edit_jokers,
+) -> tuple[float, float, float]:
+    if not baseline:
+        return 0.0, 0.0, 0.0
+    sum_score = sum_chips = sum_mult = 0.0
+    count = 0
+    held = list(snapshot.get("jokers") or ())
+    for entry in baseline:
+        edited = edit_jokers(held)
+        if edited is None:
+            continue
+        probe_snap = _probe_snapshot_for_hand(snapshot, entry["hand"])
+        probe_snap["jokers"] = edited
+        score, _ht, _cnt, chips, mult = evaluate_hand_subset(
+            probe_snap, entry["play_indices"]
+        )
+        ds = _log_ratio_norm(score, entry["base_score"])
+        dc = _log_ratio_norm(chips, entry["base_chips"])
+        dm = _log_ratio_norm(mult, entry["base_mult"])
+        if not (math.isfinite(ds) and math.isfinite(dc) and math.isfinite(dm)):
+            continue
+        sum_score += ds
+        sum_chips += dc
+        sum_mult += dm
+        count += 1
+    if count <= 0:
+        return 0.0, 0.0, 0.0
+    n = float(count)
+    return sum_score / n, sum_chips / n, sum_mult / n
+
+
+def _is_joker_card(card: dict[str, Any]) -> bool:
+    set_name = str(card.get("set") or "").strip().lower()
+    if set_name == "joker":
+        return True
+    return str(card.get("key") or "").strip().lower().startswith("j_")
+
+
+def _offer_as_joker(offer: dict[str, Any], snapshot: dict[str, Any]) -> dict[str, Any]:
+    out = dict(offer)
+    out.setdefault("debuffed", False)
+    out.setdefault("eternal", False)
+    out.setdefault("perishable", False)
+    out.setdefault("perish_tally", 0.0)
+    out.setdefault("chips_val", 0.0)
+    out.setdefault("mult_val", 0.0)
+    out.setdefault("x_mult_val", 1.0)
+    out.setdefault("sell_cost", 0)
+    out.setdefault("key", str(offer.get("key") or "j_offer"))
+    return out
+
+
+def _probe_delta_for_joker_offer(
+    snapshot: dict[str, Any],
+    baseline: list[dict[str, Any]],
+    offer: dict[str, Any],
+) -> tuple[float, float, float]:
+    if not baseline:
+        return 0.0, 0.0, 0.0
+    held = list(snapshot.get("jokers") or ())
+    joker_limit = int(snapshot.get("joker_limit", 5) or 5)
+    offer_j = _offer_as_joker(offer, snapshot)
+    is_negative = _norm_edition(offer_j) == "negative"
+    full = len(held) >= joker_limit
+    if (not full) or is_negative:
+        return _probe_delta(snapshot, baseline, lambda js: [*js, offer_j])
+    best: tuple[float, float, float] | None = None
+    seen: list[dict[str, Any]] = []
+    for pos, held_j in enumerate(held):
+        if held_j.get("eternal"):
+            continue
+        if any(held_j == prev for prev in seen):
+            continue
+        seen.append(held_j)
+        delta = _probe_delta(
+            snapshot,
+            baseline,
+            lambda js, _pos=pos: [
+                *(j for idx, j in enumerate(js) if idx != _pos),
+                offer_j,
+            ],
+        )
+        if not all(math.isfinite(v) for v in delta):
+            continue
+        if best is None or delta[0] > best[0]:
+            best = delta
+    return best if best is not None else (0.0, 0.0, 0.0)
+
+
+def compute_physics_probe_py(
+    snapshot: dict[str, Any],
+    mask: dict[str, Any] | None = None,
+) -> tuple[dict[str, list[float]], dict[str, Any]]:
+    """Pure-Python public-state physics hint + probe detail fallback.
+
+    Mirrors the Rust ``compute_physics_hint`` / ``probe_detail_from_hands`` structure
+    from public snapshot summary fields: K=4 deterministic probe hands, best-play
+    baseline, held-joker drop deltas, and shop/pack joker offer log-ratio deltas.
+    """
+    del mask  # probe uses public snapshot state only
+    baseline = _probe_baseline_hands(snapshot)
+    hint: dict[str, list[float]] = {
+        "joker_drop_delta_score": [0.0] * 10,
+        "joker_drop_delta_chips": [0.0] * 10,
+        "joker_drop_delta_mult": [0.0] * 10,
+        "shop_delta_score": [0.0] * 8,
+        "shop_delta_chips": [0.0] * 8,
+        "shop_delta_mult": [0.0] * 8,
+        "pack_delta_score": [0.0] * 5,
+        "pack_delta_chips": [0.0] * 5,
+        "pack_delta_mult": [0.0] * 5,
+    }
+    jokers = list(snapshot.get("jokers") or ())
+    for idx in range(min(len(jokers), 10)):
+        if jokers[idx].get("eternal"):
+            continue
+        ds, dc, dm = _probe_delta(
+            snapshot,
+            baseline,
+            lambda js, _idx=idx: [
+                *(j for pos, j in enumerate(js) if pos != _idx),
+            ],
+        )
+        hint["joker_drop_delta_score"][idx] = ds
+        hint["joker_drop_delta_chips"][idx] = dc
+        hint["joker_drop_delta_mult"][idx] = dm
+
+    shop_items = list(snapshot.get("shop_items") or ())
+    for idx in range(min(len(shop_items), 8)):
+        offer = shop_items[idx]
+        if not isinstance(offer, dict) or not _is_joker_card(offer):
+            continue
+        ds, dc, dm = _probe_delta_for_joker_offer(snapshot, baseline, offer)
+        hint["shop_delta_score"][idx] = ds
+        hint["shop_delta_chips"][idx] = dc
+        hint["shop_delta_mult"][idx] = dm
+
+    pack_cards = list(snapshot.get("pack_cards") or ())
+    for idx in range(min(len(pack_cards), 5)):
+        offer = pack_cards[idx]
+        if not isinstance(offer, dict) or not _is_joker_card(offer):
+            continue
+        ds, dc, dm = _probe_delta_for_joker_offer(snapshot, baseline, offer)
+        hint["pack_delta_score"][idx] = ds
+        hint["pack_delta_chips"][idx] = dc
+        hint["pack_delta_mult"][idx] = dm
+
+    detail: dict[str, Any] = {
+        "base_score_mean": 0.0,
+        "base_chips_mean": 0.0,
+        "base_mult_mean": 0.0,
+        "shop_delta_score_min": 0.0,
+        "shop_delta_score_max": 0.0,
+        "shop_delta_score_mean": 0.0,
+        "shop_sell_required": False,
+    }
+    if baseline:
+        n = float(len(baseline))
+        detail["base_score_mean"] = (
+            sum(math.log1p(max(0.0, h["base_score"])) / 20.0 for h in baseline) / n
+        )
+        detail["base_chips_mean"] = (
+            sum(math.log1p(max(0.0, h["base_chips"])) / 16.0 for h in baseline) / n
+        )
+        detail["base_mult_mean"] = (
+            sum(math.log1p(max(0.0, h["base_mult"])) / 16.0 for h in baseline) / n
+        )
+    deltas = []
+    for idx in range(min(len(shop_items), 8)):
+        offer = shop_items[idx]
+        if not isinstance(offer, dict) or not _is_joker_card(offer):
+            continue
+        ds = hint["shop_delta_score"][idx]
+        if math.isfinite(ds):
+            deltas.append(ds)
+    if deltas:
+        detail["shop_delta_score_min"] = min(deltas)
+        detail["shop_delta_score_max"] = max(deltas)
+        detail["shop_delta_score_mean"] = sum(deltas) / float(len(deltas))
+        joker_limit = int(snapshot.get("joker_limit", 5) or 5)
+        detail["shop_sell_required"] = len(jokers) >= joker_limit
+    return hint, detail
+
+
+def build_physics_hint_py(
+    snapshot: dict[str, Any], mask: dict[str, Any] | None = None
+) -> dict[str, list[float]]:
+    return compute_physics_probe_py(snapshot, mask)[0]
+
+
+def build_probe_detail_py(
+    snapshot: dict[str, Any], mask: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    return compute_physics_probe_py(snapshot, mask)[1]
 
 
 def _ps_set(out: list[float], idx: int, value: float) -> None:

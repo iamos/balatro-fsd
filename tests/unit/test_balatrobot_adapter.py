@@ -2008,6 +2008,288 @@ class TorchCPUAdapterTest(unittest.TestCase):
         )
         self.assertEqual(cmd_f.params, {"card": 0, "targets": [2]})
 
+    def test_live_physics_hint_and_probe_detail_wired(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.schema import OperationMode
+        from balatro_fsd.strategy import rl_policy as rlp
+        from balatro_fsd.strategy.combat_physics import (
+            build_physics_summary_py,
+            compute_physics_probe_py,
+            estimate_boss_impact_py,
+        )
+
+        snapshot, mask = StateTranslator().translate(_shop_case()[0])
+        snapshot = copy.deepcopy(snapshot)
+        joker = {
+            "index": 0,
+            "sort_id": 900,
+            "key": "j_joker",
+            "name": "Joker",
+            "edition": None,
+            "sell_cost": 2,
+            "eternal": False,
+            "perishable": False,
+            "rental": False,
+            "debuffed": False,
+            "chips_val": 0.0,
+            "mult_val": 4.0,
+            "x_mult_val": 1.0,
+            "is_scaling": False,
+            "scaling_counter": 0.0,
+            "perish_tally": 0.0,
+        }
+        snapshot["jokers"] = [joker]
+        snapshot["joker_limit"] = 5
+        snapshot["shop_items"] = [
+            {
+                "index": 0,
+                "key": "c_fool",
+                "name": "The Fool",
+                "set": "Tarot",
+                "cost": 3,
+                "edition": None,
+                "chips_val": 0.0,
+                "mult_val": 0.0,
+                "x_mult_val": 0.0,
+                "is_scaling": False,
+                "scaling_counter": 0.0,
+                "eternal": False,
+                "perishable": False,
+                "rental": False,
+                "perish_tally": 0.0,
+                "rank": None,
+                "suit": None,
+                "base_chips": 0.0,
+                "is_playing_card": False,
+                "enhancement": None,
+                "seal": None,
+            },
+            {
+                **joker,
+                "index": 1,
+                "sort_id": 901,
+                "set": "Joker",
+                "cost": 2,
+                "name": "Joker Offer",
+            },
+        ]
+        snapshot["pack_cards"] = [
+            {
+                **joker,
+                "index": 0,
+                "sort_id": 902,
+                "set": "Joker",
+                "name": "Pack Joker",
+            }
+        ]
+        snapshot["phase"] = "shop"
+        mask["phase"] = "shop"
+        hint, detail = compute_physics_probe_py(snapshot, mask)
+        self.assertGreater(detail["base_score_mean"], 0.0)
+        self.assertNotEqual(hint["shop_delta_score"][1], 0.0)
+        self.assertNotEqual(hint["pack_delta_score"][0], 0.0)
+        self.assertNotEqual(hint["joker_drop_delta_score"][0], 0.0)
+
+        captured: dict[str, Any] = {}
+        orig_encode = rlp.encode_entity_tokens
+
+        def _spy(*args: Any, **kwargs: Any) -> Any:
+            captured["physics"] = kwargs.get("physics")
+            return orig_encode(*args, **kwargs)
+
+        with mock.patch.object(rlp, "encode_entity_tokens", side_effect=_spy):
+            decision = self.policy.decide(
+                snapshot, mask, mode=OperationMode.FSD, combat=None
+            )
+        self.assertIsNotNone(decision.action)
+        self.assertIsInstance(captured.get("physics"), dict)
+        phys = captured["physics"]
+        self.assertNotEqual(phys["shop_delta_score"][1], 0.0)
+        self.assertNotEqual(phys["pack_delta_score"][0], 0.0)
+        self.assertNotEqual(phys["joker_drop_delta_score"][0], 0.0)
+
+        _hint, boss_detail = estimate_boss_impact_py(snapshot)
+        expected_ps = build_physics_summary_py(
+            snapshot, None, None, boss_detail, probe_detail=detail
+        )
+        ps_t = self.policy._physics_summary_tensor(
+            snapshot,
+            None,
+            boss_detail=boss_detail,
+            probe_detail=detail,
+        )
+        self.assertIsNotNone(ps_t)
+        assert ps_t is not None
+        arr = ps_t[0].detach().cpu().tolist()
+        self.assertGreater(arr[26], 0.0)
+        self.assertGreater(arr[27], 0.0)
+        self.assertGreater(arr[28], 0.0)
+        self.assertNotEqual(arr[29], 0.0)
+        self.assertNotEqual(arr[30], 0.0)
+        self.assertNotEqual(arr[31], 0.0)
+        for idx in range(26, 33):
+            self.assertAlmostEqual(arr[idx], expected_ps[idx], places=6)
+
+    def test_pointer_live_dense_slots_and_shop_reroll_guard(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.schema import OperationMode
+
+        hand = _hand_cards_from_fixture()[:5]
+        jokers = [
+            _bcard(
+                "j_joker",
+                sort_id=700 + i,
+                set_name="JOKER",
+                label="Joker",
+                cost={"sell": 2, "buy": 2},
+            )
+            for i in range(7)
+        ]
+        consumables = [
+            _bcard("c_strength", sort_id=800, set_name="TAROT", label="Strength"),
+            _bcard("c_pluto", sort_id=801, set_name="PLANET", label="Pluto"),
+            _bcard("c_tower", sort_id=802, set_name="TAROT", label="Tower"),
+            _bcard("c_jupiter", sort_id=803, set_name="PLANET", label="Jupiter"),
+        ]
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=jokers,
+            consumables=consumables,
+            joker_limit=7,
+            consumable_limit=4,
+        )
+        snapshot, mask = StateTranslator().translate(gs)
+        snapshot = copy.deepcopy(snapshot)
+
+        # Only 6th joker sellable.
+        only_sell6 = copy.deepcopy(mask)
+        only_sell6.update(
+            {
+                "can_play_hand": False,
+                "can_discard": False,
+                "sellable_consumable_indices": [],
+                "usable_consumable_indices": [],
+                "usable_consumable_choices": [],
+                "sellable_joker_indices": [6],
+            }
+        )
+        dec6 = self.policy.decide(
+            snapshot, only_sell6, mode=OperationMode.FSD, combat=None
+        )
+        self.assertEqual(dec6.action, ["SellCard", "jokers", 6])
+        cmd6 = ActionTranslator().translate_one(
+            dec6.action, snapshot=snapshot, mask=only_sell6
+        )
+        self.assertEqual(cmd6.as_tuple(), ("sell", {"joker": 6}))
+
+        # Only 3rd targeted consumable (Strength) usable.
+        only_use2 = copy.deepcopy(mask)
+        only_use2.update(
+            {
+                "can_play_hand": False,
+                "can_discard": False,
+                "sellable_joker_indices": [],
+                "sellable_consumable_indices": [],
+                "usable_consumable_indices": [2],
+                "usable_consumable_choices": [{"index": 2, "targets": None}],
+            }
+        )
+        dec2 = self.policy.decide(
+            snapshot, only_use2, mode=OperationMode.FSD, combat=None
+        )
+        self.assertIsNotNone(dec2.action)
+        assert dec2.action is not None
+        self.assertEqual(dec2.action[:2], ["UseConsumable", 2])
+        self.assertIsInstance(dec2.action[2], list)
+        self.assertTrue(dec2.action[2])
+        cmd2 = ActionTranslator().translate_one(
+            dec2.action, snapshot=snapshot, mask=only_use2
+        )
+        self.assertEqual(
+            cmd2.as_tuple(), ("use", {"consumable": 2, "cards": dec2.action[2]})
+        )
+
+        # 4th non-targeted consumable (Jupiter) usable.
+        only_use3 = copy.deepcopy(mask)
+        only_use3.update(
+            {
+                "can_play_hand": False,
+                "can_discard": False,
+                "sellable_joker_indices": [],
+                "sellable_consumable_indices": [],
+                "usable_consumable_indices": [3],
+                "usable_consumable_choices": [{"index": 3, "targets": None}],
+            }
+        )
+        dec3 = self.policy.decide(
+            snapshot, only_use3, mode=OperationMode.FSD, combat=None
+        )
+        self.assertEqual(dec3.action, ["UseConsumable", 3, None])
+        cmd3 = ActionTranslator().translate_one(
+            dec3.action, snapshot=snapshot, mask=only_use3
+        )
+        self.assertEqual(cmd3.as_tuple(), ("use", {"consumable": 3}))
+
+        # Shop reroll cap: 3 executed Rerolls then Reroll selection forces NextRound.
+        shop_snap, shop_mask = StateTranslator().translate(_shop_case()[0])
+        shop_snap = copy.deepcopy(shop_snap)
+        shop_mask = copy.deepcopy(shop_mask)
+        orig_forward = self.policy.model.forward
+
+        def _force_reroll_forward(*args: Any, **kwargs: Any) -> Any:
+            out = dict(orig_forward(*args, **kwargs))
+            logits = out["policy_logits"].clone()
+            logits.fill_(-1000.0)
+            logits[:, 9] = 1000.0
+            out["policy_logits"] = logits
+            return out
+
+        self.policy._last_phase = ""
+        self.policy._last_shop_key = None
+        self.policy.rerolls_this_shop = 0
+        with mock.patch.object(
+            self.policy.model, "forward", side_effect=_force_reroll_forward
+        ):
+            for expected in (1, 2, 3):
+                dec = self.policy.decide(
+                    shop_snap, shop_mask, mode=OperationMode.FSD, combat=None
+                )
+                self.assertEqual(dec.action, ["Reroll"])
+                info = self.policy.last_reroll_guard_info
+                self.assertFalse(info["guard_overridden"])
+                self.assertEqual(info["rerolls_this_shop"], expected)
+            guarded = self.policy.decide(
+                shop_snap, shop_mask, mode=OperationMode.FSD, combat=None
+            )
+            self.assertEqual(guarded.action, ["NextRound"])
+            ginfo = self.policy.last_reroll_guard_info
+            self.assertTrue(ginfo["guard_overridden"])
+            self.assertEqual(ginfo["rerolls_this_shop"], 3)
+            self.assertEqual(ginfo["forced_action"], ["NextRound"])
+            self.assertEqual(ginfo["original_action"], ["Reroll"])
+            self.assertEqual(
+                ActionTranslator().translate_one(
+                    guarded.action, snapshot=shop_snap, mask=shop_mask
+                ).method,
+                "next_round",
+            )
+            # Next shop (new round key) resets reroll counter.
+            next_shop = copy.deepcopy(shop_snap)
+            next_shop["round"] = int(next_shop.get("round", 1)) + 1
+            dec_next = self.policy.decide(
+                next_shop, shop_mask, mode=OperationMode.FSD, combat=None
+            )
+            self.assertEqual(dec_next.action, ["Reroll"])
+            self.assertEqual(
+                self.policy.last_reroll_guard_info["rerolls_this_shop"], 1
+            )
+            self.assertFalse(
+                self.policy.last_reroll_guard_info["guard_overridden"]
+            )
+
     def test_zero_ulp_parity_canonical_vs_translated_all_phases(self) -> None:
         from balatro_fsd.schema import OperationMode
 
@@ -2139,11 +2421,15 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                 "hand_targets",
                 "target_source",
                 "target_mask",
+                "rerolls_this_shop",
+                "reroll_guard_overridden",
             ):
                 self.assertIn(key, line)
             self.assertIsInstance(line["hand_targets"], list)
             self.assertIn(line["target_source"], ("none", "model", "fallback"))
             self.assertIsInstance(line["target_mask"], int)
+            self.assertIsInstance(line["rerolls_this_shop"], int)
+            self.assertIsInstance(line["reroll_guard_overridden"], bool)
             self.assertGreaterEqual(line["inference_ms"], 0.0)
             self.assertGreaterEqual(line["rpc_ms"], 0.0)
             self.assertFalse(line["dry_run"])

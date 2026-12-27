@@ -12,6 +12,10 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import torch
 
+from balatro_fsd.bridge.balatrobot_adapter import (
+    SHOP_REROLL_CAP,
+    apply_shop_reroll_guard,
+)
 from balatro_fsd.card_targets import (
     build_pointer_card_metadata,
     decode_target_mask,
@@ -31,6 +35,7 @@ from balatro_fsd.strategy.combat_physics import (
     build_discard_subsets_py,
     build_physics_summary_py,
     build_play_subsets_py,
+    compute_physics_probe_py,
     estimate_boss_impact_py,
 )
 from balatro_fsd.training.checkpoint import checkpoint_obs_version, load_token_checkpoint
@@ -191,55 +196,202 @@ def _resolve_pointer_action(
 
 
 def _pointer_legal_masks(
-    snapshot: dict[str, Any], amask: list[bool] | tuple[bool, ...] | Any
+    snapshot: dict[str, Any],
+    amask: list[bool] | tuple[bool, ...] | Any,
+    mask: dict[str, Any] | None = None,
 ) -> tuple[list[bool], list[list[bool]]]:
-    """Derive pointer action-type and entity masks from the canonical 36-macro mask."""
+    """Derive canonical dense pointer action/entity masks (Rust pointer.rs layout).
+
+    Live ``mask`` provides full joker (10) / consumable (4) / shop (8) / pack (5)
+    legality beyond the 36-macro training mask caps; the macro mask remains the
+    fallback for callers that only supply ``amask``.
+    """
     at_mask = [False] * POINTER_NUM_ACTION_TYPES
     ent_mask = [
         [False] * POINTER_ENTITY_SEQ_LEN for _ in range(POINTER_NUM_ACTION_TYPES)
     ]
 
-    def bind(at: int, slot: int, macro_id: int) -> None:
+    def bind_slot(at: int, slot: int) -> None:
         if (
-            0 <= macro_id < len(amask)
-            and bool(amask[macro_id])
-            and 0 <= at < POINTER_NUM_ACTION_TYPES
+            0 <= at < POINTER_NUM_ACTION_TYPES
             and 0 <= slot < POINTER_ENTITY_SEQ_LEN
         ):
             at_mask[at] = True
             ent_mask[at][slot] = True
 
-    bind(0, 0, 0)
-    bind(1, 0, 1)
-    bind(2, 0, 2)
-    bind(3, 0, 3)
-    bind(4, 0, 4)
-    for i in range(4):
-        bind(5, 31 + i, 6 + i)
-        bind(6, 31 + i, 10 + i)
-    shop_items = snapshot.get("shop_items") or []
-    vouchers = snapshot.get("shop_vouchers") or []
-    boosters = snapshot.get("shop_boosters") or []
-    for i in range(min(len(vouchers), 2)):
-        bind(7, 31 + len(shop_items) + i, 14 + i)
-    for i in range(min(len(boosters), 2)):
-        slot = 31 + len(shop_items) + len(vouchers) + i
-        if slot < 39:
-            bind(8, slot, 16 + i)
-    bind(9, 0, 18)
-    bind(10, 0, 19)
-    pack_cards = snapshot.get("pack_cards") or []
-    for i in range(min(len(pack_cards), 5)):
-        bind(11, 39 + i, 20 + i)
-    bind(12, 0, 25)
-    jokers = snapshot.get("jokers") or []
-    for i in range(min(len(jokers), 5)):
-        bind(13, 17 + i, 26 + i)
-    consumables = snapshot.get("consumables") or []
-    for i in range(min(len(consumables), 2)):
-        bind(14, 27 + i, 34 + i)
-        bind(15, 27 + i, 31 + i)
-    bind(16, 0, 33)
+    def flag(mask_key: str, macro_id: int) -> bool:
+        if isinstance(mask, dict) and mask_key in mask:
+            return bool(mask.get(mask_key))
+        return 0 <= macro_id < len(amask) and bool(amask[macro_id])
+
+    def indices(mask_key: str, choices_key: str | None = None) -> list[int] | None:
+        if not isinstance(mask, dict):
+            return None
+        if mask_key not in mask:
+            if choices_key is None or choices_key not in mask:
+                return None
+        out: list[int] = []
+        for raw in mask.get(mask_key) or []:
+            try:
+                idx = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if idx not in out:
+                out.append(idx)
+        if choices_key is not None:
+            for choice in mask.get(choices_key) or []:
+                if not isinstance(choice, dict):
+                    continue
+                try:
+                    idx = int(choice.get("index"))
+                except (TypeError, ValueError):
+                    continue
+                if idx not in out:
+                    out.append(idx)
+        return out
+
+    if flag("can_select_blind", 0):
+        bind_slot(0, 0)
+    if flag("can_skip_blind", 1):
+        bind_slot(1, 0)
+    if flag("can_cash_out", 2):
+        bind_slot(2, 0)
+    if flag("can_play_hand", 3):
+        bind_slot(3, 0)
+    if flag("can_discard", 4):
+        bind_slot(4, 0)
+
+    shop_items = list(snapshot.get("shop_items") or [])
+    vouchers = list(snapshot.get("shop_vouchers") or [])
+    boosters = list(snapshot.get("shop_boosters") or [])
+    buyable = indices("buyable_shop_indices")
+    if buyable is None:
+        buyable = [
+            i
+            for i in range(min(len(shop_items), 8))
+            if 6 + i < len(amask) and bool(amask[6 + i])
+        ]
+    for idx in buyable:
+        if 0 <= idx < min(len(shop_items), 8):
+            bind_slot(5, 31 + idx)
+    buy_use = indices("buy_and_use_choices")
+    if buy_use is None:
+        buy_use = [
+            i
+            for i in range(min(len(shop_items), 8))
+            if 10 + i < len(amask) and bool(amask[10 + i])
+        ]
+    for idx in buy_use:
+        if 0 <= idx < min(len(shop_items), 8):
+            bind_slot(6, 31 + idx)
+    voucher_indices = indices("redeemable_voucher_indices")
+    if voucher_indices is None:
+        voucher_indices = [
+            i
+            for i in range(min(len(vouchers), 2))
+            if 14 + i < len(amask) and bool(amask[14 + i])
+        ]
+    for idx in voucher_indices:
+        slot = 31 + len(shop_items) + idx
+        if slot < 39 and 0 <= idx < len(vouchers):
+            bind_slot(7, slot)
+    booster_indices = indices("openable_booster_indices")
+    if booster_indices is None:
+        booster_indices = [
+            i
+            for i in range(min(len(boosters), 2))
+            if 16 + i < len(amask) and bool(amask[16 + i])
+        ]
+    for idx in booster_indices:
+        slot = 31 + len(shop_items) + len(vouchers) + idx
+        if slot < 39 and 0 <= idx < len(boosters):
+            bind_slot(8, slot)
+    if flag("can_reroll", 18):
+        bind_slot(9, 0)
+    if flag("can_next_round", 19):
+        bind_slot(10, 0)
+
+    pack_cards = list(snapshot.get("pack_cards") or [])
+    pickable = indices("pickable_pack_indices", "pickable_pack_choices")
+    if pickable is None:
+        pickable = [
+            i
+            for i in range(min(len(pack_cards), 5))
+            if 20 + i < len(amask) and bool(amask[20 + i])
+        ]
+    for idx in pickable:
+        if 0 <= idx < min(len(pack_cards), 5):
+            bind_slot(11, 39 + idx)
+    if flag("can_skip_pack", 25):
+        bind_slot(12, 0)
+
+    jokers = list(snapshot.get("jokers") or [])
+    sellable_jokers = indices("sellable_joker_indices")
+    if sellable_jokers is not None:
+        joker_indices = sellable_jokers
+    elif isinstance(mask, dict):
+        joker_indices = []
+    else:
+        joker_indices = []
+        any_sell_joker_macro = any(
+            26 + i < len(amask) and bool(amask[26 + i]) for i in range(5)
+        )
+        for i, joker in enumerate(jokers[:10]):
+            if i < 5 and 26 + i < len(amask) and bool(amask[26 + i]):
+                joker_indices.append(i)
+            elif (
+                i >= 5
+                and any_sell_joker_macro
+                and not (isinstance(joker, dict) and joker.get("eternal"))
+            ):
+                joker_indices.append(i)
+    for idx in joker_indices:
+        if 0 <= idx < min(len(jokers), 10):
+            bind_slot(13, 17 + idx)
+
+    consumables = list(snapshot.get("consumables") or [])
+    sellable_cons = indices("sellable_consumable_indices")
+    if sellable_cons is None:
+        if isinstance(mask, dict):
+            sellable_cons = []
+        else:
+            any_sell_cons_macro = any(
+                34 + i < len(amask) and bool(amask[34 + i]) for i in range(2)
+            )
+            sellable_cons = []
+            for i in range(min(len(consumables), 4)):
+                if i < 2 and 34 + i < len(amask) and bool(amask[34 + i]):
+                    sellable_cons.append(i)
+                elif i >= 2 and any_sell_cons_macro:
+                    sellable_cons.append(i)
+    for idx in sellable_cons:
+        if 0 <= idx < min(len(consumables), 4):
+            bind_slot(14, 27 + idx)
+    usable_cons = indices("usable_consumable_indices", "usable_consumable_choices")
+    if usable_cons is None:
+        if isinstance(mask, dict):
+            usable_cons = []
+        else:
+            any_use_cons_macro = any(
+                31 + i < len(amask) and bool(amask[31 + i]) for i in range(2)
+            )
+            usable_cons = []
+            for i, cons in enumerate(consumables[:4]):
+                if isinstance(cons, dict) and (
+                    cons.get("debuffed") is True
+                    or cons.get("usable") is False
+                    or cons.get("can_use") is False
+                ):
+                    continue
+                if i < 2 and 31 + i < len(amask) and bool(amask[31 + i]):
+                    usable_cons.append(i)
+                elif i >= 2 and any_use_cons_macro:
+                    usable_cons.append(i)
+    for idx in usable_cons:
+        if 0 <= idx < min(len(consumables), 4):
+            bind_slot(15, 27 + idx)
+    if flag("can_reroll_boss", 33):
+        bind_slot(16, 0)
     return at_mask, ent_mask
 
 
@@ -394,6 +546,10 @@ class TokenTransformerPolicy:
                 )
         self.model.eval()
         self.last_card_target_info: dict[str, Any] = {}
+        self.last_reroll_guard_info: dict[str, Any] = {}
+        self.rerolls_this_shop: int = 0
+        self._last_phase: str = ""
+        self._last_shop_key: tuple[Any, ...] | None = None
 
     @property
     def name(self) -> str:
@@ -422,6 +578,7 @@ class TokenTransformerPolicy:
         *,
         play_summary: dict[str, Any] | None = None,
         boss_detail: dict[str, Any] | None = None,
+        probe_detail: dict[str, Any] | None = None,
         override: list[float] | torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         if not self.use_physics_skip:
@@ -436,7 +593,13 @@ class TokenTransformerPolicy:
         else:
             if boss_detail is None:
                 _, boss_detail = estimate_boss_impact_py(snapshot)
-            raw = build_physics_summary_py(snapshot, combat, play_summary, boss_detail)
+            raw = build_physics_summary_py(
+                snapshot,
+                combat,
+                play_summary,
+                boss_detail,
+                probe_detail=probe_detail,
+            )
             values = [float(x) for x in raw[: self.physics_skip_dim]]
         if len(values) < self.physics_skip_dim:
             values.extend([0.0] * (self.physics_skip_dim - len(values)))
@@ -538,11 +701,30 @@ class TokenTransformerPolicy:
         physics_summary: list[float] | torch.Tensor | None = None,
         boss_impact: dict[str, Any] | None = None,
         physics_hint: dict[str, Any] | None = None,
+        probe_detail: dict[str, Any] | None = None,
     ) -> ActionDecision:
         t0 = time.perf_counter()
         self.last_card_target_info = {}
+        self.last_reroll_guard_info = {}
         phase = str(snapshot.get("phase") or "")
         is_selecting = phase == "selecting_hand"
+        is_shop = phase == "shop"
+        if is_shop:
+            shop_key = (snapshot.get("ante"), snapshot.get("round"))
+            if self._last_phase != "shop" or (
+                self._last_shop_key is not None and shop_key != self._last_shop_key
+            ):
+                self.rerolls_this_shop = 0
+            self._last_shop_key = shop_key
+        else:
+            self.rerolls_this_shop = 0
+            self._last_shop_key = None
+        if physics_hint is None or probe_detail is None:
+            computed_hint, computed_detail = compute_physics_probe_py(snapshot, mask)
+            if physics_hint is None:
+                physics_hint = computed_hint
+            if probe_detail is None:
+                probe_detail = computed_detail
 
         if is_selecting:
             if play_subsets is None and (
@@ -576,6 +758,7 @@ class TokenTransformerPolicy:
             combat,
             play_summary=play_summary,
             boss_detail=boss_detail,
+            probe_detail=probe_detail,
             override=physics_summary,
         )
         is_pointer = self.policy_head_mode == "pointer_v1"
@@ -584,7 +767,7 @@ class TokenTransformerPolicy:
         card_meta: dict[str, list[int]] | None = None
         card_meta_tensors: dict[str, torch.Tensor] | None = None
         if is_pointer:
-            at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask)
+            at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask, mask)
             card_meta = build_pointer_card_metadata(snapshot, mask)
             card_meta_tensors = {
                 key: torch.tensor([values], dtype=torch.long, device=self.device)
@@ -746,6 +929,16 @@ class TokenTransformerPolicy:
                 if resolved is None:
                     continue
                 act, label = resolved
+                guard_overridden = False
+                if is_shop and at == 9 and self.rerolls_this_shop >= SHOP_REROLL_CAP:
+                    guarded_action, guard_overridden = apply_shop_reroll_guard(
+                        act,
+                        phase=phase,
+                        rerolls_this_shop=self.rerolls_this_shop,
+                    )
+                    act = guarded_action
+                    if guard_overridden:
+                        label = "Next Round (Reroll guard)"
                 if chosen_action is None:
                     chosen_action = act
                     self.last_card_target_info = {
@@ -760,6 +953,15 @@ class TokenTransformerPolicy:
                         ),
                         "target_source": target_source,
                     }
+                    if guard_overridden:
+                        self.last_reroll_guard_info = {
+                            "guard_overridden": True,
+                            "rerolls_this_shop": int(self.rerolls_this_shop),
+                            "cap": SHOP_REROLL_CAP,
+                            "forced_action": ["NextRound"],
+                            "original_action": ["Reroll"],
+                            "phase": phase,
+                        }
                 proposals.append(
                     ActionProposal(
                         action=act,
@@ -775,14 +977,32 @@ class TokenTransformerPolicy:
                     legal_ids, key=lambda i: float(probs[i].item()), reverse=True
                 )
                 for rank_idx, macro_id in enumerate(ranked[:3]):
+                    guard_overridden = False
                     if macro_id == 3 and chosen_play_indices:
                         act, label = ["PlayHand", list(chosen_play_indices)], "Play Hand"
                     elif macro_id == 4 and chosen_disc_indices:
                         act, label = ["Discard", list(chosen_disc_indices)], "Discard"
                     else:
                         act, label = macro_id_to_action(macro_id, snapshot, mask)
+                    if is_shop and macro_id == 18 and self.rerolls_this_shop >= SHOP_REROLL_CAP:
+                        act, guard_overridden = apply_shop_reroll_guard(
+                            act,
+                            phase=phase,
+                            rerolls_this_shop=self.rerolls_this_shop,
+                        )
+                        if guard_overridden:
+                            label = "Next Round (Reroll guard)"
                     if rank_idx == 0:
                         chosen_action = act
+                        if guard_overridden:
+                            self.last_reroll_guard_info = {
+                                "guard_overridden": True,
+                                "rerolls_this_shop": int(self.rerolls_this_shop),
+                                "cap": SHOP_REROLL_CAP,
+                                "forced_action": ["NextRound"],
+                                "original_action": ["Reroll"],
+                                "phase": phase,
+                            }
                     proposals.append(
                         ActionProposal(
                             action=act,
@@ -791,6 +1011,26 @@ class TokenTransformerPolicy:
                             label=label,
                         )
                     )
+        if is_shop:
+            if chosen_action and str(chosen_action[0]) == "Reroll":
+                self.rerolls_this_shop += 1
+                if not self.last_reroll_guard_info:
+                    self.last_reroll_guard_info = {
+                        "guard_overridden": False,
+                        "rerolls_this_shop": int(self.rerolls_this_shop),
+                        "cap": SHOP_REROLL_CAP,
+                        "forced_action": None,
+                        "phase": phase,
+                    }
+            elif not self.last_reroll_guard_info:
+                self.last_reroll_guard_info = {
+                    "guard_overridden": False,
+                    "rerolls_this_shop": int(self.rerolls_this_shop),
+                    "cap": SHOP_REROLL_CAP,
+                    "forced_action": None,
+                    "phase": phase,
+                }
+        self._last_phase = phase
         latency_ms = (time.perf_counter() - t0) * 1000.0
         decision = ActionDecision(
             schema_version=SCHEMA_VERSION,
