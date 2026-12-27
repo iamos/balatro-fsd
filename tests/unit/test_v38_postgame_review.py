@@ -78,13 +78,11 @@ class TestV38SeedIsolation(unittest.TestCase):
             "",
         )
         for seed in bad_seeds:
-            with self.subTest(seed=seed):
-                with self.assertRaises(ValueError):
-                    validate_exit_train_seed(seed)
+            with self.subTest(seed=seed), self.assertRaises(ValueError):
+                validate_exit_train_seed(seed)
         for start, count in ((-1, 1), (0, 0), (1995, 10), (2000, 1), (0, 2001)):
-            with self.subTest(start=start, count=count):
-                with self.assertRaises(ValueError):
-                    validate_exit_train_seed_range(start, count)
+            with self.subTest(start=start, count=count), self.assertRaises(ValueError):
+                validate_exit_train_seed_range(start, count)
 
 
 class TestV38SignificanceFilter(unittest.TestCase):
@@ -342,7 +340,7 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
             def start_closed_loop_rollout(
                 self,
                 mode,
-                row_indices,
+                _row_indices,
                 at_arr,
                 slot_arr,
                 cm_arr,
@@ -1116,9 +1114,8 @@ class TestV38SmokeCLI(unittest.TestCase):
         from balatro_fsd.review.postgame_review import _passes_min_orig_pwin
 
         for bad in (0, -1, 9):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ValueError):
-                    ReviewConfig(sell_multi_round_blinds=bad).validate()
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ReviewConfig(sell_multi_round_blinds=bad).validate()
         for ok in (1, 2, 3, 8):
             with self.subTest(ok=ok):
                 ReviewConfig(sell_multi_round_blinds=ok).validate()

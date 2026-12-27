@@ -396,6 +396,94 @@ impl NativeEvalArenaCore {
         self.active_slot_indices.is_empty()
     }
 
+    /// Opt-in postmortem capture: record the final canonical StateSnapshot for
+    /// every completed episode. Default OFF keeps existing evaluation behavior.
+    pub fn enable_postmortem_capture(&mut self) {
+        for slot in &mut self.slots {
+            slot.capture_postmortem = true;
+        }
+    }
+
+    /// Drain captured postmortem records as a JSON array string (used only when
+    /// postmortem capture is enabled from Python).
+    pub fn take_postmortem_records_json(&mut self) -> String {
+        let mut records: Vec<Value> = Vec::new();
+        for slot in &mut self.slots {
+            records.append(&mut slot.postmortem_records);
+        }
+        serde_json::to_string(&records).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// Deterministically replay saved pointer action history for one seed using
+    /// a fresh EvalSlot with the same config and return final snapshot JSON.
+    pub fn replay_pointer_actions_json(
+        &self,
+        seed: &str,
+        action_types: &[u8],
+        entity_slots: &[u8],
+        card_masks: &[u32],
+        target_masks: &[u32],
+    ) -> Result<String, String> {
+        if seed.is_empty() {
+            return Err("replay seed must be non-empty".to_string());
+        }
+        if action_types.len() != entity_slots.len()
+            || action_types.len() != card_masks.len()
+            || action_types.len() != target_masks.len()
+        {
+            return Err("replay action buffer lengths must match".to_string());
+        }
+        let mut slot = EvalSlot::new();
+        slot.optimize_order = self.optimize_order;
+        slot.token_version = self.token_version;
+        slot.token = EntityTokens::zeroed_for(self.token_version);
+        slot.capture_postmortem = true;
+        let hard_seeds = vec![seed.to_string()];
+        let cfg = ArenaCfg {
+            n_games: 1,
+            seed_offset: 0,
+            seed_prefix: "",
+            hard_seeds: &hard_seeds,
+            stake: self.stake,
+            back: self.back,
+            max_steps: self.max_steps,
+            num_macro_actions: self.num_macro_actions,
+            stop_on_win: self.stop_on_win,
+        };
+        let next_idx = AtomicUsize::new(0);
+        slot.start_next_game_guarded(&next_idx, cfg)?;
+        for i in 0..action_types.len() {
+            if !slot.active {
+                return Err(format!(
+                    "replay finished before action index {i} ({} actions provided)",
+                    action_types.len()
+                ));
+            }
+            let _ = slot.step_pointer_action_internal(
+                action_types[i] as usize,
+                entity_slots[i] as usize,
+                card_masks[i],
+                target_masks[i],
+                &next_idx,
+                cfg,
+            )?;
+        }
+        if let Some(record) = slot.postmortem_records.last() {
+            return serde_json::to_string(record).map_err(|e| e.to_string());
+        }
+        if let Some(ref game) = slot.game {
+            let snapshot =
+                serde_json::to_value(extract_snapshot(game)).map_err(|e| e.to_string())?;
+            return serde_json::to_string(&json!({
+                "seed": seed,
+                "won": snapshot.get("won").and_then(|v| v.as_bool()).unwrap_or(false),
+                "snapshot": snapshot,
+            }))
+            .map_err(|e| e.to_string());
+        }
+        Err("replay produced no final snapshot".to_string())
+    }
+
     /// Start a stateful public-state-only closed-loop rollout batch from the current active
     /// slots (independent shuffled worlds per row/candidate). No arena state is mutated.
     #[allow(clippy::too_many_arguments)]

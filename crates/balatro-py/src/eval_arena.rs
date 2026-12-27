@@ -106,6 +106,37 @@ impl NativeEvalArena {
         self.inner.is_done()
     }
 
+    pub(super) fn enable_postmortem_capture(&mut self) {
+        self.inner.enable_postmortem_capture();
+    }
+
+    pub(super) fn take_postmortem_records_json(&mut self) -> String {
+        self.inner.take_postmortem_records_json()
+    }
+
+    #[pyo3(signature = (seed, action_types, entity_slots, card_masks, target_masks))]
+    pub(super) fn replay_pointer_actions_json(
+        &self,
+        py: Python<'_>,
+        seed: String,
+        action_types: Vec<u8>,
+        entity_slots: Vec<u8>,
+        card_masks: Vec<u32>,
+        target_masks: Vec<u32>,
+    ) -> PyResult<String> {
+        let inner = &self.inner;
+        py.detach(|| {
+            inner.replay_pointer_actions_json(
+                &seed,
+                &action_types,
+                &entity_slots,
+                &card_masks,
+                &target_masks,
+            )
+        })
+        .map_err(value_error)
+    }
+
     #[pyo3(signature = (
         mode, row_indices, action_types, entity_slots, card_masks, target_masks, counts,
         max_candidates, worlds_per_candidate, max_play_actions = 4, max_steps = 32,

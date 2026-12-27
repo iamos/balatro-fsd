@@ -9,6 +9,8 @@ canonical dual-gate seed prefixes (`FSD_BENCH_0..499`, `BLIND_GEN{N}_0..499`).
 from __future__ import annotations
 
 import argparse
+import contextlib
+import gzip
 import json
 import math
 import os
@@ -25,6 +27,10 @@ from balatro_fsd._native import (
     NativeEvalArena,
     encode_entity_tokens_json,
     estimate_boss_impact_json,
+)
+from balatro_fsd.review.postmortem import (
+    build_postmortem_record,
+    write_postmortem_record,
 )
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
@@ -59,10 +65,8 @@ from balatro_fsd.training.token_model import (
 )
 from balatro_fsd.training.token_online import (
     POINTER_ENTITY_ACTION_TYPES,
-    checkpoint_policy_head_mode,
     ensure_obs_version_match,
     ensure_policy_head_mode_match,
-    flat_group_arrays,
     load_token_checkpoint,
     native_token_tensors,
     sample_pointer_policy,
@@ -682,6 +686,63 @@ def _run_student_pointer_native(
         f"obs_version={requested_version}",
         flush=True,
     )
+    save_postmortem = getattr(args, "save_postmortem", None)
+    pm_fh = None
+    pm_stack = contextlib.ExitStack()
+    pm_states: dict[str, dict[str, Any]] = {}
+    pm_written = 0
+    pm_source = "p_win_prob"
+    pm_phase_names = (
+        "blind_select",
+        "selecting_hand",
+        "round_eval",
+        "shop",
+        "pack_opening",
+        "game_over",
+    )
+    if save_postmortem:
+        pm_path = Path(str(save_postmortem))
+        if pm_path.parent != Path(""):
+            pm_path.parent.mkdir(parents=True, exist_ok=True)
+        pm_fh = pm_stack.enter_context(
+            gzip.open(  # noqa: SIM115 - closed via ExitStack
+                pm_path, "wt", encoding="utf-8"
+            )
+        )
+        arena.enable_postmortem_capture()
+
+    def _drain_postmortem() -> None:
+        nonlocal pm_written
+        if pm_fh is None:
+            return
+        raw_records = json.loads(arena.take_postmortem_records_json())
+        for rec in raw_records:
+            seed = str(rec.get("seed", ""))
+            st = pm_states.pop(seed, None)
+            if bool(rec.get("won", False)):
+                continue
+            actions = st["actions"] if st is not None else []
+            trajectory = st["trajectory"] if st is not None else []
+            snapshot = rec.get("snapshot")
+            if not isinstance(snapshot, dict):
+                continue
+            pm_record = build_postmortem_record(
+                seed=seed,
+                deck=str(getattr(args, "deck", "b_red") or "b_red"),
+                back=getattr(args, "back", None),
+                stake=int(args.stake),
+                obs_version=requested_version,
+                max_steps=int(args.max_steps),
+                stop_on_win=bool(getattr(args, "stop_on_win", False)),
+                optimize_order=bool(getattr(args, "optimize_order", False)),
+                action_history=actions,
+                trajectory=trajectory,
+                raw_snapshot=snapshot,
+                pwin_source=pm_source,
+            )
+            write_postmortem_record(pm_fh, pm_record)
+            pm_written += 1
+
     while not arena.is_done:
         k = int(arena.write_batch_into(obs, masks))
         if k <= 0:
@@ -916,6 +977,53 @@ def _run_student_pointer_native(
                 )
             if repr_collector is not None and not repr_collector.is_full():
                 repr_collector.record_batch(out, pad_t, phases_k)
+            if pm_fh is not None:
+                if "p_win_prob" in out:
+                    pm_pwin = (
+                        out["p_win_prob"].detach().float().cpu().numpy().reshape(-1)
+                    )
+                    pm_source = "p_win_prob"
+                elif "value" in out:
+                    pm_val = out["value"].detach().float().cpu().numpy().reshape(-1)
+                    pm_pwin = pm_val[:k] if pm_val.size >= k else np.full((k,), np.nan)
+                    pm_source = "value"
+                else:
+                    pm_pwin = np.full((k,), np.nan, dtype=np.float32)
+                    pm_source = "none"
+                pm_phase_idx = np.argmax(global_f[:k, :6], axis=1)
+                pm_round = np.rint(
+                    global_f[:k, 7].astype(np.float64) * 24.0
+                ).astype(np.int64)
+                for row, seed_id in enumerate(active_seeds_k):
+                    st = pm_states.setdefault(
+                        str(seed_id), {"actions": [], "trajectory": []}
+                    )
+                    step = len(st["actions"])
+                    at_val = int(actions_np[row])
+                    phase_val = (
+                        pm_phase_names[int(pm_phase_idx[row])]
+                        if 0 <= int(pm_phase_idx[row]) < len(pm_phase_names)
+                        else "unknown"
+                    )
+                    st["trajectory"].append(
+                        {
+                            "step": step,
+                            "phase": phase_val,
+                            "round": int(pm_round[row]),
+                            "p_win": float(pm_pwin[row])
+                            if row < pm_pwin.size
+                            else float("nan"),
+                            "action_type": at_val,
+                        }
+                    )
+                    st["actions"].append(
+                        {
+                            "action_type": at_val,
+                            "entity_slot": int(np.uint8(entity_slots_np[row])),
+                            "card_mask": int(np.uint32(card_masks[row])),
+                            "target_mask": int(np.uint32(card_targets_np[row])),
+                        }
+                    )
         batch_ms = (time.perf_counter() - t_dec) * 1000.0
         arena.step_batch_pointer(
             actions_np.astype(np.uint8),
@@ -924,6 +1032,8 @@ def _run_student_pointer_native(
             np.ascontiguousarray(card_targets_np.astype(np.uint32)),
             batch_latency_ms=batch_ms,
         )
+        if pm_fh is not None:
+            _drain_postmortem()
         steps_done += k
         batches += 1
         if batches % 200 == 0:
@@ -933,6 +1043,12 @@ def _run_student_pointer_native(
                 flush=True,
             )
 
+    if pm_fh is not None:
+        _drain_postmortem()
+        pm_stack.close()
+        pm_fh = None
+    else:
+        pm_stack.close()
     summary = json.loads(arena.summary_json())
     outcomes_list = summary.get("outcomes") or []
     missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
@@ -1064,6 +1180,11 @@ def _run_student_pointer_native(
         "card_telemetry": summary.get("card_telemetry"),
         "outcomes": summary.get("outcomes", []),
     }
+    if save_postmortem:
+        result["postmortem"] = {
+            "file": Path(str(save_postmortem)).name,
+            "lost_records": int(pm_written),
+        }
     return result
 
 
@@ -1276,6 +1397,15 @@ def main() -> None:
         default=None,
         help="Optional physics_summary width override on load.",
     )
+    parser.add_argument(
+        "--save-postmortem",
+        type=Path,
+        default=None,
+        help=(
+            "Opt-in loss-episode postmortem sidecar path (.jsonl.gz); streams "
+            "read-only snapshot/action-history diagnostics; default None (OFF)."
+        ),
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1299,6 +1429,8 @@ def main() -> None:
         raw_cfg, requested_head_mode, source=str(args.checkpoint)
     )
     effective_head_mode = requested_head_mode
+    if getattr(args, "save_postmortem", None) and effective_head_mode != "pointer_v1":
+        raise ValueError("--save-postmortem requires --policy-head-mode pointer_v1")
     want_post_readout = bool(getattr(args, "use_post_readout_queries", False))
     want_num_queries = int(getattr(args, "num_readout_queries", 4) or 4)
     want_split_heads = bool(getattr(args, "use_split_phase_heads", False))
@@ -1380,12 +1512,14 @@ def main() -> None:
         parity_model, _ = load_token_model(args.parity_checkpoint, device)
         parity_model.use_bf16_autocast = False
         parity_model.eval()
-        if effective_head_mode == "pointer_v1":
-            if getattr(parity_model, "policy_head_mode", "") != "pointer_v1":
-                raise RuntimeError(
-                    "--parity-checkpoint must be a pointer_v1 checkpoint when evaluating "
-                    "pointer_v1"
-                )
+        if (
+            effective_head_mode == "pointer_v1"
+            and getattr(parity_model, "policy_head_mode", "") != "pointer_v1"
+        ):
+            raise RuntimeError(
+                "--parity-checkpoint must be a pointer_v1 checkpoint when evaluating "
+                "pointer_v1"
+            )
     teacher = None
     if args.compare_teacher:
         from sb3_contrib import MaskablePPO
