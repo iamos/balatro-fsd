@@ -10,6 +10,10 @@
 3. **`jackdaw-balatro` 0-diff 의존**: 루트 `Cargo.toml`이 `jackdaw-core` 및 `jackdaw-data`를 공개 upstream 저장소(`TylerFlar/jackdaw-balatro`)의 고정 커밋(`rev`) git dependency로 참조하며, 원본 게임 엔진 저장소는 수정하지 않습니다.
 4. **Safety / Panic Isolation**: `Cargo.toml` release profile은 `panic = "unwind"`를 유지합니다(worker `catch_unwind` panic 격리/`upstream_panic_resets` 필수). `softmax`/KL/HL-Gauss/GAE는 fp32를 유지하며 `policy_math` masked 헬퍼는 `.float()`를 내부 강제합니다.
 5. **Sealed Holdout / Postmortem**: `SEALED_HOLDOUT*`/`GOLD_HOLDOUT*` 시드 prefix는 postmortem 사이드카 저장(`build_postmortem_record`/`write_postmortem_record`, `eval_token_transformer.py --save-postmortem`)에서 차단됩니다. Postmortem은 diagnostic-only이며 학습/탐색 입력으로 사용하지 않습니다.
+6. **Lexicographic Optimization & Tie-Breaker**: 1순위 목적함수는 순수 Ante 8 승리(`+1.0`)로 탐사의 순수성을 유지합니다. 무한 탐사로도 유일해가 결정되지 않는 동률 구간(특히 `P(Win)=0` 패배 구간)에는 2순위 tie-breaker를 명시적으로 설계해 자폭/패닉 매도를 차단하며, 모든 tie-breaker는 (a) 지배성 불변(`ε << 1`), (b) 할인율(`gamma`) 방향 일치(조기 사망 유인 0인 음수 패널티 우선), (c) 비해킹성(분모 축소 착시 불가) 3조건을 충족해야 합니다.
+7. **Metric & Reward Red-Team Rule**: 새 보조 지표·보상을 도입하기 전에 직전 행동(조커 매도 등)으로 분모를 줄여 `1.0` 착시를 만들 수 있는지 먼저 검증합니다. 전투 노력 진단은 `effort_current` 단독 사용을 금지하고 블라인드 진입 스냅샷 기준 `final_hand_effort_retained` + `joker_count_drop` + `final_blind_score_ratio`를 함께 확인하며, 학습 보상은 라운드 전체 비율 기반 음수 패널티 `-coef * (1 - clamp(chips/required, 0, 1))`만 사용합니다.
+8. **Theory-First & Safe Migration**: 기존 코드 제약(예: HL-Gauss `v_min=0.0`, 레거시 heuristic 혼재) 때문에 양수 패배 보너스·문서 스코프 축소 같은 우회안으로 타협하지 않습니다. 이론에 맞게 코드를 수정하되 체크포인트 메타데이터 명시, 안전 전환(`reproject_hl_gauss_value_head`, Cargo feature 격리), 수치 단위 테스트를 항상 세트로 구현합니다.
+9. **Promote Validated Flags to Default**: 신규 실험 플래그는 1세대 실전 검증 전까지만 opt-in으로 두고, 우위가 증명되면 즉시 표준 기본값(`STANDARD_DEFAULTS`)으로 승격하며 사장된 구세대 플래그는 과감히 제거합니다.
 
 > 라이브 브릿지(`mods/balatro_fsd_bridge`)는 단일 FSD 코어 위에서 `OperationMode`(`advisor` / `autopilot` / `fsd`)로 실행 권한만 제어합니다.
 
