@@ -165,6 +165,13 @@ NONCOMBAT_EXPLORATION_CATEGORIES: frozenset[str] = frozenset(
         CATEGORY_BLIND_SELECT,
     }
 )
+# 0-heuristic non-sell action-type universe for non-combat exploration
+# (public phase + legal mask only; no joker name/tier/price rules).
+NONCOMBAT_EXPLORATION_ACTION_TYPES: dict[str, frozenset[int]] = {
+    CATEGORY_SHOP_DECISION: frozenset({5, 7, 8, 9, 10}),
+    CATEGORY_PACK_OPENING: frozenset({11, 12}),
+    CATEGORY_BLIND_SELECT: frozenset({0, 1}),
+}
 NONCOMBAT_ANTE_BUCKETS: tuple[int, ...] = (1, 2, 3, 4, 5)  # 5 means 5+
 
 BALANCED_COMBAT_CATEGORIES: frozenset[str] = frozenset(
@@ -993,7 +1000,7 @@ def _inject_noncombat_exploration_candidates(
     elif category_s == CATEGORY_PACK_OPENING:
         required_types = [12, 11]  # skip_pack/pick_pack_item
     elif category_s == CATEGORY_BLIND_SELECT:
-        required_types = [0, 1, 16]  # select_blind/skip_blind/reroll_boss
+        required_types = [0, 1]  # select_blind/skip_blind
 
     mandatory_actions: list[PointerAction] = []
     extra_actions: list[PointerAction] = []
@@ -1127,8 +1134,10 @@ def build_policy_candidates(
 
     When ``noncombat_category`` is one of shop_decision/pack_opening/blind_select
     and ``noncombat_exploration_injection=True``, the candidate budget expands to
-    ``max(candidates_m, noncombat_candidates_m)`` and missing legal-space actions
-    are injected without strategy heuristics (requires ``public_obs``).
+    ``max(candidates_m, noncombat_candidates_m)``, non-original candidates are
+    restricted to the 0-heuristic non-sell legal action-type universe
+    (``NONCOMBAT_EXPLORATION_ACTION_TYPES``; original action always retained),
+    and missing legal-space actions are injected (requires ``public_obs``).
     """
     if np is None:
         raise RuntimeError("numpy is required for candidate selection")
@@ -1143,6 +1152,11 @@ def build_policy_candidates(
     )
     if noncombat_enabled:
         m = max(m, int(noncombat_candidates_m or m))
+    allowed_noncombat_types: frozenset[int] | None = (
+        NONCOMBAT_EXPLORATION_ACTION_TYPES.get(str(noncombat_category))
+        if noncombat_enabled
+        else None
+    )
     lp_type_arr = np.asarray(lp_type, dtype=np.float64).reshape(-1)
     lp_ent_arr = np.asarray(lp_ent, dtype=np.float64).reshape(
         NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN
@@ -1195,6 +1209,11 @@ def build_policy_candidates(
         if key in seen or key[0] < 0 or key[0] >= NUM_POINTER_ACTION_TYPES:
             return
         if not bool(at_legal_local[key[0]]):
+            return
+        if (
+            allowed_noncombat_types is not None
+            and int(key[0]) not in allowed_noncombat_types
+        ):
             return
         if not isfinite(score):
             return

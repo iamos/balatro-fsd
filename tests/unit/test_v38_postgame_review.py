@@ -633,6 +633,55 @@ class TestV38InflectionAndCandidates(unittest.TestCase):
         self.assertEqual(injected[1].action.action_type, 5)
         self.assertTrue(all(c.policy_logp is not None for c in injected))
 
+        # Non-combat exploration universe excludes SellJoker/SellConsumable even
+        # when they rank high in the policy; original action is always retained.
+        ent_sell = ent.copy()
+        ent_sell[13] = 1 << 0  # SellJoker legal
+        at_sell = at_mask | (1 << 13)
+        obs_sell = make_public_obs(
+            global_obs=np.zeros((211,), dtype=np.float32),
+            action_type_mask=at_sell,
+            entity_mask=ent_sell,
+        )
+        lp_type_sell = lp_type.copy()
+        lp_type_sell[13] = 20.0
+        lp_ent_sell = lp_ent.copy()
+        lp_ent_sell[13, 0] = 10.0
+        sell_kwargs = dict(kwargs)
+        sell_kwargs.update(
+            lp_type=lp_type_sell,
+            lp_ent=lp_ent_sell,
+            action_type_mask=at_sell,
+            entity_mask=ent_sell,
+        )
+        sell_base = build_policy_candidates(**sell_kwargs, candidates_m=3)
+        self.assertIn(13, {c.action.action_type for c in sell_base})
+        sell_injected = build_policy_candidates(
+            **sell_kwargs,
+            candidates_m=2,
+            noncombat_category="shop_decision",
+            noncombat_candidates_m=8,
+            noncombat_exploration_injection=True,
+            public_obs=obs_sell,
+        )
+        self.assertNotIn(13, {c.action.action_type for c in sell_injected})
+        self.assertTrue({10, 9, 7, 5, 8}.issubset({c.action.action_type for c in sell_injected}))
+        orig_sell = PointerAction(13, 0, 0, 0)
+        orig_sell_kwargs = dict(sell_kwargs)
+        orig_sell_kwargs["orig_action"] = orig_sell
+        sell_orig_kept = build_policy_candidates(
+            **orig_sell_kwargs,
+            candidates_m=2,
+            noncombat_category="shop_decision",
+            noncombat_candidates_m=8,
+            noncombat_exploration_injection=True,
+            public_obs=obs_sell,
+        )
+        self.assertEqual(sell_orig_kept[0].action, orig_sell)
+        self.assertEqual(
+            sum(1 for c in sell_orig_kept if int(c.action.action_type) == 13), 1
+        )
+
         # Pack row: all legal pick_pack_item slots and skip_pack are injected.
         ent_pack = np.zeros((17,), dtype=np.uint64)
         ent_pack[11] = (1 << 0) | (1 << 1) | (1 << 2)
