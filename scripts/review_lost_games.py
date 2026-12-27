@@ -132,6 +132,80 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--min-delta-pwin", type=float, default=0.05)
     parser.add_argument(
+        "--balanced-extraction",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in P0-1 balanced extraction: round-robin all lost seeds, "
+            "combat/noncombat per-seed quota, cPS blind dedup, and crisis-cPS "
+            "reserved slots (default OFF; requires --rollout-engine pool)."
+        ),
+    )
+    parser.add_argument(
+        "--cps-max-per-blind",
+        type=int,
+        default=2,
+        help="Max combat_panic_sell rows per blind under balanced extraction (default 2).",
+    )
+    parser.add_argument(
+        "--cps-reserved-slots",
+        type=int,
+        default=0,
+        help=(
+            "Global combat_panic_sell reserved slots under balanced extraction "
+            "(default 0 = auto 10%% of max_inflections)."
+        ),
+    )
+    parser.add_argument(
+        "--balanced-combat-frac",
+        type=float,
+        default=0.5,
+        help="Per-seed combat slot fraction under balanced extraction (default 0.5).",
+    )
+    parser.add_argument(
+        "--pwin-tie-score-ratio",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in P0-2: save candidate_final_score_ratio/candidate_clear_rate "
+            "and apply final-score-ratio tie-break for combat p_win=0 ties "
+            "(default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-tie-eps",
+        type=float,
+        default=1.0e-4,
+        help="p_win tie threshold for P0-2 score-ratio tie-break (default 1e-4).",
+    )
+    parser.add_argument(
+        "--score-ratio-min-delta",
+        type=float,
+        default=0.02,
+        help="Minimum final-score-ratio gain for P0-2 tie-break (default 0.02).",
+    )
+    parser.add_argument(
+        "--cps-single-blind-aux",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in P1-1: rescue combat_panic_sell Type A via single-blind "
+            "candidate_clear_rate delta/z gate (default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--cps-clear-rate-min-delta",
+        type=float,
+        default=0.0625,
+        help="Minimum single-blind clear-rate delta for P1-1 aux accept (default 0.0625).",
+    )
+    parser.add_argument(
+        "--cps-clear-rate-z",
+        type=float,
+        default=1.645,
+        help="Combined-SE z threshold for P1-1 aux accept (default 1.645).",
+    )
+    parser.add_argument(
         "--min-orig-pwin",
         type=float,
         default=0.0,
@@ -274,6 +348,16 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
         min_orig_pwin=float(args.min_orig_pwin),
         sell_multi_round_blinds=int(args.sell_multi_round_blinds),
         exempt_panic_sell_min_pwin=bool(args.exempt_panic_sell_min_pwin),
+        balanced_extraction=bool(args.balanced_extraction),
+        cps_max_per_blind=int(args.cps_max_per_blind),
+        cps_reserved_slots=int(args.cps_reserved_slots),
+        balanced_combat_frac=float(args.balanced_combat_frac),
+        pwin_tie_score_ratio=bool(args.pwin_tie_score_ratio),
+        pwin_tie_eps=float(args.pwin_tie_eps),
+        score_ratio_min_delta=float(args.score_ratio_min_delta),
+        cps_single_blind_aux=bool(args.cps_single_blind_aux),
+        cps_clear_rate_min_delta=float(args.cps_clear_rate_min_delta),
+        cps_clear_rate_z=float(args.cps_clear_rate_z),
         z_thresh=float(args.z_thresh),
         device=str(args.device),
         max_steps=max_steps,

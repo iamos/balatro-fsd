@@ -36,6 +36,11 @@ impl NativeClosedLoopRollout {
         self.inner.guard_override_count()
     }
 
+    /// Per-world `(status, blinds_cleared, final_score_ratio)` outcomes.
+    pub(super) fn world_outcomes(&self) -> Vec<(u8, u32, f32)> {
+        self.inner.world_outcomes()
+    }
+
     #[pyo3(signature = (
         status, global_feats, group_feats, cat_ids, pad_mask, physics_summary,
         action_type_mask, entity_mask, card_active, card_min, card_max,

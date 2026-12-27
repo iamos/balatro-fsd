@@ -216,6 +216,15 @@ impl ClosedLoopRollout {
         self.worlds.iter().map(|w| w.guard_overrides as usize).sum()
     }
 
+    /// Public terminal/leaf outcomes for diagnostic scoring extensions.
+    /// Returns `(status, blinds_cleared, final_score_ratio)` per world in row order.
+    pub fn world_outcomes(&self) -> Vec<(u8, u32, f32)> {
+        self.worlds
+            .iter()
+            .map(|w| (w.status, w.blinds_cleared, world_final_score_ratio(w)))
+            .collect()
+    }
+
     fn deadline_hit(&self) -> bool {
         Instant::now() >= self.deadline
     }
@@ -452,6 +461,34 @@ pub(crate) fn advance_auto_steps(world: &mut RolloutWorld) {
             }
         }
         break;
+    }
+}
+
+/// Public terminal/leaf `chips / required` ratio for one rollout world.
+pub(crate) fn world_final_score_ratio(world: &RolloutWorld) -> f32 {
+    let Some(game) = world.game.as_ref() else {
+        return 0.0;
+    };
+    let blind_chips = game.gs.blind.as_ref().map_or(0.0, |b| b.chips);
+    if blind_chips.is_finite() && blind_chips > 0.0 {
+        let ratio = game.gs.chips / blind_chips;
+        if ratio.is_finite() {
+            return ratio.max(0.0) as f32;
+        }
+    }
+    0.0
+}
+
+/// Whether a rollout cleared at least its first blind (single-blind clear signal).
+pub(crate) fn world_single_blind_cleared(
+    world: &RolloutWorld,
+    mode: ClosedLoopMode,
+    status: u8,
+) -> bool {
+    match mode {
+        ClosedLoopMode::CombatMulti(_) => world.blinds_cleared >= 1,
+        ClosedLoopMode::Combat => status == CL_STATUS_CLEARED,
+        _ => false,
     }
 }
 
