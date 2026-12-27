@@ -27,12 +27,12 @@ use balatro_core::token_encoder::{
 };
 use balatro_core::{
     ActionMask, StateSnapshot, extract_action_mask, extract_action_mask_and_pointer_mask,
-    extract_snapshot, repair_deadlocked_pack, sanitize_game_sort_ids,
+    extract_snapshot, extract_snapshot_into, repair_deadlocked_pack, sanitize_game_sort_ids,
 };
 use balatro_solver::{
     CombatSolution, PhysicsProbeCache, PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch,
     compute_physics_hint_cached_with_detail, estimate_boss_impact_detail,
-    sanitize_hidden_public_cards_in_place, solve_combat_with_subsets_and_candidates_opt,
+    sanitize_hidden_public_cards_in_place, solve_combat_with_subsets_opt,
 };
 use jackdaw_core::action::Action;
 use jackdaw_core::game::Game;
@@ -544,11 +544,17 @@ pub(crate) fn prepare_observation(world: &mut RolloutWorld, version: TokenVersio
     let Some(game) = world.game.as_ref() else {
         return;
     };
-    let snap = extract_snapshot(game);
+    let snap = match world.snap.take() {
+        Some(mut reusable) => {
+            extract_snapshot_into(game, &mut reusable);
+            reusable
+        }
+        None => extract_snapshot(game),
+    };
     let (mask, pointer_mask) = extract_action_mask_and_pointer_mask(game);
     let selecting = game.gs.phase == Phase::SelectingHand;
     if selecting {
-        let (mut sol, _cands) = solve_combat_with_subsets_and_candidates_opt(
+        let mut sol = solve_combat_with_subsets_opt(
             game,
             false,
             false,

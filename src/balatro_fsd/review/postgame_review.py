@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import heapq
 import json
 import math
 import threading
@@ -886,30 +887,34 @@ def build_policy_candidates(
     m = int(candidates_m)
     if m < 1:
         raise ValueError(f"candidates_m must be >= 1, got {m}")
-    lp_type = np.asarray(lp_type, dtype=np.float64).reshape(-1)
-    lp_ent = np.asarray(lp_ent, dtype=np.float64).reshape(
+    lp_type_arr = np.asarray(lp_type, dtype=np.float64).reshape(-1)
+    lp_ent_arr = np.asarray(lp_ent, dtype=np.float64).reshape(
         NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN
     )
     at_legal = _decode_action_type_mask(action_type_mask)
     ent_legal = _decode_entity_masks(entity_mask)
     p_count = max(0, min(int(play_count), SUBSET_MAX))
     d_count = max(0, min(int(disc_count), SUBSET_MAX))
-    play_masks_arr = np.asarray(play_masks, dtype=np.int64).reshape(-1)
-    disc_masks_arr = np.asarray(disc_masks, dtype=np.int64).reshape(-1)
+    play_masks_arr = np.asarray(play_masks).reshape(-1)
+    disc_masks_arr = np.asarray(disc_masks).reshape(-1)
     play_lp = (
-        _masked_log_softmax_1d(play_logits[:p_count], play_masks_arr[:p_count] != 0)
+        _masked_log_softmax_1d(
+            play_logits[:p_count], play_masks_arr[:p_count] != 0
+        )
         if p_count > 0
         else np.zeros((0,), dtype=np.float64)
     )
     disc_lp = (
-        _masked_log_softmax_1d(disc_logits[:d_count], disc_masks_arr[:d_count] != 0)
+        _masked_log_softmax_1d(
+            disc_logits[:d_count], disc_masks_arr[:d_count] != 0
+        )
         if d_count > 0
         else np.zeros((0,), dtype=np.float64)
     )
     orig_lp = _action_policy_logp(
         orig_action,
-        lp_type=lp_type,
-        lp_ent=lp_ent,
+        lp_type=lp_type_arr,
+        lp_ent=lp_ent_arr,
         play_lp=play_lp,
         play_masks=play_masks_arr,
         disc_lp=disc_lp,
@@ -917,75 +922,91 @@ def build_policy_candidates(
         card_target_lookup=card_target_lookup,
         card_logp_override=orig_card_logp,
     )
+    orig_tuple = orig_action.as_tuple()
     orig = CandidateSpec(
-        action=PointerAction(*orig_action.as_tuple()),
+        action=PointerAction(*orig_tuple),
         policy_logp=orig_lp,
         is_original=True,
     )
-    ranked: list[tuple[float, PointerAction]] = []
-    seen: set[tuple[int, int, int, int]] = {orig.action.as_tuple()}
+    ranked: list[tuple[float, tuple[int, int, int, int]]] = []
+    seen: set[tuple[int, int, int, int]] = {orig_tuple}
+    isfinite = math.isfinite
+    at_legal_local = at_legal
+    ranked_append = ranked.append
+    seen_add = seen.add
 
-    def _add(action: PointerAction, score: float) -> None:
-        key = action.as_tuple()
+    def _add_key(key: tuple[int, int, int, int], score: float) -> None:
         if key in seen or key[0] < 0 or key[0] >= NUM_POINTER_ACTION_TYPES:
             return
-        if not bool(at_legal[key[0]]):
+        if not bool(at_legal_local[key[0]]):
             return
-        if not math.isfinite(score):
+        if not isfinite(score):
             return
-        seen.add(key)
-        ranked.append((float(score), action))
+        seen_add(key)
+        ranked_append((float(score), key))
 
     for t in POINTER_STATIC_ACTION_TYPES:
         if bool(at_legal[t]):
-            _add(PointerAction(t, 0, 0, 0), float(lp_type[t]))
+            _add_key((t, 0, 0, 0), float(lp_type_arr[t]))
     if bool(at_legal[POINTER_PLAY]) and p_count > 0:
-        base = float(lp_type[POINTER_PLAY])
+        base = float(lp_type_arr[POINTER_PLAY])
         for slot in range(p_count):
             cm = int(play_masks_arr[slot])
             if cm == 0:
                 continue
-            score = base + float(play_lp[slot])
-            _add(PointerAction(POINTER_PLAY, 0, cm, 0), score)
+            _add_key(
+                (POINTER_PLAY, 0, cm, 0), base + float(play_lp[slot])
+            )
     if bool(at_legal[POINTER_DISCARD]) and d_count > 0:
-        base = float(lp_type[POINTER_DISCARD])
+        base = float(lp_type_arr[POINTER_DISCARD])
         for slot in range(d_count):
             cm = int(disc_masks_arr[slot])
             if cm == 0:
                 continue
-            score = base + float(disc_lp[slot])
-            _add(PointerAction(POINTER_DISCARD, 0, cm, 0), score)
+            _add_key(
+                (POINTER_DISCARD, 0, cm, 0), base + float(disc_lp[slot])
+            )
+    card_lookup = card_target_lookup
     for t in POINTER_ENTITY_ACTION_TYPES:
         if not bool(at_legal[t]):
             continue
-        base = float(lp_type[t])
-        for slot in range(POINTER_ENTITY_SEQ_LEN):
-            if not bool(ent_legal[t, slot]):
-                continue
+        base = float(lp_type_arr[t])
+        is_card_target = (
+            t in POINTER_CARD_TARGET_ACTION_TYPES and card_lookup is not None
+        )
+        for slot in np.flatnonzero(ent_legal[t]).tolist():
             target_mask = 0
             card_lp = 0.0
-            if t in POINTER_CARD_TARGET_ACTION_TYPES and card_target_lookup is not None:
-                entry = card_target_lookup.get((t, slot))
+            if is_card_target:
+                entry = card_lookup.get((t, slot))
                 if entry is not None:
                     target_mask = int(entry[0]) & 0xFFFF
                     card_lp = float(entry[1])
-            score = base + float(lp_ent[t, slot]) + card_lp
-            _add(PointerAction(t, slot, 0, target_mask), score)
-    ranked.sort(key=lambda item: (-item[0], item[1].as_tuple()))
+            score = base + float(lp_ent_arr[t, slot]) + card_lp
+            _add_key((t, slot, 0, target_mask), score)
+    ranked.sort(key=lambda item: (-item[0], item[1]))
     chosen: list[CandidateSpec] = [orig]
-    for score, action in ranked:
+    for score, key in ranked:
         if len(chosen) >= m:
             break
-        chosen.append(CandidateSpec(action=action, policy_logp=score, is_original=False))
+        chosen.append(
+            CandidateSpec(
+                action=PointerAction(*key), policy_logp=score, is_original=False
+            )
+        )
     if orig.action.action_type in (
         POINTER_SELL_JOKER,
         POINTER_DISCARD,
     ) and not any(c.action.action_type == POINTER_PLAY for c in chosen):
         best_play: CandidateSpec | None = next(
             (
-                CandidateSpec(action=action, policy_logp=score, is_original=False)
-                for score, action in ranked
-                if action.action_type == POINTER_PLAY
+                CandidateSpec(
+                    action=PointerAction(*key),
+                    policy_logp=score,
+                    is_original=False,
+                )
+                for score, key in ranked
+                if key[0] == POINTER_PLAY
             ),
             None,
         )
@@ -3306,7 +3327,11 @@ def _replay_lost_seeds_pooled(
             }
             for seed in hard_seeds
         }
-        candidate_tasks: list[dict[str, Any]] = []
+        # Keep only the K smallest (seed_index, decision_index) candidate tasks.
+        # Rows already worse than the current heap worst can never be selected, so
+        # skip their public snapshot/classification/candidate work entirely.
+        candidate_heap: list[tuple[int, int, int, dict[str, Any]]] = []
+        heap_counter = 0
         while not arena.is_done:
             k = int(arena.write_batch_into(obs, buffers["mask"]))
             if k <= 0:
@@ -3390,135 +3415,166 @@ def _replay_lost_seeds_pooled(
                     card_mask=int(decoded["card_masks"][row]),
                     target_mask=int(decoded["target_masks"][row]) & 0xFFFF,
                 )
-                public_obs = _make_public_obs_from_buffers(buffers, row, obs_version)
-                meta_global = decode_global_features(public_obs.global_obs)
-                phase_idx = int(meta_global["phase_idx"])
-                phase = str(meta_global["phase"])
-                view = DecisionView(
-                    seed_id=seed_id,
-                    stake=int(cfg.stake),
-                    decision_index=int(st["decision_index"]),
-                    phase_idx=phase_idx,
-                    phase=phase,
-                    orig_action=orig_action,
-                    p_win_prob=pwin,
-                    prev_p_win_prob=st["prev_pwin"],
-                    public_obs=public_obs,
+                step_at[row] = np.uint8(at)
+                step_slot[row] = np.uint8(slot)
+                step_cm[row] = np.uint32(orig_action.card_mask)
+                step_tm[row] = np.uint32(orig_action.target_mask)
+                decision_index = int(st["decision_index"])
+                seed_index = int(seed_to_index[seed_id])
+                order_key = (seed_index, decision_index)
+                skip_inflection = (
+                    len(candidate_heap) >= remaining_budget
+                    and order_key
+                    >= (-candidate_heap[0][0], -candidate_heap[0][1])
                 )
-                classification = detect_inflection(
-                    view, categories=cfg.categories
-                )
-                winnable_ok = _passes_min_orig_pwin(
-                    pwin,
-                    st["prev_pwin"],
-                    classification.category if classification is not None else None,
-                    min_orig_pwin=float(cfg.min_orig_pwin),
-                    exempt_panic_sell_min_pwin=bool(cfg.exempt_panic_sell_min_pwin),
-                )
-                if (
-                    classification is not None
-                    and winnable_ok
-                    and (cfg.categories is None or classification.category in cfg.categories)
-                    and int(st["enqueued"]) < int(cfg.max_inflections_per_seed)
-                ):
-                    card_target_lookup, orig_card_logp = (
-                        _card_target_candidates_for_row(
-                            model,
-                            out_batch,
-                            buffers,
-                            row,
-                            public_obs,
-                            orig_action,
-                            device=device,
-                        )
+                if not skip_inflection:
+                    public_obs = _make_public_obs_view_from_buffers(
+                        buffers, row, obs_version
                     )
-                    candidates = _build_review_candidates_for_row(
-                        public_obs,
-                        orig_action,
-                        decoded,
-                        row,
+                    meta_global = decode_global_features(public_obs.global_obs)
+                    phase_idx = int(meta_global["phase_idx"])
+                    phase = str(meta_global["phase"])
+                    view = DecisionView(
+                        seed_id=seed_id,
+                        stake=int(cfg.stake),
+                        decision_index=decision_index,
                         phase_idx=phase_idx,
                         phase=phase,
-                        cfg=cfg,
-                        card_target_lookup=card_target_lookup,
-                        orig_card_logp=orig_card_logp,
+                        orig_action=orig_action,
+                        p_win_prob=pwin,
+                        prev_p_win_prob=st["prev_pwin"],
+                        public_obs=public_obs,
                     )
-                    if candidates:
-                        mode_str, eff_steps = _select_rollout_mode_and_steps(
-                            phase_idx, candidates, cfg
+                    classification = detect_inflection(
+                        view, categories=cfg.categories
+                    )
+                    winnable_ok = _passes_min_orig_pwin(
+                        pwin,
+                        st["prev_pwin"],
+                        classification.category
+                        if classification is not None
+                        else None,
+                        min_orig_pwin=float(cfg.min_orig_pwin),
+                        exempt_panic_sell_min_pwin=bool(
+                            cfg.exempt_panic_sell_min_pwin
+                        ),
+                    )
+                    if (
+                        classification is not None
+                        and winnable_ok
+                        and (
+                            cfg.categories is None
+                            or classification.category in cfg.categories
                         )
-                        digest = public_obs_digest(public_obs)
-                        schedule = build_rollout_seed_schedule(
-                            digest,
-                            len(candidates),
-                            int(cfg.rollouts_k),
+                        and int(st["enqueued"])
+                        < int(cfg.max_inflections_per_seed)
+                    ):
+                        card_target_lookup, orig_card_logp = (
+                            _card_target_candidates_for_row(
+                                model,
+                                out_batch,
+                                buffers,
+                                row,
+                                public_obs,
+                                orig_action,
+                                device=device,
+                            )
                         )
-                        flat_seeds = [seed for grp in schedule for seed in grp]
-                        validate_fresh_rollout_seeds(
-                            seed_id, flat_seeds, forbidden_seeds=(digest,)
-                        )
-                        at_arr = np.asarray(
-                            [c.action.action_type for c in candidates], dtype=np.uint8
-                        )
-                        slot_arr = np.asarray(
-                            [c.action.entity_slot for c in candidates], dtype=np.uint8
-                        )
-                        cm_arr = np.asarray(
-                            [c.action.card_mask for c in candidates], dtype=np.uint32
-                        )
-                        tm_arr = np.asarray(
-                            [c.action.target_mask for c in candidates], dtype=np.uint32
-                        )
-                        seed_index = int(seed_to_index[seed_id])
-                        native_task = arena.create_closed_loop_task(
+                        candidates = _build_review_candidates_for_row(
+                            public_obs,
+                            orig_action,
+                            decoded,
                             row,
-                            mode_str,
-                            np.ascontiguousarray(at_arr),
-                            np.ascontiguousarray(slot_arr),
-                            np.ascontiguousarray(cm_arr),
-                            np.ascontiguousarray(tm_arr),
-                            len(candidates),
-                            int(cfg.rollouts_k),
-                            int(cfg.horizon_play_actions),
-                            int(eff_steps),
-                            float(cfg.budget_ms),
-                            int(seed_index),
-                            int(st["decision_index"]),
-                            int(st["enqueued"]),
+                            phase_idx=phase_idx,
+                            phase=phase,
+                            cfg=cfg,
+                            card_target_lookup=card_target_lookup,
+                            orig_card_logp=orig_card_logp,
                         )
-                        candidate_tasks.append(
-                            {
+                        if candidates:
+                            mode_str, eff_steps = _select_rollout_mode_and_steps(
+                                phase_idx, candidates, cfg
+                            )
+                            digest = public_obs_digest(public_obs)
+                            schedule = build_rollout_seed_schedule(
+                                digest,
+                                len(candidates),
+                                int(cfg.rollouts_k),
+                            )
+                            flat_seeds = [
+                                seed for grp in schedule for seed in grp
+                            ]
+                            validate_fresh_rollout_seeds(
+                                seed_id, flat_seeds, forbidden_seeds=(digest,)
+                            )
+                            at_arr = np.asarray(
+                                [c.action.action_type for c in candidates],
+                                dtype=np.uint8,
+                            )
+                            slot_arr = np.asarray(
+                                [c.action.entity_slot for c in candidates],
+                                dtype=np.uint8,
+                            )
+                            cm_arr = np.asarray(
+                                [c.action.card_mask for c in candidates],
+                                dtype=np.uint32,
+                            )
+                            tm_arr = np.asarray(
+                                [c.action.target_mask for c in candidates],
+                                dtype=np.uint32,
+                            )
+                            native_task = arena.create_closed_loop_task(
+                                row,
+                                mode_str,
+                                at_arr,
+                                slot_arr,
+                                cm_arr,
+                                tm_arr,
+                                len(candidates),
+                                int(cfg.rollouts_k),
+                                int(cfg.horizon_play_actions),
+                                int(eff_steps),
+                                float(cfg.budget_ms),
+                                seed_index,
+                                decision_index,
+                                int(st["enqueued"]),
+                            )
+                            # Retain an owned public snapshot only for triggered inflections;
+                            # buffers are reused on the next replay step.
+                            view.public_obs = _make_public_obs_from_buffers(
+                                buffers, row, obs_version
+                            )
+                            task = {
                                 "native_task": native_task,
-                                "order_key": (
-                                    seed_index,
-                                    int(st["decision_index"]),
-                                ),
+                                "order_key": order_key,
                                 "view": view,
                                 "candidates": tuple(candidates),
                                 "classification": classification,
                                 "schedule": schedule,
                             }
-                        )
-                        st["enqueued"] = int(st["enqueued"]) + 1
-                step_at[row] = np.uint8(at)
-                step_slot[row] = np.uint8(slot)
-                step_cm[row] = np.uint32(orig_action.card_mask)
-                step_tm[row] = np.uint32(orig_action.target_mask)
+                            heapq.heappush(
+                                candidate_heap,
+                                (-seed_index, -decision_index, heap_counter, task),
+                            )
+                            heap_counter += 1
+                            if len(candidate_heap) > remaining_budget:
+                                heapq.heappop(candidate_heap)
+                            st["enqueued"] = int(st["enqueued"]) + 1
                 st["prev_pwin"] = pwin
-                st["decision_index"] = int(st["decision_index"]) + 1
+                st["decision_index"] = decision_index + 1
             arena.step_batch_pointer(
-                np.ascontiguousarray(step_at),
-                np.ascontiguousarray(step_slot),
-                np.ascontiguousarray(step_cm),
-                np.ascontiguousarray(step_tm),
+                step_at,
+                step_slot,
+                step_cm,
+                step_tm,
                 batch_latency_ms=0.0,
             )
-        candidate_tasks.sort(key=lambda task: task["order_key"])
+        selected = [entry[3] for entry in candidate_heap]
+        selected.sort(key=lambda task: task["order_key"])
         if timing is not None:
             timing["replay_extract_s"] = float(
                 timing.get("replay_extract_s", 0.0)
             ) + (time.perf_counter() - t_extract)
-        selected = candidate_tasks[:remaining_budget]
         remaining_budget -= len(selected)
         if not selected:
             continue
@@ -3733,6 +3789,38 @@ def _make_public_obs_from_buffers(
     buffers: dict[str, Any], row: int, obs_version: str
 ) -> PublicObs:
     return make_public_obs(
+        global_obs=buffers["global"][row],
+        group_obs=buffers["group"][row],
+        cat_ids=buffers["cat"][row],
+        pad_mask=buffers["pad"][row],
+        physics_summary=buffers["physics"][row],
+        action_type_mask=int(buffers["at_mask"][row]),
+        entity_mask=buffers["entity_mask"][row],
+        card_active=buffers["card_active"][row],
+        card_min=buffers["card_min"][row],
+        card_max=buffers["card_max"][row],
+        card_allowed=buffers["card_allowed"][row],
+        card_forced=buffers["card_forced"][row],
+        play_masks=buffers["play_masks"][row],
+        play_feats=buffers["play_feats"][row],
+        play_counts=int(buffers["play_counts"][row]),
+        disc_masks=buffers["disc_masks"][row],
+        disc_feats=buffers["disc_feats"][row],
+        disc_counts=int(buffers["disc_counts"][row]),
+        macro_action_mask=buffers["mask"][row],
+        obs_version=obs_version,
+    )
+
+
+def _make_public_obs_view_from_buffers(
+    buffers: dict[str, Any], row: int, obs_version: str
+) -> PublicObs:
+    """Zero-copy read-only view into reusable replay buffers.
+
+    Only valid within the current replay iteration; callers must materialize an
+    owned snapshot via ``_make_public_obs_from_buffers`` before retaining a view.
+    """
+    return PublicObs(
         global_obs=buffers["global"][row],
         group_obs=buffers["group"][row],
         cat_ids=buffers["cat"][row],
