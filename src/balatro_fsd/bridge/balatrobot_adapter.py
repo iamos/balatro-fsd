@@ -341,6 +341,105 @@ _ENHANCEMENT_ALIASES: dict[str, str] = {
     "m_lucky": "m_lucky",
 }
 _EDITION_ORDER: tuple[str, ...] = ("foil", "holo", "polychrome", "negative")
+# Public edition score effects (mirrors the game center table e_* config.extra).
+_EDITION_ARITHMETIC_BONUS: dict[str, tuple[float, float, float]] = {
+    "foil": (50.0, 0.0, 1.0),
+    "holo": (0.0, 10.0, 1.0),
+    "polychrome": (0.0, 0.0, 1.5),
+    "negative": (0.0, 0.0, 1.0),
+}
+JOKER_ARITHMETIC_CATEGORY_CHIPS = "chips"
+JOKER_ARITHMETIC_CATEGORY_MULT = "mult"
+JOKER_ARITHMETIC_CATEGORY_XMULT = "xmult"
+JOKER_ARITHMETIC_CATEGORY_NEUTRAL = "neutral"
+# Stable canonical ordering: +Chips -> +Mult -> unknown/neutral -> xMult.
+# Unknown (no public arithmetic signal; e.g. copy or conditional jokers) stay after
+# known additive effects but before known multiplicative effects; ties preserve the
+# original snapshot index (deterministic stable sort).
+JOKER_ARITHMETIC_CATEGORY_RANK: dict[str, int] = {
+    JOKER_ARITHMETIC_CATEGORY_CHIPS: 0,
+    JOKER_ARITHMETIC_CATEGORY_MULT: 1,
+    JOKER_ARITHMETIC_CATEGORY_NEUTRAL: 2,
+    JOKER_ARITHMETIC_CATEGORY_XMULT: 3,
+}
+# Public center arithmetic-channel metadata (from the game's public center
+# definitions) used only when a live BalatroBot gamestate omits numeric ability
+# fields. Values are public arithmetic defaults, never strategy/tier rules:
+# ``(category, static_value)`` with 0/1 sentinel meaning "dynamic public value".
+_PUBLIC_JOKER_ARITHMETIC_HINTS: dict[str, tuple[str, float]] = {
+    # +Chips jokers
+    "j_blue_joker": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_runner": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_square": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_ice_cream": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 100.0),
+    "j_castle": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_wee": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_stone": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_bull": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 0.0),
+    "j_banner": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 30.0),
+    "j_odd_todd": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 31.0),
+    "j_scary_face": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 30.0),
+    "j_stuntman": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 250.0),
+    "j_sly": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 50.0),
+    "j_wily": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 100.0),
+    "j_clever": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 80.0),
+    "j_devious": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 100.0),
+    "j_crafty": (JOKER_ARITHMETIC_CATEGORY_CHIPS, 80.0),
+    # +Mult jokers
+    "j_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 4.0),
+    "j_greedy_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 3.0),
+    "j_lusty_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 3.0),
+    "j_wrathful_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 3.0),
+    "j_gluttenous_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 3.0),
+    "j_jolly": (JOKER_ARITHMETIC_CATEGORY_MULT, 8.0),
+    "j_zany": (JOKER_ARITHMETIC_CATEGORY_MULT, 12.0),
+    "j_mad": (JOKER_ARITHMETIC_CATEGORY_MULT, 10.0),
+    "j_crazy": (JOKER_ARITHMETIC_CATEGORY_MULT, 12.0),
+    "j_droll": (JOKER_ARITHMETIC_CATEGORY_MULT, 10.0),
+    "j_gros_michel": (JOKER_ARITHMETIC_CATEGORY_MULT, 15.0),
+    "j_supernova": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_green_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_ride_the_bus": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_red_card": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_flash": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_trousers": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_fortune_teller": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_bootstraps": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_swashbuckler": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_erosion": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_ceremonial": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    "j_abstract": (JOKER_ARITHMETIC_CATEGORY_MULT, 0.0),
+    # xMult jokers
+    "j_cavendish": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
+    "j_card_sharp": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
+    "j_blackboard": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
+    "j_constellation": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_hologram": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_vampire": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_obelisk": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_lucky_cat": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_campfire": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_madness": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_caino": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_yorick": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_glass": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_steel_joker": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_throwback": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_hit_the_road": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_stencil": (JOKER_ARITHMETIC_CATEGORY_XMULT, 0.0),
+    "j_duo": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
+    "j_trio": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
+    "j_family": (JOKER_ARITHMETIC_CATEGORY_XMULT, 4.0),
+    "j_order": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
+    "j_tribe": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
+    "j_seeing_double": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
+    "j_ramen": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
+    "j_triboulet": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
+    "j_drivers_license": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
+    "j_photograph": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
+    "j_baseball": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
+    "j_bloodstone": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
+}
 _EDITION_ALIASES: dict[str, str] = {
     "FOIL": "foil",
     "HOLO": "holo",
@@ -1154,6 +1253,268 @@ def _to_str(value: Any, default: str = "") -> str:
     return str(value)
 
 
+def _public_played_hand_count(snapshot: Mapping[str, Any] | None) -> float:
+    if not isinstance(snapshot, Mapping):
+        return 0.0
+    rows = snapshot.get("poker_hands")
+    if not isinstance(rows, (list, tuple)):
+        return 0.0
+    best = 0.0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        played = _to_int(row.get("played"), 0)
+        if played > best:
+            best = float(played)
+    return best
+
+
+def evaluate_joker_arithmetic(
+    joker: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Classify one snapshot joker into public ``+Chips`` / ``+Mult`` / ``xMult``.
+
+    Pure arithmetic evaluation (no strategy heuristics) using only public
+    snapshot values:
+
+    * ``chips_val`` / ``mult_val`` / ``x_mult_val``: current public arithmetic
+      contributions (dynamic scaling jokers expose their current scaled value
+      here via :class:`StateTranslator` / public ability state; e.g.
+      Constellation's current ``x_mult_val``, Runner's current ``chips_val``,
+      Supernova/Green Joker's current ``mult_val``).
+    * ``is_scaling`` / ``scaling_counter``: public dynamic-scaling metadata; when
+      a channel is known, the counter supplies the dynamic magnitude when the
+      canonical field is still at its default. For Supernova the public
+      ``snapshot["poker_hands"][*]["played"]`` count is used (+1 for the hand
+      being evaluated); for Blue Joker the public ``deck_remaining`` count is
+      used.
+    * ``edition``: public Foil (+50 Chips), Holographic (+10 Mult) and
+      Polychrome (x1.5 Mult) bonuses are applied when the corresponding
+      canonical value is still at its default, avoiding double-counting on
+      engine snapshots whose ``*_val`` fields already include the edition.
+    * Public center arithmetic hints (from the game's public center data) are
+      consulted only as a channel fallback when a live BalatroBot gamestate
+      omits numeric ability fields; this keeps standard live snapshots
+      classifiable without any strategy/name-tier rules.
+
+    Category priority is ``xMult > +Mult > +Chips > neutral``: a joker with a
+    multiplicative component must be placed after all additive components;
+    within a category the order is score-invariant and kept stable by the
+    caller (deterministic tie behavior).
+    """
+    card = _as_mapping(joker)
+    chips_val = max(0.0, _to_float(card.get("chips_val"), 0.0))
+    mult_val = max(0.0, _to_float(card.get("mult_val"), 0.0))
+    x_mult_val = max(1.0, _to_float(card.get("x_mult_val"), 1.0))
+    is_scaling = _to_bool(card.get("is_scaling"), False)
+    scaling_counter = max(0.0, _to_float(card.get("scaling_counter"), 0.0))
+    edition = _to_str(card.get("edition"), "").strip().lower()
+    ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
+        edition, (0.0, 0.0, 1.0)
+    )
+    if ed_chips > 0.0 and chips_val <= 0.0:
+        chips_val = ed_chips
+    if ed_mult > 0.0 and mult_val <= 0.0:
+        mult_val = ed_mult
+    if ed_x > 1.0 and x_mult_val <= 1.0:
+        x_mult_val = ed_x
+
+    explicit_signal = (
+        chips_val > 1e-9 or mult_val > 1e-9 or x_mult_val > 1.0 + 1e-9
+    )
+    key = _to_str(card.get("key"), "").strip()
+    hint = _PUBLIC_JOKER_ARITHMETIC_HINTS.get(key)
+    hint_channel: str | None = None
+    if hint is not None:
+        hint_category, hint_default = hint
+        if hint_category == JOKER_ARITHMETIC_CATEGORY_CHIPS and chips_val <= 0.0:
+            if is_scaling and scaling_counter > 0.0:
+                chips_val = scaling_counter
+            elif key == "j_blue_joker" and isinstance(snapshot, Mapping):
+                deck_remaining = _to_int(snapshot.get("deck_remaining"), 0)
+                chips_val = max(1.0, 2.0 * float(max(0, deck_remaining)))
+            elif hint_default > 0.0:
+                chips_val = hint_default
+            else:
+                chips_val = 1.0
+            hint_channel = hint_category
+        elif hint_category == JOKER_ARITHMETIC_CATEGORY_MULT and mult_val <= 0.0:
+            if is_scaling and scaling_counter > 0.0:
+                mult_val = scaling_counter
+            elif key == "j_supernova":
+                mult_val = _public_played_hand_count(snapshot) + 1.0
+            elif hint_default > 0.0:
+                mult_val = hint_default
+            else:
+                mult_val = max(1.0, scaling_counter)
+            hint_channel = hint_category
+        elif hint_category == JOKER_ARITHMETIC_CATEGORY_XMULT and x_mult_val <= 1.0:
+            if is_scaling and scaling_counter > 1.0:
+                x_mult_val = scaling_counter
+            elif scaling_counter > 1.0:
+                x_mult_val = scaling_counter
+            elif hint_default > 1.0:
+                x_mult_val = hint_default
+            hint_channel = hint_category
+        if hint_channel is not None and not explicit_signal:
+            category = hint_channel
+        elif x_mult_val > 1.0 + 1e-9:
+            category = JOKER_ARITHMETIC_CATEGORY_XMULT
+        elif mult_val > 1e-9:
+            category = JOKER_ARITHMETIC_CATEGORY_MULT
+        elif chips_val > 1e-9:
+            category = JOKER_ARITHMETIC_CATEGORY_CHIPS
+        else:
+            category = JOKER_ARITHMETIC_CATEGORY_NEUTRAL
+    elif x_mult_val > 1.0 + 1e-9:
+        category = JOKER_ARITHMETIC_CATEGORY_XMULT
+    elif mult_val > 1e-9:
+        category = JOKER_ARITHMETIC_CATEGORY_MULT
+    elif chips_val > 1e-9:
+        category = JOKER_ARITHMETIC_CATEGORY_CHIPS
+    else:
+        category = JOKER_ARITHMETIC_CATEGORY_NEUTRAL
+    return {
+        "category": category,
+        "category_rank": int(JOKER_ARITHMETIC_CATEGORY_RANK[category]),
+        "chips": max(0.0, chips_val),
+        "mult": max(0.0, mult_val),
+        "x_mult": max(1.0, x_mult_val),
+        "is_scaling": is_scaling,
+        "scaling_counter": scaling_counter,
+        "dynamic_value": (
+            scaling_counter if is_scaling and scaling_counter > 0.0 else 0.0
+        ),
+        "edition": edition or None,
+        "channel_hint": hint_channel,
+    }
+
+
+def classify_joker_arithmetic(
+    joker: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None = None,
+) -> str:
+    """Return the public arithmetic category for one snapshot joker."""
+    return str(evaluate_joker_arithmetic(joker, snapshot)["category"])
+
+
+def classify_transient_ui_error(exc: BaseException | None) -> str | None:
+    """Return ``"ui_not_ready"`` for bounded-retryable BalatroBot UI errors.
+
+    BalatroBot returns Lua runtime failures as JSON-RPC ``INTERNAL_ERROR``
+    (code -32000), e.g. ``attempt to index field 'buttons' (a nil value)`` or
+    ``play() play button not found`` while the UI/animation/menu is still
+    settling. Permanent protocol/validation/illegal-action errors
+    (``BAD_REQUEST``, ``INVALID_STATE``, ``NOT_ALLOWED``, JSON-RPC transport or
+    envelope errors) are never classified as transient UI errors.
+    """
+    if not isinstance(exc, BalatroBotRPCError):
+        return None
+    error_name = (exc.error_name or "").strip().upper()
+    if error_name in {"BAD_REQUEST", "INVALID_STATE", "NOT_ALLOWED"}:
+        return None
+    if exc.code in {-32001, -32002, -32003}:
+        return None
+    # Only server-side Lua/internal failures can be transient UI-not-ready.
+    if error_name and error_name != "INTERNAL_ERROR":
+        return None
+    if error_name != "INTERNAL_ERROR" and exc.code != -32000:
+        return None
+    message = (exc.message or "").lower()
+    if not message:
+        return None
+    permanent_markers = (
+        "invalid card index",
+        "must provide",
+        "can only",
+        "not allowed",
+        "requires one of these states",
+        "unknown method",
+        "bad request",
+        "validation failed",
+        "duplicate index",
+        "index out of range",
+    )
+    if any(marker in message for marker in permanent_markers):
+        return None
+    ui_ui_patterns = (
+        "field 'buttons'",
+        'field "buttons"',
+        "field `buttons`",
+        "field 'uiroot'",
+        'field "uiroot"',
+        "field 'g.funcs'",
+        'field "g.funcs"',
+        "global 'buttons'",
+        'global "buttons"',
+        "buttons' (a nil value)",
+        'buttons" (a nil value)',
+        "button not found",
+        "attempt to index field 'buttons'",
+        "attempt to index a nil value (field 'buttons')",
+        "attempt to call a nil value (field 'play_cards_from_highlighted')",
+        "attempt to call a nil value (field 'discard_cards_from_highlighted')",
+        "attempt to call a nil value (field 'select_blind')",
+        "attempt to call a nil value (field 'cash_out')",
+        "attempt to call a nil value (field 'toggle_shop')",
+        "attempt to call a nil value (field 'reroll_shop')",
+    )
+    if any(pattern in message for pattern in ui_ui_patterns):
+        return "ui_not_ready"
+    # Generic Lua "attempt to index/call a nil value" is only transient when the
+    # error explicitly mentions the game UI/buttons layer.
+    if (
+        ("attempt to index" in message or "attempt to call" in message)
+        and "nil" in message
+        and any(
+            marker in message
+            for marker in (
+                "buttons",
+                "button",
+                "uiroot",
+                "uibox",
+                "g.funcs",
+                "uie",
+                "controller",
+                "state_complete",
+                "animation",
+                "menu",
+            )
+        )
+    ):
+        return "ui_not_ready"
+    if "not found" in message and "button" in message:
+        return "ui_not_ready"
+    return None
+
+
+def is_transient_ui_error(exc: BaseException | None) -> bool:
+    """Return True when ``exc`` is a bounded-retryable UI-not-ready error."""
+    return classify_transient_ui_error(exc) is not None
+
+
+def classify_rpc_error(exc: BaseException | None) -> str:
+    """Return a stable telemetry error class for a BalatroBot failure."""
+    if exc is None:
+        return "none"
+    if isinstance(exc, BalatroBotTransportError):
+        return "transport"
+    if isinstance(exc, BalatroBotProtocolError):
+        return "protocol"
+    if isinstance(exc, BalatroBotRPCError):
+        ui_class = classify_transient_ui_error(exc)
+        if ui_class is not None:
+            return ui_class
+        name = (exc.error_name or "").strip().upper()
+        if name in {"BAD_REQUEST", "INVALID_STATE", "NOT_ALLOWED"}:
+            if name in {"INVALID_STATE", "NOT_ALLOWED"}:
+                return "permanent_illegal_action"
+            return "permanent_protocol"
+        return "permanent_rpc"
+    return type(exc).__name__
+
+
 def _coerce_translation_int(value: Any, what: str) -> int:
     """Strict integer coercion for action/card normalization (no NaN/inf/overflow)."""
     if isinstance(value, bool):
@@ -1598,12 +1959,120 @@ class StateTranslator:
         }
 
     def _joker_functional_fields(self, card: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate public joker arithmetic fields without name heuristics.
+
+        Canonical aliases (top-level or ``fsd``/``extra``/``ability``) win when
+        present. When a bridge provides only the raw Balatro ``ability`` table,
+        derive the same public values as ``balatro-core::extract.rs``:
+        ``t_chips``/chips, ``mult``/``t_mult``, ``x_mult``/``Xmult``/``caino_xmult``,
+        table ``extra.{chips,mult,x_mult,Xmult}`` and public edition bonuses.
+        Cards without either representation keep the historical defaults
+        (0/0/1/false/0), preserving the existing public-state contract.
+        """
+        card_map = _as_mapping(card)
+        direct_chips = _extra_lookup(card_map, "chips_val", default=_SENTINEL)
+        direct_mult = _extra_lookup(card_map, "mult_val", default=_SENTINEL)
+        direct_x = _extra_lookup(card_map, "x_mult_val", default=_SENTINEL)
+        direct_scaling = _extra_lookup(card_map, "is_scaling", default=_SENTINEL)
+        direct_counter = _extra_lookup(card_map, "scaling_counter", default=_SENTINEL)
+
+        ability: Mapping[str, Any] = {}
+        raw_markers = (
+            "t_chips",
+            "chips",
+            "mult",
+            "t_mult",
+            "x_mult",
+            "Xmult",
+            "caino_xmult",
+            "extra",
+        )
+        for container_key in ("ability", "fsd", "extra"):
+            candidate = card_map.get(container_key)
+            if isinstance(candidate, Mapping) and any(
+                marker in candidate for marker in raw_markers
+            ):
+                ability = candidate
+                break
+        raw_chips = 0.0
+        raw_mult = 0.0
+        raw_x = 1.0
+        extra_num: float | None = None
+        if ability:
+            raw_chips += max(0.0, _to_float(ability.get("t_chips"), 0.0))
+            raw_chips += max(0.0, _to_float(ability.get("chips"), 0.0))
+            raw_mult += max(0.0, _to_float(ability.get("mult"), 0.0))
+            raw_mult += max(0.0, _to_float(ability.get("t_mult"), 0.0))
+            for key in ("x_mult", "Xmult", "caino_xmult"):
+                raw_x = max(raw_x, _to_float(ability.get(key), 1.0))
+            extra = ability.get("extra")
+            if isinstance(extra, Mapping):
+                raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
+                raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))
+                for key in ("x_mult", "Xmult", "xmult"):
+                    raw_x = max(raw_x, _to_float(extra.get(key), 1.0))
+            elif isinstance(extra, (int, float)) and not isinstance(extra, bool):
+                extra_num = max(0.0, _to_float(extra, 0.0))
+
+        edition = self._edition_from_card(card_map)
+        ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
+            edition or "", (0.0, 0.0, 1.0)
+        )
+
+        if direct_chips is not _SENTINEL:
+            chips_val = _to_float(direct_chips, 0.0)
+        elif ability:
+            chips_val = max(0.0, raw_chips + ed_chips)
+        else:
+            chips_val = 0.0
+        if direct_mult is not _SENTINEL:
+            mult_val = _to_float(direct_mult, 0.0)
+        elif ability:
+            mult_val = max(0.0, raw_mult + ed_mult)
+        else:
+            mult_val = 0.0
+        if direct_x is not _SENTINEL:
+            x_mult_val = _to_float(direct_x, 1.0)
+        elif ability:
+            x_mult_val = max(0.0, raw_x * ed_x)
+        else:
+            x_mult_val = 1.0
+        if direct_scaling is not _SENTINEL:
+            is_scaling = _to_bool(direct_scaling, False)
+        else:
+            is_scaling = _to_bool(ability.get("is_scaling"), False) if ability else False
+        if direct_counter is not _SENTINEL:
+            scaling_counter = _to_float(direct_counter, 0.0)
+        elif ability:
+            counter = 0.0
+            caino_val = _to_float(ability.get("caino_xmult"), 0.0)
+            if caino_val > 0.0:
+                counter = caino_val
+            elif raw_x > 1.0:
+                counter = raw_x
+            elif raw_mult > 0.0:
+                counter = raw_mult
+            elif raw_chips > 0.0:
+                counter = raw_chips
+            else:
+                extra = ability.get("extra")
+                if isinstance(extra, Mapping):
+                    for key in ("chips", "mult", "x_mult", "Xmult", "xmult", "dollars"):
+                        val = _to_float(extra.get(key), 0.0)
+                        if val > 0.0:
+                            counter = val
+                            break
+                elif extra_num is not None:
+                    counter = extra_num
+            scaling_counter = max(0.0, counter)
+        else:
+            scaling_counter = 0.0
         return {
-            "chips_val": _to_float(_extra_lookup(card, "chips_val"), 0.0),
-            "mult_val": _to_float(_extra_lookup(card, "mult_val"), 0.0),
-            "x_mult_val": _to_float(_extra_lookup(card, "x_mult_val"), 1.0),
-            "is_scaling": _to_bool(_extra_lookup(card, "is_scaling"), False),
-            "scaling_counter": _to_float(_extra_lookup(card, "scaling_counter"), 0.0),
+            "chips_val": chips_val,
+            "mult_val": mult_val,
+            "x_mult_val": x_mult_val,
+            "is_scaling": is_scaling,
+            "scaling_counter": scaling_counter,
         }
 
     @staticmethod

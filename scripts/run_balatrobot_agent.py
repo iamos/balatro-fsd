@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from balatro_fsd.bridge.balatrobot_adapter import (
+    JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
+    JOKER_ARITHMETIC_CATEGORY_RANK,
     ActionTranslator,
     BalatroBotProtocolError,
     BalatroBotRPCClient,
@@ -35,6 +37,9 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     RPCCommand,
     StateTranslationError,
     StateTranslator,
+    classify_rpc_error,
+    classify_transient_ui_error,
+    evaluate_joker_arithmetic,
     is_active_run_raw_state,
     normalize_deck_for_start,
     normalize_stake_for_start,
@@ -57,6 +62,8 @@ MAX_HUD_CONTROL_BYTES = 64 * 1024
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
 IDLE_BACKOFF_MIN_S = 0.05
+TRANSIENT_UI_RETRY_MAX_RETRIES = 2
+TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -106,6 +113,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=30.0,
         help="JSON-RPC connection/read timeout in seconds (default: 30.0).",
+    )
+    parser.add_argument(
+        "--ui-retry-wait-ms",
+        type=float,
+        default=TRANSIENT_UI_RETRY_WAIT_MS,
+        help=(
+            "Wait in milliseconds before retrying the same top-priority action after a "
+            "transient BalatroBot UI-not-ready Lua error (default: 200.0)."
+        ),
+    )
+    parser.add_argument(
+        "--ui-retry-max-retries",
+        type=int,
+        default=TRANSIENT_UI_RETRY_MAX_RETRIES,
+        help=(
+            "Maximum bounded retries of the same top-priority action for transient "
+            "UI-not-ready errors before fallback/failure (default: 2; 0 disables)."
+        ),
     )
     parser.add_argument(
         "--max-steps",
@@ -921,6 +946,135 @@ def _item_display_name(items: list[dict[str, Any]], idx: int, fallback: str) -> 
     return fallback
 
 
+def _joker_display_names(jokers: list[Mapping[str, Any]]) -> list[str]:
+    names: list[str] = []
+    for idx, joker in enumerate(jokers):
+        name = str(joker.get("name") or "").strip()
+        key = str(joker.get("key") or "").strip()
+        names.append(name or key or f"Joker#{idx}")
+    return names
+
+
+def _adjacent_swaps_for_target(target_order: list[int]) -> list[int]:
+    """Return adjacent swap indices turning identity order into ``target_order``."""
+    arr = list(range(len(target_order)))
+    swaps: list[int] = []
+    for pos, wanted in enumerate(target_order):
+        if pos >= len(arr) or arr[pos] == wanted:
+            continue
+        try:
+            cursor = arr.index(wanted, pos + 1)
+        except ValueError:
+            break
+        while cursor > pos:
+            arr[cursor - 1], arr[cursor] = arr[cursor], arr[cursor - 1]
+            swaps.append(cursor - 1)
+            cursor -= 1
+    return swaps
+
+
+def _arithmetic_order_score(
+    order: list[int], evaluations: list[dict[str, Any]]
+) -> float:
+    chips = 0.0
+    mult = 1.0
+    for idx in order:
+        ev = evaluations[idx]
+        chips += float(ev.get("chips", 0.0))
+        mult = (mult + float(ev.get("mult", 0.0))) * float(ev.get("x_mult", 1.0))
+    return (1.0 + chips) * mult
+
+
+def compute_arithmetic_joker_reorder(
+    snapshot: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Pure public-arithmetic joker order plan (+Chips -> +Mult -> xMult).
+
+    Uses only public snapshot joker values evaluated by
+    :func:`balatro_fsd.bridge.balatrobot_adapter.evaluate_joker_arithmetic`:
+    current ``chips_val`` / ``mult_val`` / ``x_mult_val`` for dynamic scaling
+    jokers, ``edition`` bonuses, and ``scaling_counter`` metadata. Jokers with
+    no public arithmetic signal stay in a neutral bucket between +Mult and
+    xMult; all ties preserve original index order (deterministic stable sort).
+    The function never raises and returns a plan with the same logging shape as
+    :func:`balatro_fsd.strategy.joker_reorder.compute_joker_reorder`.
+    """
+    jokers_raw = snapshot.get("jokers") if isinstance(snapshot, Mapping) else None
+    jokers = [j for j in (jokers_raw or []) if isinstance(j, Mapping)]
+    n = len(jokers)
+    names = _joker_display_names(jokers)
+    identity = list(range(n))
+
+    def _unavailable(reason: str) -> dict[str, Any]:
+        return {
+            "available": False,
+            "error": None,
+            "joker_count": n,
+            "joker_keys": [str(j.get("key") or "") for j in jokers],
+            "before_names": names,
+            "after_names": list(names),
+            "before_order": identity,
+            "target_order": list(identity),
+            "swaps": [],
+            "swap_count": 0,
+            "before_score": 0.0,
+            "after_score": 0.0,
+            "hand_type": "",
+            "improved": False,
+            "reason": reason,
+            "should_rearrange": False,
+            "planner": "public_arithmetic",
+        }
+
+    if str(snapshot.get("phase") or "") != "selecting_hand":
+        return _unavailable("noop_phase")
+    if n < 2:
+        return _unavailable("noop_few_jokers")
+    if not (snapshot.get("hand") or []):
+        return _unavailable("noop_no_hand")
+    evaluations = [evaluate_joker_arithmetic(joker, snapshot) for joker in jokers]
+    if not any(
+        ev["category"] != JOKER_ARITHMETIC_CATEGORY_NEUTRAL for ev in evaluations
+    ):
+        return _unavailable("no_public_arithmetic")
+
+    target_order = sorted(
+        range(n),
+        key=lambda idx: (
+            JOKER_ARITHMETIC_CATEGORY_RANK[str(evaluations[idx]["category"])],
+            idx,
+        ),
+    )
+    swaps = _adjacent_swaps_for_target(target_order)
+    should = bool(target_order != identity and swaps)
+    before_score = _arithmetic_order_score(identity, evaluations)
+    after_score = _arithmetic_order_score(target_order, evaluations)
+    score_improved = bool(should and after_score > before_score + 1e-9)
+    return {
+        "available": True,
+        "error": None,
+        "joker_count": n,
+        "joker_keys": [str(j.get("key") or "") for j in jokers],
+        "before_names": names,
+        "after_names": [names[i] for i in target_order],
+        "before_order": identity,
+        "target_order": target_order,
+        "swaps": swaps,
+        "swap_count": len(swaps),
+        "before_score": before_score,
+        "after_score": after_score,
+        "hand_type": "",
+        "improved": should,
+        "score_improved": score_improved,
+        "tie_break": bool(should and not score_improved),
+        "reason": "reordered" if should else "noop_optimal",
+        "should_rearrange": should,
+        "planner": "public_arithmetic",
+        "joker_categories": [str(ev["category"]) for ev in evaluations],
+        "joker_arithmetic": evaluations,
+    }
+
+
 def describe_action(
     action: list[Any] | None,
     snapshot: dict[str, Any],
@@ -1249,6 +1403,9 @@ def run_agent(argv: list[str] | None = None) -> int:
 
         _validate_float_arg("--delay-ms", args.delay_ms, positive=False)
         _validate_float_arg("--timeout-s", args.timeout_s, positive=True)
+        _validate_float_arg("--ui-retry-wait-ms", args.ui_retry_wait_ms, positive=False)
+        if int(args.ui_retry_max_retries) < 0:
+            parser.error("--ui-retry-max-retries must be >= 0")
         _validate_float_arg("--restart-delay-s", args.restart_delay_s, positive=False)
         _validate_float_arg("--menu-wait-s", args.menu_wait_s, positive=False)
         _validate_float_arg("--menu-poll-s", args.menu_poll_s, positive=False)
@@ -2564,6 +2721,27 @@ def _run_agent_locked(
             action_succeeded = False
             transport_failed = False
             max_attempts = 8
+            ui_retry_max_retries = max(
+                0,
+                int(
+                    getattr(
+                        args,
+                        "ui_retry_max_retries",
+                        TRANSIENT_UI_RETRY_MAX_RETRIES,
+                    )
+                ),
+            )
+            ui_retry_wait_ms = max(
+                0.0,
+                float(
+                    getattr(
+                        args,
+                        "ui_retry_wait_ms",
+                        TRANSIENT_UI_RETRY_WAIT_MS,
+                    )
+                ),
+            )
+            pending_ui_retry: dict[str, Any] | None = None
             for _attempt in range(max_attempts):
                 chosen_action, commands, used_fallback, note = select_safe_plan(
                     decision,
@@ -2577,6 +2755,12 @@ def _run_agent_locked(
                         f"[balatrobot] no safe non-rejected action available (step={step}): {note}",
                         file=sys.stderr,
                     )
+                    no_action_ui_retry: dict[str, Any] | None = None
+                    if pending_ui_retry is not None:
+                        no_action_ui_retry = {
+                            **pending_ui_retry,
+                            "eventual_outcome": "no_safe_action",
+                        }
                     _append_jsonl(
                         args.log_jsonl,
                         {
@@ -2589,8 +2773,10 @@ def _run_agent_locked(
                             "rpc_ms": round(gamestate_rpc_ms, 3),
                             "dry_run": bool(args.dry_run),
                             "error": note,
+                            "ui_retry": no_action_ui_retry,
                         },
                     )
+                    pending_ui_retry = None
                     break
 
                 target_telemetry = _target_telemetry(
@@ -2602,7 +2788,16 @@ def _run_agent_locked(
                 is_play_hand = bool(chosen_action) and str(chosen_action[0]) == "PlayHand"
                 if bool(getattr(args, "auto_joker_reorder", True)) and is_play_hand:
                     if not reordered_this_state:
-                        joker_reorder_plan = compute_joker_reorder(snapshot)
+                        native_reorder_plan = compute_joker_reorder(snapshot)
+                        arithmetic_reorder_plan = compute_arithmetic_joker_reorder(snapshot)
+                        joker_reorder_plan = native_reorder_plan
+                        if bool(arithmetic_reorder_plan.get("available")):
+                            if bool(arithmetic_reorder_plan.get("should_rearrange")):
+                                # Prefer canonical public-arithmetic +Chips -> +Mult -> xMult
+                                # ordering when dynamic public values are available.
+                                joker_reorder_plan = arithmetic_reorder_plan
+                            elif not bool(native_reorder_plan.get("available")):
+                                joker_reorder_plan = arithmetic_reorder_plan
                         if not bool(joker_reorder_plan.get("available")):
                             joker_reorder_stats["joker_reorders_failed"] += 1
                             if joker_reorder_plan.get("error"):
@@ -2739,54 +2934,202 @@ def _run_agent_locked(
                 t_act0 = time.perf_counter()
                 refusal_error: str | None = None
                 transport_error: str | None = None
+                ui_retry_retries_used = 0
+                ui_retry_events: list[dict[str, Any]] = []
+                ui_retry_error_class: str | None = None
+                ui_retry_exhausted = False
+                ui_retry_last_error: str | None = None
+                carried_ui_retry = (
+                    pending_ui_retry
+                    if used_fallback and pending_ui_retry is not None
+                    else None
+                )
+                ui_retry_max_attempts = ui_retry_max_retries + 1
                 for cmd in exec_commands:
                     is_reorder_cmd = (
                         cmd.method == "rearrange"
                         and isinstance(cmd.params, Mapping)
                         and "jokers" in cmd.params
                     )
-                    try:
-                        client.call(cmd.method, cmd.params)
-                    except BalatroBotRPCError as exc:
-                        if is_reorder_cmd:
-                            joker_reorder_stats["joker_reorders_failed"] += 1
+                    while True:
+                        call_attempt = ui_retry_retries_used + 1
+                        try:
+                            client.call(cmd.method, cmd.params)
+                        except BalatroBotRPCError as exc:
+                            ui_class = classify_transient_ui_error(exc)
+                            if ui_class is not None:
+                                ui_retry_error_class = ui_class
+                                ui_retry_last_error = f"{type(exc).__name__}: {exc}"
+                                if ui_retry_retries_used < ui_retry_max_retries:
+                                    ui_retry_retries_used += 1
+                                    wait_ms = ui_retry_wait_ms
+                                    event = {
+                                        "attempt": call_attempt,
+                                        "max_attempts": ui_retry_max_attempts,
+                                        "error_class": ui_class,
+                                        "wait_ms": wait_ms,
+                                        "retried_action": list(chosen_action),
+                                        "method": cmd.method,
+                                        "outcome": "retry",
+                                        "error": ui_retry_last_error,
+                                    }
+                                    ui_retry_events.append(event)
+                                    print(
+                                        f"[UI_RETRY] action={json.dumps(chosen_action)} "
+                                        f"method={cmd.method} attempt={call_attempt}/"
+                                        f"{ui_retry_max_attempts} error_class={ui_class} "
+                                        f"wait_ms={wait_ms:.1f} outcome=retry "
+                                        f"error={ui_retry_last_error}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                    if wait_ms > 0:
+                                        time.sleep(wait_ms / 1000.0)
+                                    continue
+                                ui_retry_exhausted = True
+                                event = {
+                                    "attempt": call_attempt,
+                                    "max_attempts": ui_retry_max_attempts,
+                                    "error_class": ui_class,
+                                    "wait_ms": 0.0,
+                                    "retried_action": list(chosen_action),
+                                    "method": cmd.method,
+                                    "outcome": "exhausted",
+                                    "error": ui_retry_last_error,
+                                }
+                                ui_retry_events.append(event)
+                                print(
+                                    f"[UI_RETRY] action={json.dumps(chosen_action)} "
+                                    f"method={cmd.method} attempt={call_attempt}/"
+                                    f"{ui_retry_max_attempts} error_class={ui_class} "
+                                    f"wait_ms=0.0 outcome=exhausted "
+                                    f"error={ui_retry_last_error}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            if is_reorder_cmd:
+                                joker_reorder_stats["joker_reorders_failed"] += 1
+                                print(
+                                    "[balatrobot] joker rearrange refused "
+                                    f"(non-fatal, continuing PlayHand): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+                            refusal_error = f"{type(exc).__name__}: {exc}"
                             print(
-                                "[balatrobot] joker rearrange refused "
-                                f"(non-fatal, continuing PlayHand): {exc}",
+                                f"[balatrobot] action refused (non-fatal): "
+                                f"{json.dumps(chosen_action)} -> {refusal_error}",
                                 file=sys.stderr,
                                 flush=True,
                             )
-                            continue
-                        refusal_error = f"{type(exc).__name__}: {exc}"
-                        print(
-                            f"[balatrobot] action refused (non-fatal): "
-                            f"{json.dumps(chosen_action)} -> {refusal_error}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        break
-                    except (BalatroBotTransportError, BalatroBotProtocolError) as exc:
-                        if is_reorder_cmd:
-                            joker_reorder_stats["joker_reorders_failed"] += 1
+                            break
+                        except (BalatroBotTransportError, BalatroBotProtocolError) as exc:
+                            transport_class = classify_rpc_error(exc)
+                            if is_reorder_cmd:
+                                joker_reorder_stats["joker_reorders_failed"] += 1
+                                print(
+                                    "[balatrobot] joker rearrange transport/protocol failed "
+                                    f"(non-fatal, continuing PlayHand): {exc}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
+                            transport_error = (
+                                f"{type(exc).__name__}: {exc} "
+                                f"(error_class={transport_class})"
+                            )
                             print(
-                                "[balatrobot] joker rearrange transport/protocol failed "
-                                f"(non-fatal, continuing PlayHand): {exc}",
+                                f"[balatrobot] action transport failed: {transport_error}",
                                 file=sys.stderr,
                                 flush=True,
                             )
-                            continue
-                        transport_error = f"{type(exc).__name__}: {exc}"
-                        print(
-                            f"[balatrobot] action transport failed: {transport_error}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        break
-                    else:
-                        if is_reorder_cmd:
-                            joker_reorder_stats["joker_reorders_succeeded"] += 1
+                            break
+                        else:
+                            if is_reorder_cmd:
+                                joker_reorder_stats["joker_reorders_succeeded"] += 1
+                            if ui_retry_retries_used > 0:
+                                success_event = {
+                                    "attempt": call_attempt,
+                                    "max_attempts": ui_retry_max_attempts,
+                                    "error_class": ui_retry_error_class,
+                                    "wait_ms": 0.0,
+                                    "retried_action": list(chosen_action),
+                                    "method": cmd.method,
+                                    "outcome": "succeeded",
+                                    "error": None,
+                                }
+                                ui_retry_events.append(success_event)
+                                print(
+                                    f"[UI_RETRY] action={json.dumps(chosen_action)} "
+                                    f"method={cmd.method} attempt={call_attempt}/"
+                                    f"{ui_retry_max_attempts} "
+                                    f"error_class={ui_retry_error_class} wait_ms=0.0 "
+                                    "outcome=succeeded",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                            break
                 action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
                 total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
+                ui_retry_telemetry: dict[str, Any] | None = None
+                if carried_ui_retry is not None or ui_retry_events:
+                    combined_events = list(ui_retry_events)
+                    if carried_ui_retry is not None:
+                        combined_events = [
+                            *list(carried_ui_retry.get("events") or []),
+                            *combined_events,
+                        ]
+                    if carried_ui_retry is not None:
+                        retried_action = list(
+                            carried_ui_retry.get("retried_action")
+                            or chosen_action
+                        )
+                        eventual_outcome = (
+                            "fallback"
+                            if not refusal_error and not transport_error
+                            else "fallback_failed"
+                        )
+                        total_attempts = int(
+                            carried_ui_retry.get("attempts", 0)
+                        ) + ui_retry_retries_used
+                        total_retries = int(
+                            carried_ui_retry.get("retries", 0)
+                        ) + ui_retry_retries_used
+                        error_class = (
+                            ui_retry_error_class
+                            or carried_ui_retry.get("error_class")
+                        )
+                    else:
+                        retried_action = list(chosen_action)
+                        if transport_error is not None:
+                            eventual_outcome = "transport_error"
+                        elif refusal_error is not None and ui_retry_exhausted:
+                            eventual_outcome = "exhausted"
+                        elif refusal_error is not None:
+                            eventual_outcome = "permanent_error"
+                        else:
+                            eventual_outcome = "succeeded_after_retry"
+                        total_attempts = ui_retry_retries_used + 1
+                        total_retries = ui_retry_retries_used
+                        error_class = ui_retry_error_class
+                    ui_retry_telemetry = {
+                        "retried_action": retried_action,
+                        "attempts": int(total_attempts),
+                        "attempt_count": int(total_attempts),
+                        "retries": int(total_retries),
+                        "max_retries": int(ui_retry_max_retries),
+                        "error_class": error_class,
+                        "wait_ms": float(ui_retry_wait_ms),
+                        "events": combined_events,
+                        "eventual_outcome": eventual_outcome,
+                        "outcome": eventual_outcome,
+                        "fallback_action": (
+                            list(chosen_action)
+                            if carried_ui_retry is not None
+                            else None
+                        ),
+                    }
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -2823,6 +3166,40 @@ def _run_agent_locked(
                         "fallback": used_fallback,
                         "fallback_note": note,
                         "error": refusal_error or transport_error,
+                        "ui_retry": ui_retry_telemetry,
+                        "ui_retry_attempts": int(
+                            ui_retry_telemetry["attempts"]
+                        )
+                        if ui_retry_telemetry is not None
+                        else 0,
+                        "ui_retry_attempt_count": int(
+                            ui_retry_telemetry["attempts"]
+                        )
+                        if ui_retry_telemetry is not None
+                        else 0,
+                        "ui_retry_error_class": (
+                            ui_retry_telemetry.get("error_class")
+                            if ui_retry_telemetry is not None
+                            else None
+                        ),
+                        "ui_retry_action": (
+                            list(
+                                ui_retry_telemetry.get("retried_action")
+                                or chosen_action
+                            )
+                            if ui_retry_telemetry is not None
+                            else None
+                        ),
+                        "ui_retry_wait_ms": (
+                            float(ui_retry_telemetry.get("wait_ms", ui_retry_wait_ms))
+                            if ui_retry_telemetry is not None
+                            else 0.0
+                        ),
+                        "ui_retry_outcome": (
+                            ui_retry_telemetry.get("eventual_outcome")
+                            if ui_retry_telemetry is not None
+                            else None
+                        ),
                         "wins": wins,
                         "losses": losses,
                         "last_deck": last_deck,
@@ -2830,6 +3207,8 @@ def _run_agent_locked(
                         "repeat_last_run": repeat_last_run,
                     },
                 )
+                if ui_retry_telemetry is not None:
+                    pending_ui_retry = dict(ui_retry_telemetry)
                 if refusal_error is not None:
                     # Non-fatal RPC refusal: remember for this state and try next legal
                     # action after a short bounded backoff to avoid a hot-loop.
