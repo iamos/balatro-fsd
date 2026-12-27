@@ -14,11 +14,13 @@ Usage examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
 import time
 import traceback
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,10 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     StateTranslator,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
+from balatro_fsd.strategy.joker_reorder import (
+    compute_joker_reorder,
+    format_joker_reorder_log,
+)
 
 HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
@@ -188,6 +194,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fetch the raw gamestate JSON once, write it to JSON_PATH, and exit.",
     )
     parser.add_argument(
+        "--auto-joker-reorder",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Automatically apply the Rust-solver parity joker reorder "
+            "(rearrange RPC) immediately before PlayHand (default: enabled; "
+            "use --no-auto-joker-reorder to disable)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Run inference and print the chosen action/latency without sending action RPCs.",
@@ -219,13 +235,13 @@ def _configure_stdio_logging(log_file: str | None) -> tuple[Any, Any, list[Any]]
         path = Path(log_file)
         if path.parent and not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
-        fh = path.open("a", encoding="utf-8", errors="replace", buffering=1)
+        fh = path.open("a", encoding="utf-8", errors="replace", buffering=1)  # noqa: SIM115
         handles.append(fh)
         sys.stdout = fh
         sys.stderr = fh
     else:
         if sys.stdout is None or sys.stderr is None:
-            devnull = open(os.devnull, "w", encoding="utf-8")
+            devnull = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
             handles.append(devnull)
             if sys.stdout is None:
                 sys.stdout = devnull
@@ -237,17 +253,13 @@ def _configure_stdio_logging(log_file: str | None) -> tuple[Any, Any, list[Any]]
 def _restore_stdio_logging(orig_stdout: Any, orig_stderr: Any, handles: list[Any]) -> None:
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "flush"):
-            try:
+            with contextlib.suppress(Exception):
                 stream.flush()
-            except Exception:
-                pass
     sys.stdout = orig_stdout
     sys.stderr = orig_stderr
     for fh in handles:
-        try:
+        with contextlib.suppress(Exception):
             fh.close()
-        except Exception:
-            pass
 
 
 def resolve_device(device: str) -> str:
@@ -547,8 +559,15 @@ def _item_display_name(items: list[dict[str, Any]], idx: int, fallback: str) -> 
 def describe_action(
     action: list[Any] | None,
     snapshot: dict[str, Any],
+    *,
+    joker_reorder: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Return human-readable diegetic UI metadata for a canonical action."""
+    """Return human-readable diegetic UI metadata for a canonical action.
+
+    When ``joker_reorder`` is supplied for a PlayHand/Discard action, the plan
+    (before/after order, swaps, estimated score delta, log line) is included in
+    the returned metadata for logs and HUD-compatible consumers.
+    """
     if not action:
         return {
             "action_kind": "other",
@@ -573,12 +592,16 @@ def describe_action(
         )
         prefix = "Play" if op == "PlayHand" else "Discard"
         kind = "play" if op == "PlayHand" else "discard"
-        return {
+        result = {
             "action_kind": kind,
             "action_label": f"{prefix} {cards_txt}".strip(),
             "target_area": "hand",
             "target_indices": indices,
         }
+        if joker_reorder is not None:
+            result["joker_reorder"] = dict(joker_reorder)
+            result["joker_reorder_log"] = format_joker_reorder_log(joker_reorder)
+        return result
     if op == "SelectBlind":
         slot = str(snapshot.get("blind_on_deck") or "").strip()
         label = f"Select {slot} Blind" if slot else "Select Blind"
@@ -743,13 +766,14 @@ def _enumerate_mask_fallbacks(
         out.append(["NextRound"])
     if mask.get("can_skip_pack"):
         out.append(["SkipPack"])
-    for idx in mask.get("buyable_shop_indices") or []:
-        out.append(["BuyCard", int(idx)])
+    out.extend(["BuyCard", int(idx)] for idx in mask.get("buyable_shop_indices") or [])
     if mask.get("can_reroll"):
         out.append(["Reroll"])
-    for choice in mask.get("pickable_pack_choices") or []:
-        if isinstance(choice, dict) and "index" in choice:
-            out.append(["PickPackCard", int(choice["index"]), choice.get("targets")])
+    out.extend(
+        ["PickPackCard", int(choice["index"]), choice.get("targets")]
+        for choice in mask.get("pickable_pack_choices") or []
+        if isinstance(choice, dict) and "index" in choice
+    )
     return out
 
 
@@ -964,6 +988,14 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     last_round = 0
     run_active = False
     exit_code = 0
+    joker_reorder_stats: dict[str, int] = {
+        "joker_reorders_attempted": 0,
+        "joker_reorders_succeeded": 0,
+        "joker_reorders_failed": 0,
+        "joker_reorders_noop": 0,
+    }
+    last_reorder_state_fp: str | None = None
+    reordered_this_state = False
 
     def _emit_hud(status: str) -> None:
         write_hud_state(
@@ -989,6 +1021,16 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 "inference_ms": round(float(last_inference_ms), 2),
                 "deck": str(args.deck),
                 "stake": str(args.stake),
+                "joker_reorders_attempted": int(
+                    joker_reorder_stats["joker_reorders_attempted"]
+                ),
+                "joker_reorders_succeeded": int(
+                    joker_reorder_stats["joker_reorders_succeeded"]
+                ),
+                "joker_reorders_failed": int(
+                    joker_reorder_stats["joker_reorders_failed"]
+                ),
+                "joker_reorders_noop": int(joker_reorder_stats["joker_reorders_noop"]),
                 "updated_at": time.time(),
             },
         )
@@ -1140,6 +1182,8 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
             if state_fp != last_state_fp:
                 last_state_fp = state_fp
                 rejected_actions.clear()
+                reordered_this_state = False
+                last_reorder_state_fp = None
 
             try:
                 t_inf0 = time.perf_counter()
@@ -1207,8 +1251,49 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     )
                     break
 
-                desc = describe_action(chosen_action, snapshot)
-                action_desc = _format_commands(commands)
+                joker_reorder_plan: dict[str, Any] | None = None
+                display_commands = list(commands)
+                exec_commands = list(commands)
+                is_play_hand = bool(chosen_action) and str(chosen_action[0]) == "PlayHand"
+                if bool(getattr(args, "auto_joker_reorder", True)) and is_play_hand:
+                    if not reordered_this_state:
+                        joker_reorder_plan = compute_joker_reorder(snapshot)
+                        if not bool(joker_reorder_plan.get("available")):
+                            joker_reorder_stats["joker_reorders_failed"] += 1
+                            if joker_reorder_plan.get("error"):
+                                print(
+                                    "[balatrobot] joker reorder solver unavailable "
+                                    f"(non-fatal, continuing PlayHand): "
+                                    f"{joker_reorder_plan.get('error')}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                        elif bool(joker_reorder_plan.get("should_rearrange")):
+                            print(
+                                format_joker_reorder_log(joker_reorder_plan),
+                                flush=True,
+                            )
+                            target_order = [
+                                int(i) for i in joker_reorder_plan["target_order"]
+                            ]
+                            reorder_cmd = RPCCommand(
+                                "rearrange", {"jokers": target_order}
+                            )
+                            display_commands = [reorder_cmd, *commands]
+                            if not args.dry_run:
+                                joker_reorder_stats["joker_reorders_attempted"] += 1
+                                reordered_this_state = True
+                                last_reorder_state_fp = state_fp
+                                exec_commands = display_commands
+                        else:
+                            joker_reorder_stats["joker_reorders_noop"] += 1
+                    elif last_reorder_state_fp == state_fp:
+                        # At most one rearrange attempt per hand/state.
+                        joker_reorder_plan = None
+                desc = describe_action(
+                    chosen_action, snapshot, joker_reorder=joker_reorder_plan
+                )
+                action_desc = _format_commands(display_commands)
                 p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
                 line = (
                     f"[step {step}] {summary['phase']} ante={summary['ante']} "
@@ -1243,7 +1328,12 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                             "action": chosen_action,
                             "method": commands[0].method,
                             "params": commands[0].params,
-                            "commands": [{"method": c.method, "params": c.params} for c in commands],
+                            "commands": [
+                                {"method": c.method, "params": c.params}
+                                for c in display_commands
+                            ],
+                            "joker_reorder": joker_reorder_plan,
+                            "joker_reorder_counters": dict(joker_reorder_stats),
                             "p_win": decision.p_win,
                             "inference_ms": round(inference_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
@@ -1271,10 +1361,24 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 t_act0 = time.perf_counter()
                 refusal_error: str | None = None
                 transport_error: str | None = None
-                for cmd in commands:
+                for cmd in exec_commands:
+                    is_reorder_cmd = (
+                        cmd.method == "rearrange"
+                        and isinstance(cmd.params, Mapping)
+                        and "jokers" in cmd.params
+                    )
                     try:
                         client.call(cmd.method, cmd.params)
                     except BalatroBotRPCError as exc:
+                        if is_reorder_cmd:
+                            joker_reorder_stats["joker_reorders_failed"] += 1
+                            print(
+                                "[balatrobot] joker rearrange refused "
+                                f"(non-fatal, continuing PlayHand): {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
                         refusal_error = f"{type(exc).__name__}: {exc}"
                         print(
                             f"[balatrobot] action refused (non-fatal): "
@@ -1284,6 +1388,15 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         )
                         break
                     except (BalatroBotTransportError, BalatroBotProtocolError) as exc:
+                        if is_reorder_cmd:
+                            joker_reorder_stats["joker_reorders_failed"] += 1
+                            print(
+                                "[balatrobot] joker rearrange transport/protocol failed "
+                                f"(non-fatal, continuing PlayHand): {exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
                         transport_error = f"{type(exc).__name__}: {exc}"
                         print(
                             f"[balatrobot] action transport failed: {transport_error}",
@@ -1291,6 +1404,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                             flush=True,
                         )
                         break
+                    else:
+                        if is_reorder_cmd:
+                            joker_reorder_stats["joker_reorders_succeeded"] += 1
                 action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
                 total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
                 _append_jsonl(
@@ -1304,7 +1420,12 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                         "action_label": desc["action_label"],
                         "method": commands[0].method,
                         "params": commands[0].params,
-                        "commands": [{"method": c.method, "params": c.params} for c in commands],
+                        "commands": [
+                            {"method": c.method, "params": c.params}
+                            for c in exec_commands
+                        ],
+                        "joker_reorder": joker_reorder_plan,
+                        "joker_reorder_counters": dict(joker_reorder_stats),
                         "p_win": decision.p_win,
                         "inference_ms": round(inference_ms, 3),
                         "rpc_ms": round(total_rpc_ms, 3),
@@ -1373,6 +1494,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
         exit_code = 130
     finally:
         _emit_hud("DISCONNECTED")
+        print(
+            "[JOKER_REORDER_SUMMARY] "
+            + json.dumps(joker_reorder_stats, sort_keys=True, separators=(",", ":")),
+            flush=True,
+        )
     return exit_code
 
 

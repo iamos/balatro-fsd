@@ -194,6 +194,26 @@ pub(super) fn physics_summary_json(
 }
 
 #[pyfunction]
+pub(super) fn joker_reorder_json(snapshot_json: &str) -> PyResult<String> {
+    let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
+    let plan = balatro_infer::joker_reorder_from_snapshot(&snap).map_err(value_error)?;
+    let joker_keys: Vec<&str> = snap.jokers.iter().map(|j| j.key.as_ref()).collect();
+    Ok(json!({
+        "available": true,
+        "target_order": plan.target_order,
+        "swaps": plan.swaps,
+        "swap_count": plan.swaps.len(),
+        "before_score": plan.before_score,
+        "after_score": plan.after_score,
+        "hand_type": plan.hand_type,
+        "improved": plan.improved,
+        "reason": plan.reason,
+        "joker_keys": joker_keys,
+    })
+    .to_string())
+}
+
+#[pyfunction]
 pub(super) fn estimate_boss_impact_json(snapshot_json: &str) -> PyResult<String> {
     let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
     let impact = estimate_boss_impact(&snap);

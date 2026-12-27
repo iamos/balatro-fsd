@@ -280,6 +280,8 @@ def _run_student_native(
         deck=str(getattr(args, "deck", "b_red") or "b_red"),
         back=getattr(args, "back", None),
     )
+    if bool(getattr(args, "disable_auto_joker_swaps", False)):
+        arena.disable_auto_joker_swaps()
     max_slots = int(arena.max_slots)
     obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
     masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
@@ -511,7 +513,12 @@ def _run_student_native(
         ),
         "subset_select_mode": subset_mode,
         "optimize_order": bool(getattr(args, "optimize_order", False)),
+        "disable_auto_joker_swaps": bool(
+            getattr(args, "disable_auto_joker_swaps", False)
+        ),
         "order_optimization": summary.get("order_optimization"),
+        "auto_joker_swap": summary.get("auto_joker_swap"),
+        "hand_score": summary.get("hand_score"),
         "runtime_max_logit_diff": float(runtime_max_logit_diff),
         "subset_counts": {
             "play_total": play_total,
@@ -581,6 +588,8 @@ def _run_student_pointer_native(
         deck=str(getattr(args, "deck", "b_red") or "b_red"),
         back=getattr(args, "back", None),
     )
+    if bool(getattr(args, "disable_auto_joker_swaps", False)):
+        arena.disable_auto_joker_swaps()
     max_slots = int(arena.max_slots)
     obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
     masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
@@ -1125,7 +1134,12 @@ def _run_student_pointer_native(
         ),
         "subset_select_mode": True,
         "optimize_order": bool(getattr(args, "optimize_order", False)),
+        "disable_auto_joker_swaps": bool(
+            getattr(args, "disable_auto_joker_swaps", False)
+        ),
         "order_optimization": summary.get("order_optimization"),
+        "auto_joker_swap": summary.get("auto_joker_swap"),
+        "hand_score": summary.get("hand_score"),
         "runtime_max_logit_diff": float(runtime_max_logit_diff),
         "nan_count": int(nan_count),
         "inf_count": int(inf_count),
@@ -1344,6 +1358,15 @@ def main() -> None:
         help=(
             "Enable pure-physics legal joker/card order optimization "
             "(exhaustive for <=5 jokers and 2..=5 played cards; hill-climb >5 jokers)."
+        ),
+    )
+    parser.add_argument(
+        "--disable-auto-joker-swaps",
+        action="store_true",
+        default=False,
+        help=(
+            "Audit-only: disable legacy Rust auto SwapJokersRight loop "
+            "(default OFF keeps auto joker swaps ON)."
         ),
     )
     parser.add_argument(

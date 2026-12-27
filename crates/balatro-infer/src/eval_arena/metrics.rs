@@ -119,6 +119,17 @@ pub(super) struct ArenaMetrics {
     pub(super) order_joker_rearranged_hands: usize,
     pub(super) order_card_rearranged_hands: usize,
     pub(super) order_score_gain_ratio_sum: f64,
+    // Legacy auto `SwapJokersRight` loop telemetry (optimize_order=false).
+    pub(super) auto_swap_events: usize,
+    pub(super) auto_swap_hands: usize,
+    pub(super) auto_swap_hands_played: usize,
+    pub(super) auto_swap_hands_discarded: usize,
+    pub(super) auto_swap_cap_hits: usize,
+    pub(super) auto_swap_cap_blocked: usize,
+    pub(super) auto_swap_identical_events: usize,
+    // Mean played-hand score telemetry (`last_score.total` per successful PlayHand).
+    pub(super) hand_score_sum: f64,
+    pub(super) hand_score_count: usize,
     pub(super) upstream_panic_resets: usize,
 }
 
@@ -322,6 +333,15 @@ impl ArenaMetrics {
         self.order_joker_rearranged_hands += o.order_joker_rearranged_hands;
         self.order_card_rearranged_hands += o.order_card_rearranged_hands;
         self.order_score_gain_ratio_sum += o.order_score_gain_ratio_sum;
+        self.auto_swap_events += o.auto_swap_events;
+        self.auto_swap_hands += o.auto_swap_hands;
+        self.auto_swap_hands_played += o.auto_swap_hands_played;
+        self.auto_swap_hands_discarded += o.auto_swap_hands_discarded;
+        self.auto_swap_cap_hits += o.auto_swap_cap_hits;
+        self.auto_swap_cap_blocked += o.auto_swap_cap_blocked;
+        self.auto_swap_identical_events += o.auto_swap_identical_events;
+        self.hand_score_sum += o.hand_score_sum;
+        self.hand_score_count += o.hand_score_count;
         self.upstream_panic_resets += o.upstream_panic_resets;
         self.outcomes.extend(o.outcomes);
     }

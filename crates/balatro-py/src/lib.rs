@@ -60,6 +60,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(encode_hybrid_obs_and_mask_json, m)?)?;
     m.add_function(wrap_pyfunction!(encode_entity_tokens_json, m)?)?;
     m.add_function(wrap_pyfunction!(estimate_boss_impact_json, m)?)?;
+    m.add_function(wrap_pyfunction!(joker_reorder_json, m)?)?;
     m.add_function(wrap_pyfunction!(physics_summary_json, m)?)?;
     m.add_function(wrap_pyfunction!(load_warmstart_jsonl, m)?)?;
     m.add_function(wrap_pyfunction!(hybrid_obs_dim, m)?)?;
