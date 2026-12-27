@@ -12,6 +12,11 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import torch
 
+from balatro_fsd.card_targets import (
+    build_pointer_card_metadata,
+    decode_target_mask,
+    pointer_card_meta_index,
+)
 from balatro_fsd.schema import (
     SCHEMA_VERSION,
     ActionDecision,
@@ -104,6 +109,7 @@ def _resolve_pointer_action(
     *,
     play_indices: list[int] | None = None,
     disc_indices: list[int] | None = None,
+    target_indices: list[int] | None = None,
 ) -> tuple[list[Any], str] | None:
     """Map a legal `(pointer action type, entity slot)` to a canonical action JSON."""
     at = int(action_type)
@@ -151,7 +157,11 @@ def _resolve_pointer_action(
         idx = slot - 39
         if idx < 0:
             return None
-        targets = _targets_for_choice(mask, "pickable_pack_choices", idx)
+        targets = (
+            list(target_indices)
+            if target_indices is not None
+            else _targets_for_choice(mask, "pickable_pack_choices", idx)
+        )
         return ["PickPackCard", idx, targets], f"Pick Pack Card #{idx}"
     if at == 12:
         return ["SkipPack"], _POINTER_ACTION_LABELS[at]
@@ -169,7 +179,11 @@ def _resolve_pointer_action(
         idx = slot - 27
         if idx < 0:
             return None
-        targets = _targets_for_choice(mask, "usable_consumable_choices", idx)
+        targets = (
+            list(target_indices)
+            if target_indices is not None
+            else _targets_for_choice(mask, "usable_consumable_choices", idx)
+        )
         return ["UseConsumable", idx, targets], f"Use Consumable #{idx}"
     if at == 16:
         return ["RerollBoss"], _POINTER_ACTION_LABELS[at]
@@ -379,6 +393,7 @@ class TokenTransformerPolicy:
                     f"({getattr(model, flag, None)!r})"
                 )
         self.model.eval()
+        self.last_card_target_info: dict[str, Any] = {}
 
     @property
     def name(self) -> str:
@@ -525,6 +540,7 @@ class TokenTransformerPolicy:
         physics_hint: dict[str, Any] | None = None,
     ) -> ActionDecision:
         t0 = time.perf_counter()
+        self.last_card_target_info = {}
         phase = str(snapshot.get("phase") or "")
         is_selecting = phase == "selecting_hand"
 
@@ -565,8 +581,15 @@ class TokenTransformerPolicy:
         is_pointer = self.policy_head_mode == "pointer_v1"
         at_mask_np: list[bool] = []
         ent_mask_np: list[list[bool]] = []
+        card_meta: dict[str, list[int]] | None = None
+        card_meta_tensors: dict[str, torch.Tensor] | None = None
         if is_pointer:
             at_mask_np, ent_mask_np = _pointer_legal_masks(snapshot, amask)
+            card_meta = build_pointer_card_metadata(snapshot, mask)
+            card_meta_tensors = {
+                key: torch.tensor([values], dtype=torch.long, device=self.device)
+                for key, values in card_meta.items()
+            }
 
         play_bundle = play_subsets if play_subsets is not None else _empty_subset_bundle()
         disc_bundle = disc_subsets if disc_subsets is not None else _empty_subset_bundle()
@@ -593,13 +616,26 @@ class TokenTransformerPolicy:
             if self.enable_subset_scorer:
                 fwd_kwargs.update(_subset_tensors(play_bundle, disc_bundle, self.device))
             if is_pointer:
+                assert card_meta is not None and card_meta_tensors is not None
                 at_mask_t = torch.tensor(
                     [at_mask_np], dtype=torch.bool, device=self.device
                 )
                 ent_mask_t = torch.tensor(
                     [ent_mask_np], dtype=torch.bool, device=self.device
                 )
+                card_active_t = card_meta_tensors["card_active"]
+                card_min_t = card_meta_tensors["card_min"]
+                card_max_t = card_meta_tensors["card_max"]
+                card_allowed_t = card_meta_tensors["card_allowed"]
+                card_forced_t = card_meta_tensors["card_forced"]
                 fwd_kwargs["entity_mask"] = ent_mask_t
+                # Card-target metadata is public-state-only and drives the pointer card
+                # head (argmax target mask) below; it never alters logits.
+                fwd_kwargs["card_active"] = card_active_t
+                fwd_kwargs["card_min"] = card_min_t
+                fwd_kwargs["card_max"] = card_max_t
+                fwd_kwargs["card_allowed"] = card_allowed_t
+                fwd_kwargs["card_forced"] = card_forced_t
                 out = self.model(g_t, groups_t, cat_t, pad_t, **fwd_kwargs)
                 type_logits = out["policy_logits"].float()
                 masked_type = type_logits.masked_fill(~at_mask_t, -1e9)
@@ -646,6 +682,7 @@ class TokenTransformerPolicy:
                 key=lambda i: type_probs[i],
                 reverse=True,
             )
+            assert card_meta is not None
             for at in ranked_types:
                 if len(proposals) >= 3:
                     break
@@ -661,6 +698,42 @@ class TokenTransformerPolicy:
                         )
                     else:
                         slot = legal_slots[0]
+                target_indices: list[int] | None = None
+                card_target_mask = 0
+                target_source = "none"
+                meta_idx = (
+                    pointer_card_meta_index(slot) if at in (11, 15) else None
+                )
+                if (
+                    meta_idx is not None
+                    and 0 <= meta_idx < len(card_meta["card_active"])
+                    and int(card_meta["card_active"][meta_idx]) != 0
+                ):
+                    at_t = torch.tensor(
+                        [at], dtype=torch.long, device=self.device
+                    )
+                    slot_t = torch.tensor(
+                        [slot], dtype=torch.long, device=self.device
+                    )
+                    with torch.no_grad():
+                        target_bits_t, _card_lp, _card_ent = (
+                            self.model.sample_pointer_card_targets(
+                                out["pointer_encoded"],
+                                out["pointer_hand_out"],
+                                pad_t,
+                                at_t,
+                                slot_t,
+                                card_active_t,
+                                card_min_t,
+                                card_max_t,
+                                card_allowed_t,
+                                card_forced_t,
+                                action_mode="argmax",
+                            )
+                        )
+                    card_target_mask = int(target_bits_t[0].item()) & 0xFFFF
+                    target_indices = decode_target_mask(card_target_mask)
+                    target_source = "model"
                 resolved = _resolve_pointer_action(
                     snapshot,
                     mask,
@@ -668,12 +741,25 @@ class TokenTransformerPolicy:
                     slot,
                     play_indices=chosen_play_indices,
                     disc_indices=chosen_disc_indices,
+                    target_indices=target_indices,
                 )
                 if resolved is None:
                     continue
                 act, label = resolved
                 if chosen_action is None:
                     chosen_action = act
+                    self.last_card_target_info = {
+                        "action_type": int(at),
+                        "entity_slot": int(slot),
+                        "meta_index": meta_idx,
+                        "card_target_mask": int(card_target_mask),
+                        "hand_targets": (
+                            list(target_indices)
+                            if target_indices is not None
+                            else []
+                        ),
+                        "target_source": target_source,
+                    }
                 proposals.append(
                     ActionProposal(
                         action=act,

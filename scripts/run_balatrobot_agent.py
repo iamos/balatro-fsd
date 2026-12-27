@@ -387,6 +387,83 @@ def _action_label(action: list[Any] | None) -> str:
     return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
 
+def _selected_hand_targets(action: list[Any] | None) -> list[int]:
+    """Return explicit hand-card targets from a PickPackCard/UseConsumable action."""
+    if not action or len(action) < 3:
+        return []
+    if str(action[0]) not in ("PickPackCard", "UseConsumable"):
+        return []
+    targets = action[2]
+    if not isinstance(targets, (list, tuple)):
+        return []
+    out: list[int] = []
+    for raw in targets:
+        try:
+            out.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _target_telemetry(
+    action: list[Any] | None,
+    model_target_info: Mapping[str, Any] | None,
+    *,
+    used_fallback: bool,
+) -> dict[str, Any]:
+    """Describe chosen hand targets and whether they came from the model head."""
+    op = str(action[0]) if action else ""
+    hand_targets = _selected_hand_targets(action)
+    raw_mask = 0
+    model_source = "none"
+    model_targets: list[int] | None = None
+    if isinstance(model_target_info, Mapping):
+        try:
+            raw_mask = int(model_target_info.get("card_target_mask", 0) or 0) & 0xFFFF
+        except (TypeError, ValueError):
+            raw_mask = 0
+        raw_model_targets = model_target_info.get("hand_targets")
+        if isinstance(raw_model_targets, (list, tuple)):
+            model_targets = [int(v) for v in raw_model_targets if isinstance(v, (int, float))]
+        model_source = str(model_target_info.get("target_source") or "none")
+    source = "none"
+    if op in ("PickPackCard", "UseConsumable"):
+        if hand_targets:
+            if (
+                model_source == "model"
+                and model_targets is not None
+                and model_targets == hand_targets
+            ):
+                source = "model"
+            elif used_fallback and model_source != "model":
+                source = "fallback"
+            elif used_fallback and model_targets != hand_targets:
+                source = "fallback"
+            else:
+                source = "model"
+        elif model_source == "model":
+            source = "model"
+    derived_mask = 0
+    for idx in hand_targets:
+        if 0 <= idx < 16:
+            derived_mask |= 1 << idx
+    if op in ("PickPackCard", "UseConsumable") and hand_targets:
+        if not (
+            model_source == "model"
+            and model_targets is not None
+            and model_targets == hand_targets
+            and raw_mask != 0
+        ):
+            raw_mask = derived_mask
+    elif raw_mask == 0 and hand_targets:
+        raw_mask = derived_mask
+    return {
+        "hand_targets": hand_targets,
+        "target_source": source,
+        "target_mask": int(raw_mask),
+    }
+
+
 def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -699,6 +776,7 @@ def describe_action(
             "action_label": f"Use {name}",
             "target_area": "consumables",
             "target_indices": [idx],
+            "hand_targets": _selected_hand_targets(action),
         }
     if op == "SellCard" and len(action) >= 3:
         area = str(action[1])
@@ -719,6 +797,7 @@ def describe_action(
             "action_label": f"Pick {name}",
             "target_area": "pack",
             "target_indices": [idx],
+            "hand_targets": _selected_hand_targets(action),
         }
     return {
         "action_kind": "other",
@@ -1002,6 +1081,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
     last_action_label = "-"
     last_target_area = "none"
     last_target_indices: list[int] = []
+    last_hand_targets: list[int] = []
+    last_target_source = "none"
+    last_target_mask = 0
     top_candidates: list[dict[str, Any]] = []
     recent_actions: list[str] = []
     last_inference_ms = 0.0
@@ -1031,6 +1113,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 "action_label": last_action_label,
                 "target_area": last_target_area,
                 "target_indices": list(last_target_indices),
+                "hand_targets": list(last_hand_targets),
+                "target_source": last_target_source,
+                "target_mask": int(last_target_mask),
                 "top_candidates": list(top_candidates),
                 "recent_actions": list(recent_actions),
                 "phase": last_phase,
@@ -1325,6 +1410,11 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 exit_code = 1
                 break
 
+            model_target_info = getattr(policy, "last_card_target_info", None)
+            if isinstance(model_target_info, Mapping):
+                model_target_info = dict(model_target_info)
+            else:
+                model_target_info = None
             top_candidates = [
                 {
                     "label": describe_action(list(prop.action), snapshot)["action_label"],
@@ -1365,6 +1455,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     )
                     break
 
+                target_telemetry = _target_telemetry(
+                    chosen_action, model_target_info, used_fallback=used_fallback
+                )
                 joker_reorder_plan: dict[str, Any] | None = None
                 display_commands = list(commands)
                 exec_commands = list(commands)
@@ -1417,6 +1510,12 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     f"rpc={action_desc} infer={inference_ms:.1f}ms "
                     f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
                 )
+                if str(chosen_action[0]) in ("PickPackCard", "UseConsumable") or target_telemetry["hand_targets"]:
+                    line += (
+                        f" hand_targets={json.dumps(target_telemetry['hand_targets'])}"
+                        f" target_source={target_telemetry['target_source']}"
+                        f" target_mask={target_telemetry['target_mask']}"
+                    )
                 if used_fallback:
                     line += f" fallback=({note})"
                 print(line, flush=True)
@@ -1429,6 +1528,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                     last_action_label = desc["action_label"]
                     last_target_area = desc["target_area"]
                     last_target_indices = desc["target_indices"]
+                    last_hand_targets = list(target_telemetry["hand_targets"])
+                    last_target_source = str(target_telemetry["target_source"])
+                    last_target_mask = int(target_telemetry["target_mask"])
                     last_inference_ms = inference_ms
                     recent_actions = [last_action_label, *recent_actions][:3]
                     _emit_hud("PAUSED" if paused else "RUNNING")
@@ -1446,6 +1548,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                                 {"method": c.method, "params": c.params}
                                 for c in display_commands
                             ],
+                            "hand_targets": list(target_telemetry["hand_targets"]),
+                            "target_source": target_telemetry["target_source"],
+                            "target_mask": int(target_telemetry["target_mask"]),
                             "joker_reorder": joker_reorder_plan,
                             "joker_reorder_counters": dict(joker_reorder_stats),
                             "p_win": decision.p_win,
@@ -1538,6 +1643,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                             {"method": c.method, "params": c.params}
                             for c in exec_commands
                         ],
+                        "hand_targets": list(target_telemetry["hand_targets"]),
+                        "target_source": target_telemetry["target_source"],
+                        "target_mask": int(target_telemetry["target_mask"]),
                         "joker_reorder": joker_reorder_plan,
                         "joker_reorder_counters": dict(joker_reorder_stats),
                         "p_win": decision.p_win,
@@ -1569,6 +1677,9 @@ def _run_agent_locked(args: argparse.Namespace) -> int:
                 last_action_label = desc["action_label"]
                 last_target_area = desc["target_area"]
                 last_target_indices = desc["target_indices"]
+                last_hand_targets = list(target_telemetry["hand_targets"])
+                last_target_source = str(target_telemetry["target_source"])
+                last_target_mask = int(target_telemetry["target_mask"])
                 last_inference_ms = inference_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")

@@ -1280,7 +1280,8 @@ class StateTranslatorUnitTest(unittest.TestCase):
         )
         snap, mask = self.translator.translate(gs)
         self.assertEqual(mask["usable_consumable_indices"], [0, 1, 2])
-        self.assertEqual(mask["usable_consumable_choices"][0], {"index": 0, "targets": [0]})
+        # Adapter masks are metadata-only; hand targets come from the model card head.
+        self.assertEqual(mask["usable_consumable_choices"][0], {"index": 0, "targets": None})
         self.assertEqual(mask["usable_consumable_choices"][1], {"index": 1, "targets": None})
         self.assertEqual(mask["usable_consumable_choices"][2], {"index": 2, "targets": None})
 
@@ -1307,7 +1308,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         _snap, pack_mask = self.translator.translate(pack_gs)
         self.assertEqual(pack_mask["pickable_pack_indices"], [0, 1])
         self.assertEqual(pack_mask["pickable_pack_choices"][0]["index"], 0)
-        self.assertEqual(pack_mask["pickable_pack_choices"][0]["targets"], [0])
+        self.assertIsNone(pack_mask["pickable_pack_choices"][0]["targets"])
         self.assertIsNone(pack_mask["pickable_pack_choices"][1]["targets"])
 
     def test_empty_pack_opening_disables_skip_and_has_no_pack_actions(self) -> None:
@@ -1887,6 +1888,126 @@ class TorchCPUAdapterTest(unittest.TestCase):
         # Validate the chosen action is legal and translatable without sending anything.
         ActionTranslator().translate(decision.action, snapshot=snapshot, mask=mask)
 
+    def test_pointer_live_consumable_uses_model_card_targets(self) -> None:
+        from balatro_fsd.card_targets import (
+            build_pointer_card_metadata,
+            decode_target_mask,
+        )
+        from balatro_fsd.schema import OperationMode
+
+        hand = _hand_cards_from_fixture()[:6]
+        strength = _bcard(
+            "c_strength", sort_id=51, set_name="TAROT", label="Strength"
+        )
+        gs = _base_gamestate(
+            state="SELECTING_HAND", hand=hand, consumables=[strength]
+        )
+        snapshot, mask = StateTranslator().translate(gs)
+        self.assertEqual(
+            mask["usable_consumable_choices"], [{"index": 0, "targets": None}]
+        )
+        only_mask = dict(mask)
+        only_mask.update(
+            {
+                "can_play_hand": False,
+                "can_discard": False,
+                "sellable_joker_indices": [],
+                "sellable_consumable_indices": [],
+                "usable_consumable_indices": [0],
+                "usable_consumable_choices": [{"index": 0, "targets": None}],
+            }
+        )
+        decision = self.policy.decide(
+            snapshot, only_mask, mode=OperationMode.FSD, combat=None
+        )
+        self.assertIsNotNone(decision.action)
+        assert decision.action is not None
+        self.assertEqual(decision.action[0], "UseConsumable")
+        self.assertEqual(decision.action[1], 0)
+        targets = decision.action[2]
+        self.assertIsInstance(targets, list)
+        self.assertGreaterEqual(len(targets), 1)
+        self.assertLessEqual(len(targets), 2)
+        self.assertEqual(targets, sorted(targets))
+        info = self.policy.last_card_target_info
+        self.assertEqual(info["target_source"], "model")
+        self.assertEqual(info["action_type"], 15)
+        self.assertEqual(info["hand_targets"], targets)
+        self.assertEqual(decode_target_mask(info["card_target_mask"]), targets)
+        meta = build_pointer_card_metadata(snapshot, only_mask)
+        self.assertEqual(meta["card_active"][0], 1)
+        self.assertEqual((meta["card_min"][0], meta["card_max"][0]), (1, 2))
+        cmd = ActionTranslator().translate_one(
+            decision.action, snapshot=snapshot, mask=only_mask
+        )
+        self.assertEqual(cmd.method, "use")
+        self.assertEqual(cmd.params, {"consumable": 0, "cards": targets})
+
+    def test_pointer_live_pack_targets_and_forced_aura(self) -> None:
+        from balatro_fsd.card_targets import decode_target_mask
+        from balatro_fsd.schema import OperationMode
+
+        hand = _hand_cards_from_fixture()[:5]
+        aura = _bcard("c_aura", sort_id=61, set_name="SPECTRAL", label="Aura")
+        gs = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED", hand=hand, pack=[aura], jokers=[]
+        )
+        snapshot, mask = StateTranslator().translate(gs)
+        self.assertEqual(snapshot["phase"], "pack_opening")
+        # Hand tokens remain present in pack_opening snapshots for card targeting.
+        self.assertEqual(len(snapshot["hand"]), 5)
+        self.assertEqual(
+            mask["pickable_pack_choices"], [{"index": 0, "targets": None}]
+        )
+        only_mask = dict(mask)
+        only_mask.update(
+            {
+                "can_skip_pack": False,
+                "pickable_pack_indices": [0],
+                "pickable_pack_choices": [{"index": 0, "targets": None}],
+                "sellable_joker_indices": [],
+                "sellable_consumable_indices": [],
+            }
+        )
+        decision = self.policy.decide(
+            snapshot, only_mask, mode=OperationMode.FSD, combat=None
+        )
+        self.assertIsNotNone(decision.action)
+        assert decision.action is not None
+        self.assertEqual(decision.action[0], "PickPackCard")
+        self.assertEqual(decision.action[1], 0)
+        targets = decision.action[2]
+        self.assertIsInstance(targets, list)
+        self.assertEqual(len(targets), 1)
+        info = self.policy.last_card_target_info
+        self.assertEqual(info["target_source"], "model")
+        self.assertEqual(info["action_type"], 11)
+        self.assertEqual(info["hand_targets"], targets)
+        self.assertEqual(decode_target_mask(info["card_target_mask"]), targets)
+        cmd = ActionTranslator().translate_one(
+            decision.action, snapshot=snapshot, mask=only_mask
+        )
+        self.assertEqual(cmd.method, "pack")
+        self.assertEqual(cmd.params, {"card": 0, "targets": targets})
+
+        # Cerulean Bell forced target (editionless) is the only legal Aura target.
+        snapshot_f = copy.deepcopy(snapshot)
+        for idx, card in enumerate(snapshot_f["hand"]):
+            card["forced_selection"] = idx == 2
+            if idx == 1:
+                card["edition"] = "Foil"
+        only_mask_f = copy.deepcopy(only_mask)
+        only_mask_f["forced_hand_indices"] = [2]
+        decision_f = self.policy.decide(
+            snapshot_f, only_mask_f, mode=OperationMode.FSD, combat=None
+        )
+        self.assertEqual(decision_f.action, ["PickPackCard", 0, [2]])
+        self.assertEqual(self.policy.last_card_target_info["card_target_mask"], 1 << 2)
+        cmd_f = ActionTranslator().translate_one(
+            decision_f.action, snapshot=snapshot_f, mask=only_mask_f
+        )
+        self.assertEqual(cmd_f.params, {"card": 0, "targets": [2]})
+
     def test_zero_ulp_parity_canonical_vs_translated_all_phases(self) -> None:
         from balatro_fsd.schema import OperationMode
 
@@ -2015,8 +2136,14 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                 "params",
                 "inference_ms",
                 "rpc_ms",
+                "hand_targets",
+                "target_source",
+                "target_mask",
             ):
                 self.assertIn(key, line)
+            self.assertIsInstance(line["hand_targets"], list)
+            self.assertIn(line["target_source"], ("none", "model", "fallback"))
+            self.assertIsInstance(line["target_mask"], int)
             self.assertGreaterEqual(line["inference_ms"], 0.0)
             self.assertGreaterEqual(line["rpc_ms"], 0.0)
             self.assertFalse(line["dry_run"])
@@ -3115,6 +3242,9 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             self.assertTrue(hud_state["action_label"].startswith("Discard "))
             self.assertEqual(hud_state["target_area"], "hand")
             self.assertEqual(hud_state["target_indices"], [0, 1])
+            self.assertEqual(hud_state["hand_targets"], [])
+            self.assertEqual(hud_state["target_source"], "none")
+            self.assertEqual(hud_state["target_mask"], 0)
 
     def test_hud_state_contains_human_readable_diegetic_fields(self) -> None:
         cli = _load_cli_module()
@@ -3170,6 +3300,9 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             self.assertIn(st["action_kind"], ("play", "discard", "use", "sell", "other"))
             self.assertIsInstance(st["action_label"], str)
             self.assertIsInstance(st["target_indices"], list)
+            self.assertIsInstance(st["hand_targets"], list)
+            self.assertIn(st["target_source"], ("none", "model", "fallback"))
+            self.assertIsInstance(st["target_mask"], int)
             self.assertIsInstance(st["top_candidates"], list)
             self.assertLessEqual(len(st["top_candidates"]), 2)
             for cand in st["top_candidates"]:
@@ -3178,6 +3311,36 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             self.assertIsInstance(st["recent_actions"], list)
             self.assertEqual(len(st["recent_actions"]), 2)
             self.assertEqual(st["recent_actions"][0], st["action_label"])
+
+    def test_target_telemetry_helper_model_and_fallback(self) -> None:
+        cli = _load_cli_module()
+        model_info = {
+            "action_type": 15,
+            "entity_slot": 27,
+            "card_target_mask": 0b0101,
+            "hand_targets": [0, 2],
+            "target_source": "model",
+        }
+        tel = cli._target_telemetry(
+            ["UseConsumable", 0, [0, 2]], model_info, used_fallback=False
+        )
+        self.assertEqual(tel["hand_targets"], [0, 2])
+        self.assertEqual(tel["target_source"], "model")
+        self.assertEqual(tel["target_mask"], 0b0101)
+        # A deterministic fallback action never fabricates leading hand targets.
+        tel_fb = cli._target_telemetry(
+            ["PickPackCard", 0, None], None, used_fallback=True
+        )
+        self.assertEqual(tel_fb["hand_targets"], [])
+        self.assertEqual(tel_fb["target_source"], "none")
+        self.assertEqual(tel_fb["target_mask"], 0)
+        # Explicit targets that differ from the model-selected ones are fallback-sourced.
+        tel_other = cli._target_telemetry(
+            ["PickPackCard", 0, [3]], model_info, used_fallback=True
+        )
+        self.assertEqual(tel_other["hand_targets"], [3])
+        self.assertEqual(tel_other["target_source"], "fallback")
+        self.assertEqual(tel_other["target_mask"], 0b1000)
 
     def test_hud_lua_diegetic_ui_autolaunch_and_f7_compact(self) -> None:
         lua_path = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"

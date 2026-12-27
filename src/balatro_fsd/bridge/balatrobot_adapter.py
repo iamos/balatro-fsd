@@ -27,6 +27,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from balatro_fsd.card_targets import (
+    CONSUMABLE_CARD_TARGET_REQUIREMENTS,
+    PACK_CARD_TARGET_REQUIREMENTS,
+    allowed_target_masks_for_card,
+    card_target_requirement,
+    has_valid_target_selection,
+)
+
 SCHEMA_VERSION = "1.0.0"
 
 # ---------------------------------------------------------------------------
@@ -358,35 +366,15 @@ TAG_NAME_TO_KEY: dict[str, str] = {
 }
 
 # Hand-selection requirements for balatrobot `use` (`max_highlighted` in card config).
-# Aura is intentionally absent: its config has no `max_highlighted`, so balatrobot's
-# `use` endpoint cannot highlight a target for it (documented in jackdaw's live notes).
-CONSUMABLE_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = {
-    "c_magician": (1, 2),
-    "c_empress": (1, 2),
-    "c_heirophant": (1, 2),
-    "c_lovers": (1, 1),
-    "c_chariot": (1, 1),
-    "c_justice": (1, 1),
-    "c_strength": (1, 2),
-    "c_hanged_man": (1, 2),
-    "c_death": (2, 2),
-    "c_devil": (1, 1),
-    "c_tower": (1, 1),
-    "c_star": (1, 3),
-    "c_moon": (1, 3),
-    "c_sun": (1, 3),
-    "c_world": (1, 3),
-    "c_talisman": (1, 1),
-    "c_deja_vu": (1, 1),
-    "c_trance": (1, 1),
-    "c_medium": (1, 1),
-    "c_cryptid": (1, 1),
-}
+# Aura is intentionally absent from the consumable `use` table: its config has no
+# `max_highlighted`, so balatrobot's `use` endpoint cannot highlight a target for it
+# (documented in jackdaw's live notes). Shared pointer metadata still special-cases
+# Aura for both consumables and packs via `card_target_requirement`.
+CONSUMABLE_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = (
+    CONSUMABLE_CARD_TARGET_REQUIREMENTS
+)
 # Pack selection uses the same targets plus Aura's special case and Ankh's joker check.
-PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = {
-    **CONSUMABLE_TARGET_REQUIREMENTS,
-    "c_aura": (1, 1),
-}
+PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = PACK_CARD_TARGET_REQUIREMENTS
 # Consumables with no max_highlighted that still fail `can_use_consumeable` without a
 # needed resource (mirrors pack.lua's `requires_joker` special case for Ankh).
 CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
@@ -1956,36 +1944,6 @@ class StateTranslator:
 
     # -- ActionMask ---------------------------------------------------------
 
-    @staticmethod
-    def _default_targets(
-        snapshot: Mapping[str, Any], min_cards: int, max_cards: int
-    ) -> list[int] | None:
-        hand = snapshot.get("hand") or []
-        if len(hand) < min_cards:
-            return None
-        forced = [int(c["index"]) for c in hand if c.get("forced_selection")]
-        if len(forced) > max_cards:
-            return None
-        targets = list(forced[:max_cards])
-        for card in hand:
-            if len(targets) >= min_cards:
-                break
-            idx = int(card["index"])
-            if idx not in targets:
-                targets.append(idx)
-        return targets[:max_cards] if len(targets) >= min_cards else None
-
-    @staticmethod
-    def _aura_target(snapshot: Mapping[str, Any]) -> list[int] | None:
-        hand = snapshot.get("hand") or []
-        forced = [int(c["index"]) for c in hand if c.get("forced_selection")]
-        if len(forced) == 1:
-            return forced
-        for card in hand:
-            if not card.get("edition"):
-                return [int(card["index"])]
-        return None
-
     def _consumable_usable(
         self,
         cons: Mapping[str, Any],
@@ -1994,8 +1952,8 @@ class StateTranslator:
         *,
         for_pack: bool = False,
         raw_card: Mapping[str, Any] | None = None,
-    ) -> list[int] | None | bool:
-        """Return False if unusable, True/None if no targets needed, or target list."""
+    ) -> bool:
+        """Return whether the card is usable; never prefills leading target cards."""
         if (
             cons.get("debuffed") is True
             or cons.get("usable") is False
@@ -2026,22 +1984,12 @@ class StateTranslator:
         if key in ("c_wheel_of_fortune", "c_ectoplasm"):
             if not any(not j.get("edition") for j in jokers):
                 return False
-        requirements = PACK_TARGET_REQUIREMENTS if for_pack else CONSUMABLE_TARGET_REQUIREMENTS
-        if key in requirements:
-            if phase != "selecting_hand" and not for_pack:
+        if card_target_requirement(cons, for_pack=for_pack) is not None:
+            if not for_pack and phase != "selecting_hand":
                 return False
-            min_cards, max_cards = requirements[key]
-            if len(snapshot.get("hand") or []) < min_cards:
+            if for_pack and phase != "pack_opening":
                 return False
-            if key == "c_aura" and for_pack:
-                targets = self._aura_target(snapshot)
-                if targets is None:
-                    return False
-                return targets
-            targets = self._default_targets(snapshot, min_cards, max_cards)
-            if targets is None:
-                return False
-            return targets
+            return has_valid_target_selection(snapshot, cons, for_pack=for_pack)
         if for_pack:
             return True
         # Non-targeted consumables are only usable through balatrobot in use-allowed states.
@@ -2083,8 +2031,7 @@ class StateTranslator:
                     continue
                 buyable_shop_indices.append(idx)
                 if item_set in ("Tarot", "Planet", "Spectral"):
-                    usable = self._consumable_usable(item, snapshot, "shop")
-                    if usable is True:
+                    if self._consumable_usable(item, snapshot, "shop"):
                         buy_and_use_choices.append({"index": idx, "targets": None})
 
         redeemable_voucher_indices: list[int] = []
@@ -2119,12 +2066,12 @@ class StateTranslator:
             for pos, cons in enumerate(consumables):
                 idx = int(cons["index"])
                 raw_c = _as_mapping(raw_cons_list[pos]) if pos < len(raw_cons_list) else None
-                usable = self._consumable_usable(cons, snapshot, phase, raw_card=raw_c)
-                if usable is False:
+                if not self._consumable_usable(cons, snapshot, phase, raw_card=raw_c):
                     continue
-                targets = usable if isinstance(usable, list) else None
+                # Metadata-only: hand targets come exclusively from the model card-target
+                # head (or explicit caller targets), never from adapter-prefilled defaults.
                 usable_consumable_indices.append(idx)
-                usable_consumable_choices.append({"index": idx, "targets": targets})
+                usable_consumable_choices.append({"index": idx, "targets": None})
 
         pickable_pack_indices: list[int] = []
         pickable_pack_choices: list[dict[str, Any]] = []
@@ -2137,12 +2084,10 @@ class StateTranslator:
                 # (no Negative exception in v1.5.2).
                 if card.get("set") == "Joker" and len(jokers) >= joker_limit:
                     continue
-                usable = self._consumable_usable(card, snapshot, phase, for_pack=True)
-                if usable is False:
+                if not self._consumable_usable(card, snapshot, phase, for_pack=True):
                     continue
-                targets = usable if isinstance(usable, list) else None
                 pickable_pack_indices.append(idx)
-                pickable_pack_choices.append({"index": idx, "targets": targets})
+                pickable_pack_choices.append({"index": idx, "targets": None})
 
         can_select_blind = phase == "blind_select"
         can_skip_blind = phase == "blind_select" and snapshot.get("blind_on_deck") != "Boss"
@@ -2533,6 +2478,8 @@ class ActionTranslator:
         mask: Mapping[str, Any] | None,
         max_cards: int = 5,
         min_cards: int = 1,
+        target_card: Mapping[str, Any] | None = None,
+        for_pack: bool = False,
     ) -> list[int]:
         if not isinstance(cards_raw, (list, tuple)):
             raise IllegalActionError(f"card indices must be a list, got {cards_raw!r}")
@@ -2576,6 +2523,31 @@ class ActionTranslator:
                 raise IllegalActionError(
                     f"forced hand card(s) {missing} must be included in selection {cards}"
                 )
+        if target_card is not None and isinstance(snapshot, Mapping):
+            req = card_target_requirement(target_card, for_pack=for_pack)
+            if req is not None:
+                req_min, req_max, _is_aura = req
+                if len(cards) < req_min or len(cards) > req_max:
+                    raise IllegalActionError(
+                        f"card selection has {len(cards)} cards "
+                        f"(requires {req_min}..{req_max})"
+                    )
+                info = allowed_target_masks_for_card(
+                    snapshot, target_card, mask=mask, for_pack=for_pack
+                )
+                if info is not None:
+                    _min_k, _max_k, allowed, forced_mask, is_aura = info
+                    for idx in cards:
+                        if idx >= 16 or not ((allowed >> idx) & 1):
+                            if is_aura:
+                                raise IllegalActionError(
+                                    f"Aura target card {idx} must be editionless "
+                                    f"(allowed mask {allowed:#06x})"
+                                )
+                            raise IllegalActionError(
+                                f"target card {idx} is not allowed for selection "
+                                f"(allowed mask {allowed:#06x}, forced mask {forced_mask:#06x})"
+                            )
         return cards
 
     @staticmethod
@@ -2797,39 +2769,30 @@ class ActionTranslator:
             ):
                 raise IllegalActionError("joker slots are full; cannot pick a Joker from a pack")
             targets_raw = canonical[2] if len(canonical) > 2 else None
-            requirements = PACK_TARGET_REQUIREMENTS.get(key)
+            req = card_target_requirement(card, for_pack=True) if card else None
+            if req is None and key:
+                req = card_target_requirement({"key": key}, for_pack=True)
             requires_joker = key in CONSUMABLE_REQUIRES_JOKER
             params: dict[str, Any] = {"card": idx}
             if requires_joker:
                 if snapshot is not None and len(snapshot.get("jokers") or []) < 1:
                     raise IllegalActionError(f"pack card {key} requires at least one joker")
-            elif requirements is not None:
-                min_cards, max_cards = requirements
-                targets = (
-                    self._validate_cards(
-                        targets_raw,
-                        snapshot=snapshot,
-                        mask=mask,
-                        max_cards=max_cards,
-                        min_cards=min_cards,
+            elif req is not None:
+                min_cards, max_cards, _is_aura = req
+                if targets_raw is None:
+                    raise IllegalActionError(
+                        f"pack card {key} requires {min_cards}..{max_cards} hand targets "
+                        "(no implicit leading-card default)"
                     )
-                    if targets_raw is not None
-                    else None
+                targets = self._validate_cards(
+                    targets_raw,
+                    snapshot=snapshot,
+                    mask=mask,
+                    max_cards=max_cards,
+                    min_cards=min_cards,
+                    target_card=card if card else {"key": key},
+                    for_pack=True,
                 )
-                if targets is None:
-                    if snapshot is None:
-                        raise IllegalActionError(
-                            f"pack card {key} requires target cards but none were provided"
-                        )
-                    if key == "c_aura":
-                        aura = StateTranslator._aura_target(snapshot)
-                        targets = aura
-                    else:
-                        targets = StateTranslator._default_targets(snapshot, min_cards, max_cards)
-                    if targets is None or len(targets) < min_cards or len(targets) > max_cards:
-                        raise IllegalActionError(
-                            f"pack card {key} requires {min_cards}..{max_cards} hand targets"
-                        )
                 params["targets"] = targets
             return [RPCCommand("pack", params)]
         if op == "SkipPack":
@@ -2864,35 +2827,35 @@ class ActionTranslator:
                 raise IllegalActionError(f"consumable {key} requires at least one joker")
             targets_raw = canonical[2] if len(canonical) > 2 else None
             params: dict[str, Any] = {"consumable": idx}
-            requirements = CONSUMABLE_TARGET_REQUIREMENTS.get(key)
+            card = (
+                consumables[idx]
+                if snapshot is not None and 0 <= idx < len(consumables)
+                else None
+            )
             if snapshot is not None and key == "c_aura":
                 raise UnsupportedActionError(
                     "balatrobot use endpoint cannot target cards for Aura "
                     "(no max_highlighted in config)"
                 )
-            if requirements is not None:
-                min_cards, max_cards = requirements
-                targets = (
-                    self._validate_cards(
-                        targets_raw,
-                        snapshot=snapshot,
-                        mask=mask,
-                        max_cards=max_cards,
-                        min_cards=min_cards,
+            req = card_target_requirement(card, for_pack=False) if card else None
+            if req is None and key:
+                req = card_target_requirement({"key": key}, for_pack=False)
+            if req is not None:
+                min_cards, max_cards, _is_aura = req
+                if targets_raw is None:
+                    raise IllegalActionError(
+                        f"consumable {key} requires {min_cards}..{max_cards} hand targets "
+                        "(no implicit leading-card default)"
                     )
-                    if targets_raw is not None
-                    else None
+                targets = self._validate_cards(
+                    targets_raw,
+                    snapshot=snapshot,
+                    mask=mask,
+                    max_cards=max_cards,
+                    min_cards=min_cards,
+                    target_card=card if card else {"key": key},
+                    for_pack=False,
                 )
-                if targets is None:
-                    if snapshot is None:
-                        raise IllegalActionError(
-                            f"consumable {key} requires target cards but none were provided"
-                        )
-                    targets = StateTranslator._default_targets(snapshot, min_cards, max_cards)
-                    if targets is None:
-                        raise IllegalActionError(
-                            f"consumable {key} requires {min_cards}..{max_cards} hand targets"
-                        )
                 params["cards"] = targets
             elif targets_raw:
                 targets = self._validate_cards(
@@ -2980,9 +2943,14 @@ class ActionTranslator:
         if phase == "pack_opening":
             if not snapshot_has_pack_cards(snapshot):
                 return None
+            pack_cards = snapshot_pack_cards(snapshot)
             pickable = [int(i) for i in (mask.get("pickable_pack_indices") or [])]
-            if pickable:
-                idx = pickable[0]
+            for idx in pickable:
+                card = pack_cards[idx] if 0 <= idx < len(pack_cards) else None
+                # Deterministic fallback cannot invent hand targets; leave target-requiring
+                # card picks to the model card-target head (or explicit caller targets).
+                if card_target_requirement(card, for_pack=True) is not None:
+                    continue
                 targets = self._choice_targets(mask, "pickable_pack_choices", idx)
                 return ["PickPackCard", idx, targets]
             if _to_bool(mask.get("can_skip_pack")):
