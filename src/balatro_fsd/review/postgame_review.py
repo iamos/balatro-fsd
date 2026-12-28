@@ -52,6 +52,15 @@ try:
 except ImportError:  # pragma: no cover - lightweight Python env
     torch = None  # type: ignore[assignment]
 
+from balatro_fsd.cli_presets import (  # noqa: F401
+    V39C_EXIT_SEED_MAX_INDEX,
+    V39C_NUM_SEEDS,
+    V39C_PRESET_NAMES,
+    V39C_SEED_END,
+    V39C_SEED_START,
+    validate_v39c_seed_ids,
+    validate_v39c_seed_window,
+)
 from balatro_fsd.review.adaptive_rollout import (
     adaptive_prefix_plan,
     aggregate_adaptive_telemetry,
@@ -131,12 +140,21 @@ POINTER_BUY_PACK = 8
 POINTER_PICK_PACK_ITEM = 11
 POINTER_SELL_JOKER = 13
 POINTER_USE_CONSUMABLE = 15
+POINTER_REROLL_BOSS = 16
 POINTER_CARD_TARGET_ACTION_TYPES: tuple[int, ...] = (
     POINTER_PICK_PACK_ITEM,
     POINTER_USE_CONSUMABLE,
 )
 POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
-POINTER_STATIC_ACTION_TYPES: tuple[int, ...] = (0, 1, 2, 9, 10, 12, 16)
+POINTER_STATIC_ACTION_TYPES: tuple[int, ...] = (
+    0,
+    1,
+    2,
+    9,
+    10,
+    12,
+    POINTER_REROLL_BOSS,
+)
 POINTER_BUY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8)
 
 VERDANT_LEAF_BOSS_KEY = "bl_final_leaf"
@@ -175,7 +193,7 @@ NONCOMBAT_EXPLORATION_ACTION_TYPES: dict[str, frozenset[int]] = {
     CATEGORY_SHOP_DECISION: frozenset({5, 7, 8, 9, 10}),
     CATEGORY_SHOP_SKIP: frozenset({5, 7, 8, 9, 10}),
     CATEGORY_PACK_OPENING: frozenset({11, 12}),
-    CATEGORY_BLIND_SELECT: frozenset({0, 1}),
+    CATEGORY_BLIND_SELECT: frozenset({0, 1, POINTER_REROLL_BOSS}),
 }
 NONCOMBAT_ANTE_BUCKETS: tuple[int, ...] = (1, 2, 3, 4, 5)  # 5 means 5+
 
@@ -1057,7 +1075,11 @@ def _inject_noncombat_exploration_candidates(
     elif category_s == CATEGORY_PACK_OPENING:
         required_types = [12, 11]  # skip_pack/pick_pack_item
     elif category_s == CATEGORY_BLIND_SELECT:
-        required_types = [0, 1]  # select_blind/skip_blind
+        required_types = [
+            0,
+            1,
+            POINTER_REROLL_BOSS,
+        ]  # select_blind/skip_blind/reroll_boss
 
     mandatory_actions: list[PointerAction] = []
     extra_actions: list[PointerAction] = []
@@ -1117,7 +1139,7 @@ def _inject_noncombat_exploration_candidates(
             inject_actions.append(action)
 
     existing_tuples = {c.action.as_tuple() for c in result}
-    injected_specs: list[CandidateSpec] = []
+    injected_specs: list[tuple[PointerAction, CandidateSpec]] = []
     for action in inject_actions:
         if action.as_tuple() in existing_tuples:
             continue
@@ -1134,13 +1156,17 @@ def _inject_noncombat_exploration_candidates(
             card_logp_override=None,
         )
         injected_specs.append(
-            CandidateSpec(
-                action=PointerAction(*action.as_tuple()),
-                policy_logp=logp,
-                is_original=False,
+            (
+                action,
+                CandidateSpec(
+                    action=PointerAction(*action.as_tuple()),
+                    policy_logp=logp,
+                    is_original=False,
+                ),
             )
         )
-    for spec in injected_specs:
+    mandatory_keys = {a.as_tuple() for a in mandatory_missing}
+    for action, spec in injected_specs:
         if len(result) < m:
             result.append(spec)
             protected_indices.add(len(result) - 1)
@@ -1153,6 +1179,18 @@ def _inject_noncombat_exploration_candidates(
             ),
             None,
         )
+        if replace_idx is None and action.as_tuple() in mandatory_keys:
+            # Tight-budget mandatory coverage (e.g. blind_select RerollBoss)
+            # may displace a previously protected non-original candidate while
+            # never displacing the original decision.
+            replace_idx = next(
+                (
+                    i
+                    for i in range(len(result) - 1, -1, -1)
+                    if not result[i].is_original
+                ),
+                None,
+            )
         if replace_idx is None:
             break
         result[replace_idx] = spec
@@ -5296,12 +5334,18 @@ def _inject_action_agnostic_legal_coverage(
     disc_lp: Any,
     disc_masks: Any,
     card_target_lookup: dict[tuple[int, int], tuple[int, float]] | None = None,
+    required_types: Sequence[int] = (POINTER_REROLL_BOSS,),
 ) -> list[CandidateSpec]:
     """Fill candidate budget with legal actions in action-agnostic order.
 
     No action-type/joker whitelist or preference: iterate all legal action types
     in deterministic ascending order, injecting the first legal entity/action
     slot not already represented, then extra entity slots round-robin.
+
+    ``required_types`` are action types that must be represented whenever the
+    action mask marks them legal (currently static RerollBoss=16, whose legal
+    bit is only set by the public blind-select mask when reroll is available).
+    The original action and already-represented required types are preserved.
     """
     m = max(1, int(max_candidates))
     result = list(chosen[:m])
@@ -5309,6 +5353,7 @@ def _inject_action_agnostic_legal_coverage(
     at_legal = _decode_action_type_mask(int(public_obs.action_type_mask))
     ent_legal = _decode_entity_masks(public_obs.entity_mask)
     candidates_actions: list[PointerAction] = []
+    actions_by_type: dict[int, PointerAction] = {}
     for t in range(NUM_POINTER_ACTION_TYPES):
         if not bool(at_legal[t]):
             continue
@@ -5328,15 +5373,84 @@ def _inject_action_agnostic_legal_coverage(
             for slot in range(max(0, min(cnt, masks.size))):
                 cm = int(masks[slot])
                 if cm != 0:
-                    candidates_actions.append(PointerAction(t, 0, cm, 0))
+                    action = PointerAction(t, 0, cm, 0)
+                    candidates_actions.append(action)
+                    actions_by_type.setdefault(t, action)
                     break
         elif t in POINTER_STATIC_ACTION_TYPES:
-            candidates_actions.append(PointerAction(t, 0, 0, 0))
+            action = PointerAction(t, 0, 0, 0)
+            candidates_actions.append(action)
+            actions_by_type.setdefault(t, action)
         elif t in POINTER_ENTITY_ACTION_TYPES:
             for slot in np.flatnonzero(ent_legal[t]).tolist():
-                candidates_actions.append(
-                    _entity_action_with_target(t, int(slot), card_target_lookup)
-                )
+                action = _entity_action_with_target(t, int(slot), card_target_lookup)
+                candidates_actions.append(action)
+                actions_by_type.setdefault(t, action)
+
+    def _spec_for(action: PointerAction) -> CandidateSpec:
+        key = action.as_tuple()
+        return CandidateSpec(
+            action=PointerAction(*key),
+            policy_logp=_action_policy_logp(
+                action,
+                lp_type=lp_type,
+                lp_ent=lp_ent,
+                play_lp=play_lp,
+                play_masks=play_masks,
+                disc_lp=disc_lp,
+                disc_masks=disc_masks,
+                card_target_lookup=card_target_lookup,
+            ),
+            is_original=False,
+        )
+
+    protected_indices = {
+        i for i, cand in enumerate(result) if bool(cand.is_original)
+    }
+    for t in required_types:
+        try:
+            type_i = int(t)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= type_i < NUM_POINTER_ACTION_TYPES):
+            continue
+        if not bool(at_legal[type_i]):
+            continue
+        existing_idx = next(
+            (
+                i
+                for i, cand in enumerate(result)
+                if int(cand.action.action_type) == type_i
+            ),
+            None,
+        )
+        if existing_idx is not None:
+            protected_indices.add(existing_idx)
+            continue
+        action = actions_by_type.get(type_i)
+        if action is None:
+            continue
+        spec = _spec_for(action)
+        if len(result) < m:
+            existing.add(action.as_tuple())
+            result.append(spec)
+            protected_indices.add(len(result) - 1)
+            continue
+        replace_idx = next(
+            (
+                i
+                for i in range(len(result) - 1, -1, -1)
+                if i not in protected_indices and not bool(result[i].is_original)
+            ),
+            None,
+        )
+        if replace_idx is None:
+            continue
+        existing.discard(result[replace_idx].action.as_tuple())
+        result[replace_idx] = spec
+        existing.add(action.as_tuple())
+        protected_indices.add(replace_idx)
+
     for action in candidates_actions:
         if len(result) >= m:
             break
@@ -5344,21 +5458,7 @@ def _inject_action_agnostic_legal_coverage(
         if key in existing:
             continue
         existing.add(key)
-        logp = _action_policy_logp(
-            action,
-            lp_type=lp_type,
-            lp_ent=lp_ent,
-            play_lp=play_lp,
-            play_masks=play_masks,
-            disc_lp=disc_lp,
-            disc_masks=disc_masks,
-            card_target_lookup=card_target_lookup,
-        )
-        result.append(
-            CandidateSpec(
-                action=PointerAction(*key), policy_logp=logp, is_original=False
-            )
-        )
+        result.append(_spec_for(action))
     return result[:m]
 
 

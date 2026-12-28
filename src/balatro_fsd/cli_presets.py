@@ -20,12 +20,49 @@ REVIEW_SCRIPT = "review_lost_games.py"
 TRAIN_SCRIPT = "train_token_ppo.py"
 CALIBRATE_SCRIPT = "calibrate_pwin_grvc.py"
 
+# v39c generation window contract: exact EXIT_TRAIN_18000..19999 only.
+V39C_SEED_START = 18000
+V39C_SEED_END = 19999
+V39C_NUM_SEEDS = V39C_SEED_END - V39C_SEED_START + 1
+V39C_EXIT_SEED_MAX_INDEX = V39C_SEED_END
+V39C_POSITIVE_MINING = True
+V39C_RESET_EXIT_SCHEDULE = True
+V39C_PRESET_NAMES: tuple[str, ...] = (
+    "v39c-auto",
+    "v39c-mps",
+    "v39c-cuda",
+    "v39c-cpu",
+)
+# Explicit registry of reserved/used EXIT_TRAIN windows. v39c must never
+# overlap any of these prior-generation/evaluation/reserved windows.
+V39C_RESERVED_SEED_WINDOWS: tuple[dict[str, Any], ...] = (
+    {"name": "legacy_v38c_exit_train", "start": 0, "end": 1999},
+    {"name": "reserved_legacy_2000_5999", "start": 2000, "end": 5999},
+    {"name": "v39a_exit_train", "start": 6000, "end": 7999},
+    {"name": "reserved_8000_9999", "start": 8000, "end": 9999},
+    {"name": "reserved_10000_11999", "start": 10000, "end": 11999},
+    {"name": "eval_reserved_12000_12499", "start": 12000, "end": 12499},
+    {"name": "reserved_12500_13999", "start": 12500, "end": 13999},
+    {"name": "v39b_exit_train", "start": 14000, "end": 15999},
+    {"name": "eval_v39b_16000_16499", "start": 16000, "end": 16499},
+    {"name": "reserved_16500_17999", "start": 16500, "end": 17999},
+)
+V39C_FORBIDDEN_SEALED_MARKERS: tuple[str, ...] = (
+    "SEALED_HOLDOUT",
+    "GOLD_HOLDOUT",
+)
+V39C_FORBIDDEN_BENCHMARK_MARKERS: tuple[str, ...] = (
+    "GOLD_BENCH_",
+    "WHITE_BENCH_",
+)
+
 REVIEW_PRESET_NAMES: tuple[str, ...] = (
     "legacy",
     "v38c-auto",
     "v38c-mps",
     "v38c-cuda",
     "v38c-cpu",
+    *V39C_PRESET_NAMES,
 )
 TRAIN_PRESET_NAMES: tuple[str, ...] = (
     "legacy",
@@ -33,12 +70,14 @@ TRAIN_PRESET_NAMES: tuple[str, ...] = (
     "v38c-mps",
     "v38c-cuda",
     "v38c-cpu",
+    *V39C_PRESET_NAMES,
 )
 CALIBRATE_PRESET_NAMES: tuple[str, ...] = (
     "v38c-auto",
     "v38c-mps",
     "v38c-cuda",
     "v38c-cpu",
+    *V39C_PRESET_NAMES,
 )
 
 _PRESET_NAMES: dict[str, tuple[str, ...]] = {
@@ -90,8 +129,125 @@ STANDARD_DEFAULTS: dict[str, Any] = {
     "seeds_start": 0,
     "num_seeds": 2000,
     "exit_seed_max_index": 1999,
+    "positive_mining": False,
+    "reset_exit_schedule": False,
     **FIGHTING_SPIRIT_DEFAULTS,
 }
+
+
+def validate_v39c_seed_ids(seed_ids: tuple[str, ...] | list[str]) -> None:
+    """Reject sealed holdout/benchmark or out-of-window v39c seed IDs."""
+    for raw in seed_ids:
+        seed = str(raw)
+        for marker in V39C_FORBIDDEN_SEALED_MARKERS:
+            if marker in seed:
+                raise ValueError(
+                    f"v39c refusing sealed holdout seed {seed!r}: "
+                    f"forbidden prefix marker {marker!r}"
+                )
+        for marker in V39C_FORBIDDEN_BENCHMARK_MARKERS:
+            if marker in seed:
+                raise ValueError(
+                    f"v39c refusing benchmark seed {seed!r}: "
+                    f"forbidden prefix marker {marker!r}"
+                )
+        if not seed.startswith("EXIT_TRAIN_"):
+            raise ValueError(
+                f"v39c seed {seed!r} must use EXIT_TRAIN_{V39C_SEED_START}.."
+                f"{V39C_SEED_END} namespace"
+            )
+        suffix = seed[len("EXIT_TRAIN_") :]
+        if not suffix or not suffix.isdigit():
+            raise ValueError(f"v39c seed {seed!r} has non-numeric EXIT_TRAIN index")
+        if len(suffix) > 1 and suffix.startswith("0"):
+            raise ValueError(f"v39c seed {seed!r} must use canonical integer formatting")
+        idx = int(suffix)
+        if not (V39C_SEED_START <= idx <= V39C_SEED_END):
+            raise ValueError(
+                f"v39c seed {seed!r} index {idx} is outside EXIT_TRAIN_"
+                f"{V39C_SEED_START}..{V39C_SEED_END}"
+            )
+
+
+def validate_v39c_seed_window(
+    seeds_start: int,
+    num_seeds: int,
+    exit_seed_max_index: int,
+    *,
+    seed_ids: tuple[str, ...] | list[str] | None = None,
+) -> tuple[int, int]:
+    """Validate the exact v39c EXIT_TRAIN_18000..19999 seed window.
+
+    Fail-fast guards cover: fallback to legacy 0..1999 defaults, overlap with
+    registered previous-generation/evaluation/reserved windows, forbidden
+    SEALED_HOLDOUT*/GOLD_HOLDOUT* prefix seeds, max-index overflow, and any
+    wrong window bounds. Legacy non-v39c presets are unaffected.
+    """
+    try:
+        start = int(seeds_start)
+        count = int(num_seeds)
+        max_idx = int(exit_seed_max_index)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "v39c seeds_start, num_seeds, and exit_seed_max_index must be integers"
+        ) from exc
+    if start != seeds_start or count != num_seeds or max_idx != exit_seed_max_index:
+        raise ValueError(
+            "v39c seeds_start, num_seeds, and exit_seed_max_index must be exact integers"
+        )
+    if count <= 0:
+        raise ValueError(f"v39c num_seeds must be > 0, got {count}")
+    if start < 0:
+        raise ValueError(f"v39c seeds_start must be >= 0, got {start}")
+    end = start + count - 1
+    if seed_ids is not None:
+        validate_v39c_seed_ids(seed_ids)
+    if start == 0 and count == 2000 and end == 1999:
+        raise ValueError(
+            "v39c path fell back to default EXIT_TRAIN_0..1999; "
+            f"requires the fixed v39c window EXIT_TRAIN_{V39C_SEED_START}.."
+            f"{V39C_SEED_END} (seeds_start={V39C_SEED_START}, "
+            f"num_seeds={V39C_NUM_SEEDS}, exit_seed_max_index="
+            f"{V39C_EXIT_SEED_MAX_INDEX})"
+        )
+    for window in V39C_RESERVED_SEED_WINDOWS:
+        w_start = int(window["start"])
+        w_end = int(window["end"])
+        if start <= w_end and w_start <= end:
+            raise ValueError(
+                f"v39c seed window EXIT_TRAIN_{start}..{end} overlaps reserved/"
+                f"used window {window['name']} EXIT_TRAIN_{w_start}..{w_end}; "
+                f"v39c requires EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END}"
+            )
+    if max_idx > V39C_EXIT_SEED_MAX_INDEX:
+        raise ValueError(
+            f"v39c exit_seed_max_index={max_idx} exceeds max index "
+            f"{V39C_EXIT_SEED_MAX_INDEX}"
+        )
+    if end > V39C_EXIT_SEED_MAX_INDEX:
+        raise ValueError(
+            f"v39c seed range EXIT_TRAIN_{start}..{end} exceeds max index "
+            f"{V39C_EXIT_SEED_MAX_INDEX}"
+        )
+    if (
+        start != V39C_SEED_START
+        or count != V39C_NUM_SEEDS
+        or end != V39C_SEED_END
+        or max_idx != V39C_EXIT_SEED_MAX_INDEX
+    ):
+        raise ValueError(
+            f"v39c requires exact EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END} "
+            f"window (seeds_start={V39C_SEED_START}, num_seeds={V39C_NUM_SEEDS}, "
+            f"exit_seed_max_index={V39C_EXIT_SEED_MAX_INDEX}); got "
+            f"seeds_start={start}, num_seeds={count}, range={start}..{end}, "
+            f"exit_seed_max_index={max_idx}"
+        )
+    return start, count
+
+
+def is_v39c_preset(preset_name: str | None) -> bool:
+    return str(preset_name or "").strip().lower() in V39C_PRESET_NAMES
+
 
 # Validated GRVC acceptance gate: val_ece < 0.08 and abs(train_ece - val_ece) <= 0.025.
 GRVC_GATE_VAL_ECE_MAX = 0.08
@@ -346,32 +502,53 @@ def get_preset(
         raise ValueError(
             f"unknown preset {name!r} for {script}; available: {list(names)}"
         )
+    if name == "legacy":
+        return {}
+    is_v39c = name in V39C_PRESET_NAMES
+    device_token = name.split("v39c-" if is_v39c else "v38c-", 1)[1]
+    device = (
+        resolve_auto_device(torch_module)
+        if device_token == "auto"
+        else device_token
+    )
     if script == REVIEW_SCRIPT:
-        if name == "legacy":
-            return {}
         safe_threads = detect_safe_rayon_threads(physical_cores)
-        device = (
-            resolve_auto_device(torch_module)
-            if name == "v38c-auto"
-            else name.split("v38c-", 1)[1]
+        preset = _review_v38c_preset(
+            _normalize_device(device), rayon_threads=safe_threads
         )
-        return _review_v38c_preset(_normalize_device(device), rayon_threads=safe_threads)
+        if is_v39c:
+            preset.update(
+                {
+                    "seeds_start": V39C_SEED_START,
+                    "num_seeds": V39C_NUM_SEEDS,
+                    "exit_seed_max_index": V39C_EXIT_SEED_MAX_INDEX,
+                    "positive_mining": bool(V39C_POSITIVE_MINING),
+                }
+            )
+        return preset
     if script == TRAIN_SCRIPT:
-        if name == "legacy":
-            return {}
-        device = (
-            resolve_auto_device(torch_module)
-            if name == "v38c-auto"
-            else name.split("v38c-", 1)[1]
-        )
-        return _train_v38c_auto_preset(_normalize_device(device))
+        preset = _train_v38c_auto_preset(_normalize_device(device))
+        if is_v39c:
+            preset.update(
+                {
+                    "exit_seed_max_index": V39C_EXIT_SEED_MAX_INDEX,
+                    "seed_prefix": "TOKEN_TRAIN_V39C_",
+                }
+            )
+        return preset
     if script == CALIBRATE_SCRIPT:
-        device = (
-            resolve_auto_device(torch_module)
-            if name == "v38c-auto"
-            else name.split("v38c-", 1)[1]
-        )
         nested = _calibrate_v38c_auto_presets(_normalize_device(device))
+        if is_v39c:
+            nested["collect"].update(
+                {
+                    "seeds_start": V39C_SEED_START,
+                    "num_seeds": V39C_NUM_SEEDS,
+                    "exit_seed_max_index": V39C_EXIT_SEED_MAX_INDEX,
+                }
+            )
+            nested["train"].update(
+                {"exit_seed_max_index": V39C_EXIT_SEED_MAX_INDEX}
+            )
         if subcommand is None:
             return nested
         if subcommand not in nested:

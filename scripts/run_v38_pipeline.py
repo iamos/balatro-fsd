@@ -36,6 +36,14 @@ from balatro_fsd import cli_presets  # noqa: E402
 from balatro_fsd.cli_presets import (  # noqa: E402,F401
     FIGHTING_SPIRIT_DEFAULTS,
     STANDARD_DEFAULTS,
+    V39C_EXIT_SEED_MAX_INDEX,
+    V39C_NUM_SEEDS,
+    V39C_PRESET_NAMES,
+    V39C_POSITIVE_MINING,
+    V39C_RESET_EXIT_SCHEDULE,
+    V39C_SEED_START,
+    is_v39c_preset,
+    validate_v39c_seed_window,
 )
 from balatro_fsd.review.postgame_review import (  # noqa: E402
     CATEGORIES as REVIEW_CATEGORIES,
@@ -43,7 +51,13 @@ from balatro_fsd.review.postgame_review import (  # noqa: E402
 )
 
 PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
-REVIEW_PRESETS: tuple[str, ...] = ("v38c-auto", "v38c-mps", "v38c-cuda", "v38c-cpu")
+REVIEW_PRESETS: tuple[str, ...] = (
+    "v38c-auto",
+    "v38c-mps",
+    "v38c-cuda",
+    "v38c-cpu",
+    *V39C_PRESET_NAMES,
+)
 DEFAULT_SEEDS_START = int(STANDARD_DEFAULTS["seeds_start"])
 DEFAULT_NUM_SEEDS = int(STANDARD_DEFAULTS["num_seeds"])
 DEFAULT_MAX_INFLECTIONS = int(STANDARD_DEFAULTS["max_inflections"])
@@ -63,13 +77,17 @@ def _bool_flag(name: str, enabled: bool) -> list[str]:
 
 def _device_for_preset(preset: str, torch_module: Any | None = None) -> str:
     name = str(preset).strip().lower()
-    if name in ("v38c-mps", "mps"):
+    for prefix in ("v38c-", "v39c-"):
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+            break
+    if name == "mps":
         return "mps"
-    if name in ("v38c-cuda", "cuda"):
+    if name == "cuda":
         return "cuda"
-    if name in ("v38c-cpu", "cpu"):
+    if name == "cpu":
         return "cpu"
-    if name in ("v38c-auto", "auto"):
+    if name == "auto":
         return cli_presets.resolve_auto_device(torch_module)
     raise ValueError(f"unknown pipeline preset: {preset!r}")
 
@@ -288,6 +306,8 @@ def build_pipeline_plan(
     cps_single_blind_aux: bool | None = None,
     audit_exit_dataset: bool | None = None,
     amp_bf16: bool | None = None,
+    positive_mining: bool | None = None,
+    reset_exit_schedule: bool | None = None,
     torch_module: Any | None = None,
 ) -> dict[str, Any]:
     """Build the deterministic pipeline plan without touching disk.
@@ -324,15 +344,36 @@ def build_pipeline_plan(
     if device not in ("mps", "cuda", "cpu"):
         raise ValueError(f"resolved unsupported device: {device!r}")
 
+    v39c_preset = is_v39c_preset(preset_name)
+    v39c_requested = bool(
+        v39c_preset
+        or rn.lower().startswith("v39c")
+        or str(run_name).strip().lower().startswith("v39c")
+    )
+    default_seed_start = (
+        V39C_SEED_START if v39c_preset else int(std["seeds_start"])
+    )
+    default_num_seeds = V39C_NUM_SEEDS if v39c_preset else int(std["num_seeds"])
+    default_exit_seed_max = (
+        V39C_EXIT_SEED_MAX_INDEX
+        if v39c_preset
+        else int(std["exit_seed_max_index"])
+    )
     window = _resolve_seed_window(
-        seeds_start=int(std["seeds_start"] if seeds_start is None else seeds_start),
-        num_seeds=int(std["num_seeds"] if num_seeds is None else num_seeds),
+        seeds_start=int(default_seed_start if seeds_start is None else seeds_start),
+        num_seeds=int(default_num_seeds if num_seeds is None else num_seeds),
         exit_seed_max_index=int(
-            std["exit_seed_max_index"]
+            default_exit_seed_max
             if exit_seed_max_index is None
             else exit_seed_max_index
         ),
     )
+    if v39c_requested:
+        validate_v39c_seed_window(
+            window["seeds_start"],
+            window["num_seeds"],
+            window["exit_seed_max_index"],
+        )
     max_index_s = str(window["exit_seed_max_index"])
     balanced = bool(
         std["balanced_extraction"] if balanced_extraction is None else balanced_extraction
@@ -375,6 +416,22 @@ def build_pipeline_plan(
         std["audit_exit_dataset"] if audit_exit_dataset is None else audit_exit_dataset
     )
     amp = bool(std["amp_bf16"] if amp_bf16 is None else amp_bf16)
+    if positive_mining is None:
+        positive_mining_enabled = (
+            bool(V39C_POSITIVE_MINING)
+            if v39c_requested
+            else bool(std.get("positive_mining", False))
+        )
+    else:
+        positive_mining_enabled = bool(positive_mining)
+    if reset_exit_schedule is None:
+        reset_exit_schedule_enabled = (
+            bool(V39C_RESET_EXIT_SCHEDULE)
+            if v39c_requested
+            else bool(std.get("reset_exit_schedule", False))
+        )
+    else:
+        reset_exit_schedule_enabled = bool(reset_exit_schedule)
     end_seg = None if end_segment is None else int(end_segment)
     if end_seg is not None and end_seg < 1:
         raise ValueError(f"end_segment must be >= 1, got {end_seg}")
@@ -426,6 +483,9 @@ def build_pipeline_plan(
         max_index_s=max_index_s,
         exit_dataset_arg=exit_dataset_arg,
     )
+    direct_train_flags = list(train_flags)
+    if reset_exit_schedule_enabled:
+        direct_train_flags.append("--reset-exit-schedule")
 
     start_index = PIPELINE_STEPS.index(step)
     stages: list[dict[str, Any]] = []
@@ -548,6 +608,7 @@ def build_pipeline_plan(
             categories_arg,
             *_bool_flag("pwin-tie-score-ratio", pwin_tie),
             *_bool_flag("cps-single-blind-aux", cps_aux),
+            *_bool_flag("positive-mining", positive_mining_enabled),
             "--out-dataset",
             str(exit_jsonl),
             "--out-report",
@@ -623,7 +684,7 @@ def build_pipeline_plan(
                 str(final_summary),
                 "--steering-log",
                 str(final_steering),
-                *train_flags,
+                *direct_train_flags,
             )
             train_expected = [
                 str(final_ckpt),
@@ -633,6 +694,11 @@ def build_pipeline_plan(
             train_label = "gise_train"
         else:
             extra = [f"--extra-train-flag={tok}" for tok in train_flags]
+            converge_reset_flags = (
+                ["--reset-exit-schedule-on-start"]
+                if reset_exit_schedule_enabled
+                else []
+            )
             train_cmd = _stage_cmd(
                 "scripts/run_v32a_converge.py",
                 "--start-segment",
@@ -659,6 +725,7 @@ def build_pipeline_plan(
                 f"TOKEN_TRAIN_{rn.upper().replace('-', '_')}_",
                 "--device",
                 device,
+                *converge_reset_flags,
                 *extra,
             )
             train_expected = [
@@ -732,9 +799,11 @@ def build_pipeline_plan(
         "audit_exit_dataset": audit_enabled,
         "audit_exit_dataset_must_pass": bool(std["audit_exit_dataset_must_pass"]),
         "amp_bf16": amp,
+        "positive_mining": positive_mining_enabled,
+        "reset_exit_schedule": reset_exit_schedule_enabled,
         **fighting,
         "exit_dataset_train_arg": exit_dataset_arg,
-        "train_override_flags": list(train_flags),
+        "train_override_flags": list(direct_train_flags),
     }
     return {
         "schema": "v38c_pipeline_plan_v1",
@@ -763,6 +832,8 @@ def build_pipeline_plan(
         "pwin_tie_score_ratio": pwin_tie,
         "cps_single_blind_aux": cps_aux,
         "audit_exit_dataset": audit_enabled,
+        "positive_mining": positive_mining_enabled,
+        "reset_exit_schedule": reset_exit_schedule_enabled,
         "defaults": dict(STANDARD_DEFAULTS),
         "resolved": resolved,
         "resolved_config": resolved,
@@ -1085,6 +1156,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="Review cSell single-blind aux (standard default ON; opt-out with --no-cps-single-blind-aux).",
     )
     parser.add_argument(
+        "--positive-mining",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Review winning-run positive mining (v39c preset defaults ON; "
+            "legacy presets default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--reset-exit-schedule",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Reset ExIt schedule at training start (v39c preset defaults ON; "
+            "propagated as --reset-exit-schedule for direct train and "
+            "--reset-exit-schedule-on-start for segment converge)."
+        ),
+    )
+    parser.add_argument(
         "--audit-exit-dataset",
         action=argparse.BooleanOptionalAction,
         default=bool(STANDARD_DEFAULTS["audit_exit_dataset"]),
@@ -1128,7 +1218,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(raw_argv)
+    explicit = cli_presets.explicit_dest_set(parser, raw_argv)
     checkpoint = args.parent_ckpt if args.parent_ckpt is not None else args.checkpoint
     if checkpoint is None or not str(checkpoint).strip():
         print(
@@ -1144,9 +1237,15 @@ def main(argv: list[str] | None = None) -> int:
             gen_tag=args.gen_tag,
             preset=args.preset,
             from_step=args.from_step,
-            seeds_start=args.seeds_start,
-            num_seeds=args.num_seeds,
-            exit_seed_max_index=args.exit_seed_max_index,
+            seeds_start=(
+                args.seeds_start if "seeds_start" in explicit else None
+            ),
+            num_seeds=(args.num_seeds if "num_seeds" in explicit else None),
+            exit_seed_max_index=(
+                args.exit_seed_max_index
+                if "exit_seed_max_index" in explicit
+                else None
+            ),
             prev_exit_dataset=args.prev_exit_dataset,
             end_segment=args.end_segment,
             balanced_extraction=bool(args.balanced_extraction),
@@ -1161,6 +1260,8 @@ def main(argv: list[str] | None = None) -> int:
             cps_single_blind_aux=bool(args.cps_single_blind_aux),
             audit_exit_dataset=bool(args.audit_exit_dataset),
             amp_bf16=bool(args.amp_bf16),
+            positive_mining=args.positive_mining,
+            reset_exit_schedule=args.reset_exit_schedule,
             loss_terminal_score_coef=args.loss_terminal_score_coef,
             value_v_min=args.value_v_min,
             critic_warmup_updates=args.critic_warmup_updates,
