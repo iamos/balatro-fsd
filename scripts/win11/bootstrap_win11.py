@@ -193,6 +193,28 @@ def parse_sha256sums_text(text: str, asset_name: str) -> str:
     return match.group(1)
 
 
+def persist_verified_native_sums(repo_dir: Path | str, expected_sha256: str) -> Path | None:
+    """Persist a canonical verified SHA256SUMS.txt under ``artifacts/`` for preflight."""
+    try:
+        repo = Path(repo_dir)
+        artifacts = repo / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        target = artifacts / NATIVE_SHA256SUMS_NAME
+        payload = f"{expected_sha256}  {NATIVE_ASSET_NAME}\n".encode("ascii")
+        if target.is_file() and target.read_bytes() == payload:
+            return target
+        tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+        return target
+    except OSError:
+        return None
+
+
 def validate_native_binary_bytes(data: bytes, *, asset_name: str = NATIVE_ASSET_NAME) -> None:
     """Validate the Windows x86_64 PyO3 extension header and policy markers."""
     if len(data) < 64:
@@ -257,7 +279,13 @@ def sync_native_from_release(
 
     if expected is not None and local_sha is not None and local_sha.lower() == expected.lower():
         log(f"[native] release prebuilt SHA-256 verified; skipping download: {native_path}")
-        return {**base_info, "verified": True, "source": "release"}
+        persisted = persist_verified_native_sums(repo, expected)
+        return {
+            **base_info,
+            "verified": True,
+            "source": "release",
+            "sha256sums_path": str(persisted) if persisted is not None else None,
+        }
 
     if check_only:
         reason = "missing" if local_sha is None else "mismatch"
@@ -300,6 +328,7 @@ def sync_native_from_release(
         if temp_path.exists():
             temp_path.unlink()
 
+    persisted = persist_verified_native_sums(repo, expected)
     log(
         f"[native] Downloaded and verified release prebuilt: {native_path} "
         f"(SHA-256 {downloaded_sha})"
@@ -311,6 +340,7 @@ def sync_native_from_release(
         "downloaded": True,
         "skipped": False,
         "source": "release",
+        "sha256sums_path": str(persisted) if persisted is not None else None,
     }
 
 
@@ -697,7 +727,10 @@ def fetch_release_asset_text(
             runner=runner,
             which=which,
         )
-        return destination.read_text(encoding="utf-8", errors="replace")
+        # Byte-strict decode: do NOT use Path.read_text()/universal newlines here,
+        # because a lone CR terminator would be normalized to LF and accepted by
+        # parse_sha256sums_text(). SHA256SUMS.txt must be byte-strict.
+        return destination.read_bytes().decode("utf-8", errors="replace")
 
 
 def detect_tools(

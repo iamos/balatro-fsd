@@ -171,7 +171,7 @@ sha256sum -c SHA256SUMS.txt
 # Python
 python - <<'PY'
 import hashlib, pathlib, re
-raw = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8")
+raw = pathlib.Path("SHA256SUMS.txt").read_bytes().decode("utf-8")
 if raw.endswith("\r\n"):
     line = raw[:-2]
 elif raw.endswith("\n"):

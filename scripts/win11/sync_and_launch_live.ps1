@@ -51,7 +51,9 @@ param(
     [string]$LogFile = "",
     [string]$LockFile = "",
     [switch]$NoAutoRestart,
-    [switch]$NoRepeatLastRun
+    [switch]$NoRepeatLastRun,
+    [ValidateSet("balatrobot", "exporter")]
+    [string]$StateSource = "balatrobot"
 )
 
 Set-StrictMode -Version Latest
@@ -59,6 +61,7 @@ $ErrorActionPreference = "Stop"
 $script:DryRun = [bool]$DryRun
 $script:NoAutoRestart = [bool]$NoAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
+$script:StateSource = [string]$StateSource
 # Pinned Windows 11 live stack (keep in sync with install.ps1/docs/tests).
 $script:PinnedBalatroBotPackage = "balatrobot==1.5.2"
 $script:PinnedBalatroBotTag = "v1.5.2"
@@ -877,6 +880,15 @@ function Sync-ReleaseNative {
         if ($cratesHash) {
             [System.IO.File]::WriteAllText($stampPath, ([string]$cratesHash) + "`r`n", [System.Text.Encoding]::ASCII)
         }
+        try {
+            if (-not (Test-Path -LiteralPath $script:ArtifactsDir)) {
+                New-Item -ItemType Directory -Path $script:ArtifactsDir -Force | Out-Null
+            }
+            $sumsCachePath = Join-Path $script:ArtifactsDir "SHA256SUMS.txt"
+            [System.IO.File]::WriteAllText($sumsCachePath, ($expectedNativeSha + "  " + $nativeAsset + "`n"), [System.Text.Encoding]::ASCII)
+        } catch {
+            Write-LiveLog "WARN" ("could not persist verified SHA256SUMS.txt under artifacts: " + $_.Exception.Message)
+        }
         Write-LiveLog "INFO" ("installed verified release prebuilt _native.pyd from " + $tag + " (SHA-256 " + $actualNativeSha + "; atomic temp -> src\balatro_fsd\_native.pyd)")
         return @{ Installed = $true; Verified = $true; Path = $nativePath; Sha256 = $actualNativeSha; Tag = $tag }
     } catch {
@@ -1236,7 +1248,8 @@ function Build-AgentArguments {
         "--mode", "auto",
         "--delay-ms", "400",
         "--wait-for-server",
-        "--exit-on-disconnect"
+        "--exit-on-disconnect",
+        "--state-source", $script:StateSource
     )
     if (-not $script:NoAutoRestart) {
         $agentArgs += "--auto-restart"

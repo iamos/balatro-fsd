@@ -1,0 +1,537 @@
+"""CPU-only tests for live state-source selection (exporter vs BalatroBot RPC)."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import socket
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from balatro_fsd.bridge.companion_stream import write_atomic_json
+from balatro_fsd.bridge.live_state_source import (
+    STATE_SOURCE_BALATROBOT,
+    STATE_SOURCE_EXPORTER,
+    LiveStateError,
+    LiveStateSource,
+    LiveStateUnavailableError,
+    exporter_view_to_gamestate,
+)
+from balatro_fsd.schema import ActionDecision, OperationMode
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "tests" / "fixtures" / "player_view"
+PLAYER_VIEW_SHOP = FIXTURES / "player_view_shop.json"
+AGENT_PATH = ROOT / "scripts" / "run_balatrobot_agent.py"
+
+
+def _load_shop_view() -> dict[str, Any]:
+    return json.loads(PLAYER_VIEW_SHOP.read_text(encoding="utf-8"))
+
+
+def _load_cli_module():
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import run_balatrobot_agent as cli  # type: ignore
+
+    return cli
+
+
+class _FakeClient:
+    def __init__(self, gamestate: dict[str, Any] | None = None) -> None:
+        self.gamestate_value = gamestate or {"state": "SHOP"}
+        self.calls: list[tuple[str, Any]] = []
+
+    def check_health(self) -> dict[str, Any]:
+        self.calls.append(("health", None))
+        return {"status": "ok"}
+
+    def gamestate(self) -> dict[str, Any]:
+        self.calls.append(("gamestate", None))
+        return copy.deepcopy(self.gamestate_value)
+
+    def call(self, method: str, params: Any = None) -> Any:
+        self.calls.append((method, params))
+        return {"ok": True}
+
+
+class _FakeReceiver:
+    def __init__(self, frames: list[dict[str, Any] | None]) -> None:
+        self.frames = list(frames)
+        self.port = 47830
+        self.closed = False
+
+    def start(self) -> _FakeReceiver:
+        return self
+
+    def receive(self, timeout: float = 0.0) -> dict[str, Any] | None:
+        del timeout
+        if not self.frames:
+            return None
+        return self.frames.pop(0)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakePolicy:
+    last_observation = None
+
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        self.obs_version = "v9_all_deck"
+        self.used_ema = True
+
+    def decide(self, snapshot: dict[str, Any], mask: dict[str, Any], **_kwargs: Any):
+        _FakePolicy.last_observation = (snapshot.get("phase"), mask.get("phase"))
+        return ActionDecision(
+            schema_version="1.0.0",
+            mode=OperationMode.FSD,
+            should_execute=True,
+            action=["NextRound"],
+            proposals=[],
+            p_win=0.5,
+            source="fake",
+        )
+
+
+def _wait_and_send_view(port: int, view: dict[str, Any]) -> None:
+    payload = (json.dumps(view, separators=(",", ":")) + "\n").encode("utf-8")
+    for _ in range(200):
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=0.2)
+        except OSError:
+            time.sleep(0.01)
+            continue
+        try:
+            sock.sendall(payload)
+            time.sleep(0.05)
+        finally:
+            sock.close()
+        return
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+class LiveStateSourceTest(unittest.TestCase):
+    def test_exporter_view_gamestate_phase_mapping_has_no_hidden_fields(self) -> None:
+        view = _load_shop_view()
+        snapshot = {"won": False}
+        gs = exporter_view_to_gamestate(view, snapshot)
+        self.assertEqual(gs["state"], "SHOP")
+        self.assertEqual(gs["phase"], "shop")
+        self.assertFalse(gs["won"])
+        self.assertEqual(set(gs), {"state", "phase", "won"})
+
+        for phase, expected in (
+            ("blind_select", "BLIND_SELECT"),
+            ("selecting_hand", "SELECTING_HAND"),
+            ("round_eval", "ROUND_EVAL"),
+            ("pack_opening", "SMODS_BOOSTER_OPENED"),
+        ):
+            mapped = exporter_view_to_gamestate({"phase": phase}, {"won": False})
+            self.assertEqual(mapped["state"], expected)
+        self.assertEqual(
+            exporter_view_to_gamestate({"phase": "game_over"}, {"won": True})["state"],
+            "GAME_WON",
+        )
+        self.assertEqual(
+            exporter_view_to_gamestate({"phase": "game_over"}, {"won": False})["state"],
+            "GAME_OVER",
+        )
+
+    def test_exporter_tcp_receiver_translates_public_player_view(self) -> None:
+        port = _free_port()
+        view = _load_shop_view()
+        client = _FakeClient()
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_host="127.0.0.1",
+            exporter_port=port,
+            exporter_receive_timeout_s=2.0,
+            log=logs.append,
+        )
+        self.addCleanup(source.close)
+        self.assertEqual(source.receiver_port, port)
+        sender = threading.Thread(target=_wait_and_send_view, args=(port, view), daemon=True)
+        sender.start()
+        sample = source.fetch()
+        sender.join(timeout=2.0)
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(sample.fallback_used)
+        self.assertIsNotNone(sample.snapshot)
+        self.assertIsNotNone(sample.mask)
+        assert sample.snapshot is not None and sample.mask is not None
+        self.assertEqual(sample.snapshot["phase"], "shop")
+        self.assertEqual(sample.mask["phase"], "shop")
+        self.assertEqual(sample.gamestate["state"], "SHOP")
+        self.assertNotIn("seed", sample.snapshot)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+        self.assertEqual(source.exporter_count, 1)
+        self.assertEqual(source.fallback_count, 0)
+
+    def test_exporter_fallback_to_rpc_logs_once_and_recovers(self) -> None:
+        view = _load_shop_view()
+        receiver = _FakeReceiver([None, copy.deepcopy(view), copy.deepcopy(view)])
+        client = _FakeClient()
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_port=0,
+            exporter_receive_timeout_s=0.1,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        first = source.fetch()
+        self.assertEqual(first.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(first.fallback_used)
+        self.assertIn("no new PlayerView", first.fallback_reason or "")
+        self.assertIsNone(first.snapshot)
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertEqual(len(logs), 1)
+        self.assertIn("falling back to balatrobot RPC state source", logs[0])
+
+        second = source.fetch()
+        self.assertEqual(second.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(second.fallback_used)
+        self.assertEqual(second.gamestate["state"], "SHOP")
+        self.assertEqual(len(logs), 2)
+        self.assertIn("exporter state source recovered", logs[1])
+        self.assertEqual(client.calls, [("gamestate", None)])
+
+        third = source.fetch()
+        self.assertEqual(third.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(source.fallback_count, 1)
+        self.assertEqual(source.exporter_count, 2)
+        source.close()
+        self.assertTrue(receiver.closed)
+
+    def test_exporter_invalid_view_and_bind_failure_fallback(self) -> None:
+        invalid = {"format": "wrong"}
+        receiver = _FakeReceiver([invalid])
+        client = _FakeClient()
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.1,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(sample.fallback_used)
+        self.assertIn("PlayerView translation failed", sample.fallback_reason or "")
+        self.assertEqual(len(logs), 1)
+
+        non_loopback = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_host="0.0.0.0",
+            exporter_receive_timeout_s=0.1,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+        )
+        self.assertIn("loopback", non_loopback.receiver_error or "")
+        sample2 = non_loopback.fetch()
+        self.assertEqual(sample2.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(sample2.fallback_used)
+        self.assertIn("loopback", sample2.fallback_reason or "")
+        self.assertEqual(len(client.calls), 2)
+
+    def test_exporter_fallback_disabled_raises_without_rpc_call(self) -> None:
+        receiver = _FakeReceiver([None])
+        client = _FakeClient()
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=False,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        with self.assertRaises(LiveStateUnavailableError):
+            source.fetch()
+        self.assertEqual(client.calls, [])
+
+    def test_exporter_atomic_json_fallback_file_is_read(self) -> None:
+        view = _load_shop_view()
+        path = Path(tempfile.mkdtemp()) / "fsd_player_view.json"
+        write_atomic_json(path, view)
+        client = _FakeClient()
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_port=0,
+            exporter_fallback_path=path,
+            exporter_receive_timeout_s=0.5,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+        )
+        self.addCleanup(source.close)
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(sample.snapshot["phase"], "shop")
+        self.assertEqual(sample.gamestate["state"], "SHOP")
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+
+    def test_balatrobot_default_source_and_unknown_source(self) -> None:
+        client = _FakeClient({"state": "SHOP"})
+        source = LiveStateSource(state_source=STATE_SOURCE_BALATROBOT, client=client)
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertIsNone(sample.snapshot)
+        self.assertEqual(client.calls, [("gamestate", None)])
+        with self.assertRaises(ValueError):
+            LiveStateSource(state_source="invalid", client=client)
+        with self.assertRaises(LiveStateError):
+            LiveStateSource(state_source=STATE_SOURCE_BALATROBOT).fetch()
+
+    def test_agent_cli_parser_state_source_defaults_and_flags(self) -> None:
+        cli = _load_cli_module()
+        parser = cli.build_parser()
+        default = parser.parse_args(["--checkpoint", "dummy.pt"])
+        self.assertEqual(default.state_source, "balatrobot")
+        self.assertEqual(default.exporter_host, "127.0.0.1")
+        self.assertEqual(default.exporter_port, 47830)
+        self.assertTrue(default.exporter_fallback_balatrobot)
+        self.assertEqual(default.exporter_receive_timeout_s, 1.0)
+        self.assertIsNone(default.exporter_fallback_path)
+
+        parsed = parser.parse_args(
+            [
+                "--checkpoint",
+                "dummy.pt",
+                "--state-source",
+                "exporter",
+                "--exporter-host",
+                "127.0.0.1",
+                "--exporter-port",
+                "47999",
+                "--exporter-fallback-path",
+                "artifacts/fallback.json",
+                "--exporter-receive-timeout-s",
+                "0.25",
+                "--no-exporter-fallback-balatrobot",
+            ]
+        )
+        self.assertEqual(parsed.state_source, "exporter")
+        self.assertEqual(parsed.exporter_port, 47999)
+        self.assertEqual(parsed.exporter_fallback_path, "artifacts/fallback.json")
+        self.assertEqual(parsed.exporter_receive_timeout_s, 0.25)
+        self.assertFalse(parsed.exporter_fallback_balatrobot)
+
+        # Invalid exporter port is rejected by run_agent validation.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            cli.run_agent(
+                [
+                    "--checkpoint",
+                    "dummy.pt",
+                    "--state-source",
+                    "exporter",
+                    "--exporter-port",
+                    "70000",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("--exporter-port", stderr.getvalue())
+
+    def test_agent_run_uses_exporter_state_without_gamestate_rpc(self) -> None:
+        cli = _load_cli_module()
+        view = _load_shop_view()
+        port = _free_port()
+        client = _FakeClient()
+        fake_policy_module = types.ModuleType("balatro_fsd.strategy.rl_policy")
+        fake_policy_module.TokenTransformerPolicy = _FakePolicy  # type: ignore[attr-defined]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        sender = threading.Thread(target=_wait_and_send_view, args=(port, view), daemon=True)
+        sender.start()
+        with (
+            mock.patch.dict(sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}),
+            mock.patch.object(cli, "BalatroBotRPCClient", lambda **_kwargs: client),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    "dummy.pt",
+                    "--url",
+                    "http://127.0.0.1:1",
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--max-steps",
+                    "1",
+                    "--dry-run",
+                    "--state-source",
+                    "exporter",
+                    "--exporter-port",
+                    str(port),
+                    "--exporter-receive-timeout-s",
+                    "2.0",
+                ]
+            )
+        sender.join(timeout=2.0)
+        self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
+        self.assertIn("state_source=exporter", stdout.getvalue())
+        self.assertIn('action=["NextRound"]', stdout.getvalue())
+        self.assertEqual(_FakePolicy.last_observation, ("shop", "shop"))
+        self.assertEqual(client.calls, [("health", None)])
+        self.assertNotIn("falling back", stderr.getvalue())
+
+    def test_agent_run_exporter_failure_falls_back_to_balatrobot_rpc(self) -> None:
+        cli = _load_cli_module()
+        # Occupy the advertised exporter port so the receiver cannot bind.
+        occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        self.addCleanup(occupied.close)
+        port = int(occupied.getsockname()[1])
+        client = _FakeClient({"state": "SHOP"})
+        fake_policy_module = types.ModuleType("balatro_fsd.strategy.rl_policy")
+        fake_policy_module.TokenTransformerPolicy = _FakePolicy  # type: ignore[attr-defined]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}),
+            mock.patch.object(cli, "BalatroBotRPCClient", lambda **_kwargs: client),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    "dummy.pt",
+                    "--url",
+                    "http://127.0.0.1:1",
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--max-steps",
+                    "1",
+                    "--dry-run",
+                    "--state-source",
+                    "exporter",
+                    "--exporter-port",
+                    str(port),
+                    "--exporter-receive-timeout-s",
+                    "0.05",
+                ]
+            )
+        self.assertEqual(code, 0, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
+        self.assertIn("falling back to balatrobot RPC state source", stderr.getvalue())
+        self.assertIn(("gamestate", None), client.calls)
+        self.assertEqual(client.calls[0], ("health", None))
+        self.assertEqual(_FakePolicy.last_observation, ("shop", "shop"))
+
+    def test_agent_run_exporter_failure_without_fallback_exits_nonzero(self) -> None:
+        cli = _load_cli_module()
+        occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        occupied.bind(("127.0.0.1", 0))
+        occupied.listen(1)
+        self.addCleanup(occupied.close)
+        port = int(occupied.getsockname()[1])
+        client = _FakeClient({"state": "SHOP"})
+        fake_policy_module = types.ModuleType("balatro_fsd.strategy.rl_policy")
+        fake_policy_module.TokenTransformerPolicy = _FakePolicy  # type: ignore[attr-defined]
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}),
+            mock.patch.object(cli, "BalatroBotRPCClient", lambda **_kwargs: client),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    "dummy.pt",
+                    "--url",
+                    "http://127.0.0.1:1",
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--max-steps",
+                    "1",
+                    "--dry-run",
+                    "--state-source",
+                    "exporter",
+                    "--exporter-port",
+                    str(port),
+                    "--exporter-receive-timeout-s",
+                    "0.05",
+                    "--no-exporter-fallback-balatrobot",
+                ]
+            )
+        self.assertEqual(code, 1, f"stdout={stdout.getvalue()} stderr={stderr.getvalue()}")
+        self.assertIn("state source unavailable", stderr.getvalue())
+        self.assertEqual(client.calls, [("health", None)])
+
+    def test_powershell_wrappers_wire_state_source_flags(self) -> None:
+        from tests.unit.test_win11_live_autolaunch import (
+            _assert_ps_delimiters_balanced,
+            _extract_ps_function,
+        )
+
+        start_path = ROOT / "scripts" / "win11" / "start_balatrobot_agent.ps1"
+        sync_path = ROOT / "scripts" / "win11" / "sync_and_launch_live.ps1"
+        start_text = start_path.read_text(encoding="utf-8")
+        sync_text = sync_path.read_text(encoding="utf-8")
+        _assert_ps_delimiters_balanced(start_text)
+        _assert_ps_delimiters_balanced(sync_text)
+        self.assertIn('[ValidateSet("balatrobot", "exporter")]', start_text)
+        self.assertIn('[string]$StateSource = "balatrobot"', start_text)
+        self.assertIn('$AgentArgs += @("--state-source", $StateSource)', start_text)
+        self.assertIn('$AgentArgs += @("--exporter-port", "$ExporterPort")', start_text)
+        self.assertIn("--no-exporter-fallback-balatrobot", start_text)
+        args_fn = _extract_ps_function(sync_text, "Build-AgentArguments")
+        self.assertIn('"--state-source", $script:StateSource', args_fn)
+        self.assertIn('[string]$StateSource = "balatrobot"', sync_text)
+
+    def test_agent_module_source_has_state_source_wiring(self) -> None:
+        source = AGENT_PATH.read_text(encoding="utf-8")
+        self.assertIn("LiveStateSource", source)
+        self.assertIn("LiveStateUnavailableError", source)
+        self.assertIn("--state-source", source)
+        self.assertIn("--exporter-fallback-balatrobot", source)
+        self.assertIn("live_state_source.fetch()", source)
+        self.assertIn("live_state_source.close()", source)
+
+
+if __name__ == "__main__":
+    unittest.main()
