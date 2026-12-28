@@ -522,6 +522,154 @@ class TestPostmortemEvalIntegration(unittest.TestCase):
                 )
                 self.assertIn("solvability_probe", rec)
 
+    def test_eval_default_effort_metrics_and_opt_out(self) -> None:
+        from tests.unit.test_v38_postgame_review import _make_tiny_checkpoint
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _make_tiny_checkpoint(tmp / "tiny.pt")
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(REPO / "src") + os.pathsep + env.get(
+                "PYTHONPATH", ""
+            )
+            env["CUDA_VISIBLE_DEVICES"] = ""
+
+            def _run_eval(out_path: Path, extra: list[str]) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [
+                        sys.executable,
+                        str(SCRIPTS / "eval_token_transformer.py"),
+                        "--checkpoint",
+                        str(ckpt),
+                        "--obs-version",
+                        "v9_all_deck",
+                        "--policy-head-mode",
+                        "pointer_v1",
+                        "--deck",
+                        "b_red",
+                        "--games",
+                        "2",
+                        "--seed-prefix",
+                        "EXIT_TRAIN_",
+                        "--seed-start",
+                        "0",
+                        "--stake",
+                        "8",
+                        "--stop-on-win",
+                        "--device",
+                        "cpu",
+                        "--max-steps",
+                        "60",
+                        "--n-slots",
+                        "1",
+                        "--n-threads",
+                        "1",
+                        "--torch-threads",
+                        "1",
+                        "--no-repr-health",
+                        *extra,
+                        "--out",
+                        str(out_path),
+                    ],
+                    cwd=REPO,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+
+            default_out = tmp / "eval_default.json"
+            proc = _run_eval(default_out, [])
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"eval failed: stdout={proc.stdout[-1200:]} stderr={proc.stderr[-1200:]}",
+            )
+            result = json.loads(default_out.read_text(encoding="utf-8"))
+            student = result["results"]["student"]
+            self.assertNotIn("postmortem", student)
+            self.assertIn("effort_metrics", student)
+            self.assertIn("effort_summary", student)
+            for metric in (
+                "final_blind_score_ratio",
+                "final_hand_effort_current",
+                "final_hand_effort_retained",
+                "joker_count_drop",
+            ):
+                self.assertIn(metric, student["effort_metrics"])
+                self.assertIn("mean", student["effort_metrics"][metric])
+            summary = student["effort_summary"]
+            losses = int(student["games"]) - int(student["wins"])
+            self.assertTrue(summary["enabled"])
+            self.assertEqual(summary["lost_records"], losses)
+            if losses > 0:
+                self.assertTrue(summary["available"])
+                self.assertEqual(
+                    student["effort_metrics"]["final_blind_score_ratio"]["count"],
+                    losses,
+                )
+            for key in (
+                "csell_events",
+                "csell_runs",
+                "csell_run_ratio",
+                "csell_run_pct",
+            ):
+                self.assertIn(key, summary)
+
+            opt_out_out = tmp / "eval_opt_out.json"
+            proc2 = _run_eval(opt_out_out, ["--no-effort-metrics"])
+            self.assertEqual(
+                proc2.returncode,
+                0,
+                f"opt-out eval failed: stdout={proc2.stdout[-1200:]} "
+                f"stderr={proc2.stderr[-1200:]}",
+            )
+            result2 = json.loads(opt_out_out.read_text(encoding="utf-8"))
+            student2 = result2["results"]["student"]
+            self.assertFalse(student2["effort_summary"]["enabled"])
+            self.assertFalse(student2["effort_summary"]["available"])
+            self.assertEqual(student2["effort_summary"]["lost_records"], 0)
+            for metric in (
+                "final_blind_score_ratio",
+                "final_hand_effort_current",
+                "final_hand_effort_retained",
+                "joker_count_drop",
+            ):
+                self.assertEqual(student2["effort_metrics"][metric]["count"], 0)
+
+            # Dedicated UNSEEN_ namespace validation is wired into eval path.
+            bad_out = tmp / "eval_bad_unseen.json"
+            proc3 = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPTS / "eval_token_transformer.py"),
+                    "--checkpoint",
+                    str(ckpt),
+                    "--obs-version",
+                    "v9_all_deck",
+                    "--policy-head-mode",
+                    "pointer_v1",
+                    "--games",
+                    "2",
+                    "--seed-prefix",
+                    "UNSEEN_",
+                    "--seed-start",
+                    "0",
+                    "--device",
+                    "cpu",
+                    "--out",
+                    str(bad_out),
+                ],
+                cwd=REPO,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            self.assertNotEqual(proc3.returncode, 0)
+            self.assertIn("overlaps", proc3.stderr + proc3.stdout)
+            self.assertFalse(bad_out.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

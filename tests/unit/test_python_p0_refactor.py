@@ -244,6 +244,88 @@ class SegmentRunnerTest(unittest.TestCase):
             self.assertEqual(plan["lr"], 1.25e-5)
             self.assertEqual(plan["convergence"]["lr_ladder"], [1.25e-5, 6.25e-6])
 
+    def test_build_eval_cmd_effort_metrics_default_and_opt_out(self) -> None:
+        from balatro_fsd.training.segment_runner import build_eval_cmd
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_kwargs = dict(
+                segment_index=1,
+                checkpoint_in=None,
+                checkpoint_out=tmp_path / "ckpt.pt",
+                summary_out=tmp_path / "summary.json",
+                steering_out=tmp_path / "steering.jsonl",
+                train_log=tmp_path / "train.log",
+                eval_white_out=tmp_path / "white.json",
+                eval_white_log=tmp_path / "white.log",
+                eval_gold_out=tmp_path / "gold.json",
+                eval_gold_log=tmp_path / "gold.log",
+                cycles=1,
+                ppo_total_cycles=1,
+                lr=1e-5,
+            )
+            spec = SegmentSpec(**base_kwargs)
+            self.assertTrue(spec.eval_effort_metrics)
+            for which, prefix in (("white", "DIAG_PROBE_W_"), ("gold", "GOLD_BENCH_")):
+                cmd = build_eval_cmd(spec, which=which, root=REPO, python="python")
+                self.assertIn("scripts/eval_token_transformer.py", cmd)
+                self.assertEqual(cmd[cmd.index("--seed-prefix") + 1], prefix)
+                self.assertNotIn("--no-effort-metrics", cmd)
+                self.assertNotIn("--effort-metrics", cmd)
+
+            opt_out = SegmentSpec(**base_kwargs, eval_effort_metrics=False)
+            for which in ("white", "gold"):
+                cmd = build_eval_cmd(opt_out, which=which, root=REPO, python="python")
+                self.assertIn("--no-effort-metrics", cmd)
+
+    def test_summary_from_eval_json_preserves_effort_metrics(self) -> None:
+        from balatro_fsd.training.segment_runner import summary_from_eval_json
+
+        payload = {
+            "policy_head_mode": "pointer_v1",
+            "config": {"obs_version": "v9_all_deck"},
+            "results": {
+                "student": {
+                    "win_rate_pct": 40.0,
+                    "mean_ante": 5.0,
+                    "wins": 200,
+                    "games": 500,
+                    "refused_actions": 0,
+                    "softlocks": 0,
+                    "nan_count": 0,
+                    "inf_count": 0,
+                    "effort_metrics": {
+                        "final_hand_effort_retained": {
+                            "count": 300,
+                            "mean": 0.6,
+                            "median": 0.62,
+                            "lt_0.5_ratio": 0.2,
+                        }
+                    },
+                    "effort_summary": {
+                        "enabled": True,
+                        "available": True,
+                        "lost_records": 300,
+                    },
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "eval.json"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            summary = summary_from_eval_json(path)
+            self.assertEqual(
+                summary["effort_metrics"]["final_hand_effort_retained"]["mean"],
+                0.6,
+            )
+            self.assertTrue(summary["effort_summary"]["available"])
+            bad = Path(tmp) / "bad_effort.json"
+            bad_payload = json.loads(json.dumps(payload))
+            bad_payload["results"]["student"]["effort_metrics"] = []
+            bad.write_text(json.dumps(bad_payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "effort_metrics"):
+                summary_from_eval_json(bad)
+
     def test_white_guard_blocks_best_promotion(self) -> None:
         spec = ConvergenceSpec()
         progress: dict = {"warnings": []}

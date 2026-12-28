@@ -154,6 +154,160 @@ class TestReviewPresetValidation(unittest.TestCase):
         self.assertEqual(cli_presets.detect_safe_rayon_threads(24), 8)
         self.assertEqual(cli_presets.detect_safe_rayon_threads(64), 8)
 
+    def test_should_force_cpu_only_guard_matrix(self) -> None:
+        script = cli_presets.CALIBRATE_SCRIPT
+        for preset, expected_cpu_only in (
+            ("v38c-auto", False),
+            ("v39c-auto", False),
+            ("v38c-cuda", False),
+            ("v39c-cuda", False),
+            ("v38c-cpu", True),
+            ("v39c-cpu", True),
+            ("v38c-mps", True),
+            ("v39c-mps", True),
+        ):
+            with self.subTest(preset=preset):
+                self.assertIs(
+                    cli_presets.should_force_cpu_only(
+                        script, ["collect", "--preset", preset]
+                    ),
+                    expected_cpu_only,
+                )
+                # --preset=value form and preset before subcommand.
+                self.assertIs(
+                    cli_presets.should_force_cpu_only(
+                        script, ["--preset", preset, "collect"]
+                    ),
+                    expected_cpu_only,
+                )
+                self.assertIs(
+                    cli_presets.should_force_cpu_only(
+                        script, ["collect", f"--preset={preset}"]
+                    ),
+                    expected_cpu_only,
+                )
+        # No preset/no explicit device defaults to CPU-only.
+        self.assertTrue(cli_presets.should_force_cpu_only(script, ["collect"]))
+        # Explicit --device overrides preset values.
+        self.assertTrue(
+            cli_presets.should_force_cpu_only(
+                script,
+                ["collect", "--preset", "v39c-auto", "--device", "cpu"],
+            )
+        )
+        self.assertFalse(
+            cli_presets.should_force_cpu_only(
+                script,
+                ["collect", "--preset", "v39c-cpu", "--device", "cuda"],
+            )
+        )
+        self.assertFalse(
+            cli_presets.should_force_cpu_only(
+                script,
+                ["collect", "--preset", "v39c-cpu", "--device=auto"],
+            )
+        )
+        for cuda_device in ("cuda", "cuda:0", "cuda:1", "cuda:12", "CUDA:0"):
+            with self.subTest(cuda_device=cuda_device):
+                self.assertTrue(cli_presets.is_cuda_device_token(cuda_device))
+                self.assertFalse(
+                    cli_presets.should_force_cpu_only(
+                        script,
+                        [
+                            "collect",
+                            "--preset",
+                            "v39c-cpu",
+                            "--device",
+                            cuda_device,
+                        ],
+                    )
+                )
+                self.assertFalse(
+                    cli_presets.should_force_cpu_only(
+                        script,
+                        ["collect", f"--device={cuda_device}"],
+                    )
+                )
+        for not_cuda in ("cuda:", "cuda:abc", "cuda0", "xcuda", "mps", "cpu"):
+            with self.subTest(not_cuda=not_cuda):
+                self.assertFalse(cli_presets.is_cuda_device_token(not_cuda))
+                self.assertTrue(
+                    cli_presets.should_force_cpu_only(
+                        script, ["collect", "--device", not_cuda]
+                    )
+                )
+        env_cuda = {"CUDA_VISIBLE_DEVICES": "0"}
+        self.assertFalse(
+            cli_presets.configure_cuda_visibility_for_argv(
+                script, ["collect", "--device", "cuda:0"], environ=env_cuda
+            )
+        )
+        self.assertEqual(env_cuda["CUDA_VISIBLE_DEVICES"], "0")
+        self.assertFalse(
+            cli_presets.configure_cuda_visibility_for_argv(
+                script, ["collect", "--preset", "v39c-auto"], environ=env_cuda
+            )
+        )
+        self.assertEqual(env_cuda["CUDA_VISIBLE_DEVICES"], "0")
+        env_cpu = {"CUDA_VISIBLE_DEVICES": "0"}
+        self.assertFalse(
+            cli_presets.configure_cuda_visibility_for_argv(
+                script,
+                ["collect", "--preset", "v39c-cpu", "--device", "cuda:0"],
+                environ=env_cpu,
+            )
+        )
+        self.assertEqual(env_cpu["CUDA_VISIBLE_DEVICES"], "0")
+        env_cpu2 = {"CUDA_VISIBLE_DEVICES": "0"}
+        self.assertTrue(
+            cli_presets.configure_cuda_visibility_for_argv(
+                script, ["collect", "--preset", "v39c-cpu"], environ=env_cpu2
+            )
+        )
+        self.assertEqual(env_cpu2["CUDA_VISIBLE_DEVICES"], "")
+        # Exact option parsing ignores CUDA-like substrings in unrelated paths.
+        self.assertTrue(
+            cli_presets.should_force_cpu_only(
+                script,
+                [
+                    "collect",
+                    "--preset",
+                    "v38c-cpu",
+                    "--out",
+                    "artifacts/cuda/run.npz",
+                ],
+            )
+        )
+        self.assertTrue(
+            cli_presets.should_force_cpu_only(
+                script,
+                [
+                    "collect",
+                    "--preset",
+                    "v39c-cpu",
+                    "--checkpoint",
+                    "models/v39c-cuda-backup.pt",
+                ],
+            )
+        )
+        self.assertEqual(
+            cli_presets.preset_device_token(script, "v39c-auto"), "auto"
+        )
+        self.assertEqual(
+            cli_presets.preset_device_token(script, "v39c-cuda"), "cuda"
+        )
+        self.assertEqual(
+            cli_presets.preset_device_token(cli_presets.REVIEW_SCRIPT, "legacy"),
+            "cpu",
+        )
+        self.assertTrue(
+            cli_presets.should_force_cpu_only(
+                cli_presets.REVIEW_SCRIPT, ["--preset", "legacy"]
+            )
+        )
+        with self.assertRaises(ValueError):
+            cli_presets.preset_device_token(script, "not-a-preset")
+
 
 class TestReviewPresetArgparse(unittest.TestCase):
     @classmethod
@@ -590,6 +744,230 @@ class TestCalibratePresetArgparse(unittest.TestCase):
         )
         self.assertEqual(tr2.epochs, 5)
         self.assertEqual(tr2.lr, 0.002)
+
+    def test_calibrate_v39c_auto_and_invalid_window_guard(self) -> None:
+        cal_parser = self.calibrate.build_parser()
+        subs = cli_presets._subparsers(cal_parser)  # noqa: SLF001
+        for sub in ("collect", "train"):
+            preset = cli_presets.get_preset(
+                cli_presets.CALIBRATE_SCRIPT,
+                "v39c-auto",
+                subcommand=sub,
+                torch_module=_fake_torch(mps=True),
+                physical_cores=8,
+            )
+            cli_presets.validate_preset_keys(
+                cli_presets.CALIBRATE_SCRIPT,
+                "v39c-auto",
+                preset,
+                subs[sub],
+                subcommand=sub,
+            )
+        for torch_mod, dev in (
+            (_fake_torch(mps=True), "mps"),
+            (_fake_torch(cuda=True), "cuda"),
+            (_fake_torch(), "cpu"),
+        ):
+            ns = _parse(
+                self.calibrate.build_parser(),
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-auto",
+                ],
+                cli_presets.CALIBRATE_SCRIPT,
+                torch_module=torch_mod,
+                physical_cores=8,
+            )
+            self.assertEqual(ns.device, dev)
+            self.assertEqual(ns.seeds_start, 18000)
+            self.assertEqual(ns.num_seeds, 2000)
+            self.assertEqual(ns.exit_seed_max_index, 19999)
+
+        # Direct CLI invalid v39c windows fail fast before collection/training.
+        invalid_cases = (
+            [
+                "collect",
+                "--checkpoint",
+                "ckpt.pt",
+                "--out",
+                "out.npz",
+                "--preset",
+                "v39c-cpu",
+                "--seeds-start",
+                "0",
+                "--num-seeds",
+                "2000",
+                "--exit-seed-max-index",
+                "1999",
+            ],
+            [
+                "collect",
+                "--checkpoint",
+                "ckpt.pt",
+                "--out",
+                "out.npz",
+                "--preset",
+                "v39c-cpu",
+                "--seeds-start",
+                "16000",
+                "--num-seeds",
+                "500",
+                "--exit-seed-max-index",
+                "16499",
+            ],
+            [
+                "train",
+                "--checkpoint",
+                "ckpt.pt",
+                "--train-data",
+                "tr.npz",
+                "--val-data",
+                "va.npz",
+                "--out-checkpoint",
+                "out.pt",
+                "--preset",
+                "v39c-cpu",
+                "--exit-seed-max-index",
+                "1999",
+            ],
+        )
+        with mock.patch.object(
+            self.calibrate,
+            "collect_greedy_calibration",
+            return_value={"ok": True},
+        ) as collect_mock, mock.patch.object(
+            self.calibrate,
+            "calibrate_pwin_head",
+            return_value={"ok": True},
+        ) as train_mock:
+            for argv in invalid_cases:
+                with self.subTest(argv=argv):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = self.calibrate.main(argv)
+                    self.assertEqual(rc, 2)
+                    self.assertIn("[grvc] rejected", err.getvalue())
+            collect_mock.assert_not_called()
+            train_mock.assert_not_called()
+
+            # Valid v39c preset paths reach the underlying functions with guard ON.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_collect = self.calibrate.main(
+                    [
+                        "collect",
+                        "--checkpoint",
+                        "ckpt.pt",
+                        "--out",
+                        "out.npz",
+                        "--preset",
+                        "v39c-cpu",
+                    ]
+                )
+            self.assertEqual(rc_collect, 0)
+            self.assertTrue(
+                collect_mock.call_args.kwargs.get("v39c_guard") is True
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_train = self.calibrate.main(
+                    [
+                        "train",
+                        "--checkpoint",
+                        "ckpt.pt",
+                        "--train-data",
+                        "tr.npz",
+                        "--val-data",
+                        "va.npz",
+                        "--out-checkpoint",
+                        "out.pt",
+                        "--preset",
+                        "v39c-cpu",
+                    ]
+                )
+            self.assertEqual(rc_train, 0)
+            self.assertTrue(
+                train_mock.call_args.kwargs.get("v39c_guard") is True
+            )
+
+    def test_calibrate_main_cuda_device_prefix_guard_env(self) -> None:
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3"}):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = self.calibrate.main(
+                    [
+                        "collect",
+                        "--checkpoint",
+                        "ckpt.pt",
+                        "--out",
+                        "out.npz",
+                        "--device",
+                        "cuda:0",
+                        "--print-effective-config",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "3")
+            self.assertEqual(json.loads(buf.getvalue())["device"], "cuda:0")
+        with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3"}):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_cpu = self.calibrate.main(
+                    [
+                        "collect",
+                        "--checkpoint",
+                        "ckpt.pt",
+                        "--out",
+                        "out.npz",
+                        "--preset",
+                        "v39c-cpu",
+                        "--print-effective-config",
+                    ]
+                )
+            self.assertEqual(rc_cpu, 0)
+            self.assertEqual(os.environ.get("CUDA_VISIBLE_DEVICES"), "")
+
+    def test_grvc_v39c_dataset_guard_rejects_out_of_window_seeds(self) -> None:
+        import numpy as np
+
+        from balatro_fsd.review.grvc_calibration import load_grvc_dataset
+
+        def _write(path: Path, seeds: list[str]) -> Path:
+            n = len(seeds)
+            np.savez_compressed(
+                path,
+                global_obs=np.zeros((n, 211), dtype=np.float32),
+                group_obs=np.zeros((n, 825), dtype=np.float32),
+                cat_ids=np.zeros((n, 336), dtype=np.int64),
+                pad_mask=np.zeros((n, 49), dtype=np.uint8),
+                physics_summary=np.zeros((n, 64), dtype=np.float32),
+                terminal_win=np.zeros((n,), dtype=np.uint8),
+                ante=np.ones((n,), dtype=np.int16),
+                phase_idx=np.zeros((n,), dtype=np.int16),
+                seed_ids=np.asarray(seeds, dtype=str),
+                decision_indices=np.zeros((n,), dtype=np.int32),
+            )
+            return path
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            valid = _write(tmp / "valid.npz", ["EXIT_TRAIN_18000"])
+            loaded = load_grvc_dataset(
+                valid, exit_seed_max_index=19999, v39c_guard=True
+            )
+            self.assertEqual(list(loaded["seed_ids"]), ["EXIT_TRAIN_18000"])
+            for bad_seed in ("EXIT_TRAIN_0", "EXIT_TRAIN_16000", "GOLD_BENCH_0"):
+                bad = _write(tmp / f"bad_{bad_seed}.npz", [bad_seed])
+                with self.subTest(seed=bad_seed):
+                    with self.assertRaises((ValueError, TypeError)):
+                        load_grvc_dataset(
+                            bad, exit_seed_max_index=19999, v39c_guard=True
+                        )
 
     def test_calibrate_print_effective_config_both_positions(self) -> None:
         for argv in (

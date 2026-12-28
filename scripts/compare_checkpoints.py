@@ -21,7 +21,8 @@ import os
 import re
 import statistics
 import sys
-import time
+from collections.abc import Mapping
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -34,14 +35,23 @@ if str(_SRC_DIR) not in sys.path:
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
-
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
+
 from balatro_fsd.diagnostics.eval_diversity import (  # noqa: E402
     EvalDiversityTracker,
     default_diversity_summary,
 )
 from balatro_fsd.diagnostics.repr_health import MissedOneshotTracker  # noqa: E402
 from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
+from balatro_fsd.review.seed_registry import (  # noqa: E402
+    UNSEEN_PREFIX,
+    UNSEEN_PROMOTION_MIN_GAMES,
+    SeedWindowRegistry,
+    load_registry_state,
+    record_unseen_window_used_in_state,
+    validate_eval_seed_window,
+    validate_promotion_seed_window,
+)
 from balatro_fsd.training.checkpoint import (  # noqa: E402
     checkpoint_obs_version,
     load_token_checkpoint,
@@ -73,6 +83,10 @@ from balatro_fsd.training.vocab import BOSS_BLIND_KEYS  # noqa: E402
 
 NUM_MACRO_ACTIONS = 36
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
+PROMOTION_GATE_MIN_GAMES = int(UNSEEN_PROMOTION_MIN_GAMES)
+PROMOTION_GATE_NON_PROMOTE_EXIT_CODE = 3
+WILSON_Z_95 = 1.959963984540054
+SAFETY_LATENCY_P95_SLA_MS = 100.0
 EFFORT_METRICS = (
     "final_blind_score_ratio",
     "final_hand_effort_current",
@@ -126,6 +140,26 @@ def validate_compare_seed_prefix(seed_prefix: str) -> str:
     return prefix
 
 
+def validate_compare_seed_window(
+    seed_prefix: str,
+    seeds_start: int,
+    num_seeds: int,
+    *,
+    promotion_gate: bool = False,
+    registry: SeedWindowRegistry | None = None,
+) -> None:
+    """Validate compare seed namespace/window; UNSEEN_ uses the registry."""
+    prefix = validate_compare_seed_prefix(seed_prefix)
+    if promotion_gate:
+        validate_promotion_seed_window(
+            prefix, seeds_start, num_seeds, registry=registry
+        )
+    elif prefix == UNSEEN_PREFIX:
+        validate_eval_seed_window(
+            prefix, seeds_start, num_seeds, registry=registry
+        )
+
+
 def _finite(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
@@ -136,10 +170,17 @@ def _finite(value: Any) -> float | None:
     return out if math.isfinite(out) else None
 
 
+def _exact_nonneg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0:
+        return None
+    return int(value)
+
+
 def _metric_summary(values: list[float]) -> dict[str, Any]:
     if not values:
         return {"count": 0, "mean": None, "median": None, "lt_0.5_ratio": None}
-    ordered = sorted(values)
     return {
         "count": len(values),
         "mean": round(float(statistics.mean(values)), 6),
@@ -150,6 +191,259 @@ def _metric_summary(values: list[float]) -> dict[str, Any]:
     }
 
 
+def _seed_sort_key(seed: Any) -> tuple[int, str]:
+    text = str(seed)
+    match = re.search(r"(\d+)$", text)
+    if match:
+        return (int(match.group(1)), text)
+    return (2**32, text)
+
+
+def wilson_confidence_interval(
+    successes: int,
+    n: int,
+    *,
+    z: float = WILSON_Z_95,
+) -> dict[str, Any]:
+    """Wilson score 95% confidence interval for a binomial proportion."""
+    if isinstance(successes, bool) or not isinstance(successes, int):
+        raise ValueError(f"successes must be an integer, got {successes!r}")
+    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+        raise ValueError(f"n must be a positive integer, got {n!r}")
+    if successes < 0 or successes > n:
+        raise ValueError(f"successes={successes} outside 0..n={n}")
+    p = float(successes) / float(n)
+    z_sq = float(z) * float(z)
+    denom = 1.0 + z_sq / float(n)
+    center = (p + z_sq / (2.0 * float(n))) / denom
+    half = (
+        float(z)
+        * math.sqrt((p * (1.0 - p) + z_sq / (4.0 * float(n))) / float(n))
+        / denom
+    )
+    low = max(0.0, center - half)
+    high = min(1.0, center + half)
+    return {
+        "successes": int(successes),
+        "n": int(n),
+        "proportion": round(p, 6),
+        "low": round(low, 6),
+        "high": round(high, 6),
+        "low_pct": round(100.0 * low, 4),
+        "high_pct": round(100.0 * high, 4),
+        "level": 0.95,
+        "z": round(float(z), 6),
+    }
+
+
+def mcnemar_exact_p_value(discordant_b: int, discordant_c: int) -> float:
+    """Exact two-sided paired McNemar p-value from discordant pair counts.
+
+    Uses arbitrary-precision integer arithmetic + Fraction so discordant totals
+    >= 1024 (where ``float(2**total)`` would overflow) stay exact and safe.
+    """
+    b = int(discordant_b)
+    c = int(discordant_c)
+    if b < 0 or c < 0:
+        raise ValueError("discordant counts must be >= 0")
+    total = b + c
+    if total == 0:
+        return 1.0
+    tail = sum(math.comb(total, k) for k in range(0, min(b, c) + 1))
+    probability = Fraction(2 * tail, 1 << total)
+    if probability >= 1:
+        return 1.0
+    return float(probability)
+
+
+def _seed_win_map(raw: Any) -> dict[str, bool]:
+    if isinstance(raw, Mapping):
+        out: dict[str, bool] = {}
+        for seed, value in raw.items():
+            if isinstance(value, Mapping):
+                won = value.get("won")
+            else:
+                won = value
+            if not isinstance(won, bool) and won not in (0, 1):
+                raise ValueError(f"seed outcome for {seed!r} must be bool")
+            out[str(seed)] = bool(won)
+        return out
+    if isinstance(raw, (list, tuple)):
+        out = {}
+        for row in raw:
+            if isinstance(row, Mapping):
+                seed = row.get("seed")
+                won = row.get("won")
+            elif isinstance(row, (list, tuple)) and len(row) >= 2:
+                seed, won = row[0], row[1]
+            else:
+                raise ValueError("seed outcome entries must be mappings or pairs")
+            if seed is None or str(seed) == "":
+                raise ValueError("seed outcome entry missing seed")
+            seed_s = str(seed)
+            if seed_s in out:
+                raise ValueError(f"duplicate seed outcome entry {seed_s!r}")
+            if not isinstance(won, bool) and won not in (0, 1):
+                raise ValueError(f"seed outcome for {seed_s!r} must be bool")
+            out[seed_s] = bool(won)
+        return out
+    raise ValueError("seed outcomes must be a mapping or sequence")
+
+
+def _extract_seed_outcomes(result: Mapping[str, Any]) -> dict[str, bool] | None:
+    for key in ("seed_outcomes", "outcomes"):
+        if key in result and result[key] is not None:
+            try:
+                out = _seed_win_map(result[key])
+            except ValueError:
+                return None
+            return out if out else None
+    return None
+
+
+def compute_promotion_statistics(
+    baseline: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    *,
+    min_games: int = PROMOTION_GATE_MIN_GAMES,
+) -> dict[str, Any]:
+    """Compute sample-size checks, exact paired McNemar, and Wilson 95% CIs."""
+    b_games_raw = baseline.get("games")
+    c_games_raw = candidate.get("games")
+    b_games = _exact_nonneg_int(b_games_raw)
+    c_games = _exact_nonneg_int(c_games_raw)
+    sample_size_ok = bool(
+        b_games is not None
+        and c_games is not None
+        and b_games >= int(min_games)
+        and c_games >= int(min_games)
+    )
+    b_map = _extract_seed_outcomes(baseline)
+    c_map = _extract_seed_outcomes(candidate)
+    stats: dict[str, Any] = {
+        "min_games_required": int(min_games),
+        "baseline_games": b_games,
+        "candidate_games": c_games,
+        "sample_size_ok": sample_size_ok,
+        "paired_mcnemar": {
+            "available": False,
+            "reason": "paired per-seed outcomes unavailable",
+        },
+        "wilson_95": {
+            "available": False,
+            "reason": "paired per-seed outcomes unavailable",
+        },
+    }
+    b_rate = _finite(baseline.get("win_rate_pct"))
+    c_rate = _finite(candidate.get("win_rate_pct"))
+    if b_rate is not None and c_rate is not None:
+        stats["win_rate_delta_pp"] = round(c_rate - b_rate, 4)
+    if not b_map or not c_map:
+        return stats
+    if b_games is not None and len(b_map) != b_games:
+        stats["paired_mcnemar"]["reason"] = (
+            f"baseline paired outcomes count {len(b_map)} != games {b_games}"
+        )
+        stats["wilson_95"]["reason"] = stats["paired_mcnemar"]["reason"]
+        return stats
+    if c_games is not None and len(c_map) != c_games:
+        stats["paired_mcnemar"]["reason"] = (
+            f"candidate paired outcomes count {len(c_map)} != games {c_games}"
+        )
+        stats["wilson_95"]["reason"] = stats["paired_mcnemar"]["reason"]
+        return stats
+    b_seeds = set(b_map)
+    c_seeds = set(c_map)
+    if b_seeds != c_seeds:
+        only_b = len(b_seeds - c_seeds)
+        only_c = len(c_seeds - b_seeds)
+        reason = (
+            f"paired seed set mismatch baseline_only={only_b} candidate_only={only_c}"
+        )
+        stats["paired_mcnemar"] = {"available": False, "reason": reason}
+        stats["wilson_95"] = {"available": False, "reason": reason}
+        return stats
+    n = len(b_map)
+    if n <= 0:
+        return stats
+    n11 = n10 = n01 = n00 = 0
+    for seed in sorted(b_map):
+        bw = b_map[seed]
+        cw = c_map[seed]
+        if bw and cw:
+            n11 += 1
+        elif bw and not cw:
+            n10 += 1
+        elif not bw and cw:
+            n01 += 1
+        else:
+            n00 += 1
+    b_disc = n01  # baseline loss, candidate win
+    c_disc = n10  # baseline win, candidate loss
+    discordant = b_disc + c_disc
+    p_value = mcnemar_exact_p_value(b_disc, c_disc)
+    b_wins = n11 + n10
+    c_wins = n11 + n01
+    wb = wilson_confidence_interval(b_wins, n)
+    wc = wilson_confidence_interval(c_wins, n)
+    p_base = float(b_wins) / float(n)
+    p_cand = float(c_wins) / float(n)
+    delta = p_cand - p_base
+    phi_den = math.sqrt(
+        float(n11 + n10)
+        * float(n01 + n00)
+        * float(n11 + n01)
+        * float(n10 + n00)
+    )
+    phi = ((float(n11 * n00) - float(n10 * n01)) / phi_den) if phi_den > 0 else 0.0
+    a_term = (
+        (p_cand - wc["low"]) ** 2
+        - 2.0 * phi * (p_cand - wc["low"]) * (wb["high"] - p_base)
+        + (wb["high"] - p_base) ** 2
+    )
+    b_term = (
+        (wc["high"] - p_cand) ** 2
+        - 2.0 * phi * (wc["high"] - p_cand) * (p_base - wb["low"])
+        + (p_base - wb["low"]) ** 2
+    )
+    low = max(-1.0, delta - math.sqrt(max(0.0, a_term)))
+    high = min(1.0, delta + math.sqrt(max(0.0, b_term)))
+    stats["paired_mcnemar"] = {
+        "available": True,
+        "method": "exact_two_sided_binomial",
+        "baseline_wins": int(b_wins),
+        "candidate_wins": int(c_wins),
+        "n11_both_win": int(n11),
+        "n10_baseline_win_candidate_loss": int(n10),
+        "n01_baseline_loss_candidate_win": int(n01),
+        "n00_both_lose": int(n00),
+        "discordant_b": int(b_disc),
+        "discordant_c": int(c_disc),
+        "discordant_pairs": int(discordant),
+        "exact_p_value": round(float(p_value), 12),
+        "significant_0_05": bool(p_value < 0.05),
+        "delta_proportion": round(float(delta), 6),
+        "delta_pp": round(100.0 * float(delta), 4),
+    }
+    stats["wilson_95"] = {
+        "available": True,
+        "level": 0.95,
+        "baseline": wb,
+        "candidate": wc,
+        "paired_delta": {
+            "method": "newcombe_wilson_paired_method_10",
+            "proportion": round(float(delta), 6),
+            "low": round(float(low), 6),
+            "high": round(float(high), 6),
+            "delta_pp": round(100.0 * float(delta), 4),
+            "low_pp": round(100.0 * float(low), 4),
+            "high_pp": round(100.0 * float(high), 4),
+            "phi": round(float(phi), 6),
+        },
+    }
+    return stats
+
+
 def summarize_checkpoint_result(
     outcomes: list[dict[str, Any]],
     postmortem_records: list[dict[str, Any]],
@@ -158,6 +452,7 @@ def summarize_checkpoint_result(
     csell_runs: int | None = None,
     games: int | None = None,
     diversity: dict[str, Any] | None = None,
+    safety: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Aggregate one checkpoint's outcomes and loss-postmortem records.
 
@@ -171,6 +466,7 @@ def summarize_checkpoint_result(
     wins = 0
     ante_sum = 0.0
     d1_3 = 0
+    seed_outcomes: list[dict[str, Any]] = []
     for row in rows:
         seed_raw = row.get("seed")
         if seed_raw is not None:
@@ -182,6 +478,15 @@ def summarize_checkpoint_result(
             wins += 1
         elif ante is not None and ante <= 3.0:
             d1_3 += 1
+        if seed_raw is not None:
+            seed_outcomes.append(
+                {
+                    "seed": str(seed_raw),
+                    "won": bool(won),
+                    "ante": round(float(ante), 3) if ante is not None else None,
+                }
+            )
+    seed_outcomes.sort(key=lambda r: _seed_sort_key(r["seed"]))
     losses = max(0, n_games - wins)
     csell_ev = int(csell_events) if csell_events is not None else 0
     csell_run_count = int(csell_runs) if csell_runs is not None else 0
@@ -232,6 +537,7 @@ def summarize_checkpoint_result(
         div.setdefault("available", True)
     else:
         div = default_diversity_summary()
+    safety_info = dict(safety) if isinstance(safety, dict) else {}
     return {
         "games": n_games,
         "wins": wins,
@@ -247,6 +553,17 @@ def summarize_checkpoint_result(
         "csell_run_pct": round(100.0 * csell_run_count / max(1, n_games), 2),
         "effort_metrics": effort,
         "diversity": div,
+        "seed_outcomes": seed_outcomes,
+        "safety": safety_info,
+        "refused_actions": safety_info.get("refused_actions"),
+        "softlocks": safety_info.get("softlocks"),
+        "truncated_games": safety_info.get("truncated_games"),
+        "nan_count": safety_info.get("nan_count"),
+        "inf_count": safety_info.get("inf_count"),
+        "guard_overrides": safety_info.get("guard_overrides"),
+        "latency_p95_ms": safety_info.get("latency_p95_ms"),
+        "sla": safety_info.get("sla"),
+        "sla_passed": safety_info.get("sla_passed"),
     }
 
 
@@ -271,8 +588,20 @@ def format_scorecard(
     c_games = int(candidate.get("games", 0) or 0)
     b_effort = baseline.get("effort_metrics") or {}
     c_effort = candidate.get("effort_metrics") or {}
+    b_wr = _finite(baseline.get("win_rate_pct")) or 0.0
+    c_wr = _finite(candidate.get("win_rate_pct")) or 0.0
+    b_ante = _finite(baseline.get("mean_ante")) or 0.0
+    c_ante = _finite(candidate.get("mean_ante")) or 0.0
+    b_d13 = (_finite(baseline.get("d1_3_ratio")) or 0.0) * 100.0
+    c_d13 = (_finite(candidate.get("d1_3_ratio")) or 0.0) * 100.0
+    b_csell = int(baseline.get("csell_events", 0))
+    c_csell = int(candidate.get("csell_events", 0))
+    b_csell_runs = int(baseline.get("csell_runs", 0))
+    c_csell_runs = int(candidate.get("csell_runs", 0))
+    b_csell_ratio = (_finite(baseline.get("csell_run_ratio")) or 0.0) * 100.0
+    c_csell_ratio = (_finite(candidate.get("csell_run_ratio")) or 0.0) * 100.0
     lines = [
-        f"# Checkpoint Comparison Scorecard",
+        "# Checkpoint Comparison Scorecard",
         f"- Baseline: `{baseline_name}`",
         f"- Candidate: `{candidate_name}`",
         "",
@@ -283,32 +612,30 @@ def format_scorecard(
             f"({_fmt_num(baseline.get('win_rate_pct'), digits=2)}%) | "
             f"{int(candidate.get('wins', 0))}/{c_games} "
             f"({_fmt_num(candidate.get('win_rate_pct'), digits=2)}%) | "
-            f"{_fmt_num((_finite(candidate.get('win_rate_pct')) or 0.0) - (_finite(baseline.get('win_rate_pct')) or 0.0), digits=2)}pp |"
+            f"{_fmt_num(c_wr - b_wr, digits=2)}pp |"
         ),
         (
             f"| Mean Ante | {_fmt_num(baseline.get('mean_ante'))} | "
             f"{_fmt_num(candidate.get('mean_ante'))} | "
-            f"{_fmt_num((_finite(candidate.get('mean_ante')) or 0.0) - (_finite(baseline.get('mean_ante')) or 0.0))} |"
+            f"{_fmt_num(c_ante - b_ante)} |"
         ),
         (
-            f"| D1-3 ratio | {_fmt_num((_finite(baseline.get('d1_3_ratio')) or 0.0) * 100.0, digits=2)}% | "
-            f"{_fmt_num((_finite(candidate.get('d1_3_ratio')) or 0.0) * 100.0, digits=2)}% | "
-            f"{_fmt_num(((_finite(candidate.get('d1_3_ratio')) or 0.0) - (_finite(baseline.get('d1_3_ratio')) or 0.0)) * 100.0, digits=2)}pp |"
+            f"| D1-3 ratio | {_fmt_num(b_d13, digits=2)}% | "
+            f"{_fmt_num(c_d13, digits=2)}% | "
+            f"{_fmt_num(c_d13 - b_d13, digits=2)}pp |"
         ),
         (
-            f"| cSell events | {int(baseline.get('csell_events', 0))} | "
-            f"{int(candidate.get('csell_events', 0))} | "
-            f"{int(candidate.get('csell_events', 0)) - int(baseline.get('csell_events', 0))} |"
+            f"| cSell events | {b_csell} | {c_csell} | "
+            f"{c_csell - b_csell} |"
         ),
         (
-            f"| cSell runs | {int(baseline.get('csell_runs', 0))} | "
-            f"{int(candidate.get('csell_runs', 0))} | "
-            f"{int(candidate.get('csell_runs', 0)) - int(baseline.get('csell_runs', 0))} |"
+            f"| cSell runs | {b_csell_runs} | {c_csell_runs} | "
+            f"{c_csell_runs - b_csell_runs} |"
         ),
         (
-            f"| cSell run ratio | {_fmt_num((_finite(baseline.get('csell_run_ratio')) or 0.0) * 100.0, digits=2)}% | "
-            f"{_fmt_num((_finite(candidate.get('csell_run_ratio')) or 0.0) * 100.0, digits=2)}% | "
-            f"{_fmt_num(((_finite(candidate.get('csell_run_ratio')) or 0.0) - (_finite(baseline.get('csell_run_ratio')) or 0.0)) * 100.0, digits=2)}pp |"
+            f"| cSell run ratio | {_fmt_num(b_csell_ratio, digits=2)}% | "
+            f"{_fmt_num(c_csell_ratio, digits=2)}% | "
+            f"{_fmt_num(c_csell_ratio - b_csell_ratio, digits=2)}pp |"
         ),
     ]
     for metric in EFFORT_METRICS:
@@ -395,6 +722,27 @@ def _gate_check(
     }
 
 
+def _result_safety_map(result: Mapping[str, Any]) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    safety = result.get("safety")
+    if isinstance(safety, Mapping):
+        merged.update(safety)
+    for key in (
+        "refused_actions",
+        "softlocks",
+        "truncated_games",
+        "nan_count",
+        "inf_count",
+        "guard_overrides",
+        "latency_p95_ms",
+        "sla",
+        "sla_passed",
+    ):
+        if key not in merged and key in result:
+            merged[key] = result.get(key)
+    return merged
+
+
 def _gate_from_thresholds(
     name: str,
     baseline: float | None,
@@ -405,11 +753,12 @@ def _gate_from_thresholds(
     higher_is_better: bool,
     reason: str,
     missing_reason: str,
+    missing_status: str = "FAIL",
 ) -> dict[str, Any]:
     if baseline is None or candidate is None:
         return _gate_check(
             name,
-            "WARN",
+            missing_status,
             missing_reason,
             baseline=baseline,
             candidate=candidate,
@@ -515,11 +864,12 @@ def evaluate_promotion_gate(
     steering_report: str | Path | None = None,
     thresholds: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the 4-axis promotion gate and return PROMOTE / HOLD / REJECT."""
+    """Evaluate the promotion gate axes and return PROMOTE / HOLD / REJECT."""
     thr = dict(PROMOTION_GATE_THRESHOLDS)
     if thresholds:
         thr.update(thresholds)
     axes: list[dict[str, Any]] = []
+    stats = compute_promotion_statistics(baseline, candidate)
 
     # 1. Growth axis (positive feedback).
     growth_checks = [
@@ -558,47 +908,124 @@ def evaluate_promotion_gate(
         }
     )
 
-    # 2. Dignity axis (negative feedback: combat quality).
-    b_eff = (baseline.get("effort_metrics") or {}).get(
-        "final_hand_effort_retained"
-    ) or {}
-    c_eff = (candidate.get("effort_metrics") or {}).get(
-        "final_hand_effort_retained"
-    ) or {}
-    dignity_checks = [
-        _gate_from_thresholds(
-            "final_hand_effort_retained",
-            _finite(b_eff.get("mean")),
-            _finite(c_eff.get("mean")),
-            warn_value=-float(thr["dignity_effort_warn_drop"]),
-            fail_value=-float(thr["dignity_effort_fail_drop"]),
-            higher_is_better=True,
-            reason=(
-                "final_hand_effort_retained mean must not worsen: "
-                f"warn drop>{thr['dignity_effort_warn_drop']}, "
-                f"fail drop>{thr['dignity_effort_fail_drop']}"
+    # 1b. Statistical axis: N>=500 + exact paired McNemar + Wilson 95% CIs.
+    stat_checks: list[dict[str, Any]] = []
+    sample_ok = bool(stats.get("sample_size_ok"))
+    stat_checks.append(
+        _gate_check(
+            "sample_size_min_500",
+            "PASS" if sample_ok else "FAIL",
+            (
+                f"games baseline={stats.get('baseline_games')} "
+                f"candidate={stats.get('candidate_games')} "
+                f"(min required {stats.get('min_games_required')})"
             ),
-            missing_reason="final_hand_effort_retained mean unavailable",
-        )
-    ]
-    b_jd = (baseline.get("effort_metrics") or {}).get("joker_count_drop") or {}
-    c_jd = (candidate.get("effort_metrics") or {}).get("joker_count_drop") or {}
-    dignity_checks.append(
-        _gate_from_thresholds(
-            "joker_count_drop",
-            _finite(b_jd.get("mean")),
-            _finite(c_jd.get("mean")),
-            warn_value=float(thr["dignity_joker_drop_warn"]),
-            fail_value=float(thr["dignity_joker_drop_fail"]),
-            higher_is_better=False,
-            reason=(
-                "joker_count_drop mean must not worsen: "
-                f"warn delta>{thr['dignity_joker_drop_warn']}, "
-                f"fail delta>{thr['dignity_joker_drop_fail']}"
-            ),
-            missing_reason="joker_count_drop mean unavailable",
+            baseline=stats.get("baseline_games"),
+            candidate=stats.get("candidate_games"),
         )
     )
+    mcnemar = stats.get("paired_mcnemar") or {}
+    if mcnemar.get("available"):
+        stat_checks.append(
+            _gate_check(
+                "paired_mcnemar_exact",
+                "PASS",
+                (
+                    f"n10={mcnemar['n10_baseline_win_candidate_loss']} "
+                    f"n01={mcnemar['n01_baseline_loss_candidate_win']} "
+                    f"discordant={mcnemar['discordant_pairs']} "
+                    f"exact_p={mcnemar['exact_p_value']}"
+                ),
+                baseline=mcnemar["baseline_wins"],
+                candidate=mcnemar["candidate_wins"],
+                delta=mcnemar["delta_pp"],
+            )
+        )
+        wilson = stats.get("wilson_95") or {}
+        b_ci = wilson.get("baseline") or {}
+        c_ci = wilson.get("candidate") or {}
+        d_ci = wilson.get("paired_delta") or {}
+        stat_checks.append(
+            _gate_check(
+                "wilson_95_ci",
+                "PASS",
+                (
+                    f"baseline={b_ci.get('low_pct')}..{b_ci.get('high_pct')}% "
+                    f"candidate={c_ci.get('low_pct')}..{c_ci.get('high_pct')}% "
+                    f"paired_delta={d_ci.get('delta_pp')}pp "
+                    f"[{d_ci.get('low_pp')}..{d_ci.get('high_pp')}pp]"
+                ),
+                baseline=b_ci.get("low_pct"),
+                candidate=c_ci.get("high_pct"),
+                delta=d_ci.get("delta_pp"),
+            )
+        )
+    else:
+        reason = str(mcnemar.get("reason") or "paired outcomes unavailable")
+        stat_checks.append(
+            _gate_check("paired_mcnemar_exact", "FAIL", reason)
+        )
+        stat_checks.append(
+            _gate_check("wilson_95_ci", "FAIL", reason)
+        )
+    axes.append(
+        {
+            "axis": "statistics",
+            "label": "통계 축 (N>=500 + paired McNemar + Wilson 95% CI)",
+            "checks": stat_checks,
+        }
+    )
+
+    # 2. Dignity axis (negative feedback: combat quality + effort coverage).
+    axes.append(
+        {
+            "axis": "dignity",
+            "label": "품격 축 (음의 피드백)",
+            "checks": [],
+        }
+    )
+    b_eff_metrics = baseline.get("effort_metrics") or {}
+    c_eff_metrics = candidate.get("effort_metrics") or {}
+    dignity_checks: list[dict[str, Any]] = []
+    for metric in EFFORT_METRICS:
+        b_m = (_finite((b_eff_metrics.get(metric) or {}).get("mean")))
+        c_m = (_finite((c_eff_metrics.get(metric) or {}).get("mean")))
+        if metric == "joker_count_drop":
+            dignity_checks.append(
+                _gate_from_thresholds(
+                    metric,
+                    b_m,
+                    c_m,
+                    warn_value=float(thr["dignity_joker_drop_warn"]),
+                    fail_value=float(thr["dignity_joker_drop_fail"]),
+                    higher_is_better=False,
+                    reason=(
+                        "joker_count_drop mean must not worsen: "
+                        f"warn delta>{thr['dignity_joker_drop_warn']}, "
+                        f"fail delta>{thr['dignity_joker_drop_fail']}"
+                    ),
+                    missing_reason=f"{metric} mean unavailable (hard fail-fast)",
+                    missing_status="FAIL",
+                )
+            )
+        else:
+            dignity_checks.append(
+                _gate_from_thresholds(
+                    metric,
+                    b_m,
+                    c_m,
+                    warn_value=-float(thr["dignity_effort_warn_drop"]),
+                    fail_value=-float(thr["dignity_effort_fail_drop"]),
+                    higher_is_better=True,
+                    reason=(
+                        f"{metric} mean must not worsen: "
+                        f"warn drop>{thr['dignity_effort_warn_drop']}, "
+                        f"fail drop>{thr['dignity_effort_fail_drop']}"
+                    ),
+                    missing_reason=f"{metric} mean unavailable (hard fail-fast)",
+                    missing_status="FAIL",
+                )
+            )
     dignity_checks.append(
         _gate_from_thresholds(
             "csell_run_ratio",
@@ -612,16 +1039,11 @@ def evaluate_promotion_gate(
                 f"warn delta>{thr['dignity_csell_warn_delta']}, "
                 f"fail delta>{thr['dignity_csell_fail_delta']}"
             ),
-            missing_reason="csell_run_ratio unavailable",
+            missing_reason="csell_run_ratio unavailable (hard fail-fast)",
+            missing_status="FAIL",
         )
     )
-    axes.append(
-        {
-            "axis": "dignity",
-            "label": "품격 축 (음의 피드백)",
-            "checks": dignity_checks,
-        }
-    )
+    axes[-1]["checks"] = dignity_checks
 
     # 3. Diversity axis (mode-collapse prevention).
     b_div = baseline.get("diversity") or {}
@@ -646,8 +1068,8 @@ def evaluate_promotion_gate(
                 div_checks.append(
                     _gate_check(
                         metric,
-                        "WARN",
-                        "diversity metric unavailable",
+                        "FAIL",
+                        "diversity metric unavailable (hard fail-fast)",
                         baseline=b_val,
                         candidate=c_val,
                         delta=None,
@@ -681,8 +1103,8 @@ def evaluate_promotion_gate(
         div_checks.append(
             _gate_check(
                 "top5_joker_share",
-                "WARN",
-                "top5_joker_share unavailable",
+                "FAIL",
+                "top5_joker_share unavailable (hard fail-fast)",
                 baseline=b_top5,
                 candidate=c_top5,
                 delta=None,
@@ -728,7 +1150,136 @@ def evaluate_promotion_gate(
         }
     )
 
-    # 4. Auxiliary health axis (optional files only).
+    # 4. Safety axis (fail-fast: missing or nonzero safety metrics reject).
+    b_safe = _result_safety_map(baseline)
+    c_safe = _result_safety_map(candidate)
+    safety_checks: list[dict[str, Any]] = []
+
+    def _zero_metric_check(name: str, *keys: str) -> None:
+        def _side_values(side: Mapping[str, Any]) -> tuple[bool, list[int]]:
+            vals: list[int] = []
+            for key in keys:
+                if key not in side:
+                    return False, vals
+                val = _exact_nonneg_int(side.get(key))
+                if val is None:
+                    return False, vals
+                vals.append(val)
+            return True, vals
+
+        b_ok, b_vals = _side_values(b_safe)
+        c_ok, c_vals = _side_values(c_safe)
+        b_val = max(b_vals) if b_vals else None
+        c_val = max(c_vals) if c_vals else None
+        if not b_ok or not c_ok:
+            missing = [
+                key
+                for key in keys
+                if key not in b_safe
+                or key not in c_safe
+                or _exact_nonneg_int(b_safe.get(key)) is None
+                or _exact_nonneg_int(c_safe.get(key)) is None
+            ]
+            safety_checks.append(
+                _gate_check(
+                    name,
+                    "FAIL",
+                    f"{name} safety metric unavailable/invalid for {missing} "
+                    "(hard fail-fast; alias bypass forbidden)",
+                    baseline=b_val,
+                    candidate=c_val,
+                )
+            )
+        elif max(b_vals) != 0 or max(c_vals) != 0:
+            safety_checks.append(
+                _gate_check(
+                    name,
+                    "FAIL",
+                    f"{name} must be 0 (got baseline={b_vals}, candidate={c_vals})",
+                    baseline=b_val,
+                    candidate=c_val,
+                    delta=(c_val or 0) - (b_val or 0),
+                )
+            )
+        else:
+            safety_checks.append(
+                _gate_check(
+                    name,
+                    "PASS",
+                    f"{name}=0 (baseline and candidate)",
+                    baseline=b_val,
+                    candidate=c_val,
+                    delta=0,
+                )
+            )
+
+    _zero_metric_check("refused_actions", "refused_actions")
+    _zero_metric_check("softlocks_truncated", "softlocks", "truncated_games")
+    _zero_metric_check("nan_count", "nan_count")
+    _zero_metric_check("inf_count", "inf_count")
+
+    sla_issues: list[str] = []
+    sla_latencies: dict[str, float | None] = {}
+    for side_name, side in (("baseline", b_safe), ("candidate", c_safe)):
+        lat_raw = side.get("latency_p95_ms")
+        lat = _finite(lat_raw) if "latency_p95_ms" in side else None
+        sla_latencies[side_name] = lat
+        if "latency_p95_ms" not in side:
+            sla_issues.append(f"{side_name}.latency_p95_ms missing (required)")
+        elif lat is None:
+            sla_issues.append(f"{side_name}.latency_p95_ms non-finite")
+        elif lat > SAFETY_LATENCY_P95_SLA_MS:
+            sla_issues.append(
+                f"{side_name}.latency_p95_ms={lat}>{SAFETY_LATENCY_P95_SLA_MS}"
+            )
+        if "sla_passed" in side:
+            val = side.get("sla_passed")
+            if val is not True:
+                sla_issues.append(f"{side_name}.sla_passed={val!r}")
+        if "sla" in side:
+            sla = side.get("sla")
+            if isinstance(sla, Mapping):
+                if "passed" in sla and sla.get("passed") is not True:
+                    sla_issues.append(
+                        f"{side_name}.sla.passed={sla.get('passed')!r}"
+                    )
+                obs = _finite(sla.get("observed_ms"))
+                budget = _finite(sla.get("budget_ms"))
+                if obs is not None and budget is not None and obs > budget:
+                    sla_issues.append(
+                        f"{side_name}.sla observed_ms={obs}>{budget}"
+                    )
+            else:
+                sla_issues.append(f"{side_name}.sla must be object")
+    if sla_issues:
+        safety_checks.append(
+            _gate_check(
+                "sla",
+                "FAIL",
+                "SLA violation: " + "; ".join(sla_issues),
+                baseline=sla_latencies.get("baseline"),
+                candidate=sla_latencies.get("candidate"),
+            )
+        )
+    else:
+        safety_checks.append(
+            _gate_check(
+                "sla",
+                "PASS",
+                "latency_p95_ms SLA satisfied for baseline and candidate",
+                baseline=sla_latencies.get("baseline"),
+                candidate=sla_latencies.get("candidate"),
+            )
+        )
+    axes.append(
+        {
+            "axis": "safety",
+            "label": "안전 축 (fail-fast)",
+            "checks": safety_checks,
+        }
+    )
+
+    # 5. Auxiliary health axis (optional files only).
     aux_checks: list[dict[str, Any]] = []
     if exit_audit_json is not None:
         audit_path = Path(exit_audit_json)
@@ -966,6 +1517,10 @@ def evaluate_promotion_gate(
         "active_checks": len(active_statuses),
         "axes": axes,
         "reasons": reasons,
+        "statistics": stats,
+        "mcnemar": stats.get("paired_mcnemar"),
+        "paired_mcnemar": stats.get("paired_mcnemar"),
+        "wilson_95": stats.get("wilson_95"),
         "thresholds": {
             k: thr[k]
             for k in sorted(thr)
@@ -979,10 +1534,66 @@ def format_promotion_gate(gate: dict[str, Any]) -> str:
         "## Promotion Gate",
         f"- Verdict: **{gate.get('verdict')}**",
         f"- Active checks: {int(gate.get('active_checks', 0) or 0)}",
-        "",
-        "| Axis | Check | Status | Baseline | Candidate | Delta | Reason |",
-        "| --- | --- | --- | ---: | ---: | ---: | --- |",
     ]
+    stats = gate.get("statistics") or {}
+    if isinstance(stats, Mapping) and stats:
+        lines.extend(
+            [
+                "",
+                "### Statistics & 95% Confidence Intervals",
+                (
+                    f"- Games: baseline={stats.get('baseline_games')}, "
+                    f"candidate={stats.get('candidate_games')} "
+                    f"(min required {stats.get('min_games_required')})"
+                ),
+            ]
+        )
+        mcnemar = stats.get("paired_mcnemar") or {}
+        if mcnemar.get("available"):
+            lines.append(
+                "- Exact paired McNemar: "
+                f"n10={mcnemar.get('n10_baseline_win_candidate_loss')}, "
+                f"n01={mcnemar.get('n01_baseline_loss_candidate_win')}, "
+                f"discordant={mcnemar.get('discordant_pairs')}, "
+                f"exact two-sided p={mcnemar.get('exact_p_value')}"
+            )
+        else:
+            lines.append(
+                "- Exact paired McNemar: unavailable ("
+                f"{mcnemar.get('reason', 'no paired outcomes')})"
+            )
+        wilson = stats.get("wilson_95") or {}
+        if wilson.get("available"):
+            b_ci = wilson.get("baseline") or {}
+            c_ci = wilson.get("candidate") or {}
+            d_ci = wilson.get("paired_delta") or {}
+            lines.append(
+                "- Wilson 95% CI baseline: "
+                f"{b_ci.get('low_pct')}% .. {b_ci.get('high_pct')}% "
+                f"(rate {b_ci.get('proportion')})"
+            )
+            lines.append(
+                "- Wilson 95% CI candidate: "
+                f"{c_ci.get('low_pct')}% .. {c_ci.get('high_pct')}% "
+                f"(rate {c_ci.get('proportion')})"
+            )
+            lines.append(
+                "- Paired difference 95% CI (Newcombe/Wilson method 10): "
+                f"delta={d_ci.get('delta_pp')}pp "
+                f"[{d_ci.get('low_pp')}..{d_ci.get('high_pp')}pp]"
+            )
+        else:
+            lines.append(
+                "- Wilson 95% CI: unavailable ("
+                f"{wilson.get('reason', 'no paired outcomes')})"
+            )
+    lines.extend(
+        [
+            "",
+            "| Axis | Check | Status | Baseline | Candidate | Delta | Reason |",
+            "| --- | --- | --- | ---: | ---: | ---: | --- |",
+        ]
+    )
     for axis in gate.get("axes") or []:
         for check in axis.get("checks") or []:
             lines.append(
@@ -1034,6 +1645,7 @@ def evaluate_checkpoint(
     stop_on_win: bool = True,
     optimize_order: bool = False,
     use_ema: bool = False,
+    registry: SeedWindowRegistry | None = None,
 ) -> dict[str, Any]:
     """Run one pointer_v1 checkpoint on identical CPU seeds and summarize."""
     prefix = validate_compare_seed_prefix(seed_prefix)
@@ -1041,6 +1653,13 @@ def evaluate_checkpoint(
         raise ValueError("num_seeds must be >= 1")
     if int(seeds_start) < 0:
         raise ValueError("seeds_start must be >= 0")
+    if prefix == UNSEEN_PREFIX:
+        validate_eval_seed_window(
+            prefix,
+            int(seeds_start),
+            int(num_seeds),
+            registry=registry,
+        )
     torch.set_num_threads(max(1, int(torch_threads)))
     device = torch.device(device_name)
     try:
@@ -1134,6 +1753,8 @@ def evaluate_checkpoint(
     )
     tracker = MissedOneshotTracker()
     diversity_tracker = EvalDiversityTracker()
+    nan_count = 0
+    inf_count = 0
     while not arena.is_done:
         k = int(arena.write_batch_into(obs, masks))
         if k <= 0:
@@ -1169,13 +1790,25 @@ def evaluate_checkpoint(
             global_f[:k], group_f[:k], cat_f[:k], pad_f[:k],
             device=device, obs_version=requested_version,
         )
+        play_masks_t = torch.from_numpy(
+            np.ascontiguousarray(play_m[:k], dtype=np.int64)
+        ).to(device)
+        play_counts_t = torch.from_numpy(
+            np.ascontiguousarray(play_c[:k], dtype=np.int64)
+        ).to(device)
+        disc_masks_t = torch.from_numpy(
+            np.ascontiguousarray(disc_m[:k], dtype=np.int64)
+        ).to(device)
+        disc_counts_t = torch.from_numpy(
+            np.ascontiguousarray(disc_c[:k], dtype=np.int64)
+        ).to(device)
         subset_kwargs = {
-            "play_masks": torch.from_numpy(np.ascontiguousarray(play_m[:k], dtype=np.int64)).to(device),
+            "play_masks": play_masks_t,
             "play_feats": torch.from_numpy(play_f[:k]).to(device),
-            "play_counts": torch.from_numpy(np.ascontiguousarray(play_c[:k], dtype=np.int64)).to(device),
-            "disc_masks": torch.from_numpy(np.ascontiguousarray(disc_m[:k], dtype=np.int64)).to(device),
+            "play_counts": play_counts_t,
+            "disc_masks": disc_masks_t,
             "disc_feats": torch.from_numpy(disc_f[:k]).to(device),
-            "disc_counts": torch.from_numpy(np.ascontiguousarray(disc_c[:k], dtype=np.int64)).to(device),
+            "disc_counts": disc_counts_t,
         }
         at_bits = np.arange(POINTER_NUM_ACTION_TYPES, dtype=np.uint32)
         action_type_mask_t = torch.from_numpy(
@@ -1183,7 +1816,8 @@ def evaluate_checkpoint(
         ).to(device)
         ent_shifts = np.arange(POINTER_ENTITY_SEQ_LEN, dtype=np.uint64)
         entity_mask_t = torch.from_numpy(
-            ((entity_mask_buf[:k, :, None] >> ent_shifts[None, None, :]) & np.uint64(1)).astype(bool)
+            ((entity_mask_buf[:k, :, None] >> ent_shifts[None, None, :])
+             & np.uint64(1)).astype(bool)
         ).to(device)
         card_active_t = torch.from_numpy(card_active_buf[:k].astype(np.int64)).to(device)
         card_min_t = torch.from_numpy(card_min_buf[:k].astype(np.int64)).to(device)
@@ -1197,6 +1831,20 @@ def evaluate_checkpoint(
                 entity_mask=entity_mask_t,
                 physics_summary=ps_t,
             )
+            row_nan = torch.zeros(k, dtype=torch.bool, device=device)
+            row_inf = torch.zeros(k, dtype=torch.bool, device=device)
+            for tensor in (
+                out["policy_logits"].float(),
+                out["pointer_entity_logits"].float(),
+                out["play_subset_logits"].float(),
+                out["disc_subset_logits"].float(),
+                out["value"].float().reshape(k, -1),
+            ):
+                flat = tensor.reshape(k, -1)
+                row_nan |= torch.isnan(flat).any(dim=1)
+                row_inf |= torch.isinf(flat).any(dim=1)
+            nan_count += int(row_nan.sum().item())
+            inf_count += int(row_inf.sum().item())
             pointer_sample = sample_pointer_policy(
                 model,
                 out,
@@ -1210,9 +1858,18 @@ def evaluate_checkpoint(
                 card_forced=card_forced_t,
                 action_mode="argmax",
             )
-            actions_np = pointer_sample["action_types"].detach().cpu().numpy().astype(np.int64, copy=False)
-            entity_slots_np = pointer_sample["entity_slots"].detach().cpu().numpy().astype(np.int64, copy=False)
-            card_targets_np = pointer_sample["card_targets"].detach().cpu().numpy().astype(np.int64, copy=False)
+            actions_np = (
+                pointer_sample["action_types"]
+                .detach().cpu().numpy().astype(np.int64, copy=False)
+            )
+            entity_slots_np = (
+                pointer_sample["entity_slots"]
+                .detach().cpu().numpy().astype(np.int64, copy=False)
+            )
+            card_targets_np = (
+                pointer_sample["card_targets"]
+                .detach().cpu().numpy().astype(np.int64, copy=False)
+            )
             card_masks = np.zeros(k, dtype=np.uint32)
             play_logits_np = out["play_subset_logits"].detach().float().cpu().numpy()
             disc_logits_np = out["disc_subset_logits"].detach().float().cpu().numpy()
@@ -1268,6 +1925,42 @@ def evaluate_checkpoint(
     missed = tracker.finalize(outcomes)
     diversity = diversity_tracker.finalize(outcomes)
     raw_records = json.loads(arena.take_postmortem_records_json())
+    refused = _exact_nonneg_int(summary.get("refused_actions"))
+    softlocks = _exact_nonneg_int(summary.get("softlocks"))
+    latency_p95 = _finite(summary.get("latency_p95_ms"))
+    sla_passed = bool(
+        latency_p95 is not None
+        and latency_p95 <= SAFETY_LATENCY_P95_SLA_MS
+        and refused == 0
+        and softlocks == 0
+        and int(nan_count) == 0
+        and int(inf_count) == 0
+    )
+    safety = {
+        "refused_actions": refused,
+        "softlocks": softlocks,
+        "truncated_games": softlocks,
+        "nan_count": int(nan_count),
+        "inf_count": int(inf_count),
+        "guard_overrides": _exact_nonneg_int(summary.get("guard_overrides")),
+        "upstream_panic_resets": _exact_nonneg_int(
+            summary.get("upstream_panic_resets")
+        ),
+        "latency_p95_ms": (
+            round(float(latency_p95), 4) if latency_p95 is not None else None
+        ),
+        "sla": {
+            "name": "latency_p95_ms",
+            "budget_ms": SAFETY_LATENCY_P95_SLA_MS,
+            "observed_ms": (
+                round(float(latency_p95), 4)
+                if latency_p95 is not None
+                else None
+            ),
+            "passed": sla_passed,
+        },
+        "sla_passed": sla_passed,
+    }
     result = summarize_checkpoint_result(
         outcomes,
         raw_records,
@@ -1275,6 +1968,7 @@ def evaluate_checkpoint(
         csell_runs=int(missed.get("combat_sell_joker_runs", 0)),
         games=int(summary.get("games", num_seeds)),
         diversity=diversity,
+        safety=safety,
     )
     result["checkpoint"] = str(checkpoint)
     result["seed_prefix"] = prefix
@@ -1309,7 +2003,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--promotion-gate",
         action="store_true",
         default=False,
-        help="Run the 4-axis PROMOTE/HOLD/REJECT gate on the scorecard.",
+        help="Run the multi-axis PROMOTE/HOLD/REJECT gate on the scorecard.",
+    )
+    parser.add_argument(
+        "--unseen-registry-state",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON UNSEEN registry state file for promotion validation; "
+            "atomically records the evaluated UNSEEN window as used after a "
+            "successful evaluation (default: read-only in-code registry, no "
+            "repository mutation)."
+        ),
     )
     parser.add_argument(
         "--exit-audit-json",
@@ -1328,8 +2033,34 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    promotion_registry: SeedWindowRegistry | None = None
     try:
         validate_compare_seed_prefix(args.seed_prefix)
+        if bool(args.promotion_gate):
+            if int(args.num_seeds) < PROMOTION_GATE_MIN_GAMES:
+                raise ValueError(
+                    f"--promotion-gate requires at least "
+                    f"{PROMOTION_GATE_MIN_GAMES} games per checkpoint, "
+                    f"got {int(args.num_seeds)}"
+                )
+            if args.unseen_registry_state is not None:
+                promotion_registry = load_registry_state(
+                    args.unseen_registry_state
+                )
+            validate_compare_seed_window(
+                args.seed_prefix,
+                int(args.seeds_start),
+                int(args.num_seeds),
+                promotion_gate=True,
+                registry=promotion_registry,
+            )
+        else:
+            validate_compare_seed_window(
+                args.seed_prefix,
+                int(args.seeds_start),
+                int(args.num_seeds),
+                promotion_gate=False,
+            )
         common = dict(
             seed_prefix=args.seed_prefix,
             seeds_start=int(args.seeds_start),
@@ -1344,6 +2075,8 @@ def main(argv: list[str] | None = None) -> int:
             optimize_order=bool(args.optimize_order),
             use_ema=bool(args.use_ema),
         )
+        if promotion_registry is not None:
+            common["registry"] = promotion_registry
         baseline = evaluate_checkpoint(checkpoint=args.baseline_ckpt, **common)
         candidate = evaluate_checkpoint(checkpoint=args.candidate_ckpt, **common)
     except Exception as exc:
@@ -1355,6 +2088,23 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    state_record: dict[str, Any] | None = None
+    if bool(args.promotion_gate) and args.unseen_registry_state is not None:
+        try:
+            state_record = record_unseen_window_used_in_state(
+                args.unseen_registry_state,
+                seeds_start=int(args.seeds_start),
+                num_seeds=int(args.num_seeds),
+            )
+        except Exception as exc:
+            detail = str(exc)
+            if len(detail) > 240:
+                detail = detail[:240] + "..."
+            print(
+                f"[compare] rejected: {type(exc).__name__}: {detail}",
+                file=sys.stderr,
+            )
+            return 2
     gate = None
     if bool(args.promotion_gate):
         gate = evaluate_promotion_gate(
@@ -1363,6 +2113,14 @@ def main(argv: list[str] | None = None) -> int:
             exit_audit_json=args.exit_audit_json,
             steering_report=args.steering_report,
         )
+        if gate is not None and state_record is not None:
+            gate["registry_state"] = {
+                "file": Path(str(args.unseen_registry_state)).name,
+                "window": state_record["name"],
+                "start": state_record["start"],
+                "end": state_record["end"],
+                "status": state_record["status"],
+            }
     if bool(args.json):
         payload: dict[str, Any] = {
             "baseline": baseline,
@@ -1388,6 +2146,9 @@ def main(argv: list[str] | None = None) -> int:
         if gate is not None:
             text = text + "\n\n" + format_promotion_gate(gate)
         print(text)
+    if bool(args.promotion_gate) and gate is not None:
+        if str(gate.get("verdict")) != "PROMOTE":
+            return PROMOTION_GATE_NON_PROMOTE_EXIT_CODE
     return 0
 
 

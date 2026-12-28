@@ -10,14 +10,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
-
-_ARGV_LOWER = " ".join(sys.argv).lower()
-if "cuda" not in _ARGV_LOWER and "v38c-auto" not in _ARGV_LOWER:
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SRC_DIR = _REPO_ROOT / "src"
@@ -27,14 +22,28 @@ if str(_SRC_DIR) not in sys.path:
 from balatro_fsd.cli_presets import (  # noqa: E402
     CALIBRATE_PRESET_NAMES,
     CALIBRATE_SCRIPT,
+    V39C_NUM_SEEDS,
+    V39C_SEED_START,
+    configure_cuda_visibility_for_argv,
     effective_config_json,
+    is_v39c_preset,
     parse_args_with_preset,
+    validate_v39c_seed_ids,
+    validate_v39c_seed_window,
 )
+
+# Import-time CUDA visibility guard: exact argv/preset/device policy before
+# torch/native imports (cuda/cuda:N/auto keep visibility; cpu/mps/legacy hide it).
+configure_cuda_visibility_for_argv(CALIBRATE_SCRIPT, sys.argv[1:])
+
 from balatro_fsd.review.grvc_calibration import (  # noqa: E402
     calibrate_pwin_head,
     collect_greedy_calibration,
 )
-from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX  # noqa: E402
+from balatro_fsd.review.postgame_review import (  # noqa: E402
+    EXIT_TRAIN_MAX_INDEX,
+    exit_train_seeds,
+)
 
 
 def _add_common(parser: argparse.ArgumentParser) -> None:
@@ -101,8 +110,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def validate_v39c_cli_args(args: argparse.Namespace) -> bool:
+    """Fail-fast v39c seed-window/seed-id guards for collect/train CLI paths."""
+    if not is_v39c_preset(getattr(args, "preset", None)):
+        return False
+    if args.command == "collect":
+        seeds_start = int(args.seeds_start)
+        num_seeds = int(args.num_seeds)
+        exit_seed_max_index = int(args.exit_seed_max_index)
+        validate_v39c_seed_window(seeds_start, num_seeds, exit_seed_max_index)
+        validate_v39c_seed_ids(
+            exit_train_seeds(
+                seeds_start, num_seeds, max_index=exit_seed_max_index
+            )
+        )
+    else:
+        validate_v39c_seed_window(
+            V39C_SEED_START,
+            V39C_NUM_SEEDS,
+            int(args.exit_seed_max_index),
+        )
+    return True
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+    configure_cuda_visibility_for_argv(CALIBRATE_SCRIPT, effective_argv)
     try:
         args = parse_args_with_preset(parser, CALIBRATE_SCRIPT, argv)
     except ValueError as exc:
@@ -111,6 +145,11 @@ def main(argv: list[str] | None = None) -> int:
     if bool(getattr(args, "print_effective_config", False)):
         print(effective_config_json(args))
         return 0
+    try:
+        v39c_guard = validate_v39c_cli_args(args)
+    except ValueError as exc:
+        print(f"[grvc] rejected: {exc}", file=sys.stderr)
+        return 2
     try:
         if args.command == "collect":
             summary: dict[str, Any] = collect_greedy_calibration(
@@ -129,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
                 sample_every=int(args.sample_every),
                 deck=str(args.deck),
                 exit_seed_max_index=int(args.exit_seed_max_index),
+                v39c_guard=v39c_guard,
             )
         else:
             summary = calibrate_pwin_head(
@@ -146,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=int(args.seed),
                 torch_threads=int(args.torch_threads),
                 exit_seed_max_index=int(args.exit_seed_max_index),
+                v39c_guard=v39c_guard,
             )
     except Exception as exc:
         print(f"[grvc] failed: {type(exc).__name__}: {exc}", file=sys.stderr)

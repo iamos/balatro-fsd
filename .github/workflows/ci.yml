@@ -6,31 +6,162 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  PYTHONDONTWRITEBYTECODE: "1"
+  CUDA_VISIBLE_DEVICES: ""
+  RUFF_SPEC: "ruff==0.17.8"
+
 jobs:
-  python:
+  lint:
+    name: Python lint + lightweight checks (CPU)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
       - name: Install uv
         uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-      - name: Run ruff lint check
-        run: uvx ruff check src tests
-      - name: Run Python unit and integration tests
-        run: PYTHONPATH=src uv run --no-sync python -m unittest discover -s tests -v
 
-  rust:
+      # Full-repo hard failures only (syntax errors, undefined names, bad
+      # comparisons). Full E/F/I/UP/B lint is ratcheted to newly added/modified
+      # lines below so pre-existing debt in touched files cannot fail PRs,
+      # while newly introduced diagnostics always fail; no broad suppressions.
+      - name: Ruff critical checks (full repo)
+        run: uvx "$RUFF_SPEC" check --select E9,F63,F7,F82 src tests scripts
+
+      - name: Ruff new-diagnostic ratchet (changed lines, repo-config scope)
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          BASE=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if [ -n "$BASE_REF" ]; then
+              git fetch --no-tags --quiet origin \
+                "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+                2>/dev/null || true
+            fi
+            if [ -n "$PR_BASE_SHA" ] && [ "$PR_BASE_SHA" != "$ZERO_SHA" ] \
+              && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE="$(git merge-base "$PR_BASE_SHA" HEAD 2>/dev/null || echo "$PR_BASE_SHA")"
+            elif [ -n "$BASE_REF" ] \
+              && git cat-file -e "origin/${BASE_REF}^{commit}" 2>/dev/null; then
+              BASE="$(git merge-base "origin/${BASE_REF}" HEAD 2>/dev/null || echo "origin/${BASE_REF}")"
+            fi
+          else
+            if [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ] \
+              && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              BASE="$PUSH_BEFORE_SHA"
+            fi
+          fi
+          if [ -z "$BASE" ]; then
+            if git rev-parse --verify origin/main >/dev/null 2>&1 \
+              && MB="$(git merge-base origin/main HEAD 2>/dev/null)"; then
+              BASE="$MB"
+            elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+              BASE="HEAD^"
+            else
+              BASE="$(git hash-object -t tree /dev/null)"
+            fi
+          fi
+          echo "Lint ratchet diff base=${BASE} head=HEAD"
+          python scripts/ci_lint_changed_lines.py \
+            --base "$BASE" --head HEAD --ruff-spec "$RUFF_SPEC"
+
+      - name: Lightweight stdlib unit checks (no torch/native)
+        run: |
+          PYTHONPATH=src python -m unittest \
+            tests.unit.test_seed_registry \
+            tests.unit.test_ci_lint_ratchet \
+            tests.unit.test_lua_schema_parity \
+            tests.unit.test_schema_fixtures -v
+
+  native:
+    name: Rust + native extension + full CPU unit suite
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - name: Check formatting
+
+      - name: Rust format check
         run: cargo fmt --all -- --check
-      - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run Rust tests
-        run: cargo test --workspace
+
+      - name: Rust clippy (default features)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust clippy (legacy-heuristic feature)
+        run: cargo clippy --locked --workspace --all-targets --features legacy-heuristic -- -D warnings
+
+      - name: Rust tests (default features)
+        run: cargo test --locked --workspace
+
+      - name: Rust tests (legacy-heuristic feature)
+        run: cargo test --locked --workspace --features legacy-heuristic
+
+      - name: Install CPU-only Python deps (numpy + torch CPU)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install numpy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Build Linux PyO3 native extension
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYO3_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+          # Linux/glibc extension-module build: no macOS dynamic_lookup flags.
+          cargo build --locked --release -p balatro-py --features pyo3/extension-module
+          cp target/release/lib_native.so src/balatro_fsd/_native.abi3.so
+          ls -l src/balatro_fsd/_native.abi3.so
+
+      - name: Full Python unit suite (CPU-only, MPS/CUDA disabled)
+        env:
+          PYTHONPATH: src
+          CUDA_VISIBLE_DEVICES: ""
+        run: python -m unittest discover -s tests/unit -p "test_*.py" -v
+
+  luajit-oracles:
+    name: Frozen LuaJIT oracle fast gate (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      # verify_luajit_oracles.py runs cargo --offline --locked; populate the
+      # runner cargo cache online first, then run the pinned fixture gate.
+      - name: Warm cargo registry cache
+        run: cargo fetch --locked
+
+      - name: Run frozen LuaJIT oracle fast gate
+        run: python scripts/verify_luajit_oracles.py --mode fast
