@@ -1279,17 +1279,20 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
             # v39b H3: physics_summary slots 50..63 are populated by native;
             # golden hashes below are regenerated on merged R2+H3 code with
             # explicit legacy opt-out so report/decision behavior stays fixed.
+            # F1 (WT-F1-FIX): gating round-card extraction by visible face-up
+            # joker refreshes snapshot-derived records/arrays hashes; report hash
+            # is unchanged.
             self.assertEqual(
                 report_sha,
                 "4ceefb186d27fea79140b0ad43cf920900c596718958fd10c24b6c73cf872d0a",
             )
             self.assertEqual(
                 records_sha,
-                "922d54594a95c6211422543d85f89ec219170dbb08573d970e31f0e9e9a5bc10",
+                "1987b75970d195b6aefdb96550431d3d55097139ac923f6fafe976264aa8ccbc",
             )
             self.assertEqual(
                 arrays_sha,
-                "3211ed9b996efe3701eeb6dab274241a5c5dc183d12004fc8928109262341a85",
+                "f6351a7f5a9c4ada34b90db8961e8b2427193979f4c403a970d56f691049914c",
             )
             self.assertFalse(report["config"]["pwin_tie_score_ratio"])
             self.assertNotIn("balanced_extraction", report)
