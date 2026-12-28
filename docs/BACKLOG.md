@@ -67,7 +67,10 @@
 
 - [x] [Python-only | review] v39b Seg1..9 학습 완료: Seg9 `converged_stop`, BEST `entity_token_v39b_seg5.pt` (Gold-500 39.8%, mean Ante 5.610, White-100 94.0%); Unseen-500 `186/500 = 37.2%` vs `v39a_seg4` 38.0% (Δ-0.80pp), promotion-gate REJECT (dignity FAIL 3 / growth·aux WARN); GitHub Release v39b 미배포
 - [x] [Python-only | review] v39c exit review window hardening + `RerollBoss` 포함 (feat/v39c-exit-hardening-reroll-boss; commit: `bc84723`; merge: 4872044)
-- [ ] [Python-only | review] v39c `--positive-mining ON` (승리 런 Ante 2~5 xMult/스케일링 피벗) + 2세대 연속 상승 검증 (`EXIT_TRAIN_18000..19999`) — 차기 실행 큐 3순위
+- [x] [Full-stack | core-infer] v39c 사전 게이트 차단 P1 수정: GRVC sub-window validator 정합화 + positive_mining final cluster pruning (commit: `f0f1a1c`; merge: d6ab669)
+- [x] [Python-only | review] v39c 사전 게이트 재검증 PASS: GRVC 1600/400 gap 0.019684, audit PASS (accepted 383/11,800, combat_panic_sell 30, noncombat induced 0.0%, guard override 0.0%); positive_mining 최종 0행(미달 4클러스터 8행 prune) — 현 audit PASS dataset으로 v39c 본 학습 진행
+- [~] [Python-only | review] v39c Seg1..12 학습 (베이스라인 v39a_seg4, `EXIT_TRAIN_18000..19999`, 재사용 GRVC 1600/400 + audit PASS exit dataset, default pwin replay pending 512, dignity-aware BEST guard ON) + 완료 후 Unseen-500 비교 (Release 자동 업로드 금지)
+- [ ] [Python-only | review] v39d: positive_mining 선정량/클러스터 커버리지 확장 (audit min visit 3 / seed support 3 유지, v39c positive final 0행 해결 별도 실험)
 
 ## Wave 4 — 중장기 확장 (after: v39b)
 
