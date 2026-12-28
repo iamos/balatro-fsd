@@ -209,21 +209,14 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
         assert cls_blind is not None
         self.assertEqual(cls_blind.category, CATEGORY_BLIND_SELECT)
 
-    def test_mode_selection_for_pack_blind_shop_and_combat_unchanged(self) -> None:
+    def test_mode_selection_is_uniform_combat_multi_for_all_phases(self) -> None:
         cfg = ReviewConfig(horizon_steps=57, sell_multi_round_blinds=2)
         cand = [CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True)]
-        self.assertEqual(
-            _select_rollout_mode_and_steps(4, cand, cfg), ("pack", 57)
-        )
-        self.assertEqual(
-            _select_rollout_mode_and_steps(0, cand, cfg), ("blind", 57)
-        )
-        self.assertEqual(
-            _select_rollout_mode_and_steps(3, cand, cfg), ("shop", 57)
-        )
-        self.assertEqual(
-            _select_rollout_mode_and_steps(1, cand, cfg), ("combat", 57)
-        )
+        for phase_idx in (0, 1, 3, 4):
+            self.assertEqual(
+                _select_rollout_mode_and_steps(phase_idx, cand, cfg),
+                ("combat_multi:2", max(57, 96)),
+            )
         sell = [
             CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
             CandidateSpec(action=PointerAction(13, 18, 0, 0)),
@@ -233,35 +226,28 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
             ("combat_multi:2", max(57, 96)),
         )
 
-    def test_sell_joker_noncombat_phases_route_to_combat_multi(self) -> None:
+    def test_sell_joker_and_non_sell_phases_use_same_uniform_protocol(self) -> None:
         cfg = ReviewConfig(horizon_steps=40, sell_multi_round_blinds=2)
         sell_cands = [
             CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
             CandidateSpec(action=PointerAction(13, 18, 0, 0)),
         ]
         no_sell = [CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True)]
-        for phase_idx, normal_mode in ((3, "shop"), (4, "pack"), (0, "blind")):
+        for phase_idx in (0, 1, 3, 4):
             self.assertEqual(
                 _select_rollout_mode_and_steps(phase_idx, sell_cands, cfg),
                 ("combat_multi:2", 96),
             )
             self.assertEqual(
                 _select_rollout_mode_and_steps(phase_idx, no_sell, cfg),
-                (normal_mode, 40),
+                ("combat_multi:2", 96),
             )
         cfg_single = ReviewConfig(horizon_steps=40, sell_multi_round_blinds=1)
-        self.assertEqual(
-            _select_rollout_mode_and_steps(3, sell_cands, cfg_single),
-            ("shop", 40),
-        )
-        self.assertEqual(
-            _select_rollout_mode_and_steps(4, sell_cands, cfg_single),
-            ("pack", 40),
-        )
-        self.assertEqual(
-            _select_rollout_mode_and_steps(0, sell_cands, cfg_single),
-            ("blind", 40),
-        )
+        for phase_idx in (0, 1, 3, 4):
+            self.assertEqual(
+                _select_rollout_mode_and_steps(phase_idx, sell_cands, cfg_single),
+                ("combat_multi:1", 48),
+            )
 
     @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
     def test_native_backend_noncombat_sell_routes_to_combat_multi(self) -> None:
@@ -340,7 +326,9 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
                 horizon_steps=32,
                 budget_ms=1000.0,
             )
-            self.assertEqual(calls, [("combat_multi:2", 96)])
+            self.assertEqual(
+                calls, [("combat_multi:2", 96)] * len(cands)
+            )
             calls.clear()
             backend.simulate(
                 view,
@@ -350,7 +338,7 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
                 horizon_steps=32,
                 budget_ms=1000.0,
             )
-            self.assertEqual(calls, [(normal_mode, 32)])
+            self.assertEqual(calls, [("combat_multi:2", 96)])
 
     def test_max_aborted_frac_gate_and_candidate_recording(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator
@@ -405,22 +393,22 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
                 return [
                     CandidateRolloutResult(
                         action=candidates[0].action,
-                        scores=np.asarray([0.2, 0.2, 0.2, 0.2], dtype=np.float64),
+                        scores=np.asarray([0.2] * 32, dtype=np.float64),
                         statuses=np.asarray(
-                            [self.orig_status] * 4, dtype=np.uint8
+                            [self.orig_status] * 32, dtype=np.uint8
                         ),
                         rollout_seed_ids=tuple(rollout_seed_ids[0]),
                     ),
                     CandidateRolloutResult(
                         action=candidates[1].action,
-                        scores=np.asarray([0.8, 0.8, 0.8, 0.8], dtype=np.float64),
-                        statuses=np.asarray([CL_CLEARED] * 4, dtype=np.uint8),
+                        scores=np.asarray([0.8] * 32, dtype=np.float64),
+                        statuses=np.asarray([CL_CLEARED] * 32, dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[1]),
                     ),
                 ]
 
         cfg = ReviewConfig(
-            rollouts_k=4,
+            rollouts_k=32,
             min_delta_pwin=0.05,
             z_thresh=0.0,
             max_aborted_frac=0.5,
@@ -433,7 +421,12 @@ class TestH1H5CategoriesAbortedGateAndModes(unittest.TestCase):
         self.assertAlmostEqual(review.candidates[0].aborted_frac, 1.0)
         self.assertAlmostEqual(review.candidates[1].aborted_frac, 0.0)
 
-        cfg_off = ReviewConfig(rollouts_k=4, min_delta_pwin=0.05, z_thresh=0.0)
+        cfg_off = ReviewConfig(
+            rollouts_k=32,
+            min_delta_pwin=0.05,
+            z_thresh=0.0,
+            max_aborted_frac=1.0,
+        )
         review_off = CounterfactualSimulator(Backend(CL_ABORTED), cfg_off).evaluate(
             view, cands
         )

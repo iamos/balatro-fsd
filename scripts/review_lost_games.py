@@ -87,10 +87,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-aborted-frac",
         type=float,
-        default=None,
+        default=0.25,
         help=(
-            "opt-in review acceptance gate: reject a review when original/best "
-            "candidate aborted fraction exceeds this value in [0,1]"
+            "R2 paired gate abort threshold: reject a review when original/best "
+            "candidate aborted fraction exceeds this value in [0,1] (default 0.25)"
         ),
     )
     parser.add_argument(
@@ -103,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--candidates-m", type=int, default=4)
-    parser.add_argument("--rollouts-k", type=int, default=16)
+    parser.add_argument("--rollouts-k", type=int, default=32, help="paired CRN worlds per candidate (R2 default 32)")
     parser.add_argument(
         "--adaptive-rollout-z",
         type=float,
@@ -285,7 +285,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--sell-multi-round-blinds",
         type=int,
         default=2,
-        help="blinds to simulate via pure multi-round rollout when SellJoker is among combat candidates (1=single blind)",
+        help=(
+            "R2 uniform multi-round protocol H: every reviewed decision uses "
+            "combat_multi:H with horizon_steps=max(horizon_steps,H*48) "
+            "(default 2; action-agnostic, legacy flag name retained)"
+        ),
     )
     parser.add_argument(
         "--exempt-panic-sell-min-pwin",
@@ -335,6 +339,57 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="GISE opt-in: save all analyzed inflections and M-candidate arrays to ExIt NPZ",
     )
+    parser.add_argument(
+        "--paired-gate-mode",
+        choices=["split_half", "full_k_holm"],
+        default="split_half",
+        help="R2 paired CRN gate mode (default split_half; fallback full_k_holm opt-in)",
+    )
+    parser.add_argument(
+        "--paired-fallback-full-k-holm",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Allow full-K Holm-Bonferroni fallback when split-half is inconclusive.",
+    )
+    parser.add_argument("--paired-alpha", type=float, default=0.05)
+    parser.add_argument("--paired-holm-alpha", type=float, default=0.05)
+    parser.add_argument("--paired-min-pairs-fold", type=int, default=8)
+    parser.add_argument("--paired-min-pairs-total", type=int, default=16)
+    parser.add_argument("--paired-min-nonzero-pairs", type=int, default=4)
+    parser.add_argument("--paired-max-invalid-pair-frac", type=float, default=0.05)
+    parser.add_argument("--paired-delta-tie", type=float, default=0.02)
+    parser.add_argument(
+        "--eb-shrinkage",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="R2 seed-grouped 5-fold out-of-fold empirical-Bayes shrinkage.",
+    )
+    parser.add_argument("--eb-folds", type=int, default=5)
+    parser.add_argument("--eb-min-rows-mom", type=int, default=200)
+    parser.add_argument("--eb-tau0", type=float, default=0.05)
+    parser.add_argument("--seed-weight-cap", type=float, default=2.0)
+    parser.add_argument(
+        "--positive-mining",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="R2 winning-run positive mining (Gen1 default OFF).",
+    )
+    parser.add_argument("--positive-candidates-m", type=int, default=6)
+    parser.add_argument("--positive-max-inflections", type=int, default=256)
+    parser.add_argument("--positive-max-per-seed", type=int, default=2)
+    parser.add_argument("--positive-window-decisions", type=int, default=8)
+    parser.add_argument("--positive-delta-ni", type=float, default=0.02)
+    parser.add_argument("--positive-alpha-ni", type=float, default=0.05)
+    parser.add_argument("--positive-repeat-k", type=int, default=16)
+    parser.add_argument("--positive-row-share-cap", type=float, default=0.25)
+    parser.add_argument("--positive-weight-share-target", type=float, default=0.15)
+    parser.add_argument("--positive-weight-share-cap", type=float, default=0.25)
+    parser.add_argument("--positive-min-cluster-visit", type=int, default=3)
+    parser.add_argument("--positive-min-distinct-seed-support", type=int, default=3)
+    parser.add_argument("--positive-min-confirmed-seed-support", type=int, default=2)
+    parser.add_argument("--positive-near-dup-jaccard", type=float, default=0.85)
+    parser.add_argument("--positive-recent-k", type=int, default=2)
+    parser.add_argument("--positive-gen1-enabled", action="store_true", default=False)
     parser.add_argument("--deck", default="b_red")
     parser.add_argument(
         "--smoke",
@@ -460,6 +515,61 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
             getattr(args, "drop_unsolvable_exit_rows", False)
         ),
         pwin_floor_eps=float(getattr(args, "pwin_floor_eps", 0.05)),
+        paired_gate_mode=str(getattr(args, "paired_gate_mode", "split_half")),
+        paired_fallback_full_k_holm=bool(
+            getattr(args, "paired_fallback_full_k_holm", False)
+        ),
+        paired_alpha=float(getattr(args, "paired_alpha", 0.05)),
+        paired_holm_alpha=float(getattr(args, "paired_holm_alpha", 0.05)),
+        paired_min_pairs_fold=int(getattr(args, "paired_min_pairs_fold", 8)),
+        paired_min_pairs_total=int(getattr(args, "paired_min_pairs_total", 16)),
+        paired_min_nonzero_pairs=int(getattr(args, "paired_min_nonzero_pairs", 4)),
+        paired_max_invalid_pair_frac=float(
+            getattr(args, "paired_max_invalid_pair_frac", 0.05)
+        ),
+        paired_delta_tie=float(getattr(args, "paired_delta_tie", 0.02)),
+        eb_shrinkage=bool(getattr(args, "eb_shrinkage", True)),
+        eb_folds=int(getattr(args, "eb_folds", 5)),
+        eb_min_rows_mom=int(getattr(args, "eb_min_rows_mom", 200)),
+        eb_tau0=float(getattr(args, "eb_tau0", 0.05)),
+        seed_weight_cap=float(getattr(args, "seed_weight_cap", 2.0)),
+        positive_mining=bool(getattr(args, "positive_mining", False)),
+        positive_candidates_m=int(getattr(args, "positive_candidates_m", 6)),
+        positive_max_inflections=int(
+            getattr(args, "positive_max_inflections", 256)
+        ),
+        positive_max_per_seed=int(getattr(args, "positive_max_per_seed", 2)),
+        positive_window_decisions=int(
+            getattr(args, "positive_window_decisions", 8)
+        ),
+        positive_delta_ni=float(getattr(args, "positive_delta_ni", 0.02)),
+        positive_alpha_ni=float(getattr(args, "positive_alpha_ni", 0.05)),
+        positive_repeat_k=int(getattr(args, "positive_repeat_k", 16)),
+        positive_row_share_cap=float(
+            getattr(args, "positive_row_share_cap", 0.25)
+        ),
+        positive_weight_share_target=float(
+            getattr(args, "positive_weight_share_target", 0.15)
+        ),
+        positive_weight_share_cap=float(
+            getattr(args, "positive_weight_share_cap", 0.25)
+        ),
+        positive_min_cluster_visit=int(
+            getattr(args, "positive_min_cluster_visit", 3)
+        ),
+        positive_min_distinct_seed_support=int(
+            getattr(args, "positive_min_distinct_seed_support", 3)
+        ),
+        positive_min_confirmed_seed_support=int(
+            getattr(args, "positive_min_confirmed_seed_support", 2)
+        ),
+        positive_near_dup_jaccard=float(
+            getattr(args, "positive_near_dup_jaccard", 0.85)
+        ),
+        positive_recent_k=int(getattr(args, "positive_recent_k", 2)),
+        positive_gen1_enabled=bool(
+            getattr(args, "positive_gen1_enabled", False)
+        ),
     )
 
 
@@ -532,6 +642,30 @@ def main(argv: list[str] | None = None) -> int:
         summary["adaptive_rollout"] = report["adaptive_rollout"]
     if "unsolvable_exit_drop" in report:
         summary["unsolvable_exit_drop"] = report["unsolvable_exit_drop"]
+    if "paired_gate" in report:
+        summary["paired_gate"] = {
+            k: report["paired_gate"].get(k)
+            for k in (
+                "protocol",
+                "gate_mode",
+                "k",
+                "accepted_primary",
+                "accepted_holm_fallback",
+                "tie_break_applied",
+                "positive_accepted",
+            )
+        }
+    if "positive_mining" in report:
+        summary["positive_mining"] = {
+            k: report["positive_mining"].get(k)
+            for k in (
+                "enabled",
+                "selected_for_eval",
+                "accepted_positive",
+                "discarded_positive",
+                "final_positive_row_share",
+            )
+        }
     print(json.dumps(summary, indent=2, ensure_ascii=False))
     return 0
 

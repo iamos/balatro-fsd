@@ -173,7 +173,7 @@ class TestReviewPresetArgparse(unittest.TestCase):
         self.assertEqual(_without_preset_fields(a1)["replay_slots"], 1)
         self.assertEqual(_without_preset_fields(a1)["n_slots"], 4)
         self.assertEqual(_without_preset_fields(a1)["candidates_m"], 4)
-        self.assertEqual(_without_preset_fields(a1)["rollouts_k"], 16)
+        self.assertEqual(_without_preset_fields(a1)["rollouts_k"], 32)
         self.assertEqual(_without_preset_fields(a1)["max_inflections_per_seed"], 8)
         self.assertFalse(_without_preset_fields(a1)["save_all_candidates"])
         self.assertEqual(
