@@ -1254,6 +1254,279 @@ def _to_str(value: Any, default: str = "") -> str:
     return str(value)
 
 
+def _nested_public_lookup(
+    gamestate: Any,
+    *keys: str,
+    containers: tuple[str, ...] = (),
+    default: Any = None,
+) -> Any:
+    """Look up public fields on the top level, then nested round/alias containers."""
+    if not isinstance(gamestate, Mapping):
+        return default
+    for key in keys:
+        if key in gamestate:
+            value = gamestate[key]
+            if value is not None and not _is_empty_alias_value(value):
+                return value
+    for container_key in (*containers, "fsd", "extra"):
+        container = _as_mapping(gamestate.get(container_key))
+        if not container:
+            continue
+        for key in keys:
+            if key in container:
+                value = container[key]
+                if value is not None and not _is_empty_alias_value(value):
+                    return value
+    return default
+
+
+def _normalize_blind_slot(value: Any) -> str | None:
+    if isinstance(value, Mapping):
+        value = _lookup(value, "slot", "name", "blind_on_deck", "key")
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    norm = _normalize_key(text)
+    if norm in ("small", "smallblind", "blsmall"):
+        return "Small"
+    if norm in ("big", "bigblind", "blbig"):
+        return "Big"
+    if norm in ("boss", "bossblind"):
+        return "Boss"
+    return None
+
+
+def _slot_from_blind_key(key: str | None) -> str | None:
+    if not key:
+        return None
+    if key == "bl_small":
+        return "Small"
+    if key == "bl_big":
+        return "Big"
+    if key.startswith("bl_"):
+        return "Boss"
+    return None
+
+
+def _blind_key_from_value(value: Any) -> str | None:
+    if isinstance(value, Mapping):
+        value = _lookup(value, "key", "blind_key", "id", "name", "label")
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    mapped = _blind_key_from_name(text)
+    if mapped is not None:
+        return mapped
+    if text.lower().startswith("bl_"):
+        return text.lower()
+    return None
+
+
+def _blind_name_from_key(key: str | None) -> str | None:
+    if not key:
+        return None
+    for name, candidate in BLIND_NAME_TO_KEY.items():
+        if candidate == key and not name.lower().startswith("bl_"):
+            return name
+    return None
+
+
+def _has_blind_alias_content(extra_blind: Mapping[str, Any], extra_key: str | None) -> bool:
+    if extra_key is not None:
+        return True
+    if not extra_blind:
+        return False
+    for key in (
+        "key",
+        "blind_key",
+        "id",
+        "name",
+        "label",
+        "slot",
+        "blind_on_deck",
+        "position",
+        "chips_required",
+        "chips",
+        "score",
+        "target",
+        "target_chips",
+        "chipsRequired",
+        "is_boss",
+        "boss",
+        "type",
+        "blind_type",
+        "disabled",
+        "is_disabled",
+        "mouth_hand",
+        "mouthHand",
+        "eye_hands",
+        "eyeHands",
+    ):
+        if key in extra_blind:
+            value = extra_blind[key]
+            if value is not None and not _is_empty_alias_value(value):
+                return True
+    return False
+
+
+def _blind_on_deck_from_gamestate(gamestate: Mapping[str, Any]) -> str | None:
+    raw = _nested_public_lookup(
+        gamestate,
+        "blind_on_deck",
+        "blind_on_deck_name",
+        "on_deck",
+        containers=("round", "round_info", "current_round", "round_resets"),
+    )
+    slot = _normalize_blind_slot(raw)
+    if slot is not None:
+        return slot
+    round_resets = _as_mapping(gamestate.get("round_resets"))
+    return _normalize_blind_slot(
+        _lookup(round_resets, "blind_on_deck", "on_deck")
+    )
+
+
+def _upcoming_boss_key_from_gamestate(gamestate: Mapping[str, Any]) -> str | None:
+    raw = _nested_public_lookup(
+        gamestate,
+        "upcoming_boss_key",
+        "boss_key",
+        "next_boss_key",
+        containers=("round", "round_info", "current_round", "round_resets"),
+    )
+    key = _blind_key_from_value(raw)
+    if key in ("bl_small", "bl_big"):
+        key = None
+    if key is not None:
+        return key
+    blinds = _as_mapping(gamestate.get("blinds"))
+    boss = _as_mapping(blinds.get("boss")) or _as_mapping(blinds.get("Boss"))
+    if not boss:
+        round_resets = _as_mapping(
+            _lookup(
+                gamestate,
+                "round_resets",
+                default=_lookup(
+                    _as_mapping(gamestate.get("round")), "round_resets"
+                ),
+            )
+        )
+        choices = _as_mapping(
+            _lookup(round_resets, "blind_choices", "blindChoices")
+        )
+        if choices:
+            boss = _as_mapping(_lookup(choices, "Boss", "boss"))
+            raw_choice = _lookup(choices, "Boss", "boss")
+            if not boss and raw_choice is not None:
+                key = _blind_key_from_value(raw_choice)
+                if key in ("bl_small", "bl_big"):
+                    key = None
+                return key
+    raw_key = _lookup(boss, "key", "blind_key", "id")
+    key = _blind_key_from_value(raw_key)
+    if key is None:
+        key = _blind_key_from_value(_lookup(boss, "name", "label"))
+    if key is None:
+        key = _blind_key_from_name(_to_str(_lookup(boss, "name", "label", default="")))
+    if key in ("bl_small", "bl_big"):
+        return None
+    return key
+
+
+def _tag_key_from_item(item: Any) -> str | None:
+    if item is None:
+        return None
+    if isinstance(item, Mapping):
+        raw = _lookup(item, "key", "tag_key", "name", "tag_name", "id", "tag")
+        return _tag_key_from_name(raw) if raw is not None else None
+    if isinstance(item, (str, int, float)):
+        return _tag_key_from_name(item)
+    return None
+
+
+def _tag_items_from_raw(raw: Any) -> list[Any]:
+    if raw is None or isinstance(raw, (str, bytes)):
+        return []
+    if isinstance(raw, Mapping):
+        if any(k in raw for k in ("key", "tag_key", "name", "tag_name", "id")):
+            return [raw]
+        for wrap_key in ("tags", "held_tags", "blind_tags", "items"):
+            wrapped = raw.get(wrap_key)
+            if isinstance(wrapped, (list, tuple)):
+                return list(wrapped)
+        values = [v for v in raw.values() if v is not None]
+        if values and all(isinstance(v, (str, Mapping)) for v in values):
+            return values
+        return [k for k in raw.keys() if _tag_key_from_item(k) is not None]
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    return []
+
+
+def _coerce_tag_list(
+    raw: Any,
+    *,
+    max_items: int | None = None,
+    preserve_unknown_strings: bool = False,
+) -> list[str | None]:
+    if isinstance(raw, (str, bytes)):
+        return [None] * max_items if max_items is not None else []
+    items = _tag_items_from_raw(raw)
+    out: list[str | None] = []
+    for item in items:
+        key = _tag_key_from_item(item)
+        if key is None and preserve_unknown_strings and isinstance(item, str):
+            text = item.strip()
+            if text:
+                key = text
+        if key is not None:
+            out.append(key)
+        elif max_items is not None:
+            out.append(None)
+    if max_items is not None:
+        out = out[:max_items]
+        while len(out) < max_items:
+            out.append(None)
+    return out
+
+
+def _parse_blind_tags_provided(raw: Any) -> list[str | None] | None:
+    """Parse explicit blind_tags payload variants; None when not explicitly provided."""
+    if raw is None or isinstance(raw, (str, bytes)):
+        return None
+    if isinstance(raw, Mapping):
+        if any(k in raw for k in ("Small", "small", "Big", "big")):
+            def _slot_tag(slot_value: Any) -> str | None:
+                if isinstance(slot_value, str):
+                    return _tag_key_from_item(slot_value)
+                parsed = _coerce_tag_list(slot_value, max_items=1)
+                return parsed[0] if parsed else None
+
+            small = _lookup(raw, "Small", "small")
+            big = _lookup(raw, "Big", "big")
+            return [_slot_tag(small), _slot_tag(big)]
+        return None
+    if isinstance(raw, (list, tuple)):
+        return _coerce_tag_list(raw, max_items=2)
+    return None
+
+
+def _held_tags_from_gamestate(gamestate: Mapping[str, Any]) -> list[str]:
+    raw = _nested_public_lookup(
+        gamestate,
+        "held_tags",
+        "owned_tags",
+        "tags",
+        containers=("run", "round", "round_info", "current_round"),
+    )
+    parsed = _coerce_tag_list(raw, preserve_unknown_strings=True)
+    return [tag for tag in parsed if tag is not None]
+
+
 def _public_played_hand_count(snapshot: Mapping[str, Any] | None) -> float:
     if not isinstance(snapshot, Mapping):
         return 0.0
@@ -2315,81 +2588,273 @@ class StateTranslator:
             ("Big", "big"),
             ("Boss", "boss"),
         )
+        slot_objs: dict[str, Mapping[str, Any]] = {}
+        slot_statuses: dict[str, str] = {}
+        for slot_name, key in ordered:
+            obj = _as_mapping(blinds.get(key))
+            if not obj:
+                for alias in (slot_name, slot_name.upper()):
+                    obj = _as_mapping(blinds.get(alias))
+                    if obj:
+                        break
+            slot_objs[slot_name] = obj
+            slot_statuses[slot_name] = _to_str(
+                _lookup(obj, "status", "state", default="")
+            ).strip().upper()
+
         active_slot: str | None = None
-        active_obj: Mapping[str, Any] = {}
+        active_status = ""
         # Prefer CURRENT (active round), then SELECT (blind selection screen).
         for wanted in ("CURRENT", "SELECT"):
-            for slot_name, key in ordered:
-                obj = _as_mapping(blinds.get(key))
-                if _to_str(obj.get("status", "")).strip().upper() == wanted:
-                    active_slot, active_obj = slot_name, obj
+            for slot_name, _key in ordered:
+                if slot_statuses[slot_name] == wanted:
+                    active_slot, active_status = slot_name, wanted
                     break
             if active_slot is not None:
                 break
+        fallback_slot: str | None = None
         if active_slot is None:
             # No active blind: preserve the last decided slot mirroring G.GAME.blind_on_deck.
-            for slot_name, key in ordered:
-                obj = _as_mapping(blinds.get(key))
-                status = _to_str(obj.get("status", "")).strip().upper()
-                if status in ("DEFEATED", "SKIPPED"):
-                    active_slot = slot_name
-            active_obj = {}
-        blind_view: dict[str, Any] | None = None
-        if phase == "selecting_hand" and active_slot is not None:
-            slot_key = {"Small": "small", "Big": "big", "Boss": "boss"}[active_slot]
-            obj = _as_mapping(blinds.get(slot_key))
-            if not obj:
-                obj = active_obj
-            raw_name = _to_str(obj.get("name", ""))
-            raw_key = _lookup(obj, "key")
-            mapped_key = BLIND_NAME_TO_KEY.get(_to_str(raw_key)) if raw_key is not None else None
-            if mapped_key is None:
-                mapped_key = _blind_key_from_name(raw_name)
-            if mapped_key is None and active_slot in ("Small", "Big"):
-                mapped_key = "bl_small" if active_slot == "Small" else "bl_big"
-            is_boss = (
-                _to_str(obj.get("type", "")).strip().upper() == "BOSS" or active_slot == "Boss"
+            for slot_name, _key in ordered:
+                if slot_statuses[slot_name] in ("DEFEATED", "SKIPPED"):
+                    fallback_slot = slot_name
+
+        extra_blind_raw = _nested_public_lookup(
+            gamestate,
+            "blind",
+            "active_blind",
+            containers=("round", "round_info", "current_round"),
+        )
+        extra_blind = _as_mapping(extra_blind_raw)
+        extra_blind_key = (
+            _blind_key_from_value(extra_blind_raw)
+            if extra_blind_raw is not None and not isinstance(extra_blind_raw, Mapping)
+            else None
+        )
+        if extra_blind and extra_blind_key is None:
+            extra_blind_key = _blind_key_from_value(
+                _lookup(extra_blind, "key", "blind_key", "name", "label")
             )
-            extra_blind = _as_mapping(gamestate.get("blind"))
+        explicit_on_deck = _blind_on_deck_from_gamestate(gamestate)
+        alias_has_content = _has_blind_alias_content(extra_blind, extra_blind_key)
+
+        source_slot: str | None = None
+        source_kind: str | None = None
+        explicit_upcoming: Any = None
+        if active_slot is not None:
+            source_slot = active_slot
+            source_kind = active_status.lower() or "active"
+        elif alias_has_content:
+            source_kind = "alias"
+            alias_slot = _normalize_blind_slot(
+                _lookup(extra_blind, "slot", "blind_on_deck", "position")
+            )
+            if alias_slot is None:
+                alias_slot = explicit_on_deck
+            if alias_slot is None:
+                alias_slot = _slot_from_blind_key(extra_blind_key)
+            source_slot = alias_slot
+        elif phase == "selecting_hand" and fallback_slot is not None:
+            source_slot = fallback_slot
+            source_kind = "fallback_selecting_hand"
+        elif explicit_on_deck is not None:
+            on_deck_status = slot_statuses.get(explicit_on_deck, "")
+            if on_deck_status not in ("DEFEATED", "SKIPPED") and (
+                on_deck_status != "" or explicit_on_deck == "Boss"
+            ):
+                source_slot = explicit_on_deck
+                source_kind = "explicit_on_deck"
+        else:
+            explicit_upcoming = _nested_public_lookup(
+                gamestate,
+                "upcoming_boss_key",
+                "boss_key",
+                "next_boss_key",
+                containers=("round", "round_info", "current_round", "round_resets"),
+            )
+            boss_obj = slot_objs.get("Boss", {})
+            boss_has_alias = any(
+                key in boss_obj
+                for key in (
+                    "key",
+                    "blind_key",
+                    "is_boss",
+                    "boss",
+                    "disabled",
+                    "chips_required",
+                    "target",
+                )
+            )
+            if phase in ("blind_select", "shop") and (
+                _blind_key_from_value(explicit_upcoming) is not None or boss_has_alias
+            ):
+                source_slot = "Boss"
+                source_kind = "upcoming_boss"
+
+        blind_view: dict[str, Any] | None = None
+        if source_kind is not None and (source_slot is not None or source_kind == "alias"):
+            if source_kind == "alias":
+                primary = extra_blind
+                secondary = slot_objs.get(source_slot or "", {})
+            elif source_kind == "upcoming_boss":
+                primary = slot_objs.get("Boss", {})
+                secondary = extra_blind
+            else:
+                primary = slot_objs.get(source_slot or "", {})
+                secondary = extra_blind
+            if not isinstance(primary, Mapping):
+                primary = {}
+            if not isinstance(secondary, Mapping):
+                secondary = {}
+
+            slot_for_view = source_slot
+            slot_from_primary = _normalize_blind_slot(
+                _lookup(primary, "slot", "blind_on_deck", "position")
+            )
+            if slot_from_primary is not None and (
+                source_kind == "alias" or slot_for_view is None
+            ):
+                slot_for_view = slot_from_primary
+            raw_name = _to_str(
+                _lookup(
+                    primary,
+                    "name",
+                    "label",
+                    default=_lookup(secondary, "name", "label", default=""),
+                )
+            )
+            raw_key = _lookup(
+                primary,
+                "key",
+                "blind_key",
+                "id",
+                default=_lookup(secondary, "key", "blind_key", "id"),
+            )
+            mapped_key = _blind_key_from_value(raw_key)
+            if mapped_key is None:
+                mapped_key = _blind_key_from_value(raw_name)
+            if mapped_key is None and extra_blind_key is not None:
+                mapped_key = extra_blind_key
+            if source_kind == "alias" and extra_blind_key is not None:
+                mapped_key = extra_blind_key
+            if source_kind == "upcoming_boss":
+                explicit_key = _blind_key_from_value(explicit_upcoming)
+                if explicit_key is not None:
+                    mapped_key = explicit_key
+            if mapped_key is None and slot_for_view in ("Small", "Big"):
+                mapped_key = "bl_small" if slot_for_view == "Small" else "bl_big"
+            if mapped_key is None and slot_for_view == "Boss":
+                mapped_key = _upcoming_boss_key_from_gamestate(gamestate)
+            if source_kind in ("alias", "upcoming_boss", "explicit_on_deck"):
+                derived_name = _blind_name_from_key(mapped_key)
+                if derived_name and (
+                    not raw_name or _blind_key_from_value(raw_name) != mapped_key
+                ):
+                    raw_name = derived_name
+            type_upper = _to_str(
+                _lookup(
+                    primary,
+                    "type",
+                    "blind_type",
+                    default=_lookup(secondary, "type", "blind_type", default=""),
+                )
+            ).strip().upper()
+            default_is_boss = type_upper == "BOSS" or slot_for_view == "Boss"
+            raw_is_boss = _lookup(
+                primary,
+                "is_boss",
+                "boss",
+                default=_lookup(secondary, "is_boss", "boss"),
+            )
+            is_boss = (
+                _to_bool(raw_is_boss, default_is_boss)
+                if raw_is_boss is not None
+                else default_is_boss
+            )
+            if slot_for_view is None and is_boss:
+                slot_for_view = "Boss"
+            if mapped_key is None and slot_for_view == "Boss":
+                mapped_key = _upcoming_boss_key_from_gamestate(gamestate)
+            if not raw_name:
+                raw_name = _blind_name_from_key(mapped_key) or ""
             disabled = _to_bool(
-                _lookup(obj, "disabled", default=_lookup(extra_blind, "disabled")),
+                _lookup(
+                    primary,
+                    "disabled",
+                    "is_disabled",
+                    default=_lookup(secondary, "disabled", "is_disabled"),
+                ),
                 False,
             )
-            mouth_hand = _lookup(obj, "mouth_hand", default=_lookup(extra_blind, "mouth_hand"))
-            eye_raw = _lookup(obj, "eye_hands", default=_lookup(extra_blind, "eye_hands"))
+            raw_chips = _lookup(
+                primary,
+                "chips_required",
+                "chips",
+                "score",
+                "target",
+                "target_chips",
+                "chipsRequired",
+                default=_lookup(
+                    secondary,
+                    "chips_required",
+                    "chips",
+                    "score",
+                    "target",
+                    "target_chips",
+                    "chipsRequired",
+                ),
+            )
+            mouth_hand = _lookup(
+                primary,
+                "mouth_hand",
+                "mouthHand",
+                default=_lookup(secondary, "mouth_hand", "mouthHand"),
+            )
+            eye_raw = _lookup(
+                primary,
+                "eye_hands",
+                "eyeHands",
+                default=_lookup(secondary, "eye_hands", "eyeHands"),
+            )
             eye_hands = [_to_str(v) for v in _as_list(eye_raw) if v is not None]
             blind_view = {
                 "key": mapped_key,
-                "name": raw_name or (active_slot + " Blind"),
-                "slot": active_slot,
-                "chips_required": _to_float(obj.get("score"), 0.0),
+                "name": raw_name or ((slot_for_view + " Blind") if slot_for_view else "Blind"),
+                "slot": slot_for_view,
+                "chips_required": _to_float(raw_chips, 0.0),
                 "is_boss": is_boss,
                 "disabled": disabled,
                 "mouth_hand": _to_str(mouth_hand) if mouth_hand is not None else None,
                 "eye_hands": eye_hands,
             }
-        return active_slot, blind_view
+            if slot_for_view is not None and source_kind == "alias":
+                fallback_slot = slot_for_view
+        if active_slot is not None:
+            return active_slot, blind_view
+        if source_kind == "alias" and blind_view is not None and blind_view.get("slot"):
+            return str(blind_view["slot"]), blind_view
+        if source_kind in ("explicit_on_deck", "upcoming_boss") and source_slot is not None:
+            return source_slot, blind_view
+        return fallback_slot, blind_view
 
     def _blind_tags(self, gamestate: Mapping[str, Any]) -> list[str | None]:
-        provided = gamestate.get("blind_tags")
-        if isinstance(provided, (list, tuple)):
-            out: list[str | None] = []
-            for item in provided[:2]:
-                if item is None:
-                    out.append(None)
-                else:
-                    out.append(_tag_key_from_name(item))
-            while len(out) < 2:
-                out.append(None)
-            return out
+        provided = _nested_public_lookup(
+            gamestate,
+            "blind_tags",
+            "skip_tags",
+            containers=("round", "round_info", "current_round", "round_resets"),
+        )
+        parsed = _parse_blind_tags_provided(provided)
+        if parsed is not None:
+            return parsed
         blinds = _as_mapping(gamestate.get("blinds"))
-        out = []
+        out: list[str | None] = []
         for slot_key in ("small", "big"):
             obj = _as_mapping(blinds.get(slot_key))
-            raw = _lookup(obj, "tag_key", "tag")
-            if raw is None:
-                raw = obj.get("tag_name")
-            tag_key = _tag_key_from_name(raw) if raw else None
+            if not obj:
+                obj = _as_mapping(blinds.get(slot_key.capitalize()))
+            raw = _lookup(obj, "tag_key", "tag", "tag_name", "tagKey", "tagName")
+            tag_key = _tag_key_from_item(raw) if raw is not None else None
             out.append(tag_key)
         return out
 
@@ -2548,24 +3013,12 @@ class StateTranslator:
         deck_summary = self._deck_summary(gamestate, cards_raw)
 
         active_slot, blind_view = self._blind_slot_and_view(gamestate, phase)
-        blind_on_deck_provided = _lookup(gamestate, "blind_on_deck")
-        if blind_on_deck_provided is not None:
-            blind_on_deck = _to_str(blind_on_deck_provided) or None
+        blind_on_deck_alias = _blind_on_deck_from_gamestate(gamestate)
+        if blind_on_deck_alias is not None:
+            blind_on_deck = blind_on_deck_alias
         else:
             blind_on_deck = active_slot
-        upcoming_raw = _lookup(gamestate, "upcoming_boss_key")
-        if upcoming_raw is not None:
-            upcoming_boss_key = _to_str(upcoming_raw) or None
-        else:
-            blinds = _as_mapping(gamestate.get("blinds"))
-            boss = _as_mapping(blinds.get("boss"))
-            raw_key = _lookup(boss, "key")
-            if raw_key is not None:
-                upcoming_boss_key = _to_str(raw_key) or None
-            else:
-                upcoming_boss_key = _blind_key_from_name(_to_str(boss.get("name", "")))
-                if upcoming_boss_key in ("bl_small", "bl_big"):
-                    upcoming_boss_key = None
+        upcoming_boss_key = _upcoming_boss_key_from_gamestate(gamestate)
 
         joker_limit = _to_int(
             _lookup(gamestate, "joker_limit", default=_lookup(jokers_area, "limit", default=5)),
@@ -2588,12 +3041,7 @@ class StateTranslator:
         round_played_hands = self._round_played_hands(gamestate)
         used_vouchers = self._used_vouchers(gamestate)
         blind_tags = self._blind_tags(gamestate)
-        held_tags_raw = _lookup(gamestate, "held_tags")
-        held_tags = (
-            [_to_str(t) for t in _as_list(held_tags_raw) if t is not None]
-            if held_tags_raw is not None
-            else []
-        )
+        held_tags = _held_tags_from_gamestate(gamestate)
 
         # Deterministic public deck/stake modifiers (mirrors balatro-core extract defaults).
         derived_no_interest = back == "b_green"
@@ -2612,17 +3060,78 @@ class StateTranslator:
         derived_bankrupt_at = -20 * joker_keys.count("j_credit_card")
 
         def pick(key: str, derived: Any) -> Any:
-            value = gamestate.get(key)
+            value = _nested_public_lookup(
+                gamestate,
+                key,
+                containers=("round", "round_info", "current_round", "sim", "run"),
+            )
             return value if value is not None else derived
 
-        round_idol_suit = _lookup(gamestate, "round_idol_suit")
-        round_idol_rank = _lookup(gamestate, "round_idol_rank")
-        round_mail_rank = _lookup(gamestate, "round_mail_rank")
-        round_ancient_suit = _lookup(gamestate, "round_ancient_suit")
-        round_castle_suit = _lookup(gamestate, "round_castle_suit")
-        round_played = _lookup(gamestate, "round_played_hands")
+        round_idol_suit = _nested_public_lookup(
+            gamestate,
+            "round_idol_suit",
+            "idol_suit",
+            containers=("round", "round_info", "current_round"),
+        )
+        round_idol_rank = _nested_public_lookup(
+            gamestate,
+            "round_idol_rank",
+            "idol_rank",
+            containers=("round", "round_info", "current_round"),
+        )
+        round_mail_rank = _nested_public_lookup(
+            gamestate,
+            "round_mail_rank",
+            "mail_rank",
+            containers=("round", "round_info", "current_round"),
+        )
+        round_ancient_suit = _nested_public_lookup(
+            gamestate,
+            "round_ancient_suit",
+            "ancient_suit",
+            containers=("round", "round_info", "current_round"),
+        )
+        round_castle_suit = _nested_public_lookup(
+            gamestate,
+            "round_castle_suit",
+            "castle_suit",
+            containers=("round", "round_info", "current_round"),
+        )
+        round_played = _nested_public_lookup(
+            gamestate,
+            "round_played_hands",
+            containers=("round", "round_info", "current_round"),
+        )
         if round_played is not None:
             round_played_hands = self._round_played_hands(gamestate)
+
+        free_rerolls_raw = _nested_public_lookup(
+            gamestate,
+            "free_rerolls",
+            "free_reroll",
+            containers=("round", "round_info", "current_round", "sim", "run"),
+        )
+        pack_choices_raw = _nested_public_lookup(
+            gamestate,
+            "pack_choices_left",
+            "pack_choices",
+            "pack_choices_remaining",
+            containers=("round", "round_info", "current_round", "pack"),
+        )
+        if pack_choices_raw is None:
+            pack_choices_raw = _nested_public_lookup(
+                gamestate,
+                "choices_remaining",
+                "choices_left",
+                "choices",
+                containers=("pack",),
+            )
+        shop_free_raw = _nested_public_lookup(
+            gamestate,
+            "shop_free",
+            "free_shop",
+            containers=("sim", "round", "round_info", "current_round"),
+        )
 
         snapshot: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
@@ -2685,10 +3194,14 @@ class StateTranslator:
             "upcoming_boss_key": upcoming_boss_key,
             "blind_tags": blind_tags,
             "used_vouchers": used_vouchers,
-            "free_rerolls": max(0, _to_int(pick("free_rerolls", 0), 0)),
+            "free_rerolls": max(
+                0, _to_int(free_rerolls_raw if free_rerolls_raw is not None else 0, 0)
+            ),
             "held_tags": held_tags,
             "blind_on_deck": blind_on_deck,
-            "pack_choices_left": max(0, _to_int(pick("pack_choices_left", 0), 0)),
+            "pack_choices_left": max(
+                0, _to_int(pack_choices_raw if pack_choices_raw is not None else 0, 0)
+            ),
             "last_tarot_planet": (
                 _to_str(_lookup(gamestate, "last_tarot_planet"))
                 if _lookup(gamestate, "last_tarot_planet") is not None
@@ -2739,7 +3252,9 @@ class StateTranslator:
             "unused_discards": max(0, _to_int(pick("unused_discards", 0), 0)),
             "hand_size": max(0, hand_size),
             "bankrupt_at": _to_int(pick("bankrupt_at", derived_bankrupt_at), 0),
-            "shop_free": _to_bool(pick("shop_free", False), False),
+            "shop_free": _to_bool(
+                shop_free_raw if shop_free_raw is not None else False, False
+            ),
             "back": back,
             "no_blind_reward_small": _to_bool(
                 pick("no_blind_reward_small", stake >= 2), stake >= 2

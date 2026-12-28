@@ -559,6 +559,7 @@ class TokenTransformerPolicy:
         self.model.eval()
         self.last_card_target_info: dict[str, Any] = {}
         self.last_reroll_guard_info: dict[str, Any] = {}
+        self.last_timing_info: dict[str, float] = {}
         self.rerolls_this_shop: int = 0
         self._last_phase: str = ""
         self._last_shop_key: tuple[Any, ...] | None = None
@@ -737,6 +738,10 @@ class TokenTransformerPolicy:
         t0 = time.perf_counter()
         self.last_card_target_info = {}
         self.last_reroll_guard_info = {}
+        self.last_timing_info = {}
+        probe_ms = 0.0
+        subset_ms = 0.0
+        model_ms = 0.0
         phase = str(snapshot.get("phase") or "")
         is_selecting = phase == "selecting_hand"
         is_shop = phase == "shop"
@@ -751,13 +756,16 @@ class TokenTransformerPolicy:
             self.rerolls_this_shop = 0
             self._last_shop_key = None
         if physics_hint is None or probe_detail is None:
+            t_probe0 = time.perf_counter()
             computed_hint, computed_detail = compute_physics_probe_py(snapshot, mask)
+            probe_ms = (time.perf_counter() - t_probe0) * 1000.0
             if physics_hint is None:
                 physics_hint = computed_hint
             if probe_detail is None:
                 probe_detail = computed_detail
 
         if is_selecting:
+            t_subset0 = time.perf_counter()
             if play_subsets is None and (
                 combat is None or self.enable_subset_scorer or self.use_physics_skip
             ):
@@ -766,6 +774,7 @@ class TokenTransformerPolicy:
                 combat = play_subsets.get("combat")
             if disc_subsets is None and self.enable_subset_scorer:
                 disc_subsets = build_discard_subsets_py(snapshot, mask)
+            subset_ms = (time.perf_counter() - t_subset0) * 1000.0
 
         boss_detail: dict[str, float] | None = None
         if boss_impact is None:
@@ -810,6 +819,7 @@ class TokenTransformerPolicy:
         play_count = int(play_bundle.get("count", 0))
         disc_count = int(disc_bundle.get("count", 0))
 
+        t_model0 = time.perf_counter()
         with torch.no_grad():
             g_t = torch.tensor([payload["global"]], dtype=torch.float32, device=self.device)
             groups_t = [
@@ -887,6 +897,7 @@ class TokenTransformerPolicy:
                     decoded = _bitmask_to_indices(d_mask)
                     if decoded:
                         chosen_disc_indices = decoded
+        model_ms = (time.perf_counter() - t_model0) * 1000.0
 
         proposals: list[ActionProposal] = []
         chosen_action: list[Any] | None = None
@@ -929,6 +940,7 @@ class TokenTransformerPolicy:
                     slot_t = torch.tensor(
                         [slot], dtype=torch.long, device=self.device
                     )
+                    t_target0 = time.perf_counter()
                     with torch.no_grad():
                         target_bits_t, _card_lp, _card_ent = (
                             self.model.sample_pointer_card_targets(
@@ -945,6 +957,7 @@ class TokenTransformerPolicy:
                                 action_mode="argmax",
                             )
                         )
+                    model_ms += (time.perf_counter() - t_target0) * 1000.0
                     card_target_mask = int(target_bits_t[0].item()) & 0xFFFF
                     target_indices = decode_target_mask(card_target_mask)
                     target_source = "model"
@@ -1063,6 +1076,11 @@ class TokenTransformerPolicy:
                 }
         self._last_phase = phase
         latency_ms = (time.perf_counter() - t0) * 1000.0
+        self.last_timing_info = {
+            "probe_ms": float(probe_ms),
+            "subset_ms": float(subset_ms),
+            "model_ms": float(model_ms),
+        }
         decision = ActionDecision(
             schema_version=SCHEMA_VERSION,
             mode=mode,

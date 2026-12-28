@@ -467,6 +467,14 @@ def _append_jsonl(path: str | None, record: dict[str, Any]) -> None:
         fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
 
 
+def _safe_nonneg_ms(value: Any) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return out if math.isfinite(out) and out >= 0.0 else 0.0
+
+
 def _state_summary(snapshot: dict[str, Any]) -> dict[str, Any]:
     return {
         "phase": snapshot.get("phase"),
@@ -1541,6 +1549,10 @@ def _run_agent_locked(
     top_candidates: list[dict[str, Any]] = []
     recent_actions: list[str] = []
     last_inference_ms = 0.0
+    last_probe_ms = 0.0
+    last_subset_ms = 0.0
+    last_model_ms = 0.0
+    last_rpc_ms = 0.0
     last_phase = "-"
     last_ante = 1
     last_round = 0
@@ -1613,6 +1625,10 @@ def _run_agent_locked(
                     max(0.0, restart_backoff_until - time.monotonic()), 3
                 ),
                 "inference_ms": round(float(last_inference_ms), 2),
+                "probe_ms": round(float(last_probe_ms), 2),
+                "subset_ms": round(float(last_subset_ms), 2),
+                "model_ms": round(float(last_model_ms), 2),
+                "rpc_ms": round(float(last_rpc_ms), 2),
                 "deck": last_deck if last_deck is not None else str(args.deck),
                 "stake": last_stake if last_stake is not None else str(args.stake),
                 "joker_reorders_attempted": int(
@@ -2497,6 +2513,9 @@ def _run_agent_locked(
                             "state": summary,
                             "action": None,
                             "inference_ms": 0.0,
+                            "probe_ms": 0.0,
+                            "subset_ms": 0.0,
+                            "model_ms": 0.0,
                             "rpc_ms": round(gamestate_rpc_ms, 3),
                             "dry_run": bool(args.dry_run),
                             "terminal": True,
@@ -2671,9 +2690,14 @@ def _run_agent_locked(
                 reordered_this_state = False
                 last_reorder_state_fp = None
 
+            probe_ms = 0.0
+            subset_ms = 0.0
+            model_ms = 0.0
             try:
                 t_inf0 = time.perf_counter()
+                t_probe0 = time.perf_counter()
                 physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
+                probe_ms = _safe_nonneg_ms((time.perf_counter() - t_probe0) * 1000.0)
                 decision = policy.decide(
                     snapshot,
                     mask,
@@ -2682,6 +2706,14 @@ def _run_agent_locked(
                     physics_hint=physics_hint,
                     probe_detail=probe_detail,
                 )
+                policy_timing = getattr(policy, "last_timing_info", None)
+                if isinstance(policy_timing, Mapping):
+                    subset_ms = _safe_nonneg_ms(policy_timing.get("subset_ms", 0.0))
+                    model_ms = _safe_nonneg_ms(policy_timing.get("model_ms", 0.0))
+                    probe_ms = max(
+                        probe_ms,
+                        _safe_nonneg_ms(policy_timing.get("probe_ms", 0.0)),
+                    )
                 inference_ms = (time.perf_counter() - t_inf0) * 1000.0
             except Exception as exc:
                 print(
@@ -2695,6 +2727,10 @@ def _run_agent_locked(
                         "step": step,
                         "state": summary,
                         "error": f"inference: {type(exc).__name__}: {exc}",
+                        "probe_ms": round(probe_ms, 3),
+                        "subset_ms": round(subset_ms, 3),
+                        "model_ms": round(model_ms, 3),
+                        "rpc_ms": round(gamestate_rpc_ms, 3),
                     },
                 )
                 exit_code = 1
@@ -2770,6 +2806,9 @@ def _run_agent_locked(
                             "model_action": decision.action,
                             "action": None,
                             "inference_ms": round(inference_ms, 3),
+                            "probe_ms": round(probe_ms, 3),
+                            "subset_ms": round(subset_ms, 3),
+                            "model_ms": round(model_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
                             "dry_run": bool(args.dry_run),
                             "error": note,
@@ -2876,6 +2915,10 @@ def _run_agent_locked(
                         reroll_guard_info.get("guard_overridden", False)
                     )
                     last_inference_ms = inference_ms
+                    last_probe_ms = probe_ms
+                    last_subset_ms = subset_ms
+                    last_model_ms = model_ms
+                    last_rpc_ms = gamestate_rpc_ms
                     recent_actions = [last_action_label, *recent_actions][:3]
                     _emit_hud("PAUSED" if paused else "RUNNING")
                     _append_jsonl(
@@ -2906,6 +2949,9 @@ def _run_agent_locked(
                             "joker_reorder_counters": dict(joker_reorder_stats),
                             "p_win": decision.p_win,
                             "inference_ms": round(inference_ms, 3),
+                            "probe_ms": round(probe_ms, 3),
+                            "subset_ms": round(subset_ms, 3),
+                            "model_ms": round(model_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
                             "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
                             "action_rpc_ms": 0.0,
@@ -3159,6 +3205,9 @@ def _run_agent_locked(
                         "joker_reorder_counters": dict(joker_reorder_stats),
                         "p_win": decision.p_win,
                         "inference_ms": round(inference_ms, 3),
+                        "probe_ms": round(probe_ms, 3),
+                        "subset_ms": round(subset_ms, 3),
+                        "model_ms": round(model_ms, 3),
                         "rpc_ms": round(total_rpc_ms, 3),
                         "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
                         "action_rpc_ms": round(action_rpc_ms, 3),
@@ -3242,6 +3291,10 @@ def _run_agent_locked(
                     reroll_guard_info.get("guard_overridden", False)
                 )
                 last_inference_ms = inference_ms
+                last_probe_ms = probe_ms
+                last_subset_ms = subset_ms
+                last_model_ms = model_ms
+                last_rpc_ms = total_rpc_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")
                 action_succeeded = True

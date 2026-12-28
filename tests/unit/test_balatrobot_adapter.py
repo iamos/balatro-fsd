@@ -1063,6 +1063,240 @@ class StateTranslatorUnitTest(unittest.TestCase):
             with self.assertRaises(StateTranslationError):
                 self.translator.translate({"state": raw})
 
+    def test_blind_view_and_boss_info_retained_all_phases(self) -> None:
+        # blind_select SELECT slot now retains the on-deck blind view + target chips.
+        gs_select = _base_gamestate(
+            state="BLIND_SELECT",
+            blinds=_blinds(small_status="SELECT"),
+            round_num=0,
+            ante_num=1,
+        )
+        snap_select, _mask = self.translator.translate(gs_select)
+        validate_snapshot_dict(snap_select)
+        self.assertEqual(
+            snap_select["blind"],
+            {
+                "key": "bl_small",
+                "name": "Small Blind",
+                "slot": "Small",
+                "chips_required": 300.0,
+                "is_boss": False,
+                "disabled": False,
+                "mouth_hand": None,
+                "eye_hands": [],
+            },
+        )
+        self.assertEqual(snap_select["blind_chips"], 300.0)
+        self.assertEqual(snap_select["blind_on_deck"], "Small")
+
+        # Boss SELECT with alias disabled/mouth/eye details is retained phase-independently.
+        gs_boss = _base_gamestate(
+            state="BLIND_SELECT",
+            blinds=_blinds(
+                small_status="DEFEATED",
+                boss_status="SELECT",
+                boss_name="The Mouth",
+                boss_score=1000.0,
+            ),
+            round_num=0,
+            ante_num=1,
+        )
+        gs_boss["blind"] = {
+            "disabled": True,
+            "mouth_hand": "Flush",
+            "eye_hands": ["Pair", "Flush"],
+        }
+        snap_boss, _ = self.translator.translate(gs_boss)
+        validate_snapshot_dict(snap_boss)
+        self.assertEqual(snap_boss["blind"]["key"], "bl_mouth")
+        self.assertEqual(snap_boss["blind"]["name"], "The Mouth")
+        self.assertEqual(snap_boss["blind"]["slot"], "Boss")
+        self.assertEqual(snap_boss["blind"]["chips_required"], 1000.0)
+        self.assertTrue(snap_boss["blind"]["is_boss"])
+        self.assertTrue(snap_boss["blind"]["disabled"])
+        self.assertEqual(snap_boss["blind"]["mouth_hand"], "Flush")
+        self.assertEqual(snap_boss["blind"]["eye_hands"], ["Pair", "Flush"])
+        self.assertEqual(snap_boss["blind_chips"], 1000.0)
+
+        # Shop with canonical blind alias retains upcoming/active boss key & target chips.
+        gs_shop_alias = _base_gamestate(
+            state="SHOP",
+            blinds=_blinds(small_status="DEFEATED"),
+        )
+        gs_shop_alias["blind"] = {
+            "key": "bl_needle",
+            "name": "The Needle",
+            "slot": "Boss",
+            "chips_required": 300.0,
+            "is_boss": True,
+            "disabled": False,
+        }
+        snap_alias, mask_alias = self.translator.translate(gs_shop_alias)
+        validate_snapshot_dict(snap_alias)
+        validate_mask_dict(mask_alias)
+        self.assertEqual(snap_alias["blind"]["key"], "bl_needle")
+        self.assertTrue(snap_alias["blind"]["is_boss"])
+        self.assertFalse(snap_alias["blind"]["disabled"])
+        self.assertEqual(snap_alias["blind"]["chips_required"], 300.0)
+        self.assertEqual(snap_alias["blind_chips"], 300.0)
+        self.assertEqual(snap_alias["blind_on_deck"], "Boss")
+
+        # Shop with nested round.blind_on_deck=Boss retains upcoming boss view.
+        gs_shop_round = _base_gamestate(
+            state="SHOP",
+            blinds=_blinds(
+                small_status="DEFEATED",
+                boss_status="UPCOMING",
+                boss_name="The Wall",
+                boss_score=600.0,
+            ),
+        )
+        gs_shop_round["round"] = dict(gs_shop_round["round"])
+        gs_shop_round["round"]["blind_on_deck"] = "boss"
+        gs_shop_round["round"]["upcoming_boss_key"] = "The Wall"
+        snap_round, _ = self.translator.translate(gs_shop_round)
+        validate_snapshot_dict(snap_round)
+        self.assertEqual(snap_round["blind"]["key"], "bl_wall")
+        self.assertEqual(snap_round["blind"]["name"], "The Wall")
+        self.assertEqual(snap_round["blind"]["slot"], "Boss")
+        self.assertEqual(snap_round["blind"]["chips_required"], 600.0)
+        self.assertTrue(snap_round["blind"]["is_boss"])
+        self.assertEqual(snap_round["blind_chips"], 600.0)
+        self.assertEqual(snap_round["blind_on_deck"], "Boss")
+        self.assertEqual(snap_round["upcoming_boss_key"], "bl_wall")
+
+        # Wrong-type/partial aliases fail safe and never raise.
+        bad_variants = (
+            None,
+            "garbage",
+            123,
+            [],
+            {},
+            {"key": [], "score": "bad", "is_boss": "maybe", "eye_hands": "x"},
+            {"disabled": {"nested": 1}},
+        )
+        for bad_blind in bad_variants:
+            gs_bad = _base_gamestate(state="SHOP", blinds={})
+            gs_bad["blind"] = bad_blind
+            gs_bad["blind_on_deck"] = 123
+            gs_bad["upcoming_boss_key"] = []
+            snap_bad, mask_bad = self.translator.translate(gs_bad)
+            validate_snapshot_dict(snap_bad)
+            validate_mask_dict(mask_bad)
+            self.assertIn("blind", snap_bad)
+            if snap_bad["blind"] is not None:
+                self.assertIn(snap_bad["blind"]["is_boss"], (True, False))
+                self.assertIn(snap_bad["blind"]["disabled"], (True, False))
+                self.assertIsInstance(snap_bad["blind"]["eye_hands"], list)
+
+    def test_public_economy_and_tag_fields_alias_matrix(self) -> None:
+        # Present top-level aliases (including pack_choices alias and tag objects).
+        gs = _base_gamestate(state="SHOP", blinds={})
+        gs["free_rerolls"] = 2
+        gs["shop_free"] = True
+        gs["pack_choices"] = 3
+        gs["held_tags"] = ["Double Tag", {"key": "tag_investment"}, None]
+        gs["blind_tags"] = ["Skip Tag", {"name": "Boss Tag"}]
+        snap, mask = self.translator.translate(gs)
+        validate_snapshot_dict(snap)
+        validate_mask_dict(mask)
+        self.assertEqual(snap["free_rerolls"], 2)
+        self.assertTrue(snap["shop_free"])
+        self.assertEqual(snap["pack_choices_left"], 3)
+        self.assertEqual(snap["held_tags"], ["tag_double", "tag_investment"])
+        self.assertEqual(snap["blind_tags"], ["tag_skip", "tag_boss"])
+
+        # pack_choices_left takes precedence over pack_choices alias.
+        gs_prec = copy.deepcopy(gs)
+        gs_prec["pack_choices_left"] = 4
+        gs_prec["pack_choices"] = 1
+        snap_prec, _ = self.translator.translate(gs_prec)
+        self.assertEqual(snap_prec["pack_choices_left"], 4)
+
+        # Nested round/pack/sim/round_resets/fsd alias variants.
+        gs_nested = _base_gamestate(state="SHOP", blinds={})
+        gs_nested["round"] = dict(gs_nested["round"])
+        gs_nested["round"]["free_rerolls"] = 1
+        gs_nested["round"]["pack_choices_left"] = 2
+        gs_nested["sim"] = {"shop_free": True}
+        gs_nested["round_resets"] = {
+            "blind_tags": {"Small": "Skip Tag", "Big": "Double Tag"}
+        }
+        gs_nested["fsd"] = {
+            "held_tags": [{"name": "Investment Tag"}, "tag_skip"],
+            "pack_choices": 1,
+        }
+        snap_nested, _ = self.translator.translate(gs_nested)
+        validate_snapshot_dict(snap_nested)
+        self.assertEqual(snap_nested["free_rerolls"], 1)
+        self.assertTrue(snap_nested["shop_free"])
+        self.assertEqual(snap_nested["pack_choices_left"], 2)
+        self.assertEqual(snap_nested["blind_tags"], ["tag_skip", "tag_double"])
+        self.assertEqual(snap_nested["held_tags"], ["tag_investment", "tag_skip"])
+
+        # Old/partial payloads retain safe defaults.
+        defaults_gs = _base_gamestate(state="SHOP", blinds={})
+        snap_defaults, _ = self.translator.translate(defaults_gs)
+        validate_snapshot_dict(snap_defaults)
+        self.assertEqual(snap_defaults["free_rerolls"], 0)
+        self.assertFalse(snap_defaults["shop_free"])
+        self.assertEqual(snap_defaults["pack_choices_left"], 0)
+        self.assertEqual(snap_defaults["held_tags"], [])
+        self.assertEqual(snap_defaults["blind_tags"], [None, None])
+
+        # Wrong-type matrix: every field must fall back safely without exceptions.
+        wrong_values: tuple[Any, ...] = (
+            None,
+            "bad",
+            123,
+            [],
+            {},
+            True,
+            float("nan"),
+            10**400,
+        )
+        for field in (
+            "free_rerolls",
+            "shop_free",
+            "pack_choices",
+            "pack_choices_left",
+            "held_tags",
+            "blind_tags",
+        ):
+            for bad in wrong_values:
+                gs_bad = _base_gamestate(state="SHOP", blinds={})
+                gs_bad[field] = bad
+                snap_bad, mask_bad = self.translator.translate(gs_bad)
+                validate_snapshot_dict(snap_bad)
+                validate_mask_dict(mask_bad)
+                self.assertIsInstance(snap_bad["free_rerolls"], int)
+                self.assertGreaterEqual(snap_bad["free_rerolls"], 0)
+                self.assertIsInstance(snap_bad["shop_free"], bool)
+                self.assertIsInstance(snap_bad["pack_choices_left"], int)
+                self.assertGreaterEqual(snap_bad["pack_choices_left"], 0)
+                self.assertIsInstance(snap_bad["held_tags"], list)
+                self.assertIsInstance(snap_bad["blind_tags"], list)
+                self.assertEqual(len(snap_bad["blind_tags"]), 2)
+
+        # Nested wrong-type containers also fail safe.
+        gs_nested_bad = _base_gamestate(state="SHOP", blinds={})
+        gs_nested_bad["round"] = {
+            **gs_nested_bad["round"],
+            "free_rerolls": "oops",
+            "pack_choices_left": [],
+        }
+        gs_nested_bad["sim"] = {"shop_free": "nope"}
+        gs_nested_bad["pack"] = {"cards": [], "choices_remaining": "bad"}
+        gs_nested_bad["held_tags"] = {"junk": 1}
+        gs_nested_bad["blind_tags"] = 999
+        snap_nb, _ = self.translator.translate(gs_nested_bad)
+        validate_snapshot_dict(snap_nb)
+        self.assertEqual(snap_nb["free_rerolls"], 0)
+        self.assertFalse(snap_nb["shop_free"])
+        self.assertEqual(snap_nb["pack_choices_left"], 0)
+        self.assertEqual(snap_nb["held_tags"], [])
+        self.assertEqual(snap_nb["blind_tags"], [None, None])
+
     def test_missing_and_empty_fields_are_safe(self) -> None:
         for gs in (
             {},
@@ -2423,6 +2657,9 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                 "method",
                 "params",
                 "inference_ms",
+                "probe_ms",
+                "subset_ms",
+                "model_ms",
                 "rpc_ms",
                 "hand_targets",
                 "target_source",
@@ -2437,7 +2674,15 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             self.assertIsInstance(line["rerolls_this_shop"], int)
             self.assertIsInstance(line["reroll_guard_overridden"], bool)
             self.assertGreaterEqual(line["inference_ms"], 0.0)
-            self.assertGreaterEqual(line["rpc_ms"], 0.0)
+            for latency_key in ("probe_ms", "subset_ms", "model_ms", "rpc_ms"):
+                self.assertIsInstance(line[latency_key], (int, float))
+                self.assertTrue(math.isfinite(line[latency_key]), latency_key)
+                self.assertGreaterEqual(line[latency_key], 0.0, latency_key)
+            self.assertLessEqual(
+                line["probe_ms"] + line["subset_ms"] + line["model_ms"],
+                line["inference_ms"] + 1.0,
+                line,
+            )
             self.assertFalse(line["dry_run"])
 
     def test_dump_gamestate_writes_raw_json_and_sends_no_action(self) -> None:
@@ -2506,7 +2751,97 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         self.assertTrue(lines[0]["dry_run"])
         self.assertIsNotNone(lines[0]["action"])
         self.assertIn("inference_ms", lines[0])
-        self.assertIn("rpc_ms", lines[0])
+        for latency_key in ("probe_ms", "subset_ms", "model_ms", "rpc_ms"):
+            self.assertIn(latency_key, lines[0])
+            self.assertGreaterEqual(lines[0][latency_key], 0.0)
+
+    def test_latency_breakdown_measures_probe_subset_model_sections(self) -> None:
+        from unittest import mock
+
+        import balatro_fsd.strategy.rl_policy as rl_policy_mod
+        import balatro_fsd.training.token_model as token_model_mod
+
+        cli = _load_cli_module()
+        gamestate = _selecting_hand_case()[0]
+        server = MockBalatrobotServer(gamestate=gamestate)
+        self.addCleanup(server.close)
+        log_path = Path(self._tmp.name) / "latency.jsonl"
+        if log_path.exists():
+            log_path.unlink()
+        hud_dir = Path(self._tmp.name) / "latency_hud"
+        hud_dir.mkdir(exist_ok=True)
+        orig_probe = cli.compute_physics_probe_py
+        orig_build_play = rl_policy_mod.build_play_subsets_py
+        orig_forward = token_model_mod.BalatroEntityTokenTransformer.forward
+
+        def slow_probe(*args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.02)
+            return orig_probe(*args, **kwargs)
+
+        def slow_build_play(*args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.02)
+            return orig_build_play(*args, **kwargs)
+
+        def slow_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.02)
+            return orig_forward(self, *args, **kwargs)
+
+        with (
+            mock.patch.object(cli, "compute_physics_probe_py", side_effect=slow_probe),
+            mock.patch.object(
+                rl_policy_mod, "build_play_subsets_py", side_effect=slow_build_play
+            ),
+            mock.patch.object(
+                token_model_mod.BalatroEntityTokenTransformer,
+                "forward",
+                slow_forward,
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--dry-run",
+                    "--log-jsonl",
+                    str(log_path),
+                    "--hud-dir",
+                    str(hud_dir),
+                ]
+            )
+        self.assertEqual(code, 0)
+        lines = [
+            json.loads(line)
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(lines), 1)
+        line = lines[0]
+        for key in ("probe_ms", "subset_ms", "model_ms", "rpc_ms", "inference_ms"):
+            self.assertIn(key, line)
+            self.assertGreaterEqual(line[key], 0.0)
+        self.assertGreaterEqual(line["probe_ms"], 15.0, line)
+        self.assertGreaterEqual(line["subset_ms"], 15.0, line)
+        self.assertGreaterEqual(line["model_ms"], 15.0, line)
+        self.assertGreaterEqual(
+            line["inference_ms"],
+            line["probe_ms"] + line["subset_ms"] + line["model_ms"] - 1.0,
+            line,
+        )
+        hud_state = json.loads(
+            (hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8")
+        )
+        for key in ("probe_ms", "subset_ms", "model_ms", "rpc_ms", "inference_ms"):
+            self.assertIn(key, hud_state)
+            self.assertGreaterEqual(hud_state[key], 0.0)
+        self.assertGreaterEqual(hud_state["probe_ms"], 15.0, hud_state)
+        self.assertGreaterEqual(hud_state["subset_ms"], 15.0, hud_state)
+        self.assertGreaterEqual(hud_state["model_ms"], 15.0, hud_state)
 
     def test_step_mode_executes_after_enter_and_quits_on_eof(self) -> None:
         cli = _load_cli_module()
