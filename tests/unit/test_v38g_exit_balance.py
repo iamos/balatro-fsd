@@ -515,8 +515,9 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         review = CounterfactualSimulator(backend, cfg).evaluate(view, cands)
         self.assertTrue(review.tie_break_applied)
         self.assertEqual(review.best_action.action_type, 3)
-        self.assertFalse(review.accepted)
-        self.assertEqual(review.reject_reason, "tie_break_applied")
+        # Confirmed tie-break emits the fair action-agnostic correction.
+        self.assertTrue(review.accepted)
+        self.assertEqual(review.reject_reason, "tie_break_accepted")
         self.assertAlmostEqual(
             float(review.candidates[1].final_score_ratio), 0.70, places=6
         )
@@ -667,7 +668,7 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         review = CounterfactualSimulator(backend, cfg).evaluate(view, cands)
         # B1 aux clear-rate rescue removed; only action-agnostic tie-break may act.
         self.assertFalse(review.aux_accepted)
-        self.assertFalse(review.accepted)
+        self.assertTrue(review.accepted)
         self.assertTrue(review.tie_break_applied)
         self.assertEqual(review.best_action.action_type, 3)
 
