@@ -76,12 +76,16 @@ from balatro_fsd.training.token_encoder import (
     GLOBAL_TOKEN_DIM_V9,
     GROUP_DIMS,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_DIM_V10,
     GROUP_FLAT_OFFSETS_V8,
+    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    OBS_VERSION_V10,
     PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
@@ -400,6 +404,8 @@ def exit_train_seeds(
 # ---------------------------------------------------------------------------
 def _group_flat_offsets(version: str) -> tuple[int, ...]:
     normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_FLAT_OFFSETS_V10
     if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
         return GROUP_FLAT_OFFSETS_V8
     offsets = [0]
@@ -410,11 +416,15 @@ def _group_flat_offsets(version: str) -> tuple[int, ...]:
 
 def _group_dims(version: str) -> dict[str, int]:
     normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_DIMS_V10
     return GROUP_DIMS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_DIMS
 
 
 def _group_flat_dim(version: str) -> int:
     normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_FLAT_DIM_V10
     if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
         return GROUP_FLAT_DIM_V8
     return _group_flat_offsets(version)[-1]
@@ -422,7 +432,7 @@ def _group_flat_dim(version: str) -> int:
 
 def _global_token_dim(version: str) -> int:
     normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V9:
+    if normalized in (OBS_VERSION_V9, OBS_VERSION_V10):
         return GLOBAL_TOKEN_DIM_V9
     if normalized == OBS_VERSION_V8:
         return GLOBAL_TOKEN_DIM_V8

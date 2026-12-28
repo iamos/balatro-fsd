@@ -236,6 +236,7 @@ end
 function BalatroFSD.serialize_action_mask(snapshot)
     local phase = snapshot.phase
     local g = G.GAME or {}
+    local rr = g.round_resets or {}
     local spendable = (g.dollars or 0) - (g.bankrupt_at or 0)
     local forced_hand_indices = {}
     for _, card in ipairs(snapshot.hand) do
@@ -282,6 +283,20 @@ function BalatroFSD.serialize_action_mask(snapshot)
         end
     end
 
+    local sellable_consumable_indices = {}
+    if G.consumeables and G.consumeables.cards then
+        for i, c in ipairs(G.consumeables.cards) do
+            local ab = c.ability or {}
+            if ab.eternal ~= true then
+                sellable_consumable_indices[#sellable_consumable_indices + 1] = i - 1
+            end
+        end
+    else
+        for _, c in ipairs(snapshot.consumables or {}) do
+            sellable_consumable_indices[#sellable_consumable_indices + 1] = c.index
+        end
+    end
+
     local usable_consumable_indices = {}
     local usable_consumable_choices = {}
     if G.consumeables and G.consumeables.cards then
@@ -310,10 +325,27 @@ function BalatroFSD.serialize_action_mask(snapshot)
     local can_reroll = (phase == "shop" and snapshot.reroll_cost <= spendable)
     local can_next_round = (phase == "shop")
     local can_skip_pack = (phase == "pack_opening")
+    local function has_voucher(key)
+        local used = g.used_vouchers
+        if type(used) ~= "table" then return false end
+        if used[key] ~= nil and used[key] ~= false then return true end
+        for k, v in pairs(used) do
+            if k == key then return true end
+            if type(v) == "string" and v == key then return true end
+            if type(v) == "table" and (v.key == key or v.name == key) then return true end
+        end
+        return false
+    end
+    local boss_rerolled = (rr.boss_rerolled == true) or (g.boss_rerolled == true)
+    local can_reroll_boss = (phase == "blind_select" and spendable >= 10 and (
+        has_voucher("v_retcon")
+        or (has_voucher("v_directors_cut") and not boss_rerolled)
+    ))
 
     local legal_count = 0
     if can_select_blind then legal_count = legal_count + 1 end
     if can_skip_blind then legal_count = legal_count + 1 end
+    if can_reroll_boss then legal_count = legal_count + 1 end
     if can_play_hand then legal_count = legal_count + 1 end
     if can_discard then legal_count = legal_count + 1 end
     if can_cash_out then legal_count = legal_count + 1 end
@@ -322,11 +354,14 @@ function BalatroFSD.serialize_action_mask(snapshot)
     if can_skip_pack then legal_count = legal_count + 1 end
     legal_count = legal_count + #buyable_shop_indices + #redeemable_voucher_indices
         + #openable_booster_indices + #pickable_pack_indices
+        + #sellable_joker_indices + #sellable_consumable_indices
+        + #usable_consumable_choices
 
     return {
         phase = phase,
         can_select_blind = can_select_blind,
         can_skip_blind = can_skip_blind,
+        can_reroll_boss = can_reroll_boss,
         can_play_hand = can_play_hand,
         can_discard = can_discard,
         hand_size = #snapshot.hand,
@@ -338,6 +373,7 @@ function BalatroFSD.serialize_action_mask(snapshot)
         redeemable_voucher_indices = redeemable_voucher_indices,
         openable_booster_indices = openable_booster_indices,
         sellable_joker_indices = sellable_joker_indices,
+        sellable_consumable_indices = sellable_consumable_indices,
         usable_consumable_indices = usable_consumable_indices,
         usable_consumable_choices = usable_consumable_choices,
         buy_and_use_choices = buy_and_use_choices,

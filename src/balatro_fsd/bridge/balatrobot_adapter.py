@@ -1246,6 +1246,22 @@ def _to_bool(value: Any, default: bool = False) -> bool:
     return bool(default)
 
 
+def _public_json_value(value: Any) -> Any:
+    """Normalize public JSON-compatible values (ability.extra) without mutating input."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        out = float(value)
+        return value if math.isfinite(out) else None
+    if isinstance(value, Mapping):
+        return {str(k): _public_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_public_json_value(v) for v in value]
+    return None
+
+
 def _to_str(value: Any, default: str = "") -> str:
     if value is None:
         return default
@@ -2232,6 +2248,152 @@ class StateTranslator:
             "perish_tally": perish_tally,
         }
 
+    _ABILITY_MARKERS: tuple[str, ...] = (
+        "mult",
+        "h_mult",
+        "h_x_mult",
+        "h_dollars",
+        "p_dollars",
+        "t_mult",
+        "t_chips",
+        "x_mult",
+        "Xmult",
+        "xmult",
+        "h_size",
+        "d_size",
+        "extra_value",
+        "perma_bonus",
+        "bonus",
+        "hands_played_at_create",
+        "extra",
+        "forced_selection",
+        "invis_rounds",
+        "caino_xmult",
+        "yorick_discards",
+        "burnt_hand",
+        "loyalty_remaining",
+        "to_do_poker_hand",
+        "couponed",
+        "played_this_ante",
+        "perma_debuff",
+        "queue_negative_removal",
+        "chips",
+    )
+
+    @classmethod
+    def _ability_source(cls, card: Mapping[str, Any]) -> Mapping[str, Any]:
+        for container_key in ("ability", "fsd", "extra"):
+            candidate = card.get(container_key)
+            if isinstance(candidate, Mapping) and any(
+                marker in candidate for marker in cls._ABILITY_MARKERS
+            ):
+                return candidate
+        return {}
+
+    @staticmethod
+    def _ability_lookup(
+        card: Mapping[str, Any],
+        ability: Mapping[str, Any],
+        *keys: str,
+        default: Any = None,
+    ) -> Any:
+        for key in keys:
+            if key in ability:
+                return ability[key]
+        for key in keys:
+            found = _extra_lookup(card, key, default=_SENTINEL)
+            if found is not _SENTINEL:
+                return found
+        return default
+
+    def _joker_ability_fields(
+        self,
+        card: Mapping[str, Any],
+        *,
+        hidden: bool = False,
+    ) -> dict[str, Any]:
+        """Translate public PlayerView ability fields (F2 zero-drop) matching schema.rs."""
+        numeric_defaults: dict[str, float] = {
+            "mult": 0.0,
+            "h_mult": 0.0,
+            "h_x_mult": 0.0,
+            "h_dollars": 0.0,
+            "p_dollars": 0.0,
+            "t_mult": 0.0,
+            "t_chips": 0.0,
+            "x_mult": 1.0,
+            "h_size": 0.0,
+            "d_size": 0.0,
+            "extra_value": 0.0,
+            "perma_bonus": 0.0,
+            "bonus": 0.0,
+            "hands_played_at_create": 0.0,
+        }
+        if hidden:
+            return {
+                **{key: 0.0 for key in numeric_defaults},
+                "extra": None,
+                "forced_selection": False,
+                "invis_rounds": None,
+                "caino_xmult": None,
+                "yorick_discards": None,
+                "burnt_hand": None,
+                "loyalty_remaining": None,
+                "to_do_poker_hand": None,
+                "couponed": False,
+                "played_this_ante": False,
+                "perma_debuff": False,
+                "queue_negative_removal": False,
+            }
+        ability = self._ability_source(card)
+        fields: dict[str, Any] = {}
+        for key, default in numeric_defaults.items():
+            aliases = (key, "Xmult", "xmult") if key == "x_mult" else (key,)
+            raw = self._ability_lookup(card, ability, *aliases, default=default)
+            fields[key] = _to_float(raw, default)
+        raw_extra = ability.get("extra") if "extra" in ability else None
+        fields["extra"] = _public_json_value(raw_extra)
+        fields["forced_selection"] = _to_bool(
+            self._ability_lookup(
+                card, ability, "forced_selection", default=False
+            ),
+            False,
+        )
+        for option_key in (
+            "invis_rounds",
+            "caino_xmult",
+            "yorick_discards",
+            "burnt_hand",
+            "loyalty_remaining",
+        ):
+            raw = self._ability_lookup(card, ability, option_key, default=None)
+            if raw is None or isinstance(raw, bool):
+                fields[option_key] = None
+            else:
+                try:
+                    value = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    value = float("nan")
+                fields[option_key] = value if math.isfinite(value) else None
+        todo_raw = self._ability_lookup(
+            card, ability, "to_do_poker_hand", default=None
+        )
+        if isinstance(todo_raw, Mapping):
+            todo_raw = _lookup(todo_raw, "name", "key")
+        todo_text = _to_str(todo_raw).strip() if todo_raw is not None else ""
+        fields["to_do_poker_hand"] = todo_text or None
+        for flag_key in (
+            "couponed",
+            "played_this_ante",
+            "perma_debuff",
+            "queue_negative_removal",
+        ):
+            fields[flag_key] = _to_bool(
+                self._ability_lookup(card, ability, flag_key, default=False),
+                False,
+            )
+        return fields
+
     def _joker_functional_fields(self, card: Mapping[str, Any]) -> dict[str, Any]:
         """Translate public joker arithmetic fields without name heuristics.
 
@@ -2384,6 +2546,7 @@ class StateTranslator:
                 "is_scaling": False,
                 "scaling_counter": 0.0,
                 "perish_tally": 0.0,
+                **self._joker_ability_fields(card_map, hidden=True),
             }
         key = self._card_key(card_map)
         stickers = self._sticker_fields(card_map)
@@ -2402,6 +2565,7 @@ class StateTranslator:
             ),
             **self._joker_functional_fields(card_map),
             "perish_tally": stickers["perish_tally"],
+            **self._joker_ability_fields(card_map),
         }
 
     def _translate_consumable(self, card: Any, index: int) -> dict[str, Any]:
@@ -2438,6 +2602,10 @@ class StateTranslator:
         else:
             base_chips = 0.0
         stickers = self._sticker_fields(card_map)
+        state = _as_mapping(card_map.get("state"))
+        hidden = _to_bool(
+            _lookup(state, "hidden", default=_extra_lookup(card_map, "hidden"))
+        )
         functional = (
             self._joker_functional_fields(card_map)
             if set_name == "Joker"
@@ -2467,6 +2635,7 @@ class StateTranslator:
             "is_playing_card": is_playing_card,
             "enhancement": enhancement,
             "seal": self._seal_from_card(card_map),
+            **self._joker_ability_fields(card_map, hidden=hidden),
         }
 
     @staticmethod
@@ -3043,6 +3212,28 @@ class StateTranslator:
         blind_tags = self._blind_tags(gamestate)
         held_tags = _held_tags_from_gamestate(gamestate)
 
+        def _orbital_hand(slot_key: str, tag_key: str | None) -> str | None:
+            # Public-State-Only: mirror PlayerView blinds()[slot].orbital_hand, which
+            # is exposed only while that slot's skip tag is tag_orbital (Boss has none).
+            if tag_key != "tag_orbital":
+                return None
+            blinds = _as_mapping(gamestate.get("blinds"))
+            slot_obj = _as_mapping(blinds.get(slot_key)) or _as_mapping(
+                blinds.get(slot_key.capitalize())
+            )
+            raw = _lookup(slot_obj, "orbital_hand", "orbitalHand", "orbital_hand_name")
+            if raw is None:
+                raw = _lookup(gamestate, f"orbital_hand_{slot_key}")
+            if isinstance(raw, Mapping):
+                raw = _lookup(raw, "name", "key")
+            text = _to_str(raw) if raw is not None else ""
+            return text or None
+
+        small_tag = blind_tags[0] if len(blind_tags) > 0 else None
+        big_tag = blind_tags[1] if len(blind_tags) > 1 else None
+        orbital_hand_small = _orbital_hand("small", small_tag)
+        orbital_hand_big = _orbital_hand("big", big_tag)
+
         # Deterministic public deck/stake modifiers (mirrors balatro-core extract defaults).
         derived_no_interest = back == "b_green"
         derived_ante_scaling = 2.0 if back == "b_plasma" else 1.0
@@ -3193,6 +3384,9 @@ class StateTranslator:
             "deck_summary": deck_summary,
             "upcoming_boss_key": upcoming_boss_key,
             "blind_tags": blind_tags,
+            "orbital_hand_small": orbital_hand_small,
+            "orbital_hand_big": orbital_hand_big,
+            "orbital_hand_boss": None,
             "used_vouchers": used_vouchers,
             "free_rerolls": max(
                 0, _to_int(free_rerolls_raw if free_rerolls_raw is not None else 0, 0)

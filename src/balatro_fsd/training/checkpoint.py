@@ -26,15 +26,20 @@ from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
     GROUP_DIMS,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_DIM_V10,
     GROUP_FLAT_OFFSETS_V8,
+    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
+    GLOBAL_TOKEN_DIM_V10,
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    OBS_VERSION_V10,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_H3_START,
     PHYSICS_SUMMARY_VERSION_H3,
@@ -70,17 +75,21 @@ GROUP_FLAT_DIM = GROUP_FLAT_OFFSETS[-1]
 
 def group_flat_offsets_for_version(version: str = "v7") -> tuple[int, ...]:
     normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_FLAT_OFFSETS_V10
     return GROUP_FLAT_OFFSETS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_OFFSETS
 
 
 def group_flat_dim_for_version(version: str = "v7") -> int:
     normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_FLAT_DIM_V10
     return GROUP_FLAT_DIM_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_DIM
 
 
 def global_token_dim_for_version(version: str = "v7") -> int:
     normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V9:
+    if normalized in (OBS_VERSION_V9, OBS_VERSION_V10):
         return GLOBAL_TOKEN_DIM_V9
     if normalized == OBS_VERSION_V8:
         return GLOBAL_TOKEN_DIM_V8
@@ -203,6 +212,7 @@ def ensure_obs_version_match(
     *,
     source: str = "checkpoint",
     allow_v8_to_v9_warmstart: bool = False,
+    allow_v9_to_v10_warmstart: bool = False,
 ) -> str:
     ckpt_version = checkpoint_obs_version(cfg)
     requested = normalize_obs_version(requested_version)
@@ -211,6 +221,19 @@ def ensure_obs_version_match(
             allow_v8_to_v9_warmstart
             and ckpt_version == OBS_VERSION_V8
             and requested == OBS_VERSION_V9
+        ):
+            return requested
+        if (
+            allow_v9_to_v10_warmstart
+            and ckpt_version == OBS_VERSION_V9
+            and requested == OBS_VERSION_V10
+        ):
+            return requested
+        if (
+            allow_v8_to_v9_warmstart
+            and allow_v9_to_v10_warmstart
+            and ckpt_version == OBS_VERSION_V8
+            and requested == OBS_VERSION_V10
         ):
             return requested
         raise ObsVersionMismatchError(
@@ -251,6 +274,70 @@ def adapt_v8_state_dict_to_v9(
         else:
             out[key] = tensor.clone()
     return out
+
+def adapt_v9_state_dict_to_v10(
+    state_dict: dict[str, torch.Tensor],
+    *,
+    v9_group_dims: Mapping[str, int] | None = None,
+    v10_group_dims: Mapping[str, int] | None = None,
+    token_groups: tuple[str, ...] | list[str] | None = None,
+) -> dict[str, torch.Tensor]:
+    """Explicit opt-in warm-start adapter: v9 group projections zero-padded to v10.
+
+    ``v10_zero_drop`` appends feature columns to the jokers, shop, pack and boss group
+    projections. New columns are initialized to exactly zero so step-0 outputs are
+    identical to the source v9 model for both legacy and v10 inputs (the appended input
+    channels contribute zero). Every state_dict key is preserved and all other tensors
+    are copied bit-identically.
+    """
+    old_dims = {
+        str(k): int(v) for k, v in (v9_group_dims or GROUP_DIMS_V8).items()
+    }
+    new_dims = {
+        str(k): int(v) for k, v in (v10_group_dims or GROUP_DIMS_V10).items()
+    }
+    groups = tuple(str(g) for g in (token_groups or TOKEN_GROUPS))
+    for group in groups:
+        if group not in old_dims or group not in new_dims:
+            raise ValueError(f"adapt_v9_state_dict_to_v10: missing dims for group {group!r}")
+        if new_dims[group] < old_dims[group]:
+            raise ValueError(
+                f"adapt_v9_state_dict_to_v10: group {group!r} shrinks "
+                f"{old_dims[group]} -> {new_dims[group]}"
+            )
+    out: dict[str, torch.Tensor] = {}
+    padded = 0
+    for key, tensor in state_dict.items():
+        if key.startswith("group_projs.") and key.count(".") >= 3:
+            # group_projs.<group_idx>.0.weight / .bias
+            parts = key.split(".")
+            if len(parts) == 4 and parts[1].isdigit():
+                group_idx = int(parts[1])
+                if 0 <= group_idx < len(groups):
+                    group = groups[group_idx]
+                    old_width = old_dims[group]
+                    new_width = new_dims[group]
+                    if key.endswith(".weight") and tensor.ndim == 2:
+                        if int(tensor.shape[1]) != old_width:
+                            raise ValueError(
+                                f"adapt_v9_state_dict_to_v10: {key} shape "
+                                f"{tuple(tensor.shape)} != (*, {old_width})"
+                            )
+                        if new_width > old_width:
+                            expanded = tensor.new_zeros((int(tensor.shape[0]), new_width))
+                            expanded[:, :old_width] = tensor
+                            out[key] = expanded
+                            padded += 1
+                        else:
+                            out[key] = tensor.clone()
+                        continue
+                    if key.endswith(".bias") and tensor.ndim == 1:
+                        out[key] = tensor.clone()
+                        continue
+        out[key] = tensor.clone()
+    _ = padded
+    return out
+
 
 def checkpoint_policy_head_mode(cfg: dict[str, Any]) -> str:
     return str(cfg.get("policy_head_mode", "phase_multi"))
@@ -1326,6 +1413,7 @@ def load_token_checkpoint(
     policy_head_mode: str | None = None,
     play_score_prior_init: float | None = None,
     allow_v8_to_v9_warmstart: bool = False,
+    allow_v9_to_v10_warmstart: bool = False,
     target_obs_version: str | None = None,
     use_post_readout_queries: bool | None = None,
     num_readout_queries: int | None = None,
@@ -1473,11 +1561,44 @@ def load_token_checkpoint(
             f"[{target_v_min},{target_v_max}]; pass allow_value_support_transition=True"
         )
     source_version = checkpoint_obs_version(cfg)
+    legacy_group_dims = raw_cfg.get("group_dims")
+    if isinstance(legacy_group_dims, Mapping):
+        legacy_group_dims = {
+            str(k): int(v) for k, v in legacy_group_dims.items()
+        }
+    else:
+        legacy_group_dims = dict(GROUP_DIMS_V8)
     upgrade_v8_to_v9 = False
+    upgrade_v9_to_v10 = False
     if target_obs_version is not None:
         requested_target = normalize_obs_version(target_obs_version)
         if source_version != requested_target:
-            if (
+            if requested_target == OBS_VERSION_V10:
+                if source_version == OBS_VERSION_V9 and allow_v9_to_v10_warmstart:
+                    upgrade_v9_to_v10 = True
+                elif (
+                    source_version == OBS_VERSION_V8
+                    and allow_v8_to_v9_warmstart
+                    and allow_v9_to_v10_warmstart
+                ):
+                    upgrade_v8_to_v9 = True
+                    upgrade_v9_to_v10 = True
+                else:
+                    ensure_obs_version_match(
+                        cfg,
+                        requested_target,
+                        source=str(path),
+                        allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
+                        allow_v9_to_v10_warmstart=bool(allow_v9_to_v10_warmstart),
+                    )
+                if upgrade_v9_to_v10 or upgrade_v8_to_v9:
+                    cfg["obs_version"] = OBS_VERSION_V10
+                    cfg["global_token_dim"] = GLOBAL_TOKEN_DIM_V10
+                    cfg["group_dims"] = dict(GROUP_DIMS_V10)
+                    cfg["group_max_slots"] = dict(GROUP_MAX_SLOTS)
+                    cfg["token_groups"] = list(TOKEN_GROUPS)
+                    cfg["context_key_visible"] = True
+            elif (
                 allow_v8_to_v9_warmstart
                 and source_version == OBS_VERSION_V8
                 and requested_target == OBS_VERSION_V9
@@ -1492,6 +1613,7 @@ def load_token_checkpoint(
                     requested_target,
                     source=str(path),
                     allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
+                    allow_v9_to_v10_warmstart=bool(allow_v9_to_v10_warmstart),
                 )
     kwargs = model_kwargs_from_config(cfg, dropout=float(dropout))
     kwargs["critic_vmin"] = target_v_min
@@ -1570,6 +1692,13 @@ def load_token_checkpoint(
     model = BalatroEntityTokenTransformer(**kwargs)
     if upgrade_v8_to_v9:
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
+    if upgrade_v9_to_v10:
+        state_dict = adapt_v9_state_dict_to_v10(
+            state_dict,
+            v9_group_dims=legacy_group_dims,
+            v10_group_dims=GROUP_DIMS_V10,
+            token_groups=TOKEN_GROUPS,
+        )
     if (
         bool(kwargs.get("use_split_phase_heads", False))
         or bool(kwargs.get("use_physics_skip", False))
@@ -1749,11 +1878,38 @@ def load_token_checkpoint(
                 model.critic_mlp.residual[-1].bias.zero_()
     model.to(device)
     model.eval()
-    if upgrade_v8_to_v9:
+    if upgrade_v8_to_v9 and upgrade_v9_to_v10:
+        online_state["warm_start"] = {
+            "from": source_version,
+            "to": OBS_VERSION_V10,
+            "zero_padded_global_columns": [int(GLOBAL_TOKEN_DIM_V8), int(GLOBAL_TOKEN_DIM_V9)],
+            "group_dims_from": dict(legacy_group_dims),
+            "group_dims_to": dict(GROUP_DIMS_V10),
+            "zero_padded_groups": {
+                name: [int(legacy_group_dims[name]), int(GROUP_DIMS_V10[name])]
+                for name in TOKEN_GROUPS
+                if int(GROUP_DIMS_V10[name]) > int(legacy_group_dims.get(name, 0))
+            },
+            "optimizer_reset": True,
+        }
+    elif upgrade_v8_to_v9:
         online_state["warm_start"] = {
             "from": source_version,
             "to": OBS_VERSION_V9,
             "zero_padded_global_columns": [int(GLOBAL_TOKEN_DIM_V8), int(GLOBAL_TOKEN_DIM_V9)],
+            "optimizer_reset": True,
+        }
+    elif upgrade_v9_to_v10:
+        online_state["warm_start"] = {
+            "from": source_version,
+            "to": OBS_VERSION_V10,
+            "group_dims_from": dict(legacy_group_dims),
+            "group_dims_to": dict(GROUP_DIMS_V10),
+            "zero_padded_groups": {
+                name: [int(legacy_group_dims[name]), int(GROUP_DIMS_V10[name])]
+                for name in TOKEN_GROUPS
+                if int(GROUP_DIMS_V10[name]) > int(legacy_group_dims.get(name, 0))
+            },
             "optimizer_reset": True,
         }
     if upgrade_ps_v1_to_v2:

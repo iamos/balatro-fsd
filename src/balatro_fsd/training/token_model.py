@@ -19,10 +19,12 @@ from balatro_fsd.training.token_encoder import (
     GLOBAL_TOKEN_DIM_V9,
     GROUP_DIMS,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    OBS_VERSION_V10,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_H3_START,
     PHYSICS_SUMMARY_VERSION_H3,
@@ -479,7 +481,8 @@ class BalatroEntityTokenTransformer(nn.Module):
     ) -> None:
         super().__init__()
         normalized_version = normalize_obs_version(obs_version)
-        is_v9 = normalized_version == OBS_VERSION_V9
+        is_v10 = normalized_version == OBS_VERSION_V10
+        is_v9 = normalized_version in (OBS_VERSION_V9, OBS_VERSION_V10)
         is_v8 = normalized_version == OBS_VERSION_V8 or is_v9
         if d_model % nhead != 0:
             raise ValueError(f"d_model={d_model} must be divisible by nhead={nhead}")
@@ -491,7 +494,9 @@ class BalatroEntityTokenTransformer(nn.Module):
 
         if group_max_slots is None and token_groups is None:
             normalized_slots = {str(k): int(v) for k, v in GROUP_MAX_SLOTS.items()}
-            default_dims = GROUP_DIMS_V8 if is_v8 else GROUP_DIMS
+            default_dims = (
+                GROUP_DIMS_V10 if is_v10 else (GROUP_DIMS_V8 if is_v8 else GROUP_DIMS)
+            )
             normalized_dims = {str(k): int(v) for k, v in default_dims.items()}
             normalized_groups = tuple(TOKEN_GROUPS)
         else:
@@ -2692,7 +2697,7 @@ def model_kwargs_from_config(
 ) -> dict:
     """Build constructor kwargs for a checkpoint config (legacy 44/47-token or 49-token)."""
     obs_version = normalize_obs_version(cfg.get("obs_version", "v7"))
-    is_v9 = obs_version == OBS_VERSION_V9
+    is_v9 = obs_version in (OBS_VERSION_V9, OBS_VERSION_V10)
     is_v8 = obs_version == OBS_VERSION_V8 or is_v9
     if "global_token_dim" in cfg:
         global_token_dim = int(cfg["global_token_dim"])

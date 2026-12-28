@@ -2171,6 +2171,9 @@ def build_v32a_segment_spec(
         reset_online_state=False,
         play_score_prior_init=float(args.play_score_prior_init),
         resume_partial=False,
+        allow_v9_to_v10_warmstart=bool(
+            getattr(args, "allow_v9_to_v10_warmstart", False)
+        ),
         device=args.device,
         torch_threads=(
             int(args.torch_threads) if getattr(args, "torch_threads", None) is not None else None
@@ -2474,7 +2477,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--progress-out", default=DEFAULT_PROGRESS_OUT)
     p.add_argument("--steering-report-out", default=DEFAULT_STEERING_REPORT_OUT)
 
-    p.add_argument("--obs-version", default=DEFAULT_OBS_VERSION)
+    p.add_argument(
+        "--obs-version",
+        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        default=DEFAULT_OBS_VERSION,
+    )
     p.add_argument("--deck", default=DEFAULT_DECK)
     p.add_argument("--back", default=None)
     p.add_argument("--reward-config", default=DEFAULT_REWARD_CONFIG)
@@ -2488,6 +2495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-beta0", type=float, default=DEFAULT_KL_BETA0)
     p.add_argument("--kl-kickstart-steps", type=int, default=DEFAULT_KL_KICKSTART_STEPS)
     p.add_argument("--play-score-prior-init", type=float, default=DEFAULT_PLAY_SCORE_PRIOR_INIT)
+    p.add_argument("--allow-v9-to-v10-warmstart", action="store_true")
     p.add_argument("--shop-ent-target", type=float, default=DEFAULT_SHOP_ENT_TARGET)
     p.add_argument("--shop-ent-mult", type=float, default=DEFAULT_SHOP_ENT_MULT)
     p.add_argument("--shop-ent-lr", type=float, default=DEFAULT_SHOP_ENT_LR)

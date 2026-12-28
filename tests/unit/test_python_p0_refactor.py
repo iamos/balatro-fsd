@@ -48,6 +48,8 @@ if HAS_TORCH_STACK:
         GLOBAL_TOKEN_DIM,
         GROUP_DIMS,
         GROUP_DIMS_V8,
+        GROUP_DIMS_V10,
+        GROUP_FLAT_DIM_V10,
         GROUP_MAX_SLOTS,
         NUM_CAT_FIELDS,
         TOKEN_GROUPS,
@@ -63,6 +65,7 @@ if HAS_TORCH_STACK:
         ValueBucketMetrics,
         actor_hash,
         adapt_v8_state_dict_to_v9,
+        adapt_v9_state_dict_to_v10,
         capture_rng_state,
         critic_hash,
         ensure_obs_version_match,
@@ -673,6 +676,211 @@ class CheckpointWarmstartAndHotPathTest(unittest.TestCase):
             )
             self.assertLessEqual(
                 float((out8["value"] - out9["value"]).abs().max()),
+                1e-6,
+            )
+
+    def test_v9_to_v10_zero_init_warmstart_and_step0_parity(self) -> None:
+        cfg_v9 = _small_cfg("v9_all_deck")
+        torch.manual_seed(19)
+        model_v9 = BalatroEntityTokenTransformer(**model_kwargs_from_config(cfg_v9))
+        sd_v9 = model_v9.state_dict()
+        v10_sd = adapt_v9_state_dict_to_v10(sd_v9)
+        self.assertEqual(set(v10_sd), set(sd_v9))
+        expanded_groups = {
+            name
+            for name in TOKEN_GROUPS
+            if int(GROUP_DIMS_V10[name]) > int(GROUP_DIMS_V8[name])
+        }
+        self.assertEqual(expanded_groups, {"jokers", "shop", "pack", "boss"})
+        for idx, name in enumerate(TOKEN_GROUPS):
+            w_key = f"group_projs.{idx}.0.weight"
+            old_w = sd_v9[w_key]
+            new_w = v10_sd[w_key]
+            old_dim = int(GROUP_DIMS_V8[name])
+            new_dim = int(GROUP_DIMS_V10[name])
+            self.assertEqual(tuple(new_w.shape), (int(old_w.shape[0]), new_dim))
+            self.assertTrue(torch.equal(new_w[:, :old_dim], old_w), msg=name)
+            self.assertTrue(
+                torch.equal(
+                    new_w[:, old_dim:],
+                    torch.zeros(int(old_w.shape[0]), new_dim - old_dim),
+                ),
+                msg=name,
+            )
+            self.assertTrue(
+                torch.equal(
+                    v10_sd[f"group_projs.{idx}.0.bias"],
+                    sd_v9[f"group_projs.{idx}.0.bias"],
+                )
+            )
+        self.assertTrue(torch.equal(v10_sd["global_proj.0.weight"], sd_v9["global_proj.0.weight"]))
+        self.assertEqual(GROUP_FLAT_DIM_V10, 1497)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "v9.pt"
+            save_token_checkpoint(path, model_v9, cfg_v9, {}, {})
+            with self.assertRaises(ValueError):
+                load_token_checkpoint(path, target_obs_version="v10_zero_drop")
+            with self.assertRaises(ValueError):
+                ensure_obs_version_match({"obs_version": "v9_all_deck"}, "v10_zero_drop")
+            self.assertEqual(
+                ensure_obs_version_match(
+                    {"obs_version": "v9_all_deck"},
+                    "v10_zero_drop",
+                    allow_v9_to_v10_warmstart=True,
+                ),
+                "v10_zero_drop",
+            )
+            model_v10, cfg10, _, _, _, online10 = load_token_checkpoint(
+                path,
+                device="cpu",
+                target_obs_version="v10_zero_drop",
+                allow_v9_to_v10_warmstart=True,
+            )
+            self.assertEqual(cfg10["obs_version"], "v10_zero_drop")
+            self.assertEqual(cfg10["global_token_dim"], 211)
+            self.assertEqual(cfg10["group_dims"], GROUP_DIMS_V10)
+            self.assertEqual(online10["warm_start"]["from"], "v9_all_deck")
+            self.assertEqual(online10["warm_start"]["to"], "v10_zero_drop")
+            self.assertEqual(set(model_v10.state_dict()), set(sd_v9))
+            for idx, name in enumerate(TOKEN_GROUPS):
+                key = f"group_projs.{idx}.0.weight"
+                old_dim = int(GROUP_DIMS_V8[name])
+                new_dim = int(GROUP_DIMS_V10[name])
+                if new_dim > old_dim:
+                    self.assertEqual(
+                        float(model_v10.state_dict()[key][:, old_dim:].abs().max()),
+                        0.0,
+                        name,
+                    )
+            g = torch.randn(2, 211)
+            old_groups = [
+                torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS_V8[name])
+                for name in TOKEN_GROUPS
+            ]
+            new_groups = [
+                torch.cat(
+                    [
+                        grp,
+                        torch.randn(
+                            2,
+                            GROUP_MAX_SLOTS[name],
+                            GROUP_DIMS_V10[name] - GROUP_DIMS_V8[name],
+                        ),
+                    ],
+                    dim=-1,
+                )
+                for name, grp in zip(TOKEN_GROUPS, old_groups, strict=True)
+            ]
+            cats = torch.zeros(2, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long)
+            pad = torch.zeros(2, TOKEN_SEQ_LEN, dtype=torch.bool)
+            model_v9.eval()
+            model_v10.eval()
+            with torch.no_grad():
+                out9 = model_v9(g, old_groups, cats, pad)
+                out10 = model_v10(g, new_groups, cats, pad)
+            self.assertLessEqual(
+                float((out9["policy_logits"] - out10["policy_logits"]).abs().max()),
+                1e-6,
+            )
+            self.assertLessEqual(
+                float((out9["value"] - out10["value"]).abs().max()),
+                1e-6,
+            )
+
+    def test_v8_to_v10_zero_init_warmstart_metadata_and_step0_parity(self) -> None:
+        cfg_v8 = _small_cfg("v8_physics")
+        torch.manual_seed(23)
+        model_v8 = BalatroEntityTokenTransformer(**model_kwargs_from_config(cfg_v8))
+        sd_v8 = model_v8.state_dict()
+        self.assertEqual(tuple(sd_v8["global_proj.0.weight"].shape), (64, 190))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "v8.pt"
+            save_token_checkpoint(path, model_v8, cfg_v8, {}, {})
+            with self.assertRaises(ValueError):
+                load_token_checkpoint(
+                    path,
+                    target_obs_version="v10_zero_drop",
+                    allow_v9_to_v10_warmstart=True,
+                )
+            model_v10, cfg10, _, _, _, online10 = load_token_checkpoint(
+                path,
+                device="cpu",
+                target_obs_version="v10_zero_drop",
+                allow_v8_to_v9_warmstart=True,
+                allow_v9_to_v10_warmstart=True,
+            )
+            self.assertEqual(cfg10["obs_version"], "v10_zero_drop")
+            self.assertEqual(cfg10["group_dims"], GROUP_DIMS_V10)
+            ws = online10["warm_start"]
+            self.assertEqual(ws["from"], "v8_physics")
+            self.assertEqual(ws["to"], "v10_zero_drop")
+            self.assertEqual(ws["zero_padded_global_columns"], [190, 211])
+            self.assertEqual(ws["group_dims_to"], GROUP_DIMS_V10)
+            self.assertEqual(ws["zero_padded_groups"]["jokers"], [15, 43])
+            self.assertEqual(ws["zero_padded_groups"]["shop"], [16, 44])
+            self.assertEqual(ws["zero_padded_groups"]["pack"], [15, 48])
+            self.assertEqual(ws["zero_padded_groups"]["boss"], [75, 78])
+            self.assertEqual(
+                set(ws["zero_padded_groups"]), {"jokers", "shop", "pack", "boss"}
+            )
+            self.assertEqual(set(model_v10.state_dict()), set(sd_v8))
+            self.assertTrue(
+                torch.equal(
+                    model_v10.state_dict()["global_proj.0.weight"][:, :190],
+                    sd_v8["global_proj.0.weight"],
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    model_v10.state_dict()["global_proj.0.weight"][:, 190:],
+                    torch.zeros(64, 21),
+                )
+            )
+            for idx, name in enumerate(TOKEN_GROUPS):
+                old_dim = int(GROUP_DIMS_V8[name])
+                new_dim = int(GROUP_DIMS_V10[name])
+                w = model_v10.state_dict()[f"group_projs.{idx}.0.weight"]
+                self.assertTrue(
+                    torch.equal(
+                        w[:, old_dim:],
+                        torch.zeros(int(w.shape[0]), new_dim - old_dim),
+                    ),
+                    name,
+                )
+            g8 = torch.randn(2, 190)
+            g10 = torch.cat([g8, torch.randn(2, 21)], dim=1)
+            old_groups = [
+                torch.randn(2, GROUP_MAX_SLOTS[name], GROUP_DIMS_V8[name])
+                for name in TOKEN_GROUPS
+            ]
+            new_groups = [
+                torch.cat(
+                    [
+                        grp,
+                        torch.randn(
+                            2,
+                            GROUP_MAX_SLOTS[name],
+                            GROUP_DIMS_V10[name] - GROUP_DIMS_V8[name],
+                        ),
+                    ],
+                    dim=-1,
+                )
+                for name, grp in zip(TOKEN_GROUPS, old_groups, strict=True)
+            ]
+            cats = torch.zeros(2, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long)
+            pad = torch.zeros(2, TOKEN_SEQ_LEN, dtype=torch.bool)
+            model_v8.eval()
+            model_v10.eval()
+            with torch.no_grad():
+                out8 = model_v8(g8, old_groups, cats, pad)
+                out10 = model_v10(g10, new_groups, cats, pad)
+            self.assertLessEqual(
+                float((out8["policy_logits"] - out10["policy_logits"]).abs().max()),
+                1e-6,
+            )
+            self.assertLessEqual(
+                float((out8["value"] - out10["value"]).abs().max()),
                 1e-6,
             )
 

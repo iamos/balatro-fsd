@@ -257,6 +257,7 @@ def build_segment_spec(
         play_score_prior_init=args.play_score_prior_init,
         resume_partial=False,
         allow_v8_to_v9_warmstart=bool(args.allow_v8_to_v9_warmstart),
+        allow_v9_to_v10_warmstart=bool(getattr(args, "allow_v9_to_v10_warmstart", False)),
         device=args.device,
         torch_threads=args.torch_threads,
         eval_device=str(args.eval_device),
@@ -477,7 +478,11 @@ def run_driver(
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-in", type=Path, default=None)
-    parser.add_argument("--obs-version", choices=["v7", "v8_physics", "v9_all_deck"], default=DEFAULT_OBS_VERSION)
+    parser.add_argument(
+        "--obs-version",
+        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        default=DEFAULT_OBS_VERSION,
+    )
     parser.add_argument("--deck", default="b_red")
     parser.add_argument("--back", default=None)
     parser.add_argument("--reward-mode", default=DEFAULT_REWARD_MODE)
@@ -505,6 +510,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--play-score-prior-init", type=float, default=None)
     parser.add_argument("--reset-online-state", action="store_true")
     parser.add_argument("--allow-v8-to-v9-warmstart", action="store_true")
+    parser.add_argument("--allow-v9-to-v10-warmstart", action="store_true")
     parser.add_argument("--enable-subset-scorer", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--optimize-order", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--async-ring-buffer", action=argparse.BooleanOptionalAction, default=True)

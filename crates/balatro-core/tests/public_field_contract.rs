@@ -1,15 +1,18 @@
 //! Zero-drop contract: every public `jackdaw.player_view/1` leaf and every `schema.rs` struct
 //! field is classified in `tests/manifests/public_field_allowlist.json`.
 //!
-//! Remaining known extraction gaps (F2..F17) are pinned as explicit `known_gap_p1` /
+//! Remaining known extraction gaps (F4..F17) are pinned as explicit `known_gap_p1` /
 //! `known_gap_p2` allowlist entries and current-behavior assertions instead of xfail/skip. F1
-//! (hidden RNG round-card leak) is sealed: extraction mirrors PlayerView's conditional
-//! visibility. Any new public PlayerView field (observed leaf or source literal) or schema
+//! (hidden RNG round-card leak) and F2/F3/F8 P1 public-field gaps are sealed: extraction mirrors
+//! PlayerView's conditional visibility and preserves public joker ability/pack/orbital state. Any new public PlayerView field (observed leaf or source literal) or schema
 //! field fails the test until classified.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use balatro_core::extract_snapshot;
+use balatro_core::action_map::{MacroOp, canonical_op_for_macro, pointer_action_macro_op};
+use balatro_core::encoder::{NUM_MACRO_ACTIONS, encode_macro_mask};
+use balatro_core::extract::{extract_action_mask, extract_snapshot};
+use balatro_core::pointer::{POINTER_ACT_REROLL_BOSS, extract_pointer_mask};
 use balatro_core::schema::StateSnapshot;
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
@@ -847,6 +850,141 @@ fn f1_round_card_visibility_contract() {
             &format!("joker in {}", area.name()),
         );
     }
+}
+
+#[test]
+fn f2_f8_public_ability_and_orbital_hand_contract() {
+    let rich = rich_selecting();
+    let snap = extract_snapshot(&rich);
+    let view = rich.player_view(KEY);
+    // F2: loyalty joker (index 4) public ability counters/targets survive extraction 1:1.
+    let loyalty = &snap.jokers[4];
+    assert_eq!(loyalty.to_do_poker_hand.as_deref(), Some("Flush"));
+    assert_eq!(loyalty.loyalty_remaining, Some(2.0));
+    assert_eq!(loyalty.burnt_hand, Some(1.0));
+    assert_eq!(loyalty.invis_rounds, Some(1.0));
+    assert_eq!(loyalty.caino_xmult, Some(2.0));
+    assert_eq!(loyalty.yorick_discards, Some(5.0));
+    assert!(loyalty.couponed);
+    assert!(loyalty.played_this_ante);
+    assert!(loyalty.perma_debuff);
+    assert!(loyalty.queue_negative_removal);
+    assert_eq!(
+        view["jokers"][4]["ability"]["to_do_poker_hand"],
+        json!("Flush")
+    );
+    assert_eq!(view["jokers"][4]["ability"]["loyalty_remaining"], json!(2));
+    // Face-down joker (index 5) keeps public visibility sentinel and no ability payload.
+    let hidden = &snap.jokers[5];
+    assert_eq!(hidden.key.as_ref(), "hidden");
+    assert!(hidden.extra.is_none());
+    assert_eq!(hidden.mult, 0.0);
+    assert!(view["jokers"][5]["ability"].is_null());
+
+    // F2 also applies to shop/pack ShopItemView payloads (joker shop item ability fields).
+    let shop = shop_state();
+    let shop_snap = extract_snapshot(&shop);
+    let greedy = shop_snap
+        .shop_items
+        .iter()
+        .find(|item| item.key.as_ref() == "j_greedy_joker")
+        .expect("shop greedy joker");
+    assert_eq!(greedy.x_mult, 1.0);
+    assert_eq!(greedy.mult, 0.0);
+    let pack = pack_state();
+    let pack_snap = extract_snapshot(&pack);
+    let pack_joker = pack_snap
+        .pack_cards
+        .iter()
+        .find(|item| item.key.as_ref() == "j_greedy_joker")
+        .expect("pack greedy joker");
+    assert_eq!(pack_joker.x_mult, 1.0);
+    assert_eq!(pack_joker.perish_tally, 2.0);
+
+    // F8: Orbital Tag selected hands mirror PlayerView blinds()[slot].orbital_hand
+    // (only while that slot's skip tag is tag_orbital; Boss has no skip tag).
+    assert_eq!(snap.orbital_hand_small.as_deref(), Some("Flush"));
+    assert_eq!(snap.orbital_hand_big, None);
+    assert_eq!(snap.orbital_hand_boss, None);
+    assert_eq!(view["blinds"]["Small"]["orbital_hand"], json!("Flush"));
+    assert!(view["blinds"]["Big"]["orbital_hand"].is_null());
+    assert!(view["blinds"]["Boss"]["orbital_hand"].is_null());
+
+    // Future-ante orbital_choices are hidden RNG state when the current ante has no entry;
+    // without tag_orbital the current ante value is hidden too.
+    let mut hidden_orbital = new_game("F8_HIDDEN_ORBITAL");
+    hidden_orbital.gs.round_resets.ante = 4.0;
+    let mut hands = [HandType::HighCard; 3];
+    hands[0] = HandType::Flush;
+    hidden_orbital
+        .gs
+        .orbital_choices
+        .insert("3".to_string(), hands);
+    hidden_orbital.gs.round_resets.blind_tags = Some([
+        Some(tag_by_key("tag_orbital").expect("orbital tag")),
+        Some(tag_by_key("tag_orbital").expect("orbital tag")),
+    ]);
+    let hidden_snap = extract_snapshot(&hidden_orbital);
+    assert_eq!(hidden_snap.orbital_hand_small, None);
+    assert_eq!(hidden_snap.orbital_hand_big, None);
+    assert_eq!(hidden_snap.orbital_hand_boss, None);
+    let hidden_view = hidden_orbital.player_view(KEY);
+    assert!(hidden_view["blinds"]["Small"]["orbital_hand"].is_null());
+    assert!(hidden_view["blinds"]["Big"]["orbital_hand"].is_null());
+    hidden_orbital.gs.round_resets.ante = 3.0;
+    hidden_orbital.gs.round_resets.blind_tags = Some([
+        Some(tag_by_key("tag_skip").expect("skip tag")),
+        Some(tag_by_key("tag_orbital").expect("orbital tag")),
+    ]);
+    let gated_snap = extract_snapshot(&hidden_orbital);
+    assert_eq!(gated_snap.orbital_hand_small, None);
+    assert_eq!(gated_snap.orbital_hand_big, Some("High Card".into()));
+    assert_eq!(gated_snap.orbital_hand_boss, None);
+    let gated_view = hidden_orbital.player_view(KEY);
+    assert!(gated_view["blinds"]["Small"]["orbital_hand"].is_null());
+    assert_eq!(
+        gated_view["blinds"]["Big"]["orbital_hand"],
+        json!("High Card")
+    );
+}
+
+#[test]
+fn reroll_boss_mask_pointer_macro_slot_alignment_contract() {
+    let mut game = new_game("REROLL_BOSS_ALIGN");
+    game.gs.dollars = 50.0;
+    game.gs
+        .sets
+        .used_vouchers
+        .insert(center_by_key("v_directors_cut").expect("directors cut"));
+    let snap = extract_snapshot(&game);
+    let mask = extract_action_mask(&game);
+    let pm = extract_pointer_mask(&game);
+    assert!(mask.can_reroll_boss);
+    assert!(pm.allows_action_type(POINTER_ACT_REROLL_BOSS));
+    assert_eq!(pm.entity_mask[POINTER_ACT_REROLL_BOSS], 0);
+    assert_eq!(POINTER_ACT_REROLL_BOSS, 16);
+    let amask = encode_macro_mask(&snap, &mask, None, NUM_MACRO_ACTIONS);
+    assert!(amask[33], "macro slot 33 must align with RerollBoss");
+    assert_eq!(canonical_op_for_macro(33), MacroOp::RerollBoss);
+    assert_eq!(
+        pointer_action_macro_op(POINTER_ACT_REROLL_BOSS),
+        Some(MacroOp::RerollBoss)
+    );
+
+    // Director's Cut is single-use per run; Retcon remains reusable; affordability gates both.
+    game.gs.round_resets.boss_rerolled = true;
+    let after = extract_action_mask(&game);
+    let after_pm = extract_pointer_mask(&game);
+    assert!(!after.can_reroll_boss);
+    assert!(!after_pm.allows_action_type(POINTER_ACT_REROLL_BOSS));
+    game.gs
+        .sets
+        .used_vouchers
+        .insert(center_by_key("v_retcon").expect("retcon"));
+    let retcon = extract_action_mask(&game);
+    assert!(retcon.can_reroll_boss);
+    game.gs.dollars = 9.0;
+    assert!(!extract_action_mask(&game).can_reroll_boss);
 }
 
 #[test]

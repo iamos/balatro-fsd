@@ -1882,7 +1882,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--obs-version",
-        choices=("auto", "v7", "v8_physics", "v9_all_deck"),
+        choices=("auto", "v7", "v8_physics", "v9_all_deck", "v10_zero_drop"),
         default="auto",
     )
     parser.add_argument("--max-steps", type=int, default=2000)

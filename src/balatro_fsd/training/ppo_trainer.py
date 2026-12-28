@@ -33,12 +33,14 @@ from balatro_fsd.training.token_encoder import (
     GLOBAL_TOKEN_DIM_V9,
     GROUP_DIMS,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     OBS_VERSION,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
+    OBS_VERSION_V10,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_VERSION_H3,
     PHYSICS_SUMMARY_VERSION_LEGACY,
@@ -3429,6 +3431,7 @@ def run_critic(
         args.enable_subset_scorer = True
     requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
     allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
+    allow_v9_to_v10 = bool(getattr(args, "allow_v9_to_v10_warmstart", False))
     want_ps_version = int(
         getattr(
             args,
@@ -3453,6 +3456,7 @@ def run_critic(
         ),
         policy_head_mode=requested_head_mode,
         allow_v8_to_v9_warmstart=allow_v8_to_v9,
+        allow_v9_to_v10_warmstart=allow_v9_to_v10,
         target_obs_version=requested_version,
         use_physics_skip=(
             True if bool(getattr(args, "use_physics_skip", False)) else None
@@ -3481,6 +3485,7 @@ def run_critic(
         requested_version,
         source=str(args.checkpoint),
         allow_v8_to_v9_warmstart=allow_v8_to_v9,
+        allow_v9_to_v10_warmstart=allow_v9_to_v10,
     )
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
@@ -3920,14 +3925,15 @@ def fresh_token_config(
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
     version = normalize_obs_version(obs_version)
-    is_v9 = version == OBS_VERSION_V9
+    is_v10 = version == OBS_VERSION_V10
+    is_v9 = version in (OBS_VERSION_V9, OBS_VERSION_V10)
     is_v8 = version == OBS_VERSION_V8 or is_v9
     saved_version = (
-        OBS_VERSION_V9
-        if is_v9
-        else (OBS_VERSION_V8 if is_v8 else OBS_VERSION)
+        OBS_VERSION_V10
+        if is_v10
+        else (OBS_VERSION_V9 if is_v9 else (OBS_VERSION_V8 if is_v8 else OBS_VERSION))
     )
-    group_dims = GROUP_DIMS_V8 if is_v8 else GROUP_DIMS
+    group_dims = GROUP_DIMS_V10 if is_v10 else (GROUP_DIMS_V8 if is_v8 else GROUP_DIMS)
     if is_v9:
         global_dim = GLOBAL_TOKEN_DIM_V9
     elif is_v8:
@@ -4521,6 +4527,7 @@ def run_ppo(
         )
     else:
         allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
+        allow_v9_to_v10 = bool(getattr(args, "allow_v9_to_v10_warmstart", False))
         model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
             input_checkpoint,
             device=device,
@@ -4532,6 +4539,7 @@ def run_ppo(
                 play_score_prior_init if play_score_prior_init > 0.0 else None
             ),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
+            allow_v9_to_v10_warmstart=allow_v9_to_v10,
             target_obs_version=requested_version,
             use_post_readout_queries=True if want_post_readout else None,
             num_readout_queries=want_num_queries if want_post_readout else None,
@@ -4569,6 +4577,7 @@ def run_ppo(
             requested_version,
             source=str(input_checkpoint),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
+            allow_v9_to_v10_warmstart=allow_v9_to_v10,
         )
         warm_info = apply_warmstart_shrink_perturb(
             model,

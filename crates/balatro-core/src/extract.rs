@@ -1,5 +1,7 @@
 //! Extract `StateSnapshot` and `ActionMask` directly from `jackdaw-core::Game`.
 
+use std::borrow::Cow;
+
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
 use jackdaw_core::card::{Card, Facing, Rank, Suit};
@@ -192,6 +194,105 @@ fn extract_joker_functional_stats(card: &Card) -> (f64, f64, f64, bool, f64) {
     (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter)
 }
 
+#[derive(Default)]
+struct JokerAbilityFields {
+    mult: f64,
+    h_mult: f64,
+    h_x_mult: f64,
+    h_dollars: f64,
+    p_dollars: f64,
+    t_mult: f64,
+    t_chips: f64,
+    x_mult: f64,
+    h_size: f64,
+    d_size: f64,
+    extra_value: f64,
+    perma_bonus: f64,
+    bonus: f64,
+    hands_played_at_create: f64,
+    extra: Option<serde_json::Value>,
+    forced_selection: bool,
+    invis_rounds: Option<f64>,
+    caino_xmult: Option<f64>,
+    yorick_discards: Option<f64>,
+    burnt_hand: Option<f64>,
+    loyalty_remaining: Option<f64>,
+    to_do_poker_hand: Option<Cow<'static, str>>,
+    couponed: bool,
+    played_this_ante: bool,
+    perma_debuff: bool,
+    queue_negative_removal: bool,
+}
+
+fn f64_json(value: f64) -> serde_json::Value {
+    if value.is_nan() {
+        serde_json::json!({"$f": "nan"})
+    } else if value.is_infinite() {
+        serde_json::json!({"$f": if value > 0.0 { "inf" } else { "-inf" }})
+    } else if value == value.trunc() && value.abs() < 9_007_199_254_740_992.0 {
+        serde_json::json!(value as i64)
+    } else {
+        serde_json::json!(value)
+    }
+}
+
+fn extra_to_json(extra: &jackdaw_core::card::Extra) -> Option<serde_json::Value> {
+    use jackdaw_core::card::{Extra, ExtraVal};
+    match extra {
+        Extra::Nil => None,
+        Extra::Num(x) => Some(f64_json(*x)),
+        Extra::Str(s) => Some(serde_json::Value::String((*s).to_string())),
+        Extra::Table(table) => {
+            let mut map = serde_json::Map::new();
+            for (key, value) in table.entries() {
+                let value = match value {
+                    ExtraVal::Num(x) => f64_json(*x),
+                    ExtraVal::Str(s) => serde_json::Value::String((*s).to_string()),
+                    ExtraVal::Bool(b) => serde_json::Value::Bool(*b),
+                };
+                map.insert(key.to_string(), value);
+            }
+            Some(serde_json::Value::Object(map))
+        }
+    }
+}
+
+fn extract_joker_ability_fields(card: &Card) -> JokerAbilityFields {
+    // Public-State-Only: face-down cards expose no ability payload (PlayerView card() nulls it).
+    if card.facing != Facing::Front {
+        return JokerAbilityFields::default();
+    }
+    let a = &card.ability;
+    JokerAbilityFields {
+        mult: a.mult,
+        h_mult: a.h_mult,
+        h_x_mult: a.h_x_mult,
+        h_dollars: a.h_dollars,
+        p_dollars: a.p_dollars,
+        t_mult: a.t_mult,
+        t_chips: a.t_chips,
+        x_mult: a.x_mult,
+        h_size: a.h_size,
+        d_size: a.d_size,
+        extra_value: a.extra_value,
+        perma_bonus: a.perma_bonus,
+        bonus: a.bonus,
+        hands_played_at_create: a.hands_played_at_create,
+        extra: extra_to_json(&a.extra),
+        forced_selection: a.forced_selection,
+        invis_rounds: a.invis_rounds.get(),
+        caino_xmult: a.caino_xmult.get(),
+        yorick_discards: a.yorick_discards.get(),
+        burnt_hand: a.burnt_hand.get(),
+        loyalty_remaining: a.loyalty_remaining.get(),
+        to_do_poker_hand: a.to_do_poker_hand.map(|h| Cow::Borrowed(h.name())),
+        couponed: a.couponed,
+        played_this_ante: a.played_this_ante,
+        perma_debuff: a.perma_debuff,
+        queue_negative_removal: a.queue_negative_removal,
+    }
+}
+
 fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
     let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
         extract_joker_functional_stats(card);
@@ -209,6 +310,7 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
     } else {
         None
     };
+    let ability = extract_joker_ability_fields(card);
     ShopItemView {
         index,
         key: std::borrow::Cow::Borrowed(card.center.key()),
@@ -245,6 +347,32 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
         is_playing_card,
         enhancement,
         seal: card.seal.map(|s| std::borrow::Cow::Borrowed(s.name())),
+        mult: ability.mult,
+        h_mult: ability.h_mult,
+        h_x_mult: ability.h_x_mult,
+        h_dollars: ability.h_dollars,
+        p_dollars: ability.p_dollars,
+        t_mult: ability.t_mult,
+        t_chips: ability.t_chips,
+        x_mult: ability.x_mult,
+        h_size: ability.h_size,
+        d_size: ability.d_size,
+        extra_value: ability.extra_value,
+        perma_bonus: ability.perma_bonus,
+        bonus: ability.bonus,
+        hands_played_at_create: ability.hands_played_at_create,
+        extra: ability.extra,
+        forced_selection: ability.forced_selection,
+        invis_rounds: ability.invis_rounds,
+        caino_xmult: ability.caino_xmult,
+        yorick_discards: ability.yorick_discards,
+        burnt_hand: ability.burnt_hand,
+        loyalty_remaining: ability.loyalty_remaining,
+        to_do_poker_hand: ability.to_do_poker_hand,
+        couponed: ability.couponed,
+        played_this_ante: ability.played_this_ante,
+        perma_debuff: ability.perma_debuff,
+        queue_negative_removal: ability.queue_negative_removal,
     }
 }
 
@@ -280,6 +408,9 @@ pub fn extract_snapshot(game: &Game) -> StateSnapshot {
         deck_summary: DeckSummaryView::default(),
         upcoming_boss_key: None,
         blind_tags: Vec::new(),
+        orbital_hand_small: None,
+        orbital_hand_big: None,
+        orbital_hand_boss: None,
         used_vouchers: Vec::new(),
         free_rerolls: 0,
         held_tags: Vec::new(),
@@ -427,11 +558,38 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
                 is_scaling: false,
                 scaling_counter: 0.0,
                 perish_tally: 0.0,
+                mult: 0.0,
+                h_mult: 0.0,
+                h_x_mult: 0.0,
+                h_dollars: 0.0,
+                p_dollars: 0.0,
+                t_mult: 0.0,
+                t_chips: 0.0,
+                x_mult: 0.0,
+                h_size: 0.0,
+                d_size: 0.0,
+                extra_value: 0.0,
+                perma_bonus: 0.0,
+                bonus: 0.0,
+                hands_played_at_create: 0.0,
+                extra: None,
+                forced_selection: false,
+                invis_rounds: None,
+                caino_xmult: None,
+                yorick_discards: None,
+                burnt_hand: None,
+                loyalty_remaining: None,
+                to_do_poker_hand: None,
+                couponed: false,
+                played_this_ante: false,
+                perma_debuff: false,
+                queue_negative_removal: false,
             });
             continue;
         }
         let (chips_val, mult_val, x_mult_val, is_scaling, scaling_counter) =
             extract_joker_functional_stats(card);
+        let ability = extract_joker_ability_fields(card);
         dst.jokers.push(JokerView {
             index,
             sort_id: card.sort_id,
@@ -449,6 +607,32 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
             is_scaling,
             scaling_counter,
             perish_tally: card.ability.perish_tally.get().unwrap_or(0.0),
+            mult: ability.mult,
+            h_mult: ability.h_mult,
+            h_x_mult: ability.h_x_mult,
+            h_dollars: ability.h_dollars,
+            p_dollars: ability.p_dollars,
+            t_mult: ability.t_mult,
+            t_chips: ability.t_chips,
+            x_mult: ability.x_mult,
+            h_size: ability.h_size,
+            d_size: ability.d_size,
+            extra_value: ability.extra_value,
+            perma_bonus: ability.perma_bonus,
+            bonus: ability.bonus,
+            hands_played_at_create: ability.hands_played_at_create,
+            extra: ability.extra,
+            forced_selection: ability.forced_selection,
+            invis_rounds: ability.invis_rounds,
+            caino_xmult: ability.caino_xmult,
+            yorick_discards: ability.yorick_discards,
+            burnt_hand: ability.burnt_hand,
+            loyalty_remaining: ability.loyalty_remaining,
+            to_do_poker_hand: ability.to_do_poker_hand,
+            couponed: ability.couponed,
+            played_this_ante: ability.played_this_ante,
+            perma_debuff: ability.perma_debuff,
+            queue_negative_removal: ability.queue_negative_removal,
         });
     }
 
@@ -567,6 +751,22 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
             dst.blind_tags.push(None);
         }
     }
+    // Public-State-Only (F8): mirror PlayerView `blinds()`: orbital_hand is public for a
+    // Small/Big slot only while its skip tag is `tag_orbital`; Boss has no skip tag.
+    let orbital = gs.orbital_choices.get(&gs.round_resets.ante.to_string());
+    let orbital_for = |slot: usize| -> Option<Cow<'static, str>> {
+        if slot >= 2 {
+            return None;
+        }
+        let tag = gs.round_resets.blind_tags.and_then(|tags| tags[slot])?;
+        if tag.key() != "tag_orbital" {
+            return None;
+        }
+        orbital.map(|hands| Cow::Borrowed(hands[slot].name()))
+    };
+    dst.orbital_hand_small = orbital_for(0);
+    dst.orbital_hand_big = orbital_for(1);
+    dst.orbital_hand_boss = None;
     dst.used_vouchers.clear();
     dst.used_vouchers.extend(
         gs.sets

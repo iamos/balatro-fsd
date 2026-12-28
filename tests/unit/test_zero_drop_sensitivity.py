@@ -1,9 +1,9 @@
 """Zero-drop public-state sensitivity, dead-slot scan, and F24 pointer mask contract.
 
 CPU-only. Uses the native Rust entity-token encoder via ``balatro_fsd._native`` (and the Python
-mirror where useful) on canonical snapshots. Remaining known gaps F2..F17 are pinned as
-explicit current-behavior contracts instead of xfail/skip; F1 (hidden RNG round-card leak) is
-sealed by conditional extraction mirroring PlayerView.
+mirror where useful) on canonical snapshots. Remaining known gaps F4..F17 are pinned as
+explicit current-behavior contracts instead of xfail/skip; F1 (hidden RNG round-card leak) and
+F2/F3/F8 P1 public-field gaps are sealed (v10_zero_drop appends their public state fields).
 """
 
 from __future__ import annotations
@@ -11,24 +11,34 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import struct as _struct
 import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from balatro_fsd.schema import REQUIRED_SNAPSHOT_KEYS
+from balatro_fsd.schema import REQUIRED_MASK_KEYS, REQUIRED_SNAPSHOT_KEYS
 from balatro_fsd.training.token_encoder import (
+    BOSS_ORBITAL_FEAT_DIM,
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
-    GROUP_DIMS,
+    GLOBAL_TOKEN_DIM_V10,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
+    GROUP_FLAT_DIM_V10,
+    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
+    JOKER_ABILITY_FEAT_DIM,
+    OBS_VERSION_V10,
+    PACK_JOKER_FUNC_FEAT_DIM,
     PHYSICS_SUMMARY_DIM,
     POKER_HAND_NAMES,
     TOKEN_GROUPS,
     V9_DECK_KEYS,
     encode_entity_tokens,
+    group_dims_for_version,
+    group_flat_dim_for_version,
 )
 from balatro_fsd.training.vocab import BOSS_BLIND_KEYS, TAG_KEYS, VOUCHER_KEYS
 
@@ -63,24 +73,15 @@ PUBLIC_FIELD_MANIFEST = (
 POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
     "F24": {
         "severity": "P2",
-        "summary": "Rust/Python pointer mask mismatch on shop overflow and zero-entity pseudo slot",
+        "summary": "Rust/Python pointer mask mismatch on shop overflow (zero-entity masks aligned)",
     },
 }
 
 KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
-    "F2": {
-        "severity": "P1",
-        "summary": "joker public internal counters/targets missing from JokerView/ShopItemView",
-    },
-    "F3": {
-        "severity": "P1",
-        "summary": "pack Joker functional stats missing in pack token encoder",
-    },
     "F4": {"severity": "P2", "summary": "consumable edition missing from schema/token encoder"},
     "F5": {"severity": "P2", "summary": "entity slot caps truncate excess public entities"},
     "F6": {"severity": "P2", "summary": "many public PlayerView fields not extracted"},
     "F7": {"severity": "P2", "summary": "deck card-level details/discard composition loss"},
-    "F8": {"severity": "P1", "summary": "Orbital Tag/blind orbital_hand missing"},
     "F9": {"severity": "P2", "summary": "card meta loss"},
     "F10": {"severity": "P2", "summary": "last_tarot_planet boolean only"},
     "F11": {"severity": "P2", "summary": "version/global/H3 mask gaps"},
@@ -112,6 +113,15 @@ DEAD_SLOT_ALLOWLIST: dict[str, dict[str, dict[int, str]]] = {
         },
     },
     "v9_all_deck": {
+        "global": {},
+        "groups": {
+            "jokers": {14: "F13"},
+            "pack": {14: "F13"},
+            "deck_summary": {44: "F13", 45: "F13", 46: "F13", 47: "F13"},
+            "boss": {63: "F13"},
+        },
+    },
+    "v10_zero_drop": {
         "global": {},
         "groups": {
             "jokers": {14: "F13"},
@@ -527,7 +537,7 @@ def _decode_native(
         boss_impact=boss_impact,
         physics=physics,
     )
-    dims = GROUP_DIMS_V8 if version in ("v8_physics", "v9_all_deck") else GROUP_DIMS
+    dims = group_dims_for_version(version)
     groups: dict[str, list[list[float]]] = {}
     offset = 0
     for name in TOKEN_GROUPS:
@@ -628,15 +638,21 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         self.assertIn(fid, POINTER_KNOWN_GAP_ALLOWLIST)
         self.assertTrue(condition, f"{fid} known-gap contract failed: {detail}")
 
-    def test_known_gap_allowlist_covers_f2_to_f17(self) -> None:
-        self.assertEqual(
-            set(KNOWN_GAP_ALLOWLIST),
-            {f"F{i}" for i in range(2, 18)},
-        )
+    def _assert_f32_close(self, py_values: list[float], native_values: list[float]) -> None:
+        self.assertEqual(len(py_values), len(native_values))
+        for idx, (py_v, native_v) in enumerate(zip(py_values, native_values, strict=True)):
+            self.assertAlmostEqual(
+                float(py_v), float(native_v), places=6, msg=f"f32 parity mismatch at {idx}"
+            )
+
+    def test_known_gap_allowlist_covers_f4_to_f17(self) -> None:
+        expected = {f"F{i}" for i in (4, 5, 6, 7)} | {f"F{i}" for i in range(9, 18)}
+        self.assertEqual(set(KNOWN_GAP_ALLOWLIST), expected)
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
         self.assertEqual(set(registry), set(KNOWN_GAP_ALLOWLIST))
-        self.assertNotIn("F1", registry)
+        for resolved in ("F1", "F2", "F3", "F8"):
+            self.assertNotIn(resolved, registry)
         for fid, meta in KNOWN_GAP_ALLOWLIST.items():
             self.assertTrue(meta["summary"])
             self.assertEqual(registry[fid]["severity"], meta["severity"])
@@ -814,6 +830,194 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             entry = fields[("StateSnapshot", field)]
             self.assertEqual(entry["status"], "mapped")
             self.assertIsNone(entry["f_tag"])
+
+    def test_v10_zero_drop_layout_prefix_parity_and_manifest(self) -> None:
+        self.assertEqual(OBS_VERSION_V10, "v10_zero_drop")
+        self.assertEqual(GLOBAL_TOKEN_DIM_V10, 211)
+        self.assertEqual(
+            GROUP_DIMS_V10,
+            {
+                "hand": 8,
+                "jokers": 15 + JOKER_ABILITY_FEAT_DIM,
+                "consumables": 1,
+                "shop": 16 + JOKER_ABILITY_FEAT_DIM,
+                "pack": 15 + PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM,
+                "boss": 75 + BOSS_ORBITAL_FEAT_DIM,
+                "hand_levels": 84,
+                "deck_summary": 100,
+                "vouchers": 33,
+                "tags": 48,
+            },
+        )
+        self.assertEqual(GROUP_FLAT_DIM_V10, 1497)
+        self.assertEqual(GROUP_FLAT_OFFSETS_V10[-1], GROUP_FLAT_DIM_V10)
+        self.assertEqual(group_flat_dim_for_version("v10_zero_drop"), GROUP_FLAT_DIM_V10)
+        self.assertEqual(group_dims_for_version("v10_zero_drop"), GROUP_DIMS_V10)
+        base = _base_snapshot()
+        v9 = _decode_native(base, "v9_all_deck")
+        v10 = _decode_native(base, "v10_zero_drop")
+        self.assertEqual(v9["global"], v10["global"])
+        self.assertEqual(v9["cat_ids"], v10["cat_ids"])
+        self.assertEqual(v9["pad_mask"], v10["pad_mask"])
+        for name in TOKEN_GROUPS:
+            old_dim = GROUP_DIMS_V8[name]
+            for slot, (old_row, new_row) in enumerate(
+                zip(v9["groups"][name], v10["groups"][name], strict=True)
+            ):
+                self.assertEqual(
+                    new_row[:old_dim],
+                    old_row[:old_dim],
+                    f"v10 prefix mismatch group={name} slot={slot}",
+                )
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        leaves = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
+        for path in (
+            "blinds.Small.orbital_hand",
+            "blinds.Big.orbital_hand",
+            "blinds.Boss.orbital_hand",
+            "jokers[].ability.h_mult",
+            "jokers[].ability.to_do_poker_hand",
+            "shop.jokers[].ability.h_mult",
+            "pack.cards[].ability.h_mult",
+        ):
+            self.assertEqual(leaves[path]["status"], "mapped", path)
+            self.assertIsNone(leaves[path]["f_tag"], path)
+        fields = {
+            (entry["struct"], entry["field"]): entry
+            for entry in manifest["schema_fields"]
+        }
+        for struct, field in (
+            ("StateSnapshot", "orbital_hand_small"),
+            ("StateSnapshot", "orbital_hand_big"),
+            ("StateSnapshot", "orbital_hand_boss"),
+            ("JokerView", "h_mult"),
+            ("JokerView", "to_do_poker_hand"),
+            ("JokerView", "extra"),
+            ("ShopItemView", "h_mult"),
+            ("ShopItemView", "extra"),
+        ):
+            self.assertEqual(fields[(struct, field)]["status"], "mapped")
+            self.assertIsNone(fields[(struct, field)]["f_tag"])
+        registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
+        for resolved in ("F2", "F3", "F8"):
+            self.assertNotIn(resolved, registry)
+
+    def test_v10_negative_zero_bitwise_parity(self) -> None:
+        base = _base_snapshot()
+        direct_negative_zero_fields = (
+            "mult",
+            "h_mult",
+            "h_dollars",
+            "p_dollars",
+            "t_mult",
+            "t_chips",
+            "h_size",
+            "d_size",
+            "extra_value",
+            "perma_bonus",
+            "bonus",
+            "hands_played_at_create",
+            "invis_rounds",
+            "yorick_discards",
+            "burnt_hand",
+            "loyalty_remaining",
+        )
+        mutated = _mutate(
+            base,
+            lambda s: s["jokers"][0].update(
+                {key: -0.0 for key in direct_negative_zero_fields}
+            ),
+        )
+        py = encode_entity_tokens(mutated, obs_version="v10_zero_drop")
+        native = _decode_native(mutated, "v10_zero_drop")
+        py_flat = [
+            float(value)
+            for name in TOKEN_GROUPS
+            for row in py["groups"][name]
+            for value in row
+        ]
+        native_flat = [float(value) for value in native["group_flat"]]
+        self.assertEqual(len(py_flat), len(native_flat))
+        py_bits = b"".join(_struct.pack("<f", value) for value in py_flat)
+        native_bits = b"".join(_struct.pack("<f", value) for value in native_flat)
+        self.assertEqual(
+            py_bits,
+            native_bits,
+            "v10 Rust/Python group token bits differ (including -0.0 sign bits)",
+        )
+        # Explicitly prove the negative-zero sign survived in a clamped slot.
+        joker_off = int(GROUP_FLAT_OFFSETS_V10[1])
+        self.assertEqual(
+            _struct.pack("<f", py_flat[joker_off + 15]),
+            _struct.pack("<f", -0.0),
+        )
+
+    def test_reroll_boss_schema_and_pointer_slot_alignment(self) -> None:
+        self.assertIn("can_reroll_boss", REQUIRED_MASK_KEYS)
+        self.assertIn("sellable_consumable_indices", REQUIRED_MASK_KEYS)
+        lua = (
+            REPO / "mods" / "balatro_fsd_bridge" / "BalatroFSD.lua"
+        ).read_text(encoding="utf-8")
+        self.assertIn("can_reroll_boss", lua)
+        self.assertIn("sellable_consumable_indices", lua)
+        base = _base_snapshot()
+        mask = {
+            "phase": "blind_select",
+            "can_select_blind": True,
+            "can_skip_blind": True,
+            "can_reroll_boss": True,
+            "can_play_hand": False,
+            "can_discard": False,
+            "hand_size": 0,
+            "forced_hand_indices": [],
+            "can_cash_out": False,
+            "can_reroll": False,
+            "can_next_round": False,
+            "buyable_shop_indices": [],
+            "redeemable_voucher_indices": [],
+            "openable_booster_indices": [],
+            "sellable_joker_indices": [],
+            "sellable_consumable_indices": [],
+            "usable_consumable_indices": [],
+            "usable_consumable_choices": [],
+            "buy_and_use_choices": [],
+            "pickable_pack_indices": [],
+            "pickable_pack_choices": [],
+            "can_skip_pack": False,
+            "legal_action_count": 3,
+        }
+        obs, amask = _native_module.encode_hybrid_obs_and_mask_json(
+            json.dumps(base), json.dumps(mask), None, 36
+        )
+        self.assertEqual(len(obs), 769)
+        self.assertTrue(amask[33], "native macro bit 33 must reflect can_reroll_boss")
+        from balatro_fsd.strategy.rl_policy import _pointer_legal_masks
+
+        at_mask, ent_mask = _pointer_legal_masks(base, list(amask), mask)
+        self.assertTrue(at_mask[16])
+        # Zero-entity action types match Rust pointer.rs: entity mask stays all-false.
+        self.assertFalse(any(ent_mask[16]))
+        for static_type in (0, 1, 16):
+            self.assertTrue(at_mask[static_type])
+            self.assertFalse(any(ent_mask[static_type]), f"static type {static_type}")
+        # All zero-entity static types stay entity-free even when every flag is legal.
+        all_static_mask = dict(mask)
+        all_static_mask.update(
+            {
+                "can_cash_out": True,
+                "can_play_hand": True,
+                "can_discard": True,
+                "can_reroll": True,
+                "can_next_round": True,
+                "can_skip_pack": True,
+            }
+        )
+        all_at, all_ent = _pointer_legal_masks(base, [False] * 36, all_static_mask)
+        for static_type in (0, 1, 2, 3, 4, 9, 10, 12, 16):
+            self.assertTrue(all_at[static_type])
+            self.assertFalse(
+                any(all_ent[static_type]), f"static type {static_type} must stay entity-free"
+            )
 
     @unittest.skipUnless(HAS_NATIVE_PHYSICS, "native physics_summary required")
     def test_physics_summary_public_field_perturbations_and_f1_gating(self) -> None:
@@ -995,39 +1199,71 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         }
         self.assertTrue(joker_diffs & {22, 23, 24, 25})
 
-    def test_f2_joker_internal_fields_known_gap(self) -> None:
+    def test_f2_joker_internal_fields_observed(self) -> None:
         base = _base_snapshot()
-        before = _decode_native(base)
-        mutated = _mutate(
-            base,
-            lambda s: s["jokers"][0].update(
-                {
-                    "h_mult": 9.0,
-                    "h_x_mult": 2.0,
-                    "h_dollars": 3.0,
-                    "p_dollars": 4.0,
-                    "h_size": 2.0,
-                    "d_size": 2.0,
-                    "extra_value": 7.0,
-                    "to_do_poker_hand": "Flush",
-                    "loyalty_remaining": 2.0,
-                    "invis_rounds": 1.0,
-                    "couponed": True,
-                    "played_this_ante": True,
-                }
-            ),
+        before = _decode_native(base, "v10_zero_drop")
+        fields: dict[str, Any] = {
+            "mult": 5.0,
+            "h_mult": 9.0,
+            "h_x_mult": 2.0,
+            "h_dollars": 3.0,
+            "p_dollars": 4.0,
+            "t_mult": 6.0,
+            "t_chips": 40.0,
+            "x_mult": 2.0,
+            "h_size": 2.0,
+            "d_size": 2.0,
+            "extra_value": 7.0,
+            "perma_bonus": 11.0,
+            "bonus": 15.0,
+            "hands_played_at_create": 8.0,
+            "extra": 5.0,
+            "forced_selection": True,
+            "invis_rounds": 1.0,
+            "caino_xmult": 2.0,
+            "yorick_discards": 5.0,
+            "burnt_hand": 1.0,
+            "loyalty_remaining": 2.0,
+            "to_do_poker_hand": "Flush",
+            "couponed": True,
+            "played_this_ante": True,
+            "perma_debuff": True,
+            "queue_negative_removal": True,
+        }
+        for key, value in fields.items():
+            mutated = _mutate(
+                base, lambda s, key=key, value=value: s["jokers"][0].update({key: value})
+            )
+            after = _decode_native(mutated, "v10_zero_drop")
+            self.assertTrue(
+                _changed(before, after),
+                f"F2: joker public ability field {key!r} did not change v10 tokens",
+            )
+        mutated = _mutate(base, lambda s: s["jokers"][0].update(fields))
+        after = _decode_native(mutated, "v10_zero_drop")
+        py_after = encode_entity_tokens(mutated, obs_version="v10_zero_drop")
+        self.assertTrue(_changed(before, after))
+        joker_before = before["groups"]["jokers"][0]
+        joker_after = after["groups"]["jokers"][0]
+        self.assertEqual(len(joker_before), GROUP_DIMS_V10["jokers"])
+        self.assertEqual(
+            len(joker_after), 15 + JOKER_ABILITY_FEAT_DIM
         )
-        after = _decode_native(mutated)
-        self._assert_known_gap(
-            "F2",
-            not _changed(before, after),
-            "unknown joker ability/counter fields are ignored by StateSnapshot/JokerView",
+        # Appended ability block starts at index 15; h_mult 9/30 = 0.3 at 15+1.
+        self.assertEqual(joker_before[15:], [0.0] * JOKER_ABILITY_FEAT_DIM)
+        self.assertAlmostEqual(joker_after[16], 9.0 / 30.0, places=5)
+        self.assertEqual(joker_after[15 + 20], 1.0)  # to_do_poker_hand valid
+        self.assertEqual(joker_after[15 + 22], 1.0)  # couponed
+        self.assertEqual(joker_after[15 + 27], 1.0)  # extra present
+        self._assert_f32_close(
+            py_after["groups"]["jokers"][0][15:],
+            joker_after[15:],
         )
 
-    def test_f3_pack_joker_functional_stats_known_gap(self) -> None:
+    def test_f3_pack_joker_functional_stats_observed(self) -> None:
         base = _base_snapshot()
-        before = _decode_native(base)
-        py_before = encode_entity_tokens(base, obs_version="v8_physics")
+        before = _decode_native(base, "v10_zero_drop")
+        py_before = encode_entity_tokens(base, obs_version="v10_zero_drop")
         mutated = _mutate(
             base,
             lambda s: s["pack_cards"][0].update(
@@ -1040,12 +1276,24 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 }
             ),
         )
-        after = _decode_native(mutated)
-        py_after = encode_entity_tokens(mutated, obs_version="v8_physics")
-        self._assert_known_gap(
-            "F3",
-            not _changed(before, after) and py_before == py_after,
-            "pack Joker functional stats are dropped by encode_pack_card",
+        after = _decode_native(mutated, "v10_zero_drop")
+        py_after = encode_entity_tokens(mutated, obs_version="v10_zero_drop")
+        self.assertTrue(_changed(before, after))
+        self.assertNotEqual(py_before, py_after)
+        pack_before = before["groups"]["pack"][0]
+        pack_after = after["groups"]["pack"][0]
+        self.assertEqual(
+            len(pack_after), 15 + PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM
+        )
+        self.assertAlmostEqual(pack_before[16], 4.0 / 30.0, places=5)
+        self.assertEqual(pack_before[18], 0.0)
+        self.assertAlmostEqual(pack_after[15], 90.0 / 100.0, places=5)
+        self.assertAlmostEqual(pack_after[16], 25.0 / 30.0, places=5)
+        self.assertEqual(pack_after[18], 1.0)
+        self.assertAlmostEqual(pack_after[19], 0.621, places=3)
+        # Rust native and Python mirror are bit-identical on the appended v10 block.
+        self._assert_f32_close(
+            py_after["groups"]["pack"][0][15:], pack_after[15:]
         )
 
     def test_f4_consumable_edition_known_gap(self) -> None:
@@ -1232,25 +1480,44 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             "deck/discard card-level composition is not part of StateSnapshot",
         )
 
-    def test_f8_orbital_hand_known_gap(self) -> None:
+    def test_f8_orbital_hand_observed(self) -> None:
         base = _base_snapshot()
-        before = _decode_native(base)
+        before = _decode_native(base, "v10_zero_drop")
+        py_before = encode_entity_tokens(base, obs_version="v10_zero_drop")
+        for key, hand in (
+            ("orbital_hand_small", "Flush"),
+            ("orbital_hand_big", "Pair"),
+            ("orbital_hand_boss", "High Card"),
+        ):
+            mutated = _mutate(base, lambda s, key=key, hand=hand: s.update({key: hand}))
+            after = _decode_native(mutated, "v10_zero_drop")
+            py_after = encode_entity_tokens(mutated, obs_version="v10_zero_drop")
+            self.assertTrue(
+                _changed(before, after),
+                f"F8: {key} did not change v10 tokens",
+            )
+            self.assertNotEqual(py_before, py_after)
         mutated = _mutate(
             base,
             lambda s: s.update(
                 {
-                    "orbital_choices": {
-                        "3": {"Small": "Flush", "Big": "Pair", "Boss": "High Card"}
-                    },
-                    "blind": {**s["blind"], "orbital_hand": "Flush"},
+                    "orbital_hand_small": "Flush",
+                    "orbital_hand_big": "Pair",
+                    "orbital_hand_boss": "High Card",
                 }
             ),
         )
-        after = _decode_native(mutated)
-        self._assert_known_gap(
-            "F8",
-            not _changed(before, after),
-            "orbital_hand value is not extracted; only tag key survives",
+        after = _decode_native(mutated, "v10_zero_drop")
+        py_after = encode_entity_tokens(mutated, obs_version="v10_zero_drop")
+        boss_before = before["groups"]["boss"][0]
+        boss_after = after["groups"]["boss"][0]
+        self.assertEqual(len(boss_after), 75 + BOSS_ORBITAL_FEAT_DIM)
+        self.assertEqual(boss_before[75:], [0.0] * BOSS_ORBITAL_FEAT_DIM)
+        self.assertAlmostEqual(boss_after[75], 7.0 / 12.0, places=5)
+        self.assertAlmostEqual(boss_after[76], 11.0 / 12.0, places=5)
+        self.assertAlmostEqual(boss_after[77], 1.0, places=5)
+        self._assert_f32_close(
+            py_after["groups"]["boss"][0][75:], boss_after[75:]
         )
 
     def test_f9_card_meta_loss_known_gap(self) -> None:
@@ -1480,8 +1747,8 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 self.assertEqual(allow[idx], dead[idx])
                 self.assertIn(dead[idx], KNOWN_GAP_ALLOWLIST)
 
-        for version in ("v7", "v8_physics", "v9_all_deck"):
-            dims = GROUP_DIMS_V8 if version in ("v8_physics", "v9_all_deck") else GROUP_DIMS
+        for version in ("v7", "v8_physics", "v9_all_deck", "v10_zero_drop"):
+            dims = group_dims_for_version(version)
             global_dead: dict[int, str] = {}
             group_dead: dict[str, dict[int, str]] = {}
             encoded = [
@@ -1616,23 +1883,14 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 sum((1 << slot) for slot, ok in enumerate(row) if ok)
                 for row in py_ent
             ]
-            self.assertEqual(rust_ent_u64[5], py_ent_u64[5])
-            # F24 documented current mismatch: Python binds pseudo entity slot 0 for
-            # zero-entity action types while Rust keeps entity_mask == 0.
-            flagged = [
-                at
-                for at, ok in enumerate(py_at)
-                if ok and all(slot == 0 for slot in range(49) if py_ent[at][slot])
-            ]
-            for at in flagged:
-                self.assertEqual(rust_ent_u64[at], 0)
-                self.assertEqual(py_ent_u64[at], 1)
-            self.assertTrue(flagged, f"{label}: expected zero-entity pseudo-slot mismatch")
-            self._assert_pointer_known_gap(
-                "F24",
-                True,
-                f"{label}: Rust entity_mask=0 vs Python pseudo entity slot0 for {flagged}",
+            self.assertEqual(
+                py_ent_u64,
+                rust_ent_u64,
+                f"{label}: pointer entity mask parity (zero-entity static types included)",
             )
+            for static_type in (0, 1, 2, 3, 4, 9, 10, 12, 16):
+                if py_at[static_type]:
+                    self.assertEqual(py_ent_u64[static_type], 0)
 
         # Available states: BlindSelect then SelectingHand (real seed, CPU-only).
         check_state("blind_select", [])
@@ -1912,6 +2170,58 @@ def _dead_slot_corpus() -> list[dict[str, Any]]:
         )
 
     add(mutate_round_cards_visible)
+
+    # v10_zero_drop F2/F3/F8 appended feature blocks must be active in the dead-slot scan.
+    def mutate_v10_appended_features(s: dict[str, Any]) -> None:
+        ability = {
+            "mult": 5.0,
+            "h_mult": 9.0,
+            "h_x_mult": 2.0,
+            "h_dollars": 3.0,
+            "p_dollars": 4.0,
+            "t_mult": 6.0,
+            "t_chips": 40.0,
+            "x_mult": 2.0,
+            "h_size": 2.0,
+            "d_size": 2.0,
+            "extra_value": 7.0,
+            "perma_bonus": 11.0,
+            "bonus": 15.0,
+            "hands_played_at_create": 8.0,
+            "extra": 5.0,
+            "forced_selection": True,
+            "invis_rounds": 1.0,
+            "caino_xmult": 2.0,
+            "yorick_discards": 5.0,
+            "burnt_hand": 1.0,
+            "loyalty_remaining": 2.0,
+            "to_do_poker_hand": "Flush",
+            "couponed": True,
+            "played_this_ante": True,
+            "perma_debuff": True,
+            "queue_negative_removal": True,
+        }
+        s["jokers"][0].update(ability)
+        s["shop_items"][0].update(ability)
+        s["pack_cards"][0].update(
+            {
+                **ability,
+                "chips_val": 90.0,
+                "mult_val": 25.0,
+                "x_mult_val": 2.5,
+                "is_scaling": True,
+                "scaling_counter": 11.0,
+            }
+        )
+        s.update(
+            {
+                "orbital_hand_small": "Flush",
+                "orbital_hand_big": "Pair",
+                "orbital_hand_boss": "High Card",
+            }
+        )
+
+    add(mutate_v10_appended_features)
     return corpus
 
 
