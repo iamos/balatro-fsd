@@ -3748,6 +3748,88 @@ def sync_infer_snapshot(infer_model: Any, model: Any) -> None:
 
 
 DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES = 2
+ASYNC_PREFETCH_MODES = ("lag0", "lag1")
+DEFAULT_ASYNC_PREFETCH_MODE = "lag0"
+
+
+def validate_async_prefetch_args(args: Any) -> str:
+    """Fail-fast validation for async-ring prefetch mode and lag guard config."""
+    mode = str(
+        getattr(args, "async_prefetch_mode", DEFAULT_ASYNC_PREFETCH_MODE)
+        or DEFAULT_ASYNC_PREFETCH_MODE
+    )
+    if mode not in ASYNC_PREFETCH_MODES:
+        raise ValueError(
+            "--async-prefetch-mode must be one of "
+            f"{list(ASYNC_PREFETCH_MODES)}, got {mode!r}"
+        )
+    max_lag = int(
+        getattr(
+            args,
+            "async_max_policy_lag_cycles",
+            DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
+        )
+    )
+    if max_lag < 0:
+        raise ValueError(
+            f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}"
+        )
+    if mode == "lag1":
+        if not bool(getattr(args, "async_ring_buffer", False)):
+            raise ValueError(
+                "--async-prefetch-mode lag1 requires --async-ring-buffer"
+            )
+        if max_lag < 1:
+            raise ValueError(
+                "--async-prefetch-mode lag1 requires "
+                f"--async-max-policy-lag-cycles >= 1, got {max_lag} "
+                "(lag1 prefetches with the currently published generation while "
+                "the learner publishes the next generation, so steady-state true "
+                "policy_lag_cycles == 1)"
+            )
+    return mode
+
+
+def compute_async_lag1_overlap_saved_s(
+    *,
+    prefetch_send_t: float,
+    update_start_t: float,
+    update_end_t: float,
+    collect_elapsed_s: float,
+    receive_t: float | None = None,
+) -> float:
+    """Estimate actual overlap (seconds) between lag1 collection and update/publish.
+
+    Formula (monotonic timestamps on the learner plus the producer-reported
+    ``collect_elapsed_s`` duration of ``collect_rollout_native``):
+
+        update_s = max(0, update_end_t - update_start_t)
+        collect_s = clamp(collect_elapsed_s, 0, receive_t - prefetch_send_t)
+        overlap = max(0, min(update_end_t, prefetch_send_t + collect_s)
+                         - max(update_start_t, prefetch_send_t))
+        overlap_saved_s = min(overlap, update_s, collect_s)
+
+    The collection interval is anchored at the prefetch send timestamp (the
+    producer starts collecting only after receiving the command and applying/
+    confirming weights, so this is a tight upper bound capped by both the
+    update/publish duration and the reported collection duration). lag0 never
+    overlaps update/publish because prefetch is sent after publish completes, so
+    lag0 always records exactly 0.0.
+    """
+    send_t = float(prefetch_send_t)
+    update_start = float(update_start_t)
+    update_end = float(update_end_t)
+    update_s = max(0.0, update_end - update_start)
+    collect_s = max(0.0, float(collect_elapsed_s))
+    if receive_t is not None:
+        collect_s = min(collect_s, max(0.0, float(receive_t) - send_t))
+    if update_s <= 0.0 or collect_s <= 0.0:
+        return 0.0
+    overlap = max(
+        0.0,
+        min(update_end, send_t + collect_s) - max(update_start, send_t),
+    )
+    return max(0.0, min(overlap, update_s, collect_s))
 
 
 def compute_policy_lag_cycles(
@@ -3893,6 +3975,7 @@ def run_ppo(
             f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
         )
     validate_wth_cli_args(args)
+    async_prefetch_mode = validate_async_prefetch_args(args)
     if requested_head_mode == "pointer_v1" and not bool(
         getattr(args, "enable_subset_scorer", False)
     ):
@@ -4766,6 +4849,10 @@ def run_ppo(
     runtime_cfg["async_max_policy_lag_cycles"] = (
         int(async_max_policy_lag_cycles) if async_active else None
     )
+    runtime_cfg["async_prefetch_mode_requested"] = async_prefetch_mode
+    runtime_cfg["async_prefetch_mode"] = (
+        async_prefetch_mode if async_active else None
+    )
     public_value_baseline_active = bool(_public_value_baseline_enabled(model, args))
     runtime_cfg["async_public_value_bootstrap"] = (
         bool(public_value_baseline_active) if async_active else None
@@ -4781,6 +4868,7 @@ def run_ppo(
         f"fallback_reason={async_fallback_reason} "
         f"producer_device={async_producer_device if async_active else None} "
         f"learner_device={device.type} "
+        f"prefetch_mode={async_prefetch_mode if async_active else None} "
         f"max_policy_lag_cycles={async_max_policy_lag_cycles if async_active else None}",
         flush=True,
     )
@@ -4935,6 +5023,9 @@ def run_ppo(
     async_main_buffers: dict[str, TokenRolloutBuffer] = {}
     async_latest_generation = 1
     async_policy_lag_values: list[int] = []
+    # Timestamp window of the previous cycle's lag1 prefetch/update-publish overlap.
+    pending_lag1_prefetch: dict[str, Any] | None = None
+    lag1_prefetch_info: dict[str, Any] | None = None
     async_cleanup: dict[str, Any] | None = None
     async_producer_pid: int | None = None
     last_steering_final: dict[str, Any] | None = None
@@ -5053,6 +5144,10 @@ def run_ppo(
                 "producer_bf16": bool(getattr(args, "producer_bf16", True)),
                 "profile_collector": bool(getattr(args, "profile_collector", False)),
                 "public_value_bootstrap": bool(public_value_baseline_active),
+                "prefetch_mode": str(async_prefetch_mode),
+                # lag1 requires a weights-applied ack from the producer before
+                # the learner overwrites shared weights with the next generation.
+                "ack_weights_applied": bool(async_prefetch_mode == "lag1"),
                 "torch_threads": int(args.torch_threads),
                 "model_cfg": dict(cfg),
                 "model_flags": model_flags,
@@ -5251,6 +5346,7 @@ def run_ppo(
                 collected_msg = recv_async_message(
                     async_session, expected_type="collected", timeout_s=900.0
                 )
+                recv_done_t = time.monotonic()
                 (
                     _msg_type,
                     got_cycle,
@@ -5293,17 +5389,57 @@ def run_ppo(
                     cycle=int(cycle_global) + 1,
                 )
                 async_policy_lag_values.append(int(policy_lag_cycles))
+                # lag1 overlaps cycle t-1's learner update/publish with this
+                # cycle's producer collection. Compute the truthful overlap from
+                # monotonic timestamps + producer-reported collect_elapsed_s; lag0
+                # prefetch is sent only after publish, so overlap is exactly 0.
+                overlap_saved_s = 0.0
+                if (
+                    async_prefetch_mode == "lag1"
+                    and pending_lag1_prefetch is not None
+                ):
+                    overlap_saved_s = compute_async_lag1_overlap_saved_s(
+                        prefetch_send_t=float(pending_lag1_prefetch["send_t"]),
+                        update_start_t=float(
+                            pending_lag1_prefetch["update_start_t"]
+                        ),
+                        update_end_t=float(pending_lag1_prefetch["update_end_t"]),
+                        collect_elapsed_s=float(
+                            async_info.get("collect_elapsed_s", 0.0) or 0.0
+                        ),
+                        receive_t=float(recv_done_t),
+                    )
+                # Public V_pub tail bootstrap is computed by the producer under
+                # the behavior generation, while the learner V_pub row baseline
+                # uses the current model generation (latest published before this
+                # cycle's update). In lag1 this public-only offset is exactly
+                # policy_lag_cycles (1 steady-state); never fall back to V_priv.
+                public_offset_active = bool(public_value_baseline_active)
                 async_info["async_ring"] = {
+                    "prefetch_mode": str(async_prefetch_mode),
                     "slot": slot_name,
                     "slot_index": int(slot_idx),
                     "behavior_weight_generation": int(weight_generation),
                     "latest_published_generation": int(async_latest_generation),
+                    "post_update_weight_generation": None,
                     "policy_lag_cycles": int(policy_lag_cycles),
                     "max_allowed_policy_lag_cycles": int(
                         async_max_policy_lag_cycles
                     ),
                     "prefetch_slot": None,
                     "prefetch_weight_generation": None,
+                    "overlap_saved_s": round(float(overlap_saved_s), 6),
+                    "public_bootstrap_behavior_weight_generation": (
+                        int(weight_generation) if public_offset_active else None
+                    ),
+                    "public_baseline_learner_weight_generation": (
+                        int(async_latest_generation)
+                        if public_offset_active
+                        else None
+                    ),
+                    "public_bootstrap_lag_offset_cycles": (
+                        int(policy_lag_cycles) if public_offset_active else None
+                    ),
                 }
                 current_rollout = {
                     "buffer": buffer,
@@ -5314,6 +5450,45 @@ def run_ppo(
                     "cycle_idx": int(got_cycle),
                     "pipeline_slot": f"async_{slot_name}",
                 }
+                lag1_prefetch_info = None
+                if (
+                    async_prefetch_mode == "lag1"
+                    and local_cycle + 1 < int(effective_cycles)
+                ):
+                    # lag1 overlap ordering: launch cycle t+1 collection with the
+                    # CURRENTLY published generation N BEFORE the learner PPO update
+                    # (which later publishes N+1). The producer collects t+1 with
+                    # gen N concurrently with finalize + update + publish; next
+                    # cycle consumes behavior gen N against latest published N+1 ->
+                    # true steady-state policy_lag_cycles == 1.
+                    next_cycle_lag1 = int(cycle_global) + 1
+                    opposite_slot_lag1 = 1 - int(slot_idx)
+                    prefetch_seed_lag1 = int(args.seed) + 10_000 + next_cycle_lag1
+                    prefetch_generation_lag1 = int(async_latest_generation)
+                    prefetch_slot_lag1 = "A" if opposite_slot_lag1 == 0 else "B"
+                    prefetch_send_t = time.monotonic()
+                    async_session.conn.send(
+                        (
+                            "collect",
+                            int(next_cycle_lag1),
+                            int(opposite_slot_lag1),
+                            int(prefetch_generation_lag1),
+                            int(prefetch_seed_lag1),
+                        )
+                    )
+                    lag1_prefetch_info = {
+                        "send_t": prefetch_send_t,
+                        "slot": prefetch_slot_lag1,
+                        "slot_idx": int(opposite_slot_lag1),
+                        "generation": int(prefetch_generation_lag1),
+                    }
+                    async_ring_info = async_info.get("async_ring")
+                    if isinstance(async_ring_info, dict):
+                        async_ring_info["prefetch_slot"] = prefetch_slot_lag1
+                        async_ring_info["prefetch_weight_generation"] = int(
+                            prefetch_generation_lag1
+                        )
+                pending_lag1_prefetch = None
                 finalize_rollout_payload(current_rollout)
                 pipeline_slot = f"async_{slot_name}"
                 pipeline_policy_lag = int(policy_lag_cycles)
@@ -5547,6 +5722,7 @@ def run_ppo(
                 if exit_dataset is not None
                 else 0.0
             )
+            update_phase_t0 = time.monotonic()
             ppo_stats = ppo_update(
                 model=model,
                 optimizer=optimizer,
@@ -5672,22 +5848,48 @@ def run_ppo(
                     or async_session is None
                 ):
                     raise RuntimeError("async ring weight block is not initialized")
-                # Strict order: PPO update (already finished above) -> publish new
-                # weight generation -> prefetch cycle t+1 on the opposite slot using
-                # that freshly published generation.
-                next_cycle_global: int | None = (
-                    int(cycle_global) + 1
-                    if local_cycle + 1 < int(effective_cycles)
-                    else None
-                )
-                opposite_slot: int | None = (
-                    1 - int(slot_idx) if next_cycle_global is not None else None
-                )
-                next_cycle_seed: int | None = (
-                    int(args.seed) + 10_000 + int(next_cycle_global)
-                    if next_cycle_global is not None
-                    else None
-                )
+                if async_prefetch_mode == "lag1":
+                    # lag1 safety handshake: producer confirmed it already loaded
+                    # (or was already current at) the behavior generation requested
+                    # by this cycle's prefetch, so writing N+1 to shared weights
+                    # can never race a producer weight copy (no half-written read).
+                    if lag1_prefetch_info is not None:
+                        ack_msg = recv_async_message(
+                            async_session,
+                            expected_type="weights_applied",
+                            timeout_s=120.0,
+                        )
+                        ack_generation = int(ack_msg[1])
+                        if ack_generation != int(lag1_prefetch_info["generation"]):
+                            raise RuntimeError(
+                                "async producer weight-apply ack generation "
+                                f"mismatch: expected "
+                                f"{lag1_prefetch_info['generation']}, got "
+                                f"{ack_generation}"
+                            )
+                    # Prefetch was already launched before the PPO update with
+                    # generation N; publishing N+1 here only writes shared weights
+                    # and advances the generation header (no prefetch send).
+                    next_cycle_global: int | None = None
+                    opposite_slot: int | None = None
+                    next_cycle_seed: int | None = None
+                else:
+                    # lag0 strict order: PPO update (already finished above) ->
+                    # publish new generation N+1 -> prefetch cycle t+1 on the
+                    # opposite slot using that freshly published generation.
+                    next_cycle_global = (
+                        int(cycle_global) + 1
+                        if local_cycle + 1 < int(effective_cycles)
+                        else None
+                    )
+                    opposite_slot = (
+                        1 - int(slot_idx) if next_cycle_global is not None else None
+                    )
+                    next_cycle_seed = (
+                        int(args.seed) + 10_000 + int(next_cycle_global)
+                        if next_cycle_global is not None
+                        else None
+                    )
                 sd_now = dict(model.state_dict())
                 (
                     async_latest_generation,
@@ -5705,13 +5907,23 @@ def run_ppo(
                     prefetch_slot_idx=opposite_slot,
                     next_cycle_seed=next_cycle_seed,
                 )
+                update_publish_end_t = time.monotonic()
                 async_ring_info = rollout_info.get("async_ring")
                 if isinstance(async_ring_info, dict):
                     async_ring_info["post_update_weight_generation"] = int(
                         async_latest_generation
                     )
-                    async_ring_info["prefetch_slot"] = prefetch_slot
-                    async_ring_info["prefetch_weight_generation"] = prefetch_generation
+                    if async_prefetch_mode == "lag0":
+                        async_ring_info["prefetch_slot"] = prefetch_slot
+                        async_ring_info["prefetch_weight_generation"] = (
+                            prefetch_generation
+                        )
+                if async_prefetch_mode == "lag1" and lag1_prefetch_info is not None:
+                    pending_lag1_prefetch = {
+                        **lag1_prefetch_info,
+                        "update_start_t": float(update_phase_t0),
+                        "update_end_t": float(update_publish_end_t),
+                    }
             else:
                 hashes_after_cycle = model_weight_hashes(model)
             actor_after = hashes_after_cycle["actor"]
@@ -6281,10 +6493,17 @@ def run_ppo(
             if isinstance(r.get("async_ring"), dict)
             and r["async_ring"].get("policy_lag_cycles") is not None
         ]
+        overlap_values = [
+            float(r["async_ring"].get("overlap_saved_s", 0.0))
+            for r in records
+            if isinstance(r.get("async_ring"), dict)
+        ]
         summary["async_ring_buffer"] = {
             "requested": bool(async_requested),
             "active": bool(async_active),
             "fallback_reason": async_fallback_reason,
+            "prefetch_mode": async_prefetch_mode if async_active else None,
+            "prefetch_mode_requested": async_prefetch_mode,
             "producer_device": async_producer_device if async_active else None,
             "producer_pid": async_producer_pid,
             "policy_lag_cycles": (max(lag_values) if lag_values else 0),
@@ -6296,6 +6515,24 @@ def run_ppo(
             "max_allowed_policy_lag_cycles": (
                 int(async_max_policy_lag_cycles) if async_active else None
             ),
+            "overlap_saved_s_mean": (
+                round(float(np.mean(overlap_values)), 6)
+                if overlap_values
+                else None
+            ),
+            "overlap_saved_s_sum": (
+                round(float(np.sum(overlap_values)), 6)
+                if overlap_values
+                else 0.0
+            ),
+            "overlap_saved_s_max": (
+                round(float(np.max(overlap_values)), 6)
+                if overlap_values
+                else None
+            ),
+            "overlap_saved_s_by_cycle": [
+                round(float(v), 6) for v in overlap_values
+            ],
             "public_value_bootstrap": (
                 bool(public_value_baseline_active) if async_active else None
             ),

@@ -43,11 +43,14 @@ from balatro_fsd.training.token_encoder import (
 )
 from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
 from balatro_fsd.training.ppo_trainer import (
+    ASYNC_PREFETCH_MODES,
     DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
+    DEFAULT_ASYNC_PREFETCH_MODE,
     _checkpoint_stats_scale_bits,
     _save_cycle_checkpoint,
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
+    validate_async_prefetch_args,
     validate_wth_cli_args,
 )
 
@@ -763,6 +766,21 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--async-prefetch-mode",
+        choices=list(ASYNC_PREFETCH_MODES),
+        default=DEFAULT_ASYNC_PREFETCH_MODE,
+        help=(
+            "Async ring prefetch launch ordering: 'lag0' (default) serial order "
+            "PPO update -> publish generation N+1 -> prefetch cycle t+1 with "
+            "generation N+1 (steady policy lag 0, zero update/collection overlap). "
+            "'lag1' launches cycle t+1 prefetch with the currently published "
+            "generation N BEFORE the learner PPO update/publish of N+1 so producer "
+            "collection overlaps the learner update while keeping true steady-state "
+            "policy_lag_cycles == 1; requires --async-ring-buffer and "
+            "--async-max-policy-lag-cycles >= 1."
+        ),
+    )
+    parser.add_argument(
         "--profile-collector",
         action="store_true",
         help="Enable per-stage rollout collector timing breakdown (default off = 0 overhead).",
@@ -1120,6 +1138,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parse_args_with_preset(parser, TRAIN_SCRIPT, argv)
+    except ValueError as exc:
+        print(f"[train] rejected: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    try:
+        validate_async_prefetch_args(args)
     except ValueError as exc:
         print(f"[train] rejected: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
