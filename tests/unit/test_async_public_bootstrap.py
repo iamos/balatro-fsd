@@ -339,6 +339,99 @@ class TestAsyncPublicBootstrap(unittest.TestCase):
             float(np.abs(adv_async - mixed_adv.reshape(-1)).max()), 1.0e-6
         )
 
+    def test_lag1_public_bootstrap_truncated_tail_never_falls_back_to_private(
+        self,
+    ) -> None:
+        from balatro_fsd.training.policy_math import finalize_rollout_gae_arrays
+        from balatro_fsd.training.ppo_trainer import (
+            collect_public_value_baseline,
+            finalize_rollout_gae_public,
+        )
+
+        model = _make_privileged_model(seed=29)
+        _state, buffer, info = _collect_native(
+            model=model,
+            public_value_bootstrap=True,
+            seed_prefix="ASYNC_PUB_LAG1_TRUNC_",
+        )
+        n_envs = int(info["n_envs"])
+        steps_per_env = int(info["steps_per_env"])
+        n = int(buffer.size)
+        truncated = np.asarray(buffer.truncated[:n], dtype=bool)
+        self.assertTrue(bool(truncated.any()))
+        public_boot = np.asarray(
+            info["_bootstrap_values_public"], dtype=np.float32
+        ).copy()
+        private_boot = np.asarray(info["_bootstrap_values"], dtype=np.float32).copy()
+        self.assertGreater(float(np.abs(public_boot - private_boot).max()), 0.0)
+        args = SimpleNamespace(
+            n_envs=n_envs,
+            gamma=0.99,
+            gae_lambda=0.95,
+            gae_lambda_combat=0.88,
+            gae_lambda_macro=0.975,
+            public_value_baseline=True,
+        )
+        info_ok = dict(info)
+        adv, ret = finalize_rollout_gae_public(
+            buffer,
+            info_ok,
+            model=model,
+            args=args,
+            value_std=1.0,
+            value_std_state=None,
+            rollout_state=None,
+            device=torch.device("cpu"),
+            batch_size=2,
+        )
+        self.assertEqual(info_ok["public_bootstrap_source"], "producer")
+        self.assertTrue(info_ok["public_bootstrap_baseline"])
+        self.assertNotIn("_bootstrap_values_public", info_ok)
+        public_rows = collect_public_value_baseline(
+            model, buffer, device=torch.device("cpu"), batch_size=2
+        )
+        exp_adv, exp_ret, _ = finalize_rollout_gae_arrays(
+            rewards_raw=np.asarray(buffer.rewards[:n], dtype=np.float32),
+            values_baseline=public_rows,
+            dones=np.asarray(buffer.dones[:n], dtype=bool),
+            truncated=truncated,
+            phase_idx=np.asarray(buffer.phase_idx[:n], dtype=np.int64),
+            actions=np.asarray(buffer.actions[:n], dtype=np.int64),
+            n_envs=n_envs,
+            steps_per_env=steps_per_env,
+            bootstrap=public_boot,
+            gamma=0.99,
+            gae_lambda=0.95,
+            gae_lambda_combat=0.88,
+            gae_lambda_macro=0.975,
+            value_std=1.0,
+            value_std_state=None,
+        )
+        self.assertTrue(
+            np.array_equal(adv.view(np.uint32), exp_adv.reshape(-1).view(np.uint32))
+        )
+        self.assertTrue(
+            np.array_equal(ret.view(np.uint32), exp_ret.reshape(-1).view(np.uint32))
+        )
+        # Missing producer public payload must fail fast, never silently use the
+        # private _bootstrap_values tail with a V_pub baseline (lag0 or lag1).
+        info_missing = dict(info)
+        info_missing.pop("_bootstrap_values_public")
+        with self.assertRaises(RuntimeError) as ctx:
+            finalize_rollout_gae_public(
+                buffer,
+                info_missing,
+                model=model,
+                args=args,
+                value_std=1.0,
+                value_std_state=None,
+                rollout_state=None,
+                device=torch.device("cpu"),
+                batch_size=2,
+            )
+        self.assertIn("refusing to mix V_priv", str(ctx.exception))
+        self.assertIn("_bootstrap_values_public", str(ctx.exception))
+
     def test_opt_out_and_non_privileged_keep_legacy_private_behavior(self) -> None:
         from balatro_fsd.training.native_collector import finalize_rollout_gae
         from balatro_fsd.training.ppo_trainer import (
@@ -716,6 +809,8 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
         public_value_baseline: bool = True,
         include_public_payload: bool = True,
         capture_error: bool = False,
+        prefetch_mode: str = "lag0",
+        cycles: int = 1,
     ) -> dict:
         ppo = self.ppo
         with tempfile.TemporaryDirectory() as td:
@@ -734,7 +829,7 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                 "--steering-log",
                 str(tmp / "steering.jsonl"),
                 "--cycles",
-                "1",
+                str(cycles),
                 "--n-envs",
                 "1",
                 "--rollout-steps",
@@ -762,6 +857,8 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                 "--async-ring-buffer",
                 "--async-max-policy-lag-cycles",
                 "2",
+                "--async-prefetch-mode",
+                str(prefetch_mode),
             ]
             if not public_value_baseline:
                 argv.append("--no-public-value-baseline")
@@ -806,10 +903,14 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
             child_configs: list[dict] = []
             sessions: list[object] = []
             collected = [0]
+            sent_by_cycle: dict[int, tuple] = {}
+            last_sent_generation = [1]
 
             class FakeConn:
                 def send(self, msg):
-                    pass
+                    if msg[0] == "collect":
+                        sent_by_cycle[int(msg[1])] = tuple(msg)
+                        last_sent_generation[0] = int(msg[3])
 
             class FakeSession:
                 def __init__(self, **kwargs):
@@ -854,8 +955,19 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
             def fake_recv(session, expected_type="collected", timeout_s=600.0):
                 if expected_type == "ready":
                     return ("ready", 12345)
+                if expected_type == "weights_applied":
+                    return ("weights_applied", int(last_sent_generation[0]))
                 idx = collected[0]
                 collected[0] += 1
+                sent = sent_by_cycle.get(int(idx))
+                if sent is not None:
+                    cycle_idx = int(sent[1])
+                    slot_idx = int(sent[2])
+                    gen = int(sent[3])
+                else:
+                    cycle_idx = idx
+                    slot_idx = 0
+                    gen = 1
                 info = {
                     "_bootstrap_values": np.asarray([0.25], dtype=np.float32),
                     "collect_elapsed_s": 0.01,
@@ -869,7 +981,14 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                     info["_bootstrap_values_public"] = np.asarray(
                         [0.75], dtype=np.float32
                     )
-                return ("collected", idx, 0, 1, info, dict(steering))
+                return (
+                    "collected",
+                    cycle_idx,
+                    slot_idx,
+                    gen,
+                    info,
+                    dict(steering),
+                )
 
             def fake_update(**kwargs):
                 with torch.no_grad():
@@ -988,6 +1107,69 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
         result = self._run_async(
             public_value_baseline=True,
             include_public_payload=False,
+            capture_error=True,
+        )
+        err = result["caught_error"]
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIn("public bootstrap", str(err))
+        self.assertIn("mixing", str(err))
+        self.assertIsNone(result["summary"])
+        session = result["sessions"][0]
+        self.assertTrue(session.closed)
+        self.assertTrue(session._cleaned)
+
+    def test_run_ppo_privileged_lag1_public_bootstrap_public_only_offset(
+        self,
+    ) -> None:
+        result = self._run_async(
+            public_value_baseline=True,
+            prefetch_mode="lag1",
+            cycles=2,
+        )
+        self.assertIsNone(result["caught_error"])
+        child_cfg = result["child_configs"][0]
+        self.assertEqual(child_cfg["prefetch_mode"], "lag1")
+        self.assertTrue(child_cfg["ack_weights_applied"])
+        self.assertTrue(child_cfg["public_value_bootstrap"])
+        summary = result["summary"]
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["runtime_config"]["async_prefetch_mode"], "lag1")
+        ring = summary["async_ring_buffer"]
+        self.assertEqual(ring["prefetch_mode"], "lag1")
+        self.assertTrue(ring["public_value_bootstrap"])
+        self.assertEqual(ring["policy_lag_cycles_by_cycle"], [0, 1])
+        for idx, rec in enumerate(summary["cycles"]):
+            rollout = rec["rollout"]
+            self.assertTrue(rollout["public_value_baseline"])
+            self.assertTrue(rollout["public_bootstrap_baseline"])
+            # lag1 producer tail bootstrap stays public-only (never V_priv).
+            self.assertEqual(rollout["public_bootstrap_source"], "producer")
+            self.assertNotIn("_bootstrap_values_public", rollout)
+            self.assertNotIn("_bootstrap_values", rollout)
+            ar = rec["async_ring"]
+            self.assertEqual(ar["prefetch_mode"], "lag1")
+            self.assertEqual(ar["policy_lag_cycles"], idx)
+            self.assertEqual(
+                ar["public_bootstrap_behavior_weight_generation"], 1
+            )
+            self.assertEqual(
+                ar["public_baseline_learner_weight_generation"], idx + 1
+            )
+            self.assertEqual(
+                ar["public_bootstrap_lag_offset_cycles"],
+                ar["policy_lag_cycles"],
+            )
+        self.assertTrue(result["sessions"][0].stopped)
+        self.assertTrue(result["sessions"][0]._cleaned)
+
+    def test_run_ppo_privileged_lag1_missing_public_bootstrap_fails_fast(
+        self,
+    ) -> None:
+        result = self._run_async(
+            public_value_baseline=True,
+            include_public_payload=False,
+            prefetch_mode="lag1",
+            cycles=2,
             capture_error=True,
         )
         err = result["caught_error"]
