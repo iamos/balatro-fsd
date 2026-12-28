@@ -327,6 +327,68 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="Redirect stdout/stderr to a UTF-8 line-buffered log file (for pythonw.exe).",
     )
+    parser.add_argument(
+        "--live-pimc",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable opt-in Tier-2 live PIMC on the persistent native closed-loop pool "
+            "(default: off; baseline behavior is unchanged when off)."
+        ),
+    )
+    parser.add_argument(
+        "--live-pimc-candidates-m",
+        type=int,
+        default=24,
+        help="Live PIMC top-M policy candidates per decision (default: 24).",
+    )
+    parser.add_argument(
+        "--live-pimc-worlds-k",
+        type=int,
+        default=48,
+        help="Live PIMC paired-CRN rollout worlds per candidate (default: 48).",
+    )
+    parser.add_argument(
+        "--live-pimc-budget-ms",
+        type=float,
+        default=300.0,
+        help="Live PIMC soft wall-clock budget in ms (default: 300).",
+    )
+    parser.add_argument(
+        "--live-pimc-hard-deadline-ms",
+        type=float,
+        default=500.0,
+        help="Live PIMC hard wall-clock fallback deadline in ms (default: 500).",
+    )
+    parser.add_argument(
+        "--live-pimc-max-play-actions",
+        type=int,
+        default=4,
+        help="Live PIMC rollout horizon in PlayHand actions (default: 4).",
+    )
+    parser.add_argument(
+        "--live-pimc-max-steps",
+        type=int,
+        default=48,
+        help="Live PIMC rollout max environment steps (default: 48).",
+    )
+    parser.add_argument(
+        "--live-pimc-mode",
+        default="auto",
+        help=(
+            "Live PIMC closed-loop mode: auto (phase-mapped), combat, shop, pack, "
+            "blind, or combat_multi:H (default: auto)."
+        ),
+    )
+    parser.add_argument(
+        "--live-pimc-player-view-path",
+        default=None,
+        metavar="JSON_PATH",
+        help=(
+            "Path to the latest jackdaw.player_view/1 JSON (e.g. companion exporter "
+            "atomic fallback file) used for public-state snapshot rollouts."
+        ),
+    )
     return parser
 
 
@@ -465,6 +527,27 @@ def _append_jsonl(path: str | None, record: dict[str, Any]) -> None:
         out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+MAX_LIVE_PIMC_PLAYER_VIEW_BYTES = 4 * 1024 * 1024
+
+
+def _read_live_pimc_player_view(path: str | None) -> str | None:
+    """Read the latest public PlayerView JSON text; None on missing/unreadable file."""
+    if not path:
+        return None
+    try:
+        view_path = Path(path)
+        if not view_path.is_file():
+            return None
+        with view_path.open("rb") as fh:
+            raw = fh.read(MAX_LIVE_PIMC_PLAYER_VIEW_BYTES + 1)
+        if len(raw) > MAX_LIVE_PIMC_PLAYER_VIEW_BYTES:
+            return None
+        text = raw.decode("utf-8")
+        return text if text.strip() else None
+    except (OSError, UnicodeDecodeError):
+        return None
 
 
 def _safe_nonneg_ms(value: Any) -> float:
@@ -1409,6 +1492,32 @@ def run_agent(argv: list[str] | None = None) -> int:
             elif value < 0:
                 parser.error(f"{flag} must be >= 0")
 
+        if bool(getattr(args, "live_pimc", False)):
+            if int(args.live_pimc_candidates_m) < 1:
+                parser.error("--live-pimc-candidates-m must be >= 1")
+            if int(args.live_pimc_worlds_k) < 1:
+                parser.error("--live-pimc-worlds-k must be >= 1")
+            total_worlds = int(args.live_pimc_candidates_m) * int(
+                args.live_pimc_worlds_k
+            )
+            if total_worlds > 8192:
+                parser.error(
+                    "--live-pimc-candidates-m * --live-pimc-worlds-k must be <= 8192"
+                )
+            _validate_float_arg(
+                "--live-pimc-budget-ms", args.live_pimc_budget_ms, positive=True
+            )
+            if not math.isfinite(float(args.live_pimc_hard_deadline_ms)):
+                parser.error("--live-pimc-hard-deadline-ms must be a finite number")
+            if float(args.live_pimc_hard_deadline_ms) < float(args.live_pimc_budget_ms):
+                parser.error(
+                    "--live-pimc-hard-deadline-ms must be >= --live-pimc-budget-ms"
+                )
+            if int(args.live_pimc_max_play_actions) < 0:
+                parser.error("--live-pimc-max-play-actions must be >= 0")
+            if int(args.live_pimc_max_steps) < 1:
+                parser.error("--live-pimc-max-steps must be >= 1")
+
         _validate_float_arg("--delay-ms", args.delay_ms, positive=False)
         _validate_float_arg("--timeout-s", args.timeout_s, positive=True)
         _validate_float_arg("--ui-retry-wait-ms", args.ui_retry_wait_ms, positive=False)
@@ -1521,6 +1630,52 @@ def _run_agent_locked(
     if hud_state_path is not None:
         print(f"[balatrobot] hud state={hud_state_path} control={hud_control_path}")
 
+    live_pimc_controller: Any = None
+    live_pimc_enabled = bool(getattr(args, "live_pimc", False))
+    if live_pimc_enabled:
+        try:
+            from balatro_fsd.strategy.live_pimc import (
+                LivePimcConfig,
+                LivePimcController,
+            )
+
+            live_pimc_config = LivePimcConfig(
+                candidates_m=int(args.live_pimc_candidates_m),
+                worlds_k=int(args.live_pimc_worlds_k),
+                budget_ms=float(args.live_pimc_budget_ms),
+                hard_deadline_ms=float(args.live_pimc_hard_deadline_ms),
+                max_play_actions=int(args.live_pimc_max_play_actions),
+                max_steps=int(args.live_pimc_max_steps),
+                mode=str(args.live_pimc_mode),
+            )
+            live_pimc_controller = LivePimcController(
+                policy=policy, config=live_pimc_config
+            )
+        except Exception as exc:
+            print(
+                f"[balatrobot] live PIMC init failed (falling back to baseline): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            live_pimc_controller = None
+        if live_pimc_controller is not None and live_pimc_controller.enabled:
+            print(
+                "[balatrobot] live_pimc=on "
+                f"m={int(args.live_pimc_candidates_m)} "
+                f"k={int(args.live_pimc_worlds_k)} "
+                f"budget_ms={float(args.live_pimc_budget_ms):.1f} "
+                f"hard_ms={float(args.live_pimc_hard_deadline_ms):.1f} "
+                f"mode={args.live_pimc_mode}",
+                flush=True,
+            )
+        elif live_pimc_controller is not None:
+            print(
+                "[balatrobot] live_pimc=fallback "
+                f"reason={live_pimc_controller.disable_reason}",
+                flush=True,
+            )
+
     state_translator = StateTranslator()
     action_translator = ActionTranslator()
     step = 0
@@ -1552,6 +1707,8 @@ def _run_agent_locked(
     last_probe_ms = 0.0
     last_subset_ms = 0.0
     last_model_ms = 0.0
+    last_pimc_ms = 0.0
+    last_pimc_status = "-"
     last_rpc_ms = 0.0
     last_phase = "-"
     last_ante = 1
@@ -1590,9 +1747,7 @@ def _run_agent_locked(
     reordered_this_state = False
 
     def _emit_hud(status: str) -> None:
-        write_hud_state(
-            hud_state_path,
-            {
+        hud_payload = {
                 "status": status,
                 "step": hud_step,
                 "p_win": round(float(last_p_win), 4) if last_p_win is not None else None,
@@ -1642,8 +1797,11 @@ def _run_agent_locked(
                 ),
                 "joker_reorders_noop": int(joker_reorder_stats["joker_reorders_noop"]),
                 "updated_at": time.time(),
-            },
-        )
+            }
+        if live_pimc_enabled:
+            hud_payload["pimc_ms"] = round(float(last_pimc_ms), 2)
+            hud_payload["pimc_status"] = str(last_pimc_status)
+        write_hud_state(hud_state_path, hud_payload)
 
     def _sync_hud_control() -> None:
         nonlocal paused, auto_restart, last_control_token
@@ -2693,19 +2851,39 @@ def _run_agent_locked(
             probe_ms = 0.0
             subset_ms = 0.0
             model_ms = 0.0
+            pimc_ms = 0.0
+            pimc_status = "-"
             try:
                 t_inf0 = time.perf_counter()
                 t_probe0 = time.perf_counter()
                 physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
                 probe_ms = _safe_nonneg_ms((time.perf_counter() - t_probe0) * 1000.0)
-                decision = policy.decide(
-                    snapshot,
-                    mask,
-                    mode=OperationMode.FSD,
-                    combat=None,
-                    physics_hint=physics_hint,
-                    probe_detail=probe_detail,
-                )
+                if live_pimc_controller is not None:
+                    player_view_json = _read_live_pimc_player_view(
+                        getattr(args, "live_pimc_player_view_path", None)
+                    )
+                    decision = live_pimc_controller.decide(
+                        snapshot,
+                        mask,
+                        mode=OperationMode.FSD,
+                        combat=None,
+                        physics_hint=physics_hint,
+                        probe_detail=probe_detail,
+                        player_view_json=player_view_json,
+                    )
+                    pimc_info = getattr(live_pimc_controller, "last_info", None)
+                    if isinstance(pimc_info, Mapping):
+                        pimc_ms = _safe_nonneg_ms(pimc_info.get("pimc_ms", 0.0))
+                        pimc_status = str(pimc_info.get("pimc_status", "-"))
+                else:
+                    decision = policy.decide(
+                        snapshot,
+                        mask,
+                        mode=OperationMode.FSD,
+                        combat=None,
+                        physics_hint=physics_hint,
+                        probe_detail=probe_detail,
+                    )
                 policy_timing = getattr(policy, "last_timing_info", None)
                 if isinstance(policy_timing, Mapping):
                     subset_ms = _safe_nonneg_ms(policy_timing.get("subset_ms", 0.0))
@@ -2720,19 +2898,20 @@ def _run_agent_locked(
                     f"[balatrobot] inference failed: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                 )
-                _append_jsonl(
-                    args.log_jsonl,
-                    {
-                        "timestamp": _utc_now(),
-                        "step": step,
-                        "state": summary,
-                        "error": f"inference: {type(exc).__name__}: {exc}",
-                        "probe_ms": round(probe_ms, 3),
-                        "subset_ms": round(subset_ms, 3),
-                        "model_ms": round(model_ms, 3),
-                        "rpc_ms": round(gamestate_rpc_ms, 3),
-                    },
-                )
+                inference_error_record = {
+                    "timestamp": _utc_now(),
+                    "step": step,
+                    "state": summary,
+                    "error": f"inference: {type(exc).__name__}: {exc}",
+                    "probe_ms": round(probe_ms, 3),
+                    "subset_ms": round(subset_ms, 3),
+                    "model_ms": round(model_ms, 3),
+                    "rpc_ms": round(gamestate_rpc_ms, 3),
+                }
+                if live_pimc_enabled:
+                    inference_error_record["pimc_ms"] = round(pimc_ms, 3)
+                    inference_error_record["pimc_status"] = pimc_status
+                _append_jsonl(args.log_jsonl, inference_error_record)
                 exit_code = 1
                 break
 
@@ -2813,6 +2992,14 @@ def _run_agent_locked(
                             "dry_run": bool(args.dry_run),
                             "error": note,
                             "ui_retry": no_action_ui_retry,
+                            **(
+                                {
+                                    "pimc_ms": round(pimc_ms, 3),
+                                    "pimc_status": pimc_status,
+                                }
+                                if live_pimc_enabled
+                                else {}
+                            ),
                         },
                     )
                     pending_ui_retry = None
@@ -2895,6 +3082,8 @@ def _run_agent_locked(
                     )
                 if used_fallback:
                     line += f" fallback=({note})"
+                if live_pimc_enabled:
+                    line += f" pimc={pimc_ms:.1f}ms pimc_status={pimc_status}"
                 print(line, flush=True)
 
                 if args.dry_run:
@@ -2918,6 +3107,8 @@ def _run_agent_locked(
                     last_probe_ms = probe_ms
                     last_subset_ms = subset_ms
                     last_model_ms = model_ms
+                    last_pimc_ms = pimc_ms
+                    last_pimc_status = pimc_status
                     last_rpc_ms = gamestate_rpc_ms
                     recent_actions = [last_action_label, *recent_actions][:3]
                     _emit_hud("PAUSED" if paused else "RUNNING")
@@ -2961,6 +3152,14 @@ def _run_agent_locked(
                             "last_deck": last_deck,
                             "last_stake": last_stake,
                             "repeat_last_run": repeat_last_run,
+                            **(
+                                {
+                                    "pimc_ms": round(pimc_ms, 3),
+                                    "pimc_status": pimc_status,
+                                }
+                                if live_pimc_enabled
+                                else {}
+                            ),
                         },
                     )
                     print("[balatrobot] dry-run complete; no action RPC sent.")
@@ -3254,6 +3453,14 @@ def _run_agent_locked(
                         "last_deck": last_deck,
                         "last_stake": last_stake,
                         "repeat_last_run": repeat_last_run,
+                        **(
+                            {
+                                "pimc_ms": round(pimc_ms, 3),
+                                "pimc_status": pimc_status,
+                            }
+                            if live_pimc_enabled
+                            else {}
+                        ),
                     },
                 )
                 if ui_retry_telemetry is not None:
@@ -3294,6 +3501,8 @@ def _run_agent_locked(
                 last_probe_ms = probe_ms
                 last_subset_ms = subset_ms
                 last_model_ms = model_ms
+                last_pimc_ms = pimc_ms
+                last_pimc_status = pimc_status
                 last_rpc_ms = total_rpc_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")
