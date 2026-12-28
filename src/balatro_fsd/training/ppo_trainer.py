@@ -21,13 +21,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from balatro_fsd._native import NativeHybridVecEnv, estimate_boss_impact_json
-from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG, BalatroHybridEnv
 from balatro_fsd.training.encoder import (
-    GLOBAL_DIM,
-    HYBRID_OBS_DIM,
     NUM_MACRO_ACTIONS,
-    encode_hybrid_obs_and_mask,
 )
 from balatro_fsd.training.token_encoder import (
     CAT_FIELDS,
@@ -103,7 +98,6 @@ from balatro_fsd.training.token_online import (
     clipped_value_loss,
     compute_gae,
     critic_hash,
-    encode_step,
     ensure_obs_version_match,
     entropy_phase_weights,
     evaluate_buffer,
@@ -129,10 +123,8 @@ from balatro_fsd.training.token_online import (
     sample_pointer_policy,
     sample_subset_selection,
     save_token_checkpoint,
-    single_token_tensors,
     subset_entropy,
     subset_select_log_prob,
-    teacher_logits_and_value,
     update_adaptive_shop_ent_mult,
     update_running_std,
     weights_hash,
@@ -158,18 +150,14 @@ from balatro_fsd.training.native_collector import (
     _STAKE_BUCKET_KEYS,
     NativePingPongRolloutState,
     NativeTokenRolloutState,
-    _boss_impact_for_snapshot,
-    _bootstrap_value,
     _empty_stake_bucket_totals,
     _stake_bucket_totals,
     _stake_cycle_telemetry,
-    _teacher_step,
     collect_rollout_native,
     collect_rollout_native_pingpong,
     finalize_rollout_gae,
     load_config_file,
     load_hard_seeds,
-    make_env,
     make_teacher,
     native_outcome_seed,
     parse_stake_mixture,
@@ -359,6 +347,57 @@ def _classify_param_module(name: str) -> str:
     ):
         return "macro_head"
     return "encoder"
+
+
+def _module_grad_sq_stats(
+    trainable_named: list[tuple[str, torch.Tensor]],
+) -> dict[str, float]:
+    """Per-module gradient squared norms with a single consolidated device sync."""
+    g_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
+    terms: list[torch.Tensor] = []
+    groups: list[str] = []
+    for p_name, p in trainable_named:
+        if p.grad is None:
+            continue
+        grp = _classify_param_module(p_name)
+        gv = p.grad.detach().float()
+        terms.append(torch.sum(gv * gv))
+        groups.append(grp)
+    if terms:
+        values = torch.stack(terms).cpu().tolist()
+        for grp, value in zip(groups, values):
+            g_sq[grp] += float(value)
+    return g_sq
+
+
+def _module_update_sq_stats(
+    trainable_named: list[tuple[str, torch.Tensor]],
+    w_before: dict[str, torch.Tensor],
+) -> tuple[dict[str, float], dict[str, float], dict[str, bool]]:
+    """Per-module weight-delta/base squared norms with one consolidated sync."""
+    diff_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
+    base_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
+    has_grp: dict[str, bool] = {g: False for g in MODULE_DIAG_GROUPS}
+    terms: list[torch.Tensor] = []
+    meta: list[tuple[str, bool]] = []
+    for p_name, p in trainable_named:
+        grp = _classify_param_module(p_name)
+        has_grp[grp] = True
+        wb = w_before[p_name]
+        dw = p.detach().float() - wb.float()
+        wf = wb.float()
+        terms.append(torch.sum(dw * dw))
+        terms.append(torch.sum(wf * wf))
+        meta.append((grp, True))
+        meta.append((grp, False))
+    if terms:
+        values = torch.stack(terms).cpu().tolist()
+        for (grp, is_diff), value in zip(meta, values):
+            if is_diff:
+                diff_sq[grp] += float(value)
+            else:
+                base_sq[grp] += float(value)
+    return diff_sq, base_sq, has_grp
 
 
 def lr_warmup_factor(
@@ -1500,13 +1539,7 @@ def ppo_update(
             ).detach()
             if end >= n:
                 with torch.no_grad():
-                    g_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
-                    for p_name, p in trainable_named:
-                        if p.grad is not None:
-                            grp = _classify_param_module(p_name)
-                            gv = p.grad.detach().float()
-                            g_sq[grp] += float(torch.sum(gv * gv).item())
-                    last_mod_grad_sq = g_sq
+                    last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
             optimizer.step()
             if warmup_active:
                 critic_warmup_remaining -= 1
@@ -1631,17 +1664,9 @@ def ppo_update(
     }
     module_update_ratios: dict[str, float] = {}
     with torch.no_grad():
-        diff_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
-        base_sq: dict[str, float] = {g: 0.0 for g in MODULE_DIAG_GROUPS}
-        has_grp: dict[str, bool] = {g: False for g in MODULE_DIAG_GROUPS}
-        for p_name, p in trainable_named:
-            grp = _classify_param_module(p_name)
-            has_grp[grp] = True
-            wb = w_before[p_name]
-            dw = p.detach().float() - wb.float()
-            wf = wb.float()
-            diff_sq[grp] += float(torch.sum(dw * dw).item())
-            base_sq[grp] += float(torch.sum(wf * wf).item())
+        diff_sq, base_sq, has_grp = _module_update_sq_stats(
+            trainable_named, w_before
+        )
         for g in MODULE_DIAG_GROUPS:
             if has_grp[g]:
                 ratio = math.sqrt(max(0.0, diff_sq[g])) / (
@@ -2215,181 +2240,6 @@ def compute_policy_staleness_kl(
         "staleness_clip_fraction": float(clip_frac.item()),
         "staleness_rows": int(n),
     }
-
-
-def run_dryrun(
-    args: argparse.Namespace,
-    *,
-    device: torch.device,
-    reward_cfg: dict[str, float],
-) -> None:
-    requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
-    if requested_head_mode == "pointer_v1":
-        raise RuntimeError(
-            "dryrun stage uses the legacy 36-macro env step; pointer_v1 evaluation "
-            "must use eval_token_transformer.py or the native ppo/critic stages"
-        )
-    model, _cfg, stats, value_mean, value_std, _online_state = load_token_checkpoint(
-        args.checkpoint,
-        device=device,
-        dropout=0.0,
-        policy_head_mode=requested_head_mode,
-    )
-    requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
-    ensure_obs_version_match(_cfg, requested_version, source=str(args.checkpoint))
-    model.eval()
-    for p in model.parameters():
-        p.requires_grad_(False)
-    teacher_policy = make_teacher(args, torch.device(getattr(args, "teacher_device", "cpu")))
-    teacher_device = torch.device(getattr(args, "teacher_device", "cpu"))
-
-    before_hash = weights_hash(model)
-    reset_truncation_counters()
-    env = make_env(args, reward_cfg)
-    metrics = PhaseMetrics()
-    outcomes: list[dict[str, Any]] = []
-    latencies_ms: list[float] = []
-    wins = 0
-    ante_sum = 0.0
-    steps_total = 0
-    refused_total = 0
-    truncated_total = 0
-    phase_names_counter: collections.Counter[str] = collections.Counter()
-    t0 = time.monotonic()
-
-    try:
-        for g in range(args.games):
-            seed = args.seed_start + g
-            env.reset(seed=seed)
-            done = False
-            steps = 0
-            while not done:
-                state = env._state
-                snap = state["snapshot"]
-                obs_vec, amask = encode_hybrid_obs_and_mask(
-                    snap, state["mask"], state.get("combat")
-                )
-                obs_arr = np.asarray(obs_vec, dtype=np.float32)
-                tokens, mask_arr = encode_step(
-                    snap,
-                    obs_vec,
-                    amask,
-                    state.get("combat"),
-                    _boss_impact_for_snapshot(snap),
-                    obs_version=requested_version,
-                )
-                phase_idx = phase_index_from_global(tokens["global"])
-                phase_names_counter[str(snap.get("phase"))] += 1
-
-                g_t, groups_t, cats_t, pad_t = single_token_tensors(tokens, device)
-                mask_t = torch.from_numpy(mask_arr).unsqueeze(0).to(device)
-
-                t_dec = time.perf_counter()
-                with torch.no_grad():
-                    out = model(g_t, groups_t, cats_t, pad_t)
-                    s_logits = out["policy_logits"].float()
-                    s_masked = s_logits.masked_fill(~mask_t, -1e9)
-                    action = int(s_masked.argmax(dim=-1).item())
-                    s_value_norm = float(out["value"].reshape(-1)[0].item())
-                latencies_ms.append((time.perf_counter() - t_dec) * 1000.0)
-
-                t_logits_np, t_value_raw = _teacher_step(teacher_policy, obs_arr, teacher_device)
-                t_value_norm = (t_value_raw - value_mean) / value_std
-                t_logits = torch.from_numpy(t_logits_np).unsqueeze(0).to(
-                    device=device, dtype=torch.float32
-                )
-                t_masked = t_logits.masked_fill(~mask_t, -1e9)
-                kl1 = masked_teacher_kl(s_logits, t_logits, mask_t, temperature=1.0)
-                kl15 = masked_teacher_kl(s_logits, t_logits, mask_t, temperature=1.5)
-                top1 = (s_masked.argmax(dim=-1) == t_masked.argmax(dim=-1)).float()
-                metrics.update(
-                    phase_idx,
-                    kl1=float(kl1.item()),
-                    kl15=float(kl15.item()),
-                    top1=float(top1.item()),
-                    teacher_ent=float(masked_entropy(t_logits, mask_t).item()),
-                    student_ent=float(masked_entropy(s_logits, mask_t).item()),
-                    target_value=t_value_norm,
-                    pred_value=s_value_norm,
-                    action=action,
-                )
-
-                _, _, terminated, truncated, info = env.step(action)
-                steps += 1
-                refused_total += 1 if info.get("refused") else 0
-                truncated_total += 1 if truncated else 0
-                done = bool(terminated or truncated)
-
-            final_snap = env._state.get("snapshot") or {}
-            ante = int(env._state.get("ante", final_snap.get("ante", 1)))
-            won = bool(env._state.get("won", final_snap.get("won", False)))
-            ante_sum += ante
-            wins += 1 if won else 0
-            steps_total += steps
-            outcomes.append(
-                {
-                    "seed": f"{args.seed_prefix}{seed}",
-                    "won": won,
-                    "ante": ante,
-                    "steps": steps,
-                }
-            )
-            if (g + 1) % 10 == 0 or (g + 1) == args.games:
-                print(
-                    f"[dryrun] {args.seed_start}+{g + 1}/{args.games} wins={wins} "
-                    f"ante_avg={ante_sum / (g + 1):.3f} elapsed={time.monotonic() - t0:.1f}s",
-                    flush=True,
-                )
-    finally:
-        env.close()
-
-    after_hash = weights_hash(model)
-    lat = np.asarray(latencies_ms, dtype=np.float64) if latencies_ms else np.zeros(1)
-    metric_report = metrics.metrics(value_std=value_std)
-    summary = {
-        "stage": "dryrun",
-        "checkpoint": str(args.checkpoint),
-        "teacher": str(getattr(args, "teacher", "artifacts/mlp_v2_pbt_champion.zip")),
-        "infer_bin": str(getattr(args, "infer_bin", "")),
-        "seed_prefix": args.seed_prefix,
-        "seed_start": args.seed_start,
-        "games": int(getattr(args, "games", 100)),
-        "stake": args.stake,
-        "max_steps": args.max_steps,
-        "value_mean": value_mean,
-        "value_std": value_std,
-        "wins": wins,
-        "win_rate_pct": round(100.0 * wins / max(1, args.games), 2),
-        "mean_ante": round(ante_sum / max(1, args.games), 3),
-        "mean_steps": round(steps_total / max(1, args.games), 2),
-        "refused_actions": refused_total,
-        "truncated_games": truncated_total,
-        "phase_names_counter": dict(phase_names_counter),
-        "metrics": metric_report,
-        "phase_stats_raw": metrics.to_state(),
-        "latency_p50_ms": round(float(np.percentile(lat, 50)), 4),
-        "latency_p95_ms": round(float(np.percentile(lat, 95)), 4),
-        "weights_hash_before": before_hash,
-        "weights_hash_after": after_hash,
-        "weights_unchanged": before_hash == after_hash,
-        "truncation": truncation_counters(),
-        "elapsed_s": round(time.monotonic() - t0, 2),
-        "outcomes": outcomes,
-    }
-    summary_path = args.summary_out or args.out.with_suffix(".summary.json")
-    atomic_write_json(summary_path, summary)
-    print(
-        json.dumps(
-            {
-                k: v
-                for k, v in summary.items()
-                if k not in ("outcomes", "phase_stats_raw", "metrics")
-            },
-            indent=2,
-        ),
-        flush=True,
-    )
-    print(json.dumps(metric_report, indent=2), flush=True)
 
 
 def _checkpoint_stats_scale_bits(stats: dict[str, Any]) -> tuple[str, str]:

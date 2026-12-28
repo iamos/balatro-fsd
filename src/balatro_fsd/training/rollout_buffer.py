@@ -538,34 +538,6 @@ class TokenRolloutBuffer:
         if self.size < max_idx:
             self.size = max_idx
 
-    def write_native_observations(
-        self,
-        start: int,
-        count: int,
-        *,
-        global_buf: np.ndarray,
-        group_buf: np.ndarray,
-        cat_buf: np.ndarray,
-        pad_buf: np.ndarray,
-        action_mask: np.ndarray,
-        privileged_buf: np.ndarray | None = None,
-        physics_summary_buf: np.ndarray | None = None,
-    ) -> None:
-        """Copy the first ``count`` rows of native token/obs buffers into ``[start:start+count]``."""
-        end = start + count
-        if end > self.capacity:
-            raise IndexError("TokenRolloutBuffer capacity exceeded")
-        self.write_native_observations_at(
-            np.arange(start, end, dtype=np.int64),
-            global_buf=global_buf,
-            group_buf=group_buf,
-            cat_buf=cat_buf,
-            pad_buf=pad_buf,
-            action_mask=action_mask,
-            privileged_buf=privileged_buf,
-            physics_summary_buf=physics_summary_buf,
-        )
-
     def write_native_subsets_at(
         self,
         indices: np.ndarray,

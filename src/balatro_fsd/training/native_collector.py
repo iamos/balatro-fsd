@@ -21,13 +21,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from balatro_fsd._native import NativeHybridVecEnv, estimate_boss_impact_json
-from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG, BalatroHybridEnv
+from balatro_fsd._native import NativeHybridVecEnv
+from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG
 from balatro_fsd.training.encoder import (
-    GLOBAL_DIM,
     HYBRID_OBS_DIM,
     NUM_MACRO_ACTIONS,
-    encode_hybrid_obs_and_mask,
 )
 from balatro_fsd.training.token_encoder import (
     CAT_FIELDS,
@@ -87,7 +85,6 @@ from balatro_fsd.training.token_online import (
     clipped_value_loss,
     compute_gae,
     critic_hash,
-    encode_step,
     ensure_obs_version_match,
     entropy_phase_weights,
     evaluate_buffer,
@@ -111,7 +108,6 @@ from balatro_fsd.training.token_online import (
     sample_pointer_policy,
     sample_subset_selection,
     save_token_checkpoint,
-    single_token_tensors,
     subset_entropy,
     subset_select_log_prob,
     teacher_logits_and_value,
@@ -330,17 +326,6 @@ def native_outcome_seed(
     return f"{cycle_prefix}W{env_rank}_{episode_counter}"
 
 
-def make_env(args: argparse.Namespace, reward_cfg: dict[str, float]) -> BalatroHybridEnv:
-    return BalatroHybridEnv(
-        infer_bin=getattr(args, "infer_bin", ""),
-        stake=args.stake,
-        seed_prefix=args.seed_prefix,
-        max_steps=args.max_steps,
-        reward_mode=args.reward_mode,
-        reward_config=reward_cfg or DEFAULT_REWARD_CONFIG,
-    )
-
-
 def make_teacher(args: argparse.Namespace, device: torch.device) -> Any:
     from sb3_contrib import MaskablePPO
 
@@ -349,52 +334,6 @@ def make_teacher(args: argparse.Namespace, device: torch.device) -> Any:
     for p in teacher.policy.parameters():
         p.requires_grad_(False)
     return teacher.policy
-
-
-def _teacher_step(
-    teacher_policy: Any,
-    obs_vec: np.ndarray,
-    teacher_device: torch.device,
-) -> tuple[np.ndarray, float]:
-    with torch.no_grad():
-        obs_t = torch.from_numpy(np.asarray(obs_vec, dtype=np.float32)).unsqueeze(0).to(teacher_device)
-        logits, values = teacher_logits_and_value(teacher_policy, obs_t)
-    return (
-        logits.detach().cpu().numpy().reshape(-1).astype(np.float32),
-        float(values.detach().cpu().reshape(-1)[0].item()),
-    )
-
-
-def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any] | None:
-    """Compute the v6 public-state boss-impact hint via the canonical Rust estimator."""
-    try:
-        return json.loads(estimate_boss_impact_json(json.dumps(snap)))
-    except Exception:
-        return None
-
-
-def _bootstrap_value(
-    model: Any,
-    env: BalatroHybridEnv,
-    device: torch.device,
-) -> float:
-    state = env._state
-    snap = state["snapshot"]
-    obs_vec, amask = encode_hybrid_obs_and_mask(
-        snap, state["mask"], state.get("combat")
-    )
-    tokens, _ = encode_step(
-        snap,
-        obs_vec,
-        amask,
-        state.get("combat"),
-        _boss_impact_for_snapshot(snap),
-        obs_version=getattr(model, "obs_version", "v7"),
-    )
-    g, groups, cats, pad = single_token_tensors(tokens, device)
-    with torch.no_grad():
-        out = model(g, groups, cats, pad)
-    return float(out["value"].reshape(-1)[0].item())
 
 
 class NativeTokenRolloutState:

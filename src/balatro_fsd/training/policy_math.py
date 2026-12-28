@@ -93,9 +93,6 @@ CRITIC_PARAM_PREFIXES: tuple[str, ...] = (
 POLICY_HEAD_MODES: tuple[str, ...] = ("single", "phase_multi", "pointer_v1")
 POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
 
-def pointer_action_uses_entity(action_type: int) -> bool:
-    return int(action_type) in POINTER_ENTITY_ACTION_TYPES
-
 
 def _macro_to_pointer_map() -> tuple[int, ...]:
     m = [-1] * NUM_MACRO_ACTIONS

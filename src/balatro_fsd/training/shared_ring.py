@@ -175,7 +175,8 @@ def model_weight_hashes_from_shared(
             offset=int(spec["offset"]),
         )
         name_bytes = name.encode("utf-8")
-        raw = arr.tobytes()
+        # Zero-copy byte view over the shared-memory tensor (no intermediate bytes copy).
+        raw = memoryview(arr).cast("B")
         hashers["all"].update(name_bytes)
         hashers["all"].update(raw)
         in_critic = name.startswith(CRITIC_PARAM_PREFIXES)
