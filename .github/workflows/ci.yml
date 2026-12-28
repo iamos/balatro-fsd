@@ -13,6 +13,7 @@ env:
   CARGO_BUILD_JOBS: "4"
   PYTHONDONTWRITEBYTECODE: "1"
   CUDA_VISIBLE_DEVICES: ""
+  RUFF_SPEC: "ruff==0.17.8"
 
 jobs:
   lint:
@@ -32,51 +33,61 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       # Full-repo hard failures only (syntax errors, undefined names, bad
-      # comparisons). Repository-wide E/F/I/UP/B lint is enforced on changed
-      # files below because the historical tree still carries pre-existing
-      # line-length/unused-import debt; do not mask real errors broadly.
+      # comparisons). Full E/F/I/UP/B lint is ratcheted to newly added/modified
+      # lines below so pre-existing debt in touched files cannot fail PRs,
+      # while newly introduced diagnostics always fail; no broad suppressions.
       - name: Ruff critical checks (full repo)
-        run: uvx ruff check --select E9,F63,F7,F82 src tests scripts
+        run: uvx "$RUFF_SPEC" check --select E9,F63,F7,F82 src tests scripts
 
-      - name: Ruff changed Python files (repo-config scope)
+      - name: Ruff new-diagnostic ratchet (changed lines, repo-config scope)
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          BASE=""
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            BASE="$PR_BASE_SHA"
+            if [ -n "$BASE_REF" ]; then
+              git fetch --no-tags --quiet origin \
+                "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" \
+                2>/dev/null || true
+            fi
+            if [ -n "$PR_BASE_SHA" ] && [ "$PR_BASE_SHA" != "$ZERO_SHA" ] \
+              && git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE="$(git merge-base "$PR_BASE_SHA" HEAD 2>/dev/null || echo "$PR_BASE_SHA")"
+            elif [ -n "$BASE_REF" ] \
+              && git cat-file -e "origin/${BASE_REF}^{commit}" 2>/dev/null; then
+              BASE="$(git merge-base "origin/${BASE_REF}" HEAD 2>/dev/null || echo "origin/${BASE_REF}")"
+            fi
           else
-            BASE="$PUSH_BEFORE_SHA"
-          fi
-          if [ -z "$BASE" ] || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            if git rev-parse --verify HEAD^ >/dev/null 2>&1; then
-              BASE="HEAD^"
-            else
-              BASE=""
+            if [ -n "$PUSH_BEFORE_SHA" ] && [ "$PUSH_BEFORE_SHA" != "$ZERO_SHA" ] \
+              && git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              BASE="$PUSH_BEFORE_SHA"
             fi
           fi
           if [ -z "$BASE" ]; then
-            echo "No comparison base commit; skipping changed-file lint."
-            exit 0
+            if git rev-parse --verify origin/main >/dev/null 2>&1 \
+              && MB="$(git merge-base origin/main HEAD 2>/dev/null)"; then
+              BASE="$MB"
+            elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+              BASE="HEAD^"
+            else
+              BASE="$(git hash-object -t tree /dev/null)"
+            fi
           fi
-          mapfile -t FILES < <(
-            git diff --name-only --diff-filter=ACMR "$BASE" HEAD -- '*.py' \
-              | grep -E '^(src|tests|scripts)/' || true
-          )
-          if [ "${#FILES[@]}" -eq 0 ]; then
-            echo "No changed Python files under src/ tests/ scripts/."
-            exit 0
-          fi
-          printf 'Linting changed files:\n%s\n' "${FILES[@]}"
-          uvx ruff check "${FILES[@]}"
+          echo "Lint ratchet diff base=${BASE} head=HEAD"
+          python scripts/ci_lint_changed_lines.py \
+            --base "$BASE" --head HEAD --ruff-spec "$RUFF_SPEC"
 
       - name: Lightweight stdlib unit checks (no torch/native)
         run: |
           PYTHONPATH=src python -m unittest \
             tests.unit.test_seed_registry \
+            tests.unit.test_ci_lint_ratchet \
             tests.unit.test_lua_schema_parity \
             tests.unit.test_schema_fixtures -v
 
@@ -85,6 +96,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -105,11 +121,6 @@ jobs:
 
       - name: Rust tests (legacy-heuristic feature)
         run: cargo test --locked --workspace --features legacy-heuristic
-
-      - name: Set up Python 3.14
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
 
       - name: Install CPU-only Python deps (numpy + torch CPU)
         run: |
