@@ -26,7 +26,9 @@ from balatro_fsd.training.token_encoder import (
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
+    GLOBAL_TOKEN_DIM_V10,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
@@ -264,8 +266,16 @@ def _parse_dataset_weights(weights: Any) -> list[float] | None:
     return out
 
 
-_EXPECTED_GROUP_FLAT_DIM = sum(
-    int(GROUP_MAX_SLOTS[name]) * int(GROUP_DIMS_V8[name]) for name in TOKEN_GROUPS
+_EXPECTED_GROUP_FLAT_DIMS: tuple[int, ...] = tuple(
+    sorted(
+        {
+            sum(
+                int(GROUP_MAX_SLOTS[name]) * int(dims[name])
+                for name in TOKEN_GROUPS
+            )
+            for dims in (GROUP_DIMS_V8, GROUP_DIMS_V10)
+        }
+    )
 )
 _FLOAT_DTYPE_KINDS = frozenset("f")
 _INT_DTYPE_KINDS = frozenset("iu")
@@ -524,6 +534,7 @@ class ExitDistillationDataset:
                 (GLOBAL_TOKEN_DIM,),
                 (GLOBAL_TOKEN_DIM_V8,),
                 (GLOBAL_TOKEN_DIM_V9,),
+                (GLOBAL_TOKEN_DIM_V10,),
             ),
             dtype_kinds=_FLOAT_DTYPE_KINDS,
             finite=True,
@@ -534,7 +545,7 @@ class ExitDistillationDataset:
             npz_path=npz_path,
             n=n,
             ndims=2,
-            tails=((_EXPECTED_GROUP_FLAT_DIM,),),
+            tails=tuple((dim,) for dim in _EXPECTED_GROUP_FLAT_DIMS),
             dtype_kinds=_FLOAT_DTYPE_KINDS,
             finite=True,
         )

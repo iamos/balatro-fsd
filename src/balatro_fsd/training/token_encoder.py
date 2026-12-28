@@ -36,6 +36,7 @@ OBS_VERSION: str = "entity_token_v7"
 OBS_VERSION_V7: str = "v7"
 OBS_VERSION_V8: str = "v8_physics"
 OBS_VERSION_V9: str = "v9_all_deck"
+OBS_VERSION_V10: str = "v10_zero_drop"
 
 ENTITY_TOKEN_GROUPS: tuple[str, ...] = ("hand", "jokers", "consumables", "shop", "pack")
 CONTEXT_GROUPS: tuple[str, ...] = (
@@ -93,6 +94,18 @@ GROUP_DIMS_V8: dict[str, int] = {
     "vouchers": VOUCHER_FEAT_DIM,
     "tags": TAG_FEAT_DIM,
 }
+# v10_zero_drop appends F2 joker public ability fields (jokers/shop/pack), F3 pack
+# joker functional stats, and F8 Orbital Tag `orbital_hand` slots (boss context).
+JOKER_ABILITY_FEAT_DIM: int = 28
+PACK_JOKER_FUNC_FEAT_DIM: int = 5
+BOSS_ORBITAL_FEAT_DIM: int = 3
+GROUP_DIMS_V10: dict[str, int] = {
+    **GROUP_DIMS_V8,
+    "jokers": 15 + JOKER_ABILITY_FEAT_DIM,
+    "shop": 16 + JOKER_ABILITY_FEAT_DIM,
+    "pack": 15 + PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM,
+    "boss": 75 + BOSS_ORBITAL_FEAT_DIM,
+}
 ENTITY_SLOTS: int = sum(GROUP_MAX_SLOTS.values())
 assert ENTITY_SLOTS == 48
 ENTITY_SLOTS_V1: int = 43
@@ -103,6 +116,7 @@ TOKEN_SEQ_LEN: int = 1 + ENTITY_SLOTS  # GLOBAL token at index 0
 GLOBAL_TOKEN_DIM: int = GLOBAL_DIM + 4 + 5
 GLOBAL_TOKEN_DIM_V8: int = 190
 GLOBAL_TOKEN_DIM_V9: int = 211
+GLOBAL_TOKEN_DIM_V10: int = 211
 # v34 fixed-width pure-physics summary (`crates/balatro-core/src/physics_summary.rs`).
 PHYSICS_SUMMARY_DIM: int = 64
 PHYSICS_SUMMARY_FIELDS: tuple[str, ...] = (
@@ -202,10 +216,15 @@ GROUP_FLAT_OFFSETS_V8: tuple[int, ...] = tuple(
     for i in range(len(TOKEN_GROUPS) + 1)
 )
 GROUP_FLAT_DIM_V8: int = GROUP_FLAT_OFFSETS_V8[-1]
+GROUP_FLAT_OFFSETS_V10: tuple[int, ...] = tuple(
+    sum(GROUP_MAX_SLOTS[name] * GROUP_DIMS_V10[name] for name in TOKEN_GROUPS[:i])
+    for i in range(len(TOKEN_GROUPS) + 1)
+)
+GROUP_FLAT_DIM_V10: int = GROUP_FLAT_OFFSETS_V10[-1]
 
 
 def normalize_obs_version(version: Any = "v7") -> str:
-    """Normalize `obs_version` spellings to `"v7"`, `"v8_physics"` or `"v9_all_deck"`."""
+    """Normalize `obs_version` spellings to v7/v8_physics/v9_all_deck/v10_zero_drop."""
     key = str(version or "").strip().lower()
     if key in ("", "v7", "entity_token_v7"):
         return OBS_VERSION_V7
@@ -213,21 +232,41 @@ def normalize_obs_version(version: Any = "v7") -> str:
         return OBS_VERSION_V8
     if key in ("v9_all_deck", "entity_token_v9_all_deck", "v9"):
         return OBS_VERSION_V9
+    if key in ("v10_zero_drop", "entity_token_v10_zero_drop", "v10"):
+        return OBS_VERSION_V10
     raise ValueError(f"unknown obs_version: {version!r}")
 
 
 def group_dims_for_version(version: Any = "v7") -> dict[str, int]:
     normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_DIMS_V10
     return GROUP_DIMS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_DIMS
 
 
 def global_token_dim_for_version(version: Any = "v7") -> int:
     normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V9:
+    if normalized in (OBS_VERSION_V9, OBS_VERSION_V10):
         return GLOBAL_TOKEN_DIM_V9
     if normalized == OBS_VERSION_V8:
         return GLOBAL_TOKEN_DIM_V8
     return GLOBAL_TOKEN_DIM
+
+
+def group_flat_offsets_for_version(version: Any = "v7") -> tuple[int, ...]:
+    normalized = normalize_obs_version(version)
+    if normalized == OBS_VERSION_V10:
+        return GROUP_FLAT_OFFSETS_V10
+    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
+        return GROUP_FLAT_OFFSETS_V8
+    return tuple(
+        sum(GROUP_MAX_SLOTS[name] * GROUP_DIMS[name] for name in TOKEN_GROUPS[:i])
+        for i in range(len(TOKEN_GROUPS) + 1)
+    )
+
+
+def group_flat_dim_for_version(version: Any = "v7") -> int:
+    return group_flat_offsets_for_version(version)[-1]
 
 # Canonical order of `snapshot.poker_hands` in the public StateSnapshot.
 POKER_HAND_NAMES: tuple[str, ...] = (
@@ -841,10 +880,102 @@ def _encode_hand_card(card: dict[str, Any]) -> tuple[list[float], list[int]]:
     return feats, cats
 
 
+def _ability_float(item: dict[str, Any], key: str) -> float:
+    raw = item.get(key)
+    return 0.0 if raw is None else float(raw)
+
+
+def _extra_summary(extra: Any) -> tuple[float, float]:
+    if extra is None:
+        return 0.0, 0.0
+    if isinstance(extra, bool):
+        num = 1.0 if extra else 0.0
+    elif isinstance(extra, (int, float)):
+        num = float(extra)
+    elif isinstance(extra, dict):
+        num = 0.0
+        for key in sorted(extra):
+            value = extra[key]
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                num += float(value)
+    else:
+        num = 0.0
+    return _clamp_finite(_log_scale(max(0.0, num), 4.0), 0.0, 3.0), 1.0
+
+
+def _joker_ability_feats(item: dict[str, Any]) -> list[float]:
+    """28-dim F2 public joker ability vector (append-only v10 feature block)."""
+    extra_feat, extra_present = _extra_summary(item.get("extra"))
+    todo_raw = item.get("to_do_poker_hand")
+    todo_idx: int | None = None
+    if todo_raw is not None:
+        todo_key = str(todo_raw)
+        if todo_key in POKER_HAND_NAMES:
+            todo_idx = POKER_HAND_NAMES.index(todo_key)
+    todo_valid = 1.0 if todo_idx is not None else 0.0
+    todo_id = (float(todo_idx) + 1.0) / 12.0 if todo_idx is not None else 0.0
+    invis = _ability_float(item, "invis_rounds")
+    caino = _ability_float(item, "caino_xmult")
+    yorick = _ability_float(item, "yorick_discards")
+    burnt = _ability_float(item, "burnt_hand")
+    loyalty = _ability_float(item, "loyalty_remaining")
+    return [
+        _clamp_finite(_ability_float(item, "mult") / 30.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "h_mult") / 30.0, 0.0, 3.0),
+        _clamp_finite(_log_scale(_ability_float(item, "h_x_mult"), 2.0), 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "h_dollars") / 10.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "p_dollars") / 10.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "t_mult") / 30.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "t_chips") / 100.0, 0.0, 2.5),
+        _clamp_finite(
+            _log_scale(max(0.0, max(1.0, _ability_float(item, "x_mult")) - 1.0), 2.0),
+            0.0,
+            3.0,
+        ),
+        _clamp_finite(_ability_float(item, "h_size") / 10.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "d_size") / 10.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "extra_value") / 10.0, 0.0, 3.0),
+        _clamp_finite(_ability_float(item, "perma_bonus") / 50.0, 0.0, 2.0),
+        _clamp_finite(_ability_float(item, "bonus") / 50.0, 0.0, 2.0),
+        _clamp_finite(_ability_float(item, "hands_played_at_create") / 40.0, 0.0, 2.0),
+        1.0 if item.get("forced_selection") else 0.0,
+        _clamp_finite(invis / 5.0, 0.0, 2.0),
+        _clamp_finite(
+            _log_scale(max(0.0, max(1.0, caino) - 1.0), 2.0),
+            0.0,
+            3.0,
+        ),
+        _clamp_finite(yorick / 20.0, 0.0, 2.0),
+        _clamp_finite(burnt / 5.0, 0.0, 2.0),
+        _clamp_finite(loyalty / 10.0, 0.0, 2.0),
+        todo_valid,
+        todo_id,
+        1.0 if item.get("couponed") else 0.0,
+        1.0 if item.get("played_this_ante") else 0.0,
+        1.0 if item.get("perma_debuff") else 0.0,
+        1.0 if item.get("queue_negative_removal") else 0.0,
+        extra_feat,
+        extra_present,
+    ]
+
+
+def _pack_joker_func_feats(item: dict[str, Any]) -> list[float]:
+    """5-dim F3 pack Joker functional stats (matches shop joker features 1..5)."""
+    x_mult_val = max(1.0, float(item.get("x_mult_val", 1.0) or 1.0))
+    return [
+        _clamp_finite(_ability_float(item, "chips_val") / 100.0, 0.0, 2.5),
+        _clamp_finite(_ability_float(item, "mult_val") / 30.0, 0.0, 3.0),
+        _clamp_finite(_log_scale(max(0.0, x_mult_val - 1.0), 2.0), 0.0, 3.0),
+        1.0 if item.get("is_scaling") else 0.0,
+        min(3.0, _log_scale(max(0.0, float(item.get("scaling_counter", 0.0) or 0.0)), 4.0)),
+    ]
+
+
 def _encode_joker(
     joker: dict[str, Any],
     *,
     v8: bool = False,
+    v10: bool = False,
     drop_delta: list[float] | None = None,
 ) -> tuple[list[float], list[int]]:
     chips_val = float(joker.get("chips_val", 0.0))
@@ -868,6 +999,8 @@ def _encode_joker(
         while len(d) < 3:
             d.append(0.0)
         feats.extend([float(d[0]), float(d[1]), float(d[2]), 0.0])
+    if v10:
+        feats.extend(_joker_ability_feats(joker))
     cats = [
         _item_id(joker),
         SUBTYPE_JOKER,
@@ -899,6 +1032,7 @@ def _encode_shop_item(
     *,
     subtype_override: int | None = None,
     v8: bool = False,
+    v10: bool = False,
     deltas: list[float] | None = None,
     interest_loss: float = 0.0,
 ) -> tuple[list[float], list[int]]:
@@ -935,6 +1069,11 @@ def _encode_shop_item(
         while len(d) < 3:
             d.append(0.0)
         feats.extend([float(d[0]), float(d[1]), float(d[2]), float(interest_loss)])
+    if v10:
+        if is_joker:
+            feats.extend(_joker_ability_feats(item))
+        else:
+            feats.extend([0.0] * JOKER_ABILITY_FEAT_DIM)
     cats = [
         _item_id(item),
         subtype,
@@ -951,6 +1090,7 @@ def _encode_pack_card(
     item: dict[str, Any],
     *,
     v8: bool = False,
+    v10: bool = False,
     deltas: list[float] | None = None,
 ) -> tuple[list[float], list[int]]:
     if item.get("is_playing_card"):
@@ -989,6 +1129,12 @@ def _encode_pack_card(
         while len(d) < 3:
             d.append(0.0)
         feats.extend([float(d[0]), float(d[1]), float(d[2]), 0.0])
+    if v10:
+        if subtype == SUBTYPE_JOKER:
+            feats.extend(_pack_joker_func_feats(item))
+            feats.extend(_joker_ability_feats(item))
+        else:
+            feats.extend([0.0] * (PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM))
     cats = [
         _item_id(item) if not is_playing_card else 0,
         subtype,
@@ -1005,10 +1151,11 @@ def _encode_boss_context(
     snapshot: dict[str, Any],
     *,
     v8: bool = False,
+    v10: bool = False,
     combat: dict[str, Any] | None = None,
 ) -> list[float]:
     """`[BOSS]` singleton token: active/upcoming boss identity + blind flags."""
-    feats = [0.0] * (75 if v8 else 64)
+    feats = [0.0] * (78 if v10 else (75 if v8 else 64))
     blind_raw = snapshot.get("blind")
     blind = blind_raw if isinstance(blind_raw, dict) else {}
     upcoming = snapshot.get("upcoming_boss_key")
@@ -1084,6 +1231,15 @@ def _encode_boss_context(
             feats[72] = _log_ratio_norm(expected_score, curr_chips)
             feats[73] = _log_ratio_norm(expected_score, next_chips)
         feats[74] = min(1.0, max(0.0, (8.0 - float(ante_raw)) / 8.0))
+    if v10:
+        for offset, key in enumerate(
+            ("orbital_hand_small", "orbital_hand_big", "orbital_hand_boss")
+        ):
+            hand = snapshot.get(key)
+            if hand is not None and str(hand) in POKER_HAND_NAMES:
+                feats[75 + offset] = (
+                    float(POKER_HAND_NAMES.index(str(hand))) + 1.0
+                ) / 12.0
     return feats
 
 
@@ -1316,9 +1472,10 @@ def encode_entity_tokens(
     -> vouchers -> tags` (context groups carry zero catalog IDs).
     """
     version = normalize_obs_version(obs_version)
-    is_v9 = version == OBS_VERSION_V9
-    v8 = version in (OBS_VERSION_V8, OBS_VERSION_V9)
-    dims = GROUP_DIMS_V8 if v8 else GROUP_DIMS
+    is_v10 = version == OBS_VERSION_V10
+    is_v9 = version in (OBS_VERSION_V9, OBS_VERSION_V10)
+    v8 = version in (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10)
+    dims = GROUP_DIMS_V10 if is_v10 else (GROUP_DIMS_V8 if v8 else GROUP_DIMS)
     if global_feats is None:
         g, _ent, _pad, _amask = encode_state(snapshot, {})
     else:
@@ -1365,7 +1522,7 @@ def encode_entity_tokens(
                 _delta("joker_drop_delta_chips", j_idx),
                 _delta("joker_drop_delta_mult", j_idx),
             ]
-        feats, c = _encode_joker(joker, v8=v8, drop_delta=drop_delta)
+        feats, c = _encode_joker(joker, v8=v8, v10=is_v10, drop_delta=drop_delta)
         push("jokers", feats, c)
     for cons in snapshot.get("consumables", []):
         feats, c = _encode_consumable(cons)
@@ -1391,6 +1548,7 @@ def encode_entity_tokens(
             item,
             subtype_override=subtype_override,
             v8=v8,
+            v10=is_v10,
             deltas=deltas,
             interest_loss=interest_loss,
         )
@@ -1411,10 +1569,14 @@ def encode_entity_tokens(
                 _delta("pack_delta_chips", p_idx),
                 _delta("pack_delta_mult", p_idx),
             ]
-        feats, c = _encode_pack_card(card, v8=v8, deltas=deltas)
+        feats, c = _encode_pack_card(card, v8=v8, v10=is_v10, deltas=deltas)
         push("pack", feats, c)
     zero_cats = [0] * NUM_CAT_FIELDS
-    push("boss", _encode_boss_context(snapshot, v8=v8, combat=combat), zero_cats)
+    push(
+        "boss",
+        _encode_boss_context(snapshot, v8=v8, v10=is_v10, combat=combat),
+        zero_cats,
+    )
     push("hand_levels", _encode_hand_levels_context(snapshot, v8=v8), zero_cats)
     push(
         "deck_summary",
@@ -1483,6 +1645,14 @@ __all__ = [
     "OBS_VERSION_V7",
     "OBS_VERSION_V8",
     "OBS_VERSION_V9",
+    "OBS_VERSION_V10",
+    "JOKER_ABILITY_FEAT_DIM",
+    "PACK_JOKER_FUNC_FEAT_DIM",
+    "BOSS_ORBITAL_FEAT_DIM",
+    "GROUP_DIMS_V10",
+    "GROUP_FLAT_DIM_V10",
+    "GROUP_FLAT_OFFSETS_V10",
+    "GLOBAL_TOKEN_DIM_V10",
     "POKER_HAND_NAMES",
     "PHYSICS_SUMMARY_DIM",
     "PHYSICS_SUMMARY_FIELDS",

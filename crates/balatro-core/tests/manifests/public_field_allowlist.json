@@ -1,12 +1,12 @@
 {
   "format": "zero_drop.public_field_allowlist/1",
   "schema_version": "1.0.0",
-  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). known_gap_* entries require an F2..F17 registry tag (F1 hidden RNG round-card leak is sealed by conditional extraction mirroring PlayerView). Remaining known gaps are pinned current behavior.",
+  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). known_gap_* entries require an F2..F17 registry tag (F1 hidden RNG round-card leak and F2/F3/F8 P1 public-field gaps are sealed in production). Remaining known gaps are pinned current behavior.",
   "classification_rules": {
     "mapped": "PlayerView leaf is represented (exactly or via documented derivation/aggregation) in StateSnapshot/extraction.",
     "intentional_omit": "Public presentation/tracking metadata, non-applicable null placeholders, or face-down placeholders intentionally not part of the state/observation schema.",
-    "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F2..F17; pinned current behavior.",
-    "known_gap_p2": "Public PlayerView leaf dropped or lossy with P2 audit finding tag F2..F17; pinned current behavior."
+    "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F4..F17; pinned current behavior.",
+    "known_gap_p2": "Public PlayerView leaf dropped or lossy with P2 audit finding tag F4..F17; pinned current behavior."
   },
   "non_key_source_literals": [
     "jackdaw.player_view/1",
@@ -98,9 +98,9 @@
     },
     {
       "path": "blinds.Big.orbital_hand",
-      "status": "known_gap_p1",
-      "f_tag": "F8",
-      "note": "Orbital Tag actual selected hand exposed by PlayerView blinds() but not extracted; only tag key survives in blind_tags"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.orbital_hand_small/big/boss (conditional on tag_orbital, mirrors PlayerView blinds())"
     },
     {
       "path": "blinds.Big.state",
@@ -128,9 +128,9 @@
     },
     {
       "path": "blinds.Boss.orbital_hand",
-      "status": "known_gap_p1",
-      "f_tag": "F8",
-      "note": "Orbital Tag actual selected hand exposed by PlayerView blinds() but not extracted; only tag key survives in blind_tags"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.orbital_hand_small/big/boss (conditional on tag_orbital, mirrors PlayerView blinds())"
     },
     {
       "path": "blinds.Boss.state",
@@ -158,9 +158,9 @@
     },
     {
       "path": "blinds.Small.orbital_hand",
-      "status": "known_gap_p1",
-      "f_tag": "F8",
-      "note": "Orbital Tag actual selected hand exposed by PlayerView blinds() but not extracted; only tag key survives in blind_tags"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.orbital_hand_small/big/boss (conditional on tag_orbital, mirrors PlayerView blinds())"
     },
     {
       "path": "blinds.Small.state",
@@ -938,165 +938,165 @@
     },
     {
       "path": "jokers[].ability.bonus",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.burnt_hand",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.caino_xmult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.couponed",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.d_size",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.extra",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.extra.*",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.extra_value",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.forced_selection",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.h_dollars",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.h_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.h_size",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.h_x_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.hands_played_at_create",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.invis_rounds",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.loyalty_remaining",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.p_dollars",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.perma_bonus",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.perma_debuff",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.played_this_ante",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.queue_negative_removal",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.t_chips",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.t_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.to_do_poker_hand",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.x_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].ability.yorick_discards",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "jokers[].cost",
@@ -1406,105 +1406,105 @@
     },
     {
       "path": "pack.cards[].ability.bonus",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.d_size",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.extra",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.extra.*",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.extra_value",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.forced_selection",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.h_dollars",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.h_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.h_size",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.h_x_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.hands_played_at_create",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.p_dollars",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.perma_bonus",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.t_chips",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.t_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].ability.x_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "pack.cards[].cost",
@@ -2114,111 +2114,111 @@
     },
     {
       "path": "shop.jokers[].ability.bonus",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.d_size",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.extra",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.extra.*",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.extra_value",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.forced_selection",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.h_dollars",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.h_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.h_size",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.h_x_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.hands_played_at_create",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.p_dollars",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.perma_bonus",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.t_chips",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.t_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.to_do_poker_hand",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].ability.x_mult",
-      "status": "known_gap_p1",
-      "f_tag": "F2",
-      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items ShopItemView ability fields (flat ability payload preserved 1:1)"
     },
     {
       "path": "shop.jokers[].cost",
@@ -3850,28 +3850,394 @@
       "status": "mapped",
       "f_tag": null,
       "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "orbital_hand_small",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot orbital_hand_<slot> (F8 public PlayerView blinds()[slot].orbital_hand)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "orbital_hand_big",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot orbital_hand_<slot> (F8 public PlayerView blinds()[slot].orbital_hand)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "orbital_hand_boss",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot orbital_hand_<slot> (F8 public PlayerView blinds()[slot].orbital_hand)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "h_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "h_x_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "h_dollars",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "p_dollars",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "t_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "t_chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "x_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "h_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "d_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "extra_value",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "perma_bonus",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "bonus",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "hands_played_at_create",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "extra",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "forced_selection",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "invis_rounds",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "caino_xmult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "yorick_discards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "burnt_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "loyalty_remaining",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "to_do_poker_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "couponed",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "played_this_ante",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "perma_debuff",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "queue_negative_removal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "JokerView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "h_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "h_x_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "h_dollars",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "p_dollars",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "t_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "t_chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "x_mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "h_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "d_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "extra_value",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "perma_bonus",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "bonus",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "hands_played_at_create",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "extra",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "forced_selection",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "invis_rounds",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "caino_xmult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "yorick_discards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "burnt_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "loyalty_remaining",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "to_do_poker_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "couponed",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "played_this_ante",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "perma_debuff",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "queue_negative_removal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "ShopItemView flat public ability field (F2 zero-drop)"
     }
   ],
   "known_gap_registry": [
-    {
-      "id": "F2",
-      "severity": "P1",
-      "title": "joker public internal counters/targets missing",
-      "summary": "ability.to_do_poker_hand, loyalty_remaining, invis_rounds, h_mult/h_x_mult/h_dollars/p_dollars/h_size/d_size/extra_value/couponed/played_this_ante and related ability fields are not preserved 1:1 in JokerView/ShopItemView.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs",
-        "tests/unit/test_zero_drop_sensitivity.py"
-      ]
-    },
-    {
-      "id": "F3",
-      "severity": "P1",
-      "title": "pack Joker functional stats missing in pack token encoder",
-      "summary": "encode_pack_card ignores ShopItemView chips_val/mult_val/x_mult_val/is_scaling/scaling_counter for pack Joker offers (token_encoder.rs:588-655 vs shop 524-586).",
-      "tests": [
-        "tests/unit/test_zero_drop_sensitivity.py::test_f3_pack_joker_functional_stats_known_gap"
-      ]
-    },
     {
       "id": "F4",
       "severity": "P2",
@@ -3906,16 +4272,6 @@
       "severity": "P2",
       "title": "deck card-level details/discard composition loss",
       "summary": "PlayerView deck[] per-card entries and discard pile size/composition are reduced to aggregate deck_summary counters in StateSnapshot.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs",
-        "tests/unit/test_zero_drop_sensitivity.py"
-      ]
-    },
-    {
-      "id": "F8",
-      "severity": "P1",
-      "title": "Orbital Tag/blind actual orbital_hand missing",
-      "summary": "PlayerView blinds[slot].orbital_hand is not extracted into StateSnapshot; only the tag key survives in blind_tags.",
       "tests": [
         "crates/balatro-core/tests/public_field_contract.rs",
         "tests/unit/test_zero_drop_sensitivity.py"

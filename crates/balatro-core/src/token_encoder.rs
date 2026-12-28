@@ -1,5 +1,5 @@
-//! Bit-exact entity-group token encoder (`entity_token_v7` / `v8_physics` / `v9_all_deck`,
-//! 49 tokens) mirroring Python
+//! Bit-exact entity-group token encoder (`entity_token_v7` / `v8_physics` / `v9_all_deck` /
+//! `v10_zero_drop`, 49 tokens) mirroring Python
 //! `balatro_fsd.training.token_encoder.encode_entity_tokens`.
 //!
 //! One game object (hand card, joker, consumable, shop item/voucher/booster, pack card)
@@ -13,6 +13,9 @@
 //! hand_levels 60->84, deck_summary 68->100.
 //! `v9_all_deck` keeps `v8_physics` GLOBAL[0..190] and all 825 group features bit-identical
 //! and appends 21 GLOBAL values at 190..211: 15 deck one-hots + 6 deck-rule scalars.
+//! `v10_zero_drop` keeps the full v9 prefix (`GLOBAL[0..211]` and each group's v8/v9 columns)
+//! bit-identical and appends F2 joker ability fields (jokers/shop/pack), F3 pack joker
+//! functional stats, and F8 Orbital Tag `orbital_hand` values (boss group).
 //! Numeric features are computed in `f64` and stored as `f32` to match Python's list ->
 //! `np.float32` conversion bit-for-bit.
 
@@ -25,6 +28,7 @@ use crate::encoder::{
 use crate::rules::interest_held;
 use crate::rules::{boss_chip_mult, boss_target_chips, interest_loss_if_bought};
 use crate::schema::{CardView, ConsumableView, JokerView, PhaseKind, ShopItemView, StateSnapshot};
+use serde_json::Value;
 
 pub const TOKEN_GROUPS: usize = 10;
 pub const GROUP_NAMES: [&str; TOKEN_GROUPS] = [
@@ -106,9 +110,33 @@ pub const V9_DECK_KEYS: [&str; 15] = [
 ];
 pub const V9_DECK_RULE_DIM: usize = 6;
 
-/// Maximum-width storage sizes (v9). v7/v8 active prefixes are `186/666` and `190/825`.
-pub const MAX_GLOBAL_TOKEN_DIM: usize = GLOBAL_TOKEN_DIM_V9;
-pub const MAX_GROUP_FLAT_DIM: usize = GROUP_FLAT_DIM_V8;
+// ---------------------------------------------------------------------------------------
+// v10_zero_drop layout (append-only on top of v9; zero-drop F2/F3/F8 public fields).
+// ---------------------------------------------------------------------------------------
+pub const JOKER_ABILITY_FEAT_DIM: usize = 28;
+pub const PACK_JOKER_FUNC_FEAT_DIM: usize = 5;
+pub const BOSS_ORBITAL_FEAT_DIM: usize = 3;
+pub const GLOBAL_TOKEN_DIM_V10: usize = GLOBAL_TOKEN_DIM_V9;
+pub const GROUP_DIMS_V10: [usize; TOKEN_GROUPS] = [
+    8,
+    15 + JOKER_ABILITY_FEAT_DIM,
+    1,
+    16 + JOKER_ABILITY_FEAT_DIM,
+    15 + PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM,
+    75 + BOSS_ORBITAL_FEAT_DIM,
+    84,
+    100,
+    33,
+    48,
+];
+pub const GROUP_FLAT_OFFSETS_V10: [usize; TOKEN_GROUPS + 1] =
+    [0, 128, 558, 562, 914, 1154, 1232, 1316, 1416, 1449, 1497];
+pub const GROUP_FLAT_DIM_V10: usize = 1497;
+
+/// Maximum-width storage sizes (v10). v7/v8/v9 active prefixes are `186/666`, `190/825`,
+/// and `211/825` respectively.
+pub const MAX_GLOBAL_TOKEN_DIM: usize = GLOBAL_TOKEN_DIM_V10;
+pub const MAX_GROUP_FLAT_DIM: usize = GROUP_FLAT_DIM_V10;
 
 /// Active observation/token version.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -117,6 +145,7 @@ pub enum TokenVersion {
     V7,
     V8Physics,
     V9AllDeck,
+    V10ZeroDrop,
 }
 
 impl TokenVersion {
@@ -126,6 +155,7 @@ impl TokenVersion {
             "" | "v7" | "entity_token_v7" => Some(Self::V7),
             "v8_physics" | "entity_token_v8_physics" | "v8" => Some(Self::V8Physics),
             "v9_all_deck" | "entity_token_v9_all_deck" | "v9" => Some(Self::V9AllDeck),
+            "v10_zero_drop" | "entity_token_v10_zero_drop" | "v10" => Some(Self::V10ZeroDrop),
             _ => None,
         }
     }
@@ -135,13 +165,14 @@ impl TokenVersion {
             Self::V7 => "v7",
             Self::V8Physics => "v8_physics",
             Self::V9AllDeck => "v9_all_deck",
+            Self::V10ZeroDrop => "v10_zero_drop",
         }
     }
 
     /// True for append-only physics layouts that include the v8 group/global features.
     #[inline]
     pub fn uses_v8_layout(self) -> bool {
-        matches!(self, Self::V8Physics | Self::V9AllDeck)
+        matches!(self, Self::V8Physics | Self::V9AllDeck | Self::V10ZeroDrop)
     }
 
     #[inline]
@@ -149,7 +180,7 @@ impl TokenVersion {
         match self {
             Self::V7 => GLOBAL_TOKEN_DIM,
             Self::V8Physics => GLOBAL_TOKEN_DIM_V8,
-            Self::V9AllDeck => GLOBAL_TOKEN_DIM_V9,
+            Self::V9AllDeck | Self::V10ZeroDrop => GLOBAL_TOKEN_DIM_V9,
         }
     }
 
@@ -158,6 +189,7 @@ impl TokenVersion {
         match self {
             Self::V7 => &GROUP_DIMS,
             Self::V8Physics | Self::V9AllDeck => &GROUP_DIMS_V8,
+            Self::V10ZeroDrop => &GROUP_DIMS_V10,
         }
     }
 
@@ -166,6 +198,7 @@ impl TokenVersion {
         match self {
             Self::V7 => &GROUP_FLAT_OFFSETS,
             Self::V8Physics | Self::V9AllDeck => &GROUP_FLAT_OFFSETS_V8,
+            Self::V10ZeroDrop => &GROUP_FLAT_OFFSETS_V10,
         }
     }
 
@@ -174,6 +207,7 @@ impl TokenVersion {
         match self {
             Self::V7 => GROUP_FLAT_DIM,
             Self::V8Physics | Self::V9AllDeck => GROUP_FLAT_DIM_V8,
+            Self::V10ZeroDrop => GROUP_FLAT_DIM_V10,
         }
     }
 }
@@ -476,25 +510,103 @@ fn encode_hand_card(card: &CardView) -> ([f64; 8], [i64; NUM_CAT_FIELDS]) {
     (feats, cats)
 }
 
-fn encode_joker(joker: &JokerView, drop_delta: [f64; 3]) -> ([f64; 15], [i64; NUM_CAT_FIELDS]) {
+fn extra_summary(extra: Option<&Value>) -> (f64, f64) {
+    let Some(value) = extra else {
+        return (0.0, 0.0);
+    };
+    let num = match value {
+        Value::Number(n) => n.as_f64().unwrap_or(0.0),
+        Value::Object(map) => map.values().filter_map(|v| v.as_f64()).sum::<f64>(),
+        Value::Bool(b) => flag(*b),
+        _ => 0.0,
+    };
+    let feat = clamp_finite(log_scale(num, 4.0), 0.0, 3.0);
+    (feat, 1.0)
+}
+
+macro_rules! joker_ability_feats {
+    ($x:expr) => {{
+        let x = $x;
+        let (extra_feat, extra_present) = extra_summary(x.extra.as_ref());
+        let todo_idx = x
+            .to_do_poker_hand
+            .as_deref()
+            .and_then(|h| POKER_HAND_NAMES.iter().position(|&n| n == h));
+        let todo_valid = if todo_idx.is_some() { 1.0 } else { 0.0 };
+        let todo_id = todo_idx.map_or(0.0, |idx| (idx as f64 + 1.0) / 12.0);
+        let invis = x.invis_rounds.unwrap_or(0.0);
+        let caino = x.caino_xmult.unwrap_or(0.0);
+        let yorick = x.yorick_discards.unwrap_or(0.0);
+        let burnt = x.burnt_hand.unwrap_or(0.0);
+        let loyalty = x.loyalty_remaining.unwrap_or(0.0);
+        [
+            clamp_finite(x.mult / 30.0, 0.0, 3.0),
+            clamp_finite(x.h_mult / 30.0, 0.0, 3.0),
+            clamp_finite(log_scale(x.h_x_mult, 2.0), 0.0, 3.0),
+            clamp_finite(x.h_dollars / 10.0, 0.0, 3.0),
+            clamp_finite(x.p_dollars / 10.0, 0.0, 3.0),
+            clamp_finite(x.t_mult / 30.0, 0.0, 3.0),
+            clamp_finite(x.t_chips / 100.0, 0.0, 2.5),
+            clamp_finite(log_scale((x.x_mult.max(1.0) - 1.0).max(0.0), 2.0), 0.0, 3.0),
+            clamp_finite(x.h_size / 10.0, 0.0, 3.0),
+            clamp_finite(x.d_size / 10.0, 0.0, 3.0),
+            clamp_finite(x.extra_value / 10.0, 0.0, 3.0),
+            clamp_finite(x.perma_bonus / 50.0, 0.0, 2.0),
+            clamp_finite(x.bonus / 50.0, 0.0, 2.0),
+            clamp_finite(x.hands_played_at_create / 40.0, 0.0, 2.0),
+            flag(x.forced_selection),
+            clamp_finite(invis / 5.0, 0.0, 2.0),
+            clamp_finite(log_scale((caino.max(1.0) - 1.0).max(0.0), 2.0), 0.0, 3.0),
+            clamp_finite(yorick / 20.0, 0.0, 2.0),
+            clamp_finite(burnt / 5.0, 0.0, 2.0),
+            clamp_finite(loyalty / 10.0, 0.0, 2.0),
+            todo_valid,
+            todo_id,
+            flag(x.couponed),
+            flag(x.played_this_ante),
+            flag(x.perma_debuff),
+            flag(x.queue_negative_removal),
+            extra_feat,
+            extra_present,
+        ]
+    }};
+}
+
+fn pack_joker_func_feats(item: &ShopItemView) -> [f64; PACK_JOKER_FUNC_FEAT_DIM] {
+    let xm = item.x_mult_val.max(1.0);
+    [
+        clamp_finite(item.chips_val / 100.0, 0.0, 2.5),
+        clamp_finite(item.mult_val / 30.0, 0.0, 3.0),
+        clamp_finite(log_scale((xm - 1.0).max(0.0), 2.0), 0.0, 3.0),
+        flag(item.is_scaling),
+        log_scale(item.scaling_counter, 4.0).min(3.0),
+    ]
+}
+
+fn encode_joker(
+    joker: &JokerView,
+    drop_delta: [f64; 3],
+) -> ([f64; 15 + JOKER_ABILITY_FEAT_DIM], [i64; NUM_CAT_FIELDS]) {
     let xm = joker.x_mult_val.max(1.0);
-    let feats = [
-        (joker.chips_val / 100.0).clamp(0.0, 2.5),
-        (joker.mult_val / 30.0).clamp(0.0, 3.0),
-        log_scale((xm - 1.0).max(0.0), 2.0).clamp(0.0, 3.0),
+    let mut feats = [0.0f64; 15 + JOKER_ABILITY_FEAT_DIM];
+    feats[..15].copy_from_slice(&[
+        clamp_finite(joker.chips_val / 100.0, 0.0, 2.5),
+        clamp_finite(joker.mult_val / 30.0, 0.0, 3.0),
+        clamp_finite(log_scale((xm - 1.0).max(0.0), 2.0), 0.0, 3.0),
         flag(joker.is_scaling),
-        log_scale(joker.scaling_counter.max(0.0), 4.0).min(3.0),
-        (joker.sell_cost as f64 / 15.0).clamp(0.0, 1.0),
+        log_scale(joker.scaling_counter, 4.0).min(3.0),
+        clamp_finite(joker.sell_cost as f64 / 15.0, 0.0, 1.0),
         flag(joker.debuffed),
         flag(joker.eternal),
         flag(joker.perishable),
         flag(joker.rental),
-        (joker.perish_tally.max(0.0) / 5.0).clamp(0.0, 1.0),
+        clamp_finite(joker.perish_tally / 5.0, 0.0, 1.0),
         drop_delta[0],
         drop_delta[1],
         drop_delta[2],
         0.0,
-    ];
+    ]);
+    feats[15..].copy_from_slice(&joker_ability_feats!(joker));
     let cats = [
         item_id(&joker.key),
         SUBTYPE_JOKER,
@@ -526,25 +638,26 @@ fn encode_shop_item(
     subtype_override: Option<i64>,
     deltas: [f64; 3],
     interest_loss: f64,
-) -> ([f64; 16], [i64; NUM_CAT_FIELDS]) {
+) -> ([f64; 16 + JOKER_ABILITY_FEAT_DIM], [i64; NUM_CAT_FIELDS]) {
     let subtype = subtype_override
         .unwrap_or_else(|| subtype_for_item(Some(item.set.as_ref()), &item.key, SUBTYPE_NONE));
     let is_joker = subtype == SUBTYPE_JOKER;
     let xm = item.x_mult_val.max(1.0);
-    let feats = [
+    let mut feats = [0.0f64; 16 + JOKER_ABILITY_FEAT_DIM];
+    feats[..16].copy_from_slice(&[
         clamp01(item.cost as f64 / 15.0),
         if is_joker {
-            (item.chips_val / 100.0).clamp(0.0, 2.5)
+            clamp_finite(item.chips_val / 100.0, 0.0, 2.5)
         } else {
             0.0
         },
         if is_joker {
-            (item.mult_val / 30.0).clamp(0.0, 3.0)
+            clamp_finite(item.mult_val / 30.0, 0.0, 3.0)
         } else {
             0.0
         },
         if is_joker {
-            log_scale((xm - 1.0).max(0.0), 2.0).clamp(0.0, 3.0)
+            clamp_finite(log_scale((xm - 1.0).max(0.0), 2.0), 0.0, 3.0)
         } else {
             0.0
         },
@@ -554,7 +667,7 @@ fn encode_shop_item(
             0.0
         },
         if is_joker {
-            log_scale(item.scaling_counter.max(0.0), 4.0).min(3.0)
+            log_scale(item.scaling_counter, 4.0).min(3.0)
         } else {
             0.0
         },
@@ -564,7 +677,7 @@ fn encode_shop_item(
         flag(is_joker && item.perishable),
         flag(is_joker && item.rental),
         if is_joker {
-            (item.perish_tally.max(0.0) / 5.0).clamp(0.0, 1.0)
+            clamp_finite(item.perish_tally / 5.0, 0.0, 1.0)
         } else {
             0.0
         },
@@ -572,7 +685,10 @@ fn encode_shop_item(
         deltas[1],
         deltas[2],
         interest_loss,
-    ];
+    ]);
+    if is_joker {
+        feats[16..].copy_from_slice(&joker_ability_feats!(item));
+    }
     let cats = [
         item_id(&item.key),
         subtype,
@@ -585,7 +701,13 @@ fn encode_shop_item(
     (feats, cats)
 }
 
-fn encode_pack_card(item: &ShopItemView, deltas: [f64; 3]) -> ([f64; 15], [i64; NUM_CAT_FIELDS]) {
+fn encode_pack_card(
+    item: &ShopItemView,
+    deltas: [f64; 3],
+) -> (
+    [f64; 15 + PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM],
+    [i64; NUM_CAT_FIELDS],
+) {
     // Mirrors Python `_encode_pack_card`: Standard/Enhanced playing cards carry rank/suit/
     // base_chips into the pack token without changing the fixed group dimension.
     let subtype = if item.is_playing_card {
@@ -610,7 +732,8 @@ fn encode_pack_card(item: &ShopItemView, deltas: [f64; 3]) -> ([f64; 15], [i64; 
     } else {
         None
     };
-    let feats = [
+    let mut feats = [0.0f64; 15 + PACK_JOKER_FUNC_FEAT_DIM + JOKER_ABILITY_FEAT_DIM];
+    feats[..15].copy_from_slice(&[
         if is_playing_card {
             clamp01(rank_value(rank) / 14.0)
         } else {
@@ -621,7 +744,7 @@ fn encode_pack_card(item: &ShopItemView, deltas: [f64; 3]) -> ([f64; 15], [i64; 
         flag(is_playing_card && suit == Some("Clubs")),
         flag(is_playing_card && suit == Some("Spades")),
         if is_playing_card {
-            (item.base_chips / 50.0).clamp(0.0, 1.0)
+            clamp_finite(item.base_chips / 50.0, 0.0, 1.0)
         } else {
             0.0
         },
@@ -630,7 +753,7 @@ fn encode_pack_card(item: &ShopItemView, deltas: [f64; 3]) -> ([f64; 15], [i64; 
         flag(is_joker && item.perishable),
         flag(is_joker && item.rental),
         if is_joker {
-            (item.perish_tally.max(0.0) / 5.0).clamp(0.0, 1.0)
+            clamp_finite(item.perish_tally / 5.0, 0.0, 1.0)
         } else {
             0.0
         },
@@ -638,7 +761,11 @@ fn encode_pack_card(item: &ShopItemView, deltas: [f64; 3]) -> ([f64; 15], [i64; 
         deltas[1],
         deltas[2],
         0.0,
-    ];
+    ]);
+    if is_joker {
+        feats[15..15 + PACK_JOKER_FUNC_FEAT_DIM].copy_from_slice(&pack_joker_func_feats(item));
+        feats[15 + PACK_JOKER_FUNC_FEAT_DIM..].copy_from_slice(&joker_ability_feats!(item));
+    }
     let cats = [
         if is_playing_card {
             0
@@ -686,8 +813,8 @@ fn encode_boss_context(
     snapshot: &StateSnapshot,
     combat: Option<&CombatHint>,
     version: TokenVersion,
-) -> [f64; 75] {
-    let mut feats = [0.0f64; 75];
+) -> [f64; 75 + BOSS_ORBITAL_FEAT_DIM] {
+    let mut feats = [0.0f64; 75 + BOSS_ORBITAL_FEAT_DIM];
     if let Some(upcoming) = snapshot
         .upcoming_boss_key
         .as_deref()
@@ -758,6 +885,18 @@ fn encode_boss_context(
             feats[73] = log_ratio_norm(c.expected_score, next_chips);
         }
         feats[74] = ((8.0 - snapshot.ante as f64).max(0.0) / 8.0).clamp(0.0, 1.0);
+    }
+    if version == TokenVersion::V10ZeroDrop {
+        let orbital_slots = [
+            snapshot.orbital_hand_small.as_deref(),
+            snapshot.orbital_hand_big.as_deref(),
+            snapshot.orbital_hand_boss.as_deref(),
+        ];
+        for (offset, hand) in orbital_slots.into_iter().enumerate() {
+            feats[75 + offset] = hand
+                .and_then(|name| POKER_HAND_NAMES.iter().position(|&n| n == name))
+                .map_or(0.0, |idx| (idx as f64 + 1.0) / 12.0);
+        }
     }
     feats
 }
@@ -1119,7 +1258,7 @@ fn encode_entity_tokens_impl(
             *dst = src as f32;
         }
     }
-    if version == TokenVersion::V9AllDeck {
+    if matches!(version, TokenVersion::V9AllDeck | TokenVersion::V10ZeroDrop) {
         let extra = encode_v9_deck_extra(snapshot);
         for (dst, &src) in tokens.global[GLOBAL_TOKEN_DIM_V8..GLOBAL_TOKEN_DIM_V9]
             .iter_mut()
@@ -1288,18 +1427,26 @@ mod tests {
         assert_eq!(ENTITY_SLOTS, 48);
         assert_eq!(GROUP_FLAT_DIM, 666);
         assert_eq!(GROUP_FLAT_DIM_V8, 825);
+        assert_eq!(GROUP_FLAT_DIM_V10, 1497);
         assert_eq!(DECK_SUMMARY_FEAT_DIM, 68);
         assert_eq!(DECK_SUMMARY_FEAT_DIM_V8, 100);
         assert_eq!(GROUP_FLAT_OFFSETS[8], 585);
         assert_eq!(GROUP_FLAT_OFFSETS[9], 618);
         assert_eq!(GROUP_FLAT_OFFSETS_V8[8], 744);
         assert_eq!(GROUP_FLAT_OFFSETS_V8[9], 777);
+        assert_eq!(GROUP_FLAT_OFFSETS_V10[8], 1416);
+        assert_eq!(GROUP_FLAT_OFFSETS_V10[9], 1449);
         assert_eq!(GLOBAL_TOKEN_DIM, 186);
         assert_eq!(GLOBAL_TOKEN_DIM_V8, 190);
         assert_eq!(GLOBAL_TOKEN_DIM_V9, 211);
+        assert_eq!(GLOBAL_TOKEN_DIM_V10, 211);
         assert_eq!(V9_DECK_KEYS.len(), 15);
         assert_eq!(VOUCHER_FEAT_DIM, 33);
         assert_eq!(TAG_FEAT_DIM, 48);
+        assert_eq!(GROUP_DIMS_V10[1], 43);
+        assert_eq!(GROUP_DIMS_V10[3], 44);
+        assert_eq!(GROUP_DIMS_V10[4], 48);
+        assert_eq!(GROUP_DIMS_V10[5], 78);
         let mut flat = 0usize;
         for gi in 0..TOKEN_GROUPS {
             assert_eq!(GROUP_FLAT_OFFSETS[gi], flat);
@@ -1314,6 +1461,13 @@ mod tests {
         }
         assert_eq!(flat8, GROUP_FLAT_DIM_V8);
         assert_eq!(GROUP_FLAT_OFFSETS_V8[TOKEN_GROUPS], GROUP_FLAT_DIM_V8);
+        let mut flat10 = 0usize;
+        for gi in 0..TOKEN_GROUPS {
+            assert_eq!(GROUP_FLAT_OFFSETS_V10[gi], flat10);
+            flat10 += GROUP_MAX_SLOTS[gi] * GROUP_DIMS_V10[gi];
+        }
+        assert_eq!(flat10, GROUP_FLAT_DIM_V10);
+        assert_eq!(GROUP_FLAT_OFFSETS_V10[TOKEN_GROUPS], GROUP_FLAT_DIM_V10);
     }
 
     #[test]
@@ -1730,5 +1884,68 @@ mod tests {
         snap.ante_scaling = 1.0;
         let unscaled = boss_target_chips(&snap, 3, Some("bl_wall"), None);
         assert!((base - 2.0 * unscaled).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v10_zero_drop_prefix_parity_and_f2_f3_f8_features() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/pack_opening.json"))
+                .expect("fixture json");
+        let mut snap: StateSnapshot =
+            serde_json::from_value(fixture["snapshot"].clone()).expect("fixture snapshot");
+        snap.back = "b_plasma".to_string().into();
+        snap.jokers[0].mult = 6.0;
+        snap.jokers[0].h_mult = 12.0;
+        snap.jokers[0].extra_value = 4.0;
+        snap.jokers[0].to_do_poker_hand = Some("Flush".to_string().into());
+        snap.jokers[0].couponed = true;
+        snap.shop_items[0].mult = 8.0;
+        snap.shop_items[0].x_mult = 2.0;
+        snap.pack_cards[0].chips_val = 90.0;
+        snap.pack_cards[0].mult_val = 25.0;
+        snap.pack_cards[0].x_mult_val = 2.5;
+        snap.pack_cards[0].is_scaling = true;
+        snap.pack_cards[0].scaling_counter = 11.0;
+        snap.orbital_hand_small = Some("Flush".to_string().into());
+        snap.orbital_hand_big = Some("Pair".to_string().into());
+        let v9 = encode_entity_tokens_for(TokenVersion::V9AllDeck, &snap, None, None, None);
+        let v10 = encode_entity_tokens_for(TokenVersion::V10ZeroDrop, &snap, None, None, None);
+        assert_eq!(
+            TokenVersion::parse("v10_zero_drop"),
+            Some(TokenVersion::V10ZeroDrop)
+        );
+        assert_eq!(TokenVersion::parse("v10"), Some(TokenVersion::V10ZeroDrop));
+        assert_eq!(TokenVersion::V10ZeroDrop.as_str(), "v10_zero_drop");
+        assert_eq!(v10.global_active().len(), 211);
+        assert_eq!(v10.group_active().len(), 1497);
+        assert_eq!(v9.group_active().len(), 825);
+        assert_eq!(v9.global_active(), v10.global_active());
+        assert_eq!(v9.cat_ids, v10.cat_ids);
+        assert_eq!(v9.pad_mask, v10.pad_mask);
+        for gi in 0..TOKEN_GROUPS {
+            let old_dim = GROUP_DIMS_V8[gi];
+            let old_off = GROUP_FLAT_OFFSETS_V8[gi];
+            let new_off = GROUP_FLAT_OFFSETS_V10[gi];
+            for slot in 0..GROUP_MAX_SLOTS[gi] {
+                let a =
+                    &v9.group_feats[old_off + slot * old_dim..old_off + slot * old_dim + old_dim];
+                let b = &v10.group_feats[new_off + slot * GROUP_DIMS_V10[gi]
+                    ..new_off + slot * GROUP_DIMS_V10[gi] + old_dim];
+                assert_eq!(a, b, "v10 prefix mismatch group {gi} slot {slot}");
+            }
+        }
+        // F2 ability slot for jokers[0]: h_mult 12/30 = 0.4 at appended index 16.
+        let joker_off = GROUP_FLAT_OFFSETS_V10[1];
+        assert!((v10.group_feats[joker_off + 16] - 0.4).abs() < 1e-6);
+        // F3 pack joker functional stats appended at indices 15..20.
+        let pack_off = GROUP_FLAT_OFFSETS_V10[4];
+        assert!((v10.group_feats[pack_off + 15] - 0.9).abs() < 1e-6);
+        assert!((v10.group_feats[pack_off + 16] - 25.0 / 30.0).abs() < 1e-6);
+        assert_eq!(v10.group_feats[pack_off + 18], 1.0);
+        // F8 orbital Small=Flush -> index 6 (0-based) -> 7/12 at boss appended index 75.
+        let boss_off = GROUP_FLAT_OFFSETS_V10[5];
+        assert!((v10.group_feats[boss_off + 75] - 7.0 / 12.0).abs() < 1e-6);
+        assert!((v10.group_feats[boss_off + 76] - 11.0 / 12.0).abs() < 1e-6);
+        assert_eq!(v10.group_feats[boss_off + 77], 0.0);
     }
 }

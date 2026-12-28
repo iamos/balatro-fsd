@@ -87,6 +87,59 @@ pub struct JokerView {
     /// Remaining `ability.perish_tally` rounds for a Perishable sticker (`0` otherwise).
     #[serde(default)]
     pub perish_tally: f64,
+    /// Public `ability` numeric fields (F2 zero-drop: preserved 1:1 from PlayerView).
+    #[serde(default)]
+    pub mult: f64,
+    #[serde(default)]
+    pub h_mult: f64,
+    #[serde(default)]
+    pub h_x_mult: f64,
+    #[serde(default)]
+    pub h_dollars: f64,
+    #[serde(default)]
+    pub p_dollars: f64,
+    #[serde(default)]
+    pub t_mult: f64,
+    #[serde(default)]
+    pub t_chips: f64,
+    #[serde(default)]
+    pub x_mult: f64,
+    #[serde(default)]
+    pub h_size: f64,
+    #[serde(default)]
+    pub d_size: f64,
+    #[serde(default)]
+    pub extra_value: f64,
+    #[serde(default)]
+    pub perma_bonus: f64,
+    #[serde(default)]
+    pub bonus: f64,
+    #[serde(default)]
+    pub hands_played_at_create: f64,
+    #[serde(default)]
+    pub extra: Option<Value>,
+    #[serde(default)]
+    pub forced_selection: bool,
+    #[serde(default)]
+    pub invis_rounds: Option<f64>,
+    #[serde(default)]
+    pub caino_xmult: Option<f64>,
+    #[serde(default)]
+    pub yorick_discards: Option<f64>,
+    #[serde(default)]
+    pub burnt_hand: Option<f64>,
+    #[serde(default)]
+    pub loyalty_remaining: Option<f64>,
+    #[serde(default)]
+    pub to_do_poker_hand: Option<Cow<'static, str>>,
+    #[serde(default)]
+    pub couponed: bool,
+    #[serde(default)]
+    pub played_this_ante: bool,
+    #[serde(default)]
+    pub perma_debuff: bool,
+    #[serde(default)]
+    pub queue_negative_removal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -144,6 +197,59 @@ pub struct ShopItemView {
     /// Playing-card seal name for Standard/Enhanced pack cards.
     #[serde(default)]
     pub seal: Option<Cow<'static, str>>,
+    /// Public `ability` numeric fields (F2 zero-drop: preserved 1:1 from PlayerView).
+    #[serde(default)]
+    pub mult: f64,
+    #[serde(default)]
+    pub h_mult: f64,
+    #[serde(default)]
+    pub h_x_mult: f64,
+    #[serde(default)]
+    pub h_dollars: f64,
+    #[serde(default)]
+    pub p_dollars: f64,
+    #[serde(default)]
+    pub t_mult: f64,
+    #[serde(default)]
+    pub t_chips: f64,
+    #[serde(default)]
+    pub x_mult: f64,
+    #[serde(default)]
+    pub h_size: f64,
+    #[serde(default)]
+    pub d_size: f64,
+    #[serde(default)]
+    pub extra_value: f64,
+    #[serde(default)]
+    pub perma_bonus: f64,
+    #[serde(default)]
+    pub bonus: f64,
+    #[serde(default)]
+    pub hands_played_at_create: f64,
+    #[serde(default)]
+    pub extra: Option<Value>,
+    #[serde(default)]
+    pub forced_selection: bool,
+    #[serde(default)]
+    pub invis_rounds: Option<f64>,
+    #[serde(default)]
+    pub caino_xmult: Option<f64>,
+    #[serde(default)]
+    pub yorick_discards: Option<f64>,
+    #[serde(default)]
+    pub burnt_hand: Option<f64>,
+    #[serde(default)]
+    pub loyalty_remaining: Option<f64>,
+    #[serde(default)]
+    pub to_do_poker_hand: Option<Cow<'static, str>>,
+    #[serde(default)]
+    pub couponed: bool,
+    #[serde(default)]
+    pub played_this_ante: bool,
+    #[serde(default)]
+    pub perma_debuff: bool,
+    #[serde(default)]
+    pub queue_negative_removal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -235,6 +341,14 @@ pub struct StateSnapshot {
     pub upcoming_boss_key: Option<Cow<'static, str>>,
     #[serde(default)]
     pub blind_tags: Vec<Option<Cow<'static, str>>>,
+    /// Orbital Tag selected hands for the current ante's Small/Big/Boss blinds (F8).
+    /// Exposed only when the matching skip tag is `tag_orbital`, mirroring PlayerView `blinds()`.
+    #[serde(default)]
+    pub orbital_hand_small: Option<Cow<'static, str>>,
+    #[serde(default)]
+    pub orbital_hand_big: Option<Cow<'static, str>>,
+    #[serde(default)]
+    pub orbital_hand_boss: Option<Cow<'static, str>>,
     #[serde(default)]
     pub used_vouchers: Vec<Cow<'static, str>>,
     #[serde(default)]
@@ -341,6 +455,9 @@ impl Default for StateSnapshot {
             deck_summary: DeckSummaryView::default(),
             upcoming_boss_key: None,
             blind_tags: Vec::new(),
+            orbital_hand_small: None,
+            orbital_hand_big: None,
+            orbital_hand_boss: None,
             used_vouchers: Vec::new(),
             free_rerolls: 0,
             held_tags: Vec::new(),

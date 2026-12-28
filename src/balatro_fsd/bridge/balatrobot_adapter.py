@@ -3043,6 +3043,28 @@ class StateTranslator:
         blind_tags = self._blind_tags(gamestate)
         held_tags = _held_tags_from_gamestate(gamestate)
 
+        def _orbital_hand(slot_key: str, tag_key: str | None) -> str | None:
+            # Public-State-Only: mirror PlayerView blinds()[slot].orbital_hand, which
+            # is exposed only while that slot's skip tag is tag_orbital (Boss has none).
+            if tag_key != "tag_orbital":
+                return None
+            blinds = _as_mapping(gamestate.get("blinds"))
+            slot_obj = _as_mapping(blinds.get(slot_key)) or _as_mapping(
+                blinds.get(slot_key.capitalize())
+            )
+            raw = _lookup(slot_obj, "orbital_hand", "orbitalHand", "orbital_hand_name")
+            if raw is None:
+                raw = _lookup(gamestate, f"orbital_hand_{slot_key}")
+            if isinstance(raw, Mapping):
+                raw = _lookup(raw, "name", "key")
+            text = _to_str(raw) if raw is not None else ""
+            return text or None
+
+        small_tag = blind_tags[0] if len(blind_tags) > 0 else None
+        big_tag = blind_tags[1] if len(blind_tags) > 1 else None
+        orbital_hand_small = _orbital_hand("small", small_tag)
+        orbital_hand_big = _orbital_hand("big", big_tag)
+
         # Deterministic public deck/stake modifiers (mirrors balatro-core extract defaults).
         derived_no_interest = back == "b_green"
         derived_ante_scaling = 2.0 if back == "b_plasma" else 1.0
@@ -3193,6 +3215,9 @@ class StateTranslator:
             "deck_summary": deck_summary,
             "upcoming_boss_key": upcoming_boss_key,
             "blind_tags": blind_tags,
+            "orbital_hand_small": orbital_hand_small,
+            "orbital_hand_big": orbital_hand_big,
+            "orbital_hand_boss": None,
             "used_vouchers": used_vouchers,
             "free_rerolls": max(
                 0, _to_int(free_rerolls_raw if free_rerolls_raw is not None else 0, 0)

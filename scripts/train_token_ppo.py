@@ -63,11 +63,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage", choices=["ppo"], default="ppo")
     parser.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck"],
+        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
         default="v7",
         help=(
             "Entity-token observation layout version (default v7; v8_physics adds physics "
-            "features; v9_all_deck appends 15-deck identity/rules)."
+            "features; v9_all_deck appends 15-deck identity/rules; v10_zero_drop appends "
+            "F2/F3/F8 public ability/pack/orbital fields)."
         ),
     )
     parser.add_argument(
@@ -892,6 +893,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Explicitly allow loading a v8_physics checkpoint into a v9_all_deck model, "
             "zero-padding only global_proj.0.weight columns 190..211."
+        ),
+    )
+    parser.add_argument(
+        "--allow-v9-to-v10-warmstart",
+        action="store_true",
+        help=(
+            "Explicitly allow loading a v9_all_deck checkpoint into a v10_zero_drop model, "
+            "zero-padding appended joker/shop/pack/boss group projection columns."
         ),
     )
     parser.add_argument(

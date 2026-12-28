@@ -161,6 +161,50 @@
         4,
         4,
         4
+      ],
+      "full_enhancement_counts": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "full_seal_counts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "full_edition_counts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "remaining_enhancement_counts": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "remaining_seal_counts": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "remaining_edition_counts": [
+        0,
+        0,
+        0,
+        0
       ]
     },
     "upcoming_boss_key": "bl_goad",
@@ -168,6 +212,9 @@
       "tag_juggle",
       "tag_economy"
     ],
+    "orbital_hand_small": null,
+    "orbital_hand_big": null,
+    "orbital_hand_boss": null,
     "used_vouchers": [],
     "free_rerolls": 0,
     "held_tags": [],
@@ -189,11 +236,11 @@
       false
     ],
     "most_played_hand": "High Card",
-    "round_idol_suit": "Clubs",
-    "round_idol_rank": "8",
-    "round_mail_rank": "8",
-    "round_ancient_suit": "Diamonds",
-    "round_castle_suit": "Clubs",
+    "round_idol_suit": null,
+    "round_idol_rank": null,
+    "round_mail_rank": null,
+    "round_ancient_suit": null,
+    "round_castle_suit": null,
     "skips": 0,
     "hands_played": 0,
     "unused_discards": 0,
@@ -205,7 +252,14 @@
     "stake_scaling": 0.0,
     "enable_eternals_in_shop": false,
     "enable_perishables_in_shop": false,
-    "enable_rentals_in_shop": false
+    "enable_rentals_in_shop": false,
+    "no_interest": false,
+    "interest_amount": 1,
+    "rental_rate": 3,
+    "ante_scaling": 1.0,
+    "money_per_hand": 1,
+    "money_per_discard": 0,
+    "spectral_rate": 0.0
   },
   "mask": {
     "phase": "blind_select",
@@ -259,7 +313,7 @@
     ],
     "expected_score": null,
     "p_win": null,
-    "latency_ms": 0.024875,
+    "latency_ms": 0.035375,
     "source": "heuristic-blind"
   }
 }
