@@ -48,6 +48,7 @@ from balatro_fsd.training.ppo_trainer import (
     _save_cycle_checkpoint,
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
+    validate_wth_cli_args,
 )
 
 
@@ -269,6 +270,42 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Enable v37b phantom-free undiscounted MC advantage A_t = outcome_t - sg(p_win) "
             "for completed episodes (0 on truncated rollout tails)."
+        ),
+    )
+    parser.add_argument(
+        "--mc-pwin-adv-max-ece",
+        type=float,
+        default=None,
+        help=(
+            "Calibration gate max ECE for --use-mc-pwin-advantage (default None = "
+            "internal PWIN_CALIB_HIGH_ECE_THRESHOLD=0.08; must be finite in [0, 1])."
+        ),
+    )
+    parser.add_argument(
+        "--mc-pwin-adv-min-valid",
+        type=int,
+        default=None,
+        help=(
+            "Calibration gate minimum valid rows for --use-mc-pwin-advantage "
+            "(default None = internal 1; must be >= 1)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-replay-max-pending-per-env",
+        type=int,
+        default=128,
+        help=(
+            "Max unresolved public-state p_win replay rows cached per env "
+            "(default 128; must be >= 1)."
+        ),
+    )
+    parser.add_argument(
+        "--pwin-replay-max-rows",
+        type=int,
+        default=4096,
+        help=(
+            "Max total public-state p_win replay rows emitted per cycle "
+            "(default 4096; must be >= 1)."
         ),
     )
     parser.add_argument(
@@ -501,6 +538,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Weight for fp32 SmoothL1(beta=0.5) HL-Gauss expectation calibration loss "
             "added to vf_loss (default 0.0 = OFF; v36a uses 0.15)."
+        ),
+    )
+    parser.add_argument(
+        "--public-value-baseline",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Use public-state V_pub(s) (privileged=None) as the GAE baseline for "
+            "privileged critics (default True; opt out with --no-public-value-baseline "
+            "to keep legacy private V)."
+        ),
+    )
+    parser.add_argument(
+        "--public-private-consistency-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "Weight for public/private critic consistency loss on dual privileged "
+            "critics (default 0.0 = OFF; must be finite and >= 0)."
         ),
     )
     parser.add_argument(
@@ -1118,6 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
                 "--score-ratio-tie-tau must be finite and > 0, "
                 f"got {score_ratio_tie_tau}"
             )
+    validate_wth_cli_args(args)
     auto_hw_record = finalize_hardware_args(args)
     if auto_hw_record.get("enabled"):
         detected = auto_hw_record.get("detected") or {}

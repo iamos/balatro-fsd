@@ -643,6 +643,7 @@ def collect_rollout_native(
     value_std_min: float = 1.0e-3,
     buffer_override: TokenRolloutBuffer | None = None,
     defer_gae: bool = False,
+    public_value_bootstrap: bool = False,
     profile_collector: bool = False,
     fixed_buckets: bool = False,
     fdr_mix_ratio: float = 0.0,
@@ -1367,10 +1368,12 @@ def collect_rollout_native(
         "privileged": priv_bootstrap,
         "compute_pointer_entity": False,
     }
+    bootstrap_physics: torch.Tensor | None = None
     if model_use_skip:
-        bootstrap_kwargs["physics_summary"] = torch.from_numpy(
+        bootstrap_physics = torch.from_numpy(
             np.ascontiguousarray(phys_summary_buf, dtype=np.float32)
         ).to(device)
+        bootstrap_kwargs["physics_summary"] = bootstrap_physics
     with torch.inference_mode():
         bootstrap = (
             model(
@@ -1387,6 +1390,39 @@ def collect_rollout_native(
             .numpy()
         ).astype(np.float32, copy=False)
 
+    bootstrap_public: np.ndarray | None = None
+    if public_value_bootstrap:
+        # Public V_pub(s') tail bootstrap for privileged critics: matches the
+        # learner-side `_collect_public_bootstrap_value` semantics (privileged=None,
+        # eval/fp32 public head, no aux/pointer-entity work) so async payloads
+        # never mix V_priv tail bootstraps with V_pub row baselines.
+        public_bootstrap_kwargs: dict[str, Any] = {
+            "privileged": None,
+            "compute_aux_heads": False,
+        }
+        if getattr(model, "policy_head_mode", "") == "pointer_v1":
+            public_bootstrap_kwargs["compute_pointer_entity"] = False
+        if model_use_skip:
+            public_bootstrap_kwargs["physics_summary"] = bootstrap_physics
+        was_training = bool(getattr(model, "training", False))
+        has_bf16_attr = hasattr(model, "use_bf16_autocast")
+        prev_bf16 = getattr(model, "use_bf16_autocast", None)
+        model.eval()
+        if has_bf16_attr:
+            model.use_bf16_autocast = False
+        try:
+            with torch.no_grad():
+                public_out = model(g, groups, cats, pad, **public_bootstrap_kwargs)
+                public_value = public_out.get("value_pub", public_out["value"])
+                bootstrap_public = (
+                    public_value.reshape(-1).float().detach().cpu().numpy()
+                ).astype(np.float32, copy=False)
+        finally:
+            if has_bf16_attr:
+                model.use_bf16_autocast = prev_bf16
+            if was_training:
+                model.train()
+
     n = buffer.size
     dones_bool = buffer.dones[:n].astype(bool, copy=False)
     if defer_gae:
@@ -1395,12 +1431,18 @@ def collect_rollout_native(
         adv_stats: dict[str, Any] = {
             "_bootstrap_values": np.ascontiguousarray(bootstrap, dtype=np.float32)
         }
+        if bootstrap_public is not None:
+            adv_stats["_bootstrap_values_public"] = np.ascontiguousarray(
+                bootstrap_public, dtype=np.float32
+            )
     else:
         advantages, returns, adv_stats = finalize_rollout_gae(
             buffer,
             n_envs=n_envs,
             steps_per_env=steps_per_env,
-            bootstrap=bootstrap,
+            bootstrap=(
+                bootstrap_public if bootstrap_public is not None else bootstrap
+            ),
             gamma=gamma,
             gae_lambda=gae_lambda,
             gae_lambda_combat=gae_lambda_combat,

@@ -1078,8 +1078,29 @@ class TestTransitionClassGaeAndPublicBaseline(unittest.TestCase):
             0.0,
         )
 
+        # Public baseline enabled without in-process rollout_state or a producer
+        # public bootstrap payload must fail fast instead of mixing V_priv tail
+        # bootstrap with V_pub row baseline.
+        info_missing = {
+            "_bootstrap_values": np.zeros(n_envs, dtype=np.float32),
+        }
+        with self.assertRaises(RuntimeError):
+            finalize_rollout_gae_public(
+                buf,
+                info_missing,
+                model=model,
+                args=args,
+                value_std=1.0,
+                value_std_state=None,
+                rollout_state=None,
+                device=torch.device("cpu"),
+                batch_size=2,
+            )
         info = {
             "_bootstrap_values": np.zeros(n_envs, dtype=np.float32),
+            "_bootstrap_values_public": np.asarray(
+                [0.1, -0.1], dtype=np.float32
+            ),
         }
         adv, ret = finalize_rollout_gae_public(
             buf,
@@ -1093,9 +1114,11 @@ class TestTransitionClassGaeAndPublicBaseline(unittest.TestCase):
             batch_size=2,
         )
         self.assertTrue(info["public_value_baseline"])
-        self.assertFalse(info["public_bootstrap_baseline"])
+        self.assertTrue(info["public_bootstrap_baseline"])
+        self.assertEqual(info["public_bootstrap_source"], "producer")
         self.assertTrue(info["transition_class_lambda"])
         self.assertNotIn("_bootstrap_values", info)
+        self.assertNotIn("_bootstrap_values_public", info)
         np.testing.assert_array_equal(
             ret.view(np.uint32), (adv + pub_vals).view(np.uint32)
         )

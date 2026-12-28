@@ -690,6 +690,7 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 current_generation = generation_i
             buf = slot_buffers[int(slot_idx)]
             buf.size = 0
+            public_value_bootstrap = bool(config.get("public_value_bootstrap", False))
             generator = torch.Generator().manual_seed(int(generator_seed))
             buffer, _advantages, _returns, info = mod.collect_rollout_native(
                 model=model,
@@ -721,6 +722,7 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 value_std_state=None,
                 buffer_override=buf,
                 defer_gae=True,
+                public_value_bootstrap=public_value_bootstrap,
                 profile_collector=bool(config.get("profile_collector", False)),
             )
             if buffer is not buf:
