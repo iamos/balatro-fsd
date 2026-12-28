@@ -16,7 +16,7 @@
 
 ### 5대 엔지니어링 불변 원칙
 1. **엄격한 역할 분담 (Pure Physics vs. Neural Strategy)**:
-   - **`jackdaw-balatro`**: 순수 게임 엔진 & 스코어 계산기 (고정 커밋 git dependency) — **0줄 수정**.
+   - **`jackdaw-balatro`**: 순수 게임 엔진 & 스코어 계산기 (`vendor/jackdaw-balatro` 고정 커밋 `8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975` path snapshot) — **0줄 수정** (upstream 바이트 불변; 향후 변경·업그레이드는 별도 기능별 커밋 + 물리/bit-exact 검증 필수).
    - **Rust (`crates/`)**: **100% 순수 물리 계산 및 인프라 전용** — 218-subset 전수 점수·특수카드 카운트(`10-dim`), 조커·카드 순서 자동 최적화(`optimize_order`), 결정론적 `K=4` 덱 프로브, Combat Phase 0 및 1~2-ply Shop Lookahead, 리셋 시드 큐(PLR), read-only clone. **전략 휴리스틱 0줄** (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS` 필수).
    - **신경망 (`EntityTokenTransformer + pointer_v1 + SubsetScorerHead`)**: 상점·경제·덱빌딩·타겟 선택(`pointer_v1`), 전투 전략 선택(`SubsetScorerHead`), 형세 판단(`Critic V(s)`).
 2. **Public-State-Only Contract (영구 제약)**:
@@ -233,7 +233,7 @@
 |:---|:---|:---|
 | **Phase 1 (v39b)** | 완전 0-heuristic + H3 14슬롯 + R1~R7 Rust 최적화 + B4 FFI + 리롤 상한 64 + R2 Paired-CRN/Split-Half | Unseen-500 >= 40.0%, joker_count_drop <= 0.45, heuristic-v3 == 0 |
 | **Phase 2 (v39c)** | R2 `--positive-mining ON` (승리 런 Ante 2~5 xMult/스케일링 피벗) + 2세대 연속 상승 검증 | Unseen-500 >= 43~45% 또는 Teacher Gap 포화 실측 |
-| **Phase 3 (엔진 자립 & 진실 검증)** | jackdaw-balatro 내부 vendor 이관 + 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 + TOP 10 엣지 Sim-to-Sim/Real 차분 검증 | 외부 ../jackdaw-balatro 의존 0, 치명 물리 오차 0 |
+| **Phase 3 (엔진 자립 & 진실 검증)** | jackdaw-balatro 내부 vendor 이관 완료(`vendor/jackdaw-balatro` 고정 커밋 스냅샷) + 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 + TOP 10 엣지 Sim-to-Sim/Real 차분 검증 | 외부 sibling 경로 의존 0, vendored upstream 바이트 불변, 치명 물리 오차 0 |
 | **Phase 4 (Tier 2 라이브 PIMC)** | 4배속 애니메이션 이내 150~400ms 선택적 PIMC 탐색 + 상태 복원 정합성 | 단일 정책 대비 +5~10pp, 체감 지연 <= 400ms |
 | **Phase 5 (15 Decks x 8 Stakes)** | Red x 8 -> Tier A(5덱) -> Tier B(6덱) -> Tier C(Plasma/Anaglyph/Erratic) -> 15x8 통합 Replay Mix | 전 15덱 Gold Stake 균일 고승률 + Sealed Holdout 검증 |
 

@@ -160,8 +160,10 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `.pt` 자산이
    `artifacts\`에 없으면 `gh release download <tag> ... --dir artifacts\.tmp` 후 atomic rename으로 배치합니다.
    gh/네트워크 실패(offline) 시 `artifacts\`에서 가장 최신 로컬 `.pt`로 fallback합니다.
-4. `git rev-parse HEAD:crates` 트리 해시를 `artifacts\.native_crates_tree` 스탬프와 비교해 crates가
-   실제로 변경되었거나 스탬프/`_native.pyd`가 누락된 경우에만 `cargo build --release -p balatro-py --features pyo3/extension-module`을
+4. `git rev-parse HEAD:crates`와 `git rev-parse HEAD:vendor/jackdaw-balatro/crates` 트리 해시를
+   결합한 SHA-256 해시를 `artifacts\.native_crates_tree` 스탬프와 비교해 crates 또는 vendored
+   jackdaw crates가 실제로 변경되었거나 스탬프/`_native.pyd`가 누락된 경우에만
+   `cargo build --release -p balatro-py --features pyo3/extension-module`을
    실행하고 `target\release\_native.dll`을 `src\balatro_fsd\_native.pyd`로 복사합니다. 변경이 없으면 빌드를 0s로 건너뜁니다.
    빌드 실패는 경고만 기록하고 기존 `_native.pyd`를 유지합니다.
 5. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`

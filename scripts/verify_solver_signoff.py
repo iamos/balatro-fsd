@@ -8,6 +8,11 @@ Gates:
 
 Only reads repository source and invokes the existing native extension or a temporary
 verification helper. No production code is modified. CPU-only, <=4 Python worker threads.
+
+Vendored engine policy: temporary helper crates depend on the pinned path snapshot at
+``vendor/jackdaw-balatro`` (upstream bytes immutable; see ``vendor/jackdaw-balatro/UPSTREAM.md``).
+Future changes to the vendored snapshot require a separate feature-specific commit plus
+physics/bit-exact validation (this sign-off and ``verify_bit_exact_256x128.py``).
 """
 
 from __future__ import annotations
@@ -87,8 +92,9 @@ CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 HYBRID_OBS_DIM = hybrid_obs_dim()
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 KEY_RE = re.compile(r'"(j_|c_|v_|bl_)[^"]*"')
-JACKDAW_GIT = "https://github.com/TylerFlar/jackdaw-balatro"
-JACKDAW_REV = "8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975"
+JACKDAW_VENDOR = REPO / "vendor" / "jackdaw-balatro"
+JACKDAW_CORE = JACKDAW_VENDOR / "crates" / "jackdaw-core"
+JACKDAW_DATA = JACKDAW_VENDOR / "crates" / "jackdaw-data"
 
 
 def _production_lines(path: Path) -> list[tuple[int, str]]:
@@ -464,8 +470,8 @@ def _compile_and_run_parity_helper(td: Path) -> list[dict[str, Any]]:
         [dependencies]
         balatro-core = {{ path = "{REPO / 'crates' / 'balatro-core'}" }}
         balatro-solver = {{ path = "{REPO / 'crates' / 'balatro-solver'}" }}
-        jackdaw-core = {{ git = "{JACKDAW_GIT}", rev = "{JACKDAW_REV}" }}
-        jackdaw-data = {{ git = "{JACKDAW_GIT}", rev = "{JACKDAW_REV}" }}
+        jackdaw-core = {{ path = "{JACKDAW_CORE}" }}
+        jackdaw-data = {{ path = "{JACKDAW_DATA}" }}
         serde_json = "1.0"
         """
     )
