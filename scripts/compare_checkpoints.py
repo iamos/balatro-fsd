@@ -863,8 +863,16 @@ def evaluate_promotion_gate(
     exit_audit_json: str | Path | None = None,
     steering_report: str | Path | None = None,
     thresholds: dict[str, float] | None = None,
+    pure_win_promotion: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate the promotion gate axes and return PROMOTE / HOLD / REJECT."""
+    """Evaluate the promotion gate axes and return PROMOTE / HOLD / REJECT.
+
+    ``pure_win_promotion=True`` downgrades non-passing dignity/effort checks to
+    ``DIAGNOSTIC`` (warning/diagnostic only): they are still reported with full
+    reasons/values but do not cause REJECT/HOLD. Growth, statistics, diversity,
+    safety, and aux-health axes keep their strict semantics. With the default
+    ``False``, dignity failures remain hard FAIL -> REJECT as before.
+    """
     thr = dict(PROMOTION_GATE_THRESHOLDS)
     if thresholds:
         thr.update(thresholds)
@@ -977,13 +985,6 @@ def evaluate_promotion_gate(
     )
 
     # 2. Dignity axis (negative feedback: combat quality + effort coverage).
-    axes.append(
-        {
-            "axis": "dignity",
-            "label": "품격 축 (음의 피드백)",
-            "checks": [],
-        }
-    )
     b_eff_metrics = baseline.get("effort_metrics") or {}
     c_eff_metrics = candidate.get("effort_metrics") or {}
     dignity_checks: list[dict[str, Any]] = []
@@ -1043,7 +1044,24 @@ def evaluate_promotion_gate(
             missing_status="FAIL",
         )
     )
-    axes[-1]["checks"] = dignity_checks
+    if pure_win_promotion:
+        for check in dignity_checks:
+            if str(check.get("status")) not in ("PASS", "SKIP"):
+                check["raw_status"] = check["status"]
+                check["status"] = "DIAGNOSTIC"
+                check["diagnostic_only"] = True
+                check["reason"] = (
+                    "[pure-win diagnostic-only] " + str(check.get("reason", ""))
+                )
+    axes.append(
+        {
+            "axis": "dignity",
+            "label": "품격 축 (음의 피드백)",
+            "checks": dignity_checks,
+            "pure_win_promotion": bool(pure_win_promotion),
+            "diagnostic_only": bool(pure_win_promotion),
+        }
+    )
 
     # 3. Diversity axis (mode-collapse prevention).
     b_div = baseline.get("diversity") or {}
@@ -1490,6 +1508,8 @@ def evaluate_promotion_gate(
             axis["status"] = "FAIL"
         elif "WARN" in statuses:
             axis["status"] = "WARN"
+        elif "DIAGNOSTIC" in statuses:
+            axis["status"] = "DIAGNOSTIC"
         elif statuses and all(s == "SKIP" for s in statuses):
             axis["status"] = "SKIP"
         else:
@@ -1500,9 +1520,11 @@ def evaluate_promotion_gate(
         for c in axis["checks"]
         if str(c.get("status")) != "SKIP"
     ]
-    if "FAIL" in active_statuses:
+    # DIAGNOSTIC checks are reported but excluded from the verdict decision.
+    verdict_statuses = [s for s in active_statuses if s != "DIAGNOSTIC"]
+    if "FAIL" in verdict_statuses:
         verdict = "REJECT"
-    elif "WARN" in active_statuses:
+    elif "WARN" in verdict_statuses:
         verdict = "HOLD"
     else:
         verdict = "PROMOTE"
@@ -1512,11 +1534,20 @@ def evaluate_promotion_gate(
         for check in axis["checks"]
         if str(check.get("status")) != "PASS"
     ]
+    diagnostic_reasons = [
+        f"{axis['axis']}/{check['name']}={check['status']}: {check['reason']}"
+        for axis in axes
+        for check in axis["checks"]
+        if str(check.get("status")) == "DIAGNOSTIC"
+    ]
     return {
         "verdict": verdict,
         "active_checks": len(active_statuses),
+        "diagnostic_checks": len(diagnostic_reasons),
+        "pure_win_promotion": bool(pure_win_promotion),
         "axes": axes,
         "reasons": reasons,
+        "diagnostic_reasons": diagnostic_reasons,
         "statistics": stats,
         "mcnemar": stats.get("paired_mcnemar"),
         "paired_mcnemar": stats.get("paired_mcnemar"),
@@ -1535,6 +1566,14 @@ def format_promotion_gate(gate: dict[str, Any]) -> str:
         f"- Verdict: **{gate.get('verdict')}**",
         f"- Active checks: {int(gate.get('active_checks', 0) or 0)}",
     ]
+    if bool(gate.get("pure_win_promotion")):
+        lines.append(
+            f"- Pure-win promotion: **ON** (dignity/effort failures are "
+            f"DIAGNOSTIC-only; {int(gate.get('diagnostic_checks', 0) or 0)} "
+            f"diagnostic check(s))"
+        )
+        for item in gate.get("diagnostic_reasons") or []:
+            lines.append(f"  - diagnostic: {item}")
     stats = gate.get("statistics") or {}
     if isinstance(stats, Mapping) and stats:
         lines.extend(
@@ -2006,6 +2045,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the multi-axis PROMOTE/HOLD/REJECT gate on the scorecard.",
     )
     parser.add_argument(
+        "--pure-win-promotion",
+        action="store_true",
+        default=False,
+        help=(
+            "With --promotion-gate, downgrade non-passing dignity/effort checks "
+            "to DIAGNOSTIC-only warnings (do not block PROMOTE); safety, growth, "
+            "statistics, diversity, and aux axes remain strict. Default OFF "
+            "(strict hard-fail dignity as before)."
+        ),
+    )
+    parser.add_argument(
         "--unseen-registry-state",
         type=Path,
         default=None,
@@ -2112,6 +2162,7 @@ def main(argv: list[str] | None = None) -> int:
             candidate,
             exit_audit_json=args.exit_audit_json,
             steering_report=args.steering_report,
+            pure_win_promotion=bool(args.pure_win_promotion),
         )
         if gate is not None and state_record is not None:
             gate["registry_state"] = {

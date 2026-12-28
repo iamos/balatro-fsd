@@ -214,6 +214,7 @@ class TestCompareCheckpoints(unittest.TestCase):
         self.assertEqual(args.device, "cpu")
         self.assertTrue(args.stop_on_win)
         self.assertFalse(args.promotion_gate)
+        self.assertFalse(args.pure_win_promotion)
         self.assertIsNone(args.exit_audit_json)
         self.assertIsNone(args.steering_report)
 
@@ -440,6 +441,171 @@ class TestCompareCheckpoints(unittest.TestCase):
         )
         collapse = self.cmp.evaluate_promotion_gate(base, collapse_cand)
         self.assertEqual(collapse["verdict"], "REJECT", collapse)
+
+    def test_pure_win_promotion_downgrades_dignity_to_diagnostic(self) -> None:
+        base = self._gate_result(win_rate_pct=40.0)
+        v39b_like = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+            unique_jokers=10,
+            joker_entropy=2.6,
+            top5_share=0.48,
+        )
+        strict = self.cmp.evaluate_promotion_gate(base, v39b_like)
+        self.assertEqual(strict["verdict"], "REJECT", strict)
+        self.assertFalse(strict["pure_win_promotion"])
+        self.assertEqual(strict["diagnostic_checks"], 0)
+        strict_dignity = next(
+            a for a in strict["axes"] if a["axis"] == "dignity"
+        )
+        self.assertEqual(strict_dignity["status"], "FAIL")
+        self.assertFalse(strict_dignity["diagnostic_only"])
+        self.assertTrue(
+            any(c["status"] == "FAIL" for c in strict_dignity["checks"])
+        )
+
+        pure = self.cmp.evaluate_promotion_gate(
+            base, v39b_like, pure_win_promotion=True
+        )
+        self.assertEqual(pure["verdict"], "PROMOTE", pure)
+        self.assertTrue(pure["pure_win_promotion"])
+        self.assertGreater(pure["diagnostic_checks"], 0)
+        self.assertTrue(pure["diagnostic_reasons"])
+        dignity = next(a for a in pure["axes"] if a["axis"] == "dignity")
+        self.assertEqual(dignity["status"], "DIAGNOSTIC")
+        self.assertTrue(dignity["diagnostic_only"])
+        self.assertTrue(dignity["pure_win_promotion"])
+        non_pass = [
+            c for c in dignity["checks"] if c["status"] != "PASS"
+        ]
+        self.assertTrue(non_pass)
+        for check in non_pass:
+            self.assertEqual(check["status"], "DIAGNOSTIC")
+            self.assertEqual(check["raw_status"], "FAIL")
+            self.assertTrue(check["diagnostic_only"])
+            self.assertIn("[pure-win diagnostic-only]", check["reason"])
+        named = {c["name"]: c for c in dignity["checks"]}
+        for name in (
+            "final_hand_effort_retained",
+            "joker_count_drop",
+            "csell_run_ratio",
+        ):
+            self.assertEqual(named[name]["status"], "DIAGNOSTIC")
+        table = self.cmp.format_promotion_gate(pure)
+        self.assertIn("Pure-win promotion: **ON**", table)
+        self.assertIn("DIAGNOSTIC", table)
+        self.assertIn("diagnostic:", table)
+
+        # Missing effort metrics are also diagnostic-only under pure-win.
+        missing_effort = dict(v39b_like)
+        missing_effort["effort_metrics"] = {}
+        self.assertEqual(
+            self.cmp.evaluate_promotion_gate(base, missing_effort)["verdict"],
+            "REJECT",
+        )
+        pure_missing = self.cmp.evaluate_promotion_gate(
+            base, missing_effort, pure_win_promotion=True
+        )
+        self.assertEqual(pure_missing["verdict"], "PROMOTE", pure_missing)
+        pure_dignity_missing = next(
+            a for a in pure_missing["axes"] if a["axis"] == "dignity"
+        )
+        self.assertTrue(
+            all(
+                c["status"] == "DIAGNOSTIC"
+                for c in pure_dignity_missing["checks"]
+                if c["name"] != "csell_run_ratio"
+            )
+        )
+
+        # Safety remains a hard fail even with --pure-win-promotion.
+        bad_safe = dict(v39b_like)
+        safety = dict(v39b_like["safety"])
+        safety["softlocks"] = 1
+        safety["truncated_games"] = 1
+        bad_safe["safety"] = safety
+        bad_safe["softlocks"] = 1
+        bad_safe["truncated_games"] = 1
+        pure_safety_fail = self.cmp.evaluate_promotion_gate(
+            base, bad_safe, pure_win_promotion=True
+        )
+        self.assertEqual(pure_safety_fail["verdict"], "REJECT", pure_safety_fail)
+        safety_axis = next(
+            a for a in pure_safety_fail["axes"] if a["axis"] == "safety"
+        )
+        self.assertEqual(safety_axis["status"], "FAIL")
+
+        # Other axes (growth/diversity) still reject even with pure-win flag.
+        low_growth = self._gate_result(
+            win_rate_pct=30.0,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+        )
+        self.assertEqual(
+            self.cmp.evaluate_promotion_gate(
+                base, low_growth, pure_win_promotion=True
+            )["verdict"],
+            "REJECT",
+        )
+        low_diversity = self._gate_result(
+            win_rate_pct=45.0,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+            unique_jokers=4,
+            joker_entropy=1.0,
+            top5_share=0.9,
+        )
+        self.assertEqual(
+            self.cmp.evaluate_promotion_gate(
+                base, low_diversity, pure_win_promotion=True
+            )["verdict"],
+            "REJECT",
+        )
+
+        # CLI flag wiring: strict rejects (exit 3), pure-win promotes (exit 0).
+        argv = [
+            "--baseline-ckpt",
+            "base.pt",
+            "--candidate-ckpt",
+            "cand.pt",
+            "--seed-prefix",
+            "UNSEEN_",
+            "--seeds-start",
+            "20000",
+            "--num-seeds",
+            "500",
+            "--promotion-gate",
+            "--json",
+        ]
+        with mock.patch.object(
+            self.cmp, "evaluate_checkpoint", side_effect=[base, v39b_like]
+        ):
+            strict_buf = io.StringIO()
+            with contextlib.redirect_stdout(strict_buf):
+                rc_strict = self.cmp.main(argv)
+        self.assertEqual(rc_strict, 3)
+        strict_payload = json.loads(strict_buf.getvalue())
+        self.assertEqual(strict_payload["promotion_gate"]["verdict"], "REJECT")
+        self.assertFalse(strict_payload["promotion_gate"]["pure_win_promotion"])
+        with mock.patch.object(
+            self.cmp, "evaluate_checkpoint", side_effect=[base, v39b_like]
+        ):
+            pure_buf = io.StringIO()
+            with contextlib.redirect_stdout(pure_buf):
+                rc_pure = self.cmp.main([*argv, "--pure-win-promotion"])
+        self.assertEqual(rc_pure, 0)
+        pure_payload = json.loads(pure_buf.getvalue())
+        self.assertEqual(pure_payload["promotion_gate"]["verdict"], "PROMOTE")
+        self.assertTrue(pure_payload["promotion_gate"]["pure_win_promotion"])
+        self.assertEqual(
+            pure_payload["promotion_gate"]["diagnostic_checks"],
+            pure["diagnostic_checks"],
+        )
 
     def test_wilson_and_paired_mcnemar_numerical_correctness(self) -> None:
         ci = self.cmp.wilson_confidence_interval(40, 100)
