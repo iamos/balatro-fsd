@@ -1,0 +1,263 @@
+name: Release Native (Windows x86_64)
+
+# Release-only workflow. Normal pushes and pull requests never trigger it.
+"on":
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*-release-*"
+      - "v39*"
+
+# Least privilege by default; only the gated release-attach job requests write.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-native-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  build-windows-native:
+    name: Build Windows x86_64 _native.pyd
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.14 (x64)
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          architecture: x64
+
+      - name: Set up Rust toolchain (stable, MSVC x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Enforce baseline x86-64 flags (no target-cpu=native)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $flags = "$env:RUSTFLAGS"
+          Write-Host "RUSTFLAGS=$flags"
+          if ($flags -match 'target-cpu=native') {
+            throw "target-cpu=native is forbidden for release native builds"
+          }
+          if ($flags -notmatch 'target-cpu=x86-64') {
+            throw "Release native builds must set RUSTFLAGS='-C target-cpu=x86-64'"
+          }
+          if ("$env:CARGO_ENCODED_RUSTFLAGS" -match 'target-cpu=native') {
+            throw "CARGO_ENCODED_RUSTFLAGS must not contain target-cpu=native"
+          }
+          $rustHost = ((& rustc -vV | Select-String -Pattern '^host:').Line).Trim()
+          Write-Host $rustHost
+          if ($rustHost -notmatch '^host: x86_64-pc-windows-msvc$') {
+            throw "Expected host x86_64-pc-windows-msvc, got: $rustHost"
+          }
+          $paths = @("Cargo.toml", ".cargo/config.toml", ".cargo/config")
+          if (Test-Path -LiteralPath "crates") {
+            $paths += Get-ChildItem -Path "crates" -Recurse -Filter "Cargo.toml" |
+              ForEach-Object { $_.FullName }
+          }
+          $violations = @()
+          foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path) {
+              if (Select-String -LiteralPath $path -Pattern 'target-cpu\s*=\s*"?native' -Quiet) {
+                $violations += $path
+              }
+            }
+          }
+          if ($violations.Count -gt 0) {
+            throw ("target-cpu=native found in build config: " + ($violations -join ", "))
+          }
+
+      - name: Fetch locked crates (online cache warm)
+        run: cargo fetch --locked
+
+      - name: Build Windows PyO3 abi3 extension (offline, locked, baseline x86-64)
+        shell: pwsh
+        env:
+          CARGO_NET_OFFLINE: "true"
+          RUSTFLAGS: "-C target-cpu=x86-64"
+          PYO3_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path -LiteralPath $env:PYO3_PYTHON)) {
+            throw "PYO3_PYTHON not found: $env:PYO3_PYTHON"
+          }
+          if ("$env:RUSTFLAGS" -match 'target-cpu=native') {
+            throw "target-cpu=native is forbidden for release native builds"
+          }
+          Write-Host "PYO3_PYTHON=$env:PYO3_PYTHON"
+          Write-Host "RUSTFLAGS=$env:RUSTFLAGS CARGO_NET_OFFLINE=$env:CARGO_NET_OFFLINE"
+          cargo build --locked --release -p balatro-py --features pyo3/extension-module --offline
+
+      - name: Stage _native.pyd, verify policy, and generate SHA256SUMS.txt
+        shell: python
+        run: |
+          import hashlib
+          import pathlib
+          import re
+          import shutil
+          import struct
+          import sys
+
+          root = pathlib.Path.cwd()
+          artifact = root / "target" / "release" / "_native.dll"
+          if not artifact.is_file():
+              alt = root / "target" / "release" / "lib_native.dll"
+              artifact = alt if alt.is_file() else artifact
+          if not artifact.is_file():
+              sys.exit(f"Missing built extension DLL: {artifact}")
+
+          py_cargo_toml = (root / "crates" / "balatro-py" / "Cargo.toml").read_text(
+              encoding="utf-8"
+          )
+          if "abi3-py312" not in py_cargo_toml:
+              sys.exit("pyo3 abi3-py312 feature missing from crates/balatro-py/Cargo.toml")
+          if not re.search(r'^\s*name\s*=\s*"_native"\s*$', py_cargo_toml, re.MULTILINE):
+              sys.exit("balatro-py crate lib name must be _native")
+
+          data = artifact.read_bytes()
+          if len(data) < 1024:
+              sys.exit(f"Built extension is unexpectedly small: {len(data)} bytes")
+          if data[:2] != b"MZ":
+              sys.exit("Built extension does not start with an MZ/PE header")
+          pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+          if pe_offset + 6 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\0\0":
+              sys.exit("Invalid PE signature in built extension")
+          machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
+          if machine != 0x8664:
+              sys.exit(f"Expected x86_64 PE machine 0x8664, got 0x{machine:04x}")
+          if b"PyInit__native" not in data:
+              sys.exit("PyInit__native entry point marker missing from built extension")
+          heuristic_count = data.count(b"heuristic-v3")
+          print(f"heuristic-v3 string count={heuristic_count}")
+          if heuristic_count != 0:
+              sys.exit(
+                  "heuristic-v3 must not appear in release _native.pyd "
+                  f"(count={heuristic_count})"
+              )
+
+          dist = root / "dist" / "windows-x86_64"
+          dist.mkdir(parents=True, exist_ok=True)
+          src_copy = root / "src" / "balatro_fsd" / "_native.pyd"
+          src_copy.parent.mkdir(parents=True, exist_ok=True)
+          pyd = dist / "_native.pyd"
+          shutil.copyfile(artifact, pyd)
+          shutil.copyfile(artifact, src_copy)
+          digest = hashlib.sha256(pyd.read_bytes()).hexdigest()
+          (dist / "SHA256SUMS.txt").write_bytes(
+              f"{digest}  _native.pyd\n".encode("ascii")
+          )
+          print(f"SHA256SUMS.txt: {digest}  _native.pyd")
+          print(f"size_bytes={pyd.stat().st_size}")
+
+      - name: Upload Windows native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: balatro-fsd-native-windows-x86_64
+          path: |
+            dist/windows-x86_64/_native.pyd
+            dist/windows-x86_64/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  attach-release-assets:
+    name: Attach Windows native assets to existing GitHub Release
+    needs: build-windows-native
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Guard release-tag upload (tag push only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
+            echo "Refusing release upload: event=${GITHUB_EVENT_NAME} (expected push)" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            echo "Refusing release upload: ref=${GITHUB_REF} (expected refs/tags/*)" >&2
+            exit 1
+          fi
+          case "${GITHUB_REF_NAME}" in
+            v*-release-*|v39*) ;;
+            *)
+              echo "Refusing release upload: tag=${GITHUB_REF_NAME} outside release patterns" >&2
+              exit 1
+              ;;
+          esac
+          echo "Release tag guard passed: ${GITHUB_REF_NAME}"
+
+      - name: Download built Windows native artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: balatro-fsd-native-windows-x86_64
+          path: dist/windows-x86_64
+
+      - name: Verify checksum and binary policy before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist/windows-x86_64
+          ls -l _native.pyd SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import sys
+
+          root = pathlib.Path(".")
+          lines = (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+          if len(lines) != 1:
+              sys.exit(f"expected exactly 1 line in SHA256SUMS.txt, got {len(lines)}")
+          match = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", lines[0])
+          if match is None:
+              sys.exit(f"bad SHA256SUMS.txt format: {lines[0]!r}")
+          data = (root / "_native.pyd").read_bytes()
+          actual = hashlib.sha256(data).hexdigest()
+          if actual != match.group(1):
+              sys.exit(f"checksum mismatch: {actual} != {match.group(1)}")
+          if data.count(b"heuristic-v3") != 0:
+              sys.exit("heuristic-v3 string found in downloaded _native.pyd")
+          if b"PyInit__native" not in data:
+              sys.exit("PyInit__native marker missing from downloaded _native.pyd")
+          print(f"SHA256 OK: {actual}  _native.pyd")
+          PY
+
+      - name: Upload assets to existing release (never auto-create)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release for tag '$TAG' does not exist." >&2
+            echo "Create the release manually first, then re-run this workflow job." >&2
+            exit 1
+          fi
+          gh release upload "$TAG" \
+            "dist/windows-x86_64/_native.pyd" \
+            "dist/windows-x86_64/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+          echo "Uploaded _native.pyd and SHA256SUMS.txt to existing release $TAG"
