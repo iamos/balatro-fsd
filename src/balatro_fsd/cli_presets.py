@@ -27,6 +27,14 @@ V39C_NUM_SEEDS = V39C_SEED_END - V39C_SEED_START + 1
 V39C_EXIT_SEED_MAX_INDEX = V39C_SEED_END
 V39C_POSITIVE_MINING = True
 V39C_RESET_EXIT_SCHEDULE = True
+
+# v39d Pure-RL VSR generation window contract: exact EXIT_TRAIN_22000..23999.
+# Non-overlapping with v39c 18000..19999 and the reserved UNSEEN numeric range
+# 20000..21499 (dedicated UNSEEN_ namespace).
+V39D_SEED_START = 22000
+V39D_SEED_END = 23999
+V39D_NUM_SEEDS = V39D_SEED_END - V39D_SEED_START + 1
+V39D_EXIT_SEED_MAX_INDEX = V39D_SEED_END
 V39C_PRESET_NAMES: tuple[str, ...] = (
     "v39c-auto",
     "v39c-mps",
@@ -46,6 +54,10 @@ V39C_RESERVED_SEED_WINDOWS: tuple[dict[str, Any], ...] = (
     {"name": "v39b_exit_train", "start": 14000, "end": 15999},
     {"name": "eval_v39b_16000_16499", "start": 16000, "end": 16499},
     {"name": "reserved_16500_17999", "start": 16500, "end": 17999},
+)
+V39D_RESERVED_SEED_WINDOWS: tuple[dict[str, Any], ...] = (
+    *V39C_RESERVED_SEED_WINDOWS,
+    {"name": "v39c_exit_train", "start": V39C_SEED_START, "end": V39C_SEED_END},
 )
 V39C_FORBIDDEN_SEALED_MARKERS: tuple[str, ...] = (
     "SEALED_HOLDOUT",
@@ -313,6 +325,116 @@ def validate_v39c_grvc_seed_window(
         raise ValueError(
             f"v39c seed window EXIT_TRAIN_{start}..{end} is outside "
             f"EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END}"
+        )
+    return start, count
+
+
+def validate_v39d_seed_ids(seed_ids: tuple[str, ...] | list[str]) -> None:
+    """Reject sealed holdout/benchmark or out-of-window v39d seed IDs."""
+    for raw in seed_ids:
+        seed = str(raw)
+        for marker in V39C_FORBIDDEN_SEALED_MARKERS:
+            if marker in seed:
+                raise ValueError(
+                    f"v39d refusing sealed holdout seed {seed!r}: "
+                    f"forbidden prefix marker {marker!r}"
+                )
+        for marker in V39C_FORBIDDEN_BENCHMARK_MARKERS:
+            if marker in seed:
+                raise ValueError(
+                    f"v39d refusing benchmark seed {seed!r}: "
+                    f"forbidden prefix marker {marker!r}"
+                )
+        if not seed.startswith("EXIT_TRAIN_"):
+            raise ValueError(
+                f"v39d seed {seed!r} must use EXIT_TRAIN_{V39D_SEED_START}.."
+                f"{V39D_SEED_END} namespace"
+            )
+        suffix = seed[len("EXIT_TRAIN_") :]
+        if not suffix or not suffix.isdigit():
+            raise ValueError(f"v39d seed {seed!r} has non-numeric EXIT_TRAIN index")
+        if len(suffix) > 1 and suffix.startswith("0"):
+            raise ValueError(f"v39d seed {seed!r} must use canonical integer formatting")
+        idx = int(suffix)
+        if not (V39D_SEED_START <= idx <= V39D_SEED_END):
+            raise ValueError(
+                f"v39d seed {seed!r} index {idx} is outside EXIT_TRAIN_"
+                f"{V39D_SEED_START}..{V39D_SEED_END}"
+            )
+
+
+def validate_v39d_seed_window(
+    seeds_start: int,
+    num_seeds: int,
+    exit_seed_max_index: int,
+    *,
+    seed_ids: tuple[str, ...] | list[str] | None = None,
+) -> tuple[int, int]:
+    """Validate the exact v39d EXIT_TRAIN_22000..23999 seed window.
+
+    Rejects legacy defaults, overlap with prior/reserved windows (including v39c
+    18000..19999), forbidden benchmark/holdout markers, and wrong bounds. The
+    approved window starts at 22000 so it stays numerically disjoint from
+    UNSEEN_20000..21499 as well as the earlier EXIT_TRAIN generations.
+    """
+    try:
+        start = int(seeds_start)
+        count = int(num_seeds)
+        max_idx = int(exit_seed_max_index)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "v39d seeds_start, num_seeds, and exit_seed_max_index must be integers"
+        ) from exc
+    if start != seeds_start or count != num_seeds or max_idx != exit_seed_max_index:
+        raise ValueError(
+            "v39d seeds_start, num_seeds, and exit_seed_max_index must be exact integers"
+        )
+    if count <= 0:
+        raise ValueError(f"v39d num_seeds must be > 0, got {count}")
+    if start < 0:
+        raise ValueError(f"v39d seeds_start must be >= 0, got {start}")
+    end = start + count - 1
+    if seed_ids is not None:
+        validate_v39d_seed_ids(seed_ids)
+    if start == 0 and count == 2000 and end == 1999:
+        raise ValueError(
+            "v39d path fell back to default EXIT_TRAIN_0..1999; "
+            f"requires the fixed v39d window EXIT_TRAIN_{V39D_SEED_START}.."
+            f"{V39D_SEED_END} (seeds_start={V39D_SEED_START}, "
+            f"num_seeds={V39D_NUM_SEEDS}, exit_seed_max_index="
+            f"{V39D_EXIT_SEED_MAX_INDEX})"
+        )
+    for window in V39D_RESERVED_SEED_WINDOWS:
+        w_start = int(window["start"])
+        w_end = int(window["end"])
+        if start <= w_end and w_start <= end:
+            raise ValueError(
+                f"v39d seed window EXIT_TRAIN_{start}..{end} overlaps reserved/"
+                f"used window {window['name']} EXIT_TRAIN_{w_start}..{w_end}; "
+                f"v39d requires EXIT_TRAIN_{V39D_SEED_START}..{V39D_SEED_END}"
+            )
+    if max_idx > V39D_EXIT_SEED_MAX_INDEX:
+        raise ValueError(
+            f"v39d exit_seed_max_index={max_idx} exceeds max index "
+            f"{V39D_EXIT_SEED_MAX_INDEX}"
+        )
+    if end > V39D_EXIT_SEED_MAX_INDEX:
+        raise ValueError(
+            f"v39d seed range EXIT_TRAIN_{start}..{end} exceeds max index "
+            f"{V39D_EXIT_SEED_MAX_INDEX}"
+        )
+    if (
+        start != V39D_SEED_START
+        or count != V39D_NUM_SEEDS
+        or end != V39D_SEED_END
+        or max_idx != V39D_EXIT_SEED_MAX_INDEX
+    ):
+        raise ValueError(
+            f"v39d requires exact EXIT_TRAIN_{V39D_SEED_START}..{V39D_SEED_END} "
+            f"window (seeds_start={V39D_SEED_START}, num_seeds={V39D_NUM_SEEDS}, "
+            f"exit_seed_max_index={V39D_EXIT_SEED_MAX_INDEX}); got "
+            f"seeds_start={start}, num_seeds={count}, range={start}..{end}, "
+            f"exit_seed_max_index={max_idx}"
         )
     return start, count
 

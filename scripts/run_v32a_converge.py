@@ -1928,6 +1928,8 @@ _PRESET_TO_CONVERGE_DEST: tuple[tuple[str, str], ...] = (
     ("ema_decay", "ema_decay"),
     ("torch_threads", "torch_threads"),
     ("n_threads", "n_threads"),
+    ("async_prefetch_mode", "async_prefetch_mode"),
+    ("public_baseline_source", "public_baseline_source"),
 )
 
 _TRAIN_PARSER_CACHE: argparse.ArgumentParser | None = None
@@ -2093,6 +2095,12 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     if float(getattr(args, "ema_decay", 0.0) or 0.0) > 0.0:
         flags.extend(["--ema-decay", repr(float(args.ema_decay))])
     flags.extend(str(x) for x in getattr(args, "_preset_extra_train_flags", []) or [])
+    async_prefetch_mode = getattr(args, "async_prefetch_mode", None)
+    if async_prefetch_mode not in (None, ""):
+        flags.extend(["--async-prefetch-mode", str(async_prefetch_mode)])
+    public_baseline_source = getattr(args, "public_baseline_source", None)
+    if public_baseline_source not in (None, ""):
+        flags.extend(["--public-baseline-source", str(public_baseline_source)])
     flags.extend(str(x) for x in (args.extra_train_flag or []))
     return flags
 
@@ -2585,6 +2593,24 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
     )
     p.add_argument("--reset-exit-schedule-on-start", action="store_true", default=False)
+    p.add_argument(
+        "--async-prefetch-mode",
+        choices=["lag0", "lag1"],
+        default=None,
+        help=(
+            "Pass-through for train_token_ppo --async-prefetch-mode "
+            "(default: unset/train default)."
+        ),
+    )
+    p.add_argument(
+        "--public-baseline-source",
+        choices=["collector", "learner"],
+        default=None,
+        help=(
+            "Pass-through for train_token_ppo --public-baseline-source "
+            "(default: unset/train default)."
+        ),
+    )
     p.add_argument("--extra-train-flag", action="append", default=[])
     p.add_argument(
         "--preset",

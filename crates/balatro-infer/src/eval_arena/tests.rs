@@ -1512,6 +1512,43 @@ fn eval_arena_postmortem_capture_and_replay_helpers_opt_in() {
 }
 
 #[test]
+fn eval_arena_capture_public_snapshot_json_and_recent_ante_ring() {
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        2,
+        0,
+        "EXIT_TRAIN_".to_string(),
+        8,
+        2,
+        1,
+        200,
+        36,
+        true,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    let json = arena
+        .capture_public_snapshot_json(0, None)
+        .expect("capture active row");
+    let view: Value = serde_json::from_str(&json).expect("snapshot json");
+    let snapshot =
+        balatro_core::public_reseed::PublicSnapshot::from_view(view.clone()).expect("valid view");
+    assert_eq!(snapshot.ante(), 1);
+    assert!(arena.capture_public_snapshot_json(99, None).is_err());
+    // Ring is opt-in and returns a JSON array of public-only PlayerView documents.
+    assert!(arena.recent_ante_snapshots_json(0).is_err());
+    arena
+        .enable_recent_ante_ring(3)
+        .expect("enable recent ante ring");
+    let ring_json = arena.recent_ante_snapshots_json(0).expect("ring snapshots");
+    let ring: Vec<Value> = serde_json::from_str(&ring_json).expect("ring json array");
+    assert_eq!(ring.len(), 1);
+    assert_eq!(ring.last(), Some(&view));
+    assert!(arena.recent_ante_snapshots_json(99).is_err());
+    assert!(arena.enable_recent_ante_ring(9).is_err());
+}
+
+#[test]
 fn test_eval_arena_hard_seeds_replays_exact_subset() {
     let arena = NativeEvalArenaCore::new_with_order_back_and_seeds(
         99,

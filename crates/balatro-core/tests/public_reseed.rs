@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use balatro_core::PhaseKind;
 use balatro_core::public_reseed::{
     PublicSnapshot, PublicSnapshotRing, RecentAnteRing, reseed_game_from_public_view,
-    restore_game_from_public_view,
+    restore_game_from_public_view, restore_rollout_game_from_public_view,
 };
 use jackdaw_core::action::Action;
 use jackdaw_core::card::{EditionKind, Facing, Seal};
@@ -292,6 +292,119 @@ fn hidden_face_down_draw_order_and_unrevealed_voucher_are_resampled_not_leaked()
         .expect("restore b");
     assert_eq!(a.snapshot(), b.snapshot());
     assert_same_public_view(&original_view, &a, "deterministic restore");
+}
+
+#[test]
+fn rollout_restore_preserves_public_view_and_resamples_hidden_state_deterministically() {
+    let mut original = new_game("PUBLIC_ROLLOUT_SOURCE");
+    original.step(&Action::SelectBlind).expect("select blind");
+    add_joker(&mut original, "j_joker", |spec| {
+        spec.eternal = true;
+    });
+    let hand_ids: Vec<u32> = original.gs.areas.hand().iter().map(|c| c.sort_id).collect();
+    for id in hand_ids.into_iter().take(3) {
+        let card = original.gs.areas.card_mut(id).expect("hand card");
+        card.facing = Facing::Back;
+        card.wheel_flipped = true;
+    }
+    // Hidden future-pool / voucher state must not survive into rollout restores.
+    original.gs.current_round.voucher = Some(center_by_key("v_blank").expect("voucher"));
+    original
+        .gs
+        .sets
+        .used_jokers
+        .insert(center_by_key("j_baron").expect("joker"));
+    original
+        .gs
+        .sim
+        .pending_tag_packs
+        .push(center_by_key("p_arcana_normal_1").expect("booster"));
+    let expected_view = original.player_view(KEY);
+    let original_deck = deck_fronts(&original);
+    let original_hidden = hidden_hand_fronts(&original);
+    let original_voucher = original.gs.current_round.voucher;
+
+    let snapshot = PublicSnapshot::capture(&original, KEY);
+    let snapshot_json = snapshot.view_json().expect("serialize snapshot view");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&snapshot_json).expect("parse view json"),
+        expected_view
+    );
+
+    let mut deck_samples = Vec::new();
+    let mut hidden_samples = Vec::new();
+    let mut voucher_samples = Vec::new();
+    let mut snapshots = HashSet::new();
+    for i in 0..12 {
+        let seed = format!("PUBLIC_ROLLOUT_SEED_{i}");
+        let restored = snapshot
+            .restore_for_rollout(&seed)
+            .expect("restore_for_rollout");
+        assert_same_public_view(&expected_view, &restored, &seed);
+        let deck = deck_fronts(&restored);
+        let hidden = hidden_hand_fronts(&restored);
+        let voucher = restored.gs.current_round.voucher;
+        assert_ne!(
+            deck, original_deck,
+            "{seed}: rollout restore leaked deck order"
+        );
+        assert!(
+            !restored
+                .gs
+                .sets
+                .used_jokers
+                .contains(center_by_key("j_baron").unwrap()),
+            "{seed}: rollout restore leaked hidden used jokers"
+        );
+        assert!(
+            restored.gs.sim.pending_tag_packs.is_empty(),
+            "{seed}: rollout restore leaked hidden pending packs"
+        );
+        assert!(
+            voucher != original_voucher || i > 0,
+            "{seed}: rollout restore never resampled the unrevealed voucher"
+        );
+        snapshots.insert(restored.snapshot().to_string());
+        deck_samples.push(deck);
+        hidden_samples.push(hidden);
+        voucher_samples.push(voucher);
+    }
+    assert!(
+        hidden_samples.iter().any(|s| s != &original_hidden),
+        "rollout restore face-down cards must not stay fixed to the original hidden state"
+    );
+    assert!(
+        hidden_samples.iter().any(|s| s != &hidden_samples[0]),
+        "different rollout seeds must vary hidden face-down card identities"
+    );
+    assert!(
+        deck_samples.iter().any(|s| s != &deck_samples[0]),
+        "different rollout seeds must vary the hidden draw order"
+    );
+    assert!(
+        voucher_samples.iter().any(|s| s != &voucher_samples[0]),
+        "different rollout seeds must vary the unrevealed voucher"
+    );
+    assert!(
+        snapshots.len() > 1,
+        "rollout restores must vary hidden state"
+    );
+
+    // Deterministic for the same public snapshot + world seed, including direct JSON restore.
+    let a = snapshot
+        .restore_for_rollout("PUBLIC_ROLLOUT_DETERMINISTIC")
+        .expect("restore a");
+    let b = snapshot
+        .restore_for_rollout("PUBLIC_ROLLOUT_DETERMINISTIC")
+        .expect("restore b");
+    assert_eq!(a.snapshot(), b.snapshot());
+    assert_same_public_view(&expected_view, &a, "deterministic rollout restore");
+    let parsed_view: serde_json::Value = serde_json::from_str(&snapshot_json).expect("parse");
+    let direct =
+        restore_rollout_game_from_public_view(&parsed_view, "PUBLIC_ROLLOUT_DETERMINISTIC")
+            .expect("direct rollout restore");
+    assert_eq!(a.snapshot(), direct.snapshot());
+    assert_same_public_view(&expected_view, &direct, "direct rollout restore");
 }
 
 #[test]

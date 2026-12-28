@@ -106,6 +106,30 @@ impl NativeEvalArena {
         self.inner.is_done()
     }
 
+    #[pyo3(signature = (row_index, key = None))]
+    pub(super) fn capture_public_snapshot_json(
+        &self,
+        row_index: usize,
+        key: Option<u64>,
+    ) -> PyResult<String> {
+        self.inner
+            .capture_public_snapshot_json(row_index, key)
+            .map_err(value_error)
+    }
+
+    #[pyo3(signature = (max_ante = 3))]
+    pub(super) fn enable_recent_ante_ring(&mut self, max_ante: u32) -> PyResult<()> {
+        self.inner
+            .enable_recent_ante_ring(max_ante)
+            .map_err(value_error)
+    }
+
+    pub(super) fn recent_ante_snapshots_json(&self, row_index: usize) -> PyResult<String> {
+        self.inner
+            .recent_ante_snapshots_json(row_index)
+            .map_err(value_error)
+    }
+
     pub(super) fn disable_auto_joker_swaps(&mut self) {
         self.inner.disable_auto_joker_swaps();
     }

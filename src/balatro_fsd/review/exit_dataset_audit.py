@@ -2487,6 +2487,74 @@ def _audit_rows_npz(
         )
     checks["acceptance"] = acceptance_summary
 
+    selection_policy_val: str | None = None
+    if "selection_policy" in arrays:
+        sp_arr = np.asarray(arrays["selection_policy"]).reshape(-1)
+        if sp_arr.size:
+            selection_policy_val = str(sp_arr[0])
+    if selection_policy_val is not None:
+        from balatro_fsd.review.pure_rl_vsr import audit_vsr_selection
+
+        def _vsr_scalar(name: str, default: Any = 0) -> Any:
+            if name not in arrays:
+                return default
+            arr = np.asarray(arrays[name]).reshape(-1)
+            if arr.size == 0:
+                return default
+            return arr[0].item()
+
+        def _vsr_str_list(name: str) -> list[str]:
+            if name not in arrays:
+                return []
+            return [str(x) for x in np.asarray(arrays[name]).reshape(-1).tolist()]
+
+        vsr_check, vsr_failures = audit_vsr_selection(
+            selection_policy=str(selection_policy_val),
+            categories=[str(x) for x in categories.tolist()],
+            anchor_ante=arrays.get("anchor_ante", np.zeros((0,), dtype=np.int64)),
+            anchor_pwin=arrays.get("anchor_pwin", np.zeros((0,), dtype=np.float64)),
+            anchor_outcome_variance=arrays.get(
+                "anchor_outcome_variance", np.zeros((0,), dtype=np.float64)
+            ),
+            anchor_source_variance=arrays.get(
+                "anchor_source_variance", np.zeros((0,), dtype=np.uint8)
+            ),
+            anchor_source_ring=arrays.get(
+                "anchor_source_ring", np.zeros((0,), dtype=np.uint8)
+            ),
+            anchor_failure_run=arrays.get(
+                "anchor_failure_run", np.zeros((0,), dtype=np.uint8)
+            ),
+            anchor_selection_rank=arrays.get(
+                "anchor_selection_rank", np.zeros((0,), dtype=np.int32)
+            ),
+            anchor_public_digest=_vsr_str_list("anchor_public_digest"),
+            anchor_snapshot_digest=_vsr_str_list("anchor_snapshot_digest"),
+            anchor_world_seed_digest=_vsr_str_list("anchor_world_seed_digest"),
+            gate_tie_break_applied=arrays.get(
+                "gate_tie_break_applied", np.zeros((0,), dtype=np.uint8)
+            ),
+            accepted=(
+                accepted_arr
+                if accepted_arr is not None
+                else np.zeros((n,), dtype=np.int64)
+            ),
+            gate_selected_index=arrays.get(
+                "gate_selected_index", np.zeros((0,), dtype=np.int32)
+            ),
+            candidate_confirmed=arrays.get(
+                "candidate_confirmed", np.zeros((0, 0), dtype=np.uint8)
+            ),
+            candidate_count=arrays.get(
+                "candidate_count", np.zeros((0,), dtype=np.int32)
+            ),
+            public_state_only=_vsr_scalar("public_state_only", 0),
+            strategy_heuristics=_vsr_scalar("strategy_heuristics", 0),
+            human_categories=_vsr_scalar("human_categories", 0),
+        )
+        checks["vsr_selection"] = vsr_check
+        failures.extend(vsr_failures)
+
     # --- Entropy summaries ---
     orig_counts: dict[int, int] = {}
     best_counts: dict[int, int] = {}
@@ -2908,13 +2976,19 @@ def _audit_rows_npz(
     )
 
     # --- Large-scale balanced-extraction truncation defense ---
-    trunc_check, trunc_failures = _balanced_extraction_truncation_check(
-        review_report_path,
-        total_rows=int(n),
-        thresholds=thresholds,
-    )
-    checks["balanced_extraction_truncation"] = trunc_check
-    failures.extend(trunc_failures)
+    if selection_policy_val is not None:
+        checks["balanced_extraction_truncation"] = {
+            "available": False,
+            "reason": "pure_rl_vsr_dataset_uses_vsr_coverage_telemetry",
+        }
+    else:
+        trunc_check, trunc_failures = _balanced_extraction_truncation_check(
+            review_report_path,
+            total_rows=int(n),
+            thresholds=thresholds,
+        )
+        checks["balanced_extraction_truncation"] = trunc_check
+        failures.extend(trunc_failures)
 
     # --- delta_pwin sanity ---
     if "delta_pwin" in arrays:
@@ -3146,6 +3220,116 @@ def _audit_rows_jsonl(
         "total": n,
         "rate": round(float(acc_total) / float(n), 6),
     }
+    jsonl_selection_policy: str | None = None
+    for row in rows:
+        raw_policy = row.get("selection_policy")
+        if isinstance(raw_policy, str) and raw_policy:
+            jsonl_selection_policy = raw_policy
+            break
+    if jsonl_selection_policy is not None:
+        from balatro_fsd.review.pure_rl_vsr import audit_vsr_selection
+
+        def _meta_value(row: Mapping[str, Any], key: str, default: Any = None) -> Any:
+            meta = row.get("review_meta")
+            if isinstance(meta, Mapping) and key in meta:
+                return meta.get(key)
+            return row.get(key, default)
+
+        def _first_scalar(key: str, default: Any = 0) -> Any:
+            for row in rows:
+                if key in row:
+                    return row.get(key)
+            return default
+
+        pwin_rows: list[float] = []
+        uv_rows: list[float] = []
+        ante_rows: list[int] = []
+        rank_rows: list[int] = []
+        src_var_rows: list[int] = []
+        src_ring_rows: list[int] = []
+        fail_rows: list[int] = []
+        pub_digest_rows: list[str] = []
+        snap_digest_rows: list[str] = []
+        world_digest_rows: list[str] = []
+        tie_rows: list[int] = []
+        sel_rows: list[int] = []
+        confirmed_rows: list[list[int]] = []
+        candidate_count_rows: list[int] = []
+        def _float_or_nan(raw: Any) -> float:
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return float(raw)
+            return float("nan")
+
+        def _int_or_default(raw: Any, default: int) -> int:
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                return int(raw)
+            return int(default)
+
+        for row in rows:
+            sources = list(_meta_value(row, "anchor_sources", []) or [])
+            pwin_rows.append(_float_or_nan(_meta_value(row, "anchor_pwin", None)))
+            uv_rows.append(
+                _float_or_nan(_meta_value(row, "anchor_outcome_variance", None))
+            )
+            ante_rows.append(_int_or_default(_meta_value(row, "anchor_ante", None), 0))
+            rank_rows.append(
+                _int_or_default(_meta_value(row, "anchor_selection_rank", None), -1)
+            )
+            src_var_rows.append(1 if "outcome_variance_top_q" in sources else 0)
+            src_ring_rows.append(1 if "failure_ante_ring" in sources else 0)
+            fail_rows.append(
+                1 if bool(_meta_value(row, "anchor_failure_run", False)) else 0
+            )
+            pub_digest_rows.append(str(_meta_value(row, "anchor_public_digest", "")))
+            snap_digest_rows.append(str(_meta_value(row, "anchor_snapshot_digest", "")))
+            world_digest_rows.append(
+                str(_meta_value(row, "anchor_world_seed_digest", ""))
+            )
+            pg = row.get("paired_gate")
+            pg = pg if isinstance(pg, Mapping) else {}
+            tie_raw = row.get("gate_tie_break_applied")
+            if tie_raw is None:
+                tie_raw = bool((pg.get("tie_break") or {}).get("applied", False))
+            tie_rows.append(1 if bool(tie_raw) else 0)
+            sel_raw = row.get("gate_selected_index", pg.get("selected_index", -1))
+            sel_rows.append(int(sel_raw) if isinstance(sel_raw, int) else -1)
+            cands = row.get("candidates") or []
+            candidate_count_rows.append(len(cands) if isinstance(cands, list) else 0)
+            confirmed_rows.append(
+                [
+                    1 if isinstance(c, Mapping) and bool(c.get("paired_confirmed", False)) else 0
+                    for c in (cands if isinstance(cands, list) else [])
+                ]
+            )
+        max_m = max((len(r) for r in confirmed_rows), default=0)
+        confirmed_mat = np.zeros((n, max(1, max_m)), dtype=np.uint8)
+        for i, vals in enumerate(confirmed_rows):
+            if vals:
+                confirmed_mat[i, : len(vals)] = np.asarray(vals, dtype=np.uint8)
+        vsr_check, vsr_failures = audit_vsr_selection(
+            selection_policy=str(jsonl_selection_policy),
+            categories=categories,
+            anchor_ante=np.asarray(ante_rows, dtype=np.int64),
+            anchor_pwin=np.asarray(pwin_rows, dtype=np.float64),
+            anchor_outcome_variance=np.asarray(uv_rows, dtype=np.float64),
+            anchor_source_variance=np.asarray(src_var_rows, dtype=np.uint8),
+            anchor_source_ring=np.asarray(src_ring_rows, dtype=np.uint8),
+            anchor_failure_run=np.asarray(fail_rows, dtype=np.uint8),
+            anchor_selection_rank=np.asarray(rank_rows, dtype=np.int32),
+            anchor_public_digest=pub_digest_rows,
+            anchor_snapshot_digest=snap_digest_rows,
+            anchor_world_seed_digest=world_digest_rows,
+            gate_tie_break_applied=np.asarray(tie_rows, dtype=np.uint8),
+            accepted=np.asarray(accepted, dtype=np.int64),
+            gate_selected_index=np.asarray(sel_rows, dtype=np.int32),
+            candidate_confirmed=confirmed_mat,
+            candidate_count=np.asarray(candidate_count_rows, dtype=np.int32),
+            public_state_only=_first_scalar("public_state_only", 0),
+            strategy_heuristics=_first_scalar("strategy_heuristics", 0),
+            human_categories=_first_scalar("human_categories", 0),
+        )
+        checks["vsr_selection"] = vsr_check
+        failures.extend(vsr_failures)
     cat_counts: dict[str, int] = {}
     cat_trans: dict[str, dict[str, int]] = {}
     for cat, o, b in zip(categories, orig_at, best_at, strict=True):
@@ -3414,13 +3598,19 @@ def _audit_rows_jsonl(
     gap_summary, gap_warnings = _compute_teacher_student_gap_jsonl(rows, thresholds)
     checks["teacher_student_gap"] = gap_summary
     warnings.extend(gap_warnings)
-    trunc_check, trunc_failures = _balanced_extraction_truncation_check(
-        review_report_path,
-        total_rows=int(n),
-        thresholds=thresholds,
-    )
-    checks["balanced_extraction_truncation"] = trunc_check
-    failures.extend(trunc_failures)
+    if jsonl_selection_policy is not None:
+        checks["balanced_extraction_truncation"] = {
+            "available": False,
+            "reason": "pure_rl_vsr_dataset_uses_vsr_coverage_telemetry",
+        }
+    else:
+        trunc_check, trunc_failures = _balanced_extraction_truncation_check(
+            review_report_path,
+            total_rows=int(n),
+            thresholds=thresholds,
+        )
+        checks["balanced_extraction_truncation"] = trunc_check
+        failures.extend(trunc_failures)
     status = "FAIL" if failures else ("WARN" if warnings else "PASS")
     return {
         "status": status,

@@ -8,6 +8,7 @@ use balatro_core::physics_summary::PHYSICS_SUMMARY_DIM;
 use balatro_core::token_encoder::{ENTITY_SLOTS, NUM_CAT_FIELDS, TOKEN_SEQ_LEN, TokenVersion};
 use balatro_infer::closed_loop_pool::{
     ActionRows, ClosedLoopPool, ClosedLoopTaskSpec, PoolConfig, SlotObsRowMut, StepReport,
+    snapshot_closed_loop_task,
 };
 use balatro_solver::{SUBSET_FEAT_DIM, SUBSET_MAX};
 use numpy::{Element, PyReadonlyArray1, PyReadwriteArray1, PyReadwriteArray2, PyReadwriteArray3};
@@ -331,6 +332,56 @@ impl NativeClosedLoopPool {
             .take()
             .ok_or_else(|| value_error("closed-loop task was already consumed"))?;
         self.inner.enqueue_task(spec).map_err(value_error)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (
+        snapshot_json, mode, action_types, entity_slots, card_masks, target_masks,
+        max_candidates, worlds_per_candidate, max_play_actions, max_steps, budget_ms,
+        seed_index, decision_index, inflection_idx, world_seeds
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn create_snapshot_task(
+        snapshot_json: &str,
+        mode: &str,
+        action_types: PyReadonlyArray1<'_, u8>,
+        entity_slots: PyReadonlyArray1<'_, u8>,
+        card_masks: PyReadonlyArray1<'_, u32>,
+        target_masks: PyReadonlyArray1<'_, u32>,
+        max_candidates: usize,
+        worlds_per_candidate: usize,
+        max_play_actions: u32,
+        max_steps: u32,
+        budget_ms: f64,
+        seed_index: u32,
+        decision_index: u32,
+        inflection_idx: u16,
+        world_seeds: Vec<String>,
+    ) -> PyResult<NativeClosedLoopTask> {
+        let mode = parse_closed_loop_mode(mode)?;
+        let at = action_types.as_slice().map_err(value_error)?;
+        let es = entity_slots.as_slice().map_err(value_error)?;
+        let cm = card_masks.as_slice().map_err(value_error)?;
+        let tm = target_masks.as_slice().map_err(value_error)?;
+        let spec = snapshot_closed_loop_task(
+            snapshot_json,
+            mode,
+            at,
+            es,
+            cm,
+            tm,
+            max_candidates,
+            worlds_per_candidate,
+            max_play_actions,
+            max_steps,
+            budget_ms,
+            seed_index,
+            decision_index,
+            inflection_idx,
+            &world_seeds,
+        )
+        .map_err(value_error)?;
+        Ok(NativeClosedLoopTask { inner: Some(spec) })
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -10246,6 +10246,7 @@ def _record_from_review(
     include_progress_metrics: bool = False,
     include_aux_fields: bool = False,
     include_r2_fields: bool = False,
+    include_review_meta: bool = False,
 ) -> dict[str, Any]:
     if np is None:
         raise RuntimeError("numpy is required to serialize ExIt records")
@@ -10403,6 +10404,8 @@ def _record_from_review(
         record["orig_candidate_index"] = next(
             (i for i, c in enumerate(review.candidates) if c.is_original), 0
         )
+    if include_review_meta:
+        record["review_meta"] = _json_safe(review.meta)
     return _json_safe(record)
 
 
@@ -10426,6 +10429,9 @@ def write_exit_dataset(
     include_aux_fields: bool = False,
     pool_metrics: Mapping[str, Any] | None = None,
     include_r2_fields: bool | None = None,
+    include_review_meta: bool = False,
+    extra_record_fields: Mapping[str, Any] | None = None,
+    extra_npz_arrays: Mapping[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Write verified ExIt dataset JSONL metadata + NPZ public arrays.
 
@@ -10577,7 +10583,11 @@ def write_exit_dataset(
             include_progress_metrics=bool(include_progress_metrics),
             include_aux_fields=bool(include_aux_fields),
             include_r2_fields=bool(include_r2_fields),
+            include_review_meta=bool(include_review_meta),
         )
+        if extra_record_fields:
+            for key, value in extra_record_fields.items():
+                record[str(key)] = _json_safe(value)
         records.append(record)
         if save_all_candidates:
             m = len(review.candidates)
@@ -10997,6 +11007,14 @@ def write_exit_dataset(
                                 row_arr[ci, :nc] = np.asarray(vals[:nc], dtype=np.float32)
                     rep_rows.append(row_arr)
                 npz_payload["repeat_paired_matrix"] = np.stack(rep_rows, axis=0)
+    if extra_npz_arrays:
+        for key, value in extra_npz_arrays.items():
+            normalized_key = str(key)
+            if normalized_key in npz_payload:
+                raise ValueError(
+                    f"extra_npz_arrays key collides with base ExIt NPZ key {normalized_key!r}"
+                )
+            npz_payload[normalized_key] = np.asarray(value)
     np.savez_compressed(npz_path, **npz_payload)
     return {"jsonl": jsonl_path, "npz": npz_path}
 
