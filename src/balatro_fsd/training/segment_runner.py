@@ -523,6 +523,7 @@ class SegmentSpec:
     eval_n_threads: int = 16
     eval_torch_threads: int = 2
     segment_start_global_cycle: int = 0
+    eval_effort_metrics: bool = True
     extra_train_flags: list[str] = field(default_factory=list)
     extra_eval_flags: list[str] = field(default_factory=list)
 
@@ -680,6 +681,10 @@ def build_eval_cmd(
         cmd.append("--subset-select-mode")
     if spec.optimize_order:
         cmd.append("--optimize-order")
+    # Eval JSON effort/dignity metrics are ON by default in eval_token_transformer
+    # (pointer_v1); only the explicit opt-out needs a child CLI flag.
+    if not bool(getattr(spec, "eval_effort_metrics", True)):
+        cmd.append("--no-effort-metrics")
     cmd.extend(str(x) for x in spec.extra_eval_flags)
     return cmd
 
@@ -795,6 +800,20 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
             name,
             f"'obs_version' must be a string or null, got {type(obs_version).__name__}",
         )
+    effort_metrics = student.get("effort_metrics")
+    if effort_metrics is not None and not isinstance(effort_metrics, dict):
+        raise _eval_summary_error(
+            name,
+            f"'results.student.effort_metrics' must be a JSON object or null, got "
+            f"{type(effort_metrics).__name__}",
+        )
+    effort_summary = student.get("effort_summary")
+    if effort_summary is not None and not isinstance(effort_summary, dict):
+        raise _eval_summary_error(
+            name,
+            f"'results.student.effort_summary' must be a JSON object or null, got "
+            f"{type(effort_summary).__name__}",
+        )
     return {
         "win_rate_pct": win_rate,
         "mean_ante": mean_ante,
@@ -808,6 +827,8 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
         "inf_count": inf_count,
         "policy_head_mode": policy_head_mode,
         "obs_version": obs_version,
+        "effort_metrics": effort_metrics,
+        "effort_summary": effort_summary,
     }
 
 
@@ -836,6 +857,8 @@ def summary_from_eval_json(path: Path | str) -> dict[str, Any]:
         "inf_count": summary["inf_count"],
         "policy_head_mode": summary["policy_head_mode"],
         "obs_version": summary["obs_version"],
+        "effort_metrics": summary["effort_metrics"],
+        "effort_summary": summary["effort_summary"],
     }
 
 

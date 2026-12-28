@@ -22,17 +22,18 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
 import numpy as np
 import torch
-
 from balatro_fsd._native import (
     NativeEvalArena,
     encode_entity_tokens_json,
     estimate_boss_impact_json,
 )
+
 from balatro_fsd.review.postmortem import (
     build_postmortem_record,
     validate_postmortem_seed,
     write_postmortem_record,
 )
+from balatro_fsd.review.seed_registry import validate_eval_seed_window
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
     GLOBAL_DIM,
@@ -54,7 +55,6 @@ from balatro_fsd.training.token_encoder import (
     encode_entity_tokens,
     normalize_obs_version,
 )
-from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
 from balatro_fsd.training.token_model import (
     POINTER_CARD_MAX_STEPS,
     POINTER_ENTITY_SEQ_LEN,
@@ -76,11 +76,76 @@ from balatro_fsd.training.token_online import (
     slice_token_inputs_for_model,
     teacher_logits_and_value,
 )
+from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
 GROUP_FLAT_DIM = sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS)
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
+EFFORT_METRIC_KEYS = (
+    "final_blind_score_ratio",
+    "final_hand_effort_current",
+    "final_hand_effort_retained",
+    "joker_count_drop",
+)
+
+
+def summarize_effort_records(
+    records: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    enabled: bool = True,
+) -> dict[str, Any]:
+    """Aggregate loss-episode physical effort/dignity metrics (stdlib-only)."""
+    values: dict[str, list[float]] = {metric: [] for metric in EFFORT_METRIC_KEYS}
+    lost_records = 0
+    for rec in records:
+        if not isinstance(rec, dict) or bool(rec.get("won", False)):
+            continue
+        lost_records += 1
+        if not bool(enabled):
+            continue
+        for metric in EFFORT_METRIC_KEYS:
+            raw = rec.get(metric)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                values[metric].append(val)
+    metrics: dict[str, dict[str, Any]] = {}
+    for metric in EFFORT_METRIC_KEYS:
+        vals = sorted(values[metric])
+        if not vals:
+            metrics[metric] = {
+                "count": 0,
+                "mean": None,
+                "median": None,
+                "lt_0.5_ratio": None,
+            }
+            continue
+        n = len(vals)
+        mean = sum(vals) / float(n)
+        mid = n // 2
+        median = vals[mid] if (n % 2) else 0.5 * (vals[mid - 1] + vals[mid])
+        metrics[metric] = {
+            "count": int(n),
+            "mean": round(float(mean), 6),
+            "median": round(float(median), 6),
+            "lt_0.5_ratio": round(
+                sum(1 for v in vals if v < 0.5) / float(n), 6
+            ),
+        }
+    available = bool(
+        enabled and lost_records > 0 and any(m["count"] > 0 for m in metrics.values())
+    )
+    return {
+        "available": available,
+        "enabled": bool(enabled),
+        "lost_records": int(lost_records),
+        "metrics": metrics,
+    }
 
 
 def load_token_model(
@@ -200,7 +265,8 @@ def check_fixture_logit_parity(
         rs_grp = np.asarray(rs_group, dtype=np.float32)
         rs_c = np.asarray(rs_cat, dtype=np.int64)
         rs_p = np.asarray(rs_pad, dtype=bool)
-        if not np.array_equal(py_g.view(np.uint32), np.asarray(rs_global, dtype=np.float32).view(np.uint32)):
+        rs_global_view = np.asarray(rs_global, dtype=np.float32).view(np.uint32)
+        if not np.array_equal(py_g.view(np.uint32), rs_global_view):
             raise AssertionError(f"global token parity failed on {path.name}")
         if not np.array_equal(py_grp.view(np.uint32), rs_grp.view(np.uint32)):
             raise AssertionError(f"group token parity failed on {path.name}")
@@ -234,8 +300,9 @@ def check_fixture_logit_parity(
         device=device,
         obs_version=obs_version,
     )
+    ps_dim = int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
     ps_t = (
-        torch.zeros((n, int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))), dtype=torch.float32, device=device)
+        torch.zeros((n, ps_dim), dtype=torch.float32, device=device)
         if bool(getattr(model, "use_physics_skip", False))
         else None
     )
@@ -488,7 +555,9 @@ def _run_student_native(
         if play_clear_opportunities
         else 0.0
     )
-    nonzero = lambda counts: [i for i, v in enumerate(counts) if i > 0 and v > 0]
+    def nonzero(counts: list[int]) -> list[int]:
+        return [i for i, v in enumerate(counts) if i > 0 and v > 0]
+
     result = {
         "player": "student",
         "games": int(summary.get("games", args.games)),
@@ -507,7 +576,10 @@ def _run_student_native(
         "softlocks": int(summary.get("softlocks", 0)),
         "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
         "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
-        "latency_p99_ms": round(float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))), 4),
+        "latency_p99_ms": round(
+            float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))),
+            4,
+        ),
         "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
         "batch_decisions": batches,
         "batch_mean_size": round(steps_done / max(1, batches), 2),
@@ -704,6 +776,9 @@ def _run_student_pointer_native(
         flush=True,
     )
     save_postmortem = getattr(args, "save_postmortem", None)
+    effort_metrics_enabled = bool(getattr(args, "effort_metrics", True))
+    capture_effort = effort_metrics_enabled or bool(save_postmortem)
+    effort_records: list[dict[str, Any]] = []
     pm_fh = None
     pm_stack = contextlib.ExitStack()
     pm_states: dict[str, dict[str, Any]] = {}
@@ -726,17 +801,41 @@ def _run_student_pointer_native(
                 pm_path, "wt", encoding="utf-8"
             )
         )
+    if capture_effort:
         arena.enable_postmortem_capture()
 
     def _drain_postmortem() -> None:
         nonlocal pm_written
-        if pm_fh is None:
+        if not capture_effort:
             return
         raw_records = json.loads(arena.take_postmortem_records_json())
         for rec in raw_records:
             seed = str(rec.get("seed", ""))
-            st = pm_states.pop(seed, None)
-            if bool(rec.get("won", False)):
+            won = bool(rec.get("won", False))
+            if pm_fh is not None:
+                st = pm_states.pop(seed, None)
+            else:
+                st = None
+            if won:
+                continue
+            if effort_metrics_enabled:
+                effort_records.append(
+                    {
+                        "seed": seed,
+                        "won": False,
+                        "final_blind_score_ratio": rec.get(
+                            "final_blind_score_ratio"
+                        ),
+                        "final_hand_effort_current": rec.get(
+                            "final_hand_effort_current"
+                        ),
+                        "final_hand_effort_retained": rec.get(
+                            "final_hand_effort_retained"
+                        ),
+                        "joker_count_drop": rec.get("joker_count_drop"),
+                    }
+                )
+            if pm_fh is None:
                 continue
             actions = st["actions"] if st is not None else []
             trajectory = st["trajectory"] if st is not None else []
@@ -1055,7 +1154,7 @@ def _run_student_pointer_native(
             np.ascontiguousarray(card_targets_np.astype(np.uint32)),
             batch_latency_ms=batch_ms,
         )
-        if pm_fh is not None:
+        if capture_effort:
             _drain_postmortem()
         steps_done += k
         batches += 1
@@ -1066,12 +1165,10 @@ def _run_student_pointer_native(
                 flush=True,
             )
 
-    if pm_fh is not None:
+    if capture_effort:
         _drain_postmortem()
-        pm_stack.close()
-        pm_fh = None
-    else:
-        pm_stack.close()
+    pm_stack.close()
+    pm_fh = None
     summary = json.loads(arena.summary_json())
     outcomes_list = summary.get("outcomes") or []
     missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
@@ -1114,7 +1211,9 @@ def _run_student_pointer_native(
         if play_clear_opportunities
         else 0.0
     )
-    nonzero = lambda counts: [i for i, v in enumerate(counts) if i > 0 and v > 0]
+    def nonzero(counts: list[int]) -> list[int]:
+        return [i for i, v in enumerate(counts) if i > 0 and v > 0]
+
     result = {
         "player": "student",
         "policy_head_mode": "pointer_v1",
@@ -1134,7 +1233,10 @@ def _run_student_pointer_native(
         "softlocks": int(summary.get("softlocks", 0)),
         "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
         "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
-        "latency_p99_ms": round(float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))), 4),
+        "latency_p99_ms": round(
+            float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))),
+            4,
+        ),
         "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
         "batch_decisions": batches,
         "batch_mean_size": round(steps_done / max(1, batches), 2),
@@ -1207,6 +1309,24 @@ def _run_student_pointer_native(
         "failure_telemetry": summary.get("failure_telemetry"),
         "card_telemetry": summary.get("card_telemetry"),
         "outcomes": summary.get("outcomes", []),
+    }
+    effort_payload = summarize_effort_records(
+        effort_records, enabled=effort_metrics_enabled
+    )
+    games_n = int(summary.get("games", args.games))
+    csell_events = int(
+        missed_oneshot_audit.get("combat_sell_joker_count", 0)
+    )
+    csell_runs = int(missed_oneshot_audit.get("combat_sell_joker_runs", 0))
+    result["effort_metrics"] = effort_payload["metrics"]
+    result["effort_summary"] = {
+        "enabled": bool(effort_metrics_enabled),
+        "available": bool(effort_payload["available"]),
+        "lost_records": int(effort_payload["lost_records"]),
+        "csell_events": int(csell_events),
+        "csell_runs": int(csell_runs),
+        "csell_run_ratio": round(csell_runs / max(1, games_n), 6),
+        "csell_run_pct": round(100.0 * csell_runs / max(1, games_n), 2),
     }
     if save_postmortem:
         result["postmortem"] = {
@@ -1285,7 +1405,10 @@ def _run_teacher_native(
         "softlocks": int(summary.get("softlocks", 0)),
         "latency_p50_ms": round(float(summary.get("latency_p50_ms", 0.0)), 4),
         "latency_p95_ms": round(float(summary.get("latency_p95_ms", 0.0)), 4),
-        "latency_p99_ms": round(float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))), 4),
+        "latency_p99_ms": round(
+            float(summary.get("latency_p99_ms", summary.get("latency_p95_ms", 0.0))),
+            4,
+        ),
         "latency_mean_ms": round(float(summary.get("mean_decision_latency_ms", 0.0)), 4),
         "batch_decisions": batches,
         "elapsed_s": round(float(summary.get("elapsed_s", time.monotonic() - t0)), 2),
@@ -1300,7 +1423,11 @@ def _run_teacher_native(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", type=Path, default=Path("artifacts/entity_token_2l_distill.pt"))
+    parser.add_argument(
+        "--checkpoint",
+        type=Path,
+        default=Path("artifacts/entity_token_2l_distill.pt"),
+    )
     parser.add_argument(
         "--obs-version",
         choices=["v7", "v8_physics", "v9_all_deck"],
@@ -1460,9 +1587,25 @@ def main() -> None:
             "read-only snapshot/action-history diagnostics; default None (OFF)."
         ),
     )
+    parser.add_argument(
+        "--effort-metrics",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Collect loss-episode physical effort/dignity metrics in eval JSON by "
+            "default for pointer_v1 (final_blind_score_ratio, "
+            "final_hand_effort_current/retained, joker_count_drop, cSell summary); "
+            "use --no-effort-metrics to opt out."
+        ),
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
+    validate_eval_seed_window(
+        str(getattr(args, "seed_prefix", "")),
+        int(args.seed_start),
+        int(args.games),
+    )
     if int(args.torch_threads) > 0:
         torch.set_num_threads(int(args.torch_threads))
     requested_version = normalize_obs_version(args.obs_version)
