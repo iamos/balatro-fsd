@@ -3887,6 +3887,33 @@ def enforce_async_policy_lag_bound(
     return lag
 
 
+def consume_async_weights_applied_ack(
+    session: Any,
+    *,
+    expected_generation: int,
+    timeout_s: float = 120.0,
+) -> int:
+    """Consume/verify a lag1 producer ``weights_applied`` ack message.
+
+    The producer sends this ack only when ``ack_weights_applied`` is enabled
+    (lag1) and always sends it after verifying/applying the requested shared
+    weight generation and BEFORE starting rollout collection. Consuming it for
+    both the initial prime collect and every later prefetch guarantees the
+    learner never overwrites shared weights with N+1 while the producer is still
+    reading generation N.
+    """
+    ack_msg = recv_async_message(
+        session, expected_type="weights_applied", timeout_s=float(timeout_s)
+    )
+    ack_generation = int(ack_msg[1])
+    if ack_generation != int(expected_generation):
+        raise RuntimeError(
+            "async producer weight-apply ack generation mismatch: "
+            f"expected {int(expected_generation)}, got {ack_generation}"
+        )
+    return ack_generation
+
+
 def publish_weights_and_prefetch_async(
     *,
     storage: Any,
@@ -5239,6 +5266,15 @@ def run_ppo(
                             int(prime_seed),
                         )
                     )
+                    if async_prefetch_mode == "lag1":
+                        # lag1: producer acks the prime collect's behavior
+                        # generation before starting cycle-1 collection. Consume
+                        # it now (generation-checked) so the first collected wait
+                        # cannot desync on a pending weights_applied message.
+                        consume_async_weights_applied_ack(
+                            async_session,
+                            expected_generation=int(async_latest_generation),
+                        )
                     print(
                         f"[async-ring] primed slot=A cycle={ppo_cycle + 1} "
                         f"generation={async_latest_generation}",
@@ -5854,19 +5890,12 @@ def run_ppo(
                     # by this cycle's prefetch, so writing N+1 to shared weights
                     # can never race a producer weight copy (no half-written read).
                     if lag1_prefetch_info is not None:
-                        ack_msg = recv_async_message(
+                        consume_async_weights_applied_ack(
                             async_session,
-                            expected_type="weights_applied",
-                            timeout_s=120.0,
+                            expected_generation=int(
+                                lag1_prefetch_info["generation"]
+                            ),
                         )
-                        ack_generation = int(ack_msg[1])
-                        if ack_generation != int(lag1_prefetch_info["generation"]):
-                            raise RuntimeError(
-                                "async producer weight-apply ack generation "
-                                f"mismatch: expected "
-                                f"{lag1_prefetch_info['generation']}, got "
-                                f"{ack_generation}"
-                            )
                     # Prefetch was already launched before the PPO update with
                     # generation N; publishing N+1 here only writes shared weights
                     # and advances the generation header (no prefetch send).
