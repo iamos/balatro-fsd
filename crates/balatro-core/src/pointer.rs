@@ -216,78 +216,92 @@ fn fill_card_meta(mask: &mut PointerMask, meta_idx: usize, card: &Card, ctx: &Ha
 
 /// Extract pointer action-type, entity, and card-target masks from `game.legal_actions()`.
 pub fn extract_pointer_mask(game: &Game) -> PointerMask {
+    let mut mask = PointerMask::default();
+    extract_pointer_mask_into(game, &mut mask);
+    mask
+}
+
+/// In-place variant of [`extract_pointer_mask`].
+pub fn extract_pointer_mask_into(game: &Game, mask: &mut PointerMask) {
     let legal = game.legal_actions();
-    extract_pointer_mask_from_legal(game, &legal)
+    extract_pointer_mask_from_legal_into(game, &legal, mask);
 }
 
 /// Build [`PointerMask`] from an already-computed `game.legal_actions()` slice.
 pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> PointerMask {
+    let mut mask = PointerMask::default();
+    extract_pointer_mask_from_legal_into(game, legal, &mut mask);
+    mask
+}
+
+/// In-place variant of [`extract_pointer_mask_from_legal`].
+pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask: &mut PointerMask) {
     let hand_ctx = HandContext::from_game(game);
     let shop_items = game.gs.areas.shop_jokers().len();
     let shop_vouchers = game.gs.areas.shop_vouchers().len();
 
-    let mut mask = PointerMask::default();
+    *mask = PointerMask::default();
     let mut use_card_targets = [false; POINTER_CONSUMABLE_MAX_SLOTS];
     let mut pick_card_targets = [false; POINTER_PACK_MAX_SLOTS];
 
     for act in legal {
         match act {
-            Action::SelectBlind => set_action(&mut mask, POINTER_ACT_SELECT_BLIND),
-            Action::SkipBlind => set_action(&mut mask, POINTER_ACT_SKIP_BLIND),
-            Action::CashOut => set_action(&mut mask, POINTER_ACT_CASH_OUT),
-            Action::PlayHand(_) => set_action(&mut mask, POINTER_ACT_PLAY_SUBSET),
-            Action::Discard(_) => set_action(&mut mask, POINTER_ACT_DISCARD_SUBSET),
+            Action::SelectBlind => set_action(&mut *mask, POINTER_ACT_SELECT_BLIND),
+            Action::SkipBlind => set_action(&mut *mask, POINTER_ACT_SKIP_BLIND),
+            Action::CashOut => set_action(&mut *mask, POINTER_ACT_CASH_OUT),
+            Action::PlayHand(_) => set_action(&mut *mask, POINTER_ACT_PLAY_SUBSET),
+            Action::Discard(_) => set_action(&mut *mask, POINTER_ACT_DISCARD_SUBSET),
             Action::BuyCard(index) => {
-                set_action(&mut mask, POINTER_ACT_BUY_SHOP_ITEM);
+                set_action(&mut *mask, POINTER_ACT_BUY_SHOP_ITEM);
                 if *index < POINTER_SHOP_MAX_SLOTS {
                     set_entity(
-                        &mut mask,
+                        &mut *mask,
                         POINTER_ACT_BUY_SHOP_ITEM,
                         POINTER_SHOP_TOKEN_START + *index,
                     );
                 }
             }
             Action::BuyAndUse { index, .. } => {
-                set_action(&mut mask, POINTER_ACT_BUY_AND_USE_SHOP_ITEM);
+                set_action(&mut *mask, POINTER_ACT_BUY_AND_USE_SHOP_ITEM);
                 if *index < POINTER_SHOP_MAX_SLOTS {
                     set_entity(
-                        &mut mask,
+                        &mut *mask,
                         POINTER_ACT_BUY_AND_USE_SHOP_ITEM,
                         POINTER_SHOP_TOKEN_START + *index,
                     );
                 }
             }
             Action::RedeemVoucher(index) => {
-                set_action(&mut mask, POINTER_ACT_BUY_VOUCHER);
+                set_action(&mut *mask, POINTER_ACT_BUY_VOUCHER);
                 let slot = shop_items.saturating_add(*index);
                 if slot < POINTER_SHOP_MAX_SLOTS {
                     set_entity(
-                        &mut mask,
+                        &mut *mask,
                         POINTER_ACT_BUY_VOUCHER,
                         POINTER_SHOP_TOKEN_START + slot,
                     );
                 }
             }
             Action::OpenBooster(index) => {
-                set_action(&mut mask, POINTER_ACT_BUY_PACK);
+                set_action(&mut *mask, POINTER_ACT_BUY_PACK);
                 let slot = shop_items
                     .saturating_add(shop_vouchers)
                     .saturating_add(*index);
                 if slot < POINTER_SHOP_MAX_SLOTS {
                     set_entity(
-                        &mut mask,
+                        &mut *mask,
                         POINTER_ACT_BUY_PACK,
                         POINTER_SHOP_TOKEN_START + slot,
                     );
                 }
             }
-            Action::Reroll => set_action(&mut mask, POINTER_ACT_REROLL_SHOP),
-            Action::NextRound => set_action(&mut mask, POINTER_ACT_NEXT_ROUND),
+            Action::Reroll => set_action(&mut *mask, POINTER_ACT_REROLL_SHOP),
+            Action::NextRound => set_action(&mut *mask, POINTER_ACT_NEXT_ROUND),
             Action::PickPackCard { index, targets } => {
-                set_action(&mut mask, POINTER_ACT_PICK_PACK_ITEM);
+                set_action(&mut *mask, POINTER_ACT_PICK_PACK_ITEM);
                 if *index < POINTER_PACK_MAX_SLOTS {
                     set_entity(
-                        &mut mask,
+                        &mut *mask,
                         POINTER_ACT_PICK_PACK_ITEM,
                         POINTER_PACK_TOKEN_START + *index,
                     );
@@ -296,23 +310,23 @@ pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> Pointer
                     }
                 }
             }
-            Action::SkipPack => set_action(&mut mask, POINTER_ACT_SKIP_PACK),
+            Action::SkipPack => set_action(&mut *mask, POINTER_ACT_SKIP_PACK),
             Action::SellCard { area, index } => match area {
                 AreaId::Jokers => {
-                    set_action(&mut mask, POINTER_ACT_SELL_JOKER);
+                    set_action(&mut *mask, POINTER_ACT_SELL_JOKER);
                     if *index < POINTER_JOKER_MAX_SLOTS {
                         set_entity(
-                            &mut mask,
+                            &mut *mask,
                             POINTER_ACT_SELL_JOKER,
                             POINTER_JOKER_TOKEN_START + *index,
                         );
                     }
                 }
                 AreaId::Consumables => {
-                    set_action(&mut mask, POINTER_ACT_SELL_CONSUMABLE);
+                    set_action(&mut *mask, POINTER_ACT_SELL_CONSUMABLE);
                     if *index < POINTER_CONSUMABLE_MAX_SLOTS {
                         set_entity(
-                            &mut mask,
+                            &mut *mask,
                             POINTER_ACT_SELL_CONSUMABLE,
                             POINTER_CONSUMABLE_TOKEN_START + *index,
                         );
@@ -321,10 +335,10 @@ pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> Pointer
                 _ => {}
             },
             Action::UseConsumable { index, targets } => {
-                set_action(&mut mask, POINTER_ACT_USE_CONSUMABLE);
+                set_action(&mut *mask, POINTER_ACT_USE_CONSUMABLE);
                 if *index < POINTER_CONSUMABLE_MAX_SLOTS {
                     set_entity(
-                        &mut mask,
+                        &mut *mask,
                         POINTER_ACT_USE_CONSUMABLE,
                         POINTER_CONSUMABLE_TOKEN_START + *index,
                     );
@@ -333,7 +347,7 @@ pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> Pointer
                     }
                 }
             }
-            Action::RerollBoss => set_action(&mut mask, POINTER_ACT_REROLL_BOSS),
+            Action::RerollBoss => set_action(&mut *mask, POINTER_ACT_REROLL_BOSS),
             // Swap/Sort actions are not represented in the pointer action space.
             _ => {}
         }
@@ -345,7 +359,7 @@ pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> Pointer
             continue;
         }
         if let Some(card) = consumables.get(index) {
-            fill_card_meta(&mut mask, index, card, &hand_ctx);
+            fill_card_meta(&mut *mask, index, card, &hand_ctx);
         }
     }
     let pack_cards = game.gs.areas.pack_cards();
@@ -355,7 +369,7 @@ pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> Pointer
         }
         if let Some(card) = pack_cards.get(index) {
             fill_card_meta(
-                &mut mask,
+                &mut *mask,
                 POINTER_CONSUMABLE_MAX_SLOTS + index,
                 card,
                 &hand_ctx,
@@ -363,7 +377,7 @@ pub fn extract_pointer_mask_from_legal(game: &Game, legal: &[Action]) -> Pointer
         }
     }
 
-    mask
+    // mask is updated in place
 }
 
 #[cfg(test)]

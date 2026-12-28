@@ -1,6 +1,9 @@
 //! Batched `NativeEvalArenaCore` driver and JSON summary emission.
 
 use super::*;
+use crate::{
+    MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_LOOKAHEAD_CANDIDATES,
+};
 
 pub(super) fn percentile_u32(sorted: &[u32], p: f64) -> u32 {
     if sorted.is_empty() {
@@ -613,15 +616,30 @@ impl NativeEvalArenaCore {
             .get(row_index)
             .copied()
             .ok_or_else(|| format!("closed-loop task row_index out of range: {row_index}"))?;
-        let slot = &self.slots[slot_idx];
-        let row = crate::closed_loop::ClosedLoopRow {
-            game: slot.game.as_ref(),
-            snap: slot.snap.as_ref(),
-            physics_cache: Some(&slot.physics_cache),
-        };
-        let base = crate::closed_loop::prepare_closed_loop_base(row)?;
+        // B4-05: validate budget/bounds before cloning/preparing the base.
+        if !budget_ms.is_finite() || budget_ms < 0.0 {
+            return Err("closed-loop task budget_ms must be finite and >= 0".to_string());
+        }
         if max_candidates == 0 || worlds_per_candidate == 0 {
             return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
+        }
+        if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+            return Err(format!(
+                "closed-loop max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+            ));
+        }
+        if worlds_per_candidate > MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE {
+            return Err(format!(
+                "closed-loop worlds_per_candidate must be <= {MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE}, got {worlds_per_candidate}"
+            ));
+        }
+        let total_worlds = max_candidates
+            .checked_mul(worlds_per_candidate)
+            .ok_or_else(|| "closed-loop task world count overflow".to_string())?;
+        if total_worlds > MAX_CLOSED_LOOP_WORLDS {
+            return Err(format!(
+                "closed-loop task worlds must be <= {MAX_CLOSED_LOOP_WORLDS}, got {total_worlds}"
+            ));
         }
         if action_types.len() < max_candidates
             || entity_slots.len() < max_candidates
@@ -630,6 +648,19 @@ impl NativeEvalArenaCore {
         {
             return Err("closed-loop task candidate buffers too small".to_string());
         }
+        if action_types[..max_candidates]
+            .iter()
+            .any(|&t| t as usize >= NUM_POINTER_ACTION_TYPES)
+        {
+            return Err("closed-loop task pointer action type out of range".to_string());
+        }
+        let slot = &self.slots[slot_idx];
+        let row = crate::closed_loop::ClosedLoopRow {
+            game: slot.game.as_ref(),
+            snap: slot.snap.as_ref(),
+            physics_cache: Some(&slot.physics_cache),
+        };
+        let base = crate::closed_loop::prepare_closed_loop_base(row)?;
         Ok(crate::closed_loop_pool::ClosedLoopTaskSpec {
             seed_index,
             decision_index,
@@ -809,7 +840,6 @@ impl NativeEvalArenaCore {
                 ));
             }
         }
-        let mut disc_buf: Vec<DiscardSubset> = Vec::new();
         for (row, &slot_idx) in self.active_slot_indices.iter().enumerate() {
             let slot = &self.slots[slot_idx];
             let selecting = slot.game.as_ref().map(|g| g.gs.phase) == Some(Phase::SelectingHand);
@@ -818,10 +848,18 @@ impl NativeEvalArenaCore {
             } else {
                 &[]
             };
+            let mut scratch = slot
+                .disc_scratch
+                .lock()
+                .map_err(|_| "discard scratch lock poisoned".to_string())?;
+            let mut disc_buf = slot
+                .disc_buf
+                .lock()
+                .map_err(|_| "discard buffer lock poisoned".to_string())?;
             disc_buf.clear();
             if selecting && let (Some(snap), Some(mask)) = (slot.snap.as_ref(), slot.mask.as_ref())
             {
-                extract_discard_subsets(snap, mask, &mut disc_buf);
+                extract_discard_subsets_with_scratch(snap, mask, &mut scratch, &mut disc_buf);
             }
             write_subsets_row(
                 play_items,
@@ -907,6 +945,12 @@ impl NativeEvalArenaCore {
             return Err(format!(
                 "expected {k} pointer actions/slots/card masks/target masks"
             ));
+        }
+        if action_types
+            .iter()
+            .any(|&t| t as usize >= NUM_POINTER_ACTION_TYPES)
+        {
+            return Err("pointer action type out of range".to_string());
         }
         if k == 0 {
             return Ok(0);
@@ -1023,10 +1067,13 @@ impl NativeEvalArenaCore {
         {
             return Err(format!("expected {k} followups, got {}", fu.len()));
         }
-        if let Some(fu) = followups
-            && fu.iter().any(|&f| f > 35)
-        {
-            return Err("followup macro id out of range".to_string());
+        if let Some(fu) = followups {
+            for &f in fu {
+                validate_followup_macro_id(f, self.num_macro_actions)?;
+            }
+        }
+        for &act in actions {
+            validate_macro_action_id(act, self.num_macro_actions)?;
         }
         if k == 0 {
             return Ok(0);

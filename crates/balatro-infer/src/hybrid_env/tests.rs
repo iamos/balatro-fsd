@@ -2147,7 +2147,7 @@ fn test_step_env_guarded_consumes_pending_reset_queue_on_panic() {
 }
 
 #[test]
-fn physics_summary_build_flags_clears_hands_left_and_reserved_zero() {
+fn physics_summary_build_flags_clears_hands_left_and_h3_public_state() {
     let raw: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../tests/fixtures/selecting_hand.json"
     ))
@@ -2200,7 +2200,8 @@ fn physics_summary_build_flags_clears_hands_left_and_reserved_zero() {
     assert_eq!(s.get(DISCARDS_LEFT_0), 1.0);
     assert_eq!(s.get(CLEARS_AND_HL1), 1.0);
     assert_eq!(s.get(CLEARS_WITH_CHIPS), 1.0);
-    assert!(s.values[50..].iter().all(|&v| v == 0.0));
+    assert!(s.values[50..].iter().all(|v| v.is_finite()));
+    assert!(s.get(ps_idx::HAND_SIZE_12) > 0.0);
     assert!(s.values.iter().all(|v| v.is_finite()));
     // Heuristic CombatSolution fields (best_discard_ev / discard_upgrade_prob) are ignored.
     let mut sol_heuristic_changed = sol.clone();
@@ -2242,7 +2243,7 @@ fn physics_summary_build_flags_clears_hands_left_and_reserved_zero() {
 }
 
 #[test]
-fn physics_summary_env_reset_and_step_are_finite_snapshot_coupled_and_reserved_zero() {
+fn physics_summary_env_reset_and_step_are_finite_snapshot_coupled_and_h3_public_state() {
     let mut env = HybridEnvCore::new(
         8,
         Vec::new(),
@@ -2260,7 +2261,8 @@ fn physics_summary_env_reset_and_step_are_finite_snapshot_coupled_and_reserved_z
     env.reset(Some(77)).expect("reset");
     let s = env.physics_summary;
     assert!(s.values.iter().all(|v| v.is_finite()));
-    assert!(s.values[50..].iter().all(|&v| v == 0.0));
+    assert!(s.values[50..].iter().all(|v| v.is_finite()));
+    assert!(s.get(ps_idx::HAND_SIZE_12) > 0.0);
     let expected_dollars = env.snapshot.dollars as f64 / 100.0;
     assert!((f64::from(s.get(ps_idx::DOLLARS_100)) - expected_dollars).abs() < 1e-6);
 
@@ -2270,7 +2272,7 @@ fn physics_summary_env_reset_and_step_are_finite_snapshot_coupled_and_reserved_z
     env.step(action, false).expect("step");
     let s2 = env.physics_summary;
     assert!(s2.values.iter().all(|v| v.is_finite()));
-    assert!(s2.values[50..].iter().all(|&v| v == 0.0));
+    assert!(s2.values[50..].iter().all(|v| v.is_finite()));
 }
 
 #[test]

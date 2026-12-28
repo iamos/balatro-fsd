@@ -4,6 +4,7 @@
 //! No hidden RNG/deck order, privileged critic data, or heuristic action values are included.
 //! Every slot is a finite `f32` clamped to `[-10, 10]`.
 
+use crate::rules::interest_held;
 use crate::schema::StateSnapshot;
 use crate::token_encoder::POKER_HAND_NAMES;
 
@@ -62,6 +63,20 @@ pub mod ps_idx {
     pub const RENTAL_RATE_10: usize = 47;
     pub const DOLLARS_100: usize = 48;
     pub const JOKER_SLOTS_FREE_8: usize = 49;
+    pub const RENTAL_UPKEEP_10: usize = 50;
+    pub const PERISHABLE_EXPIRING_1: usize = 51;
+    pub const RENTAL_JOKER_COUNT_5: usize = 52;
+    pub const PERISHABLE_JOKER_COUNT_5: usize = 53;
+    pub const PERISHABLE_MIN_TALLY_5: usize = 54;
+    pub const INTEREST_HELD_10: usize = 55;
+    pub const NO_INTEREST_1: usize = 56;
+    pub const INTEREST_CAP_100: usize = 57;
+    pub const FREE_REROLLS_3: usize = 58;
+    pub const REROLL_COST_15: usize = 59;
+    pub const SHOP_FREE_1: usize = 60;
+    pub const PACK_CHOICES_LEFT_2: usize = 61;
+    pub const HAND_SIZE_12: usize = 62;
+    pub const CONSUMABLE_SLOTS_FREE_4: usize = 63;
 }
 
 /// Canonical field-name table mirrored 1:1 by `PHYSICS_SUMMARY_FIELDS` in Python.
@@ -116,20 +131,20 @@ pub const PHYSICS_SUMMARY_FIELD_NAMES: [&str; PHYSICS_SUMMARY_DIM] = [
     "rental_rate_10",
     "dollars_100",
     "joker_slots_free_8",
-    "reserved_50",
-    "reserved_51",
-    "reserved_52",
-    "reserved_53",
-    "reserved_54",
-    "reserved_55",
-    "reserved_56",
-    "reserved_57",
-    "reserved_58",
-    "reserved_59",
-    "reserved_60",
-    "reserved_61",
-    "reserved_62",
-    "reserved_63",
+    "rental_upkeep_10",
+    "perishable_expiring_1",
+    "rental_joker_count_5",
+    "perishable_joker_count_5",
+    "perishable_min_tally_5",
+    "interest_held_10",
+    "no_interest_1",
+    "interest_cap_100",
+    "free_rerolls_3",
+    "reroll_cost_15",
+    "shop_free_1",
+    "pack_choices_left_2",
+    "hand_size_12",
+    "consumable_slots_free_4",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,6 +316,76 @@ pub fn fill_snapshot_physics(summary: &mut PhysicsSummary, snapshot: &StateSnaps
     summary.set(DOLLARS_100, (snapshot.dollars as f64) / 100.0);
     let free_slots = (snapshot.joker_limit as f64 - snapshot.jokers.len() as f64).max(0.0);
     summary.set(JOKER_SLOTS_FREE_8, free_slots / 8.0);
+
+    // H3 public-state economy / shop / pack / hand / consumable features (slots 50..63).
+    let mut rental_count = 0usize;
+    let mut perishable_count = 0usize;
+    let mut perishable_expiring = false;
+    let mut perishable_min_tally: Option<f64> = None;
+    for joker in &snapshot.jokers {
+        if joker.rental {
+            rental_count += 1;
+        }
+        if joker.perishable {
+            perishable_count += 1;
+            let tally = joker.perish_tally;
+            if tally.is_finite() {
+                if tally > 0.0 && tally <= 1.0 {
+                    perishable_expiring = true;
+                }
+                perishable_min_tally =
+                    Some(perishable_min_tally.map_or(tally, |current| current.min(tally)));
+            }
+        }
+    }
+    let rental_rate = snapshot.rental_rate.max(0) as f64;
+    summary.set(
+        RENTAL_UPKEEP_10,
+        (rental_count as f64 * rental_rate).clamp(0.0, 30.0) / 10.0,
+    );
+    summary.set_bool(PERISHABLE_EXPIRING_1, perishable_expiring);
+    summary.set(RENTAL_JOKER_COUNT_5, (rental_count.min(10) as f64) / 5.0);
+    summary.set(
+        PERISHABLE_JOKER_COUNT_5,
+        (perishable_count.min(10) as f64) / 5.0,
+    );
+    summary.set(
+        PERISHABLE_MIN_TALLY_5,
+        perishable_min_tally.map_or(0.0, |tally| tally.clamp(0.0, 5.0) / 5.0),
+    );
+    summary.set(
+        INTEREST_HELD_10,
+        interest_held(snapshot).clamp(0.0, 20.0) / 10.0,
+    );
+    summary.set_bool(NO_INTEREST_1, snapshot.no_interest);
+    summary.set(
+        INTEREST_CAP_100,
+        (snapshot.interest_cap as f64).clamp(0.0, 200.0) / 100.0,
+    );
+    summary.set(
+        FREE_REROLLS_3,
+        (snapshot.free_rerolls as f64).clamp(0.0, 3.0) / 3.0,
+    );
+    summary.set(
+        REROLL_COST_15,
+        (snapshot.reroll_cost as f64).clamp(0.0, 30.0) / 15.0,
+    );
+    summary.set_bool(SHOP_FREE_1, snapshot.shop_free);
+    summary.set(
+        PACK_CHOICES_LEFT_2,
+        (snapshot.pack_choices_left as f64).clamp(0.0, 4.0) / 2.0,
+    );
+    summary.set(
+        HAND_SIZE_12,
+        (snapshot.hand_size as f64).clamp(0.0, 24.0) / 12.0,
+    );
+    let free_consumables = snapshot
+        .consumable_limit
+        .saturating_sub(snapshot.consumables.len()) as f64;
+    summary.set(
+        CONSUMABLE_SLOTS_FREE_4,
+        free_consumables.clamp(0.0, 8.0) / 4.0,
+    );
 }
 
 #[cfg(test)]

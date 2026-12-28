@@ -39,7 +39,8 @@ use crate::closed_loop::{
 };
 use crate::lookahead::LookaheadLeafScratch;
 use crate::{
-    MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_LOOKAHEAD_CANDIDATES,
+    MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_ENV_COUNT,
+    MAX_LOOKAHEAD_CANDIDATES, MAX_THREAD_COUNT,
 };
 
 pub const SLOT_PHASE_FREE: u8 = 0;
@@ -175,32 +176,64 @@ impl PoolSlot {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct SlotStepOutcome {
+    completed: Option<CompletedRollout>,
+    stale: usize,
+    guard_overrides: usize,
+    freed: bool,
+}
+
 pub struct ClosedLoopPool {
     config: PoolConfig,
     slots: Vec<PoolSlot>,
     tasks: Vec<Option<TaskState>>,
     pending: VecDeque<usize>,
     thread_pool: rayon::ThreadPool,
+    free_slots: Vec<usize>,
+    active_slots: usize,
+    step_outcomes: Vec<SlotStepOutcome>,
+    init_requests: Vec<Option<WorldRequest>>,
+    freed_scratch: Vec<usize>,
+    free_merge: Vec<usize>,
+    init_outcomes: Vec<InitOutcome>,
 }
 
 impl ClosedLoopPool {
     pub fn new(config: PoolConfig) -> Result<Self, String> {
-        if config.capacity == 0 {
-            return Err("closed-loop pool capacity must be > 0".to_string());
+        if config.capacity == 0 || config.capacity > MAX_ENV_COUNT {
+            return Err(format!(
+                "closed-loop pool capacity must be in 1..={MAX_ENV_COUNT}, got {}",
+                config.capacity
+            ));
         }
-        let threads = config.rayon_threads.max(1);
+        if config.rayon_threads == 0 || config.rayon_threads > MAX_THREAD_COUNT {
+            return Err(format!(
+                "closed-loop pool rayon_threads must be in 1..={MAX_THREAD_COUNT}, got {}",
+                config.rayon_threads
+            ));
+        }
+        let threads = config.rayon_threads;
         let capacity = config.capacity;
         let thread_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("closed-loop-pool-{i}"))
             .build()
             .map_err(|err| format!("closed-loop pool rayon init failed: {err}"))?;
+        let free_slots: Vec<usize> = (0..capacity).collect();
         Ok(Self {
             config,
             slots: (0..capacity).map(|_| PoolSlot::new()).collect(),
             tasks: Vec::new(),
             pending: VecDeque::new(),
             thread_pool,
+            free_slots,
+            active_slots: 0,
+            step_outcomes: Vec::with_capacity(capacity),
+            init_requests: (0..capacity).map(|_| None).collect(),
+            freed_scratch: Vec::with_capacity(capacity),
+            free_merge: Vec::with_capacity(capacity),
+            init_outcomes: Vec::with_capacity(capacity),
         })
     }
 
@@ -319,8 +352,11 @@ impl ClosedLoopPool {
             slot.world = None;
             slot.row_is_clean_free = false;
         }
+        self.free_slots.clear();
+        self.free_slots.extend(0..self.slots.len());
+        self.active_slots = 0;
         self.fill_free_slots(rows, report);
-        report.active_slots = self.active_count();
+        report.active_slots = self.active_slots;
         Ok(report.active_slots)
     }
 
@@ -348,48 +384,88 @@ impl ClosedLoopPool {
                 "step_and_refill action/p_win buffers must each have length {n}"
             ));
         }
+        if actions
+            .p_win
+            .iter()
+            .any(|&p| !p.is_finite() || !(0.0..=1.0).contains(&p))
+        {
+            return Err("closed-loop pool p_win must be finite and in [0, 1]".to_string());
+        }
         let version = self.config.obs_version;
         let mut slots = std::mem::take(&mut self.slots);
-        let consume_outcomes: Vec<(Vec<CompletedRollout>, usize, usize)> =
-            self.thread_pool.install(|| {
-                slots
-                    .par_iter_mut()
-                    .zip(rows.par_iter_mut())
-                    .enumerate()
-                    .map(|(slot_idx, (slot, row))| {
-                        consume_slot(slot, row, slot_idx, &actions, version)
-                    })
-                    .collect()
-            });
-        for (completed, stale, guard_overrides) in consume_outcomes {
-            report.completed.extend(completed);
-            report.stale_actions += stale;
-            report.guard_overrides += guard_overrides;
+        let mut outcomes = std::mem::take(&mut self.step_outcomes);
+        outcomes.clear();
+        if outcomes.capacity() < n {
+            outcomes.reserve(n - outcomes.capacity());
         }
+        self.thread_pool.install(|| {
+            slots
+                .par_iter_mut()
+                .zip(rows.par_iter_mut())
+                .enumerate()
+                .map(|(slot_idx, (slot, row))| consume_slot(slot, row, slot_idx, &actions, version))
+                .collect_into_vec(&mut outcomes);
+        });
+        let mut freed_scratch = std::mem::take(&mut self.freed_scratch);
+        freed_scratch.clear();
+        for (slot_idx, outcome) in outcomes.iter().enumerate() {
+            if let Some(completed) = outcome.completed {
+                report.completed.push(completed);
+            }
+            report.stale_actions += outcome.stale;
+            report.guard_overrides += outcome.guard_overrides;
+            if outcome.freed {
+                freed_scratch.push(slot_idx);
+            }
+        }
+        self.step_outcomes = outcomes;
         self.slots = slots;
+        if !freed_scratch.is_empty() {
+            // `free_slots` and `freed_scratch` are each ascending; merge in O(free)
+            // using preallocated scratch vectors (no steady-state allocation).
+            let free = std::mem::take(&mut self.free_slots);
+            let mut merged = std::mem::take(&mut self.free_merge);
+            merged.clear();
+            merged.reserve(free.len() + freed_scratch.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < free.len() && j < freed_scratch.len() {
+                if free[i] < freed_scratch[j] {
+                    merged.push(free[i]);
+                    i += 1;
+                } else if free[i] > freed_scratch[j] {
+                    merged.push(freed_scratch[j]);
+                    j += 1;
+                } else {
+                    merged.push(free[i]);
+                    i += 1;
+                    j += 1;
+                }
+            }
+            merged.extend_from_slice(&free[i..]);
+            merged.extend_from_slice(&freed_scratch[j..]);
+            self.free_merge = free;
+            self.free_slots = merged;
+        }
+        self.freed_scratch = freed_scratch;
+        self.active_slots = self.slots.len() - self.free_slots.len();
 
         self.fill_free_slots(rows, report);
-        report.active_slots = self.active_count();
+        report.active_slots = self.active_slots;
         Ok(())
     }
 
     fn fill_free_slots(&mut self, rows: &mut [SlotObsRowMut<'_>], report: &mut StepReport) {
         let version = self.config.obs_version;
-        let n = self.slots.len();
         loop {
-            let free_indices: Vec<usize> = self
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(_, slot)| slot.phase == SLOT_PHASE_FREE)
-                .map(|(idx, _)| idx)
-                .collect();
-            if free_indices.is_empty() || self.pending.is_empty() {
+            if self.free_slots.is_empty() || self.pending.is_empty() {
                 break;
             }
-            let mut requests: Vec<Option<WorldRequest>> = (0..n).map(|_| None).collect();
+            let mut requests = std::mem::take(&mut self.init_requests);
+            requests.fill(None);
             let mut any = false;
-            for slot_idx in free_indices {
+            let free_len = self.free_slots.len();
+            for i in 0..free_len {
+                let slot_idx = self.free_slots[i];
                 match self.claim_next_request() {
                     Some(request) => {
                         requests[slot_idx] = Some(request);
@@ -399,49 +475,61 @@ impl ClosedLoopPool {
                 }
             }
             if !any {
+                self.init_requests = requests;
                 break;
             }
             let mut slots = std::mem::take(&mut self.slots);
-            let init_outcomes: Vec<InitOutcome> = self.thread_pool.install(|| {
+            let mut init_outcomes = std::mem::take(&mut self.init_outcomes);
+            init_outcomes.clear();
+            if init_outcomes.capacity() < slots.len() {
+                init_outcomes.reserve(slots.len() - init_outcomes.capacity());
+            }
+            self.thread_pool.install(|| {
                 slots
                     .par_iter_mut()
                     .zip(rows.par_iter_mut())
-                    .zip(requests.into_par_iter())
-                    .map(|((slot, row), request)| match request {
+                    .zip(requests.par_iter_mut())
+                    .map(|((slot, row), request)| match request.take() {
                         Some(request) => init_slot_worker(slot, row, request, version),
                         None => InitOutcome::default(),
                     })
-                    .collect()
+                    .collect_into_vec(&mut init_outcomes);
             });
+            self.init_requests = requests;
+            // Keep only slots that are still FREE (including instant-completion slots).
+            let mut free = std::mem::take(&mut self.free_slots);
+            free.retain(|&idx| slots[idx].phase == SLOT_PHASE_FREE);
+            self.free_slots = free;
             self.slots = slots;
-            for outcome in init_outcomes {
-                report.completed.extend(outcome.completed);
+            for outcome in &init_outcomes {
+                if let Some(completed) = outcome.completed {
+                    report.completed.push(completed);
+                }
                 report.guard_overrides += outcome.guard_overrides;
                 report.initialized += usize::from(outcome.active);
             }
+            self.init_outcomes = init_outcomes;
+            self.active_slots = self.slots.len() - self.free_slots.len();
         }
         // All slots that remain FREE get a safe dummy row exactly once (dummy legal bit
         // at action type 0). Consecutive steps that leave a slot FREE skip the full-row
         // clear because its observation buffers are already clean.
-        for (slot, row) in self.slots.iter_mut().zip(rows.iter_mut()) {
+        let free_len = self.free_slots.len();
+        for i in 0..free_len {
+            let slot_idx = self.free_slots[i];
+            let slot = &mut self.slots[slot_idx];
             if slot.phase == SLOT_PHASE_FREE && !slot.row_is_clean_free {
-                write_free_row(row, slot.generation);
+                write_free_row(&mut rows[slot_idx], slot.generation);
                 slot.row_is_clean_free = true;
             }
         }
-    }
-
-    fn active_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| slot.phase != SLOT_PHASE_FREE)
-            .count()
+        self.active_slots = self.slots.len() - self.free_slots.len();
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct InitOutcome {
-    completed: Vec<CompletedRollout>,
+    completed: Option<CompletedRollout>,
     guard_overrides: usize,
     active: bool,
 }
@@ -452,9 +540,9 @@ fn consume_slot(
     slot_idx: usize,
     actions: &ActionRows<'_>,
     version: TokenVersion,
-) -> (Vec<CompletedRollout>, usize, usize) {
+) -> SlotStepOutcome {
     match slot.phase {
-        SLOT_PHASE_FREE => (Vec::new(), 0, 0),
+        SLOT_PHASE_FREE => SlotStepOutcome::default(),
         SLOT_PHASE_AWAIT_PWIN => {
             let score = actions.p_win[slot_idx];
             let (final_score_ratio, single_blind_cleared) =
@@ -475,7 +563,11 @@ fn consume_slot(
             };
             slot.phase = SLOT_PHASE_FREE;
             slot.world = None;
-            (vec![completed], 0, 0)
+            SlotStepOutcome {
+                completed: Some(completed),
+                freed: true,
+                ..SlotStepOutcome::default()
+            }
         }
         SLOT_PHASE_RUNNING => {
             if actions.action_gen[slot_idx] != slot.generation {
@@ -489,11 +581,17 @@ fn consume_slot(
                         true,
                     );
                 }
-                return (Vec::new(), 1, 0);
+                return SlotStepOutcome {
+                    stale: 1,
+                    ..SlotStepOutcome::default()
+                };
             }
             let Some(world) = slot.world.as_mut() else {
                 slot.phase = SLOT_PHASE_FREE;
-                return (Vec::new(), 0, 0);
+                return SlotStepOutcome {
+                    freed: true,
+                    ..SlotStepOutcome::default()
+                };
             };
             let _ = step_world_pointer(
                 world,
@@ -518,7 +616,10 @@ fn consume_slot(
                         slot.generation,
                         true,
                     );
-                    (Vec::new(), 0, guard_override)
+                    SlotStepOutcome {
+                        guard_overrides: guard_override,
+                        ..SlotStepOutcome::default()
+                    }
                 }
                 CL_STATUS_CLEARED => {
                     slot.phase = SLOT_PHASE_AWAIT_PWIN;
@@ -531,7 +632,10 @@ fn consume_slot(
                         slot.generation,
                         false,
                     );
-                    (Vec::new(), 0, guard_override)
+                    SlotStepOutcome {
+                        guard_overrides: guard_override,
+                        ..SlotStepOutcome::default()
+                    }
                 }
                 CL_STATUS_ABORTED if world.snap.is_some() => {
                     slot.phase = SLOT_PHASE_AWAIT_PWIN;
@@ -544,7 +648,10 @@ fn consume_slot(
                         slot.generation,
                         false,
                     );
-                    (Vec::new(), 0, guard_override)
+                    SlotStepOutcome {
+                        guard_overrides: guard_override,
+                        ..SlotStepOutcome::default()
+                    }
                 }
                 status => {
                     let score = if status == CL_STATUS_INVALID {
@@ -565,11 +672,16 @@ fn consume_slot(
                     };
                     slot.phase = SLOT_PHASE_FREE;
                     slot.world = None;
-                    (vec![completed], 0, guard_override)
+                    SlotStepOutcome {
+                        completed: Some(completed),
+                        guard_overrides: guard_override,
+                        freed: true,
+                        ..SlotStepOutcome::default()
+                    }
                 }
             }
         }
-        _ => (Vec::new(), 0, 0),
+        _ => SlotStepOutcome::default(),
     }
 }
 
@@ -602,7 +714,7 @@ fn init_slot_worker(
     let candidate_idx = usize::from(request.candidate_idx);
     if candidate_idx >= spec.max_candidates {
         return InitOutcome {
-            completed: vec![CompletedRollout {
+            completed: Some(CompletedRollout {
                 task_id: request.task_id,
                 candidate_idx: request.candidate_idx,
                 rollout_k: request.rollout_k,
@@ -610,7 +722,7 @@ fn init_slot_worker(
                 score: f32::NAN,
                 final_score_ratio: 0.0,
                 single_blind_cleared: false,
-            }],
+            }),
             guard_overrides: 0,
             active: false,
         };
@@ -645,7 +757,7 @@ fn init_slot_worker(
     }));
     let Ok(world) = init_result else {
         return InitOutcome {
-            completed: vec![CompletedRollout {
+            completed: Some(CompletedRollout {
                 task_id: request.task_id,
                 candidate_idx: request.candidate_idx,
                 rollout_k: request.rollout_k,
@@ -653,7 +765,7 @@ fn init_slot_worker(
                 score: 0.0,
                 final_score_ratio: 0.0,
                 single_blind_cleared: false,
-            }],
+            }),
             guard_overrides: 0,
             active: false,
         };
@@ -674,7 +786,7 @@ fn init_slot_worker(
             slot.phase = SLOT_PHASE_RUNNING;
             slot.world = Some(world);
             InitOutcome {
-                completed: Vec::new(),
+                completed: None,
                 guard_overrides,
                 active: true,
             }
@@ -692,7 +804,7 @@ fn init_slot_worker(
             slot.result_status = CL_STATUS_CLEARED;
             slot.world = Some(world);
             InitOutcome {
-                completed: Vec::new(),
+                completed: None,
                 guard_overrides,
                 active: true,
             }
@@ -710,13 +822,13 @@ fn init_slot_worker(
             slot.result_status = CL_STATUS_ABORTED;
             slot.world = Some(world);
             InitOutcome {
-                completed: Vec::new(),
+                completed: None,
                 guard_overrides,
                 active: true,
             }
         }
         status => InitOutcome {
-            completed: vec![CompletedRollout {
+            completed: Some(CompletedRollout {
                 task_id: request.task_id,
                 candidate_idx: request.candidate_idx,
                 rollout_k: request.rollout_k,
@@ -728,7 +840,7 @@ fn init_slot_worker(
                 },
                 final_score_ratio: init_final_score_ratio,
                 single_blind_cleared: init_single_blind_cleared,
-            }],
+            }),
             guard_overrides,
             active: false,
         },
@@ -782,18 +894,20 @@ fn write_world_row(
     let g_dim = version.global_dim();
     let grp_dim = version.group_flat_dim();
     let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
-    // Token/physics buffers are fully overwritten below; only clear policy/subset fields
-    // that are conditionally populated or left unused for this slot state.
+    // Token/physics buffers are fully overwritten below; only policy/subset fields
+    // are state-dependent and must be cleared/populated accordingly.
     row.global[..g_dim].copy_from_slice(&world.token.global[..g_dim]);
     row.group[..grp_dim].copy_from_slice(&world.token.group_feats[..grp_dim]);
     row.cat[..cat_stride].copy_from_slice(&world.token.cat_ids[..cat_stride]);
     row.pad[..TOKEN_SEQ_LEN].copy_from_slice(&world.token.pad_mask[..TOKEN_SEQ_LEN]);
     row.physics
         .copy_from_slice(world.physics_summary.as_slice());
-    row.at_mask.fill(0);
 
     if !policy_active {
         // AWAIT_PWIN rows only need calibrated p_win; policy/subset heads are ignored.
+        // Clear every policy-dependent field in one place and install the dummy legal
+        // action-type 0 bit so fp32 masked distributions never see an all-masked row.
+        row.at_mask.fill(0);
         if let Some(first) = row.at_mask.first_mut() {
             *first = 1;
         }
@@ -811,25 +925,25 @@ fn write_world_row(
         row.disc_counts.fill(0);
         return;
     }
-    row.entity_mask.fill(0);
 
     let empty_pm = balatro_core::pointer::PointerMask::default();
     let pm = world.pointer_mask.as_ref().unwrap_or(&empty_pm);
     let action_bits = pm.action_type_mask;
     let mut any_legal = false;
-    for (t, dst) in row
-        .at_mask
-        .iter_mut()
-        .enumerate()
-        .take(NUM_POINTER_ACTION_TYPES)
-    {
-        let bit = u8::from((action_bits >> t) & 1 == 1);
-        *dst = bit;
-        any_legal |= bit == 1;
+    for t in 0..row.at_mask.len() {
+        let bit = if t < NUM_POINTER_ACTION_TYPES {
+            let b = u8::from((action_bits >> t) & 1 == 1);
+            any_legal |= b == 1;
+            b
+        } else {
+            0
+        };
+        row.at_mask[t] = bit;
     }
     if !any_legal && let Some(first) = row.at_mask.first_mut() {
         *first = 1;
     }
+
     let n_card = POINTER_NUM_CARD_ENTITIES;
     let entity_stride = POINTER_ENTITY_SEQ_LEN;
     for (t, &word) in pm
@@ -840,10 +954,13 @@ fn write_world_row(
     {
         let base = t * entity_stride;
         for s in 0..entity_stride {
-            if (word >> s) & 1 == 1 {
-                row.entity_mask[base + s] = 1;
-            }
+            row.entity_mask[base + s] = u8::from((word >> s) & 1 == 1);
         }
+    }
+    // Keep any trailing bytes (if a caller supplied oversized rows) clean.
+    let entity_used = NUM_POINTER_ACTION_TYPES * entity_stride;
+    if row.entity_mask.len() > entity_used {
+        row.entity_mask[entity_used..].fill(0);
     }
     for c in 0..n_card {
         row.card_active[c] = i64::from(pm.card_active[c]);
@@ -900,6 +1017,7 @@ mod tests {
     use super::*;
     use crate::closed_loop::{CL_STATUS_ABORTED, ClosedLoopMode, debug_arm_next_step_panic};
     use crate::eval_arena::NativeEvalArenaCore;
+    use balatro_core::physics_summary::ps_idx;
     use balatro_core::token_encoder::{ENTITY_SLOTS, NUM_CAT_FIELDS, TOKEN_SEQ_LEN};
     use std::sync::Mutex;
 
@@ -1129,5 +1247,53 @@ mod tests {
         assert_eq!(finish_report.completed[0].status, CL_STATUS_ABORTED);
         assert!((finish_report.completed[0].score - 0.42).abs() < 1e-6);
         assert_eq!(pool.active_slot_states(), vec![SLOT_PHASE_FREE]);
+    }
+    #[test]
+    fn test_pool_await_pwin_and_free_row_invariants() {
+        let version = TokenVersion::V9AllDeck;
+        let mut rows_buf = TestRows::new(1, version);
+        let mut rows = rows_buf.rows_mut(1, version);
+        let mut world = RolloutWorld::empty(version, CL_STATUS_CLEARED);
+        world.token.pad_mask[0] = 0;
+        world.token.global[0] = 0.25;
+        world.token.group_feats[0] = -0.5;
+        world.token.cat_ids[0] = 7;
+        world.token.pad_mask[1] = 0;
+        world.physics_summary.set(ps_idx::DOLLARS_100, 0.42);
+        write_world_row(
+            &world,
+            &mut rows[0],
+            version,
+            SLOT_PHASE_AWAIT_PWIN,
+            9,
+            false,
+        );
+        assert_eq!(rows[0].slot_state[0], SLOT_PHASE_AWAIT_PWIN);
+        assert_eq!(rows[0].slot_gen[0], 9);
+        assert_eq!(rows[0].at_mask[0], 1);
+        assert!(rows[0].at_mask[1..].iter().all(|&v| v == 0));
+        assert!(rows[0].entity_mask.iter().all(|&v| v == 0));
+        assert!(rows[0].card_active.iter().all(|&v| v == 0));
+        assert!(rows[0].card_allowed.iter().all(|&v| v == 0));
+        assert!(rows[0].play_masks.iter().all(|&v| v == 0));
+        assert!(rows[0].play_feats.iter().all(|&v| v == 0.0));
+        assert!(rows[0].disc_masks.iter().all(|&v| v == 0));
+        assert!(rows[0].disc_feats.iter().all(|&v| v == 0.0));
+        assert_eq!(rows[0].global[0], 0.25);
+        assert_eq!(rows[0].group[0], -0.5);
+        assert_eq!(rows[0].cat[0], 7);
+        assert_eq!(rows[0].pad[0], 0);
+        assert_eq!(rows[0].pad[1], 0);
+        assert_eq!(rows[0].physics[ps_idx::DOLLARS_100], 0.42);
+
+        write_free_row(&mut rows[0], 11);
+        assert_eq!(rows[0].slot_state[0], SLOT_PHASE_FREE);
+        assert_eq!(rows[0].slot_gen[0], 11);
+        assert_eq!(rows[0].at_mask[0], 1);
+        assert!(rows[0].at_mask[1..].iter().all(|&v| v == 0));
+        assert!(rows[0].global.iter().all(|&v| v == 0.0));
+        assert!(rows[0].physics.iter().all(|&v| v == 0.0));
+        assert!(rows[0].play_masks.iter().all(|&v| v == 0));
+        assert!(rows[0].disc_feats.iter().all(|&v| v == 0.0));
     }
 }

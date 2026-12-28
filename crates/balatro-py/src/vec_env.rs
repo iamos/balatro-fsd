@@ -122,7 +122,7 @@ impl NativeHybridVecEnv {
     ) -> PyResult<()> {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
-        disjoint(&[span(&obs), span(&masks)])?;
+        disjoint(&[span(&obs)?, span(&masks)?])?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let inner = &mut self.inner;
@@ -134,7 +134,7 @@ impl NativeHybridVecEnv {
     pub(super) fn step_batch_into<'py>(
         &mut self,
         py: Python<'py>,
-        actions: Vec<usize>,
+        actions: Vec<i64>,
         mut obs: PyBuffer<f32>,
         mut masks: PyBuffer<u8>,
         full_infos: bool,
@@ -142,7 +142,8 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let include_fdr_fields = self.inner.fdr_enabled();
-        disjoint(&[span(&obs), span(&masks)])?;
+        let actions = decode_action_slice_i64(&actions, m, "actions")?;
+        disjoint(&[span(&obs)?, span(&masks)?])?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let inner = &mut self.inner;
@@ -166,11 +167,8 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let include_fdr_fields = self.inner.fdr_enabled();
-        disjoint(&[span(&obs), span(&masks)])?;
-        let act_usize: Vec<usize> = readable(&actions, n, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        disjoint(&[span(&obs)?, span(&masks)?])?;
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, n, m, "actions")?;
         let card_vec: Vec<u32> = readable(&card_masks, n, "card_masks")?.to_vec();
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
@@ -190,7 +188,7 @@ impl NativeHybridVecEnv {
         mut discard_masks: PyBuffer<u32>,
     ) -> PyResult<()> {
         let n = self.inner.len();
-        disjoint(&[span(&play_masks), span(&discard_masks)])?;
+        disjoint(&[span(&play_masks)?, span(&discard_masks)?])?;
         let play_slice = writable(&mut play_masks, n, "play_masks")?;
         let discard_slice = writable(&mut discard_masks, n, "discard_masks")?;
         let inner = &mut self.inner;
@@ -213,13 +211,13 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let c = POINTER_NUM_CARD_ENTITIES;
         disjoint(&[
-            span(&action_type_mask),
-            span(&entity_mask),
-            span(&card_active),
-            span(&card_min),
-            span(&card_max),
-            span(&card_allowed),
-            span(&card_forced),
+            span(&action_type_mask)?,
+            span(&entity_mask)?,
+            span(&card_active)?,
+            span(&card_min)?,
+            span(&card_max)?,
+            span(&card_allowed)?,
+            span(&card_forced)?,
         ])?;
         let action_type_slice = writable(&mut action_type_mask, n, "action_type_mask")?;
         let entity_slice = writable(
@@ -283,22 +281,22 @@ impl NativeHybridVecEnv {
             physics_summary_buffer_check(n, s)?;
         }
         let mut spans = vec![
-            span(&action_types),
-            span(&entity_slots),
-            span(&card_masks),
-            span(&target_masks),
-            span(&obs),
-            span(&masks),
-            span(&rewards),
-            span(&dones),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
-            span(&privileged),
+            span(&action_types)?,
+            span(&entity_slots)?,
+            span(&card_masks)?,
+            span(&target_masks)?,
+            span(&obs)?,
+            span(&masks)?,
+            span(&rewards)?,
+            span(&dones)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
+            span(&privileged)?,
         ];
         if let Some(ref s) = physics_summary {
-            spans.push(span(s));
+            spans.push(span(s)?);
         }
         disjoint(&spans)?;
         let at_vec: Vec<u8> = readable(&action_types, n, "action_types")?.to_vec();
@@ -402,33 +400,33 @@ impl NativeHybridVecEnv {
             physics_summary_buffer_check(n, s)?;
         }
         let mut spans = vec![
-            span(&action_types),
-            span(&entity_slots),
-            span(&card_masks),
-            span(&target_masks),
-            span(&rewards),
-            span(&dones),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
-            span(&privileged),
-            span(&play_masks),
-            span(&play_feats),
-            span(&play_count),
-            span(&disc_masks),
-            span(&disc_feats),
-            span(&disc_count),
-            span(&action_type_mask),
-            span(&entity_mask),
-            span(&card_active),
-            span(&card_min),
-            span(&card_max),
-            span(&card_allowed),
-            span(&card_forced),
+            span(&action_types)?,
+            span(&entity_slots)?,
+            span(&card_masks)?,
+            span(&target_masks)?,
+            span(&rewards)?,
+            span(&dones)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
+            span(&privileged)?,
+            span(&play_masks)?,
+            span(&play_feats)?,
+            span(&play_count)?,
+            span(&disc_masks)?,
+            span(&disc_feats)?,
+            span(&disc_count)?,
+            span(&action_type_mask)?,
+            span(&entity_mask)?,
+            span(&card_active)?,
+            span(&card_min)?,
+            span(&card_max)?,
+            span(&card_allowed)?,
+            span(&card_forced)?,
         ];
         if let Some(ref s) = physics_summary {
-            spans.push(span(s));
+            spans.push(span(s)?);
         }
         disjoint(&spans)?;
         let at_slice = readable(&action_types, n, "action_types")?;
@@ -521,12 +519,12 @@ impl NativeHybridVecEnv {
     ) -> PyResult<()> {
         let n = self.inner.len();
         disjoint(&[
-            span(&play_feats),
-            span(&play_masks),
-            span(&play_valid),
-            span(&disc_feats),
-            span(&disc_masks),
-            span(&disc_valid),
+            span(&play_feats)?,
+            span(&play_masks)?,
+            span(&play_valid)?,
+            span(&disc_feats)?,
+            span(&disc_masks)?,
+            span(&disc_valid)?,
         ])?;
         let play_feats_slice = writable(
             &mut play_feats,
@@ -569,12 +567,12 @@ impl NativeHybridVecEnv {
     ) -> PyResult<()> {
         let n = self.inner.len();
         disjoint(&[
-            span(&play_masks),
-            span(&play_feats),
-            span(&play_count),
-            span(&disc_masks),
-            span(&disc_feats),
-            span(&disc_count),
+            span(&play_masks)?,
+            span(&play_feats)?,
+            span(&play_count)?,
+            span(&disc_masks)?,
+            span(&disc_feats)?,
+            span(&disc_count)?,
         ])?;
         let play_masks_slice = writable(&mut play_masks, n * SUBSET_MAX, "play_masks")?;
         let play_feats_slice = writable(
@@ -631,11 +629,8 @@ impl NativeHybridVecEnv {
         let n = self.inner.len();
         let m = self.inner.num_macro_actions();
         let include_fdr_fields = self.inner.fdr_enabled();
-        disjoint(&[span(&obs), span(&masks), span(&rewards), span(&dones)])?;
-        let act_usize: Vec<usize> = readable(&actions, n, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        disjoint(&[span(&obs)?, span(&masks)?, span(&rewards)?, span(&dones)?])?;
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, n, m, "actions")?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let rewards_slice = writable(&mut rewards, n, "rewards")?;
@@ -670,12 +665,12 @@ impl NativeHybridVecEnv {
         let tv = self.inner.token_version();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
-            span(&obs),
-            span(&masks),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&obs)?,
+            span(&masks)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ])?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
@@ -704,7 +699,7 @@ impl NativeHybridVecEnv {
     pub(super) fn step_batch_tokens_into<'py>(
         &mut self,
         py: Python<'py>,
-        actions: Vec<usize>,
+        actions: Vec<i64>,
         mut obs: PyBuffer<f32>,
         mut masks: PyBuffer<u8>,
         mut global_feats: PyBuffer<f32>,
@@ -717,14 +712,15 @@ impl NativeHybridVecEnv {
         let m = self.inner.num_macro_actions();
         let tv = self.inner.token_version();
         let include_fdr_fields = self.inner.fdr_enabled();
+        let actions = decode_action_slice_i64(&actions, m, "actions")?;
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
-            span(&obs),
-            span(&masks),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&obs)?,
+            span(&masks)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ])?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
@@ -777,19 +773,16 @@ impl NativeHybridVecEnv {
         let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
-            span(&obs),
-            span(&masks),
-            span(&rewards),
-            span(&dones),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&obs)?,
+            span(&masks)?,
+            span(&rewards)?,
+            span(&dones)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ])?;
-        let act_usize: Vec<usize> = readable(&actions, n, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, n, m, "actions")?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let rewards_slice = writable(&mut rewards, n, "rewards")?;
@@ -851,19 +844,16 @@ impl NativeHybridVecEnv {
         let include_fdr_fields = self.inner.fdr_enabled();
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         disjoint(&[
-            span(&obs),
-            span(&masks),
-            span(&rewards),
-            span(&dones),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&obs)?,
+            span(&masks)?,
+            span(&rewards)?,
+            span(&dones)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ])?;
-        let act_usize: Vec<usize> = readable(&actions, n, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, n, m, "actions")?;
         let card_vec: Vec<u32> = readable(&card_masks, n, "card_masks")?.to_vec();
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
@@ -929,20 +919,17 @@ impl NativeHybridVecEnv {
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
         disjoint(&[
-            span(&obs),
-            span(&masks),
-            span(&rewards),
-            span(&dones),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
-            span(&privileged),
+            span(&obs)?,
+            span(&masks)?,
+            span(&rewards)?,
+            span(&dones)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
+            span(&privileged)?,
         ])?;
-        let act_usize: Vec<usize> = readable(&actions, n, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, n, m, "actions")?;
         let card_vec: Vec<u32> = readable(&card_masks, n, "card_masks")?.to_vec();
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
@@ -1009,16 +996,16 @@ impl NativeHybridVecEnv {
             physics_summary_buffer_check(n, s)?;
         }
         let mut spans = vec![
-            span(&obs),
-            span(&masks),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
-            span(&privileged),
+            span(&obs)?,
+            span(&masks)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
+            span(&privileged)?,
         ];
         if let Some(ref s) = physics_summary {
-            spans.push(span(s));
+            spans.push(span(s)?);
         }
         disjoint(&spans)?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
@@ -1080,20 +1067,17 @@ impl NativeHybridVecEnv {
         token_buffer_check(n, tv, &global_feats, &group_feats, &cat_ids, &pad_mask)?;
         priv_buffer_check(n, &privileged)?;
         disjoint(&[
-            span(&obs),
-            span(&masks),
-            span(&rewards),
-            span(&dones),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
-            span(&privileged),
+            span(&obs)?,
+            span(&masks)?,
+            span(&rewards)?,
+            span(&dones)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
+            span(&privileged)?,
         ])?;
-        let act_usize: Vec<usize> = readable(&actions, n, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, n, m, "actions")?;
         let obs_slice = writable(&mut obs, n * HYBRID_OBS_DIM, "obs")?;
         let mask_slice = writable(&mut masks, n * m, "masks")?;
         let rewards_slice = writable(&mut rewards, n, "rewards")?;
@@ -1175,7 +1159,7 @@ impl NativeHybridVecEnv {
     pub(super) fn step_batch<'py>(
         &mut self,
         py: Python<'py>,
-        actions: Vec<usize>,
+        actions: Vec<i64>,
     ) -> PyResult<(
         Bound<'py, PyByteArray>,
         Bound<'py, PyByteArray>,
@@ -1184,6 +1168,8 @@ impl NativeHybridVecEnv {
         Vec<Bound<'py, PyDict>>,
     )> {
         let include_fdr_fields = self.inner.fdr_enabled();
+        let limit = self.inner.num_macro_actions();
+        let actions = decode_action_slice_i64(&actions, limit, "actions")?;
         let inner = &mut self.inner;
         let (obs_vec, mask_vec, outcomes) = py
             .detach(|| inner.step_batch_vecs(&actions))

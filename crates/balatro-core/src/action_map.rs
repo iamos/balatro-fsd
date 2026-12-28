@@ -7,7 +7,7 @@ use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
 use jackdaw_core::state::Phase;
 
-use crate::encoder::MACRO_ID_REROLL_BOSS;
+use crate::encoder::{MACRO_ID_REROLL_BOSS, NUM_MACRO_ACTIONS};
 use crate::pointer::{
     POINTER_ACT_BUY_AND_USE_SHOP_ITEM, POINTER_ACT_BUY_PACK, POINTER_ACT_BUY_SHOP_ITEM,
     POINTER_ACT_BUY_VOUCHER, POINTER_ACT_CASH_OUT, POINTER_ACT_DISCARD_SUBSET,
@@ -193,6 +193,39 @@ pub(crate) fn validated_pointer_card_targets(
         ));
     }
     Ok(Some(decode_target_mask(bits)))
+}
+
+/// Validate a 0-based macro action id against the active action-space limit.
+#[inline]
+pub fn validate_macro_action_id(macro_id: usize, num_macro_actions: usize) -> Result<(), String> {
+    let limit = num_macro_actions.min(NUM_MACRO_ACTIONS);
+    if macro_id >= limit {
+        return Err(format!(
+            "macro action id {macro_id} out of range 0..{limit}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an optional follow-up macro id: only `-1` is accepted as the no-followup
+/// sentinel; any other negative or out-of-range value is rejected.
+#[inline]
+pub fn validate_followup_macro_id(followup: i64, num_macro_actions: usize) -> Result<(), String> {
+    if followup == -1 {
+        return Ok(());
+    }
+    if followup < 0 {
+        return Err(format!(
+            "followup macro id must be -1 sentinel or >= 0, got {followup}"
+        ));
+    }
+    let limit = num_macro_actions.min(NUM_MACRO_ACTIONS);
+    if followup >= limit as i64 {
+        return Err(format!(
+            "followup macro id {followup} out of range 0..{limit}"
+        ));
+    }
+    Ok(())
 }
 
 #[inline]
@@ -601,4 +634,22 @@ pub fn cash_out_action() -> Action {
 #[inline]
 pub fn swap_jokers_right_action(index: usize) -> Action {
     Action::SwapJokersRight(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macro_action_domain_rejects_negative_and_out_of_range() {
+        assert!(validate_macro_action_id(0, NUM_MACRO_ACTIONS).is_ok());
+        assert!(validate_macro_action_id(35, NUM_MACRO_ACTIONS).is_ok());
+        assert!(validate_macro_action_id(36, NUM_MACRO_ACTIONS).is_err());
+        assert!(validate_macro_action_id(usize::MAX, NUM_MACRO_ACTIONS).is_err());
+        assert!(validate_followup_macro_id(-1, NUM_MACRO_ACTIONS).is_ok());
+        assert!(validate_followup_macro_id(0, NUM_MACRO_ACTIONS).is_ok());
+        assert!(validate_followup_macro_id(35, NUM_MACRO_ACTIONS).is_ok());
+        assert!(validate_followup_macro_id(-2, NUM_MACRO_ACTIONS).is_err());
+        assert!(validate_followup_macro_id(36, NUM_MACRO_ACTIONS).is_err());
+    }
 }

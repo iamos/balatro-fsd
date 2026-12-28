@@ -88,12 +88,27 @@ fn check_shape<T: Element, D: numpy::ndarray::Dimension>(
 
 fn span_of<T: Element, D: numpy::ndarray::Dimension>(
     arr: &numpy::PyReadonlyArray<'_, T, D>,
-) -> (usize, usize) {
+    what: &str,
+) -> PyResult<(usize, usize)> {
     let view = arr.as_array();
-    (
-        view.as_ptr() as usize,
-        view.len().saturating_mul(size_of::<T>()),
-    )
+    if !view.is_standard_layout() {
+        return Err(value_error(format!(
+            "{what}: expected a C-contiguous array"
+        )));
+    }
+    let len_bytes = view
+        .len()
+        .checked_mul(size_of::<T>())
+        .ok_or_else(|| value_error(format!("{what}: array span overflows address space")))?;
+    let start = view.as_ptr() as usize;
+    if len_bytes > 0 && start == 0 {
+        return Err(value_error(format!("{what}: null array pointer")));
+    }
+    if !start.is_multiple_of(std::mem::align_of::<T>()) {
+        return Err(value_error(format!("{what}: array pointer is not aligned")));
+    }
+    checked_span(start, len_bytes, what)?;
+    Ok((start, len_bytes))
 }
 
 fn check_disjoint(spans: &[(&str, usize, usize)]) -> PyResult<()> {
@@ -101,12 +116,16 @@ fn check_disjoint(spans: &[(&str, usize, usize)]) -> PyResult<()> {
         if *len_a == 0 {
             continue;
         }
-        let end_a = start_a.saturating_add(*len_a);
+        let end_a = start_a
+            .checked_add(*len_a)
+            .ok_or_else(|| value_error(format!("{name_a}: span overflows address space")))?;
         for (name_b, start_b, len_b) in spans.iter().skip(i + 1) {
             if *len_b == 0 {
                 continue;
             }
-            let end_b = start_b.saturating_add(*len_b);
+            let end_b = start_b
+                .checked_add(*len_b)
+                .ok_or_else(|| value_error(format!("{name_b}: span overflows address space")))?;
             if *start_a < end_b && *start_b < end_a {
                 return Err(value_error(format!(
                     "pool buffers must not overlap: {name_a} and {name_b}"
@@ -237,53 +256,35 @@ impl NativeClosedLoopPool {
         disc_masks: &PyReadwriteArray2<'a, i64>,
         disc_feats: &PyReadwriteArray3<'a, f32>,
         disc_counts: &PyReadwriteArray1<'a, i64>,
-    ) -> PyResult<Vec<(&'static str, usize, usize)>> {
+    ) -> PyResult<[(&'static str, usize, usize); 20]> {
         let _ = n;
-        Ok(vec![
-            ("slot_state", span_of(slot_state).0, span_of(slot_state).1),
-            ("slot_gen", span_of(slot_gen).0, span_of(slot_gen).1),
-            ("global", span_of(global).0, span_of(global).1),
-            ("group", span_of(group).0, span_of(group).1),
-            ("cat", span_of(cat).0, span_of(cat).1),
-            ("pad", span_of(pad).0, span_of(pad).1),
-            ("physics", span_of(physics).0, span_of(physics).1),
-            ("at_mask", span_of(at_mask).0, span_of(at_mask).1),
-            (
-                "entity_mask",
-                span_of(entity_mask).0,
-                span_of(entity_mask).1,
-            ),
-            (
-                "card_active",
-                span_of(card_active).0,
-                span_of(card_active).1,
-            ),
-            ("card_min", span_of(card_min).0, span_of(card_min).1),
-            ("card_max", span_of(card_max).0, span_of(card_max).1),
-            (
-                "card_allowed",
-                span_of(card_allowed).0,
-                span_of(card_allowed).1,
-            ),
-            (
-                "card_forced",
-                span_of(card_forced).0,
-                span_of(card_forced).1,
-            ),
-            ("play_masks", span_of(play_masks).0, span_of(play_masks).1),
-            ("play_feats", span_of(play_feats).0, span_of(play_feats).1),
-            (
-                "play_counts",
-                span_of(play_counts).0,
-                span_of(play_counts).1,
-            ),
-            ("disc_masks", span_of(disc_masks).0, span_of(disc_masks).1),
-            ("disc_feats", span_of(disc_feats).0, span_of(disc_feats).1),
-            (
-                "disc_counts",
-                span_of(disc_counts).0,
-                span_of(disc_counts).1,
-            ),
+        macro_rules! s {
+            ($name:literal, $arr:expr) => {{
+                let (start, len) = span_of($arr, $name)?;
+                ($name, start, len)
+            }};
+        }
+        Ok([
+            s!("slot_state", slot_state),
+            s!("slot_gen", slot_gen),
+            s!("global", global),
+            s!("group", group),
+            s!("cat", cat),
+            s!("pad", pad),
+            s!("physics", physics),
+            s!("at_mask", at_mask),
+            s!("entity_mask", entity_mask),
+            s!("card_active", card_active),
+            s!("card_min", card_min),
+            s!("card_max", card_max),
+            s!("card_allowed", card_allowed),
+            s!("card_forced", card_forced),
+            s!("play_masks", play_masks),
+            s!("play_feats", play_feats),
+            s!("play_counts", play_counts),
+            s!("disc_masks", disc_masks),
+            s!("disc_feats", disc_feats),
+            s!("disc_counts", disc_counts),
         ])
     }
 }
@@ -513,7 +514,15 @@ impl NativeClosedLoopPool {
         check_shape(&target_masks, &[n], "target_masks")?;
         check_shape(&action_gen, &[n], "action_gen")?;
         check_shape(&p_win, &[n], "p_win")?;
-        let mut spans = Self::obs_spans(
+        if p_win
+            .as_slice()
+            .map_err(value_error)?
+            .iter()
+            .any(|&p| !p.is_finite() || !(0.0..=1.0).contains(&p))
+        {
+            return Err(value_error("p_win must be finite and in [0, 1]"));
+        }
+        let obs_spans = Self::obs_spans(
             n,
             &slot_state,
             &slot_gen,
@@ -536,25 +545,21 @@ impl NativeClosedLoopPool {
             &disc_feats,
             &disc_counts,
         )?;
-        spans.extend([
-            (
-                "action_types",
-                span_of(&action_types).0,
-                span_of(&action_types).1,
-            ),
-            (
-                "entity_slots",
-                span_of(&entity_slots).0,
-                span_of(&entity_slots).1,
-            ),
-            ("card_masks", span_of(&card_masks).0, span_of(&card_masks).1),
-            (
-                "target_masks",
-                span_of(&target_masks).0,
-                span_of(&target_masks).1,
-            ),
-            ("action_gen", span_of(&action_gen).0, span_of(&action_gen).1),
-            ("p_win", span_of(&p_win).0, span_of(&p_win).1),
+        let mut spans = [("", 0usize, 0usize); 26];
+        spans[..20].copy_from_slice(&obs_spans);
+        macro_rules! s {
+            ($name:literal, $arr:expr) => {{
+                let (start, len) = span_of($arr, $name)?;
+                ($name, start, len)
+            }};
+        }
+        spans[20..26].copy_from_slice(&[
+            s!("action_types", &action_types),
+            s!("entity_slots", &entity_slots),
+            s!("card_masks", &card_masks),
+            s!("target_masks", &target_masks),
+            s!("action_gen", &action_gen),
+            s!("p_win", &p_win),
         ]);
         check_disjoint(&spans)?;
         let mut rows = split_rows(

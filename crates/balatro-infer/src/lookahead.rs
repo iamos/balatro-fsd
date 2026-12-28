@@ -727,6 +727,9 @@ pub(crate) fn write_combat_lookahead_into(
     if max_candidates == 0 || k_shuffles == 0 {
         return Err("lookahead max_candidates and k_shuffles must be > 0".to_string());
     }
+    if !budget_ms.is_finite() || budget_ms < 0.0 {
+        return Err("lookahead budget_ms must be finite and >= 0".to_string());
+    }
     if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
         return Err(format!(
             "lookahead max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
@@ -1309,6 +1312,9 @@ pub(crate) fn write_shop_lookahead_into(
     let k_active = rows.len();
     if max_candidates == 0 {
         return Err("shop lookahead max_candidates must be > 0".to_string());
+    }
+    if !budget_ms.is_finite() || budget_ms < 0.0 {
+        return Err("shop lookahead budget_ms must be finite and >= 0".to_string());
     }
     if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
         return Err(format!(

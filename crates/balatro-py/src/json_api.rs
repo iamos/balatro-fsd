@@ -6,44 +6,128 @@ use balatro_core::physics_summary::ProbePhysicsDetail;
 use balatro_infer::hybrid_env::build_physics_summary;
 use balatro_solver::{CombatSolution, PlaySubsets, estimate_boss_impact_detail};
 
-pub(super) fn parse_combat_hint(combat_json: Option<&str>) -> PyResult<Option<CombatHint>> {
-    Ok(match combat_json {
-        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
-            let v: serde_json::Value = serde_json::from_str(s).map_err(value_error)?;
-            Some(CombatHint {
-                expected_score: v
-                    .get("expected_score")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-                clears_blind: v
-                    .get("clears_blind")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-                hand_type: v
-                    .get("hand_type")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-                best_discard_ev: v
-                    .get("best_discard_ev")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-                discard_upgrade_prob: v
-                    .get("discard_upgrade_prob")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-                best_chips: v
-                    .get("best_chips")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-                best_mult: v
-                    .get("best_mult")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-            })
+const MAX_HINT_STRING_LEN: usize = 64;
+
+fn parse_hint_object(
+    text: &str,
+    what: &str,
+) -> PyResult<Option<serde_json::Map<String, serde_json::Value>>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|err| value_error(format!("{what}: invalid hint JSON: {err}")))?;
+    match value {
+        serde_json::Value::Object(map) => Ok(Some(map)),
+        _ => Err(value_error(format!("{what}: hint JSON must be an object"))),
+    }
+}
+
+fn hint_f64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: f64,
+    what: &str,
+) -> PyResult<f64> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(value) => {
+            let x = value
+                .as_f64()
+                .ok_or_else(|| value_error(format!("{what}.{key} must be a finite number")))?;
+            if !x.is_finite() {
+                return Err(value_error(format!("{what}.{key} must be a finite number")));
+            }
+            Ok(x)
         }
-        _ => None,
-    })
+    }
+}
+
+fn hint_bool(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: bool,
+    what: &str,
+) -> PyResult<bool> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| value_error(format!("{what}.{key} must be a boolean"))),
+    }
+}
+
+fn hint_string(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: &str,
+    what: &str,
+) -> PyResult<String> {
+    match obj.get(key) {
+        None => Ok(default.to_string()),
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| value_error(format!("{what}.{key} must be a string")))?;
+            if text.len() > MAX_HINT_STRING_LEN {
+                return Err(value_error(format!(
+                    "{what}.{key} exceeds max length {MAX_HINT_STRING_LEN}"
+                )));
+            }
+            Ok(text.to_string())
+        }
+    }
+}
+
+fn hint_array<const N: usize>(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    what: &str,
+) -> PyResult<[f64; N]> {
+    let mut out = [0.0f64; N];
+    let Some(value) = obj.get(key) else {
+        return Ok(out);
+    };
+    let arr = value
+        .as_array()
+        .ok_or_else(|| value_error(format!("{what}.{key} must be an array of numbers")))?;
+    if arr.len() > N {
+        return Err(value_error(format!(
+            "{what}.{key} length {} exceeds expected max {N}",
+            arr.len()
+        )));
+    }
+    for (i, item) in arr.iter().enumerate() {
+        let x = item
+            .as_f64()
+            .ok_or_else(|| value_error(format!("{what}.{key}[{i}] must be a finite number")))?;
+        if !x.is_finite() {
+            return Err(value_error(format!(
+                "{what}.{key}[{i}] must be a finite number"
+            )));
+        }
+        out[i] = x;
+    }
+    Ok(out)
+}
+
+pub(super) fn parse_combat_hint(combat_json: Option<&str>) -> PyResult<Option<CombatHint>> {
+    let Some(s) = combat_json else {
+        return Ok(None);
+    };
+    let Some(obj) = parse_hint_object(s, "combat")? else {
+        return Ok(None);
+    };
+    Ok(Some(CombatHint {
+        expected_score: hint_f64(&obj, "expected_score", 0.0, "combat")?,
+        clears_blind: hint_bool(&obj, "clears_blind", false, "combat")?,
+        hand_type: hint_string(&obj, "hand_type", "", "combat")?,
+        best_discard_ev: hint_f64(&obj, "best_discard_ev", 0.0, "combat")?,
+        discard_upgrade_prob: hint_f64(&obj, "discard_upgrade_prob", 0.0, "combat")?,
+        best_chips: hint_f64(&obj, "best_chips", 0.0, "combat")?,
+        best_mult: hint_f64(&obj, "best_mult", 0.0, "combat")?,
+    }))
 }
 
 #[pyfunction]
@@ -52,12 +136,17 @@ pub(super) fn encode_hybrid_obs_and_mask_json(
     snapshot_json: &str,
     mask_json: &str,
     combat_json: Option<&str>,
-    num_macro_actions: usize,
+    num_macro_actions: i64,
 ) -> PyResult<(Vec<f32>, Vec<bool>)> {
     let snap: StateSnapshot = serde_json::from_str(snapshot_json).map_err(value_error)?;
     let mask: ActionMask = serde_json::from_str(mask_json).map_err(value_error)?;
     let combat = parse_combat_hint(combat_json)?;
-    let limit = num_macro_actions.clamp(1, NUM_MACRO_ACTIONS);
+    if !(1..=NUM_MACRO_ACTIONS as i64).contains(&num_macro_actions) {
+        return Err(value_error(format!(
+            "num_macro_actions must be in 1..={NUM_MACRO_ACTIONS}, got {num_macro_actions}"
+        )));
+    }
+    let limit = num_macro_actions as usize;
     let (obs, amask) = encode_hybrid_obs_and_mask(&snap, &mask, combat.as_ref(), limit);
     Ok((obs.to_vec(), amask[..limit].to_vec()))
 }
@@ -65,69 +154,36 @@ pub(super) fn encode_hybrid_obs_and_mask_json(
 pub(super) fn parse_boss_impact(
     boss_impact_json: Option<&str>,
 ) -> PyResult<Option<BossImpactHint>> {
-    Ok(match boss_impact_json {
-        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
-            let v: serde_json::Value = serde_json::from_str(s).map_err(value_error)?;
-            Some(BossImpactHint {
-                boss_score_ratio: v
-                    .get("boss_score_ratio")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(1.0),
-                boss_expected_hands_ratio: v
-                    .get("boss_expected_hands_ratio")
-                    .and_then(serde_json::Value::as_f64)
-                    .unwrap_or(0.0),
-            })
-        }
-        _ => None,
-    })
+    let Some(s) = boss_impact_json else {
+        return Ok(None);
+    };
+    let Some(obj) = parse_hint_object(s, "boss_impact")? else {
+        return Ok(None);
+    };
+    Ok(Some(BossImpactHint {
+        boss_score_ratio: hint_f64(&obj, "boss_score_ratio", 1.0, "boss_impact")?,
+        boss_expected_hands_ratio: hint_f64(&obj, "boss_expected_hands_ratio", 0.0, "boss_impact")?,
+    }))
 }
 
 pub(super) fn parse_physics_hint(physics_json: Option<&str>) -> PyResult<Option<PhysicsHint>> {
-    Ok(match physics_json {
-        Some(s) if !s.trim().is_empty() && s.trim() != "null" => {
-            let v: serde_json::Value = serde_json::from_str(s).map_err(value_error)?;
-            let parse_arr = |key: &str, len: usize| -> [f64; 10] {
-                let mut out = [0.0f64; 10];
-                if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
-                    for (i, x) in arr.iter().take(len.min(10)).enumerate() {
-                        out[i] = x.as_f64().unwrap_or(0.0);
-                    }
-                }
-                out
-            };
-            let parse_arr_small = |key: &str, len: usize| -> [f64; 5] {
-                let mut out = [0.0f64; 5];
-                if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
-                    for (i, x) in arr.iter().take(len.min(5)).enumerate() {
-                        out[i] = x.as_f64().unwrap_or(0.0);
-                    }
-                }
-                out
-            };
-            let parse_arr8 = |key: &str, len: usize| -> [f64; 8] {
-                let mut out = [0.0f64; 8];
-                if let Some(arr) = v.get(key).and_then(serde_json::Value::as_array) {
-                    for (i, x) in arr.iter().take(len.min(8)).enumerate() {
-                        out[i] = x.as_f64().unwrap_or(0.0);
-                    }
-                }
-                out
-            };
-            Some(PhysicsHint {
-                joker_drop_delta_score: parse_arr("joker_drop_delta_score", 10),
-                joker_drop_delta_chips: parse_arr("joker_drop_delta_chips", 10),
-                joker_drop_delta_mult: parse_arr("joker_drop_delta_mult", 10),
-                shop_delta_score: parse_arr8("shop_delta_score", 8),
-                shop_delta_chips: parse_arr8("shop_delta_chips", 8),
-                shop_delta_mult: parse_arr8("shop_delta_mult", 8),
-                pack_delta_score: parse_arr_small("pack_delta_score", 5),
-                pack_delta_chips: parse_arr_small("pack_delta_chips", 5),
-                pack_delta_mult: parse_arr_small("pack_delta_mult", 5),
-            })
-        }
-        _ => None,
-    })
+    let Some(s) = physics_json else {
+        return Ok(None);
+    };
+    let Some(obj) = parse_hint_object(s, "physics")? else {
+        return Ok(None);
+    };
+    Ok(Some(PhysicsHint {
+        joker_drop_delta_score: hint_array::<10>(&obj, "joker_drop_delta_score", "physics")?,
+        joker_drop_delta_chips: hint_array::<10>(&obj, "joker_drop_delta_chips", "physics")?,
+        joker_drop_delta_mult: hint_array::<10>(&obj, "joker_drop_delta_mult", "physics")?,
+        shop_delta_score: hint_array::<8>(&obj, "shop_delta_score", "physics")?,
+        shop_delta_chips: hint_array::<8>(&obj, "shop_delta_chips", "physics")?,
+        shop_delta_mult: hint_array::<8>(&obj, "shop_delta_mult", "physics")?,
+        pack_delta_score: hint_array::<5>(&obj, "pack_delta_score", "physics")?,
+        pack_delta_chips: hint_array::<5>(&obj, "pack_delta_chips", "physics")?,
+        pack_delta_mult: hint_array::<5>(&obj, "pack_delta_mult", "physics")?,
+    }))
 }
 
 #[pyfunction]
@@ -160,6 +216,12 @@ pub(super) fn encode_entity_tokens_json(
         tokens.pad_mask.iter().map(|&v| v != 0).collect(),
         tokens.truncation.to_vec(),
     ))
+}
+
+#[pyfunction]
+pub(super) fn physics_summary_version() -> u32 {
+    // 2 = H3 physics_summary slots 50..63 are populated by this native build (v39b+).
+    2
 }
 
 #[pyfunction]

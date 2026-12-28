@@ -1050,6 +1050,38 @@ pub fn encode_entity_tokens_for(
     physics: Option<&PhysicsHint>,
 ) -> EntityTokens {
     let mut tokens = EntityTokens::zeroed_for(version);
+    encode_entity_tokens_impl(version, snapshot, combat, boss_impact, physics, &mut tokens);
+    tokens
+}
+
+/// Encode into caller-provided `EntityTokens` storage, resetting it to the exact
+/// `zeroed_for(version)` state so repeated calls are bit-identical to `_for`.
+pub fn encode_entity_tokens_into(
+    version: TokenVersion,
+    snapshot: &StateSnapshot,
+    combat: Option<&CombatHint>,
+    boss_impact: Option<&BossImpactHint>,
+    physics: Option<&PhysicsHint>,
+    tokens: &mut EntityTokens,
+) {
+    tokens.version = version;
+    tokens.global.fill(0.0);
+    tokens.group_feats.fill(0.0);
+    tokens.cat_ids.fill(0);
+    tokens.pad_mask.fill(1);
+    tokens.truncation.fill(0);
+    encode_entity_tokens_impl(version, snapshot, combat, boss_impact, physics, tokens);
+}
+
+fn encode_entity_tokens_impl(
+    version: TokenVersion,
+    snapshot: &StateSnapshot,
+    combat: Option<&CombatHint>,
+    boss_impact: Option<&BossImpactHint>,
+    physics: Option<&PhysicsHint>,
+    tokens: &mut EntityTokens,
+) {
+    tokens.version = version;
     tokens.pad_mask[0] = 0; // GLOBAL token is never masked
 
     let g = encode_global_feats(snapshot);
@@ -1111,7 +1143,7 @@ pub fn encode_entity_tokens_for(
 
     for card in &snapshot.hand {
         let (feats, cats) = encode_hand_card(card);
-        push_row(&mut tokens, HAND, &mut real_counts, &feats, &cats);
+        push_row(tokens, HAND, &mut real_counts, &feats, &cats);
     }
     for (j_idx, joker) in snapshot.jokers.iter().enumerate() {
         let drop_delta = match physics {
@@ -1123,11 +1155,11 @@ pub fn encode_entity_tokens_for(
             _ => [0.0; 3],
         };
         let (feats, cats) = encode_joker(joker, drop_delta);
-        push_row(&mut tokens, JOKERS, &mut real_counts, &feats, &cats);
+        push_row(tokens, JOKERS, &mut real_counts, &feats, &cats);
     }
     for cons in &snapshot.consumables {
         let (feats, cats) = encode_consumable(cons);
-        push_row(&mut tokens, CONSUMABLES, &mut real_counts, &feats, &cats);
+        push_row(tokens, CONSUMABLES, &mut real_counts, &feats, &cats);
     }
     let mut shop_slot = 0usize;
     let mut shop_row = |item: &ShopItemView,
@@ -1152,23 +1184,13 @@ pub fn encode_entity_tokens_for(
         shop_slot += 1;
     };
     for item in &snapshot.shop_items {
-        shop_row(item, None, &mut tokens, &mut real_counts);
+        shop_row(item, None, tokens, &mut real_counts);
     }
     for voucher in &snapshot.shop_vouchers {
-        shop_row(
-            voucher,
-            Some(SUBTYPE_VOUCHER),
-            &mut tokens,
-            &mut real_counts,
-        );
+        shop_row(voucher, Some(SUBTYPE_VOUCHER), tokens, &mut real_counts);
     }
     for booster in &snapshot.shop_boosters {
-        shop_row(
-            booster,
-            Some(SUBTYPE_BOOSTER),
-            &mut tokens,
-            &mut real_counts,
-        );
+        shop_row(booster, Some(SUBTYPE_BOOSTER), tokens, &mut real_counts);
     }
     for (p_idx, card) in snapshot.pack_cards.iter().enumerate() {
         let deltas = match physics {
@@ -1180,14 +1202,14 @@ pub fn encode_entity_tokens_for(
             _ => [0.0; 3],
         };
         let (feats, cats) = encode_pack_card(card, deltas);
-        push_row(&mut tokens, PACK, &mut real_counts, &feats, &cats);
+        push_row(tokens, PACK, &mut real_counts, &feats, &cats);
     }
     let zero_cats = [0i64; NUM_CAT_FIELDS];
     let boss_feats = encode_boss_context(snapshot, combat, version);
-    push_row(&mut tokens, BOSS, &mut real_counts, &boss_feats, &zero_cats);
+    push_row(tokens, BOSS, &mut real_counts, &boss_feats, &zero_cats);
     let hand_feats = encode_hand_levels_context(snapshot);
     push_row(
-        &mut tokens,
+        tokens,
         HAND_LEVELS,
         &mut real_counts,
         &hand_feats,
@@ -1195,7 +1217,7 @@ pub fn encode_entity_tokens_for(
     );
     let deck_feats = encode_deck_summary_context(snapshot, combat, boss_impact, version);
     push_row(
-        &mut tokens,
+        tokens,
         DECK_SUMMARY,
         &mut real_counts,
         &deck_feats,
@@ -1204,7 +1226,7 @@ pub fn encode_entity_tokens_for(
     let (voucher_feats, has_vouchers) = encode_vouchers_context(snapshot);
     if has_vouchers {
         push_row(
-            &mut tokens,
+            tokens,
             VOUCHERS,
             &mut real_counts,
             &voucher_feats,
@@ -1213,7 +1235,7 @@ pub fn encode_entity_tokens_for(
     }
     let (tag_feats, has_tags) = encode_tags_context(snapshot);
     if has_tags {
-        push_row(&mut tokens, TAGS, &mut real_counts, &tag_feats, &zero_cats);
+        push_row(tokens, TAGS, &mut real_counts, &tag_feats, &zero_cats);
     }
 
     // Padding mask: 0 for real entity slots, 1 for empty/padded slots (index 0 GLOBAL is 0).
@@ -1224,8 +1246,6 @@ pub fn encode_entity_tokens_for(
             tokens.pad_mask[1 + slot_offset + slot] = u8::from(slot >= real_counts[gi]);
         }
     }
-
-    tokens
 }
 
 /// Convenience for v8 physics with an optional physics hint.
