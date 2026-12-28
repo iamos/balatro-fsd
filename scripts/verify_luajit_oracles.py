@@ -33,6 +33,9 @@ REPO = Path(__file__).resolve().parents[1]
 FIXTURES_REL = Path("vendor") / "jackdaw-balatro" / "tests" / "fixtures"
 FIXTURES = REPO / FIXTURES_REL
 
+# Pinned expected SHA-256 digests of the frozen vendor fixture files. These are hardcoded
+# expected values (not a before/after self-comparison): any pre-execution tampering fails
+# immediately with exit code 1 before the Rust engine gate runs.
 FIXTURE_MANIFEST = {
     "env_fuzz.json": "0045cdc82503e0ac89bb1aa577ad0ab255c77b7a07c13b77ee142820ea032045",
     "env_runs.json": "fcf0bbd09669a07f6a406ee66101df91506a08b06fe5e74a00d3e028483179ba",
@@ -68,7 +71,10 @@ def verify_manifest(label: str) -> bool:
             )
             return False
         print(f"  OK {name} sha256={actual}")
-    print(f"[PASS] manifest:{label} {len(FIXTURE_MANIFEST)}/{len(FIXTURE_MANIFEST)} SHA-256 match")
+    print(
+        f"[PASS] manifest:{label} {len(FIXTURE_MANIFEST)}/{len(FIXTURE_MANIFEST)} "
+        "pinned SHA-256 match"
+    )
     return True
 
 

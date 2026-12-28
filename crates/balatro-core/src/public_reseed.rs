@@ -185,6 +185,14 @@ pub const DEFAULT_RECENT_ANTE_CAPACITY: usize = 3;
 /// Fixed-capacity ring of public snapshots (most recent kept). It stores only [`PublicSnapshot`]
 /// values: no game clones, RNG state, or hidden card order. Construction is opt-in and
 /// allocation-free until the first snapshot is pushed.
+///
+/// For multi-Ante rewind buffers use [`PublicSnapshotRing::record_ante_if_changed`] (or
+/// [`RecentAnteRing`]): repeated rounds/branch points within the same Ante do not push, so
+/// `[ante-2, ante-1, ante]` snapshots are retained until the Ante actually changes. Raw
+/// [`PublicSnapshotRing::push`] / [`PublicSnapshotRing::capture_and_push`] are FIFO pushes for
+/// explicit branch points and can evict older Ante entries if called repeatedly in one Ante.
+/// [`PublicSnapshotRing::clear`] is the explicit new-episode reset path that drops every
+/// prior-run snapshot so stale state cannot survive into the next episode.
 #[derive(Clone, Debug)]
 pub struct PublicSnapshotRing<const N: usize> {
     entries: VecDeque<PublicSnapshot>,
@@ -261,7 +269,9 @@ impl<const N: usize> PublicSnapshotRing<N> {
         self.entries.push_back(snapshot);
     }
 
-    /// Capture `game`'s public snapshot under `key` and push it into the ring.
+    /// Capture `game`'s public snapshot under `key` and push it into the ring. This is a raw
+    /// FIFO push: repeated calls within the same Ante each take a slot and may evict older
+    /// Ante entries. Use [`Self::record_ante_if_changed`] for one snapshot per Ante.
     pub fn capture_and_push(&mut self, game: &Game, key: u64) -> Option<&PublicSnapshot> {
         if N == 0 {
             self.evicted = self.evicted.saturating_add(1);
@@ -272,7 +282,8 @@ impl<const N: usize> PublicSnapshotRing<N> {
     }
 
     /// Capture and push only when the ring is empty or `game`'s public ante differs from the
-    /// newest stored snapshot, for recording ante transitions.
+    /// newest stored snapshot, for recording ante transitions. Repeated rounds/branch points
+    /// within the same Ante return `None` and do not evict older Ante snapshots.
     pub fn record_ante_if_changed(&mut self, game: &Game, key: u64) -> Option<&PublicSnapshot> {
         let ante = float_to_u32(game.gs.round_resets.ante);
         if self.entries.back().is_some_and(|entry| entry.ante == ante) {
@@ -281,7 +292,8 @@ impl<const N: usize> PublicSnapshotRing<N> {
         self.capture_and_push(game, key)
     }
 
-    /// Remove every stored snapshot. The eviction counter is preserved.
+    /// Remove every stored snapshot. Call this on new-episode reset so snapshots from a prior
+    /// run cannot remain in the ring. The eviction counter is preserved.
     pub fn clear(&mut self) {
         self.entries.clear();
     }

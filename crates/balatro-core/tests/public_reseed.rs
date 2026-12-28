@@ -360,6 +360,87 @@ fn multi_ante_ring_stores_only_recent_three_and_restores_public_views() {
 }
 
 #[test]
+fn recent_ante_ring_keeps_older_antes_across_same_ante_rounds_and_clears_on_new_episode() {
+    let mut ring = RecentAnteRing::new();
+    let mut views = Vec::new();
+    for ante in 2..=4 {
+        let mut game = new_game(&format!("PUBLIC_ANTE_ROUNDS_{ante}"));
+        game.debug_set(SetField::Ante(f64::from(ante)));
+        game.debug_set(SetField::Round(1.0));
+        views.push((ante, game.player_view(KEY)));
+        ring.record_ante_if_changed(&game, KEY)
+            .expect("first snapshot of each ante");
+    }
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring.evicted(), 0);
+
+    // Repeated rounds/branch points in the same Ante must not push or evict older Antes.
+    let mut same_ante = new_game("PUBLIC_ANTE_4_REPEAT");
+    same_ante.debug_set(SetField::Ante(4.0));
+    for round in 2..=6 {
+        same_ante.debug_set(SetField::Round(f64::from(round)));
+        assert!(
+            ring.record_ante_if_changed(&same_ante, KEY).is_none(),
+            "round {round} in Ante 4 must not create a duplicate snapshot"
+        );
+    }
+    assert_eq!(ring.len(), 3);
+    assert_eq!(
+        ring.evicted(),
+        0,
+        "older Antes must not be prematurely evicted"
+    );
+    assert_eq!(
+        ring.iter().map(PublicSnapshot::ante).collect::<Vec<_>>(),
+        vec![2, 3, 4]
+    );
+    let restored_ante_2 = ring
+        .restore(0, "PUBLIC_ANTE_SEED")
+        .expect("restore oldest retained Ante");
+    assert_same_public_view(&views[0].1, &restored_ante_2, "retained Ante 2 view");
+
+    // A new Ante evicts only the oldest Ante (FIFO), retaining the recent three Antes.
+    same_ante.debug_set(SetField::Ante(5.0));
+    same_ante.debug_set(SetField::Round(1.0));
+    assert!(ring.record_ante_if_changed(&same_ante, KEY).is_some());
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring.evicted(), 1);
+    assert_eq!(
+        ring.iter().map(PublicSnapshot::ante).collect::<Vec<_>>(),
+        vec![3, 4, 5]
+    );
+
+    // Raw capture_and_push is FIFO and may evict within one Ante; documented behavior.
+    let mut raw = PublicSnapshotRing::<2>::new();
+    let mut raw_game = new_game("PUBLIC_RAW_SAME_ANTE");
+    raw_game.debug_set(SetField::Ante(4.0));
+    for round in 1..=3 {
+        raw_game.debug_set(SetField::Round(f64::from(round)));
+        raw.capture_and_push(&raw_game, KEY).expect("raw push");
+    }
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw.evicted(), 1);
+
+    // New-episode reset uses explicit clear() so prior-run snapshots cannot remain.
+    ring.clear();
+    assert!(ring.is_empty());
+    assert!(ring.newest().is_none());
+    assert!(ring.restore_newest("PUBLIC_ANTE_SEED_2").is_none());
+    assert_eq!(ring.capacity(), 3);
+    let mut new_episode = new_game("PUBLIC_NEW_EPISODE");
+    new_episode.debug_set(SetField::Ante(2.0));
+    ring.record_ante_if_changed(&new_episode, KEY)
+        .expect("new episode first snapshot");
+    assert_eq!(ring.len(), 1);
+    assert_eq!(ring.newest().map(PublicSnapshot::ante), Some(2));
+    assert!(
+        ring.newest()
+            .is_some_and(|snap| !same_view(snap.view(), &views[0].1)),
+        "new episode ring must not contain prior-run snapshot state"
+    );
+}
+
+#[test]
 fn public_snapshot_from_view_rejects_malformed_documents() {
     let mut bad = new_game("PUBLIC_BAD_VIEW").player_view(KEY);
     bad["format"] = serde_json::json!("jackdaw.player_view/0");
