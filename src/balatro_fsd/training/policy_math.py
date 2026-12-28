@@ -1384,9 +1384,10 @@ def finalize_rollout_gae_arrays(
         value_std_used = update_running_std(
             value_std_state, mc_returns, min_std=float(value_std_min)
         )
-    rewards_norm = (np.asarray(rewards_raw, dtype=np.float32).reshape(-1) / float(value_std_used)).astype(
-        np.float32
-    )
+    rewards_norm = (
+        np.asarray(rewards_raw, dtype=np.float32).reshape(-1)
+        / float(value_std_used)
+    ).astype(np.float32)
     split_requested = gae_lambda_combat is not None or gae_lambda_macro is not None
     actions_2d = (
         np.asarray(actions, dtype=np.int64).reshape(env_n, steps)
