@@ -380,6 +380,95 @@ class ReprHealthCollector:
 PWIN_CALIB_HIGH_ECE_THRESHOLD = 0.08
 
 
+def binary_calibration_metrics(
+    probs: Any,
+    targets: Any,
+    *,
+    valid_mask: Any | None = None,
+    num_bins: int = 10,
+) -> dict[str, Any]:
+    """Compute step-weighted 10-bin ECE/Brier/means for binary predictions.
+
+    Matches :class:`ValueCalibrationTracker` bin assignment
+    (``min(num_bins - 1, int(p * num_bins))``) but works on flat row arrays
+    (used for full-episode p_win labels during training). Returns
+    ``ece``/``brier``/means as ``None`` when no valid rows exist.
+    """
+    import numpy as np
+
+    p = np.asarray(probs, dtype=np.float64).reshape(-1)
+    y = np.asarray(targets, dtype=np.float64).reshape(-1)
+    if p.shape != y.shape:
+        raise ValueError(
+            f"probs/targets shape mismatch: {p.shape} vs {y.shape}"
+        )
+    if valid_mask is not None:
+        m = np.asarray(valid_mask).reshape(-1).astype(bool, copy=False)
+        if m.shape != p.shape:
+            raise ValueError(
+                f"valid_mask shape mismatch: {m.shape} vs {p.shape}"
+            )
+        p = p[m]
+        y = y[m]
+    finite = np.isfinite(p) & np.isfinite(y)
+    p = np.clip(p[finite], 0.0, 1.0)
+    y = y[finite]
+    n = int(p.shape[0])
+    if n <= 0:
+        return {
+            "ece": None,
+            "brier": None,
+            "mean_pred": None,
+            "mean_target": None,
+            "n_valid": 0,
+        }
+    bins = max(2, int(num_bins))
+    bin_idx = np.minimum(bins - 1, np.floor(p * bins).astype(np.int64))
+    bin_cnt = np.bincount(bin_idx, minlength=bins).astype(np.float64)
+    bin_pred = np.bincount(bin_idx, weights=p, minlength=bins)
+    bin_win = np.bincount(bin_idx, weights=y, minlength=bins)
+    ece = 0.0
+    for bi in range(bins):
+        c = bin_cnt[bi]
+        if c > 0.0:
+            ece += (c / float(n)) * abs(
+                (bin_win[bi] / c) - (bin_pred[bi] / c)
+            )
+    brier = float(np.mean((p - y) ** 2))
+    return {
+        "ece": float(ece),
+        "brier": brier,
+        "mean_pred": float(np.mean(p)),
+        "mean_target": float(np.mean(y)),
+        "n_valid": n,
+    }
+
+
+def pwin_advantage_gate_passed(
+    ece: float | None,
+    *,
+    threshold: float = PWIN_CALIB_HIGH_ECE_THRESHOLD,
+    n_valid: int = 0,
+    min_valid: int = 1,
+) -> bool:
+    """Calibration gate for p_win-based advantage: pass only when ECE <= threshold.
+
+    Missing/non-finite ECE, too few valid full-episode labels, or ECE strictly
+    above threshold all return False (caller falls back to GAE advantages).
+    """
+    if int(n_valid) < max(1, int(min_valid)):
+        return False
+    if ece is None:
+        return False
+    try:
+        val = float(ece)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(val):
+        return False
+    return bool(val <= float(threshold))
+
+
 class ValueCalibrationTracker:
     """Computes 10-bin ECE and Brier calibration metrics vs episode win/loss.
 

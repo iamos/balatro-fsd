@@ -1092,6 +1092,22 @@ def clipped_value_loss(
     ).mean()
 
 
+def public_private_consistency_loss(
+    value_priv: torch.Tensor,
+    value_pub: torch.Tensor,
+) -> torch.Tensor:
+    """fp32 MSE consistency loss pulling private critic toward detached public critic.
+
+    Public value is the inference-consistent head; detaching it prevents private
+    privileged inputs from dragging the public head while still removing private
+    value drift relative to public V(s).
+    """
+    return F.mse_loss(
+        value_priv.float().reshape(-1),
+        value_pub.detach().float().reshape(-1),
+    )
+
+
 def linear_lr_factor(progress: float, min_frac: float) -> float:
     """Linear LR multiplier from 1.0 at progress=0 down to ``min_frac`` at progress=1."""
     p = min(1.0, max(0.0, float(progress)))
@@ -1182,6 +1198,9 @@ def update_running_std(
     return float(std)
 
 
+PLAY_HAND_ACTION_ID = 3
+
+
 def compute_gae_2d(
     rewards: np.ndarray,
     values: np.ndarray,
@@ -1193,13 +1212,24 @@ def compute_gae_2d(
     phase_idx: np.ndarray | None = None,
     gae_lambda_combat: float | None = None,
     gae_lambda_macro: float | None = None,
+    actions_2d: np.ndarray | None = None,
+    hand_consuming_2d: np.ndarray | None = None,
+    play_action_id: int = PLAY_HAND_ACTION_ID,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized 2D ``[n_envs, steps]`` float64 GAE (0-ULP identical to scalar loop).
 
-    When ``phase_idx`` and at least one of ``gae_lambda_combat`` / ``gae_lambda_macro``
-    are supplied (and differ from ``gae_lambda``), applies ``gae_lambda_combat`` to
-    selecting-hand steps (``phase_idx == 1``) and ``gae_lambda_macro`` to Shop/Pack/
-    Blind-select boundaries. ``gamma`` is left untouched.
+    Two-timescale lambda splitting (when ``gae_lambda_combat`` /
+    ``gae_lambda_macro`` differ from ``gae_lambda``) is classified by the
+    hand-consumption transition class, action-agnostically:
+
+    - ``hand_consuming_2d`` (bool) if supplied: True -> combat lambda, else macro.
+    - ``actions_2d`` if supplied: hand-consuming iff action equals
+      ``play_action_id`` (PlayHand=3); all other actions (including
+      selecting-hand SellJoker / Discard / consumables) use macro lambda.
+    - Legacy fallback: ``phase_idx == 1`` (selecting-hand) if only ``phase_idx``
+      is supplied, preserving pre-transition-class behavior bit-for-bit.
+
+    ``gamma`` is left untouched.
     """
     r2 = np.asarray(rewards, dtype=np.float64)
     v2 = np.asarray(values, dtype=np.float64)
@@ -1214,8 +1244,10 @@ def compute_gae_2d(
     use_split_lam = False
     lam_c = float(gae_lambda)
     lam_m = float(gae_lambda)
-    if phase_idx is not None and (
+    if (
         gae_lambda_combat is not None or gae_lambda_macro is not None
+    ) and (
+        hand_consuming_2d is not None or actions_2d is not None or phase_idx is not None
     ):
         lam_c = float(gae_lambda if gae_lambda_combat is None else gae_lambda_combat)
         lam_m = float(gae_lambda if gae_lambda_macro is None else gae_lambda_macro)
@@ -1225,16 +1257,32 @@ def compute_gae_2d(
     v_f = np.asarray(values, dtype=np.float32).astype(np.float64)
     nv_f = np.asarray(next_values, dtype=np.float32).astype(np.float64)
     if use_split_lam:
-        p2 = np.asarray(phase_idx, dtype=np.int64)
-        if p2.shape != r2.shape:
-            raise ValueError(
-                f"GAE 2D phase_idx shape mismatch: got {p2.shape}, expected {r2.shape}"
-            )
+        if hand_consuming_2d is not None:
+            hand_consuming = np.asarray(hand_consuming_2d, dtype=bool)
+            if hand_consuming.shape != r2.shape:
+                raise ValueError(
+                    "GAE 2D hand_consuming_2d shape mismatch: "
+                    f"got {hand_consuming.shape}, expected {r2.shape}"
+                )
+        elif actions_2d is not None:
+            a2 = np.asarray(actions_2d, dtype=np.int64)
+            if a2.shape != r2.shape:
+                raise ValueError(
+                    f"GAE 2D actions_2d shape mismatch: got {a2.shape}, expected {r2.shape}"
+                )
+            hand_consuming = a2 == int(play_action_id)
+        else:
+            p2 = np.asarray(phase_idx, dtype=np.int64)
+            if p2.shape != r2.shape:
+                raise ValueError(
+                    f"GAE 2D phase_idx shape mismatch: got {p2.shape}, expected {r2.shape}"
+                )
+            hand_consuming = p2 == 1
         gl_c = g * lam_c
         gl_m = g * lam_m
         for t in range(steps - 1, -1, -1):
             delta = r_f[:, t] + g * nv_f[:, t] - v_f[:, t]
-            gl_t = np.where(p2[:, t] == 1, gl_c, gl_m)
+            gl_t = np.where(hand_consuming[:, t], gl_c, gl_m)
             last_adv = np.where(d2[:, t], delta, delta + gl_t * last_adv)
             adv2[:, t] = last_adv.astype(np.float32)
     else:
@@ -1245,6 +1293,142 @@ def compute_gae_2d(
             adv2[:, t] = last_adv.astype(np.float32)
     returns2 = adv2 + np.asarray(values, dtype=np.float32)
     return adv2, returns2
+
+
+def finalize_rollout_gae_arrays(
+    *,
+    rewards_raw: np.ndarray,
+    values_baseline: np.ndarray,
+    dones: np.ndarray,
+    truncated: np.ndarray | None = None,
+    phase_idx: np.ndarray | None = None,
+    actions: np.ndarray | None = None,
+    n_envs: int,
+    steps_per_env: int,
+    bootstrap: np.ndarray,
+    gamma: float,
+    gae_lambda: float,
+    gae_lambda_combat: float | None = None,
+    gae_lambda_macro: float | None = None,
+    value_std: float = 1.0,
+    value_std_state: dict[str, Any] | None = None,
+    value_std_min: float = 1.0e-3,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Array-level rollout GAE finalizer with public-baseline and transition-class lambda support.
+
+    Default behavior (``actions=None``, no overridden ``values_baseline``) is
+    bit-identical to the collector's ``finalize_rollout_gae`` for legacy buffers
+    without a per-step ``truncated`` mask. ``values_baseline`` may be a public
+    critic baseline (``V_pub(s)``) while rewards/returns/truncation semantics stay
+    unchanged; ``actions`` switches two-timescale lambda splitting to the
+    hand-consumption transition class (PlayHand=3 -> combat lambda, all other
+    actions -> macro lambda).
+    """
+    env_n = int(n_envs)
+    steps = int(steps_per_env)
+    dones_bool = np.asarray(dones, dtype=bool).reshape(-1)
+    n = int(dones_bool.shape[0])
+    if env_n <= 0 or steps <= 0 or n != env_n * steps:
+        raise ValueError(
+            f"GAE layout mismatch: size={n} n_envs={env_n} steps_per_env={steps}"
+        )
+    rewards_arr = np.asarray(rewards_raw, dtype=np.float32).reshape(-1)
+    values_arr = np.asarray(values_baseline, dtype=np.float32).reshape(-1)
+    if rewards_arr.shape[0] != n or values_arr.shape[0] != n:
+        raise ValueError(
+            f"GAE rewards/values length mismatch: rewards={rewards_arr.shape[0]} "
+            f"values={values_arr.shape[0]} expected={n}"
+        )
+    boot = np.asarray(bootstrap, dtype=np.float32).reshape(-1)
+    if boot.shape[0] != env_n:
+        raise ValueError(
+            f"bootstrap length mismatch: got {boot.shape[0]}, expected {env_n}"
+        )
+    if truncated is not None:
+        truncated_bool = np.asarray(truncated, dtype=bool).reshape(-1)
+        if truncated_bool.shape != dones_bool.shape:
+            raise ValueError(
+                f"truncated mask shape {truncated_bool.shape} != dones shape "
+                f"{dones_bool.shape}"
+            )
+    else:
+        truncated_bool = np.zeros(n, dtype=bool)
+    values = values_arr.astype(np.float32, copy=False)
+    values_2d = values.reshape(env_n, steps)
+    dones_2d = dones_bool.reshape(env_n, steps)
+    truncated_2d = truncated_bool.reshape(env_n, steps)
+    # TimeLimit truncation is not a true terminal: bootstrap V(s') from the next
+    # recorded value (or rollout-tail bootstrap) instead of zeroing the TD target.
+    terminal_2d = dones_2d & ~truncated_2d
+    next_2d = np.zeros_like(values_2d)
+    if steps > 1:
+        next_2d[:, :-1] = np.where(terminal_2d[:, :-1], 0.0, values_2d[:, 1:])
+    next_2d[:, -1] = np.where(terminal_2d[:, -1], 0.0, boot)
+    gae_dones = dones_2d.copy()
+    gae_dones[:, -1] = True
+    value_std_used = float(value_std)
+    mc_return_std: float | None = None
+    if value_std_state is not None:
+        raw_rewards_scale = np.asarray(rewards_raw, dtype=np.float32).reshape(-1)
+        mc_returns = np.zeros(n, dtype=np.float32)
+        future = np.zeros(env_n, dtype=np.float32)
+        env_rows = np.arange(env_n, dtype=np.int64) * steps
+        for t in range(steps - 1, -1, -1):
+            idx_t = env_rows + t
+            g_t = raw_rewards_scale[idx_t] + np.where(
+                dones_2d[:, t], 0.0, float(gamma) * future
+            )
+            mc_returns[idx_t] = g_t
+            future = g_t.astype(np.float32, copy=False)
+        mc_return_std = float(np.std(mc_returns))
+        value_std_used = update_running_std(
+            value_std_state, mc_returns, min_std=float(value_std_min)
+        )
+    rewards_norm = (np.asarray(rewards_raw, dtype=np.float32).reshape(-1) / float(value_std_used)).astype(
+        np.float32
+    )
+    split_requested = gae_lambda_combat is not None or gae_lambda_macro is not None
+    actions_2d = (
+        np.asarray(actions, dtype=np.int64).reshape(env_n, steps)
+        if (split_requested and actions is not None)
+        else None
+    )
+    phase_2d = (
+        np.asarray(phase_idx, dtype=np.int64).reshape(env_n, steps)
+        if (split_requested and phase_idx is not None)
+        else None
+    )
+    if actions_2d is None and phase_2d is None and split_requested:
+        # No classifier supplied: fall back to scalar lambda exactly as legacy.
+        phase_2d = None
+    adv_2d, ret_2d = compute_gae_2d(
+        rewards_norm.reshape(env_n, steps),
+        values_2d,
+        gae_dones,
+        next_2d.astype(np.float32, copy=False),
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        phase_idx=phase_2d,
+        gae_lambda_combat=gae_lambda_combat,
+        gae_lambda_macro=gae_lambda_macro,
+        actions_2d=actions_2d,
+    )
+    advantages = adv_2d.reshape(-1)
+    returns = ret_2d.reshape(-1)
+    stats: dict[str, Any] = {
+        "returns_mean_norm": round(float(np.mean(returns)), 6) if n else 0.0,
+        "returns_std_norm": round(float(np.std(returns)), 6) if n else 0.0,
+        "value_std_used": round(float(value_std_used), 9),
+        "mc_return_std": (
+            round(float(mc_return_std), 9) if mc_return_std is not None else None
+        ),
+        "value_std_state": (
+            {k: float(v) for k, v in value_std_state.items()}
+            if value_std_state is not None
+            else None
+        ),
+    }
+    return advantages, returns, stats
 
 
 def compute_gae(
@@ -1397,6 +1581,312 @@ def compute_undiscounted_win_targets_2d(
     return targets, valid
 
 
+@dataclass
+class PwinEpisodeChunk:
+    """Per-chunk full-episode p_win labels plus cross-chunk settlement events.
+
+    ``targets``/``valid`` match :func:`compute_undiscounted_win_targets_2d` for rows
+    whose episode terminates inside this chunk. ``settled_keys``/``settled_targets``
+    propagate the terminal outcome backward to rows cached from earlier chunks, and
+    ``discarded_keys`` drops prior rows whose episode ended with a truncated tail
+    (unknown outcome, never labelled as loss). ``unresolved_mask`` marks current
+    rows belonging to an episode still in progress at chunk end.
+    """
+
+    targets: np.ndarray
+    valid: np.ndarray
+    row_keys: np.ndarray
+    settled_envs: np.ndarray
+    settled_targets: np.ndarray
+    settled_keys: list[np.ndarray]
+    discarded_envs: np.ndarray
+    discarded_keys: list[np.ndarray]
+    unresolved_mask: np.ndarray
+
+
+class PwinEpisodeTracker:
+    """Cross-chunk undiscounted win label bridge (public-state-only bookkeeping).
+
+    Rollout chunks contain only 128 steps per env, so episodes spanning chunks never
+    receive a terminal p_win label. This tracker identifies the ongoing episode per
+    env, assigns unique row keys (no state/RNG/privileged data), and reports which
+    prior rows settle with a 0/1 outcome, which are discarded by truncation, and
+    which current rows remain unresolved for future replay.
+    """
+
+    def __init__(self, n_envs: int, *, win_reward_threshold: float = 0.5) -> None:
+        n_env = int(n_envs)
+        if n_env <= 0:
+            raise ValueError(f"n_envs must be > 0, got {n_envs}")
+        self.n_envs = n_env
+        self.win_reward_threshold = float(win_reward_threshold)
+        self._pending_keys: list[list[int]] = [[] for _ in range(n_env)]
+        self._next_key = 0
+
+    @property
+    def pending_rows(self) -> int:
+        return int(sum(len(keys) for keys in self._pending_keys))
+
+    def observe_chunk(
+        self,
+        dones_2d: np.ndarray,
+        rewards_2d: np.ndarray,
+        truncated_2d: np.ndarray | None = None,
+    ) -> PwinEpisodeChunk:
+        dones = np.asarray(dones_2d, dtype=bool)
+        rewards = np.asarray(rewards_2d, dtype=np.float32)
+        truncated = (
+            np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
+        )
+        if dones.ndim != 2:
+            raise ValueError(f"dones_2d must be 2D, got shape {dones.shape}")
+        if rewards.shape != dones.shape:
+            raise ValueError(
+                f"rewards_2d shape {rewards.shape} != dones_2d shape {dones.shape}"
+            )
+        if truncated is not None and truncated.shape != dones.shape:
+            raise ValueError(
+                f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}"
+            )
+        n_env, steps = int(dones.shape[0]), int(dones.shape[1])
+        if n_env != self.n_envs:
+            raise ValueError(
+                f"PwinEpisodeTracker env count mismatch: got {n_env}, expected {self.n_envs}"
+            )
+        targets, valid = compute_undiscounted_win_targets_2d(
+            dones, rewards, truncated_2d=truncated
+        )
+        row_keys = np.arange(
+            self._next_key, self._next_key + n_env * steps, dtype=np.int64
+        ).reshape(n_env, steps)
+        self._next_key += n_env * steps
+
+        settled_envs: list[int] = []
+        settled_targets: list[float] = []
+        settled_keys: list[np.ndarray] = []
+        discarded_envs: list[int] = []
+        discarded_keys: list[np.ndarray] = []
+        unresolved_mask = np.zeros((n_env, steps), dtype=bool)
+
+        for e in range(n_env):
+            pending = list(self._pending_keys[e])
+            done_ts = np.nonzero(dones[e])[0]
+            if pending and done_ts.size > 0:
+                t_first = int(done_ts[0])
+                is_trunc = bool(truncated[e, t_first]) if truncated is not None else False
+                keys_arr = np.asarray(pending, dtype=np.int64)
+                if is_trunc:
+                    discarded_envs.append(e)
+                    discarded_keys.append(keys_arr)
+                else:
+                    outcome = (
+                        1.0
+                        if float(rewards[e, t_first]) > self.win_reward_threshold
+                        else 0.0
+                    )
+                    settled_envs.append(e)
+                    settled_targets.append(outcome)
+                    settled_keys.append(keys_arr)
+                pending = []
+            start = int(done_ts[-1]) + 1 if done_ts.size > 0 else 0
+            if start < steps:
+                unresolved_mask[e, start:] = True
+                pending.extend(int(k) for k in row_keys[e, start:])
+            self._pending_keys[e] = pending
+
+        return PwinEpisodeChunk(
+            targets=targets,
+            valid=valid,
+            row_keys=row_keys,
+            settled_envs=np.asarray(settled_envs, dtype=np.int64),
+            settled_targets=np.asarray(settled_targets, dtype=np.float32),
+            settled_keys=settled_keys,
+            discarded_envs=np.asarray(discarded_envs, dtype=np.int64),
+            discarded_keys=discarded_keys,
+            unresolved_mask=unresolved_mask,
+        )
+
+
+def _uniform_subsample_indices(n: int, cap: int) -> np.ndarray:
+    n_i = int(n)
+    cap_i = int(cap)
+    if cap_i <= 0:
+        raise ValueError(f"cap must be > 0, got {cap}")
+    if n_i <= cap_i:
+        return np.arange(max(0, n_i), dtype=np.int64)
+    return np.unique(
+        np.rint(np.linspace(0.0, float(n_i - 1), cap_i)).astype(np.int64)
+    )
+
+
+class PwinReplayCache:
+    """Bounded per-env cache of public-state feature rows for full-episode p_win replay.
+
+    Feature blocks are plain dicts of numpy arrays with a shared leading row axis
+    (e.g. ``{"global": [m, D], "group.hand": [m, S, d], "cat_ids": [m, ...],
+    "pad_mask": [m, T]}``). No privileged features are accepted or stored. Each env
+    holds at most one ongoing episode's pending rows; settle events emit all cached
+    rows for that env with the new 0/1 target, truncation discards them, and
+    unresolved rows are appended (uniformly subsampled when over the per-env cap).
+    """
+
+    def __init__(
+        self,
+        n_envs: int,
+        *,
+        max_pending_per_env: int = 128,
+        max_replay_rows: int = 4096,
+    ) -> None:
+        n_env = int(n_envs)
+        if n_env <= 0:
+            raise ValueError(f"n_envs must be > 0, got {n_envs}")
+        if int(max_pending_per_env) <= 0:
+            raise ValueError(
+                f"max_pending_per_env must be > 0, got {max_pending_per_env}"
+            )
+        if int(max_replay_rows) <= 0:
+            raise ValueError(f"max_replay_rows must be > 0, got {max_replay_rows}")
+        self.n_envs = n_env
+        self.max_pending_per_env = int(max_pending_per_env)
+        self.max_replay_rows = int(max_replay_rows)
+        self._pending: list[list[dict[str, np.ndarray]]] = [[] for _ in range(n_env)]
+        self._pending_rows: list[int] = [0] * n_env
+
+    @property
+    def pending_rows(self) -> int:
+        return int(sum(self._pending_rows))
+
+    @staticmethod
+    def _row_count(block: dict[str, np.ndarray]) -> int:
+        if not block:
+            return 0
+        first = next(iter(block.values()))
+        return int(first.shape[0])
+
+    @staticmethod
+    def _concat_blocks(
+        blocks: list[dict[str, np.ndarray]],
+    ) -> dict[str, np.ndarray]:
+        if not blocks:
+            return {}
+        keys = tuple(blocks[0].keys())
+        for block in blocks[1:]:
+            if tuple(block.keys()) != keys:
+                raise ValueError(
+                    "PwinReplayCache feature keys mismatch across blocks: "
+                    f"{keys} vs {tuple(block.keys())}"
+                )
+        out: dict[str, np.ndarray] = {}
+        for k in keys:
+            parts = [block[k] for block in blocks]
+            out[k] = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+        return out
+
+    def clear_env(self, env: int) -> None:
+        e = int(env)
+        if 0 <= e < self.n_envs:
+            self._pending[e] = []
+            self._pending_rows[e] = 0
+
+    def append_env(self, env: int, block: dict[str, np.ndarray] | None) -> None:
+        e = int(env)
+        if e < 0 or e >= self.n_envs:
+            raise ValueError(f"env index out of range: {env}")
+        if block is None:
+            return
+        n_rows = self._row_count(block)
+        if n_rows <= 0:
+            return
+        if "privileged" in block:
+            raise ValueError("PwinReplayCache refuses privileged features")
+        copied = {k: np.asarray(v) for k, v in block.items()}
+        for k, arr in copied.items():
+            if arr.shape[0] != n_rows:
+                raise ValueError(
+                    f"feature {k!r} row count {arr.shape[0]} != {n_rows}"
+                )
+        blocks = self._pending[e]
+        if blocks and tuple(blocks[0].keys()) != tuple(copied.keys()):
+            raise ValueError(
+                "PwinReplayCache feature keys mismatch for env "
+                f"{e}: {tuple(blocks[0].keys())} vs {tuple(copied.keys())}"
+            )
+        blocks.append(copied)
+        self._pending_rows[e] += n_rows
+        if self._pending_rows[e] > self.max_pending_per_env:
+            merged = self._concat_blocks(blocks)
+            idx = _uniform_subsample_indices(
+                self._row_count(merged), self.max_pending_per_env
+            )
+            sub = {k: v[idx] for k, v in merged.items()}
+            self._pending[e] = [sub]
+            self._pending_rows[e] = int(self._row_count(sub))
+
+    def consume_chunk(
+        self,
+        *,
+        settled_envs: np.ndarray,
+        settled_targets: np.ndarray,
+        discarded_envs: np.ndarray,
+        new_env_blocks: dict[int, dict[str, np.ndarray]] | None = None,
+    ) -> dict[str, np.ndarray] | None:
+        s_envs = np.asarray(settled_envs, dtype=np.int64).reshape(-1)
+        s_targets = np.asarray(settled_targets, dtype=np.float32).reshape(-1)
+        if s_envs.shape[0] != s_targets.shape[0]:
+            raise ValueError(
+                f"settled_envs/settled_targets length mismatch: "
+                f"{s_envs.shape[0]} vs {s_targets.shape[0]}"
+            )
+        replay_blocks: list[dict[str, np.ndarray]] = []
+        replay_targets: list[np.ndarray] = []
+        for e_raw, t_raw in zip(s_envs, s_targets, strict=False):
+            e = int(e_raw)
+            blocks = self._pending[e] if 0 <= e < self.n_envs else []
+            if blocks:
+                merged = self._concat_blocks(blocks)
+                n_rows = self._row_count(merged)
+                replay_blocks.append(merged)
+                replay_targets.append(
+                    np.full(n_rows, float(t_raw), dtype=np.float32)
+                )
+            self.clear_env(e)
+        for e_raw in np.asarray(discarded_envs, dtype=np.int64).reshape(-1):
+            self.clear_env(int(e_raw))
+        if new_env_blocks:
+            for e_raw, block in new_env_blocks.items():
+                self.append_env(int(e_raw), block)
+        if not replay_blocks:
+            return None
+        keys = tuple(replay_blocks[0].keys())
+        for block in replay_blocks[1:]:
+            if tuple(block.keys()) != keys:
+                raise ValueError(
+                    "PwinReplayCache replay feature keys mismatch: "
+                    f"{keys} vs {tuple(block.keys())}"
+                )
+        merged_features: dict[str, np.ndarray] = {
+            k: (
+                np.concatenate([b[k] for b in replay_blocks], axis=0)
+                if len(replay_blocks) > 1
+                else replay_blocks[0][k]
+            )
+            for k in keys
+        }
+        targets = (
+            np.concatenate(replay_targets, axis=0)
+            if len(replay_targets) > 1
+            else replay_targets[0]
+        )
+        n_total = int(targets.shape[0])
+        if n_total > self.max_replay_rows:
+            idx = _uniform_subsample_indices(n_total, self.max_replay_rows)
+            merged_features = {k: v[idx] for k, v in merged_features.items()}
+            targets = targets[idx]
+        out: dict[str, np.ndarray] = dict(merged_features)
+        out["targets"] = targets.astype(np.float32, copy=False)
+        return out
+
+
 def compute_mc_pwin_advantages_2d(
     dones_2d: np.ndarray,
     rewards_2d: np.ndarray,
@@ -1500,6 +1990,50 @@ class TeacherKlSchedule:
             ),
             min_beta=float(state.get("min_beta", 0.0)),
         )
+
+
+def physical_return_value_support(
+    loss_terminal_score_coef: float = 0.0,
+    *,
+    v_max: float = 1.0,
+) -> tuple[float, float]:
+    """Return the physical return support ``[-loss_terminal_score_coef, v_max]``.
+
+    Round rewards are win ``+1.0`` or terminal-loss penalty in
+    ``[-loss_terminal_score_coef, 0]`` (and zero otherwise), so discounted returns
+    lie inside this interval. ``loss_terminal_score_coef`` must be finite >= 0.
+    """
+    coef = float(loss_terminal_score_coef)
+    hi = float(v_max)
+    if not math.isfinite(coef) or coef < 0.0:
+        raise ValueError(
+            f"loss_terminal_score_coef must be finite and >= 0, got {loss_terminal_score_coef}"
+        )
+    if not math.isfinite(hi) or hi <= -coef:
+        raise ValueError(
+            f"Invalid physical value support [{-coef}, {hi}] (v_max must be > -coef)"
+        )
+    return (-coef, hi)
+
+
+def value_support_covers_physical_returns(
+    vmin: float,
+    vmax: float,
+    loss_terminal_score_coef: float = 0.0,
+    *,
+    v_max: float = 1.0,
+    atol: float = 1.0e-6,
+) -> bool:
+    """Whether HL-Gauss support ``[vmin, vmax]`` covers the physical return range."""
+    lo = float(vmin)
+    hi = float(vmax)
+    if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+        return False
+    target_lo, target_hi = physical_return_value_support(
+        loss_terminal_score_coef, v_max=v_max
+    )
+    tol = max(0.0, float(atol))
+    return bool(lo <= target_lo + tol and hi >= target_hi - tol)
 
 
 def hl_gauss_bin_edges_and_centers(

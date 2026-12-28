@@ -75,8 +75,20 @@ from balatro_fsd.training.exit_distill import (
     compute_exit_ce_loss_and_acc,
 )
 from balatro_fsd.training.policy_math import (
+    PwinEpisodeTracker,
+    PwinReplayCache,
     compute_aux_survival_targets_2d,
     compute_undiscounted_win_targets_2d,
+    finalize_rollout_gae_arrays,
+    physical_return_value_support,
+    public_private_consistency_loss,
+    slice_token_inputs_for_model,
+    value_support_covers_physical_returns,
+)
+from balatro_fsd.diagnostics.repr_health import (
+    PWIN_CALIB_HIGH_ECE_THRESHOLD,
+    binary_calibration_metrics,
+    pwin_advantage_gate_passed,
 )
 from balatro_fsd.training.shared_ring import (
     AsyncRingSession,
@@ -593,6 +605,399 @@ def _fast_clip_grad_norm_(
     return torch.nn.utils.clip_grad_norm_(parameters, float(max_norm), foreach=True)
 
 
+def _public_value_baseline_enabled(model: Any, args: Any) -> bool:
+    """Use public-state V_pub(s) as the GAE baseline for privileged critics."""
+    return bool(
+        model_uses_privileged_inputs(model)
+        and bool(getattr(args, "public_value_baseline", True))
+    )
+
+
+def collect_public_value_baseline(
+    model: Any,
+    buffer: TokenRolloutBuffer,
+    *,
+    device: torch.device,
+    batch_size: int = 4096,
+) -> np.ndarray:
+    """Evaluate public-state-only critic baseline ``V_pub(s)`` for every buffer row.
+
+    Always calls the model with ``privileged=None`` so privileged critic features
+    never enter the GAE baseline. For dual privileged critics this is the same
+    ``value_pub`` head used at inference; for legacy privileged critics it is the
+    public ``value_head`` path.
+    """
+    n = int(buffer.size)
+    out = np.zeros(n, dtype=np.float32)
+    if n <= 0:
+        return out
+    was_training = bool(model.training)
+    model.eval()
+    bs = max(1, int(batch_size))
+    try:
+        with torch.no_grad():
+            for start in range(0, n, bs):
+                end = min(n, start + bs)
+                idx = np.arange(start, end, dtype=np.int64)
+                batch = buffer.batch_tensors(
+                    idx,
+                    device=device,
+                    include_subsets=False,
+                    include_pointer=False,
+                    include_privileged=False,
+                    include_action_mask=False,
+                )
+                fwd_kwargs: dict[str, Any] = {
+                    "privileged": None,
+                    "compute_aux_heads": False,
+                }
+                if getattr(model, "policy_head_mode", "") == "pointer_v1":
+                    fwd_kwargs["compute_pointer_entity"] = False
+                if bool(getattr(model, "use_physics_skip", False)):
+                    fwd_kwargs["physics_summary"] = batch.get("physics_summary")
+                res = model(
+                    batch["global"],
+                    batch["groups"],
+                    batch["cat_ids"],
+                    batch["pad_mask"],
+                    **fwd_kwargs,
+                )
+                v = res.get("value_pub", res["value"]).reshape(-1).float()
+                out[start:end] = v.detach().cpu().numpy().astype(np.float32, copy=False)
+    finally:
+        if was_training:
+            model.train()
+    return out
+
+
+def _collect_public_bootstrap_value(
+    model: Any,
+    rollout_state: Any,
+    *,
+    device: torch.device,
+) -> np.ndarray | None:
+    """Compute public ``V_pub(s')`` for rollout-tail env buffers when in-process."""
+    if rollout_state is None:
+        return None
+    for attr in ("global_buf", "group_buf", "cat_buf", "pad_buf"):
+        if not hasattr(rollout_state, attr):
+            return None
+    try:
+        g, groups, cats, pad = native_token_tensors(
+            rollout_state.global_buf,
+            rollout_state.group_buf,
+            rollout_state.cat_buf,
+            rollout_state.pad_buf,
+            device=device,
+            obs_version=str(getattr(rollout_state, "obs_version", "v7")),
+        )
+        fwd_kwargs: dict[str, Any] = {
+            "privileged": None,
+            "compute_aux_heads": False,
+        }
+        if getattr(model, "policy_head_mode", "") == "pointer_v1":
+            fwd_kwargs["compute_pointer_entity"] = False
+        if bool(getattr(model, "use_physics_skip", False)):
+            ps_buf = getattr(rollout_state, "physics_summary_buf", None)
+            if ps_buf is None:
+                return None
+            fwd_kwargs["physics_summary"] = torch.from_numpy(
+                np.ascontiguousarray(ps_buf, dtype=np.float32)
+            ).to(device)
+        was_training = bool(model.training)
+        model.eval()
+        try:
+            with torch.no_grad():
+                res = model(g, groups, cats, pad, **fwd_kwargs)
+                v = res.get("value_pub", res["value"]).reshape(-1).float()
+                return v.detach().cpu().numpy().astype(np.float32, copy=False)
+        finally:
+            if was_training:
+                model.train()
+    except Exception:
+        return None
+
+
+def finalize_rollout_gae_public(
+    buffer: Any,
+    info: dict[str, Any],
+    *,
+    model: Any,
+    args: Any,
+    value_std: float,
+    value_std_state: dict[str, Any] | None,
+    rollout_state: Any | None = None,
+    device: torch.device,
+    batch_size: int = 4096,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Finalize rollout GAE in the learner with public baseline and action-class lambda.
+
+    - For privileged critics, ``V_pub(s)`` (``privileged=None``) replaces the
+      rollout's private ``buffer.values`` as the GAE baseline when
+      ``_public_value_baseline_enabled`` is true (default ON for privileged
+      critics; set ``args.public_value_baseline=False`` to keep legacy private V).
+    - Two-timescale lambda splitting uses the hand-consumption transition class:
+      PlayHand (action 3) -> combat lambda; all other actions (including
+      selecting-hand SellJoker/Discard/consumables) -> macro/long-horizon lambda.
+    - Legacy/trivial configurations route to the exact same array math as the
+      collector finalizer (bit-compatible default path).
+    """
+    n = int(buffer.size)
+    if "_bootstrap_values" not in info:
+        raise RuntimeError(
+            "rollout payload missing deferred bootstrap values; "
+            "collect_rollout_native must run with defer_gae=True"
+        )
+    bootstrap = np.asarray(info.pop("_bootstrap_values"), dtype=np.float32).reshape(-1)
+    public_baseline = _public_value_baseline_enabled(model, args)
+    bootstrap_public: np.ndarray | None = None
+    if public_baseline:
+        baseline_values = collect_public_value_baseline(
+            model, buffer, device=device, batch_size=batch_size
+        )
+        bootstrap_public = _collect_public_bootstrap_value(
+            model, rollout_state, device=device
+        )
+    else:
+        baseline_values = np.asarray(buffer.values[:n], dtype=np.float32)
+    bootstrap_used = (
+        bootstrap_public if bootstrap_public is not None else bootstrap
+    )
+    truncated_raw = getattr(buffer, "truncated", None)
+    truncated_arr = (
+        np.asarray(truncated_raw[:n], dtype=bool).reshape(-1)
+        if truncated_raw is not None
+        else None
+    )
+    phase_raw = getattr(buffer, "phase_idx", None)
+    phase_arr = (
+        np.asarray(phase_raw[:n], dtype=np.int64).reshape(-1)
+        if phase_raw is not None
+        else None
+    )
+    actions_raw = getattr(buffer, "actions", None)
+    actions_arr = (
+        np.asarray(actions_raw[:n], dtype=np.int64).reshape(-1)
+        if actions_raw is not None
+        else None
+    )
+    gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
+    gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
+    n_envs = int(getattr(args, "n_envs", 0) or 0)
+    steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
+    if n_envs <= 0 or steps_per_env <= 0:
+        raise ValueError(
+            f"GAE finalize layout mismatch: n={n} n_envs={n_envs}"
+        )
+    transition_split = bool(
+        actions_arr is not None
+        and (gae_lambda_combat is not None or gae_lambda_macro is not None)
+    )
+    if not public_baseline and not transition_split and gae_lambda_combat is None and gae_lambda_macro is None:
+        # Exact legacy path (collector finalizer) when no new behavior is requested.
+        adv, ret, stats = finalize_rollout_gae(
+            buffer,
+            n_envs=n_envs,
+            steps_per_env=steps_per_env,
+            bootstrap=bootstrap_used,
+            gamma=float(args.gamma),
+            gae_lambda=float(args.gae_lambda),
+            gae_lambda_combat=gae_lambda_combat,
+            gae_lambda_macro=gae_lambda_macro,
+            value_std=float(value_std),
+            value_std_state=(
+                dict(value_std_state) if value_std_state is not None else None
+            ),
+            value_std_min=1.0e-3,
+        )
+    else:
+        adv, ret, stats = finalize_rollout_gae_arrays(
+            rewards_raw=np.asarray(buffer.rewards[:n], dtype=np.float32),
+            values_baseline=baseline_values,
+            dones=np.asarray(buffer.dones[:n], dtype=bool),
+            truncated=truncated_arr,
+            phase_idx=phase_arr,
+            actions=actions_arr,
+            n_envs=n_envs,
+            steps_per_env=steps_per_env,
+            bootstrap=bootstrap_used,
+            gamma=float(args.gamma),
+            gae_lambda=float(args.gae_lambda),
+            gae_lambda_combat=gae_lambda_combat,
+            gae_lambda_macro=gae_lambda_macro,
+            value_std=float(value_std),
+            value_std_state=(
+                dict(value_std_state) if value_std_state is not None else None
+            ),
+            value_std_min=1.0e-3,
+        )
+    info.update(stats)
+    info["public_value_baseline"] = bool(public_baseline)
+    info["public_bootstrap_baseline"] = bool(bootstrap_public is not None)
+    info["transition_class_lambda"] = bool(transition_split)
+    return adv, ret
+
+
+def _extract_pwin_pending_blocks(
+    buffer: Any,
+    unresolved_mask: np.ndarray,
+) -> dict[int, dict[str, np.ndarray]]:
+    """Copy public-state feature rows for unresolved episodes from the rollout buffer."""
+    mask = np.asarray(unresolved_mask, dtype=bool)
+    if mask.ndim != 2:
+        raise ValueError(f"unresolved_mask must be 2D, got shape {mask.shape}")
+    n_envs, steps = int(mask.shape[0]), int(mask.shape[1])
+    blocks: dict[int, dict[str, np.ndarray]] = {}
+    for env in range(n_envs):
+        ts = np.nonzero(mask[env])[0]
+        if ts.size == 0:
+            continue
+        rows = env * steps + ts.astype(np.int64, copy=False)
+        block: dict[str, np.ndarray] = {
+            "global": np.asarray(buffer.global_feats[rows], dtype=np.float32).copy(),
+            "cat_ids": np.asarray(buffer.cat_ids[rows]).astype(
+                np.int32, copy=True
+            ),
+            "pad_mask": np.asarray(buffer.pad_mask[rows], dtype=bool).copy(),
+        }
+        for name in TOKEN_GROUPS:
+            groups = getattr(buffer, "groups", None)
+            if groups is not None and name in groups:
+                block[f"group.{name}"] = np.asarray(
+                    groups[name][rows], dtype=np.float32
+                ).copy()
+        phys = getattr(buffer, "physics_summary", None)
+        if phys is not None:
+            block["physics_summary"] = np.asarray(
+                phys[rows], dtype=np.float32
+            ).copy()
+        blocks[int(env)] = block
+    return blocks
+
+
+def _prepare_pwin_replay_batch_cpu(
+    replay_np: dict[str, np.ndarray],
+    model: Any,
+) -> dict[str, Any]:
+    """Convert cached public-state replay arrays into CPU tensors for PPO updates."""
+    if "targets" not in replay_np:
+        raise ValueError("pwin replay batch requires targets")
+    targets = np.asarray(replay_np["targets"], dtype=np.float32).reshape(-1)
+    n = int(targets.shape[0])
+    if n <= 0:
+        raise ValueError("pwin replay batch is empty")
+    global_t = torch.from_numpy(
+        np.ascontiguousarray(replay_np["global"], dtype=np.float32)
+    )
+    groups: list[torch.Tensor] = []
+    for name in model.token_groups:
+        key = f"group.{name}"
+        if key not in replay_np:
+            raise ValueError(f"pwin replay batch missing public group {name!r}")
+        groups.append(
+            torch.from_numpy(np.ascontiguousarray(replay_np[key], dtype=np.float32))
+        )
+    cat_t = torch.from_numpy(
+        np.ascontiguousarray(replay_np["cat_ids"], dtype=np.int64)
+    )
+    pad_t = torch.from_numpy(
+        np.ascontiguousarray(replay_np["pad_mask"], dtype=bool)
+    )
+    global_t, groups, cat_t, pad_t = slice_token_inputs_for_model(
+        model, global_t, groups, cat_t, pad_t
+    )
+    out: dict[str, Any] = {
+        "global": global_t,
+        "groups": list(groups),
+        "cat_ids": cat_t,
+        "pad_mask": pad_t,
+        "targets": torch.from_numpy(targets),
+    }
+    if bool(getattr(model, "use_physics_skip", False)):
+        phys = replay_np.get("physics_summary")
+        if phys is None:
+            raise ValueError("pwin replay batch missing physics_summary for skip model")
+        out["physics_summary"] = torch.from_numpy(
+            np.ascontiguousarray(phys, dtype=np.float32)
+        )
+    return out
+
+
+def _slice_pwin_replay_batch(
+    replay_batch: dict[str, Any] | None,
+    *,
+    start: int,
+    end: int,
+    offset: int,
+    device: torch.device,
+) -> dict[str, torch.Tensor] | None:
+    if replay_batch is None or end <= start:
+        return None
+    targets = replay_batch["targets"]
+    total = int(targets.shape[0])
+    if total <= 0:
+        return None
+    idx = (torch.arange(int(start), int(end), dtype=torch.long) + int(offset)) % total
+    out: dict[str, torch.Tensor] = {
+        "global": replay_batch["global"].index_select(0, idx).to(
+            device=device, dtype=torch.float32
+        ),
+        "groups": [
+            g.index_select(0, idx).to(device=device, dtype=torch.float32)
+            for g in replay_batch["groups"]
+        ],
+        "cat_ids": replay_batch["cat_ids"].index_select(0, idx).to(
+            device=device, dtype=torch.long
+        ),
+        "pad_mask": replay_batch["pad_mask"].index_select(0, idx).to(
+            device=device, dtype=torch.bool
+        ),
+        "targets": targets.index_select(0, idx).to(
+            device=device, dtype=torch.float32
+        ),
+    }
+    if replay_batch.get("physics_summary") is not None:
+        out["physics_summary"] = replay_batch["physics_summary"].index_select(
+            0, idx
+        ).to(device=device, dtype=torch.float32)
+    return out
+
+
+def _pwin_replay_logits(
+    model: Any,
+    micro: dict[str, torch.Tensor],
+    *,
+    device: torch.device,
+    use_amp: bool,
+) -> torch.Tensor:
+    fwd_kwargs: dict[str, Any] = {
+        "privileged": None,
+        "compute_aux_heads": False,
+    }
+    if getattr(model, "policy_head_mode", "") == "pointer_v1":
+        fwd_kwargs["compute_pointer_entity"] = False
+    if bool(getattr(model, "use_physics_skip", False)):
+        fwd_kwargs["physics_summary"] = micro.get("physics_summary")
+    if use_amp:
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16):
+            out = model(
+                micro["global"],
+                micro["groups"],
+                micro["cat_ids"],
+                micro["pad_mask"],
+                **fwd_kwargs,
+            )
+    else:
+        out = model(
+            micro["global"],
+            micro["groups"],
+            micro["cat_ids"],
+            micro["pad_mask"],
+            **fwd_kwargs,
+        )
+    return out["p_win_calib_logit"].float().reshape(-1)
+
+
 def ppo_update(
     *,
     model: Any,
@@ -617,6 +1022,9 @@ def ppo_update(
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
     pre_p_win_probs: torch.Tensor | None = None,
+    p_win_targets_override: torch.Tensor | None = None,
+    p_win_valid_override: torch.Tensor | None = None,
+    p_win_replay_batch: dict[str, Any] | None = None,
     exit_dataset: ExitDistillationDataset | None = None,
     exit_beta: float = 0.0,
     exit_rng: np.random.Generator | None = None,
@@ -801,31 +1209,47 @@ def ppo_update(
     p_win_targets_t: torch.Tensor | None = None
     p_win_valid_t: torch.Tensor | None = None
     if p_win_active or use_mc_pwin_adv:
-        n_envs_pw = int(getattr(args, "n_envs", 0) or 0)
-        if n_envs_pw > 0 and n % n_envs_pw == 0:
-            steps_pw = n // n_envs_pw
-            trunc_pw_raw = getattr(buffer, "truncated", None)
-            trunc_pw_2d = (
-                np.asarray(trunc_pw_raw[:n], dtype=bool).reshape(n_envs_pw, steps_pw)
-                if trunc_pw_raw is not None
-                else None
-            )
-            pw_t_np, pw_v_np = compute_undiscounted_win_targets_2d(
-                buffer.dones[:n].reshape(n_envs_pw, steps_pw),
-                buffer.rewards[:n].reshape(n_envs_pw, steps_pw),
-                truncated_2d=trunc_pw_2d,
-            )
-            p_win_targets_t = torch.from_numpy(
-                pw_t_np.reshape(n)
-            ).to(device=device, dtype=torch.float32)
-            p_win_valid_t = torch.from_numpy(
-                pw_v_np.reshape(n)
-            ).to(device=device, dtype=torch.float32)
+        if (
+            p_win_targets_override is not None
+            and p_win_valid_override is not None
+            and int(p_win_targets_override.numel()) == int(n)
+            and int(p_win_valid_override.numel()) == int(n)
+        ):
+            p_win_targets_t = p_win_targets_override.detach().to(
+                device=device, dtype=torch.float32
+            ).reshape(n)
+            p_win_valid_t = p_win_valid_override.detach().to(
+                device=device, dtype=torch.float32
+            ).reshape(n)
         else:
-            p_win_active = False
-            use_mc_pwin_adv = False
+            n_envs_pw = int(getattr(args, "n_envs", 0) or 0)
+            if n_envs_pw > 0 and n % n_envs_pw == 0:
+                steps_pw = n // n_envs_pw
+                trunc_pw_raw = getattr(buffer, "truncated", None)
+                trunc_pw_2d = (
+                    np.asarray(trunc_pw_raw[:n], dtype=bool).reshape(n_envs_pw, steps_pw)
+                    if trunc_pw_raw is not None
+                    else None
+                )
+                pw_t_np, pw_v_np = compute_undiscounted_win_targets_2d(
+                    buffer.dones[:n].reshape(n_envs_pw, steps_pw),
+                    buffer.rewards[:n].reshape(n_envs_pw, steps_pw),
+                    truncated_2d=trunc_pw_2d,
+                )
+                p_win_targets_t = torch.from_numpy(
+                    pw_t_np.reshape(n)
+                ).to(device=device, dtype=torch.float32)
+                p_win_valid_t = torch.from_numpy(
+                    pw_v_np.reshape(n)
+                ).to(device=device, dtype=torch.float32)
+            else:
+                p_win_active = False
+                use_mc_pwin_adv = False
 
     mc_adv_valid_t: torch.Tensor | None = None
+    mc_pwin_adv_enabled = False
+    pwin_calib_ece: float | None = None
+    pwin_calib_valid = 0
     if use_mc_pwin_adv and p_win_targets_t is not None and p_win_valid_t is not None:
         if (
             pre_p_win_probs is not None
@@ -874,11 +1298,32 @@ def ppo_update(
                 if was_train_pw:
                     model.train()
             p_win_probs_t = torch.cat(pw_parts, dim=0)
-        mc_adv_valid_t = p_win_valid_t.float()
-        # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on tails.
-        adv_t = (
-            p_win_targets_t.float() - p_win_probs_t.detach().float().clamp(0.0, 1.0)
-        ) * mc_adv_valid_t
+        calib = binary_calibration_metrics(
+            p_win_probs_t.detach().float().cpu().numpy(),
+            p_win_targets_t.detach().float().cpu().numpy(),
+            valid_mask=(p_win_valid_t.detach().float().cpu().numpy() > 0.5),
+            num_bins=10,
+        )
+        pwin_calib_ece = calib["ece"]
+        pwin_calib_valid = int(calib["n_valid"])
+        _thr_raw = getattr(args, "mc_pwin_adv_max_ece", None)
+        _gate_threshold = (
+            PWIN_CALIB_HIGH_ECE_THRESHOLD if _thr_raw is None else float(_thr_raw)
+        )
+        _min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
+        _min_valid = 1 if _min_valid_raw is None else int(_min_valid_raw)
+        if pwin_advantage_gate_passed(
+            pwin_calib_ece,
+            threshold=_gate_threshold,
+            n_valid=pwin_calib_valid,
+            min_valid=_min_valid,
+        ):
+            # Phantom-free undiscounted MC advantage: strictly <= 0 on losing runs, 0 on tails.
+            mc_adv_valid_t = p_win_valid_t.float()
+            adv_t = (
+                p_win_targets_t.float() - p_win_probs_t.detach().float().clamp(0.0, 1.0)
+            ) * mc_adv_valid_t
+            mc_pwin_adv_enabled = True
     cur_ema_warmup_step = int(ema_warmup_step)
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
@@ -1135,6 +1580,9 @@ def ppo_update(
 
                 values = out["value"].float().reshape(-1)
                 val_calib_coef = float(getattr(args, "val_calib_coef", 0.0) or 0.0)
+                consistency_coef = float(
+                    getattr(args, "public_private_consistency_coef", 0.0) or 0.0
+                )
                 val_calib_loss = values.new_zeros(())
                 if hl_targets_all is not None:
                     if (
@@ -1168,6 +1616,14 @@ def ppo_update(
                             )
                             val_calib_loss = val_calib_priv + val_calib_pub
                             value_loss = value_loss + val_calib_coef * val_calib_loss
+                        if consistency_coef > 0.0:
+                            consistency_loss = public_private_consistency_loss(
+                                out["value_priv"], out["value_pub"]
+                            )
+                            val_calib_loss = val_calib_loss + consistency_loss
+                            value_loss = (
+                                value_loss + consistency_coef * consistency_loss
+                            )
                     else:
                         log_probs_v = F.log_softmax(out["value_logits"].float(), dim=-1)
                         value_loss = -(hl_targets_all[sub_idx] * log_probs_v).sum(dim=-1).mean()
@@ -1189,6 +1645,12 @@ def ppo_update(
                         returns_t[sub_idx],
                         float(getattr(args, "value_clip", 0.0)),
                     )
+                    if consistency_coef > 0.0:
+                        consistency_loss = public_private_consistency_loss(
+                            out["value_priv"], out["value_pub"]
+                        )
+                        val_calib_loss = val_calib_loss + consistency_loss
+                        value_loss = value_loss + consistency_coef * consistency_loss
                 else:
                     value_loss = clipped_value_loss(
                         values,
@@ -1369,7 +1831,54 @@ def ppo_update(
                         reduction="none",
                     )
                     pw_mask = p_win_valid_t[sub_idx]
-                    p_win_loss = (pw_bce * pw_mask).sum() / pw_mask.sum().clamp(min=1.0)
+                    pw_loss_sum = (pw_bce * pw_mask).sum()
+                    pw_loss_weight = pw_mask.sum()
+                    replay_total_n = (
+                        int(p_win_replay_batch["targets"].shape[0])
+                        if p_win_replay_batch is not None
+                        else 0
+                    )
+                    if replay_total_n > 0:
+                        n_mb = max(1, (int(n) + minibatch_size - 1) // minibatch_size)
+                        mb_ord = int(start) // minibatch_size
+                        mb_r_start = (mb_ord * replay_total_n) // n_mb
+                        mb_r_end = ((mb_ord + 1) * replay_total_n) // n_mb
+                        n_micro = max(
+                            1, (mb_count + microbatch_size - 1) // microbatch_size
+                        )
+                        micro_ord = int(micro_start) // microbatch_size
+                        micro_r_start = mb_r_start + (
+                            micro_ord * (mb_r_end - mb_r_start)
+                        ) // n_micro
+                        micro_r_end = mb_r_start + (
+                            (micro_ord + 1) * (mb_r_end - mb_r_start)
+                        ) // n_micro
+                        replay_offset = (
+                            int(_epoch) * replay_total_n
+                        ) // max(1, int(args.n_epochs))
+                        rep_micro = _slice_pwin_replay_batch(
+                            p_win_replay_batch,
+                            start=micro_r_start,
+                            end=micro_r_end,
+                            offset=replay_offset,
+                            device=device,
+                        )
+                        if rep_micro is not None:
+                            rep_logits = _pwin_replay_logits(
+                                model,
+                                rep_micro,
+                                device=device,
+                                use_amp=use_amp,
+                            )
+                            rep_bce = F.binary_cross_entropy_with_logits(
+                                rep_logits,
+                                rep_micro["targets"],
+                                reduction="sum",
+                            )
+                            rep_n = int(rep_micro["targets"].shape[0])
+                            pw_loss_sum = pw_loss_sum + rep_bce
+                            pw_loss_weight = pw_loss_weight + float(rep_n)
+                    p_win_loss = pw_loss_sum / pw_loss_weight.clamp(min=1.0)
                     loss_raw = loss_raw + p_win_coef * p_win_loss
                 # Track finiteness on device and raise at epoch sync to avoid per-microbatch stalls.
                 mb_finite = mb_finite & torch.isfinite(loss_raw.detach())
@@ -1646,6 +2155,14 @@ def ppo_update(
         "grad_norm": round(float(last_grad_norm), 6),
         "kl_scope": "macro_only",
         "ema_warmup_step": int(cur_ema_warmup_step),
+        "mc_pwin_adv_enabled": bool(mc_pwin_adv_enabled),
+        "pwin_calib_ece": pwin_calib_ece,
+        "pwin_calib_valid": int(pwin_calib_valid),
+        "p_win_replay_rows": (
+            int(p_win_replay_batch["targets"].shape[0])
+            if p_win_replay_batch is not None
+            else 0
+        ),
     }
     if pointer_mode:
         result["type_entropy"] = _mean(macro_entropies)
@@ -2712,6 +3229,18 @@ def run_critic(
             ),
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
+            defer_gae=True,
+        )
+        advantages, returns = finalize_rollout_gae_public(
+            buffer,
+            rollout_info,
+            model=model,
+            args=args,
+            value_std=float(value_std),
+            value_std_state=None,
+            rollout_state=rollout_state,
+            device=device,
+            batch_size=int(getattr(args, "eval_batch_size", 4096) or 4096),
         )
         next_seed += 1
         fill_anchor_logits(
@@ -3613,6 +4142,21 @@ def run_ppo(
             f"sigma_ratio={model.critic_sigma_ratio} value_mean=0 value_std=1",
             flush=True,
         )
+        _term_coef = float(
+            getattr(args, "loss_terminal_score_coef", 0.0) or 0.0
+        )
+        _phys_lo, _phys_hi = physical_return_value_support(_term_coef)
+        _support_ok = value_support_covers_physical_returns(
+            model.critic_vmin, model.critic_vmax, _term_coef
+        )
+        if not _support_ok:
+            print(
+                f"[value-support] WARNING critic support "
+                f"[{model.critic_vmin},{model.critic_vmax}] does not cover "
+                f"physical return range [{_phys_lo:.6g},{_phys_hi:.6g}]; "
+                "use metadata-safe --value-v-min transition + reprojection",
+                flush=True,
+            )
     elif value_std_dynamic:
         print(
             f"[value-scale] dynamic_return_std=True value_std={value_std:.6g} "
@@ -4195,6 +4739,7 @@ def run_ppo(
             pointer_mode=bool(pointer_mode),
             optimize_order=bool(getattr(args, "optimize_order", False)),
             value_std_state=value_std_state_snapshot,
+            defer_gae=True,
         )
         # Snapshot cumulative steering on the collector side before any next
         # pipelined collection mutates the env.
@@ -4253,6 +4798,47 @@ def run_ppo(
                 for k, v in state_p.items()
                 if isinstance(v, (int, float))
             }
+
+    def finalize_rollout_payload(payload: dict[str, Any]) -> None:
+        buffer_p = payload["buffer"]
+        info_p = payload["info"]
+        adv_p, ret_p = finalize_rollout_gae_public(
+            buffer_p,
+            info_p,
+            model=model,
+            args=args,
+            value_std=float(value_std),
+            value_std_state=value_std_state,
+            rollout_state=rollout_state,
+            device=device,
+            batch_size=int(getattr(args, "eval_batch_size", 4096) or 4096),
+        )
+        payload["advantages"] = adv_p
+        payload["returns"] = ret_p
+        adopt_rollout_value_scale(payload)
+
+    pwin_head_present_run = getattr(model, "p_win_calib_head", None) is not None
+    pwin_replay_active = bool(
+        pwin_head_present_run
+        and float(getattr(args, "p_win_coef", 0.0) or 0.0) > 0.0
+        and int(getattr(args, "n_envs", 0) or 0) > 0
+    )
+    pwin_tracker: PwinEpisodeTracker | None = (
+        PwinEpisodeTracker(int(args.n_envs)) if pwin_replay_active else None
+    )
+    pwin_replay_cache: PwinReplayCache | None = (
+        PwinReplayCache(
+            int(args.n_envs),
+            max_pending_per_env=int(
+                getattr(args, "pwin_replay_max_pending_per_env", 128) or 128
+            ),
+            max_replay_rows=int(
+                getattr(args, "pwin_replay_max_rows", 4096) or 4096
+            ),
+        )
+        if pwin_replay_active
+        else None
+    )
 
     # Async ring-buffer state (spawned producer + 3 POSIX shared-memory blocks).
     async_storage: RolloutRingStorage | None = None
@@ -4597,8 +5183,7 @@ def run_ppo(
                 slot_name = "A" if slot_idx == 0 else "B"
                 buffer = async_main_buffers[slot_name]
                 buffer.size = int(total_steps_async)
-                bootstrap = async_info.pop("_bootstrap_values", None)
-                if bootstrap is None:
+                if "_bootstrap_values" not in async_info:
                     raise RuntimeError(
                         "async producer payload missing deferred bootstrap values"
                     )
@@ -4611,23 +5196,6 @@ def run_ppo(
                     cycle=int(cycle_global) + 1,
                 )
                 async_policy_lag_values.append(int(policy_lag_cycles))
-                advantages, returns, adv_stats = finalize_rollout_gae(
-                    buffer,
-                    n_envs=max(1, int(args.n_envs)),
-                    steps_per_env=int(steps_per_env_async),
-                    bootstrap=np.asarray(bootstrap, dtype=np.float32),
-                    gamma=float(args.gamma),
-                    gae_lambda=float(args.gae_lambda),
-                    gae_lambda_combat=gae_lambda_combat,
-                    gae_lambda_macro=gae_lambda_macro,
-                    value_std=float(value_std),
-                    value_std_state=(
-                        dict(value_std_state) if value_std_state is not None else None
-                    ),
-                    value_std_min=1.0e-3,
-                )
-                async_info.update(adv_stats)
-                adopt_rollout_value_scale({"info": async_info})
                 async_info["async_ring"] = {
                     "slot": slot_name,
                     "slot_index": int(slot_idx),
@@ -4642,20 +5210,21 @@ def run_ppo(
                 }
                 current_rollout = {
                     "buffer": buffer,
-                    "advantages": advantages,
-                    "returns": returns,
+                    "advantages": np.zeros(0, dtype=np.float32),
+                    "returns": np.zeros(0, dtype=np.float32),
                     "info": async_info,
                     "steering": async_steering,
                     "cycle_idx": int(got_cycle),
                     "pipeline_slot": f"async_{slot_name}",
                 }
+                finalize_rollout_payload(current_rollout)
                 pipeline_slot = f"async_{slot_name}"
                 pipeline_policy_lag = int(policy_lag_cycles)
             elif pipeline_active:
                 if pending_future is None or pending_slot is None:
                     raise RuntimeError("pipeline lost pending rollout future")
                 current_rollout = pending_future.result()
-                adopt_rollout_value_scale(current_rollout)
+                finalize_rollout_payload(current_rollout)
                 collected_slot = pending_slot
                 pending_future = None
                 pending_slot = None
@@ -4697,7 +5266,7 @@ def run_ppo(
                         dict(value_std_state) if value_std_state is not None else None
                     ),
                 )
-                adopt_rollout_value_scale(current_rollout)
+                finalize_rollout_payload(current_rollout)
                 pipeline_slot = "sync"
                 pipeline_policy_lag = 0
             if current_rollout is None:
@@ -4810,6 +5379,64 @@ def run_ppo(
                     staged=staged_cycle,
                 )
             pre_p_win_probs_cycle = metrics_pre.pop("pre_p_win_probs", None)
+            p_win_targets_override: torch.Tensor | None = None
+            p_win_valid_override: torch.Tensor | None = None
+            p_win_replay_batch: dict[str, Any] | None = None
+            if (
+                pwin_replay_active
+                and pwin_tracker is not None
+                and pwin_replay_cache is not None
+            ):
+                n_pw = int(buffer.size)
+                n_envs_pw = max(1, int(args.n_envs))
+                if n_pw > 0 and n_pw % n_envs_pw == 0:
+                    steps_pw = n_pw // n_envs_pw
+                    trunc_pw_raw = getattr(buffer, "truncated", None)
+                    trunc_pw_2d = (
+                        np.asarray(
+                            trunc_pw_raw[:n_pw], dtype=bool
+                        ).reshape(n_envs_pw, steps_pw)
+                        if trunc_pw_raw is not None
+                        else None
+                    )
+                    chunk = pwin_tracker.observe_chunk(
+                        buffer.dones[:n_pw].reshape(n_envs_pw, steps_pw),
+                        buffer.rewards[:n_pw].reshape(n_envs_pw, steps_pw),
+                        trunc_pw_2d,
+                    )
+                    new_blocks = _extract_pwin_pending_blocks(
+                        buffer, chunk.unresolved_mask
+                    )
+                    replay_np = pwin_replay_cache.consume_chunk(
+                        settled_envs=chunk.settled_envs,
+                        settled_targets=chunk.settled_targets,
+                        discarded_envs=chunk.discarded_envs,
+                        new_env_blocks=new_blocks,
+                    )
+                    if replay_np is not None:
+                        p_win_replay_batch = _prepare_pwin_replay_batch_cpu(
+                            replay_np, model
+                        )
+                    p_win_targets_override = torch.from_numpy(
+                        chunk.targets.reshape(n_pw)
+                    ).to(device=device, dtype=torch.float32)
+                    p_win_valid_override = torch.from_numpy(
+                        chunk.valid.reshape(n_pw)
+                    ).to(device=device, dtype=torch.float32)
+                    rollout_info["pwin_full_episode"] = {
+                        "settled_envs": int(chunk.settled_envs.shape[0]),
+                        "settled_rows_prior": int(
+                            sum(int(k.size) for k in chunk.settled_keys)
+                        ),
+                        "discarded_envs": int(chunk.discarded_envs.shape[0]),
+                        "unresolved_rows_new": int(chunk.unresolved_mask.sum()),
+                        "replay_rows": (
+                            int(p_win_replay_batch["targets"].shape[0])
+                            if p_win_replay_batch is not None
+                            else 0
+                        ),
+                        "cache_pending_rows": int(pwin_replay_cache.pending_rows),
+                    }
             exit_beta_now = (
                 compute_exit_beta(
                     exit_cycle_idx,
@@ -4850,6 +5477,9 @@ def run_ppo(
                 returns_t=returns_t_cycle,
                 old_log_probs_t=old_lp_t_cycle,
                 pre_p_win_probs=pre_p_win_probs_cycle,
+                p_win_targets_override=p_win_targets_override,
+                p_win_valid_override=p_win_valid_override,
+                p_win_replay_batch=p_win_replay_batch,
                 exit_dataset=exit_dataset,
                 exit_beta=exit_beta_now,
                 exit_rng=exit_rng,
