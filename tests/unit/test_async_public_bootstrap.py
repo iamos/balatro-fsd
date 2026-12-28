@@ -902,15 +902,21 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
             }
             child_configs: list[dict] = []
             sessions: list[object] = []
+            events: list[tuple] = []
             collected = [0]
             sent_by_cycle: dict[int, tuple] = {}
             last_sent_generation = [1]
+            ack_enabled = prefetch_mode == "lag1"
+            outstanding_acks: list[int] = []
 
             class FakeConn:
                 def send(self, msg):
                     if msg[0] == "collect":
                         sent_by_cycle[int(msg[1])] = tuple(msg)
                         last_sent_generation[0] = int(msg[3])
+                        events.append(("send", int(msg[1]), int(msg[3])))
+                        if ack_enabled:
+                            outstanding_acks.append(int(msg[3]))
 
             class FakeSession:
                 def __init__(self, **kwargs):
@@ -956,7 +962,22 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                 if expected_type == "ready":
                     return ("ready", 12345)
                 if expected_type == "weights_applied":
-                    return ("weights_applied", int(last_sent_generation[0]))
+                    if not ack_enabled:
+                        raise AssertionError(
+                            "unexpected weights_applied wait in lag0 mode"
+                        )
+                    if not outstanding_acks:
+                        raise AssertionError(
+                            "weights_applied wait without an outstanding collect"
+                        )
+                    gen = int(outstanding_acks.pop(0))
+                    events.append(("ack", gen))
+                    return ("weights_applied", gen)
+                if ack_enabled and outstanding_acks:
+                    raise AssertionError(
+                        "collected received before weights_applied ack consumed: "
+                        f"outstanding={outstanding_acks}"
+                    )
                 idx = collected[0]
                 collected[0] += 1
                 sent = sent_by_cycle.get(int(idx))
@@ -991,6 +1012,7 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                 )
 
             def fake_update(**kwargs):
+                events.append(("update",))
                 with torch.no_grad():
                     first_param = next(kwargs["model"].parameters())
                     first_param.add_(0.001)
@@ -1012,6 +1034,13 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
             real_write = ppo.write_state_dict_to_shared
 
             def wrapped_write(*a, **kwargs):
+                generation = int(kwargs["generation"])
+                if ack_enabled and generation > 1 and outstanding_acks:
+                    raise AssertionError(
+                        "publish before weights_applied ack consumed: "
+                        f"generation={generation} outstanding={outstanding_acks}"
+                    )
+                events.append(("publish", generation))
                 return real_write(*a, **kwargs)
 
             class FakeSaver:
@@ -1068,6 +1097,7 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
                 "summary": summary,
                 "child_configs": child_configs,
                 "sessions": sessions,
+                "events": events,
                 "caught_error": caught_error,
             }
 
@@ -1138,6 +1168,24 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
         self.assertEqual(ring["prefetch_mode"], "lag1")
         self.assertTrue(ring["public_value_bootstrap"])
         self.assertEqual(ring["policy_lag_cycles_by_cycle"], [0, 1])
+        events = result["events"]
+        # Exact lag1 ack protocol for 2 cycles: prime send -> prime ack;
+        # prefetch gen1 -> update -> ack1 -> publish gen2; final cycle has no
+        # prefetch so it only updates/publishes gen3.
+        self.assertEqual(
+            events,
+            [
+                ("publish", 1),
+                ("send", 0, 1),
+                ("ack", 1),
+                ("send", 1, 1),
+                ("update",),
+                ("ack", 1),
+                ("publish", 2),
+                ("update",),
+                ("publish", 3),
+            ],
+        )
         for idx, rec in enumerate(summary["cycles"]):
             rollout = rec["rollout"]
             self.assertTrue(rollout["public_value_baseline"])

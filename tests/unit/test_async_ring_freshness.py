@@ -178,6 +178,30 @@ class TestPolicyLagMathAndGuard(unittest.TestCase):
             )
         self.assertIn("--async-prefetch-mode", str(ctx_mode.exception))
 
+    def test_weights_applied_ack_generation_check_and_mismatch(self) -> None:
+        import balatro_fsd.training.ppo_trainer as ppo
+
+        with mock.patch.object(
+            ppo,
+            "recv_async_message",
+            return_value=("weights_applied", 2),
+        ) as recv_mock:
+            gen = ppo.consume_async_weights_applied_ack(
+                object(), expected_generation=2
+            )
+        self.assertEqual(gen, 2)
+        self.assertEqual(recv_mock.call_args.kwargs["expected_type"], "weights_applied")
+        with mock.patch.object(
+            ppo,
+            "recv_async_message",
+            return_value=("weights_applied", 1),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                ppo.consume_async_weights_applied_ack(
+                    object(), expected_generation=2
+                )
+        self.assertIn("expected 2, got 1", str(ctx.exception))
+
     def test_lag1_overlap_formula_is_bounded_and_truthful(self) -> None:
         from balatro_fsd.training.ppo_trainer import (
             compute_async_lag1_overlap_saved_s,
@@ -350,6 +374,7 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
         collect_elapsed_s: float = 0.01,
         update_error: bool = False,
         use_p_win_head: bool = False,
+        ack_fail_at: int | None = None,
     ) -> dict:
         ppo = self.ppo
         with tempfile.TemporaryDirectory() as td:
@@ -425,6 +450,9 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             events: list[tuple] = []
             sent_by_cycle: dict[int, tuple] = {}
             last_sent_generation = [1]
+            ack_enabled = prefetch_mode == "lag1"
+            outstanding_acks: list[int] = []
+            ack_calls = [0]
             sessions: list[object] = []
             collected_cycle = [0]
             steering = {
@@ -458,6 +486,10 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
                     if msg[0] == "collect":
                         sent_by_cycle[int(msg[1])] = tuple(msg)
                         last_sent_generation[0] = int(msg[3])
+                        if ack_enabled:
+                            # Real producer sends exactly one weights_applied ack
+                            # per collect command (prime + every prefetch).
+                            outstanding_acks.append(int(msg[3]))
 
             class FakeSession:
                 def __init__(self, **kwargs):
@@ -500,7 +532,27 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
                 if expected_type == "ready":
                     return ("ready", 12345)
                 if expected_type == "weights_applied":
-                    return ("weights_applied", int(last_sent_generation[0]))
+                    if not ack_enabled:
+                        raise AssertionError(
+                            "unexpected weights_applied wait in lag0 mode"
+                        )
+                    ack_calls[0] += 1
+                    if ack_fail_at is not None and ack_calls[0] == int(ack_fail_at):
+                        raise TimeoutError(
+                            "timed out waiting for async producer weights_applied ack"
+                        )
+                    if not outstanding_acks:
+                        raise AssertionError(
+                            "weights_applied wait without an outstanding collect"
+                        )
+                    gen = int(outstanding_acks.pop(0))
+                    events.append(("ack", gen))
+                    return ("weights_applied", gen)
+                if ack_enabled and outstanding_acks:
+                    raise AssertionError(
+                        "collected received before weights_applied ack consumed: "
+                        f"outstanding={outstanding_acks}"
+                    )
                 idx = collected_cycle[0]
                 collected_cycle[0] += 1
                 if follow_sent_generations:
@@ -559,7 +611,13 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             real_write = ppo.write_state_dict_to_shared
 
             def wrapped_write(*a, **kwargs):
-                events.append(("publish", int(kwargs["generation"])))
+                generation = int(kwargs["generation"])
+                if ack_enabled and generation > 1 and outstanding_acks:
+                    raise AssertionError(
+                        "publish before weights_applied ack consumed: "
+                        f"generation={generation} outstanding={outstanding_acks}"
+                    )
+                events.append(("publish", generation))
                 return real_write(*a, **kwargs)
 
             class FakeSaver:
@@ -745,18 +803,28 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             [
                 ("publish", 1),
                 ("send", ("collect", 0, 0, 1, seed0)),
+                ("ack", 1),
                 ("send", ("collect", 1, 1, 1, seed1)),
                 ("update",),
+                ("ack", 1),
                 ("publish", 2),
                 ("send", ("collect", 2, 0, 2, seed2)),
                 ("update",),
+                ("ack", 2),
                 ("publish", 3),
                 ("update",),
                 ("publish", 4),
             ],
         )
-        # Prefetch for cycle 2 launches with currently published gen 1 BEFORE
-        # cycle 1's PPO update/publish of gen 2; same for cycle 3 with gen 2.
+        # Prime collect ack is consumed before the first collected wait; each
+        # prefetch ack is consumed after update and BEFORE publishing N+1.
+        prime_send = next(
+            i
+            for i, ev in enumerate(events)
+            if ev[0] == "send" and ev[1][0] == "collect" and ev[1][1] == 0
+        )
+        prime_ack = events.index(("ack", 1))
+        self.assertLess(prime_send, prime_ack)
         update0 = events.index(("update",))
         publish2 = events.index(("publish", 2))
         prefetch1 = next(
@@ -764,8 +832,15 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             for i, ev in enumerate(events)
             if ev[0] == "send" and ev[1][0] == "collect" and ev[1][1] == 1
         )
+        ack_after_update0 = next(
+            i
+            for i, ev in enumerate(events)
+            if i > update0 and ev == ("ack", 1)
+        )
+        self.assertLess(prime_ack, update0)
         self.assertLess(prefetch1, update0)
-        self.assertLess(update0, publish2)
+        self.assertLess(update0, ack_after_update0)
+        self.assertLess(ack_after_update0, publish2)
         prefetch_msg = events[prefetch1][1]
         self.assertEqual(prefetch_msg[2], 1)
         self.assertEqual(prefetch_msg[3], 1)
@@ -777,6 +852,14 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
         self.assertGreater(prefetch2, publish2)
         self.assertEqual(events[prefetch2][1][2], 0)
         self.assertEqual(events[prefetch2][1][3], 2)
+        ack_before_publish3 = events.index(("ack", 2))
+        self.assertGreater(ack_before_publish3, prefetch2)
+        self.assertLess(ack_before_publish3, events.index(("publish", 3)))
+        # Prime + 2 prefetch collects = exactly 3 acks (final cycle has no
+        # prefetch and therefore no extra ack).
+        self.assertEqual(
+            sum(1 for ev in events if ev[0] == "ack"), 3
+        )
         summary = result["summary"]
         self.assertIsNotNone(summary)
         ring = summary["async_ring_buffer"]
@@ -897,6 +980,25 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
         session = result["sessions"][0]
         self.assertTrue(session.closed)
         self.assertTrue(session._cleaned)
+
+    def test_lag1_ack_timeout_on_prime_or_prefetch_cleans_up(self) -> None:
+        for fail_at in (1, 2):
+            with self.subTest(ack_fail_at=fail_at):
+                result = self._run_ppo_async(
+                    cycles=2,
+                    follow_sent_generations=True,
+                    max_lag=2,
+                    prefetch_mode="lag1",
+                    capture_error=True,
+                    ack_fail_at=int(fail_at),
+                )
+                err = result["caught_error"]
+                self.assertIsInstance(err, TimeoutError)
+                self.assertIn("weights_applied", str(err))
+                self.assertIsNone(result["summary"])
+                session = result["sessions"][0]
+                self.assertTrue(session.closed)
+                self.assertTrue(session._cleaned)
 
     def test_lag1_update_error_cleans_up_producer(self) -> None:
         result = self._run_ppo_async(
