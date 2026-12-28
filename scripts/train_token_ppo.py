@@ -46,11 +46,14 @@ from balatro_fsd.training.ppo_trainer import (
     ASYNC_PREFETCH_MODES,
     DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
     DEFAULT_ASYNC_PREFETCH_MODE,
+    DEFAULT_PUBLIC_BASELINE_SOURCE,
+    PUBLIC_BASELINE_SOURCES,
     _checkpoint_stats_scale_bits,
     _save_cycle_checkpoint,
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
     validate_async_prefetch_args,
+    validate_public_baseline_source_args,
     validate_wth_cli_args,
 )
 
@@ -553,6 +556,19 @@ def build_parser() -> argparse.ArgumentParser:
             "Use public-state V_pub(s) (privileged=None) as the GAE baseline for "
             "privileged critics (default True; opt out with --no-public-value-baseline "
             "to keep legacy private V)."
+        ),
+    )
+    parser.add_argument(
+        "--public-baseline-source",
+        choices=list(PUBLIC_BASELINE_SOURCES),
+        default=DEFAULT_PUBLIC_BASELINE_SOURCE,
+        help=(
+            "Source of the public V_pub(s) row baseline when --public-value-baseline "
+            "is active: 'collector' (default) reuses the V_pub already computed by the "
+            "collector action forward (zero extra full-batch learner forward; safely "
+            "falls back to learner forward if collector values are missing/invalid, "
+            "e.g. legacy privileged critics) or 'learner' (legacy full-batch "
+            "collect_public_value_baseline forward)."
         ),
     )
     parser.add_argument(
@@ -1143,6 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(2) from exc
     try:
         validate_async_prefetch_args(args)
+        validate_public_baseline_source_args(args)
     except ValueError as exc:
         print(f"[train] rejected: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

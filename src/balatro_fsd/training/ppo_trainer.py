@@ -605,11 +605,75 @@ def _fast_clip_grad_norm_(
     return torch.nn.utils.clip_grad_norm_(parameters, float(max_norm), foreach=True)
 
 
+PUBLIC_BASELINE_SOURCES = ("collector", "learner")
+DEFAULT_PUBLIC_BASELINE_SOURCE = "collector"
+
+
 def _public_value_baseline_enabled(model: Any, args: Any) -> bool:
     """Use public-state V_pub(s) as the GAE baseline for privileged critics."""
     return bool(
         model_uses_privileged_inputs(model)
         and bool(getattr(args, "public_value_baseline", True))
+    )
+
+
+def validate_public_baseline_source_args(args: Any) -> str:
+    """Validate ``--public-baseline-source`` (collector reuse vs learner forward)."""
+    raw = getattr(args, "public_baseline_source", DEFAULT_PUBLIC_BASELINE_SOURCE)
+    source = DEFAULT_PUBLIC_BASELINE_SOURCE if raw in (None, "") else str(raw)
+    if source not in PUBLIC_BASELINE_SOURCES:
+        raise ValueError(
+            "--public-baseline-source must be one of "
+            f"{list(PUBLIC_BASELINE_SOURCES)}, got {raw!r}"
+        )
+    return source
+
+
+def apply_async_public_baseline_telemetry(
+    async_ring_info: dict[str, Any],
+    *,
+    public_baseline_active: bool,
+    behavior_weight_generation: int,
+    latest_published_generation: int,
+    policy_lag_cycles: int,
+    rollout_info: dict[str, Any] | None,
+) -> None:
+    """Populate public V_pub baseline telemetry on an async-ring cycle record.
+
+    With collector reuse, both the row V_pub baseline and the producer public
+    tail bootstrap come from the same behavior generation N, so the public
+    baseline lag offset is exactly 0 even when the actor policy lag is 1.
+    Learner-forward fallback preserves the legacy offset == policy_lag_cycles.
+    """
+    if not public_baseline_active:
+        async_ring_info["public_bootstrap_behavior_weight_generation"] = None
+        async_ring_info["public_baseline_learner_weight_generation"] = None
+        async_ring_info["public_baseline_weight_generation"] = None
+        async_ring_info["public_baseline_source"] = None
+        async_ring_info["public_baseline_skipped_forward"] = False
+        async_ring_info["public_bootstrap_lag_offset_cycles"] = None
+        return
+    info = rollout_info or {}
+    source = info.get("public_baseline_source")
+    if source not in ("collector_reused", "learner_forward"):
+        source = "learner_forward"
+    skipped = bool(info.get("public_baseline_skipped_forward", False))
+    reused = source == "collector_reused"
+    async_ring_info["public_bootstrap_behavior_weight_generation"] = int(
+        behavior_weight_generation
+    )
+    async_ring_info["public_baseline_learner_weight_generation"] = int(
+        latest_published_generation
+    )
+    async_ring_info["public_baseline_weight_generation"] = (
+        int(behavior_weight_generation)
+        if reused
+        else int(latest_published_generation)
+    )
+    async_ring_info["public_baseline_source"] = source
+    async_ring_info["public_baseline_skipped_forward"] = skipped
+    async_ring_info["public_bootstrap_lag_offset_cycles"] = (
+        0 if reused else int(policy_lag_cycles)
     )
 
 
@@ -650,6 +714,7 @@ def validate_wth_cli_args(args: Any) -> None:
         raise ValueError(
             f"--pwin-replay-max-rows must be >= 1, got {max_rows_raw}"
         )
+    validate_public_baseline_source_args(args)
 
 
 def collect_public_value_baseline(
@@ -713,6 +778,33 @@ def collect_public_value_baseline(
         if was_training:
             model.train()
     return out
+
+
+def _collector_value_pub_baseline(
+    buffer: Any, n: int
+) -> np.ndarray | None:
+    """Return collector-captured ``V_pub(s)`` rows when complete and finite.
+
+    Returns ``None`` (learner safe fallback) for legacy buffers lacking the
+    fields, opt-out/legacy-privileged rows marked invalid, non-finite rows, or
+    row-count/layout mismatches. Never returns private ``buffer.values``.
+    """
+    values_raw = getattr(buffer, "value_pub", None)
+    valid_raw = getattr(buffer, "value_pub_valid", None)
+    if values_raw is None or valid_raw is None:
+        return None
+    try:
+        values = np.asarray(values_raw[:n], dtype=np.float32).reshape(-1)
+        valid = np.asarray(valid_raw[:n], dtype=bool).reshape(-1)
+    except Exception:
+        return None
+    if values.shape[0] != n or valid.shape[0] != n:
+        return None
+    if not bool(valid.all()):
+        return None
+    if not bool(np.isfinite(values).all()):
+        return None
+    return np.ascontiguousarray(values, dtype=np.float32)
 
 
 def _collect_public_bootstrap_value(
@@ -802,6 +894,7 @@ def finalize_rollout_gae_public(
     bootstrap = np.asarray(info.pop("_bootstrap_values"), dtype=np.float32).reshape(-1)
     public_bootstrap_payload = info.pop("_bootstrap_values_public", None)
     public_baseline = _public_value_baseline_enabled(model, args)
+    requested_public_source = validate_public_baseline_source_args(args)
     n_envs = int(getattr(args, "n_envs", 0) or 0)
     steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
     if n_envs <= 0 or steps_per_env <= 0:
@@ -810,10 +903,25 @@ def finalize_rollout_gae_public(
         )
     bootstrap_public: np.ndarray | None = None
     bootstrap_public_source: str | None = None
+    public_baseline_source: str | None = None
+    public_baseline_skipped_forward = False
     if public_baseline:
-        baseline_values = collect_public_value_baseline(
-            model, buffer, device=device, batch_size=batch_size
-        )
+        collector_values: np.ndarray | None = None
+        if requested_public_source == "collector":
+            collector_values = _collector_value_pub_baseline(buffer, n)
+        if collector_values is not None:
+            # Zero-extra-forward reuse: row V_pub was captured from the existing
+            # collector action forward (same behavior weights generation as the
+            # producer public tail bootstrap when async).
+            baseline_values = collector_values
+            public_baseline_source = "collector_reused"
+            public_baseline_skipped_forward = True
+        else:
+            baseline_values = collect_public_value_baseline(
+                model, buffer, device=device, batch_size=batch_size
+            )
+            public_baseline_source = "learner_forward"
+            public_baseline_skipped_forward = False
         bootstrap_public = _collect_public_bootstrap_value(
             model, rollout_state, device=device
         )
@@ -843,6 +951,8 @@ def finalize_rollout_gae_public(
             )
     else:
         baseline_values = np.asarray(buffer.values[:n], dtype=np.float32)
+        public_baseline_source = None
+        public_baseline_skipped_forward = False
     bootstrap_used = (
         bootstrap_public if bootstrap_public is not None else bootstrap
     )
@@ -917,6 +1027,9 @@ def finalize_rollout_gae_public(
     info["public_value_baseline"] = bool(public_baseline)
     info["public_bootstrap_baseline"] = bool(bootstrap_public is not None)
     info["public_bootstrap_source"] = bootstrap_public_source
+    info["public_baseline_source"] = public_baseline_source
+    info["public_baseline_skipped_forward"] = bool(public_baseline_skipped_forward)
+    info["public_baseline_source_requested"] = requested_public_source
     info["transition_class_lambda"] = bool(transition_split)
     return adv, ret
 
@@ -3727,6 +3840,9 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
             PHYSICS_SUMMARY_VERSION_LEGACY,
         )
     )
+    kwargs["use_dual_privileged_critic"] = bool(
+        getattr(model, "use_dual_privileged_critic", False)
+    )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
         infer.detach_value_trunk = bool(model.detach_value_trunk)
@@ -4881,6 +4997,14 @@ def run_ppo(
         async_prefetch_mode if async_active else None
     )
     public_value_baseline_active = bool(_public_value_baseline_enabled(model, args))
+    public_baseline_source_requested = validate_public_baseline_source_args(args)
+    collector_capture_value_pub = bool(
+        public_value_baseline_active
+        and public_baseline_source_requested == "collector"
+    )
+    runtime_cfg["public_value_baseline"] = bool(public_value_baseline_active)
+    runtime_cfg["public_baseline_source_requested"] = public_baseline_source_requested
+    runtime_cfg["collector_capture_value_pub"] = bool(collector_capture_value_pub)
     runtime_cfg["async_public_value_bootstrap"] = (
         bool(public_value_baseline_active) if async_active else None
     )
@@ -4943,6 +5067,7 @@ def run_ppo(
             optimize_order=bool(getattr(args, "optimize_order", False)),
             value_std_state=value_std_state_snapshot,
             defer_gae=True,
+            capture_value_pub=bool(collector_capture_value_pub),
         )
         # Snapshot cumulative steering on the collector side before any next
         # pipelined collection mutates the env.
@@ -5171,6 +5296,7 @@ def run_ppo(
                 "producer_bf16": bool(getattr(args, "producer_bf16", True)),
                 "profile_collector": bool(getattr(args, "profile_collector", False)),
                 "public_value_bootstrap": bool(public_value_baseline_active),
+                "capture_value_pub": bool(collector_capture_value_pub),
                 "prefetch_mode": str(async_prefetch_mode),
                 # lag1 requires a weights-applied ack from the producer before
                 # the learner overwrites shared weights with the next generation.
@@ -5446,11 +5572,11 @@ def run_ppo(
                         receive_t=float(recv_done_t),
                     )
                 # Public V_pub tail bootstrap is computed by the producer under
-                # the behavior generation, while the learner V_pub row baseline
-                # uses the current model generation (latest published before this
-                # cycle's update). In lag1 this public-only offset is exactly
-                # policy_lag_cycles (1 steady-state); never fall back to V_priv.
-                public_offset_active = bool(public_value_baseline_active)
+                # the behavior generation. The learner row baseline source is
+                # resolved during finalize_rollout_payload: collector reuse uses
+                # the same behavior generation N (public offset 0 even at lag1);
+                # learner-forward fallback preserves the legacy offset
+                # policy_lag_cycles. Never mix V_priv into the public baseline.
                 async_info["async_ring"] = {
                     "prefetch_mode": str(async_prefetch_mode),
                     "slot": slot_name,
@@ -5465,17 +5591,12 @@ def run_ppo(
                     "prefetch_slot": None,
                     "prefetch_weight_generation": None,
                     "overlap_saved_s": round(float(overlap_saved_s), 6),
-                    "public_bootstrap_behavior_weight_generation": (
-                        int(weight_generation) if public_offset_active else None
-                    ),
-                    "public_baseline_learner_weight_generation": (
-                        int(async_latest_generation)
-                        if public_offset_active
-                        else None
-                    ),
-                    "public_bootstrap_lag_offset_cycles": (
-                        int(policy_lag_cycles) if public_offset_active else None
-                    ),
+                    "public_bootstrap_behavior_weight_generation": None,
+                    "public_baseline_learner_weight_generation": None,
+                    "public_baseline_weight_generation": None,
+                    "public_baseline_source": None,
+                    "public_baseline_skipped_forward": False,
+                    "public_bootstrap_lag_offset_cycles": None,
                 }
                 current_rollout = {
                     "buffer": buffer,
@@ -5526,6 +5647,16 @@ def run_ppo(
                         )
                 pending_lag1_prefetch = None
                 finalize_rollout_payload(current_rollout)
+                async_ring_dict = async_info.get("async_ring")
+                if isinstance(async_ring_dict, dict):
+                    apply_async_public_baseline_telemetry(
+                        async_ring_dict,
+                        public_baseline_active=bool(public_value_baseline_active),
+                        behavior_weight_generation=int(weight_generation),
+                        latest_published_generation=int(async_latest_generation),
+                        policy_lag_cycles=int(policy_lag_cycles),
+                        rollout_info=async_info,
+                    )
                 pipeline_slot = f"async_{slot_name}"
                 pipeline_policy_lag = int(policy_lag_cycles)
             elif pipeline_active:
@@ -6140,6 +6271,12 @@ def run_ppo(
                 steering_line["async_ring"] = dict(
                     rollout_info.get("async_ring") or {}
                 )
+            steering_line["public_baseline_source"] = rollout_info.get(
+                "public_baseline_source"
+            )
+            steering_line["public_baseline_skipped_forward"] = bool(
+                rollout_info.get("public_baseline_skipped_forward", False)
+            )
             fdr_ep_now = int(rollout_info.get("fdr_episodes_completed", 0) or 0)
             fdr_wins_now = int(rollout_info.get("fdr_wins", 0) or 0)
             fdr_wr_now = float(rollout_info.get("fdr_win_rate", 0.0) or 0.0)
@@ -6417,6 +6554,17 @@ def run_ppo(
         runtime_cfg["async_policy_lag_cycles"] = (
             int(max(async_policy_lag_values)) if async_policy_lag_values else 0
         )
+    if records:
+        last_rollout_info = records[-1].get("rollout") or {}
+        runtime_cfg["public_baseline_source"] = last_rollout_info.get(
+            "public_baseline_source"
+        )
+        runtime_cfg["public_baseline_skipped_forward"] = bool(
+            last_rollout_info.get("public_baseline_skipped_forward", False)
+        )
+    else:
+        runtime_cfg["public_baseline_source"] = None
+        runtime_cfg["public_baseline_skipped_forward"] = False
     actor_after_all = hashes_prev["actor"]
     macro_trunk_hash_after_all = hashes_prev["macro_trunk"]
     subset_hash_after_all = hashes_prev["subset"]
@@ -6485,6 +6633,7 @@ def run_ppo(
             else 0.0
         ),
         "policy_head_mode": requested_head_mode,
+        "public_baseline_source_requested": public_baseline_source_requested,
         "enable_subset_scorer": bool(getattr(args, "enable_subset_scorer", False)),
         "subset_ent_coef": float(getattr(args, "subset_ent_coef", 0.0)),
         "value_scale_before": {
@@ -6565,6 +6714,25 @@ def run_ppo(
             "public_value_bootstrap": (
                 bool(public_value_baseline_active) if async_active else None
             ),
+            "public_baseline_source_requested": public_baseline_source_requested,
+            "public_baseline_source_by_cycle": [
+                (r.get("rollout") or {}).get("public_baseline_source")
+                for r in records
+            ],
+            "public_baseline_skipped_forward_by_cycle": [
+                bool(
+                    (r.get("rollout") or {}).get(
+                        "public_baseline_skipped_forward", False
+                    )
+                )
+                for r in records
+            ],
+            "public_bootstrap_lag_offset_cycles_by_cycle": [
+                (r.get("async_ring") or {}).get(
+                    "public_bootstrap_lag_offset_cycles"
+                )
+                for r in records
+            ],
             "slot_capacity": int(total_steps_async) if async_active else None,
             "steps_per_env": int(steps_per_env_async) if async_active else None,
             "shared_memory": (
