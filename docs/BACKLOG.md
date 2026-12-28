@@ -15,7 +15,7 @@
 ## 차기 실행 큐 (우선순위 순)
 
 1. **Wave 2 마무리**: `chore/remove-legacy-plr-pingpong`, `compare_checkpoints` 공식 500판 승격 기준 정비
-2. **Wave 3.5**: `chore/vendor-jackdaw-balatro`, LuaJIT 오라클 CI 편입, `verify_sim2sim_diff.py`
+2. **Wave 3.5**: `chore/vendor-jackdaw-balatro` (로컬 검증 완료, main 머지 대기), LuaJIT 오라클 CI 편입, `verify_sim2sim_diff.py`
 3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999`
 4. **Wave 4**: Tier 2 라이브 PIMC, 15 Decks x 8 Stakes
 
@@ -56,7 +56,7 @@
 
 ## Wave 3.5 — 엔진 자립 & 진실 검증 (Phase 3, after: v39b)
 
-- [ ] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관 + 외부 `../jackdaw-balatro` 의존 0 — 차기 실행 큐 2순위
+- [~] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관(`vendor/jackdaw-balatro` 고정 커밋 스냅샷, upstream 바이트 불변) + 외부 sibling 경로 의존 0 + path dependency/governance 전환 — 로컬 검증 완료 (vendor import commit: `718dba5`; path/governance/scripts/tests commit: branch `chore/vendor-jackdaw-balatro` HEAD); main 머지 대기 — 차기 실행 큐 2순위
 - [ ] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 — 차기 실행 큐 2순위
 - [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` — 차기 실행 큐 2순위
 

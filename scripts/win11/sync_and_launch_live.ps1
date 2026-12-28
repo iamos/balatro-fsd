@@ -18,10 +18,11 @@
          and download it into ``artifacts\.tmp`` when missing locally, then
          atomically rename it into ``artifacts\<asset>``. Any network/gh
          failure falls back to the newest local ``.pt`` under ``artifacts\``.
-      4. Rebuild ``src\balatro_fsd\_native.pyd`` only when the crates tree hash
-         (``git rev-parse HEAD:crates``) differs from the stamp
-         ``artifacts\.native_crates_tree`` (or when the stamp / pyd is missing).
-         Unchanged crates skip the build in 0s.
+      4. Rebuild ``src\balatro_fsd\_native.pyd`` only when the combined SHA-256
+         tree hash (``git rev-parse HEAD:crates`` and
+         ``git rev-parse HEAD:vendor/jackdaw-balatro/crates``) differs from the
+         stamp ``artifacts\.native_crates_tree`` (or when the stamp / pyd is
+         missing). Unchanged crates skip the build in 0s.
       5. Launch ``scripts\run_balatrobot_agent.py --checkpoint <latest.pt>
          --device cuda --auto-joker-reorder`` in the background and keep the
          launcher lock until the agent exits.
@@ -617,20 +618,36 @@ function Get-CratesTreeHash {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $output = @(& git -C $Repo rev-parse "HEAD:crates" 2>$null)
-        $exitCode = $LASTEXITCODE
-        if ($exitCode -ne 0 -or $output.Count -eq 0) {
-            return $null
+        $trees = @(
+            "HEAD:crates",
+            "HEAD:vendor/jackdaw-balatro/crates"
+        )
+        $parts = New-Object System.Collections.Generic.List[string]
+        foreach ($tree in $trees) {
+            $output = @(& git -C $Repo rev-parse $tree 2>$null)
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -ne 0 -or $output.Count -eq 0) {
+                return $null
+            }
+            $line = @($output)[0]
+            if ($null -eq $line) {
+                return $null
+            }
+            $text = ([string]$line).Trim()
+            if ($text.Length -eq 0) {
+                return $null
+            }
+            $parts.Add($text)
         }
-        $line = @($output)[0]
-        if ($null -eq $line) {
-            return $null
+        $joined = ($parts -join ":")
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($joined)
+            $hashBytes = $sha.ComputeHash($bytes)
+            return ([System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant())
+        } finally {
+            $sha.Dispose()
         }
-        $text = ([string]$line).Trim()
-        if ($text.Length -eq 0) {
-            return $null
-        }
-        return $text
     } catch {
         return $null
     } finally {

@@ -3,7 +3,7 @@
 ## 1. Overview
 - **Goal**: Build an autonomous Full Self-Driving (FSD) AI system for *Balatro* capable of clearing Ante 8 Boss Blinds across all Stakes (White → Gold).
 - **Execution Environments**:
-  - **Workstation (Headless, macOS/Linux)**: Rust simulation (`jackdaw-balatro`), canonical schema & golden parity tests, solver/heuristic baseline, and PyTorch MPS / CUDA training.
+  - **Workstation (Headless, macOS/Linux)**: Rust simulation (`vendor/jackdaw-balatro` pinned path snapshot of `jackdaw-balatro`), canonical schema & golden parity tests, solver/heuristic baseline, and PyTorch MPS / CUDA training.
   - **Windows 11 PC**: Steam Balatro (`1.0.1o`), Steamodded thin Lua bridge (`mods/balatro_fsd_bridge/`), connected to the local `balatro-infer` HTTP sidecar.
 
 ## 2. Unified Core + 3 Operation Modes (`OperationMode`)
@@ -17,7 +17,7 @@ All decisions flow through a single FSD core (`DecisionEngine` + `UXGuard`), whi
 
 ## 3. Two-Layer Hybrid Decision Engine + UXGuard
 1. **Layer 1 — Deterministic Combat & Ordering Solver (`crates/balatro-solver`)**
-   - Uses `jackdaw-core`'s bit-exact scoring engine (`Game::clone_from` + `step_in_place`) to evaluate 1..5 card play subsets (respecting `forced_selection` / Cerulean Bell) and optimize Joker ordering (`+Mult` before `×Mult`, `Blueprint`/`Brainstorm`).
+   - Uses vendored `jackdaw-core`'s (`vendor/jackdaw-balatro/crates/jackdaw-core`) bit-exact scoring engine (`Game::clone_from` + `step_in_place`) to evaluate 1..5 card play subsets (respecting `forced_selection` / Cerulean Bell) and optimize Joker ordering (`+Mult` before `×Mult`, `Blueprint`/`Brainstorm`).
    - Also provides a snapshot-only fallback (`solve_from_snapshot`) for stateless HTTP clients.
 2. **Layer 2 — Pluggable Strategy Policy (`StrategyPolicy`)**
    - Decides Blind Skip, Discard vs Play, Shop purchases/upgrade-sells/rerolls, Economy (`$25` interest floor), Vouchers, Consumables, and Booster Pack picks.
@@ -85,6 +85,7 @@ balatro-fsd/
 │   ├── balatro-core/                    # Canonical StateSnapshot, ActionMask, ActionDecision + jackdaw extractor
 │   ├── balatro-solver/                  # Bit-exact hand & joker-order solver
 │   └── balatro-infer/                   # StrategyPolicy, HeuristicStrategy, UXGuard, HTTP/1.1 sidecar, --bench, --export-trajectories
+├── vendor/jackdaw-balatro/              # Pinned read-only upstream snapshot (jackdaw-core, jackdaw-data; see UPSTREAM.md)
 ├── mods/balatro_fsd_bridge/             # Steamodded thin Lua bridge + Quiescence guard
 ├── src/balatro_fsd/
 │   ├── schema.py                        # 1:1 Python mirror of balatro-core JSON schema

@@ -506,6 +506,9 @@ class TestPerfLearner5sParity(unittest.TestCase):
         self.assertIn("optimize_order=True", text)
         self.assertIn("restore_on_error", text)
         self.assertIn("-C target-cpu=native", text)
+        self.assertIn("TORCH_PY", text)
+        self.assertNotIn("jackdaw-balatro/.venv", text)
+        self.assertIn('$REPO_ROOT/.venv/bin/python', text)
         m = re.search(r"<<'PY'\n(.*?)\nPY", text, re.S)
         self.assertIsNotNone(m)
         assert m is not None

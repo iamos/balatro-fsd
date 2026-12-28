@@ -4,8 +4,15 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PYTHON_BIN="${TORCH_PY:-$REPO_ROOT/../jackdaw-balatro/.venv/bin/python}"
-PROF_DIR="${PGO_PROF_DIR:-/tmp/balatro-fsd-pgo}"
+if [ -n "${TORCH_PY:-}" ]; then
+    PYTHON_BIN="$TORCH_PY"
+elif [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+    PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
+else
+    echo "ERROR: TORCH_PY is not set and repo-local $REPO_ROOT/.venv/bin/python was not found; set TORCH_PY to a PyTorch-enabled Python." >&2
+    exit 1
+fi
+PROF_DIR="${PGO_PROF_DIR:-$REPO_ROOT/target/pgo}"
 CARGO_JOBS="${CARGO_BUILD_JOBS:-8}"
 TARGET_TRIPLE="${RUST_TARGET_TRIPLE:-aarch64-apple-darwin}"
 BASE_RUSTFLAGS="-C link-arg=-undefined -C link-arg=dynamic_lookup -C target-cpu=native"

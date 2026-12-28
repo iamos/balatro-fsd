@@ -4,11 +4,18 @@
 This script intentionally only reads existing repository artifacts/code and
 writes no repository files. It exercises the real `_native.abi3.so` bindings,
 `balatro_fsd.training.token_encoder`, the real Rust solver via a temporary
-compiled helper, and the actual jackdaw engine deck configuration.
+compiled helper (using the vendored path snapshot at `vendor/jackdaw-balatro`),
+and the actual jackdaw engine deck configuration.
 
 Run with a Python environment that has the project dependencies and the
 `jackdaw` Python package installed (for the read-only deck-config probe):
   python scripts/verify_batch_a_physics.py
+
+Known limitation: the vendored snapshot includes only upstream tracked source
+files (no compiled `jackdaw._core` extension), so the Python `from jackdaw.core.game
+import Game` probe still requires an externally installed `jackdaw` Python package.
+This is not a required CI/sign-off gate; the Rust helper portion resolves the
+vendored crates offline.
 """
 
 from __future__ import annotations
@@ -72,6 +79,7 @@ from balatro_fsd.training.token_encoder import (  # noqa: E402
 FIXTURES = REPO / "tests" / "fixtures"
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
+JACKDAW_VENDOR = REPO / "vendor" / "jackdaw-balatro"
 
 SPECTRAL_KEYS = (
     "c_familiar",
@@ -694,6 +702,8 @@ def run_solver_probe_helper() -> dict[str, float]:
     """Compile and run a temporary Rust helper that calls real compute_physics_hint."""
     solver_dir = REPO / "crates" / "balatro-solver"
     core_dir = REPO / "crates" / "balatro-core"
+    jackdaw_core_dir = JACKDAW_VENDOR / "crates" / "jackdaw-core"
+    jackdaw_data_dir = JACKDAW_VENDOR / "crates" / "jackdaw-data"
     cargo_toml = textwrap.dedent(
         f"""
         [package]
@@ -706,8 +716,8 @@ def run_solver_probe_helper() -> dict[str, float]:
         [dependencies]
         balatro-solver = {{ path = "{solver_dir}" }}
         balatro-core = {{ path = "{core_dir}" }}
-        jackdaw-core = {{ git = "https://github.com/TylerFlar/jackdaw-balatro", rev = "8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975" }}
-        jackdaw-data = {{ git = "https://github.com/TylerFlar/jackdaw-balatro", rev = "8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975" }}
+        jackdaw-core = {{ path = "{jackdaw_core_dir}" }}
+        jackdaw-data = {{ path = "{jackdaw_data_dir}" }}
         """
     )
     main_rs = textwrap.dedent(

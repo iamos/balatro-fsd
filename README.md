@@ -7,7 +7,7 @@
 
 1. **Pure Physics (솔버·RL 순수 경로 전략 휴리스틱 0건)**: `crates/balatro-solver`, `lookahead.rs`, `live_order.rs`, `hybrid_env/*`, `closed_loop*`는 점수 계산, `218-subset` 피처 추출, 조커·카드 순서 최적화(`optimize_order`), 결정론적 `K=4` 덱 프로브, 1~2-ply Lookahead 등 순수 물리·인프라만 담당하며 모든 전략 의사결정은 신경망이 수행합니다 (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`, 위 RL/순수 경로까지 스캔 확장). 레거시 HTTP sidecar/CLI의 `heuristic.rs`(`HeuristicStrategy`)는 Cargo feature `legacy-heuristic`(기본 OFF, `_native` 빌드 제외, `fixtures_parity`/레거시 테스트는 ON) 뒤에 격리되어 있고, pointer_v1 물리 관측·lookahead가 쓰는 `action_helpers.rs`의 discard/target 헬퍼는 bit-exact 보존을 위해 상시 컴파일됩니다.
 2. **Public-State-Only Contract**: 학습·평가·탐색 전 구간에서 실게임 공개 전역 상태(`G`)로 얻을 수 있는 정보만 사용합니다. face-down 카드/조커 및 Stone Card 숨김 속성은 마스킹되며, 미공개 드로우 순서·내부 RNG·미래 리롤/팩 결과 조회를 금지합니다.
-3. **`jackdaw-balatro` 0-diff 의존**: 루트 `Cargo.toml`이 `jackdaw-core` 및 `jackdaw-data`를 공개 upstream 저장소(`TylerFlar/jackdaw-balatro`)의 고정 커밋(`rev`) git dependency로 참조하며, 원본 게임 엔진 저장소는 수정하지 않습니다.
+3. **`jackdaw-balatro` 0-diff 의존 (내부 vendor 스냅샷)**: 루트 `Cargo.toml`이 `jackdaw-core` 및 `jackdaw-data`를 `vendor/jackdaw-balatro/crates/...` 경로 의존성으로 참조합니다. `vendor/jackdaw-balatro`는 고정 커밋(`8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975`)의 읽기 전용 upstream 스냅샷이며(상세 메타데이터는 `vendor/jackdaw-balatro/UPSTREAM.md`), upstream 바이트는 수정하지 않습니다. 향후 vendored crate 변경·업그레이드는 별도 기능별 커밋과 물리/bit-exact 검증을 함께 수행합니다.
 4. **Safety / Panic Isolation**: `Cargo.toml` release profile은 `panic = "unwind"`를 유지합니다(worker `catch_unwind` panic 격리/`upstream_panic_resets` 필수). `softmax`/KL/HL-Gauss/GAE는 fp32를 유지하며 `policy_math` masked 헬퍼는 `.float()`를 내부 강제합니다.
 5. **Sealed Holdout / Postmortem**: `SEALED_HOLDOUT*`/`GOLD_HOLDOUT*` 시드 prefix는 postmortem 사이드카 저장(`build_postmortem_record`/`write_postmortem_record`, `eval_token_transformer.py --save-postmortem`)에서 차단됩니다. Postmortem은 diagnostic-only이며 학습/탐색 입력으로 사용하지 않습니다.
 6. **Lexicographic Optimization & Tie-Breaker**: 1순위 목적함수는 순수 Ante 8 승리(`+1.0`)로 탐사의 순수성을 유지합니다. 무한 탐사로도 유일해가 결정되지 않는 동률 구간(특히 `P(Win)=0` 패배 구간)에는 2순위 tie-breaker를 명시적으로 설계해 자폭/패닉 매도를 차단하며, 모든 tie-breaker는 (a) 지배성 불변(`ε << 1`), (b) 할인율(`gamma`) 방향 일치(조기 사망 유인 0인 음수 패널티 우선), (c) 비해킹성(분모 축소 착시 불가) 3조건을 충족해야 합니다.
@@ -42,7 +42,7 @@ flowchart TD
         SLV --> COR
     end
 
-    ENG["jackdaw-balatro (jackdaw-core, jackdaw-data, pinned git dependency)"]
+    ENG["jackdaw-balatro (jackdaw-core, jackdaw-data, vendored path snapshot at vendor/jackdaw-balatro)"]
 
     TRN <--> SO
     SO <--> INF
@@ -54,7 +54,7 @@ flowchart TD
 **한 스텝 실행 흐름 요약**
 - **학습 1-pass (Async PPO)**: `HybridVecEnv`가 GIL 밖에서 병렬 스텝·물리 피처·토큰을 Zero-Copy NumPy 버퍼(`shared_ring.py`)로 기록하면, Python이 `EntityTokenTransformer` 1-pass와 활성 행 슬라이싱 `SubsetScorerHead`로 PPO 업데이트를 수행합니다.
 - **추론 Lookahead (배치 평가)**: `EvalArena`가 현재 공개 상태에서 `lookahead.rs`로 Combat Phase 0(`M=4, K=16 CRN`) 또는 1~2-ply 결정론적 Shop 후보들의 후계 토큰을 배치 생성하고, PyTorch가 공개 Critic `value_head`로 일괄 재랭킹합니다.
-- **원본 엔진 분리**: `balatro-core`가 `jackdaw-balatro`를 1:1 복사가 아닌 고정 커밋 git dependency로 연결해 스코어·상태 전이를 비트 정확하게 실행합니다.
+- **원본 엔진 분리**: `balatro-core`가 `vendor/jackdaw-balatro`의 고정 커밋 스냅샷(`jackdaw-core`, `jackdaw-data` path dependency)을 연결해 스코어·상태 전이를 비트 정확하게 실행합니다. Vendored upstream 바이트는 불변이며 변경 시 별도 기능별 커밋과 물리/bit-exact 검증이 필요합니다.
 
 ## Repository Layout
 
@@ -64,6 +64,7 @@ flowchart TD
 | `crates/balatro-solver` | 얇은 facade `lib.rs` + 6개 순수 물리 모듈(`types.rs`, `combat.rs`, `discard.rs`, `boss.rs`, `physics_probe.rs`, `fallback.rs`), `oracle_signoff` 5/5 검증 |
 | `crates/balatro-infer` | 병렬 `HybridVecEnv`(`hybrid_env/`), 배치 평가기 `EvalArena`(`eval_arena/`), Combat/Shop 탐색 엔진(`lookahead.rs`), 공개 상태 조커 순서(`live_order.rs`), RL/physics 공용 discard/target 헬퍼(`action_helpers.rs`), 레거시 HTTP 사이드카(`server.rs`)·`heuristic.rs`는 `legacy-heuristic` feature(기본 OFF) 뒤에 격리 |
 | `crates/balatro-py` | PyO3 `cdylib` (`_native` → `src/balatro_fsd/_native.abi3.so`), Zero-Copy 버퍼 및 15개 표준 덱 `deck`/`back` 바인딩 |
+| `vendor/jackdaw-balatro/` | 고정 커밋(`8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975`) `jackdaw-balatro` 읽기 전용 스냅샷(`jackdaw-core`, `jackdaw-data` 및 tests/docs/third_party 포함, `UPSTREAM.md` 참조). 업스트림 바이트 수정 금지 |
 | `src/balatro_fsd/` | Python 미러 인코더(`token_encoder.py`), 모델(`token_model.py`), 온라인 PPO/체크포인트(`token_online.py`), 공용 수렴 드라이버(`segment_runner.py`), 2-slot 비동기 링 버퍼(`shared_ring.py`), 평가·전략 모듈 |
 | `scripts/` | 현행 22개 Python 스크립트: 학습/드라이버(`train_token_ppo.py`, `run_v32a_converge.py`, `run_v38_pipeline.py`, `run_v31c_converge.py` 레거시), GRVC/ExIt/Postmortem(`calibrate_pwin_grvc.py`, `review_lost_games.py`, `audit_exit_dataset.py`, `inspect_postmortem.py`, `probe_postmortem_solvability.py`, `eval_closed_loop_search.py`), 평가/감사(`eval_token_transformer.py`, `eval_shop_search.py`, `audit_gold_losses.py`, `audit_csell_value_gap.py`, `audit_score_ratio_tie_tau.py`, `audit_resolver_ceiling_pointer.py`, `bench_closed_loop_pool.py`), 검증(`verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`, `verify_bit_exact_256x128.py`), 운영(`run_balatrobot_agent.py`) |
 | `tests/unit/` | 58개 단위 테스트 모듈 (스키마·Lua 패리티·인코더·포인터·핫패스 동등성·fp32 boundary·R2 Lookahead·All-Deck·fighting-spirit 회귀 등) |
@@ -205,6 +206,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 | `_native.pyd` | 누락 시 또는 `-RebuildNative` 지정 시에만 `PYO3_PYTHON=<venv_python> cargo build --release -p balatro-py` 후 `target/release/*.dll` 복사 |
 | Release SHA-256 | 최신(또는 `-ReleaseTag`) 릴리스를 `gh release view --json tagName,body,assets`(API fallback)로 조회해 본문/`.sha256` 자산의 해시를 `artifacts/<asset>`과 비교, 일치 시 다운로드 생략, 불일치/누락 시 다운로드 후 재검증(불일치 시 즉시 실패) |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 (`BalatroFSD_HUD` + 자동 실행 설정) |
-| 자동 동기화/런처 | HUD 로드 시 `scripts/win11/sync_and_launch_live.ps1`를 숨김 백그라운드 실행(기본 ON, `auto_sync_launch: false`로 opt-out): clean 시 `git pull --ff-only`, 최신 Release `.pt` 동기화(오프라인 시 최신 로컬 `.pt` fallback), `artifacts\.native_crates_tree` 스탬프 대비 crates 트리 해시 변경 시에만 `_native.pyd` 재빌드, `artifacts\live_autolaunch.log` 기록. `-DryRun`으로 계획만 확인 가능 |
+| 자동 동기화/런처 | HUD 로드 시 `scripts/win11/sync_and_launch_live.ps1`를 숨김 백그라운드 실행(기본 ON, `auto_sync_launch: false`로 opt-out): clean 시 `git pull --ff-only`, 최신 Release `.pt` 동기화(오프라인 시 최신 로컬 `.pt` fallback), `artifacts\.native_crates_tree` 스탬프 대비 `HEAD:crates` + `HEAD:vendor/jackdaw-balatro/crates` 결합 SHA-256 트리 해시 변경 시에만 `_native.pyd` 재빌드, `artifacts\live_autolaunch.log` 기록. `-DryRun`으로 계획만 확인 가능 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개, `F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를 마우스로 드래그해 위치 이동.

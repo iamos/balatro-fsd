@@ -568,7 +568,11 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
 
     def test_crates_tree_hash_rebuild_gating(self) -> None:
         hash_fn = _extract_ps_function(self.text, "Get-CratesTreeHash")
-        self.assertIn('git -C $Repo rev-parse "HEAD:crates"', hash_fn)
+        self.assertIn('"HEAD:crates"', hash_fn)
+        self.assertIn('"HEAD:vendor/jackdaw-balatro/crates"', hash_fn)
+        self.assertIn("git -C $Repo rev-parse $tree", hash_fn)
+        self.assertIn('$parts -join ":"', hash_fn)
+        self.assertIn("[System.Security.Cryptography.SHA256]::Create()", hash_fn)
         self.assertIn("return $null", hash_fn)
 
         stamp_fn = _extract_ps_function(self.text, "Read-CratesStamp")
@@ -940,6 +944,7 @@ class Win11DocsTest(unittest.TestCase):
             self.assertIn("live_autolaunch.log", text, name)
             self.assertIn("-DryRun", text, name)
             self.assertIn(".native_crates_tree", text, name)
+            self.assertIn("vendor/jackdaw-balatro/crates", text, name)
         self.assertIn("fsd_repo_root.txt", doc)
         self.assertIn("BALATRO_FSD_REPO", doc)
         self.assertIn("offline", doc.lower())
