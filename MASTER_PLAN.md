@@ -233,8 +233,8 @@
 |:---|:---|:---|
 | **Phase 1 (v39b)** | 완전 0-heuristic + H3 14슬롯 + R1~R7 Rust 최적화 + B4 FFI + 리롤 상한 64 + R2 Paired-CRN/Split-Half | Unseen-500 >= 40.0%, joker_count_drop <= 0.45, heuristic-v3 == 0 |
 | **Phase 2 (v39c)** | R2 `--positive-mining ON` (승리 런 Ante 2~5 xMult/스케일링 피벗) + 2세대 연속 상승 검증 | Unseen-500 >= 43~45% 또는 Teacher Gap 포화 실측 |
-| **Phase 3 (엔진 자립 & 진실 검증)** | jackdaw-balatro 내부 vendor 이관 완료(`vendor/jackdaw-balatro` 고정 커밋 스냅샷) + 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 + TOP 10 엣지 Sim-to-Sim/Real 차분 검증 | 외부 sibling 경로 의존 0, vendored upstream 바이트 불변, 치명 물리 오차 0 |
-| **Phase 4 (Tier 2 라이브 PIMC)** | 4배속 애니메이션 이내 150~400ms 선택적 PIMC 탐색 + 상태 복원 정합성 | 단일 정책 대비 +5~10pp, 체감 지연 <= 400ms |
+| **Phase 3 (엔진 자립 & 진실 검증)** | jackdaw-balatro 내부 vendor 이관 완료(`vendor/jackdaw-balatro` 고정 커밋 스냅샷) + 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 + TOP 10 엣지 Sim-to-Sim/Real 차분 검증 + Engine↔Model Zero-Drop 감사(P1 4건·P2 F4~F26, obs version bump + contract tests) | 외부 sibling 경로 의존 0, vendored upstream 바이트 불변, 치명 물리 오차 0 |
+| **Phase 4 (Tier 2 라이브 PIMC)** | BalatroBot v1.5.2 pinned 유지 + Lua Companion Exporter(full PlayerView) + persistent TCP NDJSON + 4배속 애니메이션 이내 150~400ms 선택적 PIMC 탐색 + 상태 복원 정합성 | 단일 정책 대비 +5~10pp, 체감 지연 <= 400ms, full PlayerView 100% export |
 | **Phase 5 (15 Decks x 8 Stakes)** | Red x 8 -> Tier A(5덱) -> Tier B(6덱) -> Tier C(Plasma/Anaglyph/Erratic) -> 15x8 통합 Replay Mix | 전 15덱 Gold Stake 균일 고승률 + Sealed Holdout 검증 |
 
 ### 운영 원칙 (Operating Principles)
@@ -242,9 +242,18 @@
 2. 모델 아키텍처(4L x d=256)는 Red Deck Gold 단일 구간에서 고정하며, 확장은 (a) v39c에서 Teacher Gap 잔존 상태의 학생 포화 실측 또는 (b) Phase 5 15x8 동시 학습 용량 병목 실측 시에만 검토한다.
 3. 컴퓨트 우선순위: 관측 정밀도 -> 교사 신호 순도 -> 추론 시 탐색(PIMC) 순서를 따른다.
 
-### 진행 현황 (2026-12-28 Step 2-1 기준)
+### Engine↔Model Zero-Drop 감사 등록 (Phase 3/4)
+- **P1 4건(프로덕션 수정 미적용)**: F1 Idol/Mail-In/Ancient/Castle H3 slots 33..42 hidden RNG leak (WT-Z 메모가 `player_view.rs` face-up gate vs `extract.rs:628-635` 확인; 수정 대기), F2 joker public internal counters/targets, F3 pack joker functional stats, F8 Orbital Tag `orbital_hand`.
+- **P2 F4~F26 그룹**: 감사 ID별 추적, v39d 또는 Phase 3/4에서 obs version bump + contract tests와 함께 순차 처리 예정. WT-Z 계약 테스트 스위트 (commit `2a189e77`, `docs/ZERO_DROP_CONTRACT_NOTES.md`)는 워크트리 QA PASS, main 미머지 — v39c 종료 후 머지 대기.
+
+### 확정 Phase 4 데이터 경로·통신 및 배포 방향
+- **BalatroBot / 데이터 경로**: BalatroBot v1.5.2는 fork하지 않고 pinned 유지(RPC·기본 UI 제어 위임). 공개 상태(PlayerView) 100%는 자체 초경량 Lua Companion Exporter가 Lua `G` 테이블에서 직접 export(Phase 4 설계 기준선).
+- **통신**: HTTP polling을 persistent localhost TCP NDJSON(event-driven push; fallback: atomic JSON file)으로 대체 — Phase 4 기본 후보. full PlayerView snapshot 기반 `verify_sim2sim_diff.py` Sim-to-Real 물리 차분 검증 자동화.
+- **외부 사용자 원클릭 배포·패키징**: 전체 repo를 `%AppData%/Balatro/Mods/`에 clone하지 않고 임의 경로에 clone 후 원클릭 런처가 `mods/BalatroFSD*`만 자동 설치·버전 체크. GitHub Release에 `.pt` + prebuilt Windows `_native.pyd`(PyO3 abi3, `target-cpu=native` 금지, baseline x86-64) + `SHA256SUMS.txt` 동봉. release tag 기반 GitHub Actions(`windows-latest`) 자동 빌드. BalatroBot v1.5.2 호환을 위해 현재 pinned Steamodded(smods)+Lovely 버전 유지.
+
+### 진행 현황 (2026-12-28 기준)
 - **Phase 1 (v39b)**: Seg1..9 학습 완료 (Seg9 `converged_stop`, BEST `seg5` Gold-500 39.8% / mean Ante 5.610 / White-100 94.0%); Unseen-500 37.2% vs `v39a_seg4` 38.0% (Δ-0.80pp), promotion-gate REJECT — Exit Gate 미달, GitHub Release v39b 미배포.
-- **Phase 2 (v39c)**: exit review window hardening + `RerollBoss` 반영 완료 (merge: 4872044); `--positive-mining ON` 학습은 후속.
-- **Phase 3 (엔진 자립 & 진실 검증)**: `vendor/jackdaw-balatro` 고정 커밋 스냅샷 이관 완료(upstream 바이트 불변; merge: a2f5610); 동결 LuaJIT 오라클 fast/full 게이트 추가 (`scripts/verify_luajit_oracles.py`; pinned SHA-256 manifest 15종; merge: 2035d51), CI 워크플로우 배선은 후속; `verify_sim2sim_diff.py` 대기.
-- **Phase 4 선행**: PublicView `from_player_view` reseed + FDR hidden-state 누수 봉합 + `PublicSnapshotRing<3>` 프리미티브 완료 (merge: 2035d51); Tier 2 라이브 PIMC 본 구현 대기.
-- **Main 통합 (Step 2-1)**: 5-way 로컬 머지 완료 (main HEAD `332b750`, push 전 사용자 확인 대기), 단일 PGO native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes), bit-exact 20/20 / solver signoff / R1–R2 / H3 parity / Python 677 OK (skipped=1).
+- **Phase 2 (v39c)**: exit review window hardening + `RerollBoss` 반영 완료 (merge: 4872044); 사전 게이트 P1 수정 GRVC sub-window validator 정합화 + positive_mining final cluster pruning (commit: `f0f1a1c`; merge: d6ab669; origin/main: 9a1813e); 재검증 PASS — GRVC 1600/400 gap 0.019684, audit PASS (accepted 383/11,800, combat_panic_sell 30, noncombat induced 0.0%, guard override 0.0%), positive_mining 최종 0행(미달 4클러스터 8행 prune). 현 clean audit PASS dataset·positive 0행으로 v39c Seg1..12 detached 학습 실행 중 (완료 후 Unseen-500 비교, Release 자동 업로드 금지); v39d positive_mining 선정량/클러스터 커버리지 확장은 별도 실험. WT-Z 계약 테스트 스위트(`2a189e77`, `docs/ZERO_DROP_CONTRACT_NOTES.md`)는 워크트리 QA PASS·v39c 종료 후 머지 대기.
+- **Phase 3 (엔진 자립 & 진실 검증)**: `vendor/jackdaw-balatro` 고정 커밋 스냅샷 이관 완료(upstream 바이트 불변; merge: a2f5610); 동결 LuaJIT 오라클 fast/full 게이트 추가 (`scripts/verify_luajit_oracles.py`; pinned SHA-256 manifest 15종; merge: 2035d51), CI 워크플로우 배선은 후속; Engine↔Model Zero-Drop 감사 결과 등록(P1 4건·P2 F4~F26, 프로덕션 수정 미적용 — 상단 감사 섹션 참조); `verify_sim2sim_diff.py`는 full PlayerView snapshot 기반 자동 차분 검증으로 구현 대기.
+- **Phase 4 선행**: PublicView `from_player_view` reseed + FDR hidden-state 누수 봉합 + `PublicSnapshotRing<3>` 프리미티브 완료 (merge: 2035d51); 데이터 경로·통신·원클릭 배포 방향 확정(상단 확정 섹션 참조), Tier 2 라이브 PIMC 본 구현 대기.
+- **Main 기준선**: `origin/main` `9a1813e` (v39c 사전 게이트 P1 수정 `f0f1a1c` 머지·push 완료); Step 2-1 통합(`332b750`) 단일 PGO native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes), bit-exact 20/20 / solver signoff / R1–R2 / H3 parity / Python 677 OK (skipped=1).
