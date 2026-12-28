@@ -23,14 +23,20 @@ try:
 except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
+from balatro_fsd.cli_presets import (
+    V39C_NUM_SEEDS,
+    V39C_SEED_START,
+    validate_v39c_seed_ids,
+    validate_v39c_seed_window,
+)
 from balatro_fsd.review.postgame_review import (
     EXIT_TRAIN_MAX_INDEX,
     EXIT_TRAIN_PREFIX,
-    _validate_exit_seed_max_index,
     NUM_MACRO_ACTIONS,
     _eval_batch,
     _forward_public_tokens,
     _run_obs_buffers,
+    _validate_exit_seed_max_index,
     exit_train_seeds,
     load_review_model,
     validate_exit_train_seed,
@@ -83,6 +89,7 @@ def collect_greedy_calibration(
     sample_every: int = 1,
     deck: str = "b_red",
     exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
+    v39c_guard: bool = False,
 ) -> dict[str, Any]:
     """Play EXIT_TRAIN seeds greedily and collect true terminal_win labels."""
     _require_torch()
@@ -93,9 +100,13 @@ def collect_greedy_calibration(
     start, count = validate_exit_train_seed_range(
         int(seeds_start), int(num_seeds), max_index=max_index
     )
+    if v39c_guard:
+        validate_v39c_seed_window(start, count, max_index)
     seeds = exit_train_seeds(start, count, max_index=max_index)
     for seed in seeds:
         _validate_dataset_seed(seed, exit_seed_max_index=max_index)
+    if v39c_guard:
+        validate_v39c_seed_ids(seeds)
     n_slots = max(1, min(int(n_slots), count, 256))
     n_threads = max(1, min(int(n_threads), n_slots, 8))
     sample_every = max(1, int(sample_every))
@@ -149,6 +160,8 @@ def collect_greedy_calibration(
             raise RuntimeError(f"GRVC active seed mismatch: {len(active)} != {k}")
         for seed_id in active:
             _validate_dataset_seed(seed_id, exit_seed_max_index=max_index)
+            if v39c_guard:
+                validate_v39c_seed_ids([seed_id])
         kt = int(
             arena.write_token_batch_into(
                 buffers["global"][:k],
@@ -318,7 +331,10 @@ def collect_greedy_calibration(
 
 
 def load_grvc_dataset(
-    path: str | Path, *, exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX
+    path: str | Path,
+    *,
+    exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
+    v39c_guard: bool = False,
 ) -> dict[str, Any]:
     """Load and validate a GRVC NPZ dataset (EXIT_TRAIN only, labels in {0,1})."""
     max_index = _validate_exit_seed_max_index(int(exit_seed_max_index))
@@ -328,6 +344,8 @@ def load_grvc_dataset(
     if missing:
         raise ValueError(f"GRVC dataset missing keys: {missing}")
     seed_ids = [str(x) for x in data["seed_ids"].reshape(-1)]
+    if v39c_guard:
+        validate_v39c_seed_ids(seed_ids)
     for seed in set(seed_ids):
         _validate_dataset_seed(seed, exit_seed_max_index=max_index)
     labels = np.asarray(data["terminal_win"], dtype=np.float64).reshape(-1)
@@ -517,10 +535,13 @@ def calibrate_pwin_head(
     seed: int = 0,
     torch_threads: int = 2,
     exit_seed_max_index: int = EXIT_TRAIN_MAX_INDEX,
+    v39c_guard: bool = False,
 ) -> dict[str, Any]:
     """Fine-tune only p_win_calib_head on true greedy terminal_win labels (fp32 BCE)."""
     _require_torch()
     max_index = _validate_exit_seed_max_index(int(exit_seed_max_index))
+    if v39c_guard:
+        validate_v39c_seed_window(V39C_SEED_START, V39C_NUM_SEEDS, max_index)
     ckpt_path = Path(checkpoint).resolve()
     out_ckpt_path = Path(out_checkpoint).resolve()
     if ckpt_path == out_ckpt_path:
@@ -541,11 +562,20 @@ def calibrate_pwin_head(
     head_state_before = {k: v.detach().cpu().clone() for k, v in head.state_dict().items()}
 
     train_data = load_grvc_dataset(
-        train_data_path, exit_seed_max_index=max_index
+        train_data_path,
+        exit_seed_max_index=max_index,
+        v39c_guard=v39c_guard,
     )
-    val_data = load_grvc_dataset(val_data_path, exit_seed_max_index=max_index)
+    val_data = load_grvc_dataset(
+        val_data_path,
+        exit_seed_max_index=max_index,
+        v39c_guard=v39c_guard,
+    )
     train_seeds = set(str(x) for x in train_data["seed_ids"])
     val_seeds = set(str(x) for x in val_data["seed_ids"])
+    if v39c_guard:
+        validate_v39c_seed_ids(sorted(train_seeds))
+        validate_v39c_seed_ids(sorted(val_seeds))
     overlap = sorted(train_seeds & val_seeds)
     if overlap:
         raise ValueError(f"GRVC train/val seed overlap: {overlap[:4]}")
@@ -651,9 +681,10 @@ def calibrate_pwin_head(
     val_ece = float(after["valECE"])
     abs_train_val_ece_gap = round(abs(train_ece - val_ece), 6)
     if val_logits_before is not None and val_logits_after is not None:
-        max_logit_diff = float(
-            np.max(np.abs(val_logits_after.astype(np.float64) - val_logits_before.astype(np.float64)))
+        val_logits_diff = (
+            val_logits_after.astype(np.float64) - val_logits_before.astype(np.float64)
         )
+        max_logit_diff = float(np.max(np.abs(val_logits_diff)))
     else:
         max_logit_diff = 0.0
     if max_logit_diff != 0.0:
