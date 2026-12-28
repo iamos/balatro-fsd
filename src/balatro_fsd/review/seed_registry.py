@@ -60,6 +60,11 @@ HISTORICAL_UNSEEN_PREFIX = "EXIT_TRAIN_"
 HISTORICAL_UNSEEN_START = 16000
 HISTORICAL_UNSEEN_END = 16499
 
+# v39d Pure-RL VSR generation window (approved reserved EXIT_TRAIN range).
+EXIT_TRAIN_V39D_START = 22000
+EXIT_TRAIN_V39D_END = 23999
+EXIT_TRAIN_V39D_WINDOW_NAME = "v39d_exit_train"
+
 WINDOW_STATUSES: tuple[str, ...] = ("reserved", "used", "retired", "sealed")
 SEED_REGISTRY_STATE_SCHEMA = "unseen_seed_registry_state_v1"
 
@@ -156,6 +161,14 @@ DEFAULT_SEED_WINDOWS: tuple[dict[str, Any], ...] = (
         "end": 19999,
         "status": "reserved",
         "reason": "v39c EXIT_TRAIN generation window",
+    },
+    {
+        "name": EXIT_TRAIN_V39D_WINDOW_NAME,
+        "seed_prefix": "EXIT_TRAIN_",
+        "start": EXIT_TRAIN_V39D_START,
+        "end": EXIT_TRAIN_V39D_END,
+        "status": "reserved",
+        "reason": "v39d Pure-RL VSR EXIT_TRAIN generation window",
     },
     {
         "name": "gold_bench_500",

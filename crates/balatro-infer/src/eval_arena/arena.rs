@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     MAX_CLOSED_LOOP_WORLDS, MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE, MAX_LOOKAHEAD_CANDIDATES,
 };
+use balatro_core::public_reseed::{DEFAULT_VIEW_KEY, PublicSnapshot};
 
 pub(super) fn percentile_u32(sorted: &[u32], p: f64) -> u32 {
     if sorted.is_empty() {
@@ -281,6 +282,57 @@ impl NativeEvalArenaCore {
             .iter()
             .map(|&slot_idx| self.slots[slot_idx].current_seed.clone())
             .collect()
+    }
+
+    /// Capture the public-only `PlayerView` JSON for active `row_index` (aligned with
+    /// `write_batch_into` / `active_seed` rows). No hidden game/RNG/deck state is exposed.
+    pub fn capture_public_snapshot_json(
+        &self,
+        row_index: usize,
+        key: Option<u64>,
+    ) -> Result<String, String> {
+        let slot_idx = self
+            .active_slot_indices
+            .get(row_index)
+            .copied()
+            .ok_or_else(|| {
+                format!("capture_public_snapshot_json row_index out of range: {row_index}")
+            })?;
+        let slot = &self.slots[slot_idx];
+        let game = slot
+            .game
+            .as_ref()
+            .ok_or_else(|| "capture_public_snapshot_json row has no active game".to_string())?;
+        let snapshot = PublicSnapshot::capture(game, key.unwrap_or(DEFAULT_VIEW_KEY));
+        snapshot.view_json().map_err(|err| err.to_string())
+    }
+
+    /// Opt-in per-slot `PublicSnapshotRing<3>` for recent-Ante public snapshots. `max_ante` caps
+    /// the recorded Antes (0 = unlimited); default early-Ante extraction uses 3. Active rows are
+    /// seeded with their current public state immediately; new episodes clear the ring.
+    pub fn enable_recent_ante_ring(&mut self, max_ante: u32) -> Result<(), String> {
+        if max_ante > 8 {
+            return Err(format!(
+                "recent ante ring max_ante must be <= 8 (0 = unlimited), got {max_ante}"
+            ));
+        }
+        for slot in &mut self.slots {
+            slot.enable_recent_ante_ring(max_ante);
+        }
+        Ok(())
+    }
+
+    /// JSON array (oldest-to-newest) of the public-only snapshots stored in active row
+    /// `row_index`'s recent-Ante ring. Contains `jackdaw.player_view/1` documents only.
+    pub fn recent_ante_snapshots_json(&self, row_index: usize) -> Result<String, String> {
+        let slot_idx = self
+            .active_slot_indices
+            .get(row_index)
+            .copied()
+            .ok_or_else(|| {
+                format!("recent_ante_snapshots_json row_index out of range: {row_index}")
+            })?;
+        self.slots[slot_idx].recent_ante_snapshots_json()
     }
 
     /// Combat lookahead Phase 0 (public-state-only, opt-in read-only).
@@ -676,6 +728,7 @@ impl NativeEvalArenaCore {
             max_steps,
             budget_ms,
             base,
+            world_seeds: Vec::new(),
         })
     }
 

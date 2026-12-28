@@ -10,7 +10,7 @@
 //! - Completed slots are refilled immediately from a FIFO pending task queue.
 //! - Slot execution is parallelized with rayon over disjoint row sub-slices.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,14 +28,15 @@ use balatro_core::PhaseKind;
 use balatro_core::pointer::{
     NUM_POINTER_ACTION_TYPES, POINTER_ENTITY_SEQ_LEN, POINTER_NUM_CARD_ENTITIES,
 };
+use balatro_core::public_reseed::PublicSnapshot;
 use balatro_core::token_encoder::{ENTITY_SLOTS, NUM_CAT_FIELDS, TOKEN_SEQ_LEN, TokenVersion};
 use balatro_solver::{SUBSET_FEAT_DIM, SUBSET_MAX};
 use rayon::prelude::*;
 
 use crate::closed_loop::{
     CL_STATUS_ABORTED, CL_STATUS_CLEARED, CL_STATUS_INVALID, CL_STATUS_RUNNING, ClosedLoopBase,
-    ClosedLoopMode, RolloutWorld, init_rollout_world, step_world_pointer, world_final_score_ratio,
-    world_single_blind_cleared,
+    ClosedLoopBaseSource, ClosedLoopMode, RolloutWorld, init_rollout_world, step_world_pointer,
+    world_final_score_ratio, world_single_blind_cleared,
 };
 use crate::lookahead::LookaheadLeafScratch;
 use crate::{
@@ -72,6 +73,113 @@ pub struct ClosedLoopTaskSpec {
     pub max_steps: u32,
     pub budget_ms: f64,
     pub base: ClosedLoopBase,
+    /// Paired-CRN restore seeds for `PublicSnapshot` bases: `world_seeds[rollout_k]` is shared
+    /// by every candidate of the task. Empty for legacy `Game` bases.
+    pub world_seeds: Vec<String>,
+}
+
+fn validate_world_seeds(world_seeds: &[String], worlds_per_candidate: usize) -> Result<(), String> {
+    if world_seeds.len() != worlds_per_candidate {
+        return Err(format!(
+            "world_seeds length {} must equal worlds_per_candidate {worlds_per_candidate}",
+            world_seeds.len()
+        ));
+    }
+    let mut seen: HashSet<&str> = HashSet::with_capacity(world_seeds.len());
+    for seed in world_seeds {
+        if seed.is_empty() {
+            return Err("world_seeds must contain non-empty seed strings".to_string());
+        }
+        if !seen.insert(seed.as_str()) {
+            return Err(format!("world_seeds must be unique; duplicate {seed:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Build an owned closed-loop pool task from a public-only `PlayerView` snapshot JSON plus
+/// explicit candidate-independent paired-CRN world seeds. No raw `Game` or hidden state is
+/// accepted; every world restore uses `PublicSnapshot::restore_for_rollout(world_seeds[k])`.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_closed_loop_task(
+    snapshot_json: &str,
+    mode: ClosedLoopMode,
+    action_types: &[u8],
+    entity_slots: &[u8],
+    card_masks: &[u32],
+    target_masks: &[u32],
+    max_candidates: usize,
+    worlds_per_candidate: usize,
+    max_play_actions: u32,
+    max_steps: u32,
+    budget_ms: f64,
+    seed_index: u32,
+    decision_index: u32,
+    inflection_idx: u16,
+    world_seeds: &[String],
+) -> Result<ClosedLoopTaskSpec, String> {
+    if !budget_ms.is_finite() || budget_ms < 0.0 {
+        return Err("closed-loop task budget_ms must be finite and >= 0".to_string());
+    }
+    if max_candidates == 0 || worlds_per_candidate == 0 {
+        return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
+    }
+    if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
+        return Err(format!(
+            "closed-loop max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
+        ));
+    }
+    if worlds_per_candidate > MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE {
+        return Err(format!(
+            "closed-loop worlds_per_candidate must be <= {MAX_CLOSED_LOOP_WORLDS_PER_CANDIDATE}, got {worlds_per_candidate}"
+        ));
+    }
+    let total_worlds = max_candidates
+        .checked_mul(worlds_per_candidate)
+        .ok_or_else(|| "closed-loop task world count overflow".to_string())?;
+    if total_worlds > MAX_CLOSED_LOOP_WORLDS {
+        return Err(format!(
+            "closed-loop task worlds must be <= {MAX_CLOSED_LOOP_WORLDS}, got {total_worlds}"
+        ));
+    }
+    if action_types.len() < max_candidates
+        || entity_slots.len() < max_candidates
+        || card_masks.len() < max_candidates
+        || target_masks.len() < max_candidates
+    {
+        return Err("closed-loop task candidate buffers too small".to_string());
+    }
+    if action_types[..max_candidates]
+        .iter()
+        .any(|&t| t as usize >= NUM_POINTER_ACTION_TYPES)
+    {
+        return Err("closed-loop task pointer action type out of range".to_string());
+    }
+    validate_world_seeds(world_seeds, worlds_per_candidate)?;
+    let view: serde_json::Value = serde_json::from_str(snapshot_json)
+        .map_err(|err| format!("snapshot_json is not valid JSON: {err}"))?;
+    let snapshot = PublicSnapshot::from_view(view).map_err(|err| err.to_string())?;
+    Ok(ClosedLoopTaskSpec {
+        seed_index,
+        decision_index,
+        inflection_idx,
+        mode,
+        action_types: action_types[..max_candidates].to_vec(),
+        entity_slots: entity_slots[..max_candidates].to_vec(),
+        card_masks: card_masks[..max_candidates].to_vec(),
+        target_masks: target_masks[..max_candidates].to_vec(),
+        max_candidates,
+        worlds_per_candidate,
+        max_play_actions,
+        max_steps,
+        budget_ms,
+        base: ClosedLoopBase {
+            source: ClosedLoopBaseSource::PublicSnapshot(snapshot),
+            public_seed: 0,
+            physics_cache: None,
+        },
+        world_seeds: world_seeds.to_vec(),
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +400,13 @@ impl ClosedLoopPool {
         }
         if !spec.budget_ms.is_finite() || spec.budget_ms < 0.0 {
             return Err("closed-loop task budget_ms must be finite and >= 0".to_string());
+        }
+        if spec.base.is_public_snapshot() {
+            validate_world_seeds(&spec.world_seeds, k)?;
+        } else if !spec.world_seeds.is_empty() {
+            return Err(
+                "world_seeds is only supported for PublicSnapshot closed-loop bases".to_string(),
+            );
         }
         let task_idx = self.tasks.len();
         self.tasks.push(Some(TaskState {
@@ -730,6 +845,13 @@ fn init_slot_worker(
     let native_k = candidate_idx
         .saturating_mul(spec.worlds_per_candidate)
         .saturating_add(usize::from(request.rollout_k));
+    let world_seed = if spec.world_seeds.is_empty() {
+        None
+    } else {
+        spec.world_seeds
+            .get(usize::from(request.rollout_k))
+            .map(String::as_str)
+    };
     let at = spec.action_types[candidate_idx];
     let entity_slot = spec.entity_slots[candidate_idx];
     let card_mask = spec.card_masks[candidate_idx];
@@ -749,6 +871,7 @@ fn init_slot_worker(
             card_mask,
             target_mask,
             native_k,
+            world_seed,
             spec.max_play_actions,
             spec.max_steps,
             deadline,
@@ -1248,6 +1371,195 @@ mod tests {
         assert!((finish_report.completed[0].score - 0.42).abs() < 1e-6);
         assert_eq!(pool.active_slot_states(), vec![SLOT_PHASE_FREE]);
     }
+    fn run_snapshot_initial_fill(
+        snapshot_json: &str,
+        action_types: &[u8],
+        world_seeds: &[String],
+    ) -> TestRows {
+        let version = TokenVersion::V9AllDeck;
+        let max_candidates = action_types.len();
+        let worlds = world_seeds.len();
+        let task = snapshot_closed_loop_task(
+            snapshot_json,
+            ClosedLoopMode::Combat,
+            action_types,
+            &vec![0u8; max_candidates],
+            &vec![0u32; max_candidates],
+            &vec![0u32; max_candidates],
+            max_candidates,
+            worlds,
+            4,
+            32,
+            60000.0,
+            0,
+            0,
+            0,
+            world_seeds,
+        )
+        .expect("snapshot task");
+        let mut pool = ClosedLoopPool::new(PoolConfig {
+            capacity: max_candidates * worlds,
+            obs_version: version,
+            rayon_threads: 1,
+            seed_max_index: 1999,
+        })
+        .expect("pool");
+        pool.enqueue_task(task).expect("enqueue snapshot task");
+        let mut rows_buf = TestRows::new(max_candidates * worlds, version);
+        {
+            let mut rows = rows_buf.rows_mut(max_candidates * worlds, version);
+            let mut report = StepReport::default();
+            let active = pool
+                .initial_fill(&mut rows, &mut report)
+                .expect("initial fill");
+            assert_eq!(active, max_candidates * worlds);
+            assert!(report.completed.is_empty());
+        }
+        rows_buf
+    }
+
+    #[test]
+    fn test_snapshot_pool_task_validates_world_seeds_and_pairs_worlds_across_candidates() {
+        let arena = arena_at_start();
+        let snapshot_json = arena
+            .capture_public_snapshot_json(0, None)
+            .expect("capture snapshot");
+        let world_seeds = vec!["FRESH_WORLD_A".to_string(), "FRESH_WORLD_B".to_string()];
+        let bad_dup = vec!["FRESH_WORLD_A".to_string(), "FRESH_WORLD_A".to_string()];
+        let bad_len = vec!["FRESH_WORLD_A".to_string()];
+        let base_args = (
+            &snapshot_json,
+            ClosedLoopMode::Combat,
+            &[0u8, 0u8][..],
+            &[0u8, 0u8][..],
+            &[0u32, 0u32][..],
+            &[0u32, 0u32][..],
+            2usize,
+            2usize,
+        );
+        assert!(
+            snapshot_closed_loop_task(
+                base_args.0,
+                base_args.1,
+                base_args.2,
+                base_args.3,
+                base_args.4,
+                base_args.5,
+                base_args.6,
+                base_args.7,
+                4,
+                32,
+                60000.0,
+                0,
+                0,
+                0,
+                &bad_dup,
+            )
+            .is_err()
+        );
+        assert!(
+            snapshot_closed_loop_task(
+                base_args.0,
+                base_args.1,
+                base_args.2,
+                base_args.3,
+                base_args.4,
+                base_args.5,
+                base_args.6,
+                base_args.7,
+                4,
+                32,
+                60000.0,
+                0,
+                0,
+                0,
+                &bad_len,
+            )
+            .is_err()
+        );
+        assert!(
+            snapshot_closed_loop_task(
+                "not-json",
+                ClosedLoopMode::Combat,
+                &[0u8],
+                &[0u8],
+                &[0u32],
+                &[0u32],
+                1,
+                1,
+                4,
+                32,
+                60000.0,
+                0,
+                0,
+                0,
+                &["FRESH_WORLD_A".to_string()],
+            )
+            .is_err()
+        );
+        // Legacy Game-base tasks reject explicit world_seeds.
+        let mut legacy = make_task(&arena);
+        legacy.world_seeds = world_seeds.clone();
+        let mut pool = ClosedLoopPool::new(PoolConfig {
+            capacity: 1,
+            obs_version: TokenVersion::V9AllDeck,
+            rayon_threads: 1,
+            seed_max_index: 1999,
+        })
+        .expect("pool");
+        assert!(pool.enqueue_task(legacy).is_err());
+
+        // Two candidates share the exact same restore world seeds (paired CRN):
+        // same action + same world seed must give bit-identical initial rows.
+        let rows = run_snapshot_initial_fill(&snapshot_json, &[0u8, 0u8], &world_seeds);
+        let g_dim = TokenVersion::V9AllDeck.global_dim();
+        let grp_dim = TokenVersion::V9AllDeck.group_flat_dim();
+        let cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS;
+        let g_rows = rows.global.chunks_exact(g_dim).collect::<Vec<_>>();
+        let grp_rows = rows.group.chunks_exact(grp_dim).collect::<Vec<_>>();
+        let cat_rows = rows.cat.chunks_exact(cat_stride).collect::<Vec<_>>();
+        let (pad_rows, _) = rows.pad.as_chunks::<TOKEN_SEQ_LEN>();
+        let (ps_rows, _) = rows.physics.as_chunks::<64>();
+        let (at_rows, _) = rows.at_mask.as_chunks::<NUM_POINTER_ACTION_TYPES>();
+        for (equal, label) in [
+            (g_rows[0] == g_rows[2], "global w0"),
+            (g_rows[1] == g_rows[3], "global w1"),
+            (grp_rows[0] == grp_rows[2], "group w0"),
+            (grp_rows[1] == grp_rows[3], "group w1"),
+            (cat_rows[0] == cat_rows[2], "cat w0"),
+            (cat_rows[1] == cat_rows[3], "cat w1"),
+            (pad_rows[0] == pad_rows[2], "pad w0"),
+            (pad_rows[1] == pad_rows[3], "pad w1"),
+            (ps_rows[0] == ps_rows[2], "physics w0"),
+            (ps_rows[1] == ps_rows[3], "physics w1"),
+            (at_rows[0] == at_rows[2], "at_mask w0"),
+            (at_rows[1] == at_rows[3], "at_mask w1"),
+        ] {
+            assert!(
+                equal,
+                "{label}: candidate worlds must share paired CRN restore seeds"
+            );
+        }
+        // Same snapshot + same world_seeds are deterministic across independent pools.
+        let rows_again = run_snapshot_initial_fill(&snapshot_json, &[0u8, 0u8], &world_seeds);
+        assert_eq!(rows.global, rows_again.global);
+        assert_eq!(rows.group, rows_again.group);
+        assert_eq!(rows.cat, rows_again.cat);
+        assert_eq!(rows.pad, rows_again.pad);
+        assert_eq!(rows.physics, rows_again.physics);
+        // Different world seeds must yield different hidden-world continuations (public tokens
+        // include the dealt hand after SelectBlind).
+        let other_seeds = vec!["FRESH_WORLD_C".to_string(), "FRESH_WORLD_D".to_string()];
+        let rows_other = run_snapshot_initial_fill(&snapshot_json, &[0u8, 0u8], &other_seeds);
+        assert_eq!(rows.global.len(), rows_other.global.len());
+        assert!(
+            rows.global != rows_other.global
+                || rows.group != rows_other.group
+                || rows.cat != rows_other.cat,
+            "different world seeds must produce different hidden-world observations"
+        );
+    }
+
     #[test]
     fn test_pool_await_pwin_and_free_row_invariants() {
         let version = TokenVersion::V9AllDeck;

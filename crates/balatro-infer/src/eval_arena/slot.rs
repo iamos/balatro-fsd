@@ -3,6 +3,8 @@
 use super::*;
 use std::sync::Mutex;
 
+use balatro_core::public_reseed::{DEFAULT_VIEW_KEY, PublicSnapshot, RecentAnteRing};
+
 #[cfg(test)]
 pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -61,6 +63,10 @@ pub(super) struct EvalSlot {
     pub(super) postmortem_blind_entry: Option<StateSnapshot>,
     pub(super) postmortem_last_hand_entry: Option<StateSnapshot>,
     pub(super) postmortem_last_hand_score: Option<f64>,
+    /// Opt-in recent-Ante public snapshot ring (stores only public PlayerView documents).
+    pub(super) recent_ante_ring: Option<RecentAnteRing>,
+    /// Max Ante recorded in the ring (0 = unlimited; default 3 for early-Ante anchors).
+    pub(super) recent_ante_max_ante: u32,
 
     pub(super) snap: Option<StateSnapshot>,
     pub(super) mask: Option<ActionMask>,
@@ -140,6 +146,8 @@ impl EvalSlot {
             postmortem_blind_entry: None,
             postmortem_last_hand_entry: None,
             postmortem_last_hand_score: None,
+            recent_ante_ring: None,
+            recent_ante_max_ante: 3,
             snap: None,
             mask: None,
             pointer_mask: None,
@@ -223,6 +231,7 @@ impl EvalSlot {
             self.postmortem_last_hand_entry = None;
             self.postmortem_last_hand_score = None;
             self.game = Some(game);
+            self.clear_recent_ante_ring();
 
             if self.prepare_decision(cfg.max_steps, cfg.num_macro_actions, cfg.stop_on_win)? {
                 self.active = true;
@@ -443,10 +452,49 @@ impl EvalSlot {
             } else {
                 self.play_subsets.clear();
             }
+            self.record_recent_ante_snapshot();
             return Ok(true);
         }
 
         Ok(false)
+    }
+
+    pub(super) fn enable_recent_ante_ring(&mut self, max_ante: u32) {
+        self.recent_ante_ring = Some(RecentAnteRing::new());
+        self.recent_ante_max_ante = max_ante;
+        self.record_recent_ante_snapshot();
+    }
+
+    fn clear_recent_ante_ring(&mut self) {
+        if let Some(ring) = self.recent_ante_ring.as_mut() {
+            ring.clear();
+        }
+    }
+
+    fn record_recent_ante_snapshot(&mut self) {
+        let Some(game) = self.game.as_ref() else {
+            return;
+        };
+        let Some(ring) = self.recent_ante_ring.as_mut() else {
+            return;
+        };
+        let ante = game.gs.round_resets.ante;
+        if !ante.is_finite() || ante <= 0.0 {
+            return;
+        }
+        let ante_u32 = ante.round().min(f64::from(u32::MAX)) as u32;
+        if self.recent_ante_max_ante == 0 || ante_u32 <= self.recent_ante_max_ante {
+            ring.record_ante_if_changed(game, DEFAULT_VIEW_KEY);
+        }
+    }
+
+    pub(super) fn recent_ante_snapshots_json(&self) -> Result<String, String> {
+        let ring = self
+            .recent_ante_ring
+            .as_ref()
+            .ok_or_else(|| "recent ante ring is not enabled".to_string())?;
+        let views: Vec<&Value> = ring.iter().map(PublicSnapshot::view).collect();
+        serde_json::to_string(&views).map_err(|err| err.to_string())
     }
 
     /// Read-only solver PlayHand/Discard bitmasks for the current state (BC warm-up only).
@@ -1207,6 +1255,7 @@ impl EvalSlot {
         self.action_mask = [false; NUM_MACRO_ACTIONS];
         self.token = EntityTokens::zeroed_for(self.token_version);
         self.physics_summary = PhysicsSummary::default();
+        self.clear_recent_ante_ring();
     }
 
     /// Advance to the next seed while isolating any panic during seed initialization. Each

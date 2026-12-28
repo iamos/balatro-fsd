@@ -21,6 +21,7 @@ use balatro_core::action_map::{ActionPolicy, resolve_pointer_action};
 use balatro_core::encoder::CombatHint;
 use balatro_core::physics_summary::{PHYSICS_SUMMARY_DIM, PhysicsSummary, ProbePhysicsDetail};
 use balatro_core::pointer::{NUM_POINTER_ACTION_TYPES, POINTER_NUM_CARD_ENTITIES, PointerMask};
+use balatro_core::public_reseed::PublicSnapshot;
 use balatro_core::token_encoder::{
     ENTITY_SLOTS, EntityTokens, NUM_CAT_FIELDS, TOKEN_SEQ_LEN, TokenVersion,
     encode_entity_tokens_into,
@@ -768,11 +769,25 @@ pub(crate) fn step_world_pointer(
     }
 }
 
+/// Base game source shared by all rollout worlds of one task: either a sanitized raw game
+/// clone (legacy per-candidate CRN path) or a public-only `PublicSnapshot` restored per world
+/// seed with `from_player_view` + fresh RNG/deck finalization (paired-CRN snapshot path).
+pub enum ClosedLoopBaseSource {
+    Game(Box<Game>),
+    PublicSnapshot(PublicSnapshot),
+}
+
 /// Sanitized public base snapshot shared by all rollout worlds of one task.
 pub struct ClosedLoopBase {
-    pub(crate) game: Game,
+    pub(crate) source: ClosedLoopBaseSource,
     pub(crate) public_seed: u64,
     pub(crate) physics_cache: Option<PhysicsProbeCache>,
+}
+
+impl ClosedLoopBase {
+    pub fn is_public_snapshot(&self) -> bool {
+        matches!(self.source, ClosedLoopBaseSource::PublicSnapshot(_))
+    }
 }
 
 /// Clone + sanitize a public base row exactly like `start_closed_loop_rollout`.
@@ -787,7 +802,7 @@ pub fn prepare_closed_loop_base(row: ClosedLoopRow<'_>) -> Result<ClosedLoopBase
         sanitize_hidden_public_cards_in_place(&mut base);
         let public_seed = lookahead_public_seed(base_snap);
         ClosedLoopBase {
-            game: base,
+            source: ClosedLoopBaseSource::Game(Box::new(base)),
             public_seed,
             physics_cache,
         }
@@ -796,6 +811,11 @@ pub fn prepare_closed_loop_base(row: ClosedLoopRow<'_>) -> Result<ClosedLoopBase
 }
 
 /// Initialize one independent shuffled rollout world from a sanitized public base.
+///
+/// Legacy `Game` bases ignore `world_seed` and use the deterministic public-seed/`k` reshuffle.
+/// `PublicSnapshot` bases require `world_seed` and restore hidden state via
+/// `PublicSnapshot::restore_for_rollout(world_seed)`; the restore seed is independent of the
+/// candidate index so all candidates of a task see identical paired-CRN worlds.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn init_rollout_world(
     base: &ClosedLoopBase,
@@ -806,6 +826,7 @@ pub(crate) fn init_rollout_world(
     card_mask: u32,
     target_mask: u32,
     k: usize,
+    world_seed: Option<&str>,
     max_play_actions: u32,
     max_steps: u32,
     deadline: Instant,
@@ -815,9 +836,27 @@ pub(crate) fn init_rollout_world(
     if let Some(cache) = base.physics_cache.as_ref() {
         world.physics_cache.reset_from_base(cache);
     }
-    let mut game = base.game.clone();
-    sanitize_game_sort_ids(&mut game);
-    reseed_and_shuffle_remaining_deck_with_scratch(&mut game, base.public_seed, k, leaf);
+    let mut game = match (&base.source, world_seed) {
+        (ClosedLoopBaseSource::PublicSnapshot(snapshot), Some(seed)) => {
+            match snapshot.restore_for_rollout(seed) {
+                Ok(game) => game,
+                Err(_) => {
+                    world.status = CL_STATUS_INVALID;
+                    return world;
+                }
+            }
+        }
+        (ClosedLoopBaseSource::Game(base_game), _) => {
+            let mut game = (**base_game).clone();
+            sanitize_game_sort_ids(&mut game);
+            reseed_and_shuffle_remaining_deck_with_scratch(&mut game, base.public_seed, k, leaf);
+            game
+        }
+        (ClosedLoopBaseSource::PublicSnapshot(_), None) => {
+            world.status = CL_STATUS_INVALID;
+            return world;
+        }
+    };
     let snap0 = extract_snapshot(&game);
     let (mask0, pm0) = extract_action_mask_and_pointer_mask(&game);
     let policy = ClosedLoopActionPolicy;

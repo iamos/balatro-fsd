@@ -10,8 +10,10 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use jackdaw_core::area::AreaId;
 use jackdaw_core::game::Game;
 use jackdaw_core::rebuild::{RebuildError, from_player_view, same_view};
+use jackdaw_core::rng::Rng;
 use jackdaw_core::state::Phase;
 use serde_json::Value;
 
@@ -54,6 +56,31 @@ pub fn public_player_view(game: &Game, key: u64) -> Value {
 pub fn restore_game_from_public_view(view: &Value, new_seed: &str) -> PublicReseedResult<Game> {
     let mut game = from_player_view(view, None, Some(new_seed))?.game;
     sanitize_game_sort_ids(&mut game);
+    Ok(game)
+}
+
+/// Reset a restored game's RNG to a fresh stream keyed by `new_seed` and re-shuffle only the
+/// hidden remaining draw pile (`AreaId::Deck`). Visible areas and every public field stay as
+/// rebuilt from the public view. This mirrors the FDR snapshot-restore finalization while
+/// keeping the helper in the public-reseed module for standalone rollout tasks.
+fn finalize_rollout_restored_game(game: &mut Game, new_seed: &str) {
+    game.gs.rng = Rng::new(new_seed);
+    game.gs
+        .areas
+        .shuffle(AreaId::Deck, &mut game.gs.rng, "shuffle");
+    sanitize_game_sort_ids(game);
+}
+
+/// Rebuild a determinized rollout game from a public view under `new_seed`, then reset the RNG
+/// stream and reshuffle only the hidden remaining draw pile. Public state is preserved exactly;
+/// hidden draw order / face-down identities / future rolls are resampled from the public view
+/// and `new_seed`.
+pub fn restore_rollout_game_from_public_view(
+    view: &Value,
+    new_seed: &str,
+) -> PublicReseedResult<Game> {
+    let mut game = restore_game_from_public_view(view, new_seed)?;
+    finalize_rollout_restored_game(&mut game, new_seed);
     Ok(game)
 }
 
@@ -141,6 +168,11 @@ impl PublicSnapshot {
         &self.view
     }
 
+    /// Serialized public view document (for PyO3 / cross-process snapshot transport).
+    pub fn view_json(&self) -> PublicReseedResult<String> {
+        serde_json::to_string(&self.view).map_err(|err| PublicReseedError(err.to_string()))
+    }
+
     /// Consume the snapshot and return its public view document.
     pub fn into_view(self) -> Value {
         self.view
@@ -164,6 +196,12 @@ impl PublicSnapshot {
     /// Determinized restore from this public snapshot under a new episode seed.
     pub fn restore(&self, new_seed: &str) -> PublicReseedResult<Game> {
         restore_game_from_public_view(&self.view, new_seed)
+    }
+
+    /// Determinized restore for closed-loop rollout worlds: public-view rebuild plus fresh RNG
+    /// stream reset and hidden draw-pile reshuffle keyed by `new_seed`.
+    pub fn restore_for_rollout(&self, new_seed: &str) -> PublicReseedResult<Game> {
+        restore_rollout_game_from_public_view(&self.view, new_seed)
     }
 
     /// Replace `game` with a determinized restore from this snapshot.
