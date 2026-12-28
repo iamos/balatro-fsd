@@ -12,42 +12,61 @@
 - **선행 조건**: `after: ...` (선행 항목 완료 후 착수)
 - **갱신 규칙**: main 머지 완료 시 해당 항목을 `[x]`로 바꾸고 커밋 해시를 기록한다.
 
+## 차기 실행 큐 (우선순위 순)
+
+1. **Wave 2 마무리**: `chore/remove-legacy-plr-pingpong`, `compare_checkpoints` 공식 500판 승격 기준 정비
+2. **Wave 3.5**: `chore/vendor-jackdaw-balatro`, LuaJIT 오라클 CI 편입, `verify_sim2sim_diff.py`
+3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999`
+4. **Wave 4**: Tier 2 라이브 PIMC, 15 Decks x 8 Stakes
+
 ## Wave 1 — v39a 안정화 (Python-only)
 
 - [x] [Python-only | pipeline] P0-1/P0-4/P1-1~P1-7 파이프라인 연결·프리셋·감사 수정 (merged: 9467bb2, feature: 23058fe)
 - [x] [Python-only | live] P0-2/P0-3/P1-8 라이브 카드 타깃·physics_summary·10조커/4소모품·상점 3회 리롤 가드 (phases: 64fd1ed, 4d59f05, 2535c13, a8cd330, f621174; merge: cd1e48d)
 - [x] [Python-only | live] screenwipe 전환 크래시 방어 (phase-3: 2535c13; merge: cd1e48d)
 - [x] [Python-only | live] 런 종료 후 DISCONNECTED 방지 및 직전 deck+stake 안전 자동 반복 (auto-repeat last run, Pause/Auto OFF heartbeat 유지, manual new-run cancel, start failure bounded backoff) (phase-5: f621174; merge: cd1e48d)
-- [x] [Python-only | train] v39a Seg 3..12 확장 학습 및 v38h_seg7 대비 compare_checkpoints --promotion-gate 평가 (Seg 3..8 완료: Seg 8 converged_stop, Seg 9..12 미실행; BEST Seg 4 `entity_token_v39a_seg4.pt`, Gold-500 39.2%, mean Ante 5.542, White-100 92.0%; promotion-gate: REJECT vs v38h_seg7; GitHub Release 미배포 — manual decision pending) (after: Wave 1 파이프라인 머지 및 재스모크 PASS)
+- [x] [Python-only | train] v39a Seg 3..12 확장 학습 및 v38h_seg7 대비 compare_checkpoints --promotion-gate 평가 (Seg 3..8 완료: Seg 8 converged_stop, Seg 9..12 미실행; BEST Seg 4 `entity_token_v39a_seg4.pt`, Gold-500 39.2%, mean Ante 5.542, White-100 92.0%; promotion-gate: REJECT vs v38h_seg7; GitHub Release v39a-seg4 배포 완료 — tag: `v39a-seg4`, origin/main: `ad57684`) (after: Wave 1 파이프라인 머지 및 재스모크 PASS)
 
 ## Wave 2 — Python 정리·최적화 및 검증망 (Python-only, after: v39a)
 
 - [x] [Python-only | train-review] Zero-Trust artifact loader 경계 fail-fast 검증 (B3-01~B3-15) (commit: 321ba04; merge: bab7868)
 - [x] [Python-only | train-review] 안전 Dead Code #1~#5 (~850줄) 삭제 + Python 핫패스 P1/P2/P3/P7/P9 안전 최적화 (bit-identical 검증) (commit: 3d897f5; merge: d4f2dc7)
-- [ ] [Python-only | train-review] 레거시 PLR(#6)·pingpong(#7) 대청소 (별도 워크트리, 테스트 동반 정리)
+- [ ] [Python-only | train-review] `chore/remove-legacy-plr-pingpong` 레거시 PLR(#6)·pingpong(#7) 대청소 (별도 워크트리, 테스트 동반 정리) — 차기 실행 큐 1순위
 - [x] [Python-only | test] Public-State 1:1 커버리지 + Perturbation/Parity 자동 테스트 구축 (R1 스펙 기반, L1/L2/P/N/H; Wave3 대상 xfail 문서화) (commit: 41082de; merge: 39651d7)
 - [x] [Python-only | live] 동적 스케일링 조커 산술 재정렬 + 일시적 UI 오류 재시도 (commit: 81a0d27; merge: 23b11f4)
-- [ ] [Python-only | review] ExIt action-agnostic 게이트 + 승리 런 Ante 2~5 상점 피벗 positive mining (R2 스펙 기반)
+- [x] [Python-only | live] 라이브 보스 임팩트 stake 스케일링 수정 (fix/live-boss-impact-stake-scaling; commit: bb66401; merge: 8c6a7cf)
+- [x] [Python-only | review] ExIt action-agnostic 게이트 + 승리 런 Ante 2~5 상점 피벗 positive mining (R2 스펙 구현 완료; paired-CRN/split-half 16/16 action-agnostic gate default ON, `--positive-mining` Gen1 default OFF — v39c Phase 2에서 ON) (commit: 128cee9; merge: 7beb384)
+- [ ] [Python-only | train-review] `compare_checkpoints` 공식 500판 승격 기준 정비 — 차기 실행 큐 1순위
 - [ ] [Python-only | test] Windows Steam Balatro 리플레이 로그 vs Rust 엔진 점수 Differential 테스트
 
 ## Wave 3 — v39b 차기 Rust 빌드 묶음 (Rust-rebuild, after: v39a)
 
-- [ ] [Rust-rebuild | core-infer] v39b 단일 Rust PGO 빌드 묶음 통합 스펙 (R3): B4-01~B4-07 FFI zero-trust + H3 physics_summary[50..63] + R1~R6 bit-exact 최적화 + 상점 3회 리롤 인위적 상한 해제 + PGO/SHA/릴리스 노트
-- [ ] [Rust-rebuild | core-infer] B4-01 NativeClosedLoopRollout.write_obs 출력 버퍼 overlap/aliasing UB 검사 (최우선)
-- [ ] [Rust-rebuild | core-infer] B4-02 action index domain PyValueError
-- [ ] [Rust-rebuild | core-infer] B4-03 p_win finite/[0,1] 검증
-- [ ] [Rust-rebuild | core-infer] B4-04 pool capacity 상한 검증
-- [ ] [Rust-rebuild | core-infer] B4-05 budget_ms/stride checked 검증
-- [ ] [Rust-rebuild | core-infer] B4-06 buf span checked-add
-- [ ] [Rust-rebuild | core-infer] B4-07 json_api schema/range 정책
-- [ ] [Rust-rebuild | core-infer] H3 인코더 보강 (physics_summary reserved_50..63에 rental_upkeep_total, perishable_expiring_1 추가)
-- [ ] [Rust-rebuild | core-infer] R1~R6 bit-exact 안전 최적화 (PhysicsProbeCache::reset_from_base, encode_entity_tokens_into, DiscardScratch 재사용 등)
-- [ ] [Rust-rebuild | core-infer + live] 상점 3회 리롤 인위적 상한 해제 (Rust 엔진·Windows 라이브 동시 해제, 무한루프 방어용 상한만 유지)
-- [ ] [Python-only | review] B1 SellJoker 전용 필터를 action-agnostic 통계/paired-rollout 게이트로 교체 (R2 스펙 기반, 0-heuristic 완전 복귀)
+- [x] [Rust-rebuild | core-infer] v39b 단일 Rust PGO 빌드 묶음 통합 스펙 (R3): B4-01~B4-07 FFI zero-trust + H3 physics_summary[50..63] + R1~R7 bit-exact 최적화 + 상점 3회 리롤 인위적 상한 해제(64 safety bound) + PGO/SHA (commits: 57580cc, 7024e64, 12c2daf; merge: 6fe2c2a; PGO native: `d390b959aa7b2b6f691924412038e4d77f0d3b65f6ec6feea9f20a9b5d054690`, 3,976,128 bytes; GitHub Release v39b 미배포 — user approval pending)
+- [x] [Rust-rebuild | core-infer] B4-01 NativeClosedLoopRollout.write_obs 출력 버퍼 overlap/aliasing UB 검사 (최우선) (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] B4-02 action index domain PyValueError (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] B4-03 p_win finite/[0,1] 검증 (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] B4-04 pool capacity 상한 검증 (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] B4-05 budget_ms/stride checked 검증 (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] B4-06 buf span checked-add (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] B4-07 json_api schema/range 정책 (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] H3 인코더 보강 (physics_summary reserved_50..63 14슬롯 + v1/v2 versioning + v1->v2 warm-start skip-head zero-out) (commits: 57580cc, 7024e64; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer] R1~R7 bit-exact 안전 최적화 (PhysicsProbeCache::reset_from_base, encode_entity_tokens_into, DiscardScratch 재사용, scratch/free-slot/zero-alloc/borrowed slices 등) (commit: 57580cc; merge: 6fe2c2a)
+- [x] [Rust-rebuild | core-infer + live] 상점 3회 리롤 인위적 상한 해제 (Rust 엔진·Windows 라이브 동시 해제, 공용 64 safety bound 유지) (commit: 12c2daf; merge: 6fe2c2a)
+- [x] [Python-only | review] B1 SellJoker 전용 필터를 action-agnostic 통계/paired-rollout 게이트로 교체 (R2 스펙 기반, 0-heuristic 완전 복귀) (commit: 128cee9; merge: 7beb384)
+
+## Wave 3.5 — 엔진 자립 & 진실 검증 (Phase 3, after: v39b)
+
+- [ ] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관 + 외부 `../jackdaw-balatro` 의존 0 — 차기 실행 큐 2순위
+- [ ] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 — 차기 실행 큐 2순위
+- [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` — 차기 실행 큐 2순위
+
+## Wave 3.8 — v39c Teacher Signal Phase 2 (Python-only, after: v39b)
+
+- [ ] [Python-only | review] v39c `--positive-mining ON` (승리 런 Ante 2~5 xMult/스케일링 피벗) + 2세대 연속 상승 검증 (`EXIT_TRAIN_18000..19999`) — 차기 실행 큐 3순위
 
 ## Wave 4 — 중장기 확장 (after: v39b)
 
-- [ ] [Python-only | live] Tier 2 라이브 PIMC 탐색 (애매한 분기점 300~800ms 선택적 롤아웃, 상태 복원 정합성 검증 선행)
-- [ ] [Python-only | review] 승리 런 Ante 2~5 상점 피벗 positive mining 검토
+- [ ] [Python-only | live] Tier 2 라이브 PIMC 탐색 (4배속 애니메이션 이내 150~400ms 선택적 롤아웃, 상태 복원 정합성 검증 선행) — 차기 실행 큐 4순위
+- [x] [Python-only | review] 승리 런 Ante 2~5 상점 피벗 positive mining (Stage 2B 구현 완료: 128cee9; merge: 7beb384; 공식 ON 및 2세대 검증은 Wave 3.8 v39c)
 - [ ] [Full-stack] 15 Decks x 8 Stakes 사전 격차 감사: Plasma/Painted/Black/Checkered 특수 규칙 및 b_red 하드코딩 점검 (after: v39a Red Deck Gold 40%+ 방향성 확인 후 감사만 착수, 구현은 방법론 고정 후)
-- [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장
+- [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장 — 차기 실행 큐 4순위

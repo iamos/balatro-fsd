@@ -224,3 +224,20 @@
      ```
    - **정밀도 정책 (strict fp32)**: `AGENTS.md` §7.1-6 원칙에 따라 **Encoder `bf16` autocast는 적용하지 않고 전 구간 fp32를 유지**한다.
    - 추가 허용 최적화(fp32 동치 유지): `torch.inference_mode()` 전환 및 2-프로세스 MPS 샤딩(`0..999` + `1000..1999`).
+
+## 7. v39b 이후 5-Phase 공식 로드맵 & Exit Gates (2026-12-28)
+
+> 기존 5대 엔지니어링 불변 원칙·자가개선 설계 원칙 4가지·Public-State-Only 계약을 그대로 계승한다.
+
+| Phase | 핵심 목표 | Exit Gate |
+|:---|:---|:---|
+| **Phase 1 (v39b)** | 완전 0-heuristic + H3 14슬롯 + R1~R7 Rust 최적화 + B4 FFI + 리롤 상한 64 + R2 Paired-CRN/Split-Half | Unseen-500 >= 40.0%, joker_count_drop <= 0.45, heuristic-v3 == 0 |
+| **Phase 2 (v39c)** | R2 `--positive-mining ON` (승리 런 Ante 2~5 xMult/스케일링 피벗) + 2세대 연속 상승 검증 | Unseen-500 >= 43~45% 또는 Teacher Gap 포화 실측 |
+| **Phase 3 (엔진 자립 & 진실 검증)** | jackdaw-balatro 내부 vendor 이관 + 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 + TOP 10 엣지 Sim-to-Sim/Real 차분 검증 | 외부 ../jackdaw-balatro 의존 0, 치명 물리 오차 0 |
+| **Phase 4 (Tier 2 라이브 PIMC)** | 4배속 애니메이션 이내 150~400ms 선택적 PIMC 탐색 + 상태 복원 정합성 | 단일 정책 대비 +5~10pp, 체감 지연 <= 400ms |
+| **Phase 5 (15 Decks x 8 Stakes)** | Red x 8 -> Tier A(5덱) -> Tier B(6덱) -> Tier C(Plasma/Anaglyph/Erratic) -> 15x8 통합 Replay Mix | 전 15덱 Gold Stake 균일 고승률 + Sealed Holdout 검증 |
+
+### 운영 원칙 (Operating Principles)
+1. 공식 승격·릴리즈 판정은 100판 대신 완전 미사용 Unseen 500판(SE ±2.2%)과 시드 창 완전 격리를 기준으로 삼는다.
+2. 모델 아키텍처(4L x d=256)는 Red Deck Gold 단일 구간에서 고정하며, 확장은 (a) v39c에서 Teacher Gap 잔존 상태의 학생 포화 실측 또는 (b) Phase 5 15x8 동시 학습 용량 병목 실측 시에만 검토한다.
+3. 컴퓨트 우선순위: 관측 정밀도 -> 교사 신호 순도 -> 추론 시 탐색(PIMC) 순서를 따른다.
