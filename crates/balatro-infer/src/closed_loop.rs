@@ -23,11 +23,12 @@ use balatro_core::physics_summary::{PHYSICS_SUMMARY_DIM, PhysicsSummary, ProbePh
 use balatro_core::pointer::{NUM_POINTER_ACTION_TYPES, POINTER_NUM_CARD_ENTITIES, PointerMask};
 use balatro_core::token_encoder::{
     ENTITY_SLOTS, EntityTokens, NUM_CAT_FIELDS, TOKEN_SEQ_LEN, TokenVersion,
-    encode_entity_tokens_for,
+    encode_entity_tokens_into,
 };
 use balatro_core::{
     ActionMask, StateSnapshot, extract_action_mask, extract_action_mask_and_pointer_mask,
-    extract_snapshot, extract_snapshot_into, repair_deadlocked_pack, sanitize_game_sort_ids,
+    extract_action_mask_and_pointer_mask_into, extract_snapshot, extract_snapshot_into,
+    repair_deadlocked_pack, sanitize_game_sort_ids,
 };
 use balatro_solver::{
     CombatSolution, PhysicsProbeCache, PlaySubsets, SUBSET_FEAT_DIM, SUBSET_MAX, SolverScratch,
@@ -156,7 +157,7 @@ pub(crate) struct RolloutWorld {
 }
 
 impl RolloutWorld {
-    fn empty(version: TokenVersion, status: u8) -> Self {
+    pub(crate) fn empty(version: TokenVersion, status: u8) -> Self {
         Self {
             game: None,
             snap: None,
@@ -588,7 +589,9 @@ pub(crate) fn prepare_observation(world: &mut RolloutWorld, version: TokenVersio
         }
         None => extract_snapshot(game),
     };
-    let (mask, pointer_mask) = extract_action_mask_and_pointer_mask(game);
+    let mut mask = world.mask.take().unwrap_or_default();
+    let mut pointer_mask = world.pointer_mask.take().unwrap_or_default();
+    extract_action_mask_and_pointer_mask_into(game, &mut mask, &mut pointer_mask);
     let selecting = game.gs.phase == Phase::SelectingHand;
     if selecting {
         let mut sol = solve_combat_with_subsets_opt(
@@ -637,14 +640,14 @@ pub(crate) fn prepare_observation(world: &mut RolloutWorld, version: TokenVersio
         best_chips: s.best_chips,
         best_mult: s.best_mult,
     });
-    let token = encode_entity_tokens_for(
+    encode_entity_tokens_into(
         version,
         &snap,
         hint.as_ref(),
         Some(&boss_impact),
         physics_hint.as_ref(),
+        &mut world.token,
     );
-    world.token = token;
     world.physics_summary = physics_summary;
     world.snap = Some(snap);
     world.mask = Some(mask);
@@ -810,7 +813,7 @@ pub(crate) fn init_rollout_world(
 ) -> RolloutWorld {
     let mut world = RolloutWorld::empty(version, CL_STATUS_RUNNING);
     if let Some(cache) = base.physics_cache.as_ref() {
-        world.physics_cache = cache.clone();
+        world.physics_cache.reset_from_base(cache);
     }
     let mut game = base.game.clone();
     sanitize_game_sort_ids(&mut game);
@@ -843,6 +846,8 @@ pub(crate) fn init_rollout_world(
         world.status = CL_STATUS_INVALID;
         return world;
     }
+    world.mask = Some(mask0);
+    world.pointer_mask = Some(pm0);
     world.game = Some(game);
     world.rerolls_this_shop = rerolls;
     world.last_guard_overridden = guard_overridden;
@@ -921,9 +926,13 @@ pub fn start_closed_loop_rollout_strided(
     if max_candidates == 0 || worlds_per_candidate == 0 {
         return Err("max_candidates and worlds_per_candidate must be > 0".to_string());
     }
-    if world_stride < worlds_per_candidate
-        || world_k_offset.saturating_add(worlds_per_candidate) > world_stride
-    {
+    if !budget_ms.is_finite() || budget_ms < 0.0 {
+        return Err("closed-loop budget_ms must be finite and >= 0".to_string());
+    }
+    let offset_end = world_k_offset
+        .checked_add(worlds_per_candidate)
+        .ok_or_else(|| "closed-loop world_k_offset overflow".to_string())?;
+    if world_stride < worlds_per_candidate || offset_end > world_stride {
         return Err(format!(
             "closed-loop world_stride/offset invalid: stride={world_stride} offset={world_k_offset} active={worlds_per_candidate}"
         ));
@@ -1025,7 +1034,7 @@ pub fn start_closed_loop_rollout_strided(
                 let k = cand * world_stride + world_k_offset + w_idx;
                 let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some(cache) = row.physics_cache {
-                        world.physics_cache = cache.clone();
+                        world.physics_cache.reset_from_base(cache);
                     }
                     let mut game = base.clone();
                     sanitize_game_sort_ids(&mut game);
@@ -1063,6 +1072,8 @@ pub fn start_closed_loop_rollout_strided(
                         world.status = CL_STATUS_INVALID;
                         return;
                     }
+                    world.mask = Some(mask0);
+                    world.pointer_mask = Some(pm0);
                     world.game = Some(game);
                     world.rerolls_this_shop = rerolls;
                     world.last_guard_overridden = guard_overridden;
@@ -1358,12 +1369,12 @@ mod tests {
                 "summary bit diff at {i}"
             );
         }
-        // Physics summary rows are finite and reserved slots 50..64 are zero.
+        // Physics summary rows are finite and H3 snapshot features are populated.
         for w in 0..n {
             if a.0[w] == CL_STATUS_RUNNING || a.0[w] == CL_STATUS_CLEARED {
                 let row = &a.5[w * PHYSICS_SUMMARY_DIM..(w + 1) * PHYSICS_SUMMARY_DIM];
                 assert!(row.iter().all(|v| v.is_finite()));
-                assert!(row[50..].iter().all(|&v| v == 0.0));
+                assert!(row[50..].iter().all(|v| v.is_finite()));
             }
         }
         // Same discard/play candidate in independent shuffled worlds should yield distinct
@@ -2135,7 +2146,8 @@ mod tests {
             .expect("shop reroll rollout");
         assert_eq!(rollout.world_count(), 1);
         assert_eq!(rollout.guard_override_count(), 0);
-        rollout.worlds[0].rerolls_this_shop = 3;
+        rollout.worlds[0].rerolls_this_shop =
+            balatro_core::action_map::MAX_SHOP_REROLLS_SAFETY_BOUND;
         rollout
             .step_pointer(&[9u8], &[0u8], &[0u32], &[0u32])
             .expect("guard-overridden reroll step");

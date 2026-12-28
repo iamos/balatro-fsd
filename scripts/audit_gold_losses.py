@@ -11,7 +11,7 @@ Outputs:
   * artifacts/gold_loss_10traces.md           (10 representative Ante 4-6 losses)
 
 Area 1: missed shop opportunities (xMult / scaling +Mult offers, stickers, rental crash,
-        reroll 3-cap / amask[18] exits).
+        reroll safety-bound / amask[18] exits).
 Area 2: combat & macro resolver death profile (score ratio buckets, unused consumables,
         remaining discards at death).
 Area 3: shop policy confidence (top-1 prob, top1-top2 gap, entropy, NextRound dollars).
@@ -78,6 +78,8 @@ from balatro_fsd.training.token_online import (
 )
 
 NUM_MACRO_ACTIONS = 36
+# Mirror Rust action_map.rs::MAX_SHOP_REROLLS_SAFETY_BOUND (artificial 3-reroll cap removed).
+SHOP_REROLLS_SAFETY_BOUND = 64
 HYBRID_OBS_DIM = ENCODER_HYBRID_OBS_DIM
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 GLOBAL_DIM = 177
@@ -1480,8 +1482,8 @@ def main() -> None:
                         offer["buyable_mask"] = True
 
                 rerolls_before = int(shop_state["rerolls"])
-                effective_next_round = bool(action == 19 or (action == 18 and rerolls_before >= 3))
-                cap_override = bool(action == 18 and rerolls_before >= 3)
+                effective_next_round = bool(action == 19 or (action == 18 and rerolls_before >= SHOP_REROLLS_SAFETY_BOUND))
+                cap_override = bool(action == 18 and rerolls_before >= SHOP_REROLLS_SAFETY_BOUND)
                 buyable_target_indices: list[int] = []
                 buyable_shop_indices: list[int] = []
                 for item in shop_items:
@@ -1525,7 +1527,7 @@ def main() -> None:
                 ep.current_round["end_dollars"] = dec["dollars"]
 
                 # Apply action side effects to shop offer tracking.
-                if action == 18 and rerolls_before < 3:
+                if action == 18 and rerolls_before < SHOP_REROLLS_SAFETY_BOUND:
                     shop_state["rerolls"] = rerolls_before + 1
                     collector.close_active_offers(ep, "reroll")
                 elif 6 <= action <= 13:
@@ -1566,7 +1568,7 @@ def main() -> None:
                     visit["exit_dollars"] = dec["dollars"]
                     visit["exit_amask18"] = bool(mask_bool[18])
                     visit["exit_cap_override"] = cap_override
-                    visit["exit_cap_reached"] = bool(rerolls_before >= 3)
+                    visit["exit_cap_reached"] = bool(rerolls_before >= SHOP_REROLLS_SAFETY_BOUND)
                     collector.close_active_offers(ep, "exit")
                     collector.close_shop_visit(ep, "exit")
                     if ep.current_round is not None:
@@ -1890,7 +1892,7 @@ def _build_report(
         if v["exit_action"] == 19 and v["exit_amask18"] is False
     ]
     cap_reached_visits = [
-        v for v in shop_exits if int(v.get("exit_rerolls", 0) or 0) >= 3
+        v for v in shop_exits if int(v.get("exit_rerolls", 0) or 0) >= SHOP_REROLLS_SAFETY_BOUND
     ]
 
     # Area 2: combat / macro resolver.
@@ -2079,6 +2081,7 @@ def _build_report(
                     len(exits_ge10_action19_amask18_true), len(shop_exits)
                 ),
                 "visits_reaching_3_rerolls": len(cap_reached_visits),
+                "visits_reaching_safety_bound": len(cap_reached_visits),
                 "pct_visits_reaching_3_rerolls": _rate(
                     len(cap_reached_visits), len(shop_exits)
                 ),
@@ -2093,9 +2096,10 @@ def _build_report(
                 "cap_override_action18_visits": len(cap_override_visits),
                 "cap_override_action18_dollars_ge_10": len(cap_override_ge10),
                 "note": (
-                    "Rust wrapper caps Reroll at 3 per shop by overriding action 18 to NextRound; "
-                    "the canonical action mask (amask[18]) reflects game legal_actions (dollars >= reroll_cost) "
-                    "and is reported separately from wrapper-level 3-reroll cap exits."
+                    "Rust wrapper guards Reroll at the 64-per-shop safety bound by overriding "
+                    "action 18 to NextRound; the canonical action mask (amask[18]) reflects game "
+                    "legal_actions (dollars >= reroll_cost) and is reported separately from "
+                    "wrapper-level safety-bound exits."
                 ),
             },
             "missed_target_examples": missed_examples,
@@ -2442,11 +2446,11 @@ def _render_traces_md(
                         if 0 <= bidx < len(boosters):
                             chosen_target = f" → {boosters[bidx].get('key')}"
                     if d.get("cap_override"):
-                        act = f"{act} (3-reroll cap override → NextRound)"
+                        act = f"{act} ({SHOP_REROLLS_SAFETY_BOUND}-reroll cap override → NextRound)"
                     extra = ""
                     if not d["amask18"]:
                         extra += ", amask18=0"
-                    if d.get("rerolls_before", 0) >= 3:
+                    if d.get("rerolls_before", 0) >= SHOP_REROLLS_SAFETY_BOUND:
                         extra += f", rerolls_before={d['rerolls_before']}"
                     lines.append(
                         f"  - ${d['dollars']} | 진열: {offers} | 선택: **{act}{chosen_target}** "

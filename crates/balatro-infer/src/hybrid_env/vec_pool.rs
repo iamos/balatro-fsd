@@ -849,6 +849,12 @@ impl HybridVecEnvCore {
                 "pointer step buffer size mismatch: expected {n} actions/slots/card/target masks"
             ));
         }
+        if action_types
+            .iter()
+            .any(|&t| t as usize >= NUM_POINTER_ACTION_TYPES)
+        {
+            return Err("pointer action type out of range".to_string());
+        }
         if obs_out.len() != n * HYBRID_OBS_DIM || mask_out.len() != n * self.num_macro_actions {
             return Err(format!(
                 "buffer size mismatch: obs {} (exp {}), mask {} (exp {})",
@@ -1030,6 +1036,12 @@ impl HybridVecEnvCore {
             return Err(format!(
                 "pointer step buffer size mismatch: expected {n} actions/slots/card/target masks"
             ));
+        }
+        if action_types
+            .iter()
+            .any(|&t| t as usize >= NUM_POINTER_ACTION_TYPES)
+        {
+            return Err("pointer action type out of range".to_string());
         }
         if let Some(ref obs) = obs_out
             && obs.len() != n * HYBRID_OBS_DIM
@@ -1331,6 +1343,9 @@ impl HybridVecEnvCore {
                 actions.len(),
                 self.n_envs
             ));
+        }
+        for &action in actions {
+            validate_macro_action_id(action, self.num_macro_actions)?;
         }
         if let Some(cm) = card_masks
             && cm.len() != self.n_envs

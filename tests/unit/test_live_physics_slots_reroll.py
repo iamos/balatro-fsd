@@ -400,25 +400,36 @@ class DensePointerSlotsTest(unittest.TestCase):
 
 
 class ShopRerollGuardHelperTest(unittest.TestCase):
-    def test_guard_forces_next_round_at_cap_only_in_shop(self) -> None:
-        self.assertEqual(SHOP_REROLL_CAP, 3)
+    def test_guard_forces_next_round_at_safety_bound_only_in_shop(self) -> None:
+        self.assertEqual(SHOP_REROLL_CAP, 64)
         act, overridden = apply_shop_reroll_guard(
             ["Reroll"], phase="shop", rerolls_this_shop=0
         )
         self.assertEqual(act, ["Reroll"])
         self.assertFalse(overridden)
+        # Artificial 3-reroll cap removed: 3 rerolls still allow Reroll.
         act, overridden = apply_shop_reroll_guard(
             ["Reroll"], phase="shop", rerolls_this_shop=3
-        )
-        self.assertEqual(act, ["NextRound"])
-        self.assertTrue(overridden)
-        act, overridden = apply_shop_reroll_guard(
-            ["Reroll"], phase="selecting_hand", rerolls_this_shop=5
         )
         self.assertEqual(act, ["Reroll"])
         self.assertFalse(overridden)
         act, overridden = apply_shop_reroll_guard(
-            ["BuyCard", 0], phase="shop", rerolls_this_shop=3
+            ["Reroll"], phase="shop", rerolls_this_shop=SHOP_REROLL_CAP - 1
+        )
+        self.assertEqual(act, ["Reroll"])
+        self.assertFalse(overridden)
+        act, overridden = apply_shop_reroll_guard(
+            ["Reroll"], phase="shop", rerolls_this_shop=SHOP_REROLL_CAP
+        )
+        self.assertEqual(act, ["NextRound"])
+        self.assertTrue(overridden)
+        act, overridden = apply_shop_reroll_guard(
+            ["Reroll"], phase="selecting_hand", rerolls_this_shop=SHOP_REROLL_CAP + 5
+        )
+        self.assertEqual(act, ["Reroll"])
+        self.assertFalse(overridden)
+        act, overridden = apply_shop_reroll_guard(
+            ["BuyCard", 0], phase="shop", rerolls_this_shop=SHOP_REROLL_CAP
         )
         self.assertEqual(act, ["BuyCard", 0])
         self.assertFalse(overridden)

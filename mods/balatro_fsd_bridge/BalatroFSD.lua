@@ -219,6 +219,16 @@ function BalatroFSD.serialize_snapshot()
         enable_eternals_in_shop = mod_on(mods.enable_eternals_in_shop),
         enable_perishables_in_shop = mod_on(mods.enable_perishables_in_shop),
         enable_rentals_in_shop = mod_on(mods.enable_rentals_in_shop),
+        free_rerolls = math.max(0, math.floor((cr.free_rerolls or 0) + 0.5)),
+        shop_free = g.shop_free == true,
+        pack_choices_left = math.max(
+            0,
+            math.floor(((g.pack and g.pack.choices_remaining) or 0) + 0.5)
+        ),
+        hand_size = math.max(0, math.floor((g.hand_size or 8) + 0.5)),
+        no_interest = mod_on(mods.no_interest),
+        interest_amount = math.floor((g.interest_amount or 1) + 0.5),
+        rental_rate = math.floor((g.rental_rate or 3) + 0.5),
     }
 end
 

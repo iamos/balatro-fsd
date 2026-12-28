@@ -156,21 +156,25 @@ PHYSICS_SUMMARY_FIELDS: tuple[str, ...] = (
     "rental_rate_10",
     "dollars_100",
     "joker_slots_free_8",
-    "reserved_50",
-    "reserved_51",
-    "reserved_52",
-    "reserved_53",
-    "reserved_54",
-    "reserved_55",
-    "reserved_56",
-    "reserved_57",
-    "reserved_58",
-    "reserved_59",
-    "reserved_60",
-    "reserved_61",
-    "reserved_62",
-    "reserved_63",
+    "rental_upkeep_10",
+    "perishable_expiring_1",
+    "rental_joker_count_5",
+    "perishable_joker_count_5",
+    "perishable_min_tally_5",
+    "interest_held_10",
+    "no_interest_1",
+    "interest_cap_100",
+    "free_rerolls_3",
+    "reroll_cost_15",
+    "shop_free_1",
+    "pack_choices_left_2",
+    "hand_size_12",
+    "consumable_slots_free_4",
 )
+PHYSICS_SUMMARY_VERSION_LEGACY: int = 1
+PHYSICS_SUMMARY_VERSION_H3: int = 2
+PHYSICS_SUMMARY_H3_START: int = 50
+PHYSICS_SUMMARY_H3_END: int = PHYSICS_SUMMARY_DIM
 assert len(PHYSICS_SUMMARY_FIELDS) == PHYSICS_SUMMARY_DIM
 PHYSICS_SUMMARY_INDEX: dict[str, int] = {
     name: idx for idx, name in enumerate(PHYSICS_SUMMARY_FIELDS)

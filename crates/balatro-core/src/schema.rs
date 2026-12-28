@@ -203,8 +203,11 @@ pub struct StateSnapshot {
     pub round: u32,
     pub stake: u8,
     pub won: bool,
+    #[serde(default)]
     pub dollars: i64,
+    #[serde(default = "default_interest_cap")]
     pub interest_cap: i64,
+    #[serde(default = "default_reroll_cost")]
     pub reroll_cost: i64,
     pub hands_left: u32,
     pub discards_left: u32,
@@ -213,8 +216,10 @@ pub struct StateSnapshot {
     pub blind: Option<BlindView>,
     pub hand: Vec<CardView>,
     pub jokers: Vec<JokerView>,
+    #[serde(default = "default_joker_limit")]
     pub joker_limit: usize,
     pub consumables: Vec<ConsumableView>,
+    #[serde(default = "default_consumable_limit")]
     pub consumable_limit: usize,
     pub shop_items: Vec<ShopItemView>,
     pub shop_vouchers: Vec<ShopItemView>,
@@ -416,6 +421,22 @@ fn default_interest_amount() -> i32 {
 
 fn default_rental_rate() -> i32 {
     3
+}
+
+fn default_interest_cap() -> i64 {
+    25
+}
+
+fn default_reroll_cost() -> i64 {
+    5
+}
+
+fn default_joker_limit() -> usize {
+    5
+}
+
+fn default_consumable_limit() -> usize {
+    2
 }
 
 fn default_ante_scaling() -> f64 {

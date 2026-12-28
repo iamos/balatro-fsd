@@ -669,61 +669,40 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
     dst.spectral_rate = gs.spectral_rate;
 }
 
-/// Extract legal action flags and valid indices directly from `game.legal_actions()`.
-pub fn extract_action_mask(game: &Game) -> ActionMask {
-    let legal = game.legal_actions();
-    extract_action_mask_from_legal(game, legal)
+/// Reset `mask` in place to an empty mask for `game` (reusing vector capacities).
+fn reset_action_mask_into(game: &Game, legal_count: usize, mask: &mut ActionMask) {
+    mask.phase = to_phase_kind(game.gs.phase);
+    mask.can_select_blind = false;
+    mask.can_skip_blind = false;
+    mask.can_reroll_boss = false;
+    mask.can_play_hand = false;
+    mask.can_discard = false;
+    mask.hand_size = game.gs.areas.hand().len();
+    mask.forced_hand_indices.clear();
+    for (i, card) in game.gs.areas.hand().iter().enumerate() {
+        if card.ability.forced_selection {
+            mask.forced_hand_indices.push(i);
+        }
+    }
+    mask.can_cash_out = false;
+    mask.can_reroll = false;
+    mask.can_next_round = false;
+    mask.buyable_shop_indices.clear();
+    mask.redeemable_voucher_indices.clear();
+    mask.openable_booster_indices.clear();
+    mask.sellable_joker_indices.clear();
+    mask.sellable_consumable_indices.clear();
+    mask.usable_consumable_indices.clear();
+    mask.usable_consumable_choices.clear();
+    mask.buy_and_use_choices.clear();
+    mask.pickable_pack_indices.clear();
+    mask.pickable_pack_choices.clear();
+    mask.can_skip_pack = false;
+    mask.legal_action_count = legal_count;
 }
 
-/// Build both `ActionMask` and `PointerMask` from a single `game.legal_actions()` scan.
-pub fn extract_action_mask_and_pointer_mask(
-    game: &Game,
-) -> (ActionMask, crate::pointer::PointerMask) {
-    let legal = game.legal_actions();
-    let pointer_mask = crate::pointer::extract_pointer_mask_from_legal(game, &legal);
-    let action_mask = extract_action_mask_from_legal(game, legal);
-    (action_mask, pointer_mask)
-}
-
-/// Build [`ActionMask`] from a borrowed `game.legal_actions()` slice (clones only targeted
-/// action payloads, keeping the slice usable for legality revalidation).
-pub fn extract_action_mask_from_legal_ref(game: &Game, legal: &[Action]) -> ActionMask {
-    let legal_count = legal.len();
-    let phase = to_phase_kind(game.gs.phase);
-    let hand_size = game.gs.areas.hand().len();
-    let forced_hand_indices: Vec<usize> = game
-        .gs
-        .areas
-        .hand()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.ability.forced_selection.then_some(i))
-        .collect();
-    let mut mask = ActionMask {
-        phase,
-        can_select_blind: false,
-        can_skip_blind: false,
-        can_reroll_boss: false,
-        can_play_hand: false,
-        can_discard: false,
-        hand_size,
-        forced_hand_indices,
-        can_cash_out: false,
-        can_reroll: false,
-        can_next_round: false,
-        buyable_shop_indices: Vec::new(),
-        redeemable_voucher_indices: Vec::new(),
-        openable_booster_indices: Vec::new(),
-        sellable_joker_indices: Vec::new(),
-        sellable_consumable_indices: Vec::new(),
-        usable_consumable_indices: Vec::new(),
-        usable_consumable_choices: Vec::new(),
-        buy_and_use_choices: Vec::new(),
-        pickable_pack_indices: Vec::new(),
-        pickable_pack_choices: Vec::new(),
-        can_skip_pack: false,
-        legal_action_count: legal_count,
-    };
+fn fill_action_mask_from_legal_ref_into(game: &Game, legal: &[Action], mask: &mut ActionMask) {
+    reset_action_mask_into(game, legal.len(), mask);
     for act in legal {
         match act {
             Action::SelectBlind => mask.can_select_blind = true,
@@ -786,109 +765,69 @@ pub fn extract_action_mask_from_legal_ref(game: &Game, legal: &[Action]) -> Acti
             _ => {}
         }
     }
+}
+
+/// Extract legal action flags and valid indices directly from `game.legal_actions()`.
+pub fn extract_action_mask(game: &Game) -> ActionMask {
+    let mut mask = ActionMask::default();
+    extract_action_mask_into(game, &mut mask);
     mask
 }
 
-/// Build [`ActionMask`] from an already-computed owned `game.legal_actions()` vector,
-/// moving targeted action payloads without cloning.
-pub fn extract_action_mask_from_legal(game: &Game, legal: Vec<Action>) -> ActionMask {
-    let legal_count = legal.len();
-    let phase = to_phase_kind(game.gs.phase);
-    let hand_size = game.gs.areas.hand().len();
-    let forced_hand_indices: Vec<usize> = game
-        .gs
-        .areas
-        .hand()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.ability.forced_selection.then_some(i))
-        .collect();
+/// In-place variant of [`extract_action_mask`] reusing `mask`'s vector capacities.
+pub fn extract_action_mask_into(game: &Game, mask: &mut ActionMask) {
+    let legal = game.legal_actions();
+    fill_action_mask_from_legal_ref_into(game, &legal, mask);
+}
 
-    let mut mask = ActionMask {
-        phase,
-        can_select_blind: false,
-        can_skip_blind: false,
-        can_reroll_boss: false,
-        can_play_hand: false,
-        can_discard: false,
-        hand_size,
-        forced_hand_indices,
-        can_cash_out: false,
-        can_reroll: false,
-        can_next_round: false,
-        buyable_shop_indices: Vec::new(),
-        redeemable_voucher_indices: Vec::new(),
-        openable_booster_indices: Vec::new(),
-        sellable_joker_indices: Vec::new(),
-        sellable_consumable_indices: Vec::new(),
-        usable_consumable_indices: Vec::new(),
-        usable_consumable_choices: Vec::new(),
-        buy_and_use_choices: Vec::new(),
-        pickable_pack_indices: Vec::new(),
-        pickable_pack_choices: Vec::new(),
-        can_skip_pack: false,
-        legal_action_count: legal_count,
-    };
+/// Build both `ActionMask` and `PointerMask` from a single `game.legal_actions()` scan.
+pub fn extract_action_mask_and_pointer_mask(
+    game: &Game,
+) -> (ActionMask, crate::pointer::PointerMask) {
+    let mut mask = ActionMask::default();
+    let mut pointer_mask = crate::pointer::PointerMask::default();
+    extract_action_mask_and_pointer_mask_into(game, &mut mask, &mut pointer_mask);
+    (mask, pointer_mask)
+}
 
-    // Consume `legal` by value so target vectors move into `TargetedActionChoice` without cloning.
-    for act in legal {
-        match act {
-            Action::SelectBlind => mask.can_select_blind = true,
-            Action::SkipBlind => mask.can_skip_blind = true,
-            Action::RerollBoss => mask.can_reroll_boss = true,
-            Action::PlayHand(_) => mask.can_play_hand = true,
-            Action::Discard(_) => mask.can_discard = true,
-            Action::CashOut => mask.can_cash_out = true,
-            Action::Reroll => mask.can_reroll = true,
-            Action::NextRound => mask.can_next_round = true,
-            Action::BuyCard(idx) => {
-                if !mask.buyable_shop_indices.contains(&idx) {
-                    mask.buyable_shop_indices.push(idx);
-                }
-            }
-            Action::RedeemVoucher(idx) => {
-                if !mask.redeemable_voucher_indices.contains(&idx) {
-                    mask.redeemable_voucher_indices.push(idx);
-                }
-            }
-            Action::OpenBooster(idx) => {
-                if !mask.openable_booster_indices.contains(&idx) {
-                    mask.openable_booster_indices.push(idx);
-                }
-            }
-            Action::SellCard { area, index } => {
-                if area == AreaId::Jokers && !mask.sellable_joker_indices.contains(&index) {
-                    mask.sellable_joker_indices.push(index);
-                } else if area == AreaId::Consumables
-                    && !mask.sellable_consumable_indices.contains(&index)
-                {
-                    mask.sellable_consumable_indices.push(index);
-                }
-            }
-            Action::UseConsumable { index, targets } => {
-                if !mask.usable_consumable_indices.contains(&index) {
-                    mask.usable_consumable_indices.push(index);
-                }
-                mask.usable_consumable_choices
-                    .push(TargetedActionChoice { index, targets });
-            }
-            Action::BuyAndUse { index, targets } => {
-                mask.buy_and_use_choices
-                    .push(TargetedActionChoice { index, targets });
-            }
-            Action::PickPackCard { index, targets } => {
-                if !mask.pickable_pack_indices.contains(&index) {
-                    mask.pickable_pack_indices.push(index);
-                }
-                mask.pickable_pack_choices
-                    .push(TargetedActionChoice { index, targets });
-            }
-            Action::SkipPack => mask.can_skip_pack = true,
-            _ => {}
-        }
-    }
+/// In-place variant reusing both `ActionMask` and `PointerMask` storage.
+pub fn extract_action_mask_and_pointer_mask_into(
+    game: &Game,
+    mask: &mut ActionMask,
+    pointer_mask: &mut crate::pointer::PointerMask,
+) {
+    let legal = game.legal_actions();
+    crate::pointer::extract_pointer_mask_from_legal_into(game, &legal, pointer_mask);
+    fill_action_mask_from_legal_ref_into(game, &legal, mask);
+}
 
+/// Build [`ActionMask`] from a borrowed `game.legal_actions()` slice (clones only targeted
+/// action payloads, keeping the slice usable for legality revalidation).
+pub fn extract_action_mask_from_legal_ref(game: &Game, legal: &[Action]) -> ActionMask {
+    let mut mask = ActionMask::default();
+    fill_action_mask_from_legal_ref_into(game, legal, &mut mask);
     mask
+}
+
+/// In-place variant of [`extract_action_mask_from_legal_ref`].
+pub fn extract_action_mask_from_legal_ref_into(
+    game: &Game,
+    legal: &[Action],
+    mask: &mut ActionMask,
+) {
+    fill_action_mask_from_legal_ref_into(game, legal, mask);
+}
+
+/// Build [`ActionMask`] from an already-computed owned `game.legal_actions()` vector.
+pub fn extract_action_mask_from_legal(game: &Game, legal: Vec<Action>) -> ActionMask {
+    let mut mask = ActionMask::default();
+    fill_action_mask_from_legal_ref_into(game, &legal, &mut mask);
+    mask
+}
+
+/// In-place variant of [`extract_action_mask_from_legal`].
+pub fn extract_action_mask_from_legal_into(game: &Game, legal: Vec<Action>, mask: &mut ActionMask) {
+    fill_action_mask_from_legal_ref_into(game, &legal, mask);
 }
 
 /// Ensure `game.gs.sim.next_sort_id` stays strictly above every card `sort_id` across all

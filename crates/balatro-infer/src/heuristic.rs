@@ -1,5 +1,6 @@
 //! Legacy heuristic strategy (`legacy-heuristic` feature; excluded from `_native` default builds).
 
+use balatro_core::action_map::MAX_SHOP_REROLLS_SAFETY_BOUND;
 use balatro_core::{
     ActionDecision, ActionMask, ActionProposal, OperationMode, PhaseKind, SCHEMA_VERSION,
     ShopItemView, StateSnapshot, TargetedActionChoice,
@@ -634,7 +635,7 @@ impl StrategyPolicy for HeuristicStrategy {
                 // 7. Controlled reroll (max 3 per shop) when rich and seeking jokers/xMult.
                 if chosen_action.is_none()
                     && mask.can_reroll
-                    && guard.rerolls_this_shop < 3
+                    && guard.rerolls_this_shop < MAX_SHOP_REROLLS_SAFETY_BOUND
                     && (snapshot.jokers.len() < snapshot.joker_limit
                         || (snapshot.ante >= 3 && !has_xmult))
                     && (snapshot.dollars - snapshot.reroll_cost) >= 30

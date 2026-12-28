@@ -470,11 +470,11 @@ def _evaluate_rollout(
                     nan_counter[0] += 1
             if physics_skip:
                 ps_np = b["physics"][idx, :physics_skip_dim]
-                if not bool(np.isfinite(ps_np).all()) or (
-                    physics_skip_dim == PHYSICS_SUMMARY_DIM
-                    and bool(np.any(b["physics"][idx, 50:] != 0.0))
-                ):
+                if not bool(np.isfinite(ps_np).all()):
                     nan_counter[0] += 1
+                # H3 slots 50..63 are populated by v39b+ native physics_summary; the
+                # model's v1 runtime path masks them internally. Only non-finite
+                # values are counted here (version-aware slot checks live in tests).
             if (
                 parity_model is not None
                 and parity_box is not None

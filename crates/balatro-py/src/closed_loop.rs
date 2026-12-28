@@ -70,6 +70,30 @@ impl NativeClosedLoopRollout {
         mut disc_feats: PyBuffer<f32>,
         mut disc_counts: PyBuffer<i32>,
     ) -> PyResult<usize> {
+        // B4-01: validate all 19 output buffer spans and prove pairwise disjointness
+        // before constructing any mutable Rust slice (aliasing UB fix).
+        let spans = [
+            span(&status)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
+            span(&physics_summary)?,
+            span(&action_type_mask)?,
+            span(&entity_mask)?,
+            span(&card_active)?,
+            span(&card_min)?,
+            span(&card_max)?,
+            span(&card_allowed)?,
+            span(&card_forced)?,
+            span(&play_masks)?,
+            span(&play_feats)?,
+            span(&play_counts)?,
+            span(&disc_masks)?,
+            span(&disc_feats)?,
+            span(&disc_counts)?,
+        ];
+        disjoint(&spans)?;
         let s_len = status.item_count();
         let status_slice = writable(&mut status, s_len, "status")?;
         let g_len = global_feats.item_count();
@@ -141,13 +165,11 @@ impl NativeClosedLoopRollout {
         target_masks: PyBuffer<u32>,
     ) -> PyResult<usize> {
         let n = self.inner.world_count();
-        let at = readable(&action_types, n, "action_types")?.to_vec();
-        let es = readable(&entity_slots, n, "entity_slots")?.to_vec();
-        let cm = readable(&card_masks, n, "card_masks")?.to_vec();
-        let tm = readable(&target_masks, n, "target_masks")?.to_vec();
-        self.inner
-            .step_pointer(&at, &es, &cm, &tm)
-            .map_err(value_error)
+        let at = readable(&action_types, n, "action_types")?;
+        let es = readable(&entity_slots, n, "entity_slots")?;
+        let cm = readable(&card_masks, n, "card_masks")?;
+        let tm = readable(&target_masks, n, "target_masks")?;
+        self.inner.step_pointer(at, es, cm, tm).map_err(value_error)
     }
 
     pub(super) fn abort_running(&mut self) {

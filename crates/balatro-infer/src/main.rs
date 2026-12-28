@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+use balatro_core::action_map::MAX_SHOP_REROLLS_SAFETY_BOUND;
 use balatro_core::{
     ActionDecision, ActionMask, OperationMode, PhaseKind, StateSnapshot, extract_action_mask,
     extract_snapshot, repair_deadlocked_pack,
@@ -417,7 +418,7 @@ fn oracle_candidates(
             if mask.can_next_round {
                 raw.push(json!(["NextRound"]));
             }
-            if mask.can_reroll && rerolls_this_shop < 3 {
+            if mask.can_reroll && rerolls_this_shop < MAX_SHOP_REROLLS_SAFETY_BOUND {
                 raw.push(json!(["Reroll"]));
             }
             for &idx in &mask.redeemable_voucher_indices {
@@ -977,7 +978,7 @@ fn run_arena(
                             swaps_this_hand = 0;
                         }
                     } else if game.gs.phase == Phase::Shop && op == Some("Reroll") {
-                        if rerolls_this_shop >= 3 {
+                        if rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND {
                             chosen = serde_json::json!(["NextRound"]);
                             guard_overrides += 1;
                         } else {
@@ -1388,7 +1389,7 @@ fn run_env_stdio() -> Result<(), String> {
                         raw_act
                     }
                 } else if g.gs.phase == Phase::Shop && op == Some("Reroll") {
-                    if rerolls_this_shop >= 3 {
+                    if rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND {
                         json!(["NextRound"])
                     } else {
                         rerolls_this_shop += 1;

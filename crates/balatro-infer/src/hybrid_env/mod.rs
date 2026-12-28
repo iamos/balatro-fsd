@@ -24,7 +24,7 @@ use balatro_core::action_map::decode_target_mask;
 use balatro_core::action_map::{
     ActionContext, MacroOp, canonical_action_context, canonical_op_for_macro,
     card_mask_from_indices, decode_card_mask, pointer_action_macro_op, resolve_macro_action,
-    resolve_pointer_action,
+    resolve_pointer_action, validate_macro_action_id,
 };
 use balatro_core::encoder::{
     CombatHint, HYBRID_OBS_DIM, NUM_MACRO_ACTIONS, encode_hybrid_obs_and_mask, encode_macro_mask,

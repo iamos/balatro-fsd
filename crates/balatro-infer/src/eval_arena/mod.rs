@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use balatro_core::action_map::{
-    MacroOp, canonical_op_for_macro, card_mask_from_indices, decode_card_mask,
-    fallback_discard_picks, resolve_macro_action, resolve_pointer_action,
+    MAX_SHOP_REROLLS_SAFETY_BOUND, MacroOp, canonical_op_for_macro, card_mask_from_indices,
+    decode_card_mask, fallback_discard_picks, resolve_macro_action, resolve_pointer_action,
+    validate_followup_macro_id, validate_macro_action_id,
 };
 use balatro_core::encoder::{
     CombatHint, HYBRID_OBS_DIM, NUM_MACRO_ACTIONS, encode_hybrid_obs_and_mask, encode_macro_mask,
@@ -19,10 +20,11 @@ use balatro_core::pointer::{
 };
 use balatro_core::token_encoder::{
     ENTITY_SLOTS, EntityTokens, GROUP_NAMES, NUM_CAT_FIELDS, TOKEN_GROUPS, TOKEN_SEQ_LEN,
-    TokenVersion, encode_entity_tokens_for,
+    TokenVersion, encode_entity_tokens_into,
 };
 use balatro_core::{
-    ActionMask, PhaseKind, StateSnapshot, extract_action_mask, extract_action_mask_from_legal_ref,
+    ActionMask, PhaseKind, StateSnapshot, extract_action_mask,
+    extract_action_mask_and_pointer_mask_into, extract_action_mask_from_legal_ref,
     extract_snapshot, repair_deadlocked_pack,
 };
 use balatro_solver::{
@@ -54,7 +56,7 @@ use crate::lookahead::{
 };
 use crate::{
     DiscardCandidates, DiscardSubset, K_DISC, enrich_combat_features, extract_discard_candidates,
-    extract_discard_subsets, smart_discard_indices, total_planet_levels_gained,
+    extract_discard_subsets_with_scratch, smart_discard_indices, total_planet_levels_gained,
 };
 #[cfg(test)]
 use jackdaw_core::area::AreaId;

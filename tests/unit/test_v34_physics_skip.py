@@ -56,9 +56,26 @@ class TestPhysicsSummaryContract(unittest.TestCase):
         self.assertEqual(PHYSICS_SUMMARY_DIM, 64)
         self.assertEqual(len(PHYSICS_SUMMARY_FIELDS), 64)
         self.assertEqual(len(set(PHYSICS_SUMMARY_FIELDS)), 64)
-        for idx in range(50, 64):
-            self.assertEqual(PHYSICS_SUMMARY_FIELDS[idx], f"reserved_{idx}")
-            self.assertEqual(PHYSICS_SUMMARY_INDEX[f"reserved_{idx}"], idx)
+        expected_h3 = (
+            "rental_upkeep_10",
+            "perishable_expiring_1",
+            "rental_joker_count_5",
+            "perishable_joker_count_5",
+            "perishable_min_tally_5",
+            "interest_held_10",
+            "no_interest_1",
+            "interest_cap_100",
+            "free_rerolls_3",
+            "reroll_cost_15",
+            "shop_free_1",
+            "pack_choices_left_2",
+            "hand_size_12",
+            "consumable_slots_free_4",
+        )
+        for offset, name in enumerate(expected_h3):
+            idx = 50 + offset
+            self.assertEqual(PHYSICS_SUMMARY_FIELDS[idx], name)
+            self.assertEqual(PHYSICS_SUMMARY_INDEX[name], idx)
 
         rust = (REPO / "crates/balatro-core/src/physics_summary.rs").read_text(
             encoding="utf-8"
@@ -77,7 +94,7 @@ class TestPhysicsSummaryContract(unittest.TestCase):
         self.assertIsNotNone(block)
         assert block is not None
         consts = re.findall(r"pub const (\w+): usize = (\d+);", block.group(1))
-        self.assertEqual(len(consts), 50)
+        self.assertEqual(len(consts), 64)
         for idx, (name, value) in enumerate(consts):
             self.assertEqual(int(value), idx)
             self.assertEqual(name.lower(), PHYSICS_SUMMARY_FIELDS[idx])
@@ -566,7 +583,8 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
         summary = np.full((k, PHYSICS_SUMMARY_DIM), -7.0, dtype=np.float32)
         self.assertEqual(int(arena.write_physics_summary_into(summary)), k)
         self.assertTrue(np.isfinite(summary).all())
-        self.assertTrue(np.all(summary[:, 50:] == 0.0))
+        self.assertTrue(np.isfinite(summary[:, 50:]).all())
+        self.assertTrue(bool(np.any(summary[:, 50:] != 0.0)))
         self.assertGreater(float(np.abs(summary).sum()), 0.0)
         with self.assertRaises(ValueError):
             arena.write_physics_summary_into(np.empty((1, PHYSICS_SUMMARY_DIM), dtype=np.float32))
@@ -579,7 +597,7 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
             summary2 = np.zeros((k2, PHYSICS_SUMMARY_DIM), dtype=np.float32)
             self.assertEqual(int(arena.write_physics_summary_into(summary2)), k2)
             self.assertTrue(np.isfinite(summary2).all())
-            self.assertTrue(np.all(summary2[:, 50:] == 0.0))
+            self.assertTrue(np.isfinite(summary2[:, 50:]).all())
 
         def make_env(prefix: str) -> NativeHybridVecEnv:
             return NativeHybridVecEnv(
@@ -638,7 +656,8 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
         self.assertTrue(np.array_equal(a["pad"], b["pad"]))
         self.assertTrue(np.array_equal(a["masks"], b["masks"]))
         self.assertTrue(np.isfinite(a["ps"]).all())
-        self.assertTrue(np.all(a["ps"][:, 50:] == 0.0))
+        self.assertTrue(np.isfinite(a["ps"][:, 50:]).all())
+        self.assertTrue(bool(np.any(a["ps"][:, 50:] != 0.0)))
         self.assertGreater(float(np.abs(a["ps"]).sum()), 0.0)
         with self.assertRaises(ValueError):
             env_a.reset_all_priv_into(
@@ -738,7 +757,8 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
         self.assertTrue(np.isfinite(buf.values[:4]).all())
         ps = buf.physics_summary[:4]
         self.assertTrue(np.isfinite(ps).all())
-        self.assertTrue(np.all(ps[:, 50:] == 0.0))
+        self.assertTrue(np.isfinite(ps[:, 50:]).all())
+        self.assertTrue(bool(np.any(ps[:, 50:] != 0.0)))
         self.assertGreater(float(np.abs(ps).sum()), 0.0)
         self.assertEqual(int(info.get("refused_actions", 0)), 0)
 
@@ -790,7 +810,8 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
         self.assertEqual(pp_buf.size, 4)
         pps = pp_buf.physics_summary[:4]
         self.assertTrue(np.isfinite(pps).all())
-        self.assertTrue(np.all(pps[:, 50:] == 0.0))
+        self.assertTrue(np.isfinite(pps[:, 50:]).all())
+        self.assertTrue(bool(np.any(pps[:, 50:] != 0.0)))
         self.assertGreater(float(np.abs(pps).sum()), 0.0)
         self.assertEqual(int(pp_info.get("refused_actions", 0)), 0)
 

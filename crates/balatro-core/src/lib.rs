@@ -12,8 +12,15 @@ pub mod token_encoder;
 pub mod vocab;
 
 pub use extract::{
-    extract_action_mask, extract_action_mask_and_pointer_mask, extract_action_mask_from_legal_ref,
-    extract_snapshot, extract_snapshot_into, repair_deadlocked_pack, sanitize_game_sort_ids,
+    extract_action_mask, extract_action_mask_and_pointer_mask,
+    extract_action_mask_and_pointer_mask_into, extract_action_mask_from_legal,
+    extract_action_mask_from_legal_into, extract_action_mask_from_legal_ref,
+    extract_action_mask_from_legal_ref_into, extract_action_mask_into, extract_snapshot,
+    extract_snapshot_into, repair_deadlocked_pack, sanitize_game_sort_ids,
+};
+pub use pointer::{
+    extract_pointer_mask, extract_pointer_mask_from_legal, extract_pointer_mask_from_legal_into,
+    extract_pointer_mask_into,
 };
 pub use schema::{
     ActionDecision, ActionMask, ActionProposal, BlindView, CardView, ConsumableView, JokerView,

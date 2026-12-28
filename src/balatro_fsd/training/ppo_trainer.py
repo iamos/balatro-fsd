@@ -40,6 +40,8 @@ from balatro_fsd.training.token_encoder import (
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_VERSION_H3,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
@@ -2529,6 +2531,17 @@ def run_critic(
         args.enable_subset_scorer = True
     requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
     allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
+    want_ps_version = int(
+        getattr(
+            args,
+            "physics_summary_version",
+            PHYSICS_SUMMARY_VERSION_LEGACY,
+        )
+        or PHYSICS_SUMMARY_VERSION_LEGACY
+    )
+    allow_ps_upgrade = bool(
+        getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
+    )
     model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
         args.checkpoint,
         device=device,
@@ -2551,6 +2564,8 @@ def run_critic(
             if bool(getattr(args, "use_physics_skip", False))
             else None
         ),
+        physics_summary_version=want_ps_version,
+        allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
         value_v_min=value_v_min_arg,
         allow_value_support_transition=True,
     )
@@ -2573,6 +2588,9 @@ def run_critic(
     cfg["back"] = getattr(args, "back", None)
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
+    cfg["physics_summary_version"] = int(
+        getattr(model, "physics_summary_version", want_ps_version)
+    )
     cfg["critic_vmin"] = float(getattr(model, "critic_vmin", 0.0))
     cfg["critic_vmax"] = float(getattr(model, "critic_vmax", 1.0))
     cfg["value_v_min"] = cfg["critic_vmin"]
@@ -2979,6 +2997,7 @@ def fresh_token_config(
     readout_fuse_mode: str = "add",
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+    physics_summary_version: int = PHYSICS_SUMMARY_VERSION_LEGACY,
     separate_physics_skip_heads: bool = False,
     use_nonlinear_physics_skip: bool = False,
     use_context_conditioned_physics_skip: bool = False,
@@ -3044,6 +3063,7 @@ def fresh_token_config(
         "readout_fuse_mode": str(readout_fuse_mode or "add"),
         "use_physics_skip": bool(use_physics_skip),
         "physics_skip_dim": int(physics_skip_dim),
+        "physics_summary_version": int(physics_summary_version),
         "separate_physics_skip_heads": bool(separate_physics_skip_heads),
         "use_nonlinear_physics_skip": bool(use_nonlinear_physics_skip),
         "use_context_conditioned_physics_skip": bool(
@@ -3078,6 +3098,7 @@ def init_fresh_token_model(
     readout_fuse_mode: str = "add",
     use_physics_skip: bool = False,
     physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+    physics_summary_version: int = PHYSICS_SUMMARY_VERSION_LEGACY,
     separate_physics_skip_heads: bool = False,
     use_nonlinear_physics_skip: bool = False,
     use_context_conditioned_physics_skip: bool = False,
@@ -3109,6 +3130,7 @@ def init_fresh_token_model(
         readout_fuse_mode=readout_fuse_mode,
         use_physics_skip=use_physics_skip,
         physics_skip_dim=physics_skip_dim,
+        physics_summary_version=physics_summary_version,
         separate_physics_skip_heads=separate_physics_skip_heads,
         use_nonlinear_physics_skip=use_nonlinear_physics_skip,
         use_context_conditioned_physics_skip=use_context_conditioned_physics_skip,
@@ -3161,6 +3183,13 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
     kwargs["readout_fuse_mode"] = str(getattr(model, "readout_fuse_mode", "add"))
     kwargs["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     kwargs["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
+    kwargs["physics_summary_version"] = int(
+        getattr(
+            model,
+            "physics_summary_version",
+            PHYSICS_SUMMARY_VERSION_LEGACY,
+        )
+    )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
         infer.detach_value_trunk = bool(model.detach_value_trunk)
@@ -3300,6 +3329,17 @@ def run_ppo(
         and (abs(skip_lr_mult - 1.0) > 1e-12 or skip_weight_decay_arg is not None)
     )
     want_dual_priv = bool(getattr(args, "use_dual_privileged_critic", False))
+    want_ps_version = int(
+        getattr(
+            args,
+            "physics_summary_version",
+            PHYSICS_SUMMARY_VERSION_LEGACY,
+        )
+        or PHYSICS_SUMMARY_VERSION_LEGACY
+    )
+    allow_ps_upgrade = bool(
+        getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
+    )
     if want_physics_skip or want_dual_priv:
         want_split_heads = True
     if input_checkpoint is None:
@@ -3322,6 +3362,7 @@ def run_ppo(
             readout_fuse_mode=str(want_readout_fuse or "add"),
             use_physics_skip=want_physics_skip,
             physics_skip_dim=want_physics_skip_dim,
+            physics_summary_version=want_ps_version,
             separate_physics_skip_heads=want_separate_skip,
             use_nonlinear_physics_skip=want_nonlinear_skip,
             use_context_conditioned_physics_skip=want_ctx_cond_skip,
@@ -3365,6 +3406,8 @@ def run_ppo(
             physics_skip_dim=(
                 want_physics_skip_dim if want_physics_skip else None
             ),
+            physics_summary_version=want_ps_version,
+            allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
             separate_physics_skip_heads=True if want_separate_skip else None,
             use_nonlinear_physics_skip=True if want_nonlinear_skip else None,
             use_context_conditioned_physics_skip=(
@@ -3409,6 +3452,9 @@ def run_ppo(
             )
     cfg["use_physics_skip"] = bool(getattr(model, "use_physics_skip", False))
     cfg["physics_skip_dim"] = int(getattr(model, "physics_skip_dim", 0) or 0)
+    cfg["physics_summary_version"] = int(
+        getattr(model, "physics_summary_version", want_ps_version)
+    )
     cfg["separate_physics_skip_heads"] = bool(
         getattr(model, "separate_physics_skip_heads", False)
     )

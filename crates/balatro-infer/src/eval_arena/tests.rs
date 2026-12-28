@@ -4,9 +4,10 @@ use crate::lookahead::{
     SHOP_LA_FLAG_INVALID, SHOP_LA_FLAG_STOCHASTIC, ShopLookaheadRowState, lookahead_eval_one,
     lookahead_public_seed, write_shop_lookahead_into,
 };
+use balatro_core::token_encoder::encode_entity_tokens_for;
 
 #[test]
-fn eval_arena_write_physics_summary_rows_are_finite_and_reserved_zero() {
+fn eval_arena_write_physics_summary_rows_are_finite_and_h3_public_state() {
     let mut arena = NativeEvalArenaCore::new_with_order(
         2,
         0,
@@ -35,7 +36,7 @@ fn eval_arena_write_physics_summary_rows_are_finite_and_reserved_zero() {
     );
     for row in summary.as_chunks::<PHYSICS_SUMMARY_DIM>().0 {
         assert!(row.iter().all(|v| v.is_finite()));
-        assert!(row[50..].iter().all(|&v| v == 0.0));
+        assert!(row[50..].iter().all(|v| v.is_finite()));
     }
     let acts: Vec<usize> = (0..k)
         .map(|row| {
@@ -59,7 +60,7 @@ fn eval_arena_write_physics_summary_rows_are_finite_and_reserved_zero() {
         );
         for row in summary2.as_chunks::<PHYSICS_SUMMARY_DIM>().0 {
             assert!(row.iter().all(|v| v.is_finite()));
-            assert!(row[50..].iter().all(|&v| v == 0.0));
+            assert!(row[50..].iter().all(|v| v.is_finite()));
         }
     }
 }

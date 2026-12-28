@@ -1,6 +1,7 @@
 //! Single-game `EvalSlot` state machine.
 
 use super::*;
+use std::sync::Mutex;
 
 #[cfg(test)]
 pub(super) static POSTMORTEM_CAPTURE_BRANCH_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +68,8 @@ pub(super) struct EvalSlot {
     pub(super) combat: Option<CombatSolution>,
     pub(super) play_candidates: CombatCandidates,
     pub(super) play_subsets: PlaySubsets,
+    pub(super) disc_scratch: Mutex<crate::discard_subsets::DiscardScratch>,
+    pub(super) disc_buf: Mutex<Vec<DiscardSubset>>,
     pub(super) obs: [f32; HYBRID_OBS_DIM],
     pub(super) action_mask: [bool; NUM_MACRO_ACTIONS],
     pub(super) token: EntityTokens,
@@ -143,6 +146,8 @@ impl EvalSlot {
             combat: None,
             play_candidates: CombatCandidates::default(),
             play_subsets: PlaySubsets::default(),
+            disc_scratch: Mutex::new(crate::discard_subsets::DiscardScratch::default()),
+            disc_buf: Mutex::new(Vec::new()),
             obs: [0.0; HYBRID_OBS_DIM],
             action_mask: [false; NUM_MACRO_ACTIONS],
             token: EntityTokens::zeroed(),
@@ -336,7 +341,9 @@ impl EvalSlot {
             {
                 self.postmortem_blind_entry = Some(snap.clone());
             }
-            let (mask, pointer_mask) = balatro_core::extract_action_mask_and_pointer_mask(game);
+            let mut mask = self.mask.take().unwrap_or_default();
+            let mut pointer_mask = self.pointer_mask.take().unwrap_or_default();
+            extract_action_mask_and_pointer_mask_into(game, &mut mask, &mut pointer_mask);
             if let Some(sol) = combat.as_mut() {
                 enrich_combat_features(&snap, &mask, sol);
             }
@@ -407,21 +414,22 @@ impl EvalSlot {
                 &boss_detail,
                 &probe_detail,
             );
-            let token = encode_entity_tokens_for(
+            encode_entity_tokens_into(
                 self.token_version,
                 &snap,
                 hint.as_ref(),
                 Some(&boss_impact),
                 physics_hint.as_ref(),
+                &mut self.token,
             );
+            let truncation = self.token.truncation;
             for (total, &count) in self
                 .token_truncation_total
                 .iter_mut()
-                .zip(token.truncation.iter())
+                .zip(truncation.iter())
             {
                 *total += u64::from(count);
             }
-            self.token = token;
             self.physics_summary = physics_summary;
             self.obs = obs;
             self.action_mask = amask;
@@ -490,6 +498,7 @@ impl EvalSlot {
         next_idx: &AtomicUsize,
         cfg: ArenaCfg<'_>,
     ) -> Result<bool, String> {
+        validate_macro_action_id(macro_id, cfg.num_macro_actions)?;
         if !self.active {
             return Ok(false);
         }
@@ -520,7 +529,7 @@ impl EvalSlot {
         let canonical_op = canonical_op_for_macro(macro_id);
         let was_reroll_guard = cur_phase == Phase::Shop
             && canonical_op == MacroOp::Reroll
-            && self.rerolls_this_shop >= 3;
+            && self.rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND;
         let mut rerolls = self.rerolls_this_shop;
         let legacy_action = {
             let policy = crate::env_common::DefaultActionPolicy {

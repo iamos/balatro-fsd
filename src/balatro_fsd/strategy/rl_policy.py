@@ -51,6 +51,8 @@ from balatro_fsd.training.policy_math import (
     sample_pointer_policy,
 )
 from balatro_fsd.training.token_encoder import (
+    PHYSICS_SUMMARY_H3_START,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
     TOKEN_GROUPS,
     encode_entity_tokens,
 )
@@ -507,6 +509,9 @@ class TokenTransformerPolicy:
         self.physics_skip_dim = int(
             getattr(model, "physics_skip_dim", 0) if self.use_physics_skip else 0
         )
+        self.physics_summary_version = int(
+            getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY)
+        )
         self.use_nonlinear_physics_skip = bool(
             getattr(model, "use_nonlinear_physics_skip", False)
         )
@@ -527,6 +532,13 @@ class TokenTransformerPolicy:
             getattr(model, "use_dual_privileged_critic", False)
         )
         # Guard against config/model flag drift for v34/v35a/v36a/v36b/v37a/v37b checkpoints.
+        if "physics_summary_version" in cfg and int(cfg["physics_summary_version"]) != int(
+            self.physics_summary_version
+        ):
+            raise RuntimeError(
+                f"checkpoint config physics_summary_version={cfg['physics_summary_version']!r} "
+                f"does not match model ({self.physics_summary_version!r})"
+            )
         for flag in (
             "use_physics_skip",
             "use_nonlinear_physics_skip",
@@ -588,7 +600,19 @@ class TokenTransformerPolicy:
                 ps = override.to(device=self.device, dtype=torch.float32)
                 if ps.ndim == 1:
                     ps = ps.unsqueeze(0)
-                return ps[:, : self.physics_skip_dim]
+                ps = ps[:, : self.physics_skip_dim]
+                if (
+                    self.physics_summary_version == PHYSICS_SUMMARY_VERSION_LEGACY
+                    and self.physics_skip_dim > PHYSICS_SUMMARY_H3_START
+                ):
+                    ps = torch.cat(
+                        [
+                            ps[:, :PHYSICS_SUMMARY_H3_START],
+                            torch.zeros_like(ps[:, PHYSICS_SUMMARY_H3_START:]),
+                        ],
+                        dim=-1,
+                    )
+                return ps
             values = [float(x) for x in override[: self.physics_skip_dim]]
         else:
             if boss_detail is None:
@@ -603,6 +627,13 @@ class TokenTransformerPolicy:
             values = [float(x) for x in raw[: self.physics_skip_dim]]
         if len(values) < self.physics_skip_dim:
             values.extend([0.0] * (self.physics_skip_dim - len(values)))
+        if (
+            self.physics_summary_version == PHYSICS_SUMMARY_VERSION_LEGACY
+            and self.physics_skip_dim > PHYSICS_SUMMARY_H3_START
+        ):
+            values[PHYSICS_SUMMARY_H3_START :] = [0.0] * (
+                self.physics_skip_dim - PHYSICS_SUMMARY_H3_START
+            )
         return torch.tensor([values], dtype=torch.float32, device=self.device)
 
     def forward_pointer_batch(

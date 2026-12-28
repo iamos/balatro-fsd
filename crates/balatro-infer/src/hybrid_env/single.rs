@@ -975,6 +975,7 @@ impl HybridEnvCore {
         card_mask: Option<u32>,
         auto_reset: bool,
     ) -> Result<StepOutcome, String> {
+        validate_macro_action_id(macro_id, self.num_macro_actions)?;
         let canonical_op = canonical_op_for_macro(macro_id);
         let cur_phase = self
             .game

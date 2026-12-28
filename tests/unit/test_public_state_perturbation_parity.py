@@ -1249,14 +1249,8 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
         self.assertEqual(native[46], _f32(1.0 / 25.0))
         self.assertEqual(native[47], _f32(3.0 / 10.0))
 
-    @unittest.expectedFailure
     def test_p_legacy_default_slots46_47_python_matches_rust(self) -> None:
-        """R1 mismatch: Python defaults 0/0 vs Rust serde defaults 1/3.
-
-        Wave 3 parity activation: update Python snapshot defaults to
-        interest_amount=1 and rental_rate=3 so slots 46/47 match Rust
-        (0.04 / 0.3); remove this expectedFailure marker afterwards.
-        """
+        """H3 activation: Python defaults 1/3 now match Rust serde defaults (0.04/0.3)."""
         snap = _fixture_snapshot("selecting_hand")
         snap.pop("interest_amount", None)
         snap.pop("rental_rate", None)
@@ -1268,10 +1262,9 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
 
     @unittest.expectedFailure
     def test_p_no_boss_key_slot24_parity(self) -> None:
-        """R1 mismatch: no-key joker_x_mult Python 1.0 vs Rust default 0.0.
-
-        Wave 3 parity activation: align Python no-boss detail with Rust
-        BossImpactDetail::default() (joker_x_mult=0.0); remove marker.
+        """Out of scope for v39b R3 (non-H3 boss estimator gap), retained as a
+        documented expectedFailure from R1: no-key joker_x_mult Python 1.0 vs
+        Rust BossImpactDetail::default() 0.0. Tracked for a follow-up Python parity task.
         """
         snap = _with_explicit_legacy_defaults(_fixture_snapshot("selecting_hand"))
         snap["upcoming_boss_key"] = None
@@ -1283,11 +1276,9 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
 
     @unittest.expectedFailure
     def test_p_needle_burglar_boss_detail_parity(self) -> None:
-        """R1 mismatch: Python misses Needle/Burglar available-hands and target scaling.
-
-        Wave 3 parity activation: mirror Rust Needle upcoming hands (including
-        Burglar copies) and target chip scaling in estimate_boss_impact_py;
-        remove marker.
+        """Out of scope for v39b R3 (non-H3 boss estimator gap), retained as a
+        documented expectedFailure from R1: Python estimate_boss_impact_py misses
+        Needle/Burglar available-hands and target chip scaling. Tracked separately.
         """
         snap = _with_explicit_legacy_defaults(_fixture_snapshot("selecting_hand"))
         snap["upcoming_boss_key"] = "bl_needle"
@@ -1301,10 +1292,9 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
 
     @unittest.expectedFailure
     def test_p_probe_detail_26_32_live_parity(self) -> None:
-        """R1 mismatch: native json_api uses zero probe detail, live Python computes it.
-
-        Wave 3 parity activation: expose/align actual probe detail (slots 26..32)
-        across native json_api and live Python; remove marker.
+        """Out of scope for v39b R3 (non-H3 probe-detail live parity gap), retained as a
+        documented expectedFailure from R1: native json_api physics_summary_json uses
+        zero probe detail while live Python computes it. Tracked separately.
         """
         snap = _with_explicit_legacy_defaults(_fixture_snapshot("selecting_hand"))
         snap["jokers"] = [_joker("j_joker", index=0, mult=4.0)]
@@ -1384,6 +1374,7 @@ class SyntheticPhysicsSkipSensitivitySTest(unittest.TestCase):
             use_bf16_autocast=False,
             use_physics_skip=True,
             physics_skip_dim=PHYSICS_SUMMARY_DIM,
+            physics_summary_version=2,
             separate_physics_skip_heads=True,
         )
         model.eval()

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from balatro_fsd.bridge.balatrobot_adapter import (
+    SHOP_REROLL_CAP,
     ActionTranslator,
     BalatroBotProtocolError,
     BalatroBotRPCClient,
@@ -2236,7 +2237,8 @@ class TorchCPUAdapterTest(unittest.TestCase):
         )
         self.assertEqual(cmd3.as_tuple(), ("use", {"consumable": 3}))
 
-        # Shop reroll cap: 3 executed Rerolls then Reroll selection forces NextRound.
+        # Shop reroll safety bound: SHOP_REROLL_CAP (64) executed Rerolls then Reroll
+        # selection forces NextRound; the old 3-reroll cap is gone.
         shop_snap, shop_mask = StateTranslator().translate(_shop_case()[0])
         shop_snap = copy.deepcopy(shop_snap)
         shop_mask = copy.deepcopy(shop_mask)
@@ -2256,7 +2258,7 @@ class TorchCPUAdapterTest(unittest.TestCase):
         with mock.patch.object(
             self.policy.model, "forward", side_effect=_force_reroll_forward
         ):
-            for expected in (1, 2, 3):
+            for expected in range(1, SHOP_REROLL_CAP + 1):
                 dec = self.policy.decide(
                     shop_snap, shop_mask, mode=OperationMode.FSD, combat=None
                 )
@@ -2264,13 +2266,14 @@ class TorchCPUAdapterTest(unittest.TestCase):
                 info = self.policy.last_reroll_guard_info
                 self.assertFalse(info["guard_overridden"])
                 self.assertEqual(info["rerolls_this_shop"], expected)
+                self.assertEqual(info["cap"], SHOP_REROLL_CAP)
             guarded = self.policy.decide(
                 shop_snap, shop_mask, mode=OperationMode.FSD, combat=None
             )
             self.assertEqual(guarded.action, ["NextRound"])
             ginfo = self.policy.last_reroll_guard_info
             self.assertTrue(ginfo["guard_overridden"])
-            self.assertEqual(ginfo["rerolls_this_shop"], 3)
+            self.assertEqual(ginfo["rerolls_this_shop"], SHOP_REROLL_CAP)
             self.assertEqual(ginfo["forced_action"], ["NextRound"])
             self.assertEqual(ginfo["original_action"], ["Reroll"])
             self.assertEqual(

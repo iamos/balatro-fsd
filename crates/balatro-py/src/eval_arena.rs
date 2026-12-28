@@ -170,6 +170,23 @@ impl NativeEvalArena {
         if row_indices.iter().any(|&r| r >= active_count) {
             return Err(value_error("closed-loop row_indices out of range"));
         }
+        if !budget_ms.is_finite() || budget_ms < 0.0 {
+            return Err(value_error("budget_ms must be finite and >= 0"));
+        }
+        let stride = world_stride.unwrap_or(worlds_per_candidate);
+        if worlds_per_candidate == 0 || max_candidates == 0 {
+            return Err(value_error(
+                "max_candidates and worlds_per_candidate must be > 0",
+            ));
+        }
+        let offset_end = world_k_offset
+            .checked_add(worlds_per_candidate)
+            .ok_or_else(|| value_error("world_k_offset overflow"))?;
+        if stride < worlds_per_candidate || offset_end > stride {
+            return Err(value_error(format!(
+                "closed-loop world_stride/offset invalid: stride={stride} offset={world_k_offset} active={worlds_per_candidate}"
+            )));
+        }
         if max_candidates > MAX_LOOKAHEAD_CANDIDATES {
             return Err(value_error(format!(
                 "max_candidates must be <= {MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
@@ -199,7 +216,6 @@ impl NativeEvalArena {
         let cnt = readable(&counts, k, "counts")?.to_vec();
         let mode = parse_closed_loop_mode(mode)?;
         let inner = &self.inner;
-        let stride = world_stride.unwrap_or(worlds_per_candidate);
         let rollout = py
             .detach(|| {
                 inner.start_closed_loop_rollout_strided(
@@ -247,6 +263,9 @@ impl NativeEvalArena {
         inflection_idx: u16,
     ) -> PyResult<NativeClosedLoopTask> {
         let mode = parse_closed_loop_mode(mode)?;
+        if !budget_ms.is_finite() || budget_ms < 0.0 {
+            return Err(value_error("budget_ms must be finite and >= 0"));
+        }
         let at = action_types.as_slice().map_err(value_error)?;
         let es = entity_slots.as_slice().map_err(value_error)?;
         let cm = card_masks.as_slice().map_err(value_error)?;
@@ -281,7 +300,7 @@ impl NativeEvalArena {
         let k = self.inner.active_count();
         let m = self.inner.num_macro_actions();
         let max_slots = self.inner.max_slots();
-        disjoint(&[span(&obs), span(&masks)])?;
+        disjoint(&[span(&obs)?, span(&masks)?])?;
         if obs.item_count() < max_slots * HYBRID_OBS_DIM && obs.item_count() < k * HYBRID_OBS_DIM {
             return Err(value_error("obs buffer too small for active batch"));
         }
@@ -321,10 +340,10 @@ impl NativeEvalArena {
         check(cat_ids.item_count(), cat_stride, "cat_ids")?;
         check(pad_mask.item_count(), TOKEN_SEQ_LEN, "pad_mask")?;
         disjoint(&[
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ])?;
         let global_len = global_feats.item_count();
         let group_len = group_feats.item_count();
@@ -343,9 +362,10 @@ impl NativeEvalArena {
     pub(super) fn step_batch(
         &mut self,
         py: Python<'_>,
-        actions: Vec<usize>,
+        actions: Vec<i64>,
         batch_latency_ms: f64,
     ) -> PyResult<usize> {
+        let actions = decode_action_slice_i64(&actions, self.inner.num_macro_actions(), "actions")?;
         let inner = &mut self.inner;
         py.detach(|| inner.step_batch(&actions, batch_latency_ms))
             .map_err(value_error)
@@ -359,10 +379,8 @@ impl NativeEvalArena {
         batch_latency_ms: f64,
     ) -> PyResult<usize> {
         let k = self.inner.active_count();
-        let act_usize: Vec<usize> = readable(&actions, k, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let act_usize: Vec<usize> =
+            decode_i64_actions(&actions, k, self.inner.num_macro_actions(), "actions")?;
         let inner = &mut self.inner;
         py.detach(|| inner.step_batch(&act_usize, batch_latency_ms))
             .map_err(value_error)
@@ -377,10 +395,8 @@ impl NativeEvalArena {
         batch_latency_ms: f64,
     ) -> PyResult<usize> {
         let k = self.inner.active_count();
-        let act_usize: Vec<usize> = readable(&actions, k, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let act_usize: Vec<usize> =
+            decode_i64_actions(&actions, k, self.inner.num_macro_actions(), "actions")?;
         let card_vec: Vec<u32> = readable(&card_masks, k, "card_masks")?.to_vec();
         let inner = &mut self.inner;
         py.detach(|| inner.step_batch_with_cards(&act_usize, &card_vec, batch_latency_ms))
@@ -397,12 +413,10 @@ impl NativeEvalArena {
         batch_latency_ms: f64,
     ) -> PyResult<usize> {
         let k = self.inner.active_count();
-        let act_usize: Vec<usize> = readable(&actions, k, "actions")?
-            .iter()
-            .map(|&a| a.max(0) as usize)
-            .collect();
+        let limit = self.inner.num_macro_actions();
+        let act_usize: Vec<usize> = decode_i64_actions(&actions, k, limit, "actions")?;
         let card_vec: Vec<u32> = readable(&card_masks, k, "card_masks")?.to_vec();
-        let follow_vec: Vec<i64> = readable(&followups, k, "followups")?.to_vec();
+        let follow_vec: Vec<i64> = validate_followup_ids(&followups, k, limit, "followups")?;
         let inner = &mut self.inner;
         py.detach(|| {
             inner.step_batch_with_cards_followups(
@@ -441,7 +455,7 @@ impl NativeEvalArena {
         if play_masks.item_count() < k || discard_masks.item_count() < k {
             return Err(value_error("card mask buffer too small for active batch"));
         }
-        disjoint(&[span(&play_masks), span(&discard_masks)])?;
+        disjoint(&[span(&play_masks)?, span(&discard_masks)?])?;
         let play_len = play_masks.item_count();
         let discard_len = discard_masks.item_count();
         let play_slice = writable(&mut play_masks, play_len, "play_masks")?;
@@ -485,13 +499,13 @@ impl NativeEvalArena {
         check(card_allowed.item_count(), c, "card_allowed")?;
         check(card_forced.item_count(), c, "card_forced")?;
         disjoint(&[
-            span(&action_type_mask),
-            span(&entity_mask),
-            span(&card_active),
-            span(&card_min),
-            span(&card_max),
-            span(&card_allowed),
-            span(&card_forced),
+            span(&action_type_mask)?,
+            span(&entity_mask)?,
+            span(&card_active)?,
+            span(&card_min)?,
+            span(&card_max)?,
+            span(&card_allowed)?,
+            span(&card_forced)?,
         ])?;
         let action_type_len = action_type_mask.item_count();
         let entity_len = entity_mask.item_count();
@@ -571,12 +585,12 @@ impl NativeEvalArena {
             ));
         }
         disjoint(&[
-            span(&play_feats),
-            span(&play_masks),
-            span(&play_valid),
-            span(&disc_feats),
-            span(&disc_masks),
-            span(&disc_valid),
+            span(&play_feats)?,
+            span(&play_masks)?,
+            span(&play_valid)?,
+            span(&disc_feats)?,
+            span(&disc_masks)?,
+            span(&disc_valid)?,
         ])?;
         let pf_len = play_feats.item_count();
         let pm_len = play_masks.item_count();
@@ -624,12 +638,12 @@ impl NativeEvalArena {
             ));
         }
         disjoint(&[
-            span(&play_masks),
-            span(&play_feats),
-            span(&play_count),
-            span(&disc_masks),
-            span(&disc_feats),
-            span(&disc_count),
+            span(&play_masks)?,
+            span(&play_feats)?,
+            span(&play_count)?,
+            span(&disc_masks)?,
+            span(&disc_feats)?,
+            span(&disc_count)?,
         ])?;
         let pm_len = play_masks.item_count();
         let pf_len = play_feats.item_count();
@@ -679,6 +693,9 @@ impl NativeEvalArena {
         let action_types_len = action_types.item_count();
         let card_masks_len = card_masks.item_count();
         let counts_len = counts.item_count();
+        if !budget_ms.is_finite() || budget_ms < 0.0 {
+            return Err(value_error("budget_ms must be finite and >= 0"));
+        }
         if max_candidates == 0 || max_candidates > MAX_LOOKAHEAD_CANDIDATES {
             return Err(value_error(format!(
                 "max_candidates must be in 1..={MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
@@ -715,15 +732,15 @@ impl NativeEvalArena {
             return Err(value_error("lookahead physics_summary buffer too small"));
         }
         let mut spans = vec![
-            span(&cand_flags),
-            span(&terminal),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&cand_flags)?,
+            span(&terminal)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ];
         if let Some(ref s) = physics_summary {
-            spans.push(span(s));
+            spans.push(span(s)?);
         }
         disjoint(&spans)?;
         let at_vec = readable(&action_types, action_types_len, "action_types")?.to_vec();
@@ -799,6 +816,9 @@ impl NativeEvalArena {
         let k = self.inner.active_count();
         let actions_len = actions_flat.item_count();
         let counts_len = counts.item_count();
+        if !budget_ms.is_finite() || budget_ms < 0.0 {
+            return Err(value_error("budget_ms must be finite and >= 0"));
+        }
         if max_candidates == 0 || max_candidates > MAX_LOOKAHEAD_CANDIDATES {
             return Err(value_error(format!(
                 "max_candidates must be in 1..={MAX_LOOKAHEAD_CANDIDATES}, got {max_candidates}"
@@ -827,17 +847,17 @@ impl NativeEvalArena {
             ));
         }
         let mut spans = vec![
-            span(&valid),
-            span(&global_feats),
-            span(&group_feats),
-            span(&cat_ids),
-            span(&pad_mask),
+            span(&valid)?,
+            span(&global_feats)?,
+            span(&group_feats)?,
+            span(&cat_ids)?,
+            span(&pad_mask)?,
         ];
         if let Some(f) = flags.as_ref() {
-            spans.push(span(f));
+            spans.push(span(f)?);
         }
         if let Some(ref s) = physics_summary {
-            spans.push(span(s));
+            spans.push(span(s)?);
         }
         disjoint(&spans)?;
         let actions_vec = readable(&actions_flat, actions_len, "actions_flat")?.to_vec();

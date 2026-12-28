@@ -36,7 +36,11 @@ from balatro_fsd.training.native_collector import (
     _stake_cycle_telemetry,
 )
 from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
-from balatro_fsd.training.token_encoder import PHYSICS_SUMMARY_DIM
+from balatro_fsd.training.token_encoder import (
+    PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_VERSION_H3,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
+)
 from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
 from balatro_fsd.training.ppo_trainer import (
     _checkpoint_stats_scale_bits,
@@ -540,6 +544,25 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             f"Width of physics_summary concat (default {PHYSICS_SUMMARY_DIM}; "
             "must match Rust PHYSICS_SUMMARY_DIM)."
+        ),
+    )
+    parser.add_argument(
+        "--physics-summary-version",
+        type=int,
+        choices=[PHYSICS_SUMMARY_VERSION_LEGACY, PHYSICS_SUMMARY_VERSION_H3],
+        default=PHYSICS_SUMMARY_VERSION_LEGACY,
+        help=(
+            "physics_summary feature version (default 1 legacy zeros; 2 enables H3 "
+            "slots 50..63). v1->v2 warm-start requires the explicit flag below."
+        ),
+    )
+    parser.add_argument(
+        "--allow-physics-summary-v1-to-v2-warmstart",
+        action="store_true",
+        help=(
+            "Explicitly allow loading a physics_summary_version=1 checkpoint into a "
+            "version=2 model; zeroes skip columns 50..63 across all skip heads for "
+            "function-preserving warm-start."
         ),
     )
     parser.add_argument(
