@@ -377,8 +377,31 @@ class ReprHealthCollector:
         return out
 
 
+PWIN_CALIB_HIGH_ECE_THRESHOLD = 0.08
+
+
 class ValueCalibrationTracker:
-    """Computes 10-bin Expected Calibration Error (val_ece) vs episode win/loss."""
+    """Computes 10-bin ECE and Brier calibration metrics vs episode win/loss.
+
+    Predictions are recorded per decision step and keyed by game/seed.  Existing
+    step-weighted metrics give every recorded step equal weight (``N`` total steps,
+    bin ``b`` holding ``n_b`` steps):
+
+        ECE_step = sum_b (n_b / N) * |mean_y_b - mean_p_b|
+        Brier_step = (1 / N) * sum_i (p_i - y_i)^2
+
+    ``finalize_metrics`` additionally emits game-weighted metrics in which each
+    observed game contributes equal total weight regardless of trajectory length.
+    With ``G`` observed games and ``L_g`` recorded steps in game ``g``, each step
+    receives weight ``w_i = 1 / (G * L_g)`` and weighted bin means use ``w_i``:
+
+        ECE_game = sum_b (W_b / W_total) * |mean_y_b^w - mean_p_b^w|
+        Brier_game = (1 / G) * sum_g (1 / L_g) * sum_{i in g} (p_i - y_i)^2
+
+    Seeds without a reported outcome are excluded from both weightings, matching the
+    legacy step-weighted ECE behavior.  ``finalize`` keeps returning only the legacy
+    step-weighted ECE for backward compatibility.
+    """
 
     def __init__(self, *, num_bins: int = 10) -> None:
         self.num_bins = max(2, int(num_bins))
@@ -391,26 +414,42 @@ class ValueCalibrationTracker:
             if math.isfinite(v):
                 self._preds_by_seed[str(seed)].append(min(1.0, max(0.0, v)))
 
-    def finalize(self, outcomes: list[dict[str, Any]]) -> float | None:
+    def _observed_games(
+        self, outcomes: list[dict[str, Any]]
+    ) -> list[tuple[float, list[float]]]:
         win_by_seed = {
             str(o["seed"]): (1.0 if bool(o.get("won", False)) else 0.0) for o in outcomes
         }
+        games: list[tuple[float, list[float]]] = []
+        for seed, y in win_by_seed.items():
+            preds = self._preds_by_seed.get(seed)
+            if preds:
+                games.append((y, preds))
+        return games
+
+    def finalize_metrics(
+        self, outcomes: list[dict[str, Any]]
+    ) -> dict[str, float | None]:
+        games = self._observed_games(outcomes)
+        if not games:
+            return {
+                "ece": None,
+                "ece_game_weighted": None,
+                "brier": None,
+                "brier_game_weighted": None,
+            }
+        # Legacy step-weighted 10-bin ECE (exact same computation as before).
         bin_cnt = [0] * self.num_bins
         bin_pred_sum = [0.0] * self.num_bins
         bin_win_sum = [0.0] * self.num_bins
         total = 0
-        for seed, y in win_by_seed.items():
-            preds = self._preds_by_seed.get(seed)
-            if not preds:
-                continue
+        for y, preds in games:
             for p in preds:
                 bi = min(self.num_bins - 1, int(p * self.num_bins))
                 bin_cnt[bi] += 1
                 bin_pred_sum[bi] += p
                 bin_win_sum[bi] += y
                 total += 1
-        if total == 0:
-            return None
         ece = 0.0
         for bi in range(self.num_bins):
             c = bin_cnt[bi]
@@ -418,7 +457,49 @@ class ValueCalibrationTracker:
                 ece += (float(c) / float(total)) * abs(
                     (bin_win_sum[bi] / float(c)) - (bin_pred_sum[bi] / float(c))
                 )
-        return round(ece, 4)
+
+        # Step-weighted Brier: equal per-step weight.
+        brier_sum = 0.0
+        for y, preds in games:
+            for p in preds:
+                brier_sum += (p - y) ** 2
+        brier_step = brier_sum / float(total)
+
+        # Game-weighted metrics: each game has total weight 1/G, split evenly
+        # across that game's recorded steps.
+        n_games = float(len(games))
+        bin_w = [0.0] * self.num_bins
+        bin_w_pred = [0.0] * self.num_bins
+        bin_w_win = [0.0] * self.num_bins
+        brier_game_sum = 0.0
+        for y, preds in games:
+            step_w = 1.0 / (n_games * float(len(preds)))
+            game_sq = 0.0
+            for p in preds:
+                bi = min(self.num_bins - 1, int(p * self.num_bins))
+                bin_w[bi] += step_w
+                bin_w_pred[bi] += step_w * p
+                bin_w_win[bi] += step_w * y
+                game_sq += (p - y) ** 2
+            brier_game_sum += game_sq / float(len(preds))
+        total_w = sum(bin_w)
+        ece_game = 0.0
+        for bi in range(self.num_bins):
+            w = bin_w[bi]
+            if w > 0.0:
+                ece_game += (w / total_w) * abs(
+                    (bin_w_win[bi] / w) - (bin_w_pred[bi] / w)
+                )
+        brier_game = brier_game_sum / n_games
+        return {
+            "ece": round(ece, 4),
+            "ece_game_weighted": round(ece_game, 4),
+            "brier": round(brier_step, 4),
+            "brier_game_weighted": round(brier_game, 4),
+        }
+
+    def finalize(self, outcomes: list[dict[str, Any]]) -> float | None:
+        return self.finalize_metrics(outcomes)["ece"]
 
 
 class MissedOneshotTracker:
@@ -521,7 +602,10 @@ def compute_eval_diagnostic_flags(
     missed_oneshot_audit: dict[str, Any] | None = None,
     repr_health: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Evaluate eval-time red flags (CLS_COLLAPSE, MACRO_MISS, HL1_FATAL)."""
+    """Evaluate eval-time red flags.
+
+    Flags: CLS_COLLAPSE, DORMANT_HIGH, PWIN_CALIB_HIGH, MACRO_MISS, HL1_FATAL.
+    """
     flags: list[str] = []
     if repr_health:
         e90 = repr_health.get("final_cls_e90")
@@ -537,6 +621,13 @@ def compute_eval_diagnostic_flags(
         dorm = repr_health.get("dormant_pct_mean")
         if dorm is not None and math.isfinite(float(dorm)) and float(dorm) >= 0.20:
             flags.append("DORMANT_HIGH")
+        pwin_ece = repr_health.get("val_ece_pwin")
+        if (
+            pwin_ece is not None
+            and math.isfinite(float(pwin_ece))
+            and float(pwin_ece) > PWIN_CALIB_HIGH_ECE_THRESHOLD
+        ):
+            flags.append("PWIN_CALIB_HIGH")
     if missed_oneshot_audit:
         total = int(missed_oneshot_audit.get("missed_oneshot_total", 0) or 0)
         share = float(missed_oneshot_audit.get("macro_miss_share", 0.0) or 0.0)

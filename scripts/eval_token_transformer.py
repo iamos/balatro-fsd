@@ -1075,18 +1075,31 @@ def _run_student_pointer_native(
     summary = json.loads(arena.summary_json())
     outcomes_list = summary.get("outcomes") or []
     missed_oneshot_audit = oneshot_tracker.finalize(outcomes_list)
-    val_ece = val_cal_tracker.finalize(outcomes_list)
-    val_ece_pwin = (
-        pwin_cal_tracker.finalize(outcomes_list)
+    val_metrics = val_cal_tracker.finalize_metrics(outcomes_list)
+    val_ece = val_metrics["ece"]
+    pwin_metrics = (
+        pwin_cal_tracker.finalize_metrics(outcomes_list)
         if pwin_cal_tracker is not None
         else None
     )
+    val_ece_pwin = pwin_metrics["ece"] if pwin_metrics is not None else None
     skip_l2_ratios = compute_skip_l2_ratios(model)
     repr_health = repr_collector.finalize() if repr_collector is not None else None
     if repr_health is not None:
         repr_health["val_ece"] = val_ece
+        repr_health["val_ece_game_weighted"] = val_metrics["ece_game_weighted"]
+        repr_health["val_brier"] = val_metrics["brier"]
+        repr_health["val_brier_game_weighted"] = val_metrics["brier_game_weighted"]
         if val_ece_pwin is not None:
+            assert pwin_metrics is not None
             repr_health["val_ece_pwin"] = val_ece_pwin
+            repr_health["val_ece_pwin_game_weighted"] = pwin_metrics[
+                "ece_game_weighted"
+            ]
+            repr_health["val_brier_pwin"] = pwin_metrics["brier"]
+            repr_health["val_brier_pwin_game_weighted"] = pwin_metrics[
+                "brier_game_weighted"
+            ]
         if skip_l2_ratios:
             repr_health["skip_l2_ratios"] = skip_l2_ratios
     diagnostic_flags = compute_eval_diagnostic_flags(
@@ -1162,6 +1175,19 @@ def _run_student_pointer_native(
             missed_oneshot_audit.get("combat_sell_joker_count", 0)
         ),
         "val_ece": val_ece,
+        "val_ece_game_weighted": val_metrics["ece_game_weighted"],
+        "val_brier": val_metrics["brier"],
+        "val_brier_game_weighted": val_metrics["brier_game_weighted"],
+        "val_ece_pwin": val_ece_pwin,
+        "val_ece_pwin_game_weighted": (
+            pwin_metrics["ece_game_weighted"] if pwin_metrics is not None else None
+        ),
+        "val_brier_pwin": (
+            pwin_metrics["brier"] if pwin_metrics is not None else None
+        ),
+        "val_brier_pwin_game_weighted": (
+            pwin_metrics["brier_game_weighted"] if pwin_metrics is not None else None
+        ),
         "skip_l2_ratios": skip_l2_ratios or None,
         "repr_health": repr_health,
         "diagnostic_flags": diagnostic_flags,
