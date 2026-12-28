@@ -68,6 +68,7 @@ from balatro_fsd.review.adaptive_rollout import (
     evaluate_early_stop,
     is_unsolvable_blind,
 )
+from balatro_fsd.review.exit_dataset_audit import ExitDatasetAuditThresholds
 from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM,
@@ -5430,6 +5431,183 @@ def apply_positive_quality_gates(
         "events_dropped": int(len(events) - len(kept)),
     }
     return kept, stats
+
+
+def _review_is_positive(review: Any) -> bool:
+    if isinstance(review, Mapping):
+        return bool(review.get("positive", False))
+    return bool(getattr(review, "positive", False))
+
+
+def _positive_row_audit_cluster(
+    review: Any,
+) -> tuple[tuple[str, int], str, bool, str]:
+    """Return ((stratum, action_type), seed_id, accepted, positive_kind).
+
+    Mirrors scripts/audit_exit_dataset.py positive-cluster keying: the NPZ audit
+    uses ``pivot_stratum`` + ``orig_action_type`` and the JSONL audit uses
+    ``positive_provenance.stratum`` + ``orig_action.action_type``. Both resolve
+    to the same ``stratum|action_<id>`` cluster for written reviews.
+    """
+    if isinstance(review, Mapping):
+        prov = review.get("positive_provenance") or {}
+        if not isinstance(prov, Mapping):
+            prov = {}
+        stratum = str(
+            prov.get("stratum", review.get("pivot_stratum", "other"))
+        )
+        orig = review.get("orig_action")
+        if isinstance(orig, Mapping):
+            at = int(orig.get("action_type", 0))
+        elif orig is not None:
+            at = int(getattr(orig, "action_type", 0))
+        else:
+            at = 0
+        seed_id = str(review.get("seed_id", ""))
+        accepted = bool(
+            review.get("accepted", review.get("is_accepted", False))
+        )
+        kind = str(review.get("positive_kind") or "")
+    else:
+        prov = getattr(review, "positive_provenance", None) or {}
+        if not isinstance(prov, Mapping):
+            prov = {}
+        stratum = str(prov.get("stratum", "other"))
+        orig = getattr(review, "orig_action", None)
+        if isinstance(orig, Mapping):
+            at = int(orig.get("action_type", 0))
+        elif orig is not None:
+            at = int(getattr(orig, "action_type", 0))
+        else:
+            at = 0
+        seed_id = str(getattr(review, "seed_id", ""))
+        accepted = bool(getattr(review, "accepted", False))
+        kind = str(getattr(review, "positive_kind", None) or "")
+    return (stratum, int(at)), seed_id, accepted, kind
+
+
+def prune_positive_rows_for_audit(
+    reviews: Sequence[Any],
+    *,
+    min_cluster_visit: int = 3,
+    min_distinct_seed_support: int = 3,
+    min_confirmed_seed_support: int = 2,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Prune positive rows in clusters failing final exit-dataset audit gates.
+
+    Cluster definition and support counts mirror exit_dataset_audit.py exactly:
+    key ``(pivot_stratum, orig_action_type)`` rendered ``stratum|action_<id>``,
+    ``visit_count`` = positive rows in cluster, ``distinct_seed_support`` =
+    unique positive seed IDs, ``confirmed_seed_support`` = unique seed IDs among
+    accepted positive rows whose ``positive_kind != "discarded"``.
+
+    Whole failing clusters are removed deterministically so surviving clusters
+    keep their counts and satisfy every audit threshold. Non-positive rows are
+    always retained unchanged in original order.
+    """
+    review_list = list(reviews)
+    min_visit = max(1, int(min_cluster_visit))
+    min_seeds = max(1, int(min_distinct_seed_support))
+    min_conf = max(1, int(min_confirmed_seed_support))
+    current = review_list
+    pruned_cluster_records: list[dict[str, Any]] = []
+    prune_reasons: dict[str, int] = {}
+    pruned_rows_total = 0
+    final_clusters: dict[tuple[str, int], dict[str, Any]] = {}
+    while True:
+        cluster_info: dict[tuple[str, int], dict[str, Any]] = {}
+        row_cluster: dict[int, tuple[str, int]] = {}
+        for idx, rev in enumerate(current):
+            if not _review_is_positive(rev):
+                continue
+            ck, seed_id, accepted, kind = _positive_row_audit_cluster(rev)
+            row_cluster[idx] = ck
+            info = cluster_info.setdefault(
+                ck,
+                {
+                    "visit_count": 0,
+                    "seed_ids": set(),
+                    "confirmed_seed_ids": set(),
+                    "row_indices": [],
+                },
+            )
+            info["visit_count"] += 1
+            info["row_indices"].append(idx)
+            if seed_id:
+                info["seed_ids"].add(seed_id)
+                if accepted and kind != "discarded":
+                    info["confirmed_seed_ids"].add(seed_id)
+        failing: dict[tuple[str, int], list[str]] = {}
+        for ck, info in sorted(cluster_info.items()):
+            reasons: list[str] = []
+            if int(info["visit_count"]) < min_visit:
+                reasons.append("positive_cluster_visit_insufficient")
+            if len(info["seed_ids"]) < min_seeds:
+                reasons.append("positive_seed_support_insufficient")
+            if len(info["confirmed_seed_ids"]) < min_conf:
+                reasons.append("positive_confirmed_support_insufficient")
+            if reasons:
+                failing[ck] = reasons
+        if not failing:
+            final_clusters = cluster_info
+            break
+        drop = {idx for idx, ck in row_cluster.items() if ck in failing}
+        for ck in sorted(failing):
+            info = cluster_info[ck]
+            rows = len(info["row_indices"])
+            pruned_rows_total += rows
+            for reason in failing[ck]:
+                prune_reasons[reason] = prune_reasons.get(reason, 0) + rows
+            pruned_cluster_records.append(
+                {
+                    "cluster": f"{ck[0]}|action_{ck[1]}",
+                    "stratum": ck[0],
+                    "action_type": int(ck[1]),
+                    "visit_count": int(info["visit_count"]),
+                    "distinct_seed_support": int(len(info["seed_ids"])),
+                    "confirmed_seed_support": int(len(info["confirmed_seed_ids"])),
+                    "pruned_rows": int(rows),
+                    "reasons": list(failing[ck]),
+                }
+            )
+        current = [
+            rev for idx, rev in enumerate(current) if idx not in drop
+        ]
+    kept_clusters = []
+    for ck in sorted(final_clusters):
+        info = final_clusters[ck]
+        kept_clusters.append(
+            {
+                "cluster": f"{ck[0]}|action_{ck[1]}",
+                "stratum": ck[0],
+                "action_type": int(ck[1]),
+                "visit_count": int(info["visit_count"]),
+                "distinct_seed_support": int(len(info["seed_ids"])),
+                "confirmed_seed_support": int(
+                    len(info["confirmed_seed_ids"])
+                ),
+            }
+        )
+    stats = {
+        "thresholds": {
+            "min_cluster_visit": min_visit,
+            "min_distinct_seed_support": min_seeds,
+            "min_confirmed_seed_support": min_conf,
+        },
+        "clusters_total": len(final_clusters) + len(pruned_cluster_records),
+        "clusters_pruned": len(pruned_cluster_records),
+        "clusters_kept": len(final_clusters),
+        "pruned_positive_rows": int(pruned_rows_total),
+        "positive_rows_kept": int(
+            sum(1 for rev in current if _review_is_positive(rev))
+        ),
+        "prune_reasons": dict(sorted(prune_reasons.items())),
+        "pruned_clusters": sorted(
+            pruned_cluster_records, key=lambda item: item["cluster"]
+        ),
+        "kept_clusters": kept_clusters,
+    }
+    return current, stats
 
 
 def _inject_action_agnostic_legal_coverage(
@@ -11065,6 +11243,11 @@ def run_postgame_review(
             "discarded_positive": 0,
             "accepted_corrective": 0,
             "accepted_confirmed_original": 0,
+            "accepted_positive_pre_prune": 0,
+            "pruned_positive_rows": 0,
+            "prune_reasons": {},
+            "pruned_clusters": [],
+            "post_prune_clusters": [],
             "repeat_k": int(config.positive_repeat_k),
             "gen1_enabled": bool(config.positive_gen1_enabled),
             "curriculum_warmup": int(config.positive_curriculum_warmup),
@@ -11162,16 +11345,6 @@ def run_postgame_review(
                         conf_dropped += 1
                 pos_stats["quality_confirmed_dropped"] = int(conf_dropped)
                 accepted_pos = kept_reviews
-        pos_stats["accepted_positive"] = int(len(accepted_pos))
-        pos_stats["accepted_corrective"] = int(
-            sum(1 for r in accepted_pos if r.positive_kind == "corrective")
-        )
-        pos_stats["accepted_confirmed_original"] = int(
-            sum(1 for r in accepted_pos if r.positive_kind == "confirmed_original")
-        )
-        pos_stats["discarded_positive"] = int(
-            pos_stats.get("eval", {}).get("discarded_positive", 0)
-        )
         if accepted_pos:
             # Enforce positive row share cap over final combined dataset rows.
             neg_dataset_rows = (
@@ -11189,7 +11362,54 @@ def run_postgame_review(
                 )
             )
             accepted_pos = accepted_pos[: max(0, max_pos)]
+            # Final audit-parity cluster pruning: remove whole accepted positive
+            # clusters whose final support fails exit_dataset_audit.py criteria
+            # (visit>=3, distinct seeds>=3, confirmed seeds>=2 at minimum).
+            audit_defaults = ExitDatasetAuditThresholds()
+            prune_min_visit = max(
+                int(config.positive_min_cluster_visit),
+                int(audit_defaults.positive_min_cluster_visit),
+            )
+            prune_min_seeds = max(
+                int(config.positive_min_distinct_seed_support),
+                int(audit_defaults.positive_min_distinct_seed_support),
+            )
+            prune_min_confirmed = max(
+                int(config.positive_min_confirmed_seed_support),
+                int(audit_defaults.positive_min_confirmed_seed_support),
+            )
+            accepted_pos_pre_prune = int(len(accepted_pos))
+            accepted_pos, prune_stats = prune_positive_rows_for_audit(
+                accepted_pos,
+                min_cluster_visit=prune_min_visit,
+                min_distinct_seed_support=prune_min_seeds,
+                min_confirmed_seed_support=prune_min_confirmed,
+            )
+            pos_stats["accepted_positive_pre_prune"] = accepted_pos_pre_prune
+            pos_stats["pruned_positive_rows"] = int(
+                prune_stats["pruned_positive_rows"]
+            )
+            pos_stats["prune_reasons"] = _json_safe(
+                prune_stats["prune_reasons"]
+            )
+            pos_stats["pruned_clusters"] = _json_safe(
+                prune_stats["pruned_clusters"]
+            )
+            pos_stats["post_prune_clusters"] = _json_safe(
+                prune_stats["kept_clusters"]
+            )
+            pos_stats["pruning"] = _json_safe(prune_stats)
             reviews.extend(accepted_pos)
+        pos_stats["accepted_positive"] = int(len(accepted_pos))
+        pos_stats["accepted_corrective"] = int(
+            sum(1 for r in accepted_pos if r.positive_kind == "corrective")
+        )
+        pos_stats["accepted_confirmed_original"] = int(
+            sum(1 for r in accepted_pos if r.positive_kind == "confirmed_original")
+        )
+        pos_stats["discarded_positive"] = int(
+            pos_stats.get("eval", {}).get("discarded_positive", 0)
+        )
         total_rows = len(reviews)
         pos_rows = len(accepted_pos)
         pos_stats["final_positive_rows"] = int(pos_rows)

@@ -895,6 +895,194 @@ class TestCalibratePresetArgparse(unittest.TestCase):
                 train_mock.call_args.kwargs.get("v39c_guard") is True
             )
 
+    def test_calibrate_v39c_grvc_collect_and_train_subwindows(self) -> None:
+        with mock.patch.object(
+            self.calibrate,
+            "collect_greedy_calibration",
+            return_value={"ok": True},
+        ) as collect_mock, mock.patch.object(
+            self.calibrate,
+            "calibrate_pwin_head",
+            return_value={"ok": True},
+        ) as train_mock:
+            # Allowed GRVC sub-windows with pure v39c-mps preset (no workaround).
+            for start, count in (
+                (18000, 1600),
+                (19600, 400),
+                (18000, 1800),
+                (19800, 200),
+                (18000, 2000),
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = self.calibrate.main(
+                        [
+                            "collect",
+                            "--checkpoint",
+                            "ckpt.pt",
+                            "--out",
+                            "out.npz",
+                            "--preset",
+                            "v39c-mps",
+                            "--seeds-start",
+                            str(start),
+                            "--num-seeds",
+                            str(count),
+                            "--exit-seed-max-index",
+                            "19999",
+                        ]
+                    )
+                self.assertEqual(rc, 0, (start, count))
+                kwargs = collect_mock.call_args.kwargs
+                self.assertTrue(kwargs["v39c_guard"])
+                self.assertEqual(kwargs["seeds_start"], start)
+                self.assertEqual(kwargs["num_seeds"], count)
+                self.assertEqual(kwargs["exit_seed_max_index"], 19999)
+
+            # v39c GRVC train contract: full-window max-index check passes with
+            # preset default 19999 (dataset sub-windows validated on load).
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc_train = self.calibrate.main(
+                    [
+                        "train",
+                        "--checkpoint",
+                        "ckpt.pt",
+                        "--train-data",
+                        "tr.npz",
+                        "--val-data",
+                        "va.npz",
+                        "--out-checkpoint",
+                        "out.pt",
+                        "--preset",
+                        "v39c-mps",
+                    ]
+                )
+            self.assertEqual(rc_train, 0)
+            self.assertTrue(train_mock.call_args.kwargs["v39c_guard"])
+            self.assertEqual(
+                train_mock.call_args.kwargs["exit_seed_max_index"], 19999
+            )
+
+            collect_mock.reset_mock()
+            train_mock.reset_mock()
+            invalid_cases = (
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-mps",
+                    "--seeds-start",
+                    "17999",
+                    "--num-seeds",
+                    "2",
+                    "--exit-seed-max-index",
+                    "19999",
+                ],
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-mps",
+                    "--seeds-start",
+                    "18000",
+                    "--num-seeds",
+                    "2001",
+                    "--exit-seed-max-index",
+                    "19999",
+                ],
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-mps",
+                    "--seeds-start",
+                    "18000",
+                    "--num-seeds",
+                    "1600",
+                    "--exit-seed-max-index",
+                    "18999",
+                ],
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-mps",
+                    "--seeds-start",
+                    "0",
+                    "--num-seeds",
+                    "2000",
+                    "--exit-seed-max-index",
+                    "1999",
+                ],
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-mps",
+                    "--seeds-start",
+                    "14000",
+                    "--num-seeds",
+                    "2000",
+                    "--exit-seed-max-index",
+                    "19999",
+                ],
+                [
+                    "collect",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--out",
+                    "out.npz",
+                    "--preset",
+                    "v39c-mps",
+                    "--seeds-start",
+                    "18000",
+                    "--num-seeds",
+                    "0",
+                    "--exit-seed-max-index",
+                    "19999",
+                ],
+                [
+                    "train",
+                    "--checkpoint",
+                    "ckpt.pt",
+                    "--train-data",
+                    "tr.npz",
+                    "--val-data",
+                    "va.npz",
+                    "--out-checkpoint",
+                    "out.pt",
+                    "--preset",
+                    "v39c-mps",
+                    "--exit-seed-max-index",
+                    "19998",
+                ],
+            )
+            for argv in invalid_cases:
+                with self.subTest(argv=argv):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc = self.calibrate.main(argv)
+                    self.assertEqual(rc, 2)
+                    self.assertIn("[grvc] rejected", err.getvalue())
+            collect_mock.assert_not_called()
+            train_mock.assert_not_called()
+
     def test_calibrate_main_cuda_device_prefix_guard_env(self) -> None:
         with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "3"}):
             buf = io.StringIO()
@@ -937,10 +1125,15 @@ class TestCalibratePresetArgparse(unittest.TestCase):
 
         from balatro_fsd.review.grvc_calibration import load_grvc_dataset
 
-        def _write(path: Path, seeds: list[str]) -> Path:
+        def _write(
+            path: Path,
+            seeds: list[str],
+            *,
+            seeds_start: int | None = None,
+            num_seeds: int | None = None,
+        ) -> Path:
             n = len(seeds)
-            np.savez_compressed(
-                path,
+            payload = dict(
                 global_obs=np.zeros((n, 211), dtype=np.float32),
                 group_obs=np.zeros((n, 825), dtype=np.float32),
                 cat_ids=np.zeros((n, 336), dtype=np.int64),
@@ -952,6 +1145,11 @@ class TestCalibratePresetArgparse(unittest.TestCase):
                 seed_ids=np.asarray(seeds, dtype=str),
                 decision_indices=np.zeros((n,), dtype=np.int32),
             )
+            if seeds_start is not None:
+                payload["seeds_start"] = np.asarray(seeds_start, dtype=np.int32)
+            if num_seeds is not None:
+                payload["num_seeds"] = np.asarray(num_seeds, dtype=np.int32)
+            np.savez_compressed(path, **payload)
             return path
 
         with tempfile.TemporaryDirectory() as td:
@@ -961,13 +1159,68 @@ class TestCalibratePresetArgparse(unittest.TestCase):
                 valid, exit_seed_max_index=19999, v39c_guard=True
             )
             self.assertEqual(list(loaded["seed_ids"]), ["EXIT_TRAIN_18000"])
-            for bad_seed in ("EXIT_TRAIN_0", "EXIT_TRAIN_16000", "GOLD_BENCH_0"):
+            # Sub-window datasets (1600/400 and 1800/200 splits) pass without
+            # covering all 2000 seeds, including persisted metadata.
+            for start, count, seeds in (
+                (18000, 1600, ["EXIT_TRAIN_18000", "EXIT_TRAIN_19599"]),
+                (19600, 400, ["EXIT_TRAIN_19600", "EXIT_TRAIN_19999"]),
+                (18000, 1800, ["EXIT_TRAIN_18000", "EXIT_TRAIN_19799"]),
+                (19800, 200, ["EXIT_TRAIN_19800", "EXIT_TRAIN_19999"]),
+                (18000, 2000, ["EXIT_TRAIN_18000"]),
+            ):
+                sub = _write(
+                    tmp / f"sub_{start}_{count}.npz",
+                    seeds,
+                    seeds_start=start,
+                    num_seeds=count,
+                )
+                loaded_sub = load_grvc_dataset(
+                    sub, exit_seed_max_index=19999, v39c_guard=True
+                )
+                self.assertEqual(len(loaded_sub["seed_ids"]), len(seeds))
+            for bad_seed in (
+                "EXIT_TRAIN_0",
+                "EXIT_TRAIN_16000",
+                "EXIT_TRAIN_17999",
+                "EXIT_TRAIN_20000",
+                "GOLD_BENCH_0",
+                "GOLD_HOLDOUT1_0",
+                "SEALED_HOLDOUT2_0",
+                "EXIT_TRAIN_018000",
+            ):
                 bad = _write(tmp / f"bad_{bad_seed}.npz", [bad_seed])
                 with self.subTest(seed=bad_seed):
                     with self.assertRaises((ValueError, TypeError)):
                         load_grvc_dataset(
                             bad, exit_seed_max_index=19999, v39c_guard=True
                         )
+            # Out-of-window metadata is rejected even if sample ids are in-window.
+            for start, count in ((14000, 2000), (0, 2000), (17999, 2), (18000, 2001)):
+                bad_meta = _write(
+                    tmp / f"bad_meta_{start}_{count}.npz",
+                    ["EXIT_TRAIN_18000"],
+                    seeds_start=start,
+                    num_seeds=count,
+                )
+                with self.subTest(meta=(start, count)):
+                    with self.assertRaises(ValueError):
+                        load_grvc_dataset(
+                            bad_meta, exit_seed_max_index=19999, v39c_guard=True
+                        )
+            # Seed outside declared sub-window metadata is rejected.
+            inconsistent = _write(
+                tmp / "inconsistent.npz",
+                ["EXIT_TRAIN_19999"],
+                seeds_start=18000,
+                num_seeds=1600,
+            )
+            with self.assertRaises(ValueError):
+                load_grvc_dataset(
+                    inconsistent, exit_seed_max_index=19999, v39c_guard=True
+                )
+            # Wrong max-index contract rejected even with valid sub-window seeds.
+            with self.assertRaises(ValueError):
+                load_grvc_dataset(valid, exit_seed_max_index=19998, v39c_guard=True)
 
     def test_calibrate_print_effective_config_both_positions(self) -> None:
         for argv in (
@@ -1176,6 +1429,36 @@ class TestPipelineDryRunAndGate(unittest.TestCase):
             for entry in stage["commands"]:
                 cmd = entry["command"]
                 self.assertEqual(cmd[cmd.index("--preset") + 1], "v38c-cuda")
+
+    def test_pipeline_v39c_mps_grvc_commands_pass_subwindow_guards(self) -> None:
+        calibrate = _load_script("calibrate_pwin_grvc")
+        plan = self.pipeline.build_pipeline_plan(
+            checkpoint="artifacts/does-not-matter.pt",
+            run_name="v39c-pre",
+            preset="v39c-mps",
+        )
+        self.assertEqual(plan["resolved_device"], "mps")
+        grvc_cmds = [c["command"] for c in plan["stages"][0]["commands"]]
+        self.assertEqual(len(grvc_cmds), 3)
+        for cmd in grvc_cmds:
+            argv = list(cmd[2:])
+            args = cli_presets.parse_args_with_preset(
+                calibrate.build_parser(),
+                cli_presets.CALIBRATE_SCRIPT,
+                argv,
+            )
+            self.assertTrue(
+                calibrate.validate_v39c_cli_args(args),
+                (args.command, args),
+            )
+        review_cmd = plan["stages"][1]["commands"][0]["command"]
+        self.assertEqual(
+            review_cmd[review_cmd.index("--preset") + 1], "v39c-mps"
+        )
+        audit_cmd = plan["stages"][2]["commands"][0]["command"]
+        self.assertEqual(
+            audit_cmd[audit_cmd.index("--exit-seed-max-index") + 1], "19999"
+        )
 
     def test_seed_window_dynamic_paths_gate_and_torch_py(self) -> None:
         plan = self.pipeline.build_pipeline_plan(

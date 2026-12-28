@@ -24,8 +24,11 @@ except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
 from balatro_fsd.cli_presets import (
+    V39C_EXIT_SEED_MAX_INDEX,
     V39C_NUM_SEEDS,
+    V39C_SEED_END,
     V39C_SEED_START,
+    validate_v39c_grvc_seed_window,
     validate_v39c_seed_ids,
     validate_v39c_seed_window,
 )
@@ -101,7 +104,7 @@ def collect_greedy_calibration(
         int(seeds_start), int(num_seeds), max_index=max_index
     )
     if v39c_guard:
-        validate_v39c_seed_window(start, count, max_index)
+        validate_v39c_grvc_seed_window(start, count, max_index)
     seeds = exit_train_seeds(start, count, max_index=max_index)
     for seed in seeds:
         _validate_dataset_seed(seed, exit_seed_max_index=max_index)
@@ -330,6 +333,45 @@ def collect_greedy_calibration(
     }
 
 
+def _validate_v39c_dataset_window(
+    data: dict[str, Any], seed_ids: list[str]
+) -> None:
+    """Validate v39c GRVC dataset seed IDs (and optional metadata) inside 18000..19999.
+
+    Sub-windows (e.g. 1600/400 or 1800/200 splits) are valid: seed coverage of
+    the full 2000-seed window is not required, but every seed ID must belong to
+    EXIT_TRAIN_18000..19999 and any persisted seeds_start/num_seeds metadata
+    must describe a contiguous non-empty sub-window containing all seed IDs.
+    """
+    validate_v39c_seed_ids(seed_ids)
+    has_start = "seeds_start" in data
+    has_count = "num_seeds" in data
+    if not has_start and not has_count:
+        return
+    if has_start != has_count:
+        raise ValueError(
+            "v39c GRVC dataset must provide both seeds_start and num_seeds metadata"
+        )
+    try:
+        start = int(np.asarray(data["seeds_start"]).reshape(-1)[0])
+        count = int(np.asarray(data["num_seeds"]).reshape(-1)[0])
+    except (TypeError, ValueError, IndexError) as exc:
+        raise ValueError(
+            "v39c GRVC dataset seeds_start/num_seeds metadata must be integers"
+        ) from exc
+    validate_v39c_grvc_seed_window(start, count, V39C_EXIT_SEED_MAX_INDEX)
+    end = start + count - 1
+    for seed in set(seed_ids):
+        idx = int(seed[len(EXIT_TRAIN_PREFIX) :])
+        if not (V39C_SEED_START <= idx <= V39C_SEED_END) or not (
+            start <= idx <= end
+        ):
+            raise ValueError(
+                f"v39c GRVC seed {seed!r} is outside dataset metadata window "
+                f"EXIT_TRAIN_{start}..{end}"
+            )
+
+
 def load_grvc_dataset(
     path: str | Path,
     *,
@@ -345,7 +387,12 @@ def load_grvc_dataset(
         raise ValueError(f"GRVC dataset missing keys: {missing}")
     seed_ids = [str(x) for x in data["seed_ids"].reshape(-1)]
     if v39c_guard:
-        validate_v39c_seed_ids(seed_ids)
+        if max_index != V39C_EXIT_SEED_MAX_INDEX:
+            raise ValueError(
+                "v39c GRVC dataset requires exit_seed_max_index="
+                f"{V39C_EXIT_SEED_MAX_INDEX}, got {max_index}"
+            )
+        _validate_v39c_dataset_window(data, seed_ids)
     for seed in set(seed_ids):
         _validate_dataset_seed(seed, exit_seed_max_index=max_index)
     labels = np.asarray(data["terminal_win"], dtype=np.float64).reshape(-1)
@@ -541,6 +588,7 @@ def calibrate_pwin_head(
     _require_torch()
     max_index = _validate_exit_seed_max_index(int(exit_seed_max_index))
     if v39c_guard:
+        # Full-window contract/max-index guard (dataset sub-windows are allowed).
         validate_v39c_seed_window(V39C_SEED_START, V39C_NUM_SEEDS, max_index)
     ckpt_path = Path(checkpoint).resolve()
     out_ckpt_path = Path(out_checkpoint).resolve()
@@ -576,12 +624,27 @@ def calibrate_pwin_head(
     if v39c_guard:
         validate_v39c_seed_ids(sorted(train_seeds))
         validate_v39c_seed_ids(sorted(val_seeds))
+        for label, seed_set in (("train", train_seeds), ("val", val_seeds)):
+            for sid in sorted(seed_set):
+                idx = int(sid[len(EXIT_TRAIN_PREFIX) :])
+                if not (V39C_SEED_START <= idx <= V39C_SEED_END):
+                    raise ValueError(
+                        f"v39c GRVC {label} seed {sid!r} is outside "
+                        f"EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END}"
+                    )
     overlap = sorted(train_seeds & val_seeds)
     if overlap:
         raise ValueError(f"GRVC train/val seed overlap: {overlap[:4]}")
-    for ds in (train_data, val_data):
+    for label, ds in (("train", train_data), ("val", val_data)):
         for sid in set(str(x) for x in ds["seed_ids"]):
             _validate_dataset_seed(sid, exit_seed_max_index=max_index)
+            if v39c_guard:
+                idx = int(sid[len(EXIT_TRAIN_PREFIX) :])
+                if not (V39C_SEED_START <= idx <= V39C_SEED_END):
+                    raise ValueError(
+                        f"v39c GRVC {label} seed {sid!r} is outside "
+                        f"EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END}"
+                    )
 
     # before metrics and policy-logit snapshot on validation data
     val_probs_before, val_feats, val_logits_before = extract_pwin_features_and_probs(

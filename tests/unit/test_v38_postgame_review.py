@@ -1591,6 +1591,324 @@ class TestV39aPoolGuardOverridePersistence(unittest.TestCase):
                 0.0,
             )
 
+    def test_positive_cluster_pruning_updates_telemetry_weights_and_audit(self) -> None:
+        import contextlib
+        import importlib.util
+        import io
+        from unittest import mock
+
+        from balatro_fsd.review import postgame_review as pg
+        from balatro_fsd.review.exit_dataset_audit import audit_exit_dataset
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            out_dataset = tmp / "exit_positive.jsonl"
+            out_report = tmp / "report_positive.json"
+            cfg = ReviewConfig(
+                seeds_start=18000,
+                num_seeds=50,
+                exit_seed_max_index=19999,
+                max_inflections=10,
+                max_inflections_per_seed=4,
+                candidates_m=2,
+                rollouts_k=4,
+                device="cpu",
+                rollout_engine="pool",
+                balanced_extraction=False,
+                save_all_candidates=True,
+                positive_mining=True,
+                torch_threads=1,
+            )
+
+            def _zero_guard() -> dict[str, int]:
+                return {
+                    "orig_guard_override": 0,
+                    "best_guard_override": 0,
+                    "accepted_guard_override": 0,
+                    "init_guard_override": 0,
+                    "total_guard_overrides": 0,
+                    "evaluated_worlds": 0,
+                }
+
+            def _base_review(idx: int):
+                rev = self._make_varied_review(idx)
+                rev.seed_id = f"EXIT_TRAIN_{18000 + idx}"
+                rev.paired_gate = {
+                    "multiplicity": {"method": "holm"},
+                    "fallback_used": False,
+                }
+                rev.guard_overrides = _zero_guard()
+                return rev
+
+            def _pos_review(
+                seed_id: str,
+                stratum: str,
+                action_type: int,
+                decision_index: int,
+            ):
+                rev = _base_review(decision_index)
+                rev.seed_id = seed_id
+                rev.decision_index = decision_index
+                rev.phase = "shop"
+                rev.category = "shop_decision"
+                rev.triggers = ("positive_pivot", stratum)
+                rev.orig_action = PointerAction(action_type, 0, 0, 0)
+                rev.best_action = PointerAction(action_type, 0, 0, 0)
+                rev.positive = True
+                rev.positive_kind = "confirmed_original"
+                rev.positive_provenance = {
+                    "positive_mining": True,
+                    "winning_seed": True,
+                    "ante": 3,
+                    "pivot_tags": [stratum],
+                    "stratum": stratum,
+                }
+                rev.accepted = True
+                rev.reject_reason = "positive_original_confirmed"
+                rev.paired_gate = {
+                    "multiplicity": {"method": "holm"},
+                    "fallback_used": False,
+                }
+                rev.guard_overrides = _zero_guard()
+                return rev
+
+            nonpos_reviews = [_base_review(i) for i in range(40)]
+
+            def _event(seed_index: int, stratum: str, action_type: int, didx: int):
+                return {
+                    "seed_id": f"EXIT_TRAIN_{seed_index}",
+                    "seed_index": int(seed_index),
+                    "decision_index": int(didx),
+                    "phase": "shop",
+                    "ante": 3,
+                    "phi_start": {"phi_x": 0.0, "phi_s": 0.0, "phi_e": 0.0},
+                    "phi_end": {"phi_x": 1.0, "phi_s": 1.0, "phi_e": 3.0},
+                    "tags": [stratum],
+                    "stratum": stratum,
+                    "delta_phi_x": 1.0,
+                    "delta_phi_s": 1.0,
+                    "delta_phi_e": 3.0,
+                    "window_decisions": 1,
+                    "orig_action": PointerAction(action_type, 0, 0, 0),
+                    "public_obs_digest": f"digest_{seed_index}",
+                    "simhash": int(seed_index),
+                }
+
+            # Pre-gate clusters have 3 visits/3 seeds; eval accepts only 2 of
+            # econ|action_13 (final audit fail) and all 3 of x_mult|action_10.
+            events = [
+                _event(18010, "econ", 13, 10),
+                _event(18011, "econ", 13, 11),
+                _event(18012, "econ", 13, 12),
+                _event(18020, "x_mult", 10, 20),
+                _event(18021, "x_mult", 10, 21),
+                _event(18022, "x_mult", 10, 22),
+            ]
+
+            def fake_outcomes(**_kwargs):
+                return [
+                    {
+                        "seed": f"EXIT_TRAIN_{18000 + i}",
+                        "won": bool(i % 2 == 0),
+                        "ante": 4,
+                    }
+                    for i in range(50)
+                ]
+
+            def fake_replay(**_kwargs):
+                return list(nonpos_reviews)
+
+            def fake_collect_pos(**_kwargs):
+                return events, {
+                    "winning_seeds_total": 25,
+                    "replayed_seeds": 25,
+                }
+
+            def fake_eval_pos(*, selected_events, **_kwargs):
+                self.assertEqual(len(selected_events), 6)
+                accepted = [
+                    _pos_review("EXIT_TRAIN_18010", "econ", 13, 10),
+                    _pos_review("EXIT_TRAIN_18011", "econ", 13, 11),
+                    _pos_review("EXIT_TRAIN_18020", "x_mult", 10, 20),
+                    _pos_review("EXIT_TRAIN_18021", "x_mult", 10, 21),
+                    _pos_review("EXIT_TRAIN_18022", "x_mult", 10, 22),
+                ]
+                return accepted, {
+                    "selected_events": 6,
+                    "evaluated_reviews": 6,
+                    "accepted_positive": 5,
+                    "discarded_positive": 1,
+                }
+
+            with (
+                mock.patch.object(pg, "_require_torch_deps", lambda: None),
+                mock.patch.object(
+                    pg,
+                    "load_review_model",
+                    return_value=(object(), {}, "v9_all_deck", False, 0),
+                ),
+                mock.patch.object(pg, "_run_seed_outcomes", side_effect=fake_outcomes),
+                mock.patch.object(
+                    pg, "_replay_lost_seeds_pooled", side_effect=fake_replay
+                ),
+                mock.patch.object(
+                    pg,
+                    "_collect_winning_positive_events_pooled",
+                    side_effect=fake_collect_pos,
+                ),
+                mock.patch.object(
+                    pg, "_evaluate_positive_selected_pooled",
+                    side_effect=fake_eval_pos,
+                ),
+            ):
+                report = pg.run_postgame_review(
+                    config=cfg,
+                    checkpoint="artifacts/dummy.pt",
+                    out_dataset=out_dataset,
+                    out_report=out_report,
+                    metrics_out={},
+                )
+
+            pm = report["positive_mining"]
+            self.assertEqual(pm["selected_for_eval"], 6)
+            self.assertEqual(pm["accepted_positive_pre_prune"], 5)
+            self.assertEqual(pm["pruned_positive_rows"], 2)
+            self.assertEqual(pm["accepted_positive"], 3)
+            self.assertEqual(pm["final_positive_rows"], 3)
+            self.assertEqual(pm["accepted_confirmed_original"], 3)
+            self.assertEqual(pm["accepted_corrective"], 0)
+            self.assertEqual(
+                pm["prune_reasons"],
+                {
+                    "positive_cluster_visit_insufficient": 2,
+                    "positive_seed_support_insufficient": 2,
+                },
+            )
+            self.assertEqual(len(pm["pruned_clusters"]), 1)
+            pc = pm["pruned_clusters"][0]
+            self.assertEqual(pc["cluster"], "econ|action_13")
+            self.assertEqual(pc["visit_count"], 2)
+            self.assertEqual(pc["distinct_seed_support"], 2)
+            self.assertEqual(pc["confirmed_seed_support"], 2)
+            self.assertEqual(pc["pruned_rows"], 2)
+            self.assertEqual(
+                pc["reasons"],
+                [
+                    "positive_cluster_visit_insufficient",
+                    "positive_seed_support_insufficient",
+                ],
+            )
+            self.assertEqual(
+                [c["cluster"] for c in pm["post_prune_clusters"]],
+                ["x_mult|action_10"],
+            )
+            self.assertEqual(pm["post_prune_clusters"][0]["visit_count"], 3)
+            self.assertEqual(pm["final_total_rows"], 43)
+            self.assertAlmostEqual(pm["final_positive_row_share"], 3.0 / 43.0, places=6)
+            self.assertEqual(report["paired_gate"]["positive_accepted"], 3)
+            self.assertEqual(report["eb_weights"]["n_reviews"], 43)
+            self.assertEqual(report["eb_weights"]["positive_rows"], 3)
+            self.assertEqual(report["eb_weights"]["non_positive_rows"], 40)
+            self.assertAlmostEqual(
+                report["eb_weights"]["positive_row_share"], 3.0 / 43.0, places=6
+            )
+            self.assertLessEqual(
+                report["eb_weights"]["positive_weight_share_after"],
+                float(cfg.positive_weight_share_cap) + 1e-12,
+            )
+            self.assertEqual(report["exit_distillation_contract"]["records"], 43)
+            self.assertEqual(report["exit_distillation_contract"]["total_records"], 43)
+            self.assertEqual(report["dataset"]["records"], 43)
+
+            loaded = load_exit_dataset(out_dataset)
+            self.assertEqual(len(loaded["records"]), 43)
+            pos_rows = [r for r in loaded["records"] if r.get("positive")]
+            self.assertEqual(len(pos_rows), 3)
+            self.assertEqual(
+                {str(r["positive_provenance"]["stratum"]) for r in pos_rows},
+                {"x_mult"},
+            )
+            self.assertEqual(
+                {int(r["orig_action"]["action_type"]) for r in pos_rows}, {10}
+            )
+            nonpos_rows = [r for r in loaded["records"] if not r.get("positive")]
+            self.assertEqual(len(nonpos_rows), 40)
+            self.assertEqual(
+                np.asarray(loaded["arrays"]["positive_row"], dtype=np.int64).sum(),
+                3,
+            )
+            self.assertEqual(
+                np.asarray(loaded["arrays"]["seed_ids"]).shape[0], 43
+            )
+            npz_pos = np.asarray(loaded["arrays"]["positive_row"], dtype=np.int64) != 0
+            npz_pos_seeds = {
+                str(x) for x in np.asarray(loaded["arrays"]["seed_ids"])[npz_pos]
+            }
+            self.assertTrue(
+                npz_pos_seeds
+                <= {
+                    "EXIT_TRAIN_18020",
+                    "EXIT_TRAIN_18021",
+                    "EXIT_TRAIN_18022",
+                }
+            )
+            # JSONL and NPZ positive subsets and records agree.
+            jsonl_pos_seeds = {str(r["seed_id"]) for r in pos_rows}
+            self.assertEqual(jsonl_pos_seeds, npz_pos_seeds)
+            on_disk = json.loads(out_report.read_text(encoding="utf-8"))
+            self.assertEqual(
+                on_disk["positive_mining"]["pruned_positive_rows"], 2
+            )
+            self.assertEqual(on_disk["positive_mining"]["final_positive_rows"], 3)
+            self.assertEqual(on_disk["paired_gate"]["positive_accepted"], 3)
+
+            audit = audit_exit_dataset(
+                out_dataset,
+                review_report=out_report,
+                exit_seed_max_index=19999,
+            )
+            self.assertEqual(audit["status"], "PASS", audit)
+            self.assertEqual(audit["failures"], [])
+            pos_check = audit["checks"]["r2_gate"]["positive"]
+            self.assertEqual(pos_check["positive_rows"], 3)
+            self.assertEqual(
+                pos_check["clusters"],
+                [
+                    {
+                        "cluster": "x_mult|action_10",
+                        "visit_count": 3,
+                        "distinct_seed_support": 3,
+                        "confirmed_seed_support": 3,
+                    }
+                ],
+            )
+
+            audit_path = REPO / "scripts" / "audit_exit_dataset.py"
+            spec = importlib.util.spec_from_file_location(
+                "_test_v39c_positive_audit_cli", audit_path
+            )
+            assert spec is not None and spec.loader is not None
+            audit_script = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = audit_script
+            spec.loader.exec_module(audit_script)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = audit_script.main(
+                    [
+                        str(out_dataset),
+                        "--review-report",
+                        str(out_report),
+                        "--fail-on-warn",
+                        "--exit-seed-max-index",
+                        "19999",
+                        "--json-only",
+                    ]
+                )
+            self.assertEqual(rc, 0, buf.getvalue())
+            cli_payload = json.loads(buf.getvalue())
+            self.assertEqual(cli_payload["status"], "PASS", cli_payload)
+            self.assertEqual(cli_payload["failures"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

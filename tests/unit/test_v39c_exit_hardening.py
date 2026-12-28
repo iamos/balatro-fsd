@@ -377,17 +377,77 @@ class TestP03V39cPresetAndWindow(unittest.TestCase):
             pr.validate_v39c_seed_window(18000, 2000, 19999),
             (18000, 2000),
         )
+        # GRVC sub-windows inside 18000..19999 are allowed, but the strict
+        # exact-window contract remains unchanged for review/training callers.
+        for start, count in (
+            (18000, 1600),
+            (19600, 400),
+            (18000, 1800),
+            (19800, 200),
+            (18000, 2000),
+            (18000, 1),
+            (19999, 1),
+        ):
+            with self.subTest(start=start, count=count):
+                self.assertEqual(
+                    cli_presets.validate_v39c_grvc_seed_window(
+                        start, count, 19999
+                    ),
+                    (start, count),
+                )
+        with self.assertRaisesRegex(ValueError, "exact"):
+            cli_presets.validate_v39c_seed_window(18000, 1600, 19999)
+        bad_windows = (
+            (17999, 2, 19999, "overlap"),
+            (18000, 2001, 19999, "outside"),
+            (19999, 2, 19999, "outside"),
+            (18000, 100, 20000, "exceeds"),
+            (18000, 100, 19998, "exit_seed_max_index"),
+            (18000, 100, 1999, "exit_seed_max_index"),
+            (14000, 2000, 19999, "overlap"),
+            (16000, 500, 19999, "overlap"),
+            (12000, 500, 19999, "overlap"),
+            (0, 2000, 1999, "fell back"),
+            (18000, 0, 19999, "num_seeds"),
+            (-1, 1, 19999, "seeds_start"),
+        )
+        for start, count, max_idx, needle in bad_windows:
+            with self.subTest(start=start, count=count, max_idx=max_idx):
+                with self.assertRaises(ValueError) as ctx:
+                    cli_presets.validate_v39c_grvc_seed_window(
+                        start, count, max_idx
+                    )
+                self.assertIn(needle, str(ctx.exception))
+        for bad_types in ((18000.5, 1, 19999), ("x", 1, 19999)):
+            with self.assertRaises(ValueError):
+                cli_presets.validate_v39c_grvc_seed_window(*bad_types)
+        with self.assertRaisesRegex(ValueError, "EXIT_TRAIN"):
+            cli_presets.validate_v39c_grvc_seed_window(
+                18000, 1600, 19999, seed_ids=["EXIT_TRAIN_20000"]
+            )
         for bad in (
             "SEALED_HOLDOUT2_0",
             "SEALED_HOLDOUT9_1",
             "GOLD_HOLDOUT1_0",
             "GOLD_HOLDOUT2_5",
             "GOLD_BENCH_0",
+            "WHITE_BENCH_0",
             "EXIT_TRAIN_17999",
             "EXIT_TRAIN_20000",
+            "EXIT_TRAIN_018000",
+            "EXIT_TRAIN_-1",
+            "EXIT_TRAIN_",
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 cli_presets.validate_v39c_seed_ids([bad])
+        with self.assertRaisesRegex(ValueError, "holdout"):
+            cli_presets.validate_v39c_grvc_seed_window(
+                18000, 1600, 19999, seed_ids=["GOLD_HOLDOUT1_0"]
+            )
+        with self.assertRaisesRegex(ValueError, "benchmark"):
+            cli_presets.validate_v39c_grvc_seed_window(
+                19600, 400, 19999, seed_ids=["GOLD_BENCH_0"]
+            )
         with self.assertRaisesRegex(ValueError, "holdout"):
             cli_presets.validate_v39c_seed_window(
                 18000, 2000, 19999, seed_ids=["GOLD_HOLDOUT1_0"]
@@ -564,6 +624,165 @@ class TestP03V39cPresetAndWindow(unittest.TestCase):
         self.assertIn("--no-positive-mining", legacy_review)
         legacy_train = legacy["stages"][-1]["commands"][0]["command"]
         self.assertNotIn("--reset-exit-schedule", legacy_train)
+
+
+class TestV39cPositiveClusterPruning(unittest.TestCase):
+    def _pos_row(
+        self,
+        seed_id: str,
+        stratum: str,
+        action_type: int,
+        *,
+        decision_index: int = 1,
+        accepted: bool = True,
+        positive_kind: str = "confirmed_original",
+        positive: bool = True,
+    ):
+        return types.SimpleNamespace(
+            seed_id=seed_id,
+            decision_index=decision_index,
+            positive=positive,
+            accepted=accepted,
+            positive_kind=positive_kind,
+            positive_provenance={"stratum": stratum, "ante": 3},
+            orig_action=pr.PointerAction(action_type, 0, 0, 0),
+        )
+
+    def test_prunes_failing_clusters_and_preserves_healthy_and_nonpos(self) -> None:
+        nonpos = [
+            types.SimpleNamespace(
+                seed_id=f"EXIT_TRAIN_{i}",
+                decision_index=i,
+                positive=False,
+                accepted=True,
+                positive_kind=None,
+                positive_provenance=None,
+                orig_action=pr.PointerAction(3, 0, 0, 0),
+            )
+            for i in range(4)
+        ]
+        healthy = [
+            self._pos_row(f"EXIT_TRAIN_{18020 + i}", "x_mult", 10, decision_index=i)
+            for i in range(3)
+        ]
+        fail_visit_seed = [
+            self._pos_row(f"EXIT_TRAIN_{18010 + i}", "econ", 13, decision_index=i)
+            for i in range(2)
+        ]
+        fail_scaling = [
+            self._pos_row(f"EXIT_TRAIN_{18030 + i}", "scaling", 10, decision_index=i)
+            for i in range(2)
+        ]
+        # 3 seeds/visits but confirmed_seed_support=1 (<2) via discarded rows.
+        fail_confirmed = [
+            self._pos_row(
+                f"EXIT_TRAIN_{18040 + i}",
+                "other",
+                8,
+                decision_index=i,
+                positive_kind="discarded" if i < 2 else "confirmed_original",
+            )
+            for i in range(3)
+        ]
+        rows = (
+            nonpos[:2]
+            + fail_visit_seed
+            + healthy[:2]
+            + fail_scaling
+            + fail_confirmed
+            + nonpos[2:]
+            + healthy[2:]
+        )
+        kept, stats = pr.prune_positive_rows_for_audit(
+            rows,
+            min_cluster_visit=3,
+            min_distinct_seed_support=3,
+            min_confirmed_seed_support=2,
+        )
+        self.assertEqual([id(r) for r in kept if not r.positive], [id(r) for r in nonpos])
+        kept_pos = [r for r in kept if r.positive]
+        self.assertEqual([id(r) for r in kept_pos], [id(r) for r in healthy])
+        self.assertEqual(stats["pruned_positive_rows"], 7)
+        self.assertEqual(stats["positive_rows_kept"], 3)
+        self.assertEqual(stats["clusters_pruned"], 3)
+        self.assertEqual(stats["clusters_kept"], 1)
+        self.assertEqual(
+            stats["prune_reasons"],
+            {
+                "positive_cluster_visit_insufficient": 4,
+                "positive_seed_support_insufficient": 4,
+                "positive_confirmed_support_insufficient": 3,
+            },
+        )
+        self.assertEqual(
+            [c["cluster"] for c in stats["pruned_clusters"]],
+            ["econ|action_13", "other|action_8", "scaling|action_10"],
+        )
+        econ = stats["pruned_clusters"][0]
+        self.assertEqual(econ["visit_count"], 2)
+        self.assertEqual(econ["distinct_seed_support"], 2)
+        self.assertEqual(econ["confirmed_seed_support"], 2)
+        self.assertEqual(econ["pruned_rows"], 2)
+        self.assertEqual(
+            econ["reasons"],
+            [
+                "positive_cluster_visit_insufficient",
+                "positive_seed_support_insufficient",
+            ],
+        )
+        other = stats["pruned_clusters"][1]
+        self.assertEqual(other["visit_count"], 3)
+        self.assertEqual(other["distinct_seed_support"], 3)
+        self.assertEqual(other["confirmed_seed_support"], 1)
+        self.assertEqual(
+            other["reasons"], ["positive_confirmed_support_insufficient"]
+        )
+        self.assertEqual(
+            stats["kept_clusters"],
+            [
+                {
+                    "cluster": "x_mult|action_10",
+                    "stratum": "x_mult",
+                    "action_type": 10,
+                    "visit_count": 3,
+                    "distinct_seed_support": 3,
+                    "confirmed_seed_support": 3,
+                }
+            ],
+        )
+        # Deterministic: repeated call yields identical kept order and stats.
+        kept2, stats2 = pr.prune_positive_rows_for_audit(
+            rows,
+            min_cluster_visit=3,
+            min_distinct_seed_support=3,
+            min_confirmed_seed_support=2,
+        )
+        self.assertEqual([id(r) for r in kept2], [id(r) for r in kept])
+        self.assertEqual(stats2, stats)
+
+    def test_healthy_clusters_pass_unchanged_and_empty_positive_noop(self) -> None:
+        rows = [
+            self._pos_row(f"EXIT_TRAIN_{18000 + i}", "x_mult", 10, decision_index=i)
+            for i in range(3)
+        ]
+        kept, stats = pr.prune_positive_rows_for_audit(rows)
+        self.assertEqual([id(r) for r in kept], [id(r) for r in rows])
+        self.assertEqual(stats["pruned_positive_rows"], 0)
+        self.assertEqual(stats["prune_reasons"], {})
+        self.assertEqual(stats["pruned_clusters"], [])
+        nonpos = [
+            types.SimpleNamespace(
+                seed_id="EXIT_TRAIN_0",
+                positive=False,
+                accepted=True,
+                positive_kind=None,
+                positive_provenance=None,
+                orig_action=pr.PointerAction(3, 0, 0, 0),
+            )
+        ]
+        kept_np, stats_np = pr.prune_positive_rows_for_audit(nonpos)
+        self.assertEqual([id(r) for r in kept_np], [id(r) for r in nonpos])
+        self.assertEqual(stats_np["pruned_positive_rows"], 0)
 
 
 if __name__ == "__main__":
