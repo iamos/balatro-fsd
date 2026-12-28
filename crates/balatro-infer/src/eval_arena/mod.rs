@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use balatro_core::action_map::{
-    MacroOp, canonical_op_for_macro, card_mask_from_indices, decode_card_mask,
-    fallback_discard_picks, resolve_macro_action, resolve_pointer_action,
+    MAX_SHOP_REROLLS_SAFETY_BOUND, MacroOp, canonical_op_for_macro, card_mask_from_indices,
+    decode_card_mask, fallback_discard_picks, resolve_macro_action, resolve_pointer_action,
     validate_followup_macro_id, validate_macro_action_id,
 };
 use balatro_core::encoder::{

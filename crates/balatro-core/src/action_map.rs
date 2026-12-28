@@ -21,6 +21,10 @@ use crate::pointer::{
 };
 use crate::schema::{ActionMask, StateSnapshot};
 
+/// Safety bound for shop rerolls (replaces the artificial 3-reroll cap; prevents
+/// unbounded loop behavior while relying on existing max_steps/deadline guards).
+pub const MAX_SHOP_REROLLS_SAFETY_BOUND: usize = 64;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MacroOp {
     SelectBlind,
@@ -387,7 +391,7 @@ pub fn resolve_macro_action(
             return Action::Discard(policy.discard_picks(snapshot, mask, phase));
         }
     } else if phase == Phase::Shop && canonical_op == MacroOp::Reroll {
-        if *rerolls_this_shop >= 3 {
+        if *rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND {
             return Action::NextRound;
         }
         *rerolls_this_shop += 1;
@@ -559,7 +563,7 @@ pub fn resolve_pointer_action(
             Action::OpenBooster(index)
         }
         POINTER_ACT_REROLL_SHOP => {
-            if phase == Phase::Shop && *rerolls_this_shop >= 3 {
+            if phase == Phase::Shop && *rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND {
                 guard_overridden = true;
                 Action::NextRound
             } else {
@@ -639,6 +643,48 @@ pub fn swap_jokers_right_action(index: usize) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder::NUM_MACRO_ACTIONS;
+    use crate::pointer::{POINTER_ACT_REROLL_SHOP, PointerMask};
+
+    struct EmptyPolicy;
+
+    impl ActionPolicy for EmptyPolicy {
+        fn play_indices(
+            &self,
+            _snapshot: &StateSnapshot,
+            _mask: &ActionMask,
+            _phase: Phase,
+        ) -> Vec<usize> {
+            Vec::new()
+        }
+
+        fn discard_picks(
+            &self,
+            _snapshot: &StateSnapshot,
+            _mask: &ActionMask,
+            _phase: Phase,
+        ) -> Vec<usize> {
+            Vec::new()
+        }
+
+        fn consumable_targets(
+            &self,
+            _snapshot: &StateSnapshot,
+            _mask: &ActionMask,
+            _index: usize,
+        ) -> Option<Vec<usize>> {
+            None
+        }
+
+        fn pack_targets(
+            &self,
+            _snapshot: &StateSnapshot,
+            _mask: &ActionMask,
+            _index: usize,
+        ) -> Option<Vec<usize>> {
+            None
+        }
+    }
 
     #[test]
     fn macro_action_domain_rejects_negative_and_out_of_range() {
@@ -651,5 +697,59 @@ mod tests {
         assert!(validate_followup_macro_id(35, NUM_MACRO_ACTIONS).is_ok());
         assert!(validate_followup_macro_id(-2, NUM_MACRO_ACTIONS).is_err());
         assert!(validate_followup_macro_id(36, NUM_MACRO_ACTIONS).is_err());
+    }
+
+    #[test]
+    fn shop_reroll_cap_removed_and_safety_bound_preserved() {
+        assert_eq!(MAX_SHOP_REROLLS_SAFETY_BOUND, 64);
+        let snap = StateSnapshot::default();
+        let mask = ActionMask::default();
+        let policy = EmptyPolicy;
+        let mut rerolls = 3usize;
+        let action = resolve_macro_action(18, Phase::Shop, &snap, &mask, &policy, &mut rerolls);
+        assert!(matches!(action, Action::Reroll));
+        assert_eq!(rerolls, 4);
+
+        let mut rerolls = MAX_SHOP_REROLLS_SAFETY_BOUND;
+        let action = resolve_macro_action(18, Phase::Shop, &snap, &mask, &policy, &mut rerolls);
+        assert!(matches!(action, Action::NextRound));
+        assert_eq!(rerolls, MAX_SHOP_REROLLS_SAFETY_BOUND);
+
+        let pointer_mask = PointerMask::default();
+        let mut rerolls = 3usize;
+        let res = resolve_pointer_action(
+            POINTER_ACT_REROLL_SHOP,
+            0,
+            0,
+            0,
+            Phase::Shop,
+            &snap,
+            &mask,
+            &pointer_mask,
+            &policy,
+            &mut rerolls,
+        )
+        .expect("pointer reroll");
+        assert!(matches!(res.action, Action::Reroll));
+        assert!(!res.guard_overridden);
+        assert_eq!(rerolls, 4);
+
+        let mut rerolls = MAX_SHOP_REROLLS_SAFETY_BOUND;
+        let res = resolve_pointer_action(
+            POINTER_ACT_REROLL_SHOP,
+            0,
+            0,
+            0,
+            Phase::Shop,
+            &snap,
+            &mask,
+            &pointer_mask,
+            &policy,
+            &mut rerolls,
+        )
+        .expect("pointer reroll guard");
+        assert!(matches!(res.action, Action::NextRound));
+        assert!(res.guard_overridden);
+        assert_eq!(rerolls, MAX_SHOP_REROLLS_SAFETY_BOUND);
     }
 }

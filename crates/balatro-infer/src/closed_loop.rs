@@ -2146,7 +2146,8 @@ mod tests {
             .expect("shop reroll rollout");
         assert_eq!(rollout.world_count(), 1);
         assert_eq!(rollout.guard_override_count(), 0);
-        rollout.worlds[0].rerolls_this_shop = 3;
+        rollout.worlds[0].rerolls_this_shop =
+            balatro_core::action_map::MAX_SHOP_REROLLS_SAFETY_BOUND;
         rollout
             .step_pointer(&[9u8], &[0u8], &[0u32], &[0u32])
             .expect("guard-overridden reroll step");

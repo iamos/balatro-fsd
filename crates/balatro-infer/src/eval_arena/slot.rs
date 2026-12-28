@@ -529,7 +529,7 @@ impl EvalSlot {
         let canonical_op = canonical_op_for_macro(macro_id);
         let was_reroll_guard = cur_phase == Phase::Shop
             && canonical_op == MacroOp::Reroll
-            && self.rerolls_this_shop >= 3;
+            && self.rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND;
         let mut rerolls = self.rerolls_this_shop;
         let legacy_action = {
             let policy = crate::env_common::DefaultActionPolicy {

@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use balatro_core::action_map::MAX_SHOP_REROLLS_SAFETY_BOUND;
 use balatro_core::{ActionDecision, ActionMask, OperationMode, PhaseKind, StateSnapshot};
 use serde_json::{Value, json};
 
@@ -113,7 +114,7 @@ impl DecisionEngine {
                 }
             }
             (PhaseKind::Shop, Some("Reroll")) => {
-                if self.guard.rerolls_this_shop < 3 && mask.can_reroll {
+                if self.guard.rerolls_this_shop < MAX_SHOP_REROLLS_SAFETY_BOUND && mask.can_reroll {
                     Some(act)
                 } else {
                     Some(json!(["NextRound"]))

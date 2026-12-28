@@ -591,9 +591,10 @@ PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = PACK_CARD_TARGET_REQUIREM
 # Consumables with no max_highlighted that still fail `can_use_consumeable` without a
 # needed resource (mirrors pack.lua's `requires_joker` special case for Ankh).
 CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
-# Mirror training/eval Rust `action_map.rs`: at most 3 shop rerolls per shop visit,
-# after which RerollShop is guarded into NextRound.
-SHOP_REROLL_CAP: int = 3
+# Mirror training/eval Rust `action_map.rs::MAX_SHOP_REROLLS_SAFETY_BOUND`: the
+# artificial 3-reroll cap is removed; only a high safety bound (64) guards runaway
+# Reroll loops into NextRound while existing max_steps/deadline guards remain.
+SHOP_REROLL_CAP: int = 64
 
 
 def apply_shop_reroll_guard(
@@ -602,7 +603,7 @@ def apply_shop_reroll_guard(
     phase: str,
     rerolls_this_shop: int,
 ) -> tuple[list[Any] | None, bool]:
-    """Force NextRound when a shop Reroll exceeds the 3-per-shop cap."""
+    """Force NextRound when a shop Reroll reaches the safety bound."""
     if (
         str(phase) == "shop"
         and int(rerolls_this_shop) >= SHOP_REROLL_CAP
