@@ -1,0 +1,4019 @@
+{
+  "format": "zero_drop.public_field_allowlist/1",
+  "schema_version": "1.0.0",
+  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). known_gap_* entries require an F1..F17 registry tag. Production code is unchanged; known gaps are pinned current behavior.",
+  "classification_rules": {
+    "mapped": "PlayerView leaf is represented (exactly or via documented derivation/aggregation) in StateSnapshot/extraction.",
+    "intentional_omit": "Public presentation/tracking metadata, non-applicable null placeholders, or face-down placeholders intentionally not part of the state/observation schema.",
+    "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F1..F17; pinned current behavior.",
+    "known_gap_p2": "Public PlayerView leaf dropped or lossy with P2 audit finding tag F1..F17; pinned current behavior."
+  },
+  "non_key_source_literals": [
+    "jackdaw.player_view/1",
+    "8 bytes",
+    "half",
+    "photograph",
+    "square",
+    "wee",
+    "bl_small",
+    "bl_big",
+    "tag_orbital",
+    "The Idol",
+    "Mail-In Rebate",
+    "Ancient Joker",
+    "Castle"
+  ],
+  "player_view_leaves": [
+    {
+      "path": "blind",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "active blind container: null maps to StateSnapshot.blind=None; contents map to BlindView when present"
+    },
+    {
+      "path": "blind.boss",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blind.chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blind.disabled",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blind.dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
+    },
+    {
+      "path": "blind.eye_hands[]",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blind.key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blind.mouth_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blind.mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
+    },
+    {
+      "path": "blind.name",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind (BlindView)"
+    },
+    {
+      "path": "blinds.Big.chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Big.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Big.key",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Big.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Big.orbital_hand",
+      "status": "known_gap_p1",
+      "f_tag": "F8",
+      "note": "Orbital Tag actual selected hand exposed by PlayerView blinds() but not extracted; only tag key survives in blind_tags"
+    },
+    {
+      "path": "blinds.Big.state",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Big.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Big.tag",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind_tags (Small/Big skip tag keys)"
+    },
+    {
+      "path": "blinds.Boss.chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Boss.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Boss.key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.upcoming_boss_key"
+    },
+    {
+      "path": "blinds.Boss.orbital_hand",
+      "status": "known_gap_p1",
+      "f_tag": "F8",
+      "note": "Orbital Tag actual selected hand exposed by PlayerView blinds() but not extracted; only tag key survives in blind_tags"
+    },
+    {
+      "path": "blinds.Boss.state",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Boss.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Boss.tag",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "boss slot has no skip tag (null placeholder in PlayerView)"
+    },
+    {
+      "path": "blinds.Small.chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Small.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Small.key",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Small.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Small.orbital_hand",
+      "status": "known_gap_p1",
+      "f_tag": "F8",
+      "note": "Orbital Tag actual selected hand exposed by PlayerView blinds() but not extracted; only tag key survives in blind_tags"
+    },
+    {
+      "path": "blinds.Small.state",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "blinds.Small.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+    },
+    {
+      "path": "blinds.Small.tag",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.blind_tags (Small/Big skip tag keys)"
+    },
+    {
+      "path": "consumable_usage.*",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView consumable_usage totals map not extracted into StateSnapshot"
+    },
+    {
+      "path": "consumables[].ability.bonus",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.d_size",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.extra",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.extra_value",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.forced_selection",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.h_dollars",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.h_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.h_size",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.h_x_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.hands_played_at_create",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.p_dollars",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.perma_bonus",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.t_chips",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.t_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].ability.x_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "consumable cost not stored in ConsumableView (sell_cost only)"
+    },
+    {
+      "path": "consumables[].debuff",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].edition",
+      "status": "known_gap_p2",
+      "f_tag": "F4",
+      "note": "PlayerView consumable edition (card() edition) dropped: ConsumableView has no edition field (extract.rs:455-465, token_encoder.rs:510-521)"
+    },
+    {
+      "path": "consumables[].face_down",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].forced",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].front",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "consumables[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.consumables (ConsumableView key/sell_cost)"
+    },
+    {
+      "path": "consumables[].rank",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].seal",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].sell_cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.consumables (ConsumableView key/sell_cost)"
+    },
+    {
+      "path": "consumables[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "consumables[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "consumables[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "consumables[].stickers.eternal",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].stickers.perish_tally",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].stickers.perishable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].stickers.pinned",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].stickers.rental",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "consumables[].suit",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-applicable card payload/placeholder for Tarot/Planet/Spectral consumables in PlayerView"
+    },
+    {
+      "path": "current_round.ancient_card.suit",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+    },
+    {
+      "path": "current_round.cash_out",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView current_round field not extracted into StateSnapshot"
+    },
+    {
+      "path": "current_round.castle_card.suit",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+    },
+    {
+      "path": "current_round.discards_left",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current-round counters/free_rerolls/reroll_cost"
+    },
+    {
+      "path": "current_round.discards_used",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView current_round field not extracted into StateSnapshot"
+    },
+    {
+      "path": "current_round.free_rerolls",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current-round counters/free_rerolls/reroll_cost"
+    },
+    {
+      "path": "current_round.hands_left",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current-round counters/free_rerolls/reroll_cost"
+    },
+    {
+      "path": "current_round.hands_played",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView current_round field not extracted into StateSnapshot"
+    },
+    {
+      "path": "current_round.idol_card.rank",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+    },
+    {
+      "path": "current_round.idol_card.suit",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+    },
+    {
+      "path": "current_round.mail_card.rank",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+    },
+    {
+      "path": "current_round.reroll_cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current-round counters/free_rerolls/reroll_cost"
+    },
+    {
+      "path": "deck[].edition",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck[].front",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck[].key",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck[].perma_bonus",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck[].rank",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck[].remaining",
+      "status": "known_gap_p2",
+      "f_tag": "F15",
+      "note": "PlayerView deck remaining includes draw pile plus wheel_flipped face-down hand cards; extract deck_summary remaining_* counts only AreaId::Deck"
+    },
+    {
+      "path": "deck[].seal",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck[].suit",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "PlayerView per-card deck identity exposed; StateSnapshot only retains aggregate deck_summary counts"
+    },
+    {
+      "path": "deck_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.deck_remaining"
+    },
+    {
+      "path": "discard_size",
+      "status": "known_gap_p2",
+      "f_tag": "F7",
+      "note": "discard pile size/composition exposed by PlayerView but not extracted"
+    },
+    {
+      "path": "format",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView document format tag; metadata only, not gameplay state"
+    },
+    {
+      "path": "game.ante",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.bankrupt_at",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.blind_on_deck",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.boss_rerolled",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView public game field not extracted into StateSnapshot"
+    },
+    {
+      "path": "game.chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.consumable_slots",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.discount_percent",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView public game field not extracted into StateSnapshot"
+    },
+    {
+      "path": "game.dollars",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.hand_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.hands_played",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.inflation",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView public game field not extracted into StateSnapshot"
+    },
+    {
+      "path": "game.interest_amount",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.interest_cap",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.joker_slots",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.last_hand_played",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView public game field not extracted into StateSnapshot"
+    },
+    {
+      "path": "game.last_tarot_planet",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.most_played_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.probabilities_normal",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView public game field not extracted into StateSnapshot"
+    },
+    {
+      "path": "game.rental_rate",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.round",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.skips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "game.unused_discards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+    },
+    {
+      "path": "hand[].ability",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "face-down hand card placeholder null; CardView zeroes visible fields instead"
+    },
+    {
+      "path": "hand[].ability.bonus",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "aggregated into CardView.base_chips (bonus + perma_bonus)"
+    },
+    {
+      "path": "hand[].ability.d_size",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.extra",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.extra_value",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.forced_selection",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "CardView.forced_selection"
+    },
+    {
+      "path": "hand[].ability.h_dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.h_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.h_size",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.h_x_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.hands_played_at_create",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.mult",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.p_dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.perma_bonus",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "aggregated into CardView.base_chips (bonus + perma_bonus)"
+    },
+    {
+      "path": "hand[].ability.t_chips",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.t_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].ability.x_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card cost/sell_cost not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].debuff",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].face_down",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "hidden hand state encoded by zeroed/null CardView fields"
+    },
+    {
+      "path": "hand[].forced",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].front",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "hand[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].rank",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].seal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hand[].sell_cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card cost/sell_cost not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "hand[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "hand[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "hand[].stickers",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "face-down hand card placeholder null; CardView zeroes visible fields instead"
+    },
+    {
+      "path": "hand[].stickers.eternal",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].stickers.perish_tally",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].stickers.perishable",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].stickers.rental",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+    },
+    {
+      "path": "hand[].suit",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.hand CardView (key/front via rank/suit/enhancement; debuff->debuffed; forced->forced_selection)"
+    },
+    {
+      "path": "hands.*.chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.poker_hands[].{level,chips,mult,played}"
+    },
+    {
+      "path": "hands.*.level",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.poker_hands[].{level,chips,mult,played}"
+    },
+    {
+      "path": "hands.*.mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.poker_hands[].{level,chips,mult,played}"
+    },
+    {
+      "path": "hands.*.played",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.poker_hands[].{level,chips,mult,played}"
+    },
+    {
+      "path": "hands.*.played_this_round",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
+    },
+    {
+      "path": "hands.*.visible",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
+    },
+    {
+      "path": "jokers[].ability",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "face-down joker placeholder null; hidden joker key/name sentinel carries visibility"
+    },
+    {
+      "path": "jokers[].ability.bonus",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.burnt_hand",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.caino_xmult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.couponed",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.d_size",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.extra",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.extra.*",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.extra_value",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.forced_selection",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.h_dollars",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.h_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.h_size",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.h_x_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.hands_played_at_create",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.invis_rounds",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.loyalty_remaining",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.p_dollars",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.perma_bonus",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.perma_debuff",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.played_this_ante",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.queue_negative_removal",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.t_chips",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.t_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.to_do_poker_hand",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.x_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].ability.yorick_discards",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "joker public ability fields (counters/targets/stats) not preserved 1:1 in JokerView; only aggregated functional stats extracted (extract.rs:132-193)"
+    },
+    {
+      "path": "jokers[].cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
+    },
+    {
+      "path": "jokers[].debuff",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView (debuff->debuffed; face_down represented by hidden sentinel key/name)"
+    },
+    {
+      "path": "jokers[].edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView (debuff->debuffed; face_down represented by hidden sentinel key/name)"
+    },
+    {
+      "path": "jokers[].face_down",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView (debuff->debuffed; face_down represented by hidden sentinel key/name)"
+    },
+    {
+      "path": "jokers[].forced",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+    },
+    {
+      "path": "jokers[].front",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+    },
+    {
+      "path": "jokers[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "jokers[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView (debuff->debuffed; face_down represented by hidden sentinel key/name)"
+    },
+    {
+      "path": "jokers[].rank",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+    },
+    {
+      "path": "jokers[].seal",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+    },
+    {
+      "path": "jokers[].sell_cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView (debuff->debuffed; face_down represented by hidden sentinel key/name)"
+    },
+    {
+      "path": "jokers[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "jokers[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "jokers[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "jokers[].stickers",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "face-down joker placeholder null; hidden joker key/name sentinel carries visibility"
+    },
+    {
+      "path": "jokers[].stickers.eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView sticker fields"
+    },
+    {
+      "path": "jokers[].stickers.perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView sticker fields"
+    },
+    {
+      "path": "jokers[].stickers.perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView sticker fields"
+    },
+    {
+      "path": "jokers[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
+    },
+    {
+      "path": "jokers[].stickers.rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.jokers JokerView sticker fields"
+    },
+    {
+      "path": "jokers[].suit",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / Cerulean-Bell-only placeholder fields are null/false for held jokers"
+    },
+    {
+      "path": "last_play",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.debuffed",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].card",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].hand_chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].hand_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].kind",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].level",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].shattered",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].swap",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].target",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.events[].x_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.hand",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.level",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.played[]",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.scoring[]",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_play.total",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score.chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score.debuffed",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score.dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score.hand_type",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score.mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "last_score.total",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "pack",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "pack container: null maps to empty pack_cards/pack_choices_left; contents mapped when open"
+    },
+    {
+      "path": "pack.cards[].ability.bonus",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.d_size",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.extra",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.extra.*",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.extra_value",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.forced_selection",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.h_dollars",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.h_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.h_size",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.h_x_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.hands_played_at_create",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.p_dollars",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.perma_bonus",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.t_chips",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.t_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].ability.x_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "pack-card ability payload (joker functional stats partially aggregated; exact ability fields dropped)"
+    },
+    {
+      "path": "pack.cards[].cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].debuff",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "pack.cards[].edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].face_down",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "face-down presentation flag; current pack offers are face-up"
+    },
+    {
+      "path": "pack.cards[].forced",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "Cerulean Bell forcing applies only to hand cards; placeholder false"
+    },
+    {
+      "path": "pack.cards[].front",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "pack.cards[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "pack.cards[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].rank",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].seal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].sell_cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "pack.cards[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "pack.cards[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "pack.cards[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "pack.cards[].stickers.eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].stickers.perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].stickers.perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "pack.cards[].stickers.rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.cards[].suit",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_cards ShopItemView fields (joker functional stats are extracted but token-dropped: F3, see Python sensitivity test)"
+    },
+    {
+      "path": "pack.choices_remaining",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.pack_choices_left"
+    },
+    {
+      "path": "pack.kind",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView pack.kind not extracted into StateSnapshot"
+    },
+    {
+      "path": "phase",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.phase via extract::to_phase_kind"
+    },
+    {
+      "path": "play[].ability.bonus",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.d_size",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.extra",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.extra_value",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.forced_selection",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.h_dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.h_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.h_size",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.h_x_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.hands_played_at_create",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.p_dollars",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.perma_bonus",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.t_chips",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.t_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].ability.x_mult",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].cost",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].debuff",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].edition",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].face_down",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].forced",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].front",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].id",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].key",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].rank",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].seal",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].sell_cost",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].sellable",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].shaking",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].shape",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].stickers.eternal",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].stickers.perish_tally",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].stickers.perishable",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].stickers.rental",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "play[].suit",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+    },
+    {
+      "path": "run.back",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.back"
+    },
+    {
+      "path": "run.challenge",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView run field not extracted into StateSnapshot"
+    },
+    {
+      "path": "run.stake",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.stake"
+    },
+    {
+      "path": "run.win_ante",
+      "status": "known_gap_p2",
+      "f_tag": "F6",
+      "note": "PlayerView run field not extracted into StateSnapshot"
+    },
+    {
+      "path": "run.won",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.won"
+    },
+    {
+      "path": "shop",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "shop container: null maps to empty shop_* vectors; contents mapped when open"
+    },
+    {
+      "path": "shop.boosters[].ability.bonus",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.d_size",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.extra",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.extra_value",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.forced_selection",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.h_dollars",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.h_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.h_size",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.h_x_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.hands_played_at_create",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.p_dollars",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.perma_bonus",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.t_chips",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.t_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].ability.x_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.boosters[].cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].debuff",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.boosters[].edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].face_down",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.boosters[].forced",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.boosters[].front",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.boosters[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.boosters[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].rank",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.boosters[].seal",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.boosters[].sell_cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.boosters[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.boosters[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.boosters[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.boosters[].stickers.eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].stickers.perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].stickers.perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.boosters[].stickers.rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.boosters[].suit",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.jokers[].ability.bonus",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.d_size",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.extra",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.extra.*",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.extra_value",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.forced_selection",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.h_dollars",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.h_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.h_size",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.h_x_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.hands_played_at_create",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.p_dollars",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.perma_bonus",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.t_chips",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.t_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.to_do_poker_hand",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].ability.x_mult",
+      "status": "known_gap_p1",
+      "f_tag": "F2",
+      "note": "shop joker ability payload (counters/targets/stats) not preserved 1:1 in ShopItemView; only aggregated functional stats extracted"
+    },
+    {
+      "path": "shop.jokers[].cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].debuff",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.jokers[].edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].face_down",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.jokers[].forced",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.jokers[].front",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.jokers[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.jokers[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].rank",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.jokers[].seal",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.jokers[].sell_cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.jokers[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.jokers[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.jokers[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.jokers[].stickers.eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].stickers.perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].stickers.perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.jokers[].stickers.rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.jokers[].suit",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.vouchers[].ability.bonus",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.d_size",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.extra",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.extra_value",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.forced_selection",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.h_dollars",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.h_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.h_size",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.h_x_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.hands_played_at_create",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.p_dollars",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.perma_bonus",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.t_chips",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.t_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].ability.x_mult",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "voucher/booster static ability payload not part of ShopItemView; key/cost identifies offer"
+    },
+    {
+      "path": "shop.vouchers[].cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].debuff",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.vouchers[].edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].face_down",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.vouchers[].forced",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.vouchers[].front",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.vouchers[].id",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.vouchers[].key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].rank",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.vouchers[].seal",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "shop.vouchers[].sell_cost",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.vouchers[].sellable",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.vouchers[].shaking",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.vouchers[].shape",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "PlayerView presentation/tracking metadata (opaque id, UI shape/shake, derived sellability)"
+    },
+    {
+      "path": "shop.vouchers[].stickers.eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].stickers.perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].stickers.perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].stickers.pinned",
+      "status": "known_gap_p2",
+      "f_tag": "F9",
+      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+    },
+    {
+      "path": "shop.vouchers[].stickers.rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.shop_items/shop_vouchers/shop_boosters ShopItemView fields"
+    },
+    {
+      "path": "shop.vouchers[].suit",
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "non-playing-card / phase placeholder fields are null/false for shop offers"
+    },
+    {
+      "path": "tags[]",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.held_tags (slot attribution/duplicate collapsing happens in token encoder: F16)"
+    },
+    {
+      "path": "vouchers[]",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot.used_vouchers"
+    }
+  ],
+  "schema_fields": [
+    {
+      "struct": "BlindView",
+      "field": "key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "name",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "slot",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "chips_required",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "is_boss",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "disabled",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "mouth_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "BlindView",
+      "field": "eye_hands",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "index",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "sort_id",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "rank",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "suit",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "enhancement",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "seal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "debuffed",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "forced_selection",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "CardView",
+      "field": "base_chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "index",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "sort_id",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "name",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "sell_cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "debuffed",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "chips_val",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "mult_val",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "x_mult_val",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "is_scaling",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "scaling_counter",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "JokerView",
+      "field": "perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ConsumableView",
+      "field": "index",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ConsumableView",
+      "field": "sort_id",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ConsumableView",
+      "field": "key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ConsumableView",
+      "field": "name",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ConsumableView",
+      "field": "set",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ConsumableView",
+      "field": "sell_cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "index",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "name",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "set",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "edition",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "chips_val",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "mult_val",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "x_mult_val",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "is_scaling",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "scaling_counter",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "eternal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "perishable",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "rental",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "perish_tally",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "rank",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "suit",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "base_chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "is_playing_card",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "enhancement",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ShopItemView",
+      "field": "seal",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "PokerHandView",
+      "field": "name",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "PokerHandView",
+      "field": "level",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "PokerHandView",
+      "field": "chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "PokerHandView",
+      "field": "mult",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "PokerHandView",
+      "field": "played",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "suit_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "face_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "aces",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "enhanced_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "steel_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "glass_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "gold_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "edition_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "seal_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "full_deck_rank_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "remaining_suit_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "remaining_rank_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "full_enhancement_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "full_seal_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "full_edition_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "remaining_enhancement_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "remaining_seal_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "DeckSummaryView",
+      "field": "remaining_edition_counts",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "schema_version",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "phase",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "ante",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "stake",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "won",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "dollars",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "interest_cap",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "reroll_cost",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "hands_left",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "discards_left",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "blind_chips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "blind",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "jokers",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "joker_limit",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "consumables",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "consumable_limit",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "shop_items",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "shop_vouchers",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "shop_boosters",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "pack_cards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "deck_remaining",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "deck_total",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "poker_hands",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "deck_summary",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "upcoming_boss_key",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "blind_tags",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "used_vouchers",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "free_rerolls",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "held_tags",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "blind_on_deck",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "pack_choices_left",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "last_tarot_planet",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_played_hands",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "most_played_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_idol_suit",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_idol_rank",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_mail_rank",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_ancient_suit",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_castle_suit",
+      "status": "known_gap_p1",
+      "f_tag": "F1",
+      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "skips",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "hands_played",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "unused_discards",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "hand_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "bankrupt_at",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "shop_free",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "back",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "no_blind_reward_small",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "stake_scaling",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "enable_eternals_in_shop",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "enable_perishables_in_shop",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "enable_rentals_in_shop",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "no_interest",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "interest_amount",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "rental_rate",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "ante_scaling",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "money_per_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "money_per_discard",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "spectral_rate",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "TargetedActionChoice",
+      "field": "index",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "TargetedActionChoice",
+      "field": "targets",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "phase",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_select_blind",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_skip_blind",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_reroll_boss",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_play_hand",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_discard",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "hand_size",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "forced_hand_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_cash_out",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_reroll",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_next_round",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "buyable_shop_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "redeemable_voucher_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "openable_booster_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "sellable_joker_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "sellable_consumable_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "usable_consumable_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "usable_consumable_choices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "buy_and_use_choices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "pickable_pack_indices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "pickable_pack_choices",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "can_skip_pack",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionMask",
+      "field": "legal_action_count",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionProposal",
+      "field": "action",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionProposal",
+      "field": "score",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionProposal",
+      "field": "prob",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionProposal",
+      "field": "label",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "schema_version",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "mode",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "should_execute",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "action",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "proposals",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "expected_score",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "p_win",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "latency_ms",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    },
+    {
+      "struct": "ActionDecision",
+      "field": "source",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "canonical schema field (StateSnapshot/view structs or action output structs)"
+    }
+  ],
+  "known_gap_registry": [
+    {
+      "id": "F1",
+      "severity": "P1",
+      "title": "hidden RNG round-card leak",
+      "summary": "PlayerView exposes Idol/Mail-In/Ancient/Castle round card values only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 and physics_summary.rs:269-298 fill round_idol/mail/ancient/castle unconditionally.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs::f1_round_card_visibility_contract",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F2",
+      "severity": "P1",
+      "title": "joker public internal counters/targets missing",
+      "summary": "ability.to_do_poker_hand, loyalty_remaining, invis_rounds, h_mult/h_x_mult/h_dollars/p_dollars/h_size/d_size/extra_value/couponed/played_this_ante and related ability fields are not preserved 1:1 in JokerView/ShopItemView.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F3",
+      "severity": "P1",
+      "title": "pack Joker functional stats missing in pack token encoder",
+      "summary": "encode_pack_card ignores ShopItemView chips_val/mult_val/x_mult_val/is_scaling/scaling_counter for pack Joker offers (token_encoder.rs:588-655 vs shop 524-586).",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f3_pack_joker_functional_stats_known_gap"
+      ]
+    },
+    {
+      "id": "F4",
+      "severity": "P2",
+      "title": "consumable edition missing",
+      "summary": "ConsumableView has no edition field; PlayerView consumable edition is dropped by extract.rs:455-465 and token_encoder.rs:510-521.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py::test_f4_consumable_edition_known_gap"
+      ]
+    },
+    {
+      "id": "F5",
+      "severity": "P2",
+      "title": "entity slot caps truncation",
+      "summary": "hand16/joker10/consumable4/shop8/pack5 caps drop excess public entities at token encoding time.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f5_slot_cap_truncation_known_gap"
+      ]
+    },
+    {
+      "id": "F6",
+      "severity": "P2",
+      "title": "many public PlayerView fields not extracted",
+      "summary": "challenge, win_ante, discount_percent, inflation, probabilities_normal, last_hand_played, boss_rerolled, current_round.hands_played/discards_used/cash_out, blind.mult/dollars, blinds.*.state/chips, pack.kind, consumable_usage, last_score, last_play, poker_hands[].visible and play area cards are absent from StateSnapshot.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F7",
+      "severity": "P2",
+      "title": "deck card-level details/discard composition loss",
+      "summary": "PlayerView deck[] per-card entries and discard pile size/composition are reduced to aggregate deck_summary counters in StateSnapshot.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F8",
+      "severity": "P1",
+      "title": "Orbital Tag/blind actual orbital_hand missing",
+      "summary": "PlayerView blinds[slot].orbital_hand is not extracted into StateSnapshot; only the tag key survives in blind_tags.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F9",
+      "severity": "P2",
+      "title": "card meta loss",
+      "summary": "cost/sell_cost/front/pinned/sticker/ability metadata not preserved 1:1 per card area in CardView/JokerView/ConsumableView/ShopItemView.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F10",
+      "severity": "P2",
+      "title": "last_tarot_planet boolean only",
+      "summary": "Global feature records only presence of last_tarot_planet; changing the card key with both Some leaves observations identical.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f10_last_tarot_planet_boolean_known_gap"
+      ]
+    },
+    {
+      "id": "F11",
+      "severity": "P2",
+      "title": "version/global/H3 mask gaps",
+      "summary": "no_interest/ante_scaling/money_per_hand/money_per_discard/spectral_rate are encoded only in v9 GLOBAL (205..210), absent from v7/v8; H3 physics slots 50..63 are active only in newer native builds.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f11_version_global_mask_gap_known_gap"
+      ]
+    },
+    {
+      "id": "F12",
+      "severity": "P2",
+      "title": "numeric clamps",
+      "summary": "Numeric features saturate (ante, dollars, base_chips, joker stats etc.), so extreme values collide after clamping.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f12_numeric_clamp_known_gap"
+      ]
+    },
+    {
+      "id": "F13",
+      "severity": "P2",
+      "title": "always-zero/dead slots",
+      "summary": "Dead feature slots: DECK_SUMMARY 44..47, BOSS 63, v8 JOKERS/PACK index 14, GLOBAL 210 duplicate, native physics_summary_json 26..32 default probe/shop slots.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_dead_slot_corpus_scan"
+      ]
+    },
+    {
+      "id": "F14",
+      "severity": "P2",
+      "title": "Lua bridge/schema required subset",
+      "summary": "Lua bridge emits only REQUIRED_SNAPSHOT_KEYS/REQUIRED_MASK_KEYS subset of canonical schema; parity is covered by existing test_lua_schema_parity.py.",
+      "tests": [
+        "tests/unit/test_lua_schema_parity.py",
+        "tests/unit/test_zero_drop_sensitivity.py::test_f14_lua_required_subset_note"
+      ]
+    },
+    {
+      "id": "F15",
+      "severity": "P2",
+      "title": "deck(remaining) vs extract deck-summary mismatch",
+      "summary": "PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining; extract deck_summary remaining_* counts only draw pile cards.",
+      "tests": [
+        "crates/balatro-core/tests/public_field_contract.rs",
+        "tests/unit/test_zero_drop_sensitivity.py"
+      ]
+    },
+    {
+      "id": "F16",
+      "severity": "P2",
+      "title": "tag slot attribution/duplicates",
+      "summary": "Tags token is a multi-hot over held_tags and blind_tags; repeated tags and Small/Big slot attribution collapse.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f16_tag_slot_duplicates_known_gap"
+      ]
+    },
+    {
+      "id": "F17",
+      "severity": "P2",
+      "title": "scaling joker key list/counter mixing",
+      "summary": "JokerView.is_scaling uses a fixed key list and scaling_counter mixes ability.mult/x_mult/t_chips/extra fields, losing individual counters.",
+      "tests": [
+        "tests/unit/test_zero_drop_sensitivity.py::test_f17_scaling_joker_counter_mixing_known_gap"
+      ]
+    }
+  ]
+}
