@@ -18,14 +18,15 @@
 - [x] [Python-only | live] P0-2/P0-3/P1-8 라이브 카드 타깃·physics_summary·10조커/4소모품·상점 3회 리롤 가드 (phases: 64fd1ed, 4d59f05, 2535c13, a8cd330, f621174; merge: cd1e48d)
 - [x] [Python-only | live] screenwipe 전환 크래시 방어 (phase-3: 2535c13; merge: cd1e48d)
 - [x] [Python-only | live] 런 종료 후 DISCONNECTED 방지 및 직전 deck+stake 안전 자동 반복 (auto-repeat last run, Pause/Auto OFF heartbeat 유지, manual new-run cancel, start failure bounded backoff) (phase-5: f621174; merge: cd1e48d)
-- [ ] [Python-only | train] v39a Seg 3..12 확장 학습 및 v38h_seg7 대비 compare_checkpoints --promotion-gate 평가 (after: Wave 1 파이프라인 머지 및 재스모크 PASS)
+- [x] [Python-only | train] v39a Seg 3..12 확장 학습 및 v38h_seg7 대비 compare_checkpoints --promotion-gate 평가 (Seg 3..8 완료: Seg 8 converged_stop, Seg 9..12 미실행; BEST Seg 4 `entity_token_v39a_seg4.pt`, Gold-500 39.2%, mean Ante 5.542, White-100 92.0%; promotion-gate: REJECT vs v38h_seg7; GitHub Release 미배포 — manual decision pending) (after: Wave 1 파이프라인 머지 및 재스모크 PASS)
 
 ## Wave 2 — Python 정리·최적화 및 검증망 (Python-only, after: v39a)
 
 - [x] [Python-only | train-review] Zero-Trust artifact loader 경계 fail-fast 검증 (B3-01~B3-15) (commit: 321ba04; merge: bab7868)
-- [ ] [Python-only | train-review] 안전 Dead Code #1~#5 (~850줄) 삭제 + Python 핫패스 P1/P2/P3/P7/P9 안전 최적화 (bit-identical 검증)
+- [x] [Python-only | train-review] 안전 Dead Code #1~#5 (~850줄) 삭제 + Python 핫패스 P1/P2/P3/P7/P9 안전 최적화 (bit-identical 검증) (commit: 3d897f5; merge: d4f2dc7)
 - [ ] [Python-only | train-review] 레거시 PLR(#6)·pingpong(#7) 대청소 (별도 워크트리, 테스트 동반 정리)
-- [ ] [Python-only | test] Public-State 1:1 커버리지 + Perturbation/Parity 자동 테스트 구축 (R1 스펙 기반)
+- [x] [Python-only | test] Public-State 1:1 커버리지 + Perturbation/Parity 자동 테스트 구축 (R1 스펙 기반, L1/L2/P/N/H; Wave3 대상 xfail 문서화) (commit: 41082de; merge: 39651d7)
+- [x] [Python-only | live] 동적 스케일링 조커 산술 재정렬 + 일시적 UI 오류 재시도 (commit: 81a0d27; merge: 23b11f4)
 - [ ] [Python-only | review] ExIt action-agnostic 게이트 + 승리 런 Ante 2~5 상점 피벗 positive mining (R2 스펙 기반)
 - [ ] [Python-only | test] Windows Steam Balatro 리플레이 로그 vs Rust 엔진 점수 Differential 테스트
 
