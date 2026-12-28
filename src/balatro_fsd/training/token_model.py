@@ -18,6 +18,7 @@ from balatro_fsd.training.obs_versions import (
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     OBS_VERSION_V10,
+    OBS_VERSION_V11,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     normalize_obs_version,
@@ -2693,7 +2694,12 @@ def model_kwargs_from_config(
     is_v8 = obs_version != OBS_VERSION_V7
     if "global_token_dim" in cfg:
         global_token_dim = int(cfg["global_token_dim"])
-    elif obs_version in (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10):
+    elif obs_version in (
+        OBS_VERSION_V8,
+        OBS_VERSION_V9,
+        OBS_VERSION_V10,
+        OBS_VERSION_V11,
+    ):
         global_token_dim = layout.global_token_dim
     elif "group_dims" in cfg or "token_groups" in cfg:
         # v1-v6 checkpoints had no `global_token_dim`; they all used the legacy

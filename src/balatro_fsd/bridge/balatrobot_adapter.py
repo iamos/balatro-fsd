@@ -3401,6 +3401,47 @@ class StateTranslator:
                 if _lookup(gamestate, "last_tarot_planet") is not None
                 else None
             ),
+            "round_hands_played": max(
+                0,
+                _to_int(
+                    _nested_public_lookup(
+                        gamestate,
+                        "round_hands_played",
+                        "hands_played",
+                        containers=("current_round", "round", "round_info"),
+                        default=0,
+                    ),
+                    0,
+                ),
+            ),
+            "round_discards_used": max(
+                0,
+                _to_int(
+                    _nested_public_lookup(
+                        gamestate,
+                        "round_discards_used",
+                        "discards_used",
+                        containers=("current_round", "round", "round_info"),
+                        default=0,
+                    ),
+                    0,
+                ),
+            ),
+            "round_cash_out": _to_float(
+                _nested_public_lookup(
+                    gamestate,
+                    "round_cash_out",
+                    "cash_out",
+                    "pending_cashout",
+                    containers=("current_round", "round", "sim", "round_info"),
+                    default=0.0,
+                ),
+                0.0,
+            ),
+            "usage_tarot": self._usage_count(gamestate, "tarot"),
+            "usage_planet": self._usage_count(gamestate, "planet"),
+            "usage_spectral": self._usage_count(gamestate, "spectral"),
+            "usage_all": self._usage_count(gamestate, "all"),
             "round_played_hands": round_played_hands,
             "most_played_hand": self._most_played_hand(gamestate),
             "round_idol_suit": _to_str(round_idol_suit) if round_idol_suit is not None else None,
@@ -3485,6 +3526,26 @@ class StateTranslator:
             ),
         }
         return snapshot
+
+    @staticmethod
+    def _usage_count(gamestate: Mapping[str, Any], usage_key: str) -> int:
+        direct = _lookup(gamestate, f"usage_{usage_key}")
+        if direct is not None:
+            return max(0, _to_int(direct, 0))
+        usage_map = _lookup(
+            gamestate,
+            "consumable_usage",
+            "consumeable_usage",
+            default=_nested_public_lookup(
+                gamestate,
+                "consumable_usage",
+                "consumeable_usage",
+                containers=("run", "game", "current_round"),
+            ),
+        )
+        if isinstance(usage_map, Mapping):
+            return max(0, _to_int(_lookup(usage_map, usage_key), 0))
+        return 0
 
     # -- ActionMask ---------------------------------------------------------
 

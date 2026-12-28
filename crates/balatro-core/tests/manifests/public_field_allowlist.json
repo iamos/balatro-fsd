@@ -1,12 +1,12 @@
 {
   "format": "zero_drop.public_field_allowlist/1",
   "schema_version": "1.0.0",
-  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). known_gap_* entries require an F2..F17 registry tag (F1 hidden RNG round-card leak and F2/F3/F8 P1 public-field gaps are sealed in production). Remaining known gaps are pinned current behavior.",
+  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). F1 (hidden RNG round-card leak), F2/F3/F8 (P1 public fields), F6/F10 (v11_zero_drop_p2 round/usage + last_tarot_planet one-hot) are sealed/mapped. EXPLICIT_EXCLUDE entries (F4, F9, F11, F13, F14, F15) are closed with intentional_omit/mapped statuses and rationale. Remaining known_gap_p2 entries are OPTIONAL_LOW (F5, F7, F12, F16, F17).",
   "classification_rules": {
     "mapped": "PlayerView leaf is represented (exactly or via documented derivation/aggregation) in StateSnapshot/extraction.",
     "intentional_omit": "Public presentation/tracking metadata, non-applicable null placeholders, or face-down placeholders intentionally not part of the state/observation schema.",
     "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F4..F17; pinned current behavior.",
-    "known_gap_p2": "Public PlayerView leaf dropped or lossy with P2 audit finding tag F4..F17; pinned current behavior."
+    "known_gap_p2": "Pinned OPTIONAL_LOW public PlayerView leaf gradient/composition loss with P2 audit finding tag (F5, F7, F12, F16, F17); not a production omission."
   },
   "non_key_source_literals": [
     "jackdaw.player_view/1",
@@ -50,9 +50,9 @@
     },
     {
       "path": "blind.dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
     },
     {
       "path": "blind.eye_hands[]",
@@ -74,9 +74,9 @@
     },
     {
       "path": "blind.mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). BlindState.mult/dollars exposed by PlayerView blind() but not extracted into BlindView"
     },
     {
       "path": "blind.name",
@@ -86,15 +86,15 @@
     },
     {
       "path": "blinds.Big.chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Big.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Big.key",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Big.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Big.orbital_hand",
@@ -104,9 +104,9 @@
     },
     {
       "path": "blinds.Big.state",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Big.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Big.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Big.tag",
@@ -116,9 +116,9 @@
     },
     {
       "path": "blinds.Boss.chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Boss.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Boss.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Boss.key",
@@ -134,9 +134,9 @@
     },
     {
       "path": "blinds.Boss.state",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Boss.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Boss.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Boss.tag",
@@ -146,15 +146,15 @@
     },
     {
       "path": "blinds.Small.chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Small.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.chips exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Small.key",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Small.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.key exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Small.orbital_hand",
@@ -164,9 +164,9 @@
     },
     {
       "path": "blinds.Small.state",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "blinds.Small.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). blinds.Small.state exposed by PlayerView blinds() but not extracted into StateSnapshot"
     },
     {
       "path": "blinds.Small.tag",
@@ -176,9 +176,9 @@
     },
     {
       "path": "consumable_usage.*",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView consumable_usage totals map not extracted into StateSnapshot"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "PlayerView consumable_usage totals map extracted into StateSnapshot usage_tarot/usage_planet/usage_spectral/usage_all (F6 sealed in v11_zero_drop_p2; GLOBAL[214..217])"
     },
     {
       "path": "consumables[].ability.bonus",
@@ -278,9 +278,9 @@
     },
     {
       "path": "consumables[].cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "consumable cost not stored in ConsumableView (sell_cost only)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. consumable cost not stored in ConsumableView (sell_cost only)"
     },
     {
       "path": "consumables[].debuff",
@@ -290,9 +290,9 @@
     },
     {
       "path": "consumables[].edition",
-      "status": "known_gap_p2",
-      "f_tag": "F4",
-      "note": "PlayerView consumable edition (card() edition) dropped: ConsumableView has no edition field (extract.rs:455-465, token_encoder.rs:510-521)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F4 explicit exclude: ConsumableView intentionally omits player-facing edition metadata; not part of state/observation contract."
     },
     {
       "path": "consumables[].face_down",
@@ -404,9 +404,9 @@
     },
     {
       "path": "current_round.cash_out",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView current_round field not extracted into StateSnapshot"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot round_cash_out extracted from current_round.cash_out (F6 sealed in v11_zero_drop_p2; GLOBAL[213])"
     },
     {
       "path": "current_round.castle_card.suit",
@@ -422,9 +422,9 @@
     },
     {
       "path": "current_round.discards_used",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView current_round field not extracted into StateSnapshot"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot round_discards_used extracted from current_round.discards_used (F6 sealed in v11_zero_drop_p2; GLOBAL[212])"
     },
     {
       "path": "current_round.free_rerolls",
@@ -440,9 +440,9 @@
     },
     {
       "path": "current_round.hands_played",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView current_round field not extracted into StateSnapshot"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot round_hands_played extracted from current_round.hands_played (F6 sealed in v11_zero_drop_p2; GLOBAL[211])"
     },
     {
       "path": "current_round.idol_card.rank",
@@ -500,9 +500,9 @@
     },
     {
       "path": "deck[].remaining",
-      "status": "known_gap_p2",
-      "f_tag": "F15",
-      "note": "PlayerView deck remaining includes draw pile plus wheel_flipped face-down hand cards; extract deck_summary remaining_* counts only AreaId::Deck"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F15 explicit exclude: PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining while StateSnapshot deck_summary remaining_* counts only the draw pile; divergence intentionally excluded."
     },
     {
       "path": "deck[].seal",
@@ -554,9 +554,9 @@
     },
     {
       "path": "game.boss_rerolled",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView public game field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
     },
     {
       "path": "game.chips",
@@ -572,9 +572,9 @@
     },
     {
       "path": "game.discount_percent",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView public game field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
     },
     {
       "path": "game.dollars",
@@ -596,9 +596,9 @@
     },
     {
       "path": "game.inflation",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView public game field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
     },
     {
       "path": "game.interest_amount",
@@ -620,15 +620,15 @@
     },
     {
       "path": "game.last_hand_played",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView public game field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
     },
     {
       "path": "game.last_tarot_planet",
       "status": "mapped",
-      "f_tag": null,
-      "note": "StateSnapshot game scalar (joker_slots/consumable_slots map to joker_limit/consumable_limit)"
+      "note": "StateSnapshot last_tarot_planet extracted from game.last_tarot_planet; GLOBAL[176] presence boolean preserved plus v11_zero_drop_p2 canonical 22 Tarot + 12 Planet one-hot at GLOBAL[218..252] (F10 sealed)",
+      "f_tag": null
     },
     {
       "path": "game.most_played_hand",
@@ -638,9 +638,9 @@
     },
     {
       "path": "game.probabilities_normal",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView public game field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView public game field not extracted into StateSnapshot"
     },
     {
       "path": "game.rental_rate",
@@ -680,21 +680,21 @@
     },
     {
       "path": "hand[].ability.d_size",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.extra",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.extra_value",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.forced_selection",
@@ -704,45 +704,45 @@
     },
     {
       "path": "hand[].ability.h_dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.h_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.h_size",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.h_x_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.hands_played_at_create",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.mult",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.p_dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.perma_bonus",
@@ -752,27 +752,27 @@
     },
     {
       "path": "hand[].ability.t_chips",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.t_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].ability.x_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card ability payload fields not preserved 1:1 in CardView (card meta loss)"
     },
     {
       "path": "hand[].cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card cost/sell_cost not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card cost/sell_cost not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].debuff",
@@ -830,9 +830,9 @@
     },
     {
       "path": "hand[].sell_cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card cost/sell_cost not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card cost/sell_cost not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].sellable",
@@ -860,33 +860,33 @@
     },
     {
       "path": "hand[].stickers.eternal",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].stickers.perish_tally",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].stickers.perishable",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].stickers.rental",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "hand-card sticker fields not stored in CardView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. hand-card sticker fields not stored in CardView (card meta loss)"
     },
     {
       "path": "hand[].suit",
@@ -920,15 +920,15 @@
     },
     {
       "path": "hands.*.played_this_round",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
     },
     {
       "path": "hands.*.visible",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView hands field not extracted: raw played_this_round is reduced/overridden by Eye/Mouth boolean round_played_hands; visible is dropped"
     },
     {
       "path": "jokers[].ability",
@@ -1100,9 +1100,9 @@
     },
     {
       "path": "jokers[].cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
     },
     {
       "path": "jokers[].debuff",
@@ -1208,9 +1208,9 @@
     },
     {
       "path": "jokers[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. joker card metadata (cost/pinned) missing from JokerView (card meta loss)"
     },
     {
       "path": "jokers[].stickers.rental",
@@ -1226,177 +1226,177 @@
     },
     {
       "path": "last_play",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.debuffed",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].card",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].hand_chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].hand_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].kind",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].level",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].shattered",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].swap",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].target",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.events[].x_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.hand",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.level",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.played[]",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.scoring[]",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_play.total",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score.chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score.debuffed",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score.dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score.hand_type",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score.mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "last_score.total",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView last play/score trace exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView last play/score trace exposed but not extracted into StateSnapshot"
     },
     {
       "path": "pack",
@@ -1514,9 +1514,9 @@
     },
     {
       "path": "pack.cards[].debuff",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "pack.cards[].edition",
@@ -1538,9 +1538,9 @@
     },
     {
       "path": "pack.cards[].front",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "pack.cards[].id",
@@ -1568,9 +1568,9 @@
     },
     {
       "path": "pack.cards[].sell_cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "pack.cards[].sellable",
@@ -1610,9 +1610,9 @@
     },
     {
       "path": "pack.cards[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. pack-card metadata (front/sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "pack.cards[].stickers.rental",
@@ -1634,9 +1634,9 @@
     },
     {
       "path": "pack.kind",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView pack.kind not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView pack.kind not extracted into StateSnapshot"
     },
     {
       "path": "phase",
@@ -1646,219 +1646,219 @@
     },
     {
       "path": "play[].ability.bonus",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.d_size",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.extra",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.extra_value",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.forced_selection",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.h_dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.h_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.h_size",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.h_x_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.hands_played_at_create",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.p_dollars",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.perma_bonus",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.t_chips",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.t_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].ability.x_mult",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].cost",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].debuff",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].edition",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].face_down",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].forced",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].front",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].id",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].key",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].rank",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].seal",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].sell_cost",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].sellable",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].shaking",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].shape",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].stickers.eternal",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].stickers.perish_tally",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].stickers.perishable",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].stickers.rental",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "play[].suit",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView play-area card exposed but not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView play-area card exposed but not extracted into StateSnapshot"
     },
     {
       "path": "run.back",
@@ -1868,9 +1868,9 @@
     },
     {
       "path": "run.challenge",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView run field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView run field not extracted into StateSnapshot"
     },
     {
       "path": "run.stake",
@@ -1880,9 +1880,9 @@
     },
     {
       "path": "run.win_ante",
-      "status": "known_gap_p2",
-      "f_tag": "F6",
-      "note": "PlayerView run field not extracted into StateSnapshot"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F6 explicit exclude: intentionally omitted from StateSnapshot/observation (not part of the decision contract). PlayerView run field not extracted into StateSnapshot"
     },
     {
       "path": "run.won",
@@ -2000,9 +2000,9 @@
     },
     {
       "path": "shop.boosters[].debuff",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.boosters[].edition",
@@ -2054,9 +2054,9 @@
     },
     {
       "path": "shop.boosters[].sell_cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.boosters[].sellable",
@@ -2096,9 +2096,9 @@
     },
     {
       "path": "shop.boosters[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.boosters[].stickers.rental",
@@ -2228,9 +2228,9 @@
     },
     {
       "path": "shop.jokers[].debuff",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.jokers[].edition",
@@ -2282,9 +2282,9 @@
     },
     {
       "path": "shop.jokers[].sell_cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.jokers[].sellable",
@@ -2324,9 +2324,9 @@
     },
     {
       "path": "shop.jokers[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.jokers[].stickers.rental",
@@ -2444,9 +2444,9 @@
     },
     {
       "path": "shop.vouchers[].debuff",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.vouchers[].edition",
@@ -2498,9 +2498,9 @@
     },
     {
       "path": "shop.vouchers[].sell_cost",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.vouchers[].sellable",
@@ -2540,9 +2540,9 @@
     },
     {
       "path": "shop.vouchers[].stickers.pinned",
-      "status": "known_gap_p2",
-      "f_tag": "F9",
-      "note": "shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
+      "status": "intentional_omit",
+      "f_tag": null,
+      "note": "F9 explicit exclude: card display/meta field intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are tokenized. shop card metadata (sell_cost/debuff/pinned) missing from ShopItemView (card meta loss)"
     },
     {
       "path": "shop.vouchers[].stickers.rental",
@@ -4235,19 +4235,58 @@
       "status": "mapped",
       "f_tag": null,
       "note": "ShopItemView flat public ability field (F2 zero-drop)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_hands_played",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current_round.hands_played public counter (F6 sealed in v11_zero_drop_p2)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_discards_used",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current_round.discards_used public counter (F6 sealed in v11_zero_drop_p2)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "round_cash_out",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot current_round.cash_out pending Cash Out payout (F6 sealed in v11_zero_drop_p2)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "usage_tarot",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot consumeable_usage.totals[\"tarot\"] public counter (F6 sealed in v11_zero_drop_p2)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "usage_planet",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot consumeable_usage.totals[\"planet\"] public counter (F6 sealed in v11_zero_drop_p2)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "usage_spectral",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot consumeable_usage.totals[\"spectral\"] public counter (F6 sealed in v11_zero_drop_p2)"
+    },
+    {
+      "struct": "StateSnapshot",
+      "field": "usage_all",
+      "status": "mapped",
+      "f_tag": null,
+      "note": "StateSnapshot consumeable_usage.totals[\"all\"] public counter (F6 sealed in v11_zero_drop_p2)"
     }
   ],
   "known_gap_registry": [
-    {
-      "id": "F4",
-      "severity": "P2",
-      "title": "consumable edition missing",
-      "summary": "ConsumableView has no edition field; PlayerView consumable edition is dropped by extract.rs:455-465 and token_encoder.rs:510-521.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs",
-        "tests/unit/test_zero_drop_sensitivity.py::test_f4_consumable_edition_known_gap"
-      ]
-    },
     {
       "id": "F5",
       "severity": "P2",
@@ -4255,17 +4294,8 @@
       "summary": "hand16/joker10/consumable4/shop8/pack5 caps drop excess public entities at token encoding time.",
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f5_slot_cap_truncation_known_gap"
-      ]
-    },
-    {
-      "id": "F6",
-      "severity": "P2",
-      "title": "many public PlayerView fields not extracted",
-      "summary": "challenge, win_ante, discount_percent, inflation, probabilities_normal, last_hand_played, boss_rerolled, current_round.hands_played/discards_used/cash_out, blind.mult/dollars, blinds.*.state/chips, pack.kind, consumable_usage, last_score, last_play, poker_hands[].visible and play area cards are absent from StateSnapshot.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs",
-        "tests/unit/test_zero_drop_sensitivity.py"
-      ]
+      ],
+      "priority": "OPTIONAL_LOW"
     },
     {
       "id": "F7",
@@ -4275,35 +4305,8 @@
       "tests": [
         "crates/balatro-core/tests/public_field_contract.rs",
         "tests/unit/test_zero_drop_sensitivity.py"
-      ]
-    },
-    {
-      "id": "F9",
-      "severity": "P2",
-      "title": "card meta loss",
-      "summary": "cost/sell_cost/front/pinned/sticker/ability metadata not preserved 1:1 per card area in CardView/JokerView/ConsumableView/ShopItemView.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs",
-        "tests/unit/test_zero_drop_sensitivity.py"
-      ]
-    },
-    {
-      "id": "F10",
-      "severity": "P2",
-      "title": "last_tarot_planet boolean only",
-      "summary": "Global feature records only presence of last_tarot_planet; changing the card key with both Some leaves observations identical.",
-      "tests": [
-        "tests/unit/test_zero_drop_sensitivity.py::test_f10_last_tarot_planet_boolean_known_gap"
-      ]
-    },
-    {
-      "id": "F11",
-      "severity": "P2",
-      "title": "version/global/H3 mask gaps",
-      "summary": "no_interest/ante_scaling/money_per_hand/money_per_discard/spectral_rate are encoded only in v9 GLOBAL (205..210), absent from v7/v8; H3 physics slots 50..63 are active only in newer native builds.",
-      "tests": [
-        "tests/unit/test_zero_drop_sensitivity.py::test_f11_version_global_mask_gap_known_gap"
-      ]
+      ],
+      "priority": "OPTIONAL_LOW"
     },
     {
       "id": "F12",
@@ -4312,36 +4315,8 @@
       "summary": "Numeric features saturate (ante, dollars, base_chips, joker stats etc.), so extreme values collide after clamping.",
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f12_numeric_clamp_known_gap"
-      ]
-    },
-    {
-      "id": "F13",
-      "severity": "P2",
-      "title": "always-zero/dead slots",
-      "summary": "Dead feature slots: DECK_SUMMARY 44..47, BOSS 63, v8 JOKERS/PACK index 14, GLOBAL 210 duplicate, native physics_summary_json 26..32 default probe/shop slots.",
-      "tests": [
-        "tests/unit/test_zero_drop_sensitivity.py::test_dead_slot_corpus_scan"
-      ]
-    },
-    {
-      "id": "F14",
-      "severity": "P2",
-      "title": "Lua bridge/schema required subset",
-      "summary": "Lua bridge emits only REQUIRED_SNAPSHOT_KEYS/REQUIRED_MASK_KEYS subset of canonical schema; parity is covered by existing test_lua_schema_parity.py.",
-      "tests": [
-        "tests/unit/test_lua_schema_parity.py",
-        "tests/unit/test_zero_drop_sensitivity.py::test_f14_lua_required_subset_note"
-      ]
-    },
-    {
-      "id": "F15",
-      "severity": "P2",
-      "title": "deck(remaining) vs extract deck-summary mismatch",
-      "summary": "PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining; extract deck_summary remaining_* counts only draw pile cards.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs",
-        "tests/unit/test_zero_drop_sensitivity.py"
-      ]
+      ],
+      "priority": "OPTIONAL_LOW"
     },
     {
       "id": "F16",
@@ -4350,7 +4325,8 @@
       "summary": "Tags token is a multi-hot over held_tags and blind_tags; repeated tags and Small/Big slot attribution collapse.",
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f16_tag_slot_duplicates_known_gap"
-      ]
+      ],
+      "priority": "OPTIONAL_LOW"
     },
     {
       "id": "F17",
@@ -4359,7 +4335,40 @@
       "summary": "JokerView.is_scaling uses a fixed key list and scaling_counter mixes ability.mult/x_mult/t_chips/extra fields, losing individual counters.",
       "tests": [
         "tests/unit/test_zero_drop_sensitivity.py::test_f17_scaling_joker_counter_mixing_known_gap"
-      ]
+      ],
+      "priority": "OPTIONAL_LOW"
+    }
+  ],
+  "explicit_exclude_registry": [
+    {
+      "id": "F4",
+      "status": "intentional_omit",
+      "rationale": "ConsumableView intentionally omits player-facing edition metadata; edition is not part of the state/decision observation contract."
+    },
+    {
+      "id": "F9",
+      "status": "intentional_omit",
+      "rationale": "Card display/meta fields (cost/sell_cost/front/stickers/pinned and hand-card ability payloads) are intentionally not mirrored 1:1 in CardView/ShopItemView; decision-relevant effects are exposed through token features."
+    },
+    {
+      "id": "F11",
+      "status": "mapped",
+      "rationale": "Deck/economy rule scalars are mapped in v9_all_deck/v10_zero_drop/v11_zero_drop_p2 GLOBAL[205..210]; v7/v8 remain frozen legacy prefixes by contract and native physics_summary H3 slots are active in the current native build."
+    },
+    {
+      "id": "F13",
+      "status": "intentional_omit",
+      "rationale": "Legacy dead/padding feature slots are intentionally preserved in frozen v7..v11 prefixes for bit-exact prefix compatibility; dead-slot scan allowlists them."
+    },
+    {
+      "id": "F14",
+      "status": "intentional_omit",
+      "rationale": "The legacy Steamodded Lua bridge intentionally emits only the REQUIRED snapshot subset; optional serde-default fields are not required for live parity."
+    },
+    {
+      "id": "F15",
+      "status": "intentional_omit",
+      "rationale": "PlayerView deck[].remaining counts wheel_flipped face-down hand cards as remaining while StateSnapshot deck_summary remaining_* counts only the draw pile; the divergence is intentionally excluded."
     }
   ]
 }

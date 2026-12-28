@@ -195,8 +195,11 @@ class V8PhysicsLayoutTest(unittest.TestCase):
         self.assertEqual(normalize_obs_version("v9_all_deck"), "v9_all_deck")
         self.assertEqual(normalize_obs_version("entity_token_v9_all_deck"), "v9_all_deck")
         self.assertEqual(normalize_obs_version("v9"), "v9_all_deck")
+        self.assertEqual(
+            normalize_obs_version("v11"), "v11_zero_drop_p2"
+        )
         with self.assertRaises(ValueError):
-            normalize_obs_version("v11")
+            normalize_obs_version("v12")
         self.assertEqual(GLOBAL_TOKEN_DIM, 186)
         self.assertEqual(GLOBAL_TOKEN_DIM_V8, 190)
         self.assertEqual(GLOBAL_TOKEN_DIM_V9, 211)

@@ -3420,6 +3420,8 @@ def run_critic(
     requested_version = normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION))
     allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
     allow_v9_to_v10 = bool(getattr(args, "allow_v9_to_v10_warmstart", False))
+    allow_v9_to_v11 = bool(getattr(args, "allow_v9_to_v11_warmstart", False))
+    allow_v10_to_v11 = bool(getattr(args, "allow_v10_to_v11_warmstart", False))
     want_ps_version = int(
         getattr(
             args,
@@ -3445,6 +3447,8 @@ def run_critic(
         policy_head_mode=requested_head_mode,
         allow_v8_to_v9_warmstart=allow_v8_to_v9,
         allow_v9_to_v10_warmstart=allow_v9_to_v10,
+        allow_v9_to_v11_warmstart=allow_v9_to_v11,
+        allow_v10_to_v11_warmstart=allow_v10_to_v11,
         target_obs_version=requested_version,
         use_physics_skip=(
             True if bool(getattr(args, "use_physics_skip", False)) else None
@@ -3474,6 +3478,8 @@ def run_critic(
         source=str(args.checkpoint),
         allow_v8_to_v9_warmstart=allow_v8_to_v9,
         allow_v9_to_v10_warmstart=allow_v9_to_v10,
+        allow_v9_to_v11_warmstart=allow_v9_to_v11,
+        allow_v10_to_v11_warmstart=allow_v10_to_v11,
     )
     cfg["deck"] = str(getattr(args, "deck", "b_red") or "b_red")
     cfg["back"] = getattr(args, "back", None)
@@ -4506,6 +4512,8 @@ def run_ppo(
     else:
         allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
         allow_v9_to_v10 = bool(getattr(args, "allow_v9_to_v10_warmstart", False))
+        allow_v9_to_v11 = bool(getattr(args, "allow_v9_to_v11_warmstart", False))
+        allow_v10_to_v11 = bool(getattr(args, "allow_v10_to_v11_warmstart", False))
         model, cfg, stats, value_mean, value_std, online_state = load_token_checkpoint(
             input_checkpoint,
             device=device,
@@ -4518,6 +4526,8 @@ def run_ppo(
             ),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
             allow_v9_to_v10_warmstart=allow_v9_to_v10,
+            allow_v9_to_v11_warmstart=allow_v9_to_v11,
+            allow_v10_to_v11_warmstart=allow_v10_to_v11,
             target_obs_version=requested_version,
             use_post_readout_queries=True if want_post_readout else None,
             num_readout_queries=want_num_queries if want_post_readout else None,
@@ -4556,6 +4566,8 @@ def run_ppo(
             source=str(input_checkpoint),
             allow_v8_to_v9_warmstart=allow_v8_to_v9,
             allow_v9_to_v10_warmstart=allow_v9_to_v10,
+            allow_v9_to_v11_warmstart=allow_v9_to_v11,
+            allow_v10_to_v11_warmstart=allow_v10_to_v11,
         )
         warm_info = apply_warmstart_shrink_perturb(
             model,

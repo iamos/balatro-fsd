@@ -383,6 +383,13 @@ def _canonical_defaults_snapshot() -> dict[str, Any]:
         "money_per_hand": 1,
         "money_per_discard": 0,
         "spectral_rate": 0.0,
+        "round_hands_played": 0,
+        "round_discards_used": 0,
+        "round_cash_out": 0.0,
+        "usage_tarot": 0,
+        "usage_planet": 0,
+        "usage_spectral": 0,
+        "usage_all": 0,
     }
 
 
@@ -1066,6 +1073,29 @@ class StateTranslatorUnitTest(unittest.TestCase):
         validate_mask_dict(mask)
         self.assertEqual(snapshot, expected)
         self.assertEqual(mask, expected_mask)
+
+    def test_round_usage_fields_translated_from_public_state(self) -> None:
+        gs = _base_gamestate(state="SELECTING_HAND")
+        gs["round"].update({"hands_played": 5, "discards_used": 2})
+        gs["sim"] = {"pending_cashout": 12.0}
+        gs["consumable_usage"] = {
+            "tarot": 1,
+            "planet": 2,
+            "spectral": 3,
+            "all": 6,
+        }
+        snap = self.translator.translate_snapshot(gs)
+        self.assertEqual(snap["round_hands_played"], 5)
+        self.assertEqual(snap["round_discards_used"], 2)
+        self.assertEqual(snap["round_cash_out"], 12.0)
+        self.assertEqual(snap["usage_tarot"], 1)
+        self.assertEqual(snap["usage_planet"], 2)
+        self.assertEqual(snap["usage_spectral"], 3)
+        self.assertEqual(snap["usage_all"], 6)
+        # Direct PlayerView-style current_round cash_out takes precedence.
+        gs["current_round"] = {"cash_out": 4.0}
+        snap2 = self.translator.translate_snapshot(gs)
+        self.assertEqual(snap2["round_cash_out"], 4.0)
 
     def test_shop_and_pack_translation_exact(self) -> None:
         for builder in (_shop_case, _pack_case):

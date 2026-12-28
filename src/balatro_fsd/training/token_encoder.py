@@ -45,15 +45,19 @@ from balatro_fsd.training.obs_versions import (
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
     GLOBAL_TOKEN_DIM_V10,
+    GLOBAL_TOKEN_DIM_V11,
     GROUP_DIMS,
     GROUP_DIMS_V8,
     GROUP_DIMS_V10,
+    GROUP_DIMS_V11,
     GROUP_FLAT_DIM,
     GROUP_FLAT_DIM_V8,
     GROUP_FLAT_DIM_V10,
+    GROUP_FLAT_DIM_V11,
     GROUP_FLAT_OFFSETS,
     GROUP_FLAT_OFFSETS_V8,
     GROUP_FLAT_OFFSETS_V10,
+    GROUP_FLAT_OFFSETS_V11,
     GROUP_MAX_SLOTS,
     JOKER_ABILITY_FEAT_DIM,
     OBS_VERSION,
@@ -64,11 +68,17 @@ from balatro_fsd.training.obs_versions import (
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     OBS_VERSION_V10,
+    OBS_VERSION_V11,
     PACK_JOKER_FUNC_FEAT_DIM,
     TAG_FEAT_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     V9_DECK_KEYS,
+    V11_LAST_TAROT_PLANET_DIM,
+    V11_LAST_TAROT_PLANET_KEYS,
+    V11_PLANET_KEYS,
+    V11_ROUND_USAGE_FEAT_DIM,
+    V11_TAROT_KEYS,
     VOUCHER_FEAT_DIM,
     global_token_dim_for_version,
     group_dims_for_version,
@@ -669,6 +679,46 @@ def _encode_v9_deck_extra(snapshot: dict[str, Any]) -> list[float]:
     feats[18] = float(max(0, min(4, _snapshot_int(snapshot, "money_per_discard", 0))))
     feats[19] = _clamp01(_snapshot_float(snapshot, "spectral_rate", 0.0) / 2.0)
     feats[20] = 1.0 if back in ("b_plasma", "plasma deck") else 0.0
+    return feats
+
+
+def _encode_v11_zero_drop_p2_extra(snapshot: dict[str, Any]) -> list[float]:
+    """v11_zero_drop_p2 GLOBAL[211..252]: F6 scalars (+7) + F10 one-hot (34).
+
+    Normalization: `round_hands_played/8` and `round_discards_used/6` clamped
+    `[0,2]`; `log1p(max(round_cash_out,0))/4` and `log1p(usage_*)/4` clamped
+    `[0,3]`. `last_tarot_planet` canonical one-hot is 22 Tarot then 12 Planet
+    keys; `None` or unknown keys leave all 34 slots zero.
+    """
+    feats = [0.0] * (V11_ROUND_USAGE_FEAT_DIM + V11_LAST_TAROT_PLANET_DIM)
+    feats[0] = _clamp_finite(
+        float(_snapshot_int(snapshot, "round_hands_played", 0)) / 8.0, 0.0, 2.0
+    )
+    feats[1] = _clamp_finite(
+        float(_snapshot_int(snapshot, "round_discards_used", 0)) / 6.0, 0.0, 2.0
+    )
+    feats[2] = _clamp_finite(
+        _log_scale(_snapshot_float(snapshot, "round_cash_out", 0.0), 4.0), 0.0, 3.0
+    )
+    feats[3] = _clamp_finite(
+        _log_scale(_snapshot_int(snapshot, "usage_tarot", 0), 4.0), 0.0, 3.0
+    )
+    feats[4] = _clamp_finite(
+        _log_scale(_snapshot_int(snapshot, "usage_planet", 0), 4.0), 0.0, 3.0
+    )
+    feats[5] = _clamp_finite(
+        _log_scale(_snapshot_int(snapshot, "usage_spectral", 0), 4.0), 0.0, 3.0
+    )
+    feats[6] = _clamp_finite(
+        _log_scale(_snapshot_int(snapshot, "usage_all", 0), 4.0), 0.0, 3.0
+    )
+    key_raw = snapshot.get("last_tarot_planet")
+    if key_raw is not None:
+        key = str(key_raw).strip().lower()
+        for idx, candidate in enumerate(V11_LAST_TAROT_PLANET_KEYS):
+            if key == candidate:
+                feats[V11_ROUND_USAGE_FEAT_DIM + idx] = 1.0
+                break
     return feats
 
 
@@ -1365,9 +1415,10 @@ def encode_entity_tokens(
     """
     layout = obs_layout_for_version(obs_version)
     version = layout.version
-    is_v10 = version == OBS_VERSION_V10
-    is_v9 = version in (OBS_VERSION_V9, OBS_VERSION_V10)
-    v8 = version in (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10)
+    is_v11 = version == OBS_VERSION_V11
+    is_v10 = version in (OBS_VERSION_V10, OBS_VERSION_V11)
+    is_v9 = version in (OBS_VERSION_V9, OBS_VERSION_V10, OBS_VERSION_V11)
+    v8 = version in (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10, OBS_VERSION_V11)
     dims = layout.group_dims
     if global_feats is None:
         g, _ent, _pad, _amask = encode_state(snapshot, {})
@@ -1507,6 +1558,8 @@ def encode_entity_tokens(
         global_out = global_out + _encode_v8_global_extra(snapshot)
     if is_v9:
         global_out = global_out + _encode_v9_deck_extra(snapshot)
+    if is_v11:
+        global_out = global_out + _encode_v11_zero_drop_p2_extra(snapshot)
     total_dropped = sum(dropped.values())
     return {
         "global": global_out,
@@ -1534,14 +1587,18 @@ __all__ = [
     "GLOBAL_TOKEN_DIM_V8",
     "GLOBAL_TOKEN_DIM_V9",
     "GLOBAL_TOKEN_DIM_V10",
+    "GLOBAL_TOKEN_DIM_V11",
     "GROUP_DIMS_V8",
     "GROUP_DIMS_V10",
+    "GROUP_DIMS_V11",
     "GROUP_FLAT_DIM",
     "GROUP_FLAT_DIM_V8",
     "GROUP_FLAT_DIM_V10",
+    "GROUP_FLAT_DIM_V11",
     "GROUP_FLAT_OFFSETS",
     "GROUP_FLAT_OFFSETS_V8",
     "GROUP_FLAT_OFFSETS_V10",
+    "GROUP_FLAT_OFFSETS_V11",
     "OBS_VERSION",
     "OBS_VERSION_AUTO_CHOICES",
     "OBS_VERSION_CHOICES",
@@ -1550,6 +1607,7 @@ __all__ = [
     "OBS_VERSION_V8",
     "OBS_VERSION_V9",
     "OBS_VERSION_V10",
+    "OBS_VERSION_V11",
     "JOKER_ABILITY_FEAT_DIM",
     "PACK_JOKER_FUNC_FEAT_DIM",
     "BOSS_ORBITAL_FEAT_DIM",
@@ -1559,6 +1617,11 @@ __all__ = [
     "PHYSICS_SUMMARY_INDEX",
     "GLOBAL_TOKEN_DIM",
     "V9_DECK_KEYS",
+    "V11_LAST_TAROT_PLANET_DIM",
+    "V11_LAST_TAROT_PLANET_KEYS",
+    "V11_PLANET_KEYS",
+    "V11_ROUND_USAGE_FEAT_DIM",
+    "V11_TAROT_KEYS",
     "GROUP_DIMS",
     "GROUP_MAX_SLOTS",
     "NUM_CAT_FIELDS",

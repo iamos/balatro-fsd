@@ -421,6 +421,27 @@ pub struct StateSnapshot {
     /// `G.GAME.spectral_rate` (Ghost Deck starting spectral rate).
     #[serde(default = "default_spectral_rate")]
     pub spectral_rate: f64,
+    /// `G.GAME.current_round.hands_played` (F6 public round counter; v11).
+    #[serde(default)]
+    pub round_hands_played: u32,
+    /// `G.GAME.current_round.discards_used` (F6 public round counter; v11).
+    #[serde(default)]
+    pub round_discards_used: u32,
+    /// `G.GAME.sim.pending_cashout` (F6 public Cash Out payout; v11).
+    #[serde(default)]
+    pub round_cash_out: f64,
+    /// `G.GAME.consumeable_usage.totals["tarot"]` (F6 public usage counter; v11).
+    #[serde(default)]
+    pub usage_tarot: u32,
+    /// `G.GAME.consumeable_usage.totals["planet"]` (F6 public usage counter; v11).
+    #[serde(default)]
+    pub usage_planet: u32,
+    /// `G.GAME.consumeable_usage.totals["spectral"]` (F6 public usage counter; v11).
+    #[serde(default)]
+    pub usage_spectral: u32,
+    /// `G.GAME.consumeable_usage.totals["all"]` (F6 public usage counter; v11).
+    #[serde(default)]
+    pub usage_all: u32,
 }
 
 impl Default for StateSnapshot {
@@ -490,6 +511,13 @@ impl Default for StateSnapshot {
             money_per_hand: 0,
             money_per_discard: 0,
             spectral_rate: 0.0,
+            round_hands_played: 0,
+            round_discards_used: 0,
+            round_cash_out: 0.0,
+            usage_tarot: 0,
+            usage_planet: 0,
+            usage_spectral: 0,
+            usage_all: 0,
         }
     }
 }

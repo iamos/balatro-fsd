@@ -54,12 +54,15 @@ from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
+    GLOBAL_TOKEN_DIM_V10,
+    GLOBAL_TOKEN_DIM_V11,
     GROUP_FLAT_DIM_V8,
     GROUP_FLAT_DIM_V10,
     GROUP_MAX_SLOTS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     OBS_VERSION_V10,
+    OBS_VERSION_V11,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     V9_DECK_KEYS,
@@ -516,7 +519,12 @@ def _compile_and_run_parity_helper(td: Path) -> list[dict[str, Any]]:
 
 
 def parity_sample() -> tuple[bool, dict[str, Any]]:
-    versions = (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10)
+    versions = (
+        OBS_VERSION_V8,
+        OBS_VERSION_V9,
+        OBS_VERSION_V10,
+        OBS_VERSION_V11,
+    )
     stats: dict[str, dict[str, Any]] = {
         version: {
             "max_abs_diff": 0.0,
@@ -607,7 +615,7 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                     np.asarray(rs_pad, dtype=bool),
                 ):
                     stats[version]["pad_mismatches"] += 1
-                if version in (OBS_VERSION_V9, OBS_VERSION_V10):
+                if version in (OBS_VERSION_V9, OBS_VERSION_V10, OBS_VERSION_V11):
                     expected_onehot = [
                         1.0 if key == deck else 0.0 for key in V9_DECK_KEYS
                     ]
@@ -692,6 +700,24 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                         ):
                             stats[OBS_VERSION_V10]["group_mismatches"] += 1
                             break
+            if OBS_VERSION_V10 in native_by_version and OBS_VERSION_V11 in native_by_version:
+                g10, grp10 = native_by_version[OBS_VERSION_V10]
+                g11, grp11 = native_by_version[OBS_VERSION_V11]
+                if (
+                    g10.shape == (GLOBAL_TOKEN_DIM_V10,)
+                    and g11.shape == (GLOBAL_TOKEN_DIM_V11,)
+                    and not np.array_equal(
+                        g10.view(np.uint32),
+                        g11[:GLOBAL_TOKEN_DIM_V10].view(np.uint32),
+                    )
+                ):
+                    stats[OBS_VERSION_V11]["prefix_mismatches"] += 1
+                if (
+                    grp10.shape == (GROUP_FLAT_DIM_V10,)
+                    and grp11.shape == (GROUP_FLAT_DIM_V10,)
+                    and not np.array_equal(grp10.view(np.uint32), grp11.view(np.uint32))
+                ):
+                    stats[OBS_VERSION_V11]["group_mismatches"] += 1
     deck_counts_ok = (
         set(per_deck) == set(DECKS) and all(per_deck[d] == 5 for d in DECKS)
     )
@@ -711,6 +737,9 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
         and stats[OBS_VERSION_V10]["prefix_mismatches"] == 0
         and stats[OBS_VERSION_V10]["group_mismatches"] == 0
         and stats[OBS_VERSION_V10]["rules_mismatches"] == 0
+        and stats[OBS_VERSION_V11]["prefix_mismatches"] == 0
+        and stats[OBS_VERSION_V11]["group_mismatches"] == 0
+        and stats[OBS_VERSION_V11]["rules_mismatches"] == 0
     )
     return ok, {
         "records": len(records),
@@ -753,7 +782,7 @@ def main() -> int:
 
     print(
         "=== 15 decks x 5 real snapshots Rust-native vs Python token parity "
-        "(v8_physics, v9_all_deck & v10_zero_drop) ==="
+        "(v8_physics, v9_all_deck, v10_zero_drop & v11_zero_drop_p2) ==="
     )
     ok_parity, pa = parity_sample()
     all_ok = all_ok and ok_parity
@@ -763,7 +792,7 @@ def main() -> int:
     )
     for version, st in (pa.get("stats") or {}).items():
         extra = ""
-        if version in (OBS_VERSION_V9, OBS_VERSION_V10):
+        if version in (OBS_VERSION_V9, OBS_VERSION_V10, OBS_VERSION_V11):
             extra = (
                 f" prefix_mismatches={st['prefix_mismatches']} "
                 f"group_mismatches={st['group_mismatches']} "
