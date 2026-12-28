@@ -36,7 +36,7 @@ CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu132"
 CPU_INDEX_URL = "https://download.pytorch.org/whl/cpu"
 CORE_TOOLS = ("git", "uv", "cargo", "rustc", "gh", "nvidia-smi")
 SHA256_HEX_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])")
-SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
+SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
 class ChecksumMismatchError(RuntimeError):
@@ -169,25 +169,28 @@ def parse_sha256_from_text(text: str, asset_name: str | None = None) -> str | No
 
 
 def parse_sha256sums_text(text: str, asset_name: str) -> str:
-    """Parse one strict ``<sha256>  <asset_name>`` entry from SHA256SUMS.txt."""
+    """Parse SHA256SUMS.txt: exactly one lowercase ``<sha256>  <asset_name>`` line.
+
+    The contract matches the release workflow and PowerShell launcher: one
+    LF-terminated (or final-line) entry, lowercase hex, two spaces, no extra
+    blank lines, unknown entries, or ``*`` binary markers.
+    """
     asset_name = _validate_asset_name(asset_name)
-    if not isinstance(text, str) or not text.strip():
+    if not isinstance(text, str) or not text:
         raise ValueError("SHA256SUMS.txt is empty or unreadable")
-    matches: list[str] = []
-    for raw_line in text.splitlines():
-        line = raw_line.rstrip("\r")
-        if not line.strip():
-            continue
-        match = SHA256SUMS_LINE_RE.fullmatch(line)
-        if match is None:
-            raise ValueError(f"Malformed SHA256SUMS.txt line: {line!r}")
-        if match.group(2) == asset_name:
-            matches.append(match.group(1).lower())
-    if not matches:
-        raise ValueError(f"{asset_name} is missing from SHA256SUMS.txt")
-    if len(set(matches)) != 1:
-        raise ValueError(f"Conflicting SHA-256 entries for {asset_name} in SHA256SUMS.txt")
-    return matches[0]
+    normalized = text.replace("\r\n", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    if not normalized or "\r" in normalized or "\n" in normalized:
+        raise ValueError("SHA256SUMS.txt must contain exactly one non-empty line")
+    match = SHA256SUMS_LINE_RE.fullmatch(normalized)
+    if match is None:
+        raise ValueError(f"Malformed SHA256SUMS.txt line: {normalized!r}")
+    if match.group(2) != asset_name:
+        raise ValueError(
+            f"SHA256SUMS.txt entry is for {match.group(2)!r}, expected {asset_name!r}"
+        )
+    return match.group(1)
 
 
 def validate_native_binary_bytes(data: bytes, *, asset_name: str = NATIVE_ASSET_NAME) -> None:
@@ -363,8 +366,15 @@ def extract_expected_sha256(
     asset_name: str,
     *,
     fetch_asset_text: Callable[[str], str] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> str:
-    """Resolve expected SHA-256 from release body or a companion ``.sha256`` asset."""
+    """Resolve expected SHA-256 from companion ``.sha256`` asset or release body.
+
+    Companion assets are authoritative when present: if one exists but cannot
+    be fetched or fails strict parsing, raise instead of silently falling back
+    to free-form release notes. Release-body parsing is only used when no
+    companion checksum asset exists.
+    """
     release = _require_release_mapping(release)
     asset_name = _validate_asset_name(asset_name)
     body_raw = release.get("body")
@@ -373,34 +383,74 @@ def extract_expected_sha256(
     body = str(body_raw or "")
     assets = _require_release_assets(release)
     sha_suffixes = (".sha256", ".sha256.txt", ".sha256sum")
+    companion_priority = [
+        f"{asset_name}.sha256",
+        f"{asset_name}.sha256.txt",
+        f"{asset_name}.sha256sum",
+    ]
     candidates: list[str] = []
     for asset in assets:
         name = str(asset.get("name") or "")
-        lowered = name.lower()
-        if lowered.endswith(sha_suffixes) and lowered.startswith(asset_name.lower()):
+        if name in companion_priority:
             candidates.append(name)
+    if not candidates:
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            lowered = name.lower()
+            if lowered.endswith(sha_suffixes) and lowered.startswith(asset_name.lower()):
+                candidates.append(name)
     if not candidates:
         candidates = [
             str(asset.get("name") or "")
             for asset in assets
             if str(asset.get("name") or "").lower().endswith(sha_suffixes)
         ]
-    # Prefer the companion <checkpoint>.sha256 asset when present so release
-    # asset alignment is authoritative over free-form release notes.
-    if fetch_asset_text is not None:
+    candidates = sorted(
+        set(candidates),
+        key=lambda name: (
+            companion_priority.index(name) if name in companion_priority else 99,
+            name,
+        ),
+    )
+    if candidates:
+        if fetch_asset_text is None:
+            raise ValueError(
+                f"Companion SHA-256 asset(s) present for {asset_name} ({', '.join(candidates)}) "
+                "but no fetch callback is available; refusing release-body fallback"
+            )
+        failures: list[str] = []
         for name in candidates:
             try:
                 text = fetch_asset_text(name)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - report every fetch failure clearly
+                message = f"{name}: download failed: {type(exc).__name__}: {exc}"
+                failures.append(message)
+                if log is not None:
+                    log(f"[release] WARN companion checksum {message}")
                 continue
-            expected = parse_sha256_from_text(text, asset_name)
-            if expected:
-                return expected
+            try:
+                expected = parse_sha256sums_text(text, asset_name)
+            except ValueError as exc:
+                message = f"{name}: {exc}"
+                failures.append(message)
+                if log is not None:
+                    log(f"[release] WARN companion checksum rejected: {message}")
+                continue
+            if log is not None:
+                log(f"[release] SHA-256 verified from companion checksum asset: {name}")
+            return expected
+        raise ValueError(
+            f"Companion SHA-256 asset verification failed for {asset_name}: "
+            + "; ".join(failures)
+        )
     expected = parse_sha256_from_text(body, asset_name)
     if expected:
+        if log is not None:
+            log(f"[release] SHA-256 resolved from release notes for {asset_name}")
         return expected
     raise ValueError(
-        f"Could not find expected SHA-256 for {asset_name} in release body or .sha256 asset"
+        f"Could not find expected SHA-256 for {asset_name} in companion .sha256 "
+        "asset or release body"
     )
 
 
@@ -422,7 +472,7 @@ def sync_checkpoint_from_release(
     asset_name = _validate_asset_name(asset.get("name"))
     checkpoint_path = repo / "artifacts" / asset_name
     expected = extract_expected_sha256(
-        release, asset_name, fetch_asset_text=fetch_asset_text
+        release, asset_name, fetch_asset_text=fetch_asset_text, log=log
     )
 
     local_sha = sha256_file(checkpoint_path) if checkpoint_path.is_file() else None
@@ -1127,13 +1177,44 @@ def _dry_run_plan(
         "build only when --native-source local/--rebuild-native or after logged artifact "
         "validation failure"
     )
-    if native_path.is_file() and not args.rebuild_native and args.native_source == "auto":
-        log(f"[dry-run] native extension already present (skip): {native_path}")
-    else:
+    if args.rebuild_native or args.native_source == "local":
         bootstrap_native(
             repo_dir,
             None,
-            rebuild_native=args.rebuild_native or args.native_source == "local",
+            rebuild_native=True,
+            dry_run=True,
+            log=log,
+        )
+    elif args.native_source == "release":
+        log(
+            "[dry-run] native policy (--native-source release): requires verified release "
+            "prebuilt _native.pyd + SHA256SUMS.txt; no local cargo build fallback"
+        )
+        if native_path.is_file():
+            log(
+                f"[dry-run] existing {native_path} would only be accepted after release "
+                "SHA256SUMS.txt verification"
+            )
+        else:
+            log(
+                "[dry-run] would download release prebuilt _native.pyd + SHA256SUMS.txt, "
+                "verify strict single-line SHA-256 and PE x86_64 policy, then atomically "
+                "install; missing/invalid artifact fails instead of building locally"
+            )
+    elif native_path.is_file():
+        log(
+            f"[dry-run] native extension already present (release prebuilt verification "
+            f"still preferred; local fallback not planned): {native_path}"
+        )
+    else:
+        log(
+            "[dry-run] release prebuilt preferred; local cargo build fallback plan "
+            "(logged fallback only if release artifact missing/invalid):"
+        )
+        bootstrap_native(
+            repo_dir,
+            None,
+            rebuild_native=False,
             dry_run=True,
             log=log,
         )

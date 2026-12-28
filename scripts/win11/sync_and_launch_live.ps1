@@ -380,12 +380,33 @@ function Test-PathUnderRoot {
     }
 }
 
+function Parse-CheckpointSha256File {
+    param(
+        [string]$Path,
+        [string]$AssetName
+    )
+    if (-not $Path -or -not $AssetName) { return $null }
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try {
+        $raw = [System.IO.File]::ReadAllText($Path)
+        $line = $raw.TrimEnd([char[]]@("`r", "`n"))
+        if (-not $line) { return $null }
+        if ($line -match '[\r\n]') { return $null }
+        $escaped = [regex]::Escape($AssetName)
+        if ($line -notmatch ("^([0-9a-fA-F]{64})  " + $escaped + "$")) { return $null }
+        return $Matches[1].ToLowerInvariant()
+    } catch {
+        return $null
+    }
+}
+
 function Test-CheckpointFile {
     param(
         [string]$Path,
         [long]$ExpectedSize = 0,
         [string]$ExpectedDigest = ""
     )
+    if (-not $ExpectedDigest -or ($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$')) { return $false }
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
     try {
         $length = (Get-Item -LiteralPath $Path).Length
@@ -394,15 +415,184 @@ function Test-CheckpointFile {
     }
     if ($length -le 0) { return $false }
     if (($ExpectedSize -gt 0) -and ($length -ne $ExpectedSize)) { return $false }
-    if ($ExpectedDigest) {
-        try {
-            $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-        } catch {
-            return $false
-        }
-        if ($hash -ne $ExpectedDigest.ToLowerInvariant()) { return $false }
+    try {
+        $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    } catch {
+        return $false
     }
+    if ($hash -ne $ExpectedDigest.ToLowerInvariant()) { return $false }
     return $true
+}
+
+function Resolve-NewestLocalCheckpoint {
+    if (-not (Test-Path -LiteralPath $script:ArtifactsDir)) {
+        return $null
+    }
+    try {
+        $files = @(
+            Get-ChildItem -LiteralPath $script:ArtifactsDir -File -Filter "*.pt" -ErrorAction SilentlyContinue |
+                Where-Object { $_.Length -gt 0 } |
+                Sort-Object LastWriteTimeUtc, Name
+        )
+        if ($files.Count -eq 0) {
+            return $null
+        }
+        $artifactsRoot = [System.IO.Path]::GetFullPath($script:ArtifactsDir)
+        for ($i = $files.Count - 1; $i -ge 0; $i--) {
+            $candidate = [string]$files[$i].FullName
+            $candidateName = [System.IO.Path]::GetFileName($candidate)
+            if (-not (Test-SafeAssetName -Name $candidateName)) { continue }
+            if (-not (Test-PathUnderRoot -Candidate $candidate -Root $artifactsRoot)) { continue }
+            $sidecarPath = $candidate + ".sha256"
+            $sidecarDigest = Parse-CheckpointSha256File -Path $sidecarPath -AssetName $candidateName
+            if (-not $sidecarDigest) {
+                Write-LiveLog "WARN" ("refusing unverified local checkpoint without valid companion .sha256: " + $candidateName)
+                continue
+            }
+            if (Test-CheckpointFile -Path $candidate -ExpectedDigest $sidecarDigest) {
+                return $candidate
+            }
+            Write-LiveLog "WARN" ("refusing local checkpoint failing SHA-256 verification against companion .sha256: " + $candidateName)
+        }
+        return $null
+    } catch {
+        return $null
+    }
+}
+
+function Sync-ReleaseCheckpoint {
+    param([hashtable]$ReleaseInfo)
+    if ($null -eq $ReleaseInfo) {
+        return (Resolve-NewestLocalCheckpoint)
+    }
+    $asset = [string]$ReleaseInfo.Asset
+    $tag = [string]$ReleaseInfo.Tag
+    if (-not (Test-SafeReleaseTag -Tag $tag) -or -not (Test-SafeAssetName -Name $asset)) {
+        Write-LiveLog "WARN" ("rejected unsafe release tag/asset metadata: " + $tag + "/" + $asset + "; falling back to verified local .pt under artifacts")
+        return (Resolve-NewestLocalCheckpoint)
+    }
+    $expectedSize = 0
+    if ($ReleaseInfo.ContainsKey("Size")) {
+        try { $expectedSize = [long]$ReleaseInfo.Size } catch { $expectedSize = 0 }
+    }
+    $expectedDigest = ""
+    if ($ReleaseInfo.ContainsKey("Digest")) {
+        $digestText = ([string]$ReleaseInfo.Digest).Trim()
+        if ($digestText.StartsWith("sha256:")) { $digestText = $digestText.Substring(7) }
+        if ($digestText -match '^[0-9a-fA-F]{64}$') { $expectedDigest = $digestText.ToLowerInvariant() }
+    }
+    $shaAsset = ""
+    if ($ReleaseInfo.ContainsKey("ShaAsset")) {
+        $candidateSha = [string]$ReleaseInfo.ShaAsset
+        if ($candidateSha -and (Test-SafeShaAssetName -Name $candidateSha)) {
+            $shaAsset = $candidateSha
+        }
+    }
+    if (-not (Test-Path -LiteralPath $script:ArtifactsDir)) {
+        New-Item -ItemType Directory -Path $script:ArtifactsDir -Force | Out-Null
+    }
+    $artifactsRoot = [System.IO.Path]::GetFullPath($script:ArtifactsDir)
+    $final = [System.IO.Path]::GetFullPath((Join-Path $artifactsRoot $asset))
+    if (-not (Test-PathUnderRoot -Candidate $final -Root $artifactsRoot) -or ([System.IO.Path]::GetFileName($final) -ne $asset)) {
+        Write-LiveLog "WARN" ("resolved checkpoint path escapes artifacts root: " + $asset + "; falling back to verified local .pt under artifacts")
+        return (Resolve-NewestLocalCheckpoint)
+    }
+    if ($script:DryRun) {
+        if ($expectedDigest) {
+            Write-LiveLog "DRYRUN" ("would verify local " + $asset + " or download release checkpoint " + $tag + "/" + $asset + " into artifacts\.tmp, require SHA-256 " + $expectedDigest + ", then atomic rename to artifacts\" + $asset)
+        } elseif ($shaAsset) {
+            Write-LiveLog "DRYRUN" ("would download checkpoint SHA-256 asset " + $shaAsset + " and require a verified digest before installing " + $asset + "; missing/invalid digest fails this checkpoint path")
+        } else {
+            Write-LiveLog "ERROR" ("refusing unverified checkpoint " + $asset + " during dry-run: no release digest metadata and no valid companion .sha256 asset")
+        }
+        return (Resolve-NewestLocalCheckpoint)
+    }
+    $stagingDir = Join-Path $script:ArtifactsDir ".tmp"
+    $stagingRoot = [System.IO.Path]::GetFullPath($stagingDir)
+    $stagedPath = [System.IO.Path]::GetFullPath((Join-Path $stagingRoot $asset))
+    if (-not (Test-PathUnderRoot -Candidate $stagedPath -Root $stagingRoot)) {
+        Write-LiveLog "WARN" ("staging checkpoint path escapes staging root: " + $asset + "; falling back to verified local .pt under artifacts")
+        return (Resolve-NewestLocalCheckpoint)
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        if (-not (Test-Path -LiteralPath $stagingDir)) {
+            New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+        }
+        if (-not $expectedDigest -and $shaAsset) {
+            $stagedSha = [System.IO.Path]::GetFullPath((Join-Path $stagingRoot $shaAsset))
+            if (-not (Test-PathUnderRoot -Candidate $stagedSha -Root $stagingRoot)) {
+                Write-LiveLog "ERROR" ("staging checksum asset path escapes staging root: " + $shaAsset)
+            } else {
+                if ($null -eq (Get-Command gh -ErrorAction SilentlyContinue)) {
+                    Write-LiveLog "ERROR" ("gh not found; cannot fetch checksum asset " + $shaAsset + " for checkpoint " + $asset)
+                } else {
+                    $shaDownload = @(& gh release download --pattern $shaAsset --dir $stagingDir --clobber -- $tag 2>&1)
+                    $shaExit = $LASTEXITCODE
+                    if ($shaExit -ne 0 -or -not (Test-Path -LiteralPath $stagedSha)) {
+                        Write-LiveLog "ERROR" ("gh release download failed for checksum asset " + $shaAsset + " (exit=" + $shaExit + ")")
+                    } else {
+                        $parsedSha = Parse-CheckpointSha256File -Path $stagedSha -AssetName $asset
+                        if ($parsedSha) {
+                            $expectedDigest = $parsedSha
+                            Write-LiveLog "INFO" ("resolved checkpoint SHA-256 from release asset " + $shaAsset)
+                        } else {
+                            Write-LiveLog "ERROR" ("failed strict SHA-256 parse of checkpoint checksum asset " + $shaAsset + " for " + $asset)
+                        }
+                    }
+                }
+            }
+        }
+        if (-not $expectedDigest) {
+            Write-LiveLog "ERROR" ("refusing unverified checkpoint " + $asset + ": no valid release digest metadata or .sha256 asset; not downloading, installing, or accepting unverified file")
+            return (Resolve-NewestLocalCheckpoint)
+        }
+        if (Test-Path -LiteralPath $final) {
+            if (Test-CheckpointFile -Path $final -ExpectedSize $expectedSize -ExpectedDigest $expectedDigest) {
+                Write-LiveLog "INFO" ("checkpoint already present locally and SHA-256 verified: " + $asset)
+                return $final
+            }
+            Write-LiveLog "WARN" ("existing local checkpoint failed verified size/SHA-256 validation; refusing unverified file and attempting release download: " + $asset)
+        }
+        if ($null -eq (Get-Command gh -ErrorAction SilentlyContinue)) {
+            Write-LiveLog "WARN" "gh not found for checkpoint download; falling back to verified local .pt under artifacts"
+            return (Resolve-NewestLocalCheckpoint)
+        }
+        if (Test-Path -LiteralPath $stagedPath) {
+            Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+        }
+        $downloadOutput = @(& gh release download --pattern $asset --dir $stagingDir --clobber -- $tag 2>&1)
+        $downloadExit = $LASTEXITCODE
+        if ($downloadExit -ne 0 -or -not (Test-Path -LiteralPath $stagedPath)) {
+            Write-LiveLog "WARN" ("gh release download failed for " + $tag + "/" + $asset + " (exit=" + $downloadExit + "); falling back to verified local .pt under artifacts")
+            return (Resolve-NewestLocalCheckpoint)
+        }
+        if (-not (Test-CheckpointFile -Path $stagedPath -ExpectedSize $expectedSize -ExpectedDigest $expectedDigest)) {
+            Write-LiveLog "WARN" ("downloaded checkpoint failed verified size/SHA-256 validation for " + $asset + "; discarding and falling back to verified local .pt under artifacts")
+            Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
+            return (Resolve-NewestLocalCheckpoint)
+        }
+        # Atomic rename within artifacts\ (same volume): artifacts\.tmp\<asset> -> artifacts\<asset>
+        if (Test-Path -LiteralPath $final) {
+            Remove-Item -LiteralPath $final -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::Move($stagedPath, $final)
+        Write-LiveLog "INFO" ("downloaded verified checkpoint " + $asset + " from release " + $tag + " (SHA-256 " + $expectedDigest + "; atomic rename .tmp -> artifacts)")
+        return $final
+    } catch {
+        Write-LiveLog "WARN" ("checkpoint download failed safely; falling back to verified local .pt under artifacts: " + $_.Exception.Message)
+        return (Resolve-NewestLocalCheckpoint)
+    } finally {
+        $ErrorActionPreference = $prevEap
+        try {
+            if (Test-Path -LiteralPath $stagingDir) {
+                Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            # Best-effort cleanup only.
+        }
+    }
 }
 
 function Get-LatestReleasePlan {
@@ -517,7 +707,7 @@ function Get-LatestReleasePlan {
         $selected = @($candidates | Sort-Object Uploaded, Name)[-1]
         $selectedShaAsset = ""
         foreach ($shaName in $shaAssets) {
-            if (($shaName -eq ([string]$selected.Name + ".sha256")) -or ($shaName -eq ([string]$selected.Name + ".sha256.txt"))) {
+            if ($shaName -eq ([string]$selected.Name + ".sha256")) {
                 $selectedShaAsset = $shaName
                 break
             }
@@ -739,6 +929,7 @@ function Sync-ReleaseNative {
         Write-LiveLog "WARN" "prebuilt native staging path escapes staging root; falling back to local rebuild gate"
         return @{ Installed = $false; Verified = $false; Reason = "unsafe-staging" }
     }
+    $tmpNative = ""
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
@@ -760,9 +951,10 @@ function Sync-ReleaseNative {
             Write-LiveLog "WARN" ("gh release download failed for " + $tag + "/SHA256SUMS.txt; falling back to local rebuild gate")
             return @{ Installed = $false; Verified = $false; Reason = "sums-download-failed" }
         }
-        $sumsText = [System.IO.File]::ReadAllText($stagedSums).Trim()
-        if ($sumsText -notmatch '^([0-9a-fA-F]{64})  _native\.pyd$') {
-            Write-LiveLog "WARN" "release SHA256SUMS.txt failed strict format validation; falling back to local rebuild gate"
+        $rawSumsText = [System.IO.File]::ReadAllText($stagedSums)
+        $sumsText = $rawSumsText.TrimEnd([char[]]@("`r", "`n"))
+        if (-not $sumsText -or ($sumsText -match '[\r\n]') -or ($sumsText -notmatch '^([0-9a-f]{64})  _native\.pyd$')) {
+            Write-LiveLog "WARN" "release SHA256SUMS.txt failed strict single-line format validation; falling back to local rebuild gate"
             return @{ Installed = $false; Verified = $false; Reason = "bad-sums-format" }
         }
         $expectedNativeSha = $Matches[1].ToLowerInvariant()
@@ -831,6 +1023,9 @@ function Sync-ReleaseNative {
     } finally {
         $ErrorActionPreference = $prevEap
         try {
+            if ($tmpNative -and (Test-Path -LiteralPath $tmpNative)) {
+                Remove-Item -LiteralPath $tmpNative -Force -ErrorAction SilentlyContinue
+            }
             if (Test-Path -LiteralPath $stagingDir) {
                 Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
             }
@@ -1083,6 +1278,8 @@ function Invoke-ConditionalNativeRebuild {
     Write-LiveLog "INFO" ("native rebuild start: reason=" + $Decision.Reason + " crates=" + $Decision.CratesHash)
     $oldPyo3 = [Environment]::GetEnvironmentVariable("PYO3_PYTHON")
     $prevEap = $ErrorActionPreference
+    $tmpNative = ""
+    $tmpStamp = ""
     try {
         if ($PythonExe -and ($PythonExe -ne "python")) {
             [Environment]::SetEnvironmentVariable("PYO3_PYTHON", $PythonExe, "Process")
@@ -1142,6 +1339,16 @@ function Invoke-ConditionalNativeRebuild {
         return $false
     } finally {
         $ErrorActionPreference = $prevEap
+        try {
+            if ($tmpNative -and (Test-Path -LiteralPath $tmpNative)) {
+                Remove-Item -LiteralPath $tmpNative -Force -ErrorAction SilentlyContinue
+            }
+            if ($tmpStamp -and (Test-Path -LiteralPath $tmpStamp)) {
+                Remove-Item -LiteralPath $tmpStamp -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            # Best-effort cleanup only.
+        }
         if ([string]::IsNullOrEmpty($oldPyo3)) {
             Remove-Item Env:PYO3_PYTHON -ErrorAction SilentlyContinue
         } else {

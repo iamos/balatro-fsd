@@ -8,7 +8,7 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 
 - **Git history stays binary-free**: large `.pt` checkpoints, `artifacts/`, and
   built native extensions are never committed. They are distributed as GitHub
-  Release assets (`gh release create <tag> <checkpoint>.pt`).
+  Release assets (`gh release create <tag> <checkpoint>.pt <checkpoint>.pt.sha256`).
 - **Checkpoints**: `.pt` milestone checkpoints are attached to the GitHub
   Release for the corresponding release tag together with a companion
   `<checkpoint>.sha256` asset (for example `entity_token_v36a_seg6.pt` +
@@ -28,12 +28,15 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   ```
 
   `scripts/win11/bootstrap_win11.py` and `scripts/win11/sync_and_launch_live.ps1`
-  prefer the companion `.sha256` asset over free-form release notes, verify the
-  SHA-256, download to a same-directory temp file, re-verify, and atomically
-  replace `artifacts/<checkpoint>.pt`. A missing/mismatched checksum fails
-  clearly instead of installing an unverified checkpoint; the background
-  launcher falls back to the newest local `.pt` only after logging the
-  failure/offline condition.
+  prefer the companion `.sha256` asset over free-form release notes, require a
+  non-empty verified SHA-256, download to a same-directory temp file, re-verify,
+  and atomically replace `artifacts/<checkpoint>.pt`. A missing/mismatched
+  checksum fails that checkpoint path clearly instead of installing, moving, or
+  accepting an unverified `.pt` (the launcher never labels a checkpoint
+  validated without a digest). The background launcher may fall back only to a
+  local `artifacts/<checkpoint>.pt` that has a valid companion
+  `artifacts/<checkpoint>.pt.sha256` (same strict single-line format); local
+  checkpoints without a verified sidecar are refused with a warning.
 - **Native extension asset alignment**: every Windows release that ships
   `_native.pyd` must also ship `SHA256SUMS.txt` (exactly one line for
   `_native.pyd`, format below). Windows bootstrap/launcher prefer this verified
@@ -69,13 +72,16 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   - `CARGO_NET_OFFLINE=true` with `--offline` after `cargo fetch --locked`, so
     the release build itself performs no network access.
 - **Checksum format**: `SHA256SUMS.txt` contains exactly one ASCII LF-terminated
-  line with two spaces between hash and filename:
+  line with a lowercase SHA-256 hex digest, two spaces, and the filename:
 
   ```text
   <64-character lowercase SHA-256 hex>  _native.pyd
   ```
 
-  This format is directly compatible with `sha256sum -c SHA256SUMS.txt`.
+  Exactly one entry is required; blank/extra lines, unknown filenames, uppercase
+  hex, and `*` binary markers are rejected consistently by the release
+  workflow, `bootstrap_win11.py`, and `sync_and_launch_live.ps1`. This format is
+  directly compatible with `sha256sum -c SHA256SUMS.txt`.
 
 ## 2. Workflow Triggers, Jobs, and Permissions
 
@@ -119,8 +125,10 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 ### Manual / tag flow
 
 ```bash
-# 1. Create the release and attach checkpoints manually (never auto-created).
-gh release create <tag> artifacts/<checkpoint>.pt --title "<tag>" --notes "<release notes>"
+# 1. Create the release and attach checkpoints + companion checksums manually
+#    (never auto-created).
+gh release create <tag> artifacts/<checkpoint>.pt artifacts/<checkpoint>.pt.sha256 \
+  --title "<tag>" --notes "<release notes>"
 
 # 2. Push the release tag (matches v*-release-* or v39*), or trigger the
 #    workflow manually for artifact-only builds:
@@ -177,10 +185,12 @@ The target location inside the repository checkout is
    `src/balatro_fsd/_native.pyd`. Local Cargo rebuild is an explicit/logged
    fallback only (`--rebuild-native`, `--native-source local`, or after
    reported validation failure/absence).
-2. **Checkpoint**: prefer release `<checkpoint>.pt` + `<checkpoint>.pt.sha256`
+2. **Checkpoint**: require release digest metadata or companion
+   `<checkpoint>.pt.sha256` (strict single-line `<sha256>  <checkpoint>.pt`)
    verification into `artifacts/<checkpoint>.pt` (temp + re-verify + atomic
-   replace). Local `artifacts/*.pt` is used only when already verified or when
-   an offline/validation failure is logged (background launcher).
+   replace). Missing/invalid digest refuses that checkpoint path; local
+   `artifacts/*.pt` fallback is accepted only with a verified companion
+   `<checkpoint>.pt.sha256` sidecar and logged offline/validation fallback.
 3. **Python runtime**: Python 3.14 virtualenv with pinned `torch==2.16.0`
    (CUDA index `cu132` when `nvidia-smi` detects a GPU, otherwise CPU index)
    and `numpy==2.5.4`; bootstrap verifies installed versions and fails on drift.

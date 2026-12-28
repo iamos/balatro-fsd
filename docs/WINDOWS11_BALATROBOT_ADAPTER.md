@@ -177,9 +177,13 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 2. 작업 트리가 깨끗할 때만(`git status --porcelain` 비어 있음) `git pull --ff-only origin main`을 시도하고,
    실패/오프라인은 경고 로그 후 계속 진행합니다.
 3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `<ckpt>.pt` +
-   `<ckpt>.pt.sha256`(또는 release asset digest) 자산을 검증해 `artifacts\`에 없거나 불일치하면
-   `gh release download <tag> ... --dir artifacts\.tmp` 후 검증/atomic rename으로 배치합니다.
-   검증 실패/offline(오프라인)/gh 부재 시 경고 로그 후 `artifacts\`에서 가장 최신 로컬 `.pt`로 fallback합니다.
+   `<ckpt>.pt.sha256`(또는 release asset digest) 자산으로 **비어 있지 않은 SHA-256을 반드시 확보**해
+   검증한 뒤 `artifacts\`에 없거나 불일치하면 `gh release download <tag> ... --dir artifacts\.tmp`
+   후 검증/atomic rename으로 배치합니다. digest 메타데이터와 `.sha256` 자산이 모두 없거나
+   다운로드/파싱/검증에 실패하면 해당 체크포인트 경로를 ERROR로 거부하고 unverified `.pt`를
+   설치·이동·수용하지 않습니다. fallback은 companion `<ckpt>.pt.sha256`으로 SHA-256이 검증된
+   로컬 `.pt`만 허용하며(검증 없는 로컬 파일은 경고 후 거부), 검증 실패/offline(오프라인)/gh
+   부재 시 경고 로그 후 그 검증된 로컬 `.pt`로만 fallback합니다.
 4. Release에 `_native.pyd` + `SHA256SUMS.txt`가 있으면 먼저 다운로드해 SHA-256, PE x86_64,
    `PyInit__native`(금지 `heuristic-v3` 부재)를 검증하고 temp 파일 -> `src\balatro_fsd\_native.pyd`
    원자적 교체로 설치합니다. 검증 성공 시 로컬 빌드를 건너뜁니다.

@@ -342,6 +342,7 @@ function Install-LovelyInjector {
         return
     }
     $stagingDir = $null
+    $tmpLovely = $null
     try {
         $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
@@ -375,6 +376,9 @@ function Install-LovelyInjector {
         Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force
         Write-Step "Installed pinned Lovely Injector $($script:PinnedLovelyTag): $lovelyTarget"
     } finally {
+        if ($tmpLovely -and (Test-Path -LiteralPath $tmpLovely)) {
+            Remove-Item -LiteralPath $tmpLovely -Force -ErrorAction SilentlyContinue
+        }
         if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -593,12 +597,30 @@ function Install-FsdModDirectory {
         [string]$ManifestName
     )
     $sourceDir = Join-Path (Join-Path $RepoRoot "mods") $ModFolder
+    $targetDir = Join-Path $ModsDir $ModFolder
+    $targetManifestPath = Join-Path $targetDir $ManifestName
+    if ($script:DryRun) {
+        if (-not (Test-Path -LiteralPath $sourceDir)) {
+            Write-DryRun "checkout not present yet; would install $ModFolder from $sourceDir into $targetDir after clone and verify manifest id/version"
+            return
+        }
+        $dryManifestPath = Join-Path $sourceDir $ManifestName
+        if (-not (Test-Path -LiteralPath $dryManifestPath)) {
+            Write-DryRun "would install/verify $ModFolder from $sourceDir into $targetDir (source manifest $ManifestName missing)"
+            return
+        }
+        try {
+            $dryManifest = Read-ModManifest -Path $dryManifestPath
+            Write-DryRun "would install $ModFolder version $($dryManifest.version) (id $($dryManifest.id)) from $sourceDir into $targetDir and verify manifest id/version"
+        } catch {
+            Write-DryRun "would install/verify $ModFolder from $sourceDir into $targetDir (source manifest unreadable: $($_.Exception.Message))"
+        }
+        return
+    }
     if (-not (Test-Path -LiteralPath $sourceDir)) {
         throw "Repository mod directory not found: $sourceDir"
     }
     $sourceManifest = Read-ModManifest -Path (Join-Path $sourceDir $ManifestName)
-    $targetDir = Join-Path $ModsDir $ModFolder
-    $targetManifestPath = Join-Path $targetDir $ManifestName
     $needsCopy = $true
     if (Test-Path -LiteralPath $targetManifestPath) {
         try {
@@ -614,10 +636,6 @@ function Install-FsdModDirectory {
     }
     if (-not $needsCopy) {
         Write-Step "$ModFolder already installed (verified version $($sourceManifest.version), id $($sourceManifest.id)): $targetDir"
-        return
-    }
-    if ($script:DryRun) {
-        Write-DryRun "would install $ModFolder $($sourceManifest.version) from $sourceDir into $targetDir and verify manifest id/version"
         return
     }
     $stagingDir = $null

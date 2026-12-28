@@ -108,14 +108,25 @@ class NativeReleasePrebuiltTest(unittest.TestCase):
             digest,
         )
         self.assertEqual(
-            self.mod.parse_sha256sums_text(f"{digest.upper()} *_native.pyd\r\n", "_native.pyd"),
+            self.mod.parse_sha256sums_text(f"{digest}  _native.pyd\r\n", "_native.pyd"),
+            digest,
+        )
+        self.assertEqual(
+            self.mod.parse_sha256sums_text(f"{digest}  _native.pyd", "_native.pyd"),
             digest,
         )
         for bad in (
             "",
+            "\n",
             "not a checksum line\n",
             f"{digest} _native.pyd\n",
+            f"{digest} *_native.pyd\n",
             f"{digest}  other.pyd\n",
+            f"{digest.upper()}  _native.pyd\n",
+            f"\n{digest}  _native.pyd\n",
+            f"{digest}  _native.pyd\n\n",
+            f"{digest}  _native.pyd\n{('c' * 64)}  other.pyd\n",
+            f"{digest}  _native.pyd\n{digest}  _native.pyd\n",
             f"{digest}  _native.pyd\n{('c' * 64)}  _native.pyd\n",
         ):
             with self.assertRaises(ValueError, msg=repr(bad)):
@@ -298,6 +309,114 @@ class NativeReleasePrebuiltTest(unittest.TestCase):
             self.assertFalse(info["downloaded"])
             self.assertEqual(info["expected_sha256"], CHECKPOINT_SHA)
             self.assertEqual(fetched, [f"{ASSET_NAME}.sha256"])
+
+    def test_companion_checksum_failure_does_not_silently_fallback_to_body(self) -> None:
+        release = {
+            "tagName": "v-test",
+            "body": f"checkpoint {ASSET_NAME} SHA-256: {CHECKPOINT_SHA}",
+            "assets": [
+                {"name": ASSET_NAME, "size": len(CHECKPOINT_BYTES)},
+                {"name": f"{ASSET_NAME}.sha256", "size": 100},
+            ],
+        }
+        logs: list[str] = []
+        with self.assertRaises(ValueError) as ctx:
+            self.mod.extract_expected_sha256(
+                release,
+                ASSET_NAME,
+                fetch_asset_text=lambda _name: "malformed checksum text",
+                log=logs.append,
+            )
+        self.assertIn("Companion SHA-256 asset verification failed", str(ctx.exception))
+        self.assertTrue(any("companion checksum rejected" in line for line in logs))
+
+        logs.clear()
+        with self.assertRaises(ValueError) as ctx2:
+            self.mod.extract_expected_sha256(
+                release,
+                ASSET_NAME,
+                fetch_asset_text=lambda _name: (_ for _ in ()).throw(RuntimeError("offline")),
+                log=logs.append,
+            )
+        self.assertIn("download failed", str(ctx2.exception))
+        self.assertTrue(any("download failed" in line for line in logs))
+
+        # Companion asset present but no fetch callback also refuses body fallback.
+        with self.assertRaises(ValueError) as ctx3:
+            self.mod.extract_expected_sha256(release, ASSET_NAME)
+        self.assertIn("refusing release-body fallback", str(ctx3.exception))
+
+        # Valid strict companion checksum is accepted and logged.
+        logs.clear()
+        expected = self.mod.extract_expected_sha256(
+            release,
+            ASSET_NAME,
+            fetch_asset_text=lambda _name: f"{CHECKPOINT_SHA}  {ASSET_NAME}\n",
+            log=logs.append,
+        )
+        self.assertEqual(expected, CHECKPOINT_SHA)
+        self.assertTrue(
+            any("SHA-256 verified from companion checksum asset" in line for line in logs)
+        )
+
+    def test_sync_checkpoint_fails_when_companion_sha_asset_invalid(self) -> None:
+        release = {
+            "tagName": "v-test",
+            "body": f"checkpoint {ASSET_NAME} SHA-256: {CHECKPOINT_SHA}",
+            "assets": [
+                {"name": ASSET_NAME, "size": len(CHECKPOINT_BYTES)},
+                {"name": f"{ASSET_NAME}.sha256", "size": 100},
+            ],
+        }
+        logs: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            with self.assertRaises(ValueError):
+                self.mod.sync_checkpoint_from_release(
+                    repo,
+                    release,
+                    download_asset=_raise_download,
+                    fetch_asset_text=lambda _name: f"{CHECKPOINT_SHA} *_native-downloaded.pt\n",
+                    log=logs.append,
+                )
+            self.assertFalse((repo / "artifacts" / ASSET_NAME).exists())
+            self.assertTrue(any("companion checksum rejected" in line for line in logs))
+
+    def test_bootstrap_dry_run_native_source_release_prints_release_plan_only(self) -> None:
+        import os
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            env = os.environ.copy()
+            env["PATH"] = ""
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(BOOTSTRAP_PATH),
+                    "--repo-dir",
+                    str(repo),
+                    "--dry-run",
+                    "--native-source",
+                    "release",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            output = proc.stdout + proc.stderr
+            self.assertIn("--native-source release", output)
+            self.assertIn("no local cargo build fallback", output)
+            self.assertIn("would download release prebuilt _native.pyd", output)
+            self.assertNotIn("PYO3_PYTHON=", output)
+            self.assertFalse((repo / ".venv").exists())
+            self.assertFalse((repo / "src").exists())
 
     def test_pinned_runtime_versions_and_verify_failures(self) -> None:
         self.assertEqual(self.mod.PYTHON_VERSION, "3.14")
@@ -642,6 +761,165 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         self.assertIn("start_balatrobot_server.ps1", adapter_doc)
         self.assertIn("start_balatrobot_server.ps1", readme)
         self.assertIn("health", adapter_doc.lower())
+
+    def test_checkpoint_integrity_powershell_strict_contracts(self) -> None:
+        from tests.unit.test_win11_live_autolaunch import _extract_ps_function
+
+        launcher = LAUNCHER_PS1.read_text(encoding="utf-8")
+        install = INSTALL_PS1.read_text(encoding="utf-8")
+        release_doc = RELEASE_DOC.read_text(encoding="utf-8")
+
+        checkpoint_fn = _extract_ps_function(launcher, "Test-CheckpointFile")
+        guard = (
+            "if (-not $ExpectedDigest -or "
+            "($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$')) { return $false }"
+        )
+        self.assertIn(guard, checkpoint_fn)
+        self.assertLess(checkpoint_fn.index(guard), checkpoint_fn.index("Get-FileHash"))
+        self.assertIn("Get-FileHash -LiteralPath $Path -Algorithm SHA256", checkpoint_fn)
+        self.assertIn("$hash -ne $ExpectedDigest.ToLowerInvariant()", checkpoint_fn)
+
+        parse_fn = _extract_ps_function(launcher, "Parse-CheckpointSha256File")
+        self.assertIn("$raw.TrimEnd([char[]]@(\"`r\", \"`n\"))", parse_fn)
+        self.assertIn("if ($line -match '[\\r\\n]') { return $null }", parse_fn)
+        self.assertIn(
+            'if ($line -notmatch ("^([0-9a-fA-F]{64})  " + $escaped + "$")) { return $null }',
+            parse_fn,
+        )
+
+        local_fn = _extract_ps_function(launcher, "Resolve-NewestLocalCheckpoint")
+        self.assertIn("$sidecarPath = $candidate + \".sha256\"", local_fn)
+        self.assertIn(
+            "Parse-CheckpointSha256File -Path $sidecarPath -AssetName $candidateName",
+            local_fn,
+        )
+        self.assertIn(
+            "refusing unverified local checkpoint without valid companion .sha256",
+            local_fn,
+        )
+        self.assertIn(
+            "refusing local checkpoint failing SHA-256 verification against companion .sha256",
+            local_fn,
+        )
+        self.assertIn(
+            "Test-CheckpointFile -Path $candidate -ExpectedDigest $sidecarDigest", local_fn
+        )
+        self.assertNotIn("Test-CheckpointFile -Path $candidate)", local_fn)
+
+        sync_fn = _extract_ps_function(launcher, "Sync-ReleaseCheckpoint")
+        self.assertIn("Parse-CheckpointSha256File -Path $stagedSha -AssetName $asset", sync_fn)
+        self.assertIn("gh release download failed for checksum asset", sync_fn)
+        self.assertIn("failed strict SHA-256 parse of checkpoint checksum asset", sync_fn)
+        self.assertIn("refusing unverified checkpoint", sync_fn)
+        self.assertIn(
+            "no valid release digest metadata or .sha256 asset; not downloading, "
+            "installing, or accepting unverified file",
+            sync_fn,
+        )
+        self.assertIn(
+            "existing local checkpoint failed verified size/SHA-256 validation; "
+            "refusing unverified file",
+            sync_fn,
+        )
+        self.assertIn("checkpoint already present locally and SHA-256 verified", sync_fn)
+        self.assertIn("downloaded checkpoint failed verified size/SHA-256 validation", sync_fn)
+        self.assertIn("downloaded verified checkpoint", sync_fn)
+        # Refusal on missing digest precedes any release .pt download/move.
+        refusal_index = sync_fn.index("if (-not $expectedDigest) {")
+        self.assertLess(refusal_index, sync_fn.index("gh release download --pattern $asset"))
+        self.assertIn("return (Resolve-NewestLocalCheckpoint)", sync_fn[refusal_index:])
+        self.assertIn(
+            "Test-CheckpointFile -Path $final -ExpectedSize $expectedSize "
+            "-ExpectedDigest $expectedDigest",
+            sync_fn,
+        )
+        self.assertIn(
+            "Test-CheckpointFile -Path $stagedPath -ExpectedSize $expectedSize "
+            "-ExpectedDigest $expectedDigest",
+            sync_fn,
+        )
+        self.assertNotIn("Test-CheckpointFile -Path $final)", sync_fn)
+        self.assertNotIn("Test-CheckpointFile -Path $stagedPath)", sync_fn)
+        self.assertIn("no release digest metadata and no valid companion .sha256 asset", sync_fn)
+        self.assertIn(
+            "checkpoint download failed safely; falling back to verified local .pt", sync_fn
+        )
+        launch_fn = _extract_ps_function(launcher, "Get-LatestReleasePlan")
+        self.assertNotIn(".sha256.txt", launch_fn)
+        self.assertIn('$selected.Name + ".sha256"', launch_fn)
+
+        native_fn = _extract_ps_function(launcher, "Sync-ReleaseNative")
+        self.assertIn('$tmpNative = ""', native_fn)
+        self.assertLess(native_fn.index('$tmpNative = ""'), native_fn.index("try {"))
+        self.assertIn(
+            "Move-Item -LiteralPath $tmpNative -Destination $nativePath -Force", native_fn
+        )
+        self.assertIn("if ($tmpNative -and (Test-Path -LiteralPath $tmpNative))", native_fn)
+        self.assertGreater(
+            native_fn.index("if ($tmpNative -and (Test-Path -LiteralPath $tmpNative))"),
+            native_fn.index("Move-Item -LiteralPath $tmpNative -Destination $nativePath -Force"),
+        )
+        self.assertIn(
+            "$sumsText = $rawSumsText.TrimEnd([char[]]@(\"`r\", \"`n\"))", native_fn
+        )
+        self.assertIn("($sumsText -match '[\\r\\n]')", native_fn)
+        self.assertIn("($sumsText -notmatch '^([0-9a-f]{64})  _native\\.pyd$')", native_fn)
+        self.assertNotIn("[0-9a-fA-F]", native_fn)
+
+        rebuild_fn = _extract_ps_function(launcher, "Invoke-ConditionalNativeRebuild")
+        self.assertIn('$tmpNative = ""', rebuild_fn)
+        self.assertIn('$tmpStamp = ""', rebuild_fn)
+        move_native = "Move-Item -LiteralPath $tmpNative -Destination $Decision.NativePath -Force"
+        move_stamp = "Move-Item -LiteralPath $tmpStamp -Destination $Decision.StampPath -Force"
+        self.assertIn(move_native, rebuild_fn)
+        self.assertIn(move_stamp, rebuild_fn)
+        self.assertIn("if ($tmpNative -and (Test-Path -LiteralPath $tmpNative))", rebuild_fn)
+        self.assertIn("if ($tmpStamp -and (Test-Path -LiteralPath $tmpStamp))", rebuild_fn)
+        self.assertGreater(
+            rebuild_fn.index("if ($tmpNative -and (Test-Path -LiteralPath $tmpNative))"),
+            rebuild_fn.index(move_native),
+        )
+        self.assertGreater(
+            rebuild_fn.index("if ($tmpStamp -and (Test-Path -LiteralPath $tmpStamp))"),
+            rebuild_fn.index(move_stamp),
+        )
+
+        mod_fn = _extract_ps_function(install, "Install-FsdModDirectory")
+        dry_index = mod_fn.index("if ($script:DryRun) {")
+        self.assertLess(dry_index, mod_fn.index("Read-ModManifest"))
+        self.assertLess(dry_index, mod_fn.index('throw "Repository mod directory not found'))
+        self.assertIn("checkout not present yet; would install $ModFolder", mod_fn)
+        self.assertLess(
+            mod_fn.index("checkout not present yet"),
+            mod_fn.index("Read-ModManifest"),
+        )
+
+        lovely_fn = _extract_ps_function(install, "Install-LovelyInjector")
+        self.assertIn("$tmpLovely = $null", lovely_fn)
+        staging_decl = lovely_fn.index("$stagingDir = $null")
+        self.assertGreater(lovely_fn.index("$tmpLovely = $null"), staging_decl)
+        self.assertLess(
+            lovely_fn.index("$tmpLovely = $null"),
+            lovely_fn.index("try {", staging_decl),
+        )
+        self.assertIn(
+            "Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force", lovely_fn
+        )
+        self.assertIn(
+            "if ($tmpLovely -and (Test-Path -LiteralPath $tmpLovely))",
+            lovely_fn,
+        )
+        self.assertGreater(
+            lovely_fn.index("if ($tmpLovely -and (Test-Path -LiteralPath $tmpLovely))"),
+            lovely_fn.index("Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force"),
+        )
+        self.assertIn(
+            "gh release create <tag> artifacts/<checkpoint>.pt "
+            "artifacts/<checkpoint>.pt.sha256",
+            release_doc,
+        )
+        self.assertIn("Exactly one entry is required", release_doc)
+        self.assertIn("refuses that checkpoint path", release_doc)
 
     def test_release_workflow_windows_import_smoke_and_docs(self) -> None:
         workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
