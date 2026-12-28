@@ -79,7 +79,7 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 | BalatroFSD Exporter/HUD | `mods/BalatroFSD_Exporter`, `mods/BalatroFSD_HUD`를 `%APPDATA%\Balatro\Mods\`에 설치하고 manifest id/version 일치 검증 |
 | Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + pinned `torch==2.16.0`(nvidia-smi 감지 시 CUDA `cu132`, 아니면 CPU) + `numpy==2.5.4` 설치, 설치 후 버전 재검증(불일치 즉시 실패) |
 | `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt`를 우선 다운로드해 SHA-256/PE x86_64/`PyInit__native` 검증 후 temp+replace 원자적 설치. 로컬 `cargo build`는 `-RebuildNative`/`--native-source local` 명시 또는 검증 실패 로그 시에만 fallback |
-| Release `.pt` + `.sha256` | `gh release view --json tagName,body,assets`(API fallback)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선); 누락/불일치 시 명확히 실패 또는 오프라인 로그 후 최신 로컬 `.pt` fallback |
+| Release `.pt` + `.sha256` | `gh release view --json tagName,body,assets`(API fallback)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 non-empty SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선); 누락/불일치 시 해당 경로 ERROR 거부, fallback은 companion `.pt.sha256`으로 검증된 로컬 `.pt`만 허용 |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개,

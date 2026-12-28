@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 import struct
 import sys
 import tempfile
@@ -772,20 +773,24 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         checkpoint_fn = _extract_ps_function(launcher, "Test-CheckpointFile")
         guard = (
             "if (-not $ExpectedDigest -or "
-            "($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$')) { return $false }"
+            "($ExpectedDigest -notmatch '^[0-9a-f]{64}$')) { return $false }"
         )
         self.assertIn(guard, checkpoint_fn)
         self.assertLess(checkpoint_fn.index(guard), checkpoint_fn.index("Get-FileHash"))
         self.assertIn("Get-FileHash -LiteralPath $Path -Algorithm SHA256", checkpoint_fn)
-        self.assertIn("$hash -ne $ExpectedDigest.ToLowerInvariant()", checkpoint_fn)
+        self.assertIn("$hash -ne $ExpectedDigest", checkpoint_fn)
+        self.assertNotIn("[0-9a-fA-F]", checkpoint_fn)
 
         parse_fn = _extract_ps_function(launcher, "Parse-CheckpointSha256File")
-        self.assertIn("$raw.TrimEnd([char[]]@(\"`r\", \"`n\"))", parse_fn)
-        self.assertIn("if ($line -match '[\\r\\n]') { return $null }", parse_fn)
+        self.assertIn('if ($raw.EndsWith("`r`n")) {', parse_fn)
+        self.assertIn('} elseif ($raw.EndsWith("`n")) {', parse_fn)
+        self.assertIn("if (-not $line -or ($line -match '[\\r\\n]')) { return $null }", parse_fn)
         self.assertIn(
-            'if ($line -notmatch ("^([0-9a-fA-F]{64})  " + $escaped + "$")) { return $null }',
+            'if ($line -notmatch ("^([0-9a-f]{64})  " + $escaped + "$")) { return $null }',
             parse_fn,
         )
+        self.assertNotIn("TrimEnd", parse_fn)
+        self.assertNotIn("[0-9a-fA-F]", parse_fn)
 
         local_fn = _extract_ps_function(launcher, "Resolve-NewestLocalCheckpoint")
         self.assertIn("$sidecarPath = $candidate + \".sha256\"", local_fn)
@@ -840,6 +845,11 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         )
         self.assertNotIn("Test-CheckpointFile -Path $final)", sync_fn)
         self.assertNotIn("Test-CheckpointFile -Path $stagedPath)", sync_fn)
+        remove_final_index = sync_fn.index("Remove-Item -LiteralPath $final")
+        self.assertGreater(
+            remove_final_index,
+            sync_fn.index("gh release download --pattern $asset"),
+        )
         self.assertIn("no release digest metadata and no valid companion .sha256 asset", sync_fn)
         self.assertIn(
             "checkpoint download failed safely; falling back to verified local .pt", sync_fn
@@ -860,10 +870,15 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
             native_fn.index("Move-Item -LiteralPath $tmpNative -Destination $nativePath -Force"),
         )
         self.assertIn(
-            "$sumsText = $rawSumsText.TrimEnd([char[]]@(\"`r\", \"`n\"))", native_fn
+            "$expectedNativeSha = Parse-CheckpointSha256File "
+            "-Path $stagedSums -AssetName $nativeAsset",
+            native_fn,
         )
-        self.assertIn("($sumsText -match '[\\r\\n]')", native_fn)
-        self.assertIn("($sumsText -notmatch '^([0-9a-f]{64})  _native\\.pyd$')", native_fn)
+        self.assertIn(
+            "release SHA256SUMS.txt failed strict single-line format validation", native_fn
+        )
+        self.assertNotIn("TrimEnd", native_fn)
+        self.assertNotIn("rawSumsText", native_fn)
         self.assertNotIn("[0-9a-fA-F]", native_fn)
 
         rebuild_fn = _extract_ps_function(launcher, "Invoke-ConditionalNativeRebuild")
@@ -920,6 +935,30 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         )
         self.assertIn("Exactly one entry is required", release_doc)
         self.assertIn("refuses that checkpoint path", release_doc)
+        self.assertIn("at most a single trailing LF or CRLF", release_doc)
+        self.assertNotIn(".Trim()", release_doc)
+        self.assertNotIn(".strip()", release_doc)
+        workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn('if raw.endswith("\\r\\n"):', workflow)
+        self.assertIn('if not line or "\\r" in line or "\\n" in line:', workflow)
+        self.assertNotIn(".splitlines()", workflow)
+
+    def test_powershell_top_level_functions_are_unique_in_every_script(self) -> None:
+        from tests.unit.test_win11_live_autolaunch import _extract_ps_function
+
+        script_paths = sorted((ROOT / "scripts" / "win11").glob("*.ps1"))
+        self.assertTrue(script_paths)
+        for path in script_paths:
+            text = path.read_text(encoding="utf-8")
+            names = re.findall(r"(?m)^function\s+([A-Za-z0-9_-]+)\s*\{", text)
+            if not names:
+                continue
+            duplicates = sorted({name for name in names if names.count(name) > 1})
+            self.assertEqual(duplicates, [], f"duplicate functions in {path}: {duplicates}")
+            for name in sorted(set(names)):
+                _extract_ps_function(text, name)
+        with self.assertRaises(AssertionError):
+            _extract_ps_function("function Foo {\n}\nfunction Foo {\n}\n", "Foo")
 
     def test_release_workflow_windows_import_smoke_and_docs(self) -> None:
         workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")

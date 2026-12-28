@@ -78,10 +78,11 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   <64-character lowercase SHA-256 hex>  _native.pyd
   ```
 
-  Exactly one entry is required; blank/extra lines, unknown filenames, uppercase
-  hex, and `*` binary markers are rejected consistently by the release
-  workflow, `bootstrap_win11.py`, and `sync_and_launch_live.ps1`. This format is
-  directly compatible with `sha256sum -c SHA256SUMS.txt`.
+  Exactly one entry is required with at most a single trailing LF or CRLF line
+  terminator; blank/extra lines, lone CR, unknown filenames, uppercase hex, and
+  `*` binary markers are rejected consistently by the release workflow,
+  `bootstrap_win11.py`, and `sync_and_launch_live.ps1`. This format is directly
+  compatible with `sha256sum -c SHA256SUMS.txt`.
 
 ## 2. Workflow Triggers, Jobs, and Permissions
 
@@ -148,8 +149,13 @@ Download `_native.pyd` and `SHA256SUMS.txt` from the same Release/run and verify
 before use. On Windows PowerShell:
 
 ```powershell
-$line = (Get-Content -Raw .\SHA256SUMS.txt).Trim()
-if ($line -notmatch '^([0-9a-f]{64})  _native\.pyd$') { throw "Bad SHA256SUMS.txt format" }
+$raw = [System.IO.File]::ReadAllText((Resolve-Path .\SHA256SUMS.txt))
+if ($raw.EndsWith("`r`n")) { $line = $raw.Substring(0, $raw.Length - 2) }
+elseif ($raw.EndsWith("`n")) { $line = $raw.Substring(0, $raw.Length - 1) }
+else { $line = $raw }
+if (-not $line -or ($line -match '[\r\n]') -or ($line -notmatch '^([0-9a-f]{64})  _native\.pyd$')) {
+    throw "Bad SHA256SUMS.txt format"
+}
 $expected = $Matches[1]
 $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath .\_native.pyd).Hash.ToLowerInvariant()
 if ($actual -ne $expected) { throw "SHA-256 mismatch" }
@@ -165,8 +171,19 @@ sha256sum -c SHA256SUMS.txt
 # Python
 python - <<'PY'
 import hashlib, pathlib, re
-line = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8").strip()
-expected = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", line).group(1)
+raw = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8")
+if raw.endswith("\r\n"):
+    line = raw[:-2]
+elif raw.endswith("\n"):
+    line = raw[:-1]
+else:
+    line = raw
+if not line or "\r" in line or "\n" in line:
+    raise SystemExit("Bad SHA256SUMS.txt format: expected one line")
+match = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", line)
+if match is None:
+    raise SystemExit("Bad SHA256SUMS.txt format")
+expected = match.group(1)
 actual = hashlib.sha256(pathlib.Path("_native.pyd").read_bytes()).hexdigest()
 assert actual == expected, (actual, expected)
 print("SHA-256 OK")
