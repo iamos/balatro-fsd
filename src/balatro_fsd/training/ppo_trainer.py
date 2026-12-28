@@ -637,8 +637,8 @@ def validate_wth_cli_args(args: Any) -> None:
             raise ValueError(
                 f"--mc-pwin-adv-min-valid must be >= 1, got {min_valid_raw}"
             )
-    max_pending_raw = getattr(args, "pwin_replay_max_pending_per_env", 128)
-    max_pending = 128 if max_pending_raw is None else int(max_pending_raw)
+    max_pending_raw = getattr(args, "pwin_replay_max_pending_per_env", 512)
+    max_pending = 512 if max_pending_raw is None else int(max_pending_raw)
     if max_pending < 1:
         raise ValueError(
             "--pwin-replay-max-pending-per-env must be >= 1, "
@@ -4918,7 +4918,7 @@ def run_ppo(
         PwinReplayCache(
             int(args.n_envs),
             max_pending_per_env=int(
-                getattr(args, "pwin_replay_max_pending_per_env", 128) or 128
+                getattr(args, "pwin_replay_max_pending_per_env", 512) or 512
             ),
             max_replay_rows=int(
                 getattr(args, "pwin_replay_max_rows", 4096) or 4096

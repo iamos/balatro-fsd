@@ -70,7 +70,7 @@ class TestWthCliOptions(unittest.TestCase):
         )
         self.assertEqual(
             args.pwin_replay_max_pending_per_env,
-            getattr(legacy, "pwin_replay_max_pending_per_env", 128),
+            getattr(legacy, "pwin_replay_max_pending_per_env", 512),
         )
         self.assertEqual(
             args.pwin_replay_max_rows,
@@ -80,7 +80,7 @@ class TestWthCliOptions(unittest.TestCase):
         self.assertEqual(args.public_private_consistency_coef, 0.0)
         self.assertIsNone(args.mc_pwin_adv_max_ece)
         self.assertIsNone(args.mc_pwin_adv_min_valid)
-        self.assertEqual(args.pwin_replay_max_pending_per_env, 128)
+        self.assertEqual(args.pwin_replay_max_pending_per_env, 512)
         self.assertEqual(args.pwin_replay_max_rows, 4096)
         # Legacy namespaces without the new attributes and parsed defaults agree.
         self.validate_wth_cli_args(args)
@@ -162,7 +162,7 @@ class TestWthCliOptions(unittest.TestCase):
         self.assertEqual(base.public_private_consistency_coef, 0.0)
         self.assertIsNone(base.mc_pwin_adv_max_ece)
         self.assertIsNone(base.mc_pwin_adv_min_valid)
-        self.assertEqual(base.pwin_replay_max_pending_per_env, 128)
+        self.assertEqual(base.pwin_replay_max_pending_per_env, 512)
         self.assertEqual(base.pwin_replay_max_rows, 4096)
         merged = self.cli_presets.parse_args_with_preset(
             self.parser,
@@ -215,7 +215,7 @@ class TestWthCliOptions(unittest.TestCase):
         self.assertEqual(rc, 0)
         payload = json.loads(buf.getvalue())
         self.assertEqual(payload["public_private_consistency_coef"], 0.75)
-        self.assertEqual(payload["pwin_replay_max_pending_per_env"], 128)
+        self.assertEqual(payload["pwin_replay_max_pending_per_env"], 512)
         self.assertEqual(payload["pwin_replay_max_rows"], 4096)
         self.assertTrue(payload["public_value_baseline"])
 

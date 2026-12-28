@@ -1729,13 +1729,16 @@ class PwinReplayCache:
     holds at most one ongoing episode's pending rows; settle events emit all cached
     rows for that env with the new 0/1 target, truncation discards them, and
     unresolved rows are appended (uniformly subsampled when over the per-env cap).
+    The default per-env pending cap (512 rows) covers typical 150-250+ step long
+    winning episodes without subsampling Ante-1/early rows; the separate global
+    ``max_replay_rows`` (4096) caps total replay rows emitted per cycle across envs.
     """
 
     def __init__(
         self,
         n_envs: int,
         *,
-        max_pending_per_env: int = 128,
+        max_pending_per_env: int = 512,
         max_replay_rows: int = 4096,
     ) -> None:
         n_env = int(n_envs)

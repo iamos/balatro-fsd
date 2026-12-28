@@ -293,10 +293,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pwin-replay-max-pending-per-env",
         type=int,
-        default=128,
+        default=512,
         help=(
             "Max unresolved public-state p_win replay rows cached per env "
-            "(default 128; must be >= 1)."
+            "(default 512; covers typical 150-250+ step long wins without "
+            "subsampling early rows; global per-cycle replay still bounded by "
+            "--pwin-replay-max-rows; must be >= 1)."
         ),
     )
     parser.add_argument(
@@ -304,8 +306,8 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=4096,
         help=(
-            "Max total public-state p_win replay rows emitted per cycle "
-            "(default 4096; must be >= 1)."
+            "Max total public-state p_win replay rows emitted per cycle across "
+            "settled envs (default 4096; distinct global cap; must be >= 1)."
         ),
     )
     parser.add_argument(

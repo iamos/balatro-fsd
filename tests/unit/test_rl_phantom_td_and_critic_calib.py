@@ -261,6 +261,137 @@ class TestFullEpisodePwinPropagation(unittest.TestCase):
                 },
             )
 
+    def test_default_pending_cap_keeps_long_win_rows_without_subsampling(
+        self,
+    ) -> None:
+        from balatro_fsd.training.policy_math import (
+            PwinEpisodeTracker,
+            PwinReplayCache,
+        )
+
+        # Default cap covers typical 150-250+ step Gold Stake wins entirely.
+        cache = PwinReplayCache(n_envs=1)
+        self.assertEqual(cache.max_pending_per_env, 512)
+        self.assertEqual(cache.max_replay_rows, 4096)
+        rows = np.arange(300, dtype=np.float32).reshape(-1, 1)
+        cache.append_env(0, {"global": rows})
+        self.assertEqual(cache.pending_rows, 300)
+        out = cache.consume_chunk(
+            settled_envs=np.array([0], dtype=np.int64),
+            settled_targets=np.array([1.0], dtype=np.float32),
+            discarded_envs=np.array([], dtype=np.int64),
+        )
+        assert out is not None
+        # All 300 rows replayed in order (no subsampling; earliest row preserved).
+        np.testing.assert_array_equal(
+            out["global"].reshape(-1), np.arange(300, dtype=np.float32)
+        )
+        np.testing.assert_array_equal(
+            out["targets"], np.ones(300, dtype=np.float32)
+        )
+        self.assertEqual(cache.pending_rows, 0)
+
+        # Multi-chunk (128 + 128 + 44 = 300) tracker integration: no thinning
+        # after the 128-step boundary, earliest Ante-1 row kept with win label.
+        tracker = PwinEpisodeTracker(n_envs=1)
+        multi_cache = PwinReplayCache(n_envs=1)
+        c0 = tracker.observe_chunk(
+            np.zeros((1, 128), dtype=bool),
+            np.zeros((1, 128), dtype=np.float32),
+        )
+        multi_cache.consume_chunk(
+            settled_envs=c0.settled_envs,
+            settled_targets=c0.settled_targets,
+            discarded_envs=c0.discarded_envs,
+            new_env_blocks=self._blocks_from_tracker(c0),
+        )
+        self.assertEqual(multi_cache.pending_rows, 128)
+        c1 = tracker.observe_chunk(
+            np.zeros((1, 128), dtype=bool),
+            np.zeros((1, 128), dtype=np.float32),
+        )
+        multi_cache.consume_chunk(
+            settled_envs=c1.settled_envs,
+            settled_targets=c1.settled_targets,
+            discarded_envs=c1.discarded_envs,
+            new_env_blocks=self._blocks_from_tracker(c1),
+        )
+        self.assertEqual(multi_cache.pending_rows, 256)
+        dones2 = np.zeros((1, 44), dtype=bool)
+        rewards2 = np.zeros((1, 44), dtype=np.float32)
+        dones2[0, -1] = True
+        rewards2[0, -1] = 1.0
+        c2 = tracker.observe_chunk(dones2, rewards2)
+        self.assertEqual(c2.settled_envs.tolist(), [0])
+        self.assertEqual(c2.settled_targets.tolist(), [1.0])
+        expected_prior = np.concatenate([c0.row_keys[0], c1.row_keys[0]])
+        np.testing.assert_array_equal(c2.settled_keys[0], expected_prior)
+        np.testing.assert_array_equal(c2.targets[0], np.ones(44, dtype=np.float32))
+        r2 = multi_cache.consume_chunk(
+            settled_envs=c2.settled_envs,
+            settled_targets=c2.settled_targets,
+            discarded_envs=c2.discarded_envs,
+            new_env_blocks=self._blocks_from_tracker(c2),
+        )
+        assert r2 is not None
+        replay_keys = r2["global"].reshape(-1).astype(np.int64)
+        np.testing.assert_array_equal(replay_keys, expected_prior)
+        self.assertEqual(int(replay_keys[0]), 0)
+        np.testing.assert_array_equal(r2["targets"], np.ones(256, dtype=np.float32))
+        self.assertEqual(multi_cache.pending_rows, 0)
+        covered_keys = np.concatenate([replay_keys, c2.row_keys[0]])
+        np.testing.assert_array_equal(
+            np.sort(covered_keys), np.arange(300, dtype=np.int64)
+        )
+
+    def test_replay_cache_above_cap_small_override_bounded_uniform(self) -> None:
+        from balatro_fsd.training.policy_math import PwinReplayCache
+
+        cache = PwinReplayCache(
+            n_envs=1, max_pending_per_env=8, max_replay_rows=4096
+        )
+        cache.append_env(
+            0, {"global": np.arange(20, dtype=np.float32).reshape(-1, 1)}
+        )
+        self.assertEqual(cache.pending_rows, 8)
+        expected_idx = np.unique(
+            np.rint(np.linspace(0.0, 19.0, 8)).astype(np.int64)
+        )
+        out = cache.consume_chunk(
+            settled_envs=np.array([0], dtype=np.int64),
+            settled_targets=np.array([0.0], dtype=np.float32),
+            discarded_envs=np.array([], dtype=np.int64),
+        )
+        assert out is not None
+        np.testing.assert_array_equal(
+            out["global"].reshape(-1), expected_idx.astype(np.float32)
+        )
+        self.assertEqual(int(out["global"].reshape(-1)[0]), 0)
+        self.assertEqual(int(out["global"].reshape(-1)[-1]), 19)
+
+        # Repeated chunk appends still stay bounded and uniformly spread across
+        # the merged history (not oldest-only eviction).
+        multi = PwinReplayCache(
+            n_envs=1, max_pending_per_env=8, max_replay_rows=4096
+        )
+        multi.append_env(
+            0, {"global": np.arange(10, dtype=np.float32).reshape(-1, 1)}
+        )
+        multi.append_env(
+            0, {"global": np.arange(10, 20, dtype=np.float32).reshape(-1, 1)}
+        )
+        self.assertEqual(multi.pending_rows, 8)
+        out_multi = multi.consume_chunk(
+            settled_envs=np.array([0], dtype=np.int64),
+            settled_targets=np.array([1.0], dtype=np.float32),
+            discarded_envs=np.array([], dtype=np.int64),
+        )
+        assert out_multi is not None
+        vals = out_multi["global"].reshape(-1)
+        self.assertEqual(int(vals.shape[0]), 8)
+        self.assertIn(0, vals.astype(np.int64).tolist())
+        self.assertIn(19, vals.astype(np.int64).tolist())
+
     def test_extract_pending_blocks_public_state_only(self) -> None:
         from balatro_fsd.training.ppo_trainer import (
             _extract_pwin_pending_blocks,
