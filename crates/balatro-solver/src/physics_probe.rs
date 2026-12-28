@@ -1178,9 +1178,12 @@ pub(crate) fn probe_delta_for_joker_drop(
 pub(crate) fn probe_plan_key(game: &Game, key: &PhysicsProbeKey) -> PhysicsPlanKey {
     let norm_f64 = |v: f64| if v == 0.0 { 0.0f64 } else { v };
     PhysicsPlanKey {
+        ante: key.ante,
+        round: key.round,
         full_deck_hash: key.full_deck_hash,
         owned_jokers_hash: key.owned_jokers_hash,
         hand_levels_hash: key.hand_levels_hash,
+        aux_hash: key.aux_hash,
         hand_size_bits: norm_f64(game.gs.hand_size.max(1.0).floor()).to_bits(),
         joker_slots_bits: norm_f64(game.gs.joker_slots).to_bits(),
         back: u64::from(game.gs.back.0),
@@ -1497,9 +1500,12 @@ mod tests {
     #[test]
     fn probe_plan_inflight_guard_cleans_up_on_panic_and_retries_normally() {
         let key = PhysicsPlanKey {
+            ante: 3,
+            round: 7,
             full_deck_hash: 0xD1B5_4A32_D192_ED03,
             owned_jokers_hash: 0x94D0_49BB_1331_11EB,
             hand_levels_hash: 0xBF58_476D_1CE4_E5B9,
+            aux_hash: 0xA5A5_5A5A_1234_5678,
             hand_size_bits: 0x9E37_79B9_7F4A_7C15,
             joker_slots_bits: 0x1234_5678_9ABC_DEF0,
             back: 0x0F0F_0F0F_0F0F_0F0F,
