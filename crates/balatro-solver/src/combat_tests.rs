@@ -1383,6 +1383,29 @@ mod tests {
         assert_ne!(red_plan.back, plasma_plan.back);
         assert_ne!(red_plan, plasma_plan);
 
+        // Ante/round (probe PRNG seed) and auxiliary public scoring state must invalidate
+        // solved plans instead of reusing an incompatible global-cache entry.
+        let mut next_ante = red.clone();
+        next_ante.gs.round_resets.ante += 1.0;
+        let (_, next_ante_key) = probe_public_inputs(&next_ante).expect("next ante inputs");
+        let next_ante_plan = probe_plan_key(&next_ante, &next_ante_key);
+        assert_ne!(next_ante_plan.ante, red_plan.ante);
+        assert_ne!(next_ante_plan, red_plan);
+
+        let mut next_round = red.clone();
+        next_round.gs.round += 1.0;
+        let (_, next_round_key) = probe_public_inputs(&next_round).expect("next round inputs");
+        let next_round_plan = probe_plan_key(&next_round, &next_round_key);
+        assert_ne!(next_round_plan.round, red_plan.round);
+        assert_ne!(next_round_plan, red_plan);
+
+        let mut next_aux = red.clone();
+        next_aux.gs.hands[0].played += 1.0;
+        let (_, next_aux_key) = probe_public_inputs(&next_aux).expect("next aux inputs");
+        let next_aux_plan = probe_plan_key(&next_aux, &next_aux_key);
+        assert_ne!(next_aux_plan.aux_hash, red_plan.aux_hash);
+        assert_ne!(next_aux_plan, red_plan);
+
         let mut cache = PhysicsProbeCache::default();
         let cached_plasma = compute_physics_hint_cached(&plasma, &mut cache);
         let direct_plasma = compute_physics_hint(&plasma);
@@ -1391,6 +1414,12 @@ mod tests {
         let cached_red = compute_physics_hint_cached(&red, &mut cache);
         let direct_red = compute_physics_hint(&red);
         assert_eq!(cached_red, direct_red);
+
+        // Switching public aux/ante state between calls must match an uncached solve.
+        let cached_next_ante = compute_physics_hint_cached(&next_ante, &mut cache);
+        assert_eq!(cached_next_ante, compute_physics_hint(&next_ante));
+        let cached_next_aux = compute_physics_hint_cached(&next_aux, &mut cache);
+        assert_eq!(cached_next_aux, compute_physics_hint(&next_aux));
     }
 
     #[test]

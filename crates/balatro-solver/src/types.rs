@@ -219,15 +219,17 @@ pub struct PhysicsProbeKey {
 }
 
 /// Public baseline *solve* key: deterministic probe hands and their solved plays depend on
-/// the deck multiset, joker roster/order, hand levels and slot geometry. Blind/round/ante and
-/// visible shop/pack offers are intentionally excluded so blind progression does not rerun the
-/// expensive 4-hand solver; the resulting saved plays are re-scored under the current public
-/// auxiliary state on every cache miss.
+/// the deck multiset, joker roster/order, hand levels, ante/round (probe PRNG seed), slot
+/// geometry, back, and all auxiliary public scoring state. Visible shop/pack offers are
+/// excluded because the plan snapshots only held jokers/deck/hand state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct PhysicsPlanKey {
+    pub(crate) ante: u32,
+    pub(crate) round: u32,
     pub(crate) full_deck_hash: u64,
     pub(crate) owned_jokers_hash: u64,
     pub(crate) hand_levels_hash: u64,
+    pub(crate) aux_hash: u64,
     pub(crate) hand_size_bits: u64,
     pub(crate) joker_slots_bits: u64,
     pub(crate) back: u64,

@@ -1282,17 +1282,20 @@ class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
             # F1 (WT-F1-FIX): gating round-card extraction by visible face-up
             # joker refreshes snapshot-derived records/arrays hashes; report hash
             # is unchanged.
+            # VSR replay parity: PhysicsPlanKey now includes ante/round/aux_hash so
+            # cached probe plans cannot leak across public states; records/arrays
+            # hashes are refreshed (report summary hash unchanged).
             self.assertEqual(
                 report_sha,
                 "4ceefb186d27fea79140b0ad43cf920900c596718958fd10c24b6c73cf872d0a",
             )
             self.assertEqual(
                 records_sha,
-                "1987b75970d195b6aefdb96550431d3d55097139ac923f6fafe976264aa8ccbc",
+                "615eeb53bf74d826f5ff15263e0471b9f20be288a5e5832765264e24a3996150",
             )
             self.assertEqual(
                 arrays_sha,
-                "f6351a7f5a9c4ada34b90db8961e8b2427193979f4c403a970d56f691049914c",
+                "7939fb3c933a1b3b185cd4c863e82c986cd6bd6bcf3e47de26b148ad3d900407",
             )
             self.assertFalse(report["config"]["pwin_tie_score_ratio"])
             self.assertNotIn("balanced_extraction", report)

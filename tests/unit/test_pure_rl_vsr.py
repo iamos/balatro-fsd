@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import balatro_fsd.cli_presets as cli_presets
 import balatro_fsd.review.seed_registry as seed_registry
@@ -20,8 +21,12 @@ from balatro_fsd.review.pure_rl_vsr import (
     AnchorSelection,
     VSRConfig,
     VSRDecisionRecord,
+    _eval_batch_canonical,
     _latest_recent_ante_snapshot,
+    _ordered_lost_seed_ids,
+    _replay_seed_chunks,
     _ring_snapshot_digest,
+    _select_pass2_replay_chunks,
     _verify_recent_ante_ring_snapshot,
     audit_vsr_selection,
     build_vsr_extra_npz_arrays,
@@ -384,6 +389,215 @@ class TestPureRLVSRAnchorSelection(unittest.TestCase):
         self.assertEqual(sel.anchors, [])
         self.assertIsNone(sel.tau_q)
         self.assertEqual(sel.telemetry["selected_count"], 0)
+
+
+class TestPureRLVSRReplayChunkParity(unittest.TestCase):
+    def test_pass2_replay_chunks_include_non_anchor_seeds_from_pass1_chunks(self) -> None:
+        lost_rows = [
+            {"seed": "EXIT_TRAIN_22005"},
+            {"seed": "EXIT_TRAIN_22000"},
+            {"seed": "EXIT_TRAIN_22003"},
+            {"seed": "EXIT_TRAIN_22001"},
+            {"seed": "EXIT_TRAIN_22004"},
+            {"seed": "EXIT_TRAIN_22002"},
+        ]
+        ordered = _ordered_lost_seed_ids(lost_rows, exit_seed_max_index=23999)
+        self.assertEqual(
+            ordered,
+            [f"EXIT_TRAIN_{idx}" for idx in range(22000, 22006)],
+        )
+        pass1_chunks = _replay_seed_chunks(ordered, 2)
+        self.assertEqual(
+            pass1_chunks,
+            [
+                ["EXIT_TRAIN_22000", "EXIT_TRAIN_22001"],
+                ["EXIT_TRAIN_22002", "EXIT_TRAIN_22003"],
+                ["EXIT_TRAIN_22004", "EXIT_TRAIN_22005"],
+            ],
+        )
+        # Anchors select only seeds 22003 and 22005; chunk 0 has no anchors.
+        all_chunks, replay_chunks = _select_pass2_replay_chunks(
+            anchor_seeds=["EXIT_TRAIN_22003", "EXIT_TRAIN_22005"],
+            pass1_lost_seeds=ordered,
+            replay_slots=2,
+            exit_seed_max_index=23999,
+        )
+        self.assertEqual(all_chunks, pass1_chunks)
+        self.assertEqual(
+            replay_chunks,
+            [
+                ["EXIT_TRAIN_22002", "EXIT_TRAIN_22003"],
+                ["EXIT_TRAIN_22004", "EXIT_TRAIN_22005"],
+            ],
+        )
+        # Non-anchor lost seeds stay in their pass1 chunk for identical batching.
+        for chunk in replay_chunks:
+            self.assertEqual(len(chunk), 2)
+            self.assertEqual(
+                chunk, pass1_chunks[ordered.index(chunk[0]) // 2]
+            )
+        self.assertEqual(
+            [seed for chunk in replay_chunks for seed in chunk],
+            ["EXIT_TRAIN_22002", "EXIT_TRAIN_22003", "EXIT_TRAIN_22004", "EXIT_TRAIN_22005"],
+        )
+
+    def test_pass2_replay_chunk_fallback_and_fail_closed_checks(self) -> None:
+        ordered = [f"EXIT_TRAIN_{idx}" for idx in range(22000, 22005)]
+        # Fallback (no pass1 seed list) keeps legacy anchor-only chunking.
+        all_chunks, replay_chunks = _select_pass2_replay_chunks(
+            anchor_seeds=["EXIT_TRAIN_22004", "EXIT_TRAIN_22001"],
+            pass1_lost_seeds=None,
+            replay_slots=2,
+            exit_seed_max_index=23999,
+        )
+        self.assertEqual(
+            all_chunks,
+            [["EXIT_TRAIN_22001", "EXIT_TRAIN_22004"]],
+        )
+        self.assertEqual(replay_chunks, all_chunks)
+        # Partial trailing pass1 chunk is replayed only if it holds an anchor.
+        all_chunks, replay_chunks = _select_pass2_replay_chunks(
+            anchor_seeds=["EXIT_TRAIN_22003"],
+            pass1_lost_seeds=ordered,
+            replay_slots=2,
+            exit_seed_max_index=23999,
+        )
+        self.assertEqual(
+            all_chunks,
+            [
+                ["EXIT_TRAIN_22000", "EXIT_TRAIN_22001"],
+                ["EXIT_TRAIN_22002", "EXIT_TRAIN_22003"],
+                ["EXIT_TRAIN_22004"],
+            ],
+        )
+        self.assertEqual(
+            replay_chunks,
+            [["EXIT_TRAIN_22002", "EXIT_TRAIN_22003"]],
+        )
+        # Anchor seed missing from pass1 lost list fails closed.
+        with self.assertRaisesRegex(
+            RuntimeError, "missing from pass1 lost-seed replay list"
+        ):
+            _select_pass2_replay_chunks(
+                anchor_seeds=["EXIT_TRAIN_22999"],
+                pass1_lost_seeds=ordered,
+                replay_slots=2,
+                exit_seed_max_index=23999,
+            )
+        # Duplicate pass1 replay seeds fail closed instead of distorting chunks.
+        with self.assertRaisesRegex(ValueError, "duplicate seed"):
+            _select_pass2_replay_chunks(
+                anchor_seeds=["EXIT_TRAIN_22000"],
+                pass1_lost_seeds=["EXIT_TRAIN_22000", "EXIT_TRAIN_22000"],
+                replay_slots=2,
+                exit_seed_max_index=23999,
+            )
+        with self.assertRaisesRegex(ValueError, "duplicate lost seed"):
+            _ordered_lost_seed_ids(
+                [{"seed": "EXIT_TRAIN_22000"}, {"seed": "EXIT_TRAIN_22000"}],
+                exit_seed_max_index=23999,
+            )
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy required")
+    def test_eval_batch_canonical_order_is_slot_permutation_invariant(self) -> None:
+        import balatro_fsd.review.pure_rl_vsr as pure_rl_vsr
+
+        active = ["EXIT_TRAIN_22002", "EXIT_TRAIN_22000", "EXIT_TRAIN_22001"]
+        buffers = {
+            "global": np.asarray(
+                [[22002.0], [22000.0], [22001.0]], dtype=np.float32
+            ),
+            "play_counts": np.asarray([2, 0, 1], dtype=np.int32),
+        }
+        seen: dict[str, list[float]] = {}
+
+        def fake_eval_batch(
+            model: object,
+            *,
+            buffers: dict[str, object],
+            k: int,
+            device: object,
+            obs_version: str,
+            physics_skip: bool,
+            physics_skip_dim: int,
+        ) -> tuple[dict[str, object], dict[str, object]]:
+            del model, device, obs_version, physics_skip, physics_skip_dim
+            g = buffers["global"]  # type: ignore[index]
+            counts = buffers["play_counts"]  # type: ignore[index]
+            seen["global"] = [float(v) for v in g[:k, 0].tolist()]
+            seen["play_counts"] = [int(v) for v in counts[:k].tolist()]
+            return (
+                {"row_vals": g[:k, 0].copy()},
+                {
+                    "p_win_prob": np.asarray(g[:k, 0], dtype=np.float64).copy(),
+                    "actions": np.asarray(counts[:k]).copy(),
+                },
+            )
+
+        with mock.patch.object(pure_rl_vsr, "_eval_batch", fake_eval_batch):
+            out_batch, decoded, canonical_buffers, row_to_canonical = (
+                _eval_batch_canonical(
+                    model=object(),
+                    buffers=buffers,
+                    active=active,
+                    device=None,
+                    obs_version="v11_zero_drop_p2",
+                    physics_skip=False,
+                    physics_skip_dim=0,
+                )
+            )
+        self.assertEqual(seen["global"], [22000.0, 22001.0, 22002.0])
+        self.assertEqual(seen["play_counts"], [0, 1, 2])
+        self.assertEqual(
+            canonical_buffers["global"][:3, 0].tolist(),
+            [22000.0, 22001.0, 22002.0],
+        )
+        self.assertEqual(
+            canonical_buffers["play_counts"][:3].tolist(), [0, 1, 2]
+        )
+        self.assertEqual(row_to_canonical.tolist(), [2, 0, 1])
+        self.assertEqual(
+            decoded["p_win_prob"].tolist(),
+            [22002.0, 22000.0, 22001.0],
+        )
+        self.assertEqual(decoded["actions"].tolist(), [2, 0, 1])
+        self.assertEqual(
+            out_batch["row_vals"].tolist(),
+            [22000.0, 22001.0, 22002.0],
+        )
+        # Original arena-order buffers are not mutated by canonical staging.
+        self.assertEqual(
+            buffers["global"][:, 0].tolist(), [22002.0, 22000.0, 22001.0]
+        )
+        # Already-sorted active rows take the identity fast path.
+        active_sorted = [
+            "EXIT_TRAIN_22000",
+            "EXIT_TRAIN_22001",
+            "EXIT_TRAIN_22002",
+        ]
+        buffers_sorted = {
+            "global": np.asarray(
+                [[22000.0], [22001.0], [22002.0]], dtype=np.float32
+            ),
+            "play_counts": np.asarray([0, 1, 2], dtype=np.int32),
+        }
+        with mock.patch.object(pure_rl_vsr, "_eval_batch", fake_eval_batch):
+            _out_sorted, decoded_sorted, canonical_sorted, inv_sorted = (
+                _eval_batch_canonical(
+                    model=object(),
+                    buffers=buffers_sorted,
+                    active=active_sorted,
+                    device=None,
+                    obs_version="v11_zero_drop_p2",
+                    physics_skip=False,
+                    physics_skip_dim=0,
+                )
+            )
+        self.assertIs(canonical_sorted, buffers_sorted)
+        self.assertEqual(inv_sorted.tolist(), [0, 1, 2])
+        self.assertEqual(
+            decoded_sorted["p_win_prob"].tolist(), [22000.0, 22001.0, 22002.0]
+        )
 
 
 @unittest.skipUnless(HAS_NUMPY, "numpy required")

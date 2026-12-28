@@ -94,6 +94,109 @@ def _require_torch_numpy() -> None:
         raise RuntimeError("numpy and torch are required for pure-RL VSR")
 
 
+def _validate_vsr_replay_seed(
+    seed: Any, *, exit_seed_max_index: int
+) -> tuple[str, int]:
+    valid_seed = validate_exit_train_seed(
+        str(seed), max_index=int(exit_seed_max_index)
+    )
+    seed_index = int(valid_seed[len(EXIT_TRAIN_PREFIX) :])
+    if not (V39D_SEED_START <= seed_index <= V39D_SEED_END):
+        raise ValueError(
+            f"v39d seed {valid_seed!r} outside EXIT_TRAIN_{V39D_SEED_START}..{V39D_SEED_END}"
+        )
+    return valid_seed, seed_index
+
+
+def _ordered_lost_seed_ids(
+    lost_rows: Sequence[Mapping[str, Any]], *, exit_seed_max_index: int
+) -> list[str]:
+    ordered_rows = sorted(
+        lost_rows,
+        key=lambda row: int(str(row.get("seed", "")).split("_")[-1]),
+    )
+    seeds: list[str] = []
+    seen: set[str] = set()
+    for row in ordered_rows:
+        seed, _seed_index = _validate_vsr_replay_seed(
+            row.get("seed", ""), exit_seed_max_index=int(exit_seed_max_index)
+        )
+        if seed in seen:
+            raise ValueError(f"duplicate lost seed {seed!r} in pass1 replay")
+        seen.add(seed)
+        seeds.append(seed)
+    return seeds
+
+
+def _validate_replay_seed_list(
+    seeds: Sequence[Any], *, exit_seed_max_index: int
+) -> list[str]:
+    validated: list[str] = []
+    seen: set[str] = set()
+    for raw_seed in seeds:
+        seed, _seed_index = _validate_vsr_replay_seed(
+            raw_seed, exit_seed_max_index=int(exit_seed_max_index)
+        )
+        if seed in seen:
+            raise ValueError(f"duplicate seed {seed!r} in pass2 replay seed list")
+        seen.add(seed)
+        validated.append(seed)
+    return validated
+
+
+def _replay_seed_chunks(seeds: Sequence[str], replay_slots: int) -> list[list[str]]:
+    """Split replay seeds with the exact pass1 chunk size and ordering."""
+    if not seeds:
+        return []
+    chunk_size = max(1, min(int(replay_slots), len(seeds)))
+    return [
+        list(seeds[start : start + chunk_size])
+        for start in range(0, len(seeds), chunk_size)
+    ]
+
+
+def _select_pass2_replay_chunks(
+    *,
+    anchor_seeds: Sequence[str],
+    pass1_lost_seeds: Sequence[str] | None,
+    replay_slots: int,
+    exit_seed_max_index: int,
+) -> tuple[list[list[str]], list[list[str]]]:
+    """Return ``(all_chunks, replay_chunks)`` for pass2 hard-seed replay.
+
+    With ``pass1_lost_seeds``, chunking mirrors pass1 exactly and only chunks
+    containing at least one selected-anchor seed are replayed. Without it, the
+    legacy anchor-seed-only chunking is used for API compatibility.
+    """
+    ordered_anchor_seeds = sorted(
+        set(anchor_seeds),
+        key=lambda s: int(s[len(EXIT_TRAIN_PREFIX) :]),
+    )
+    if pass1_lost_seeds is not None:
+        pass1_ordered = _validate_replay_seed_list(
+            pass1_lost_seeds, exit_seed_max_index=int(exit_seed_max_index)
+        )
+        pass1_seed_set = set(pass1_ordered)
+        missing_anchor_seeds = [
+            seed for seed in ordered_anchor_seeds if seed not in pass1_seed_set
+        ]
+        if missing_anchor_seeds:
+            raise RuntimeError(
+                "pass2 anchor seed(s) missing from pass1 lost-seed replay list: "
+                f"{missing_anchor_seeds[:5]}"
+            )
+        all_chunks = _replay_seed_chunks(pass1_ordered, int(replay_slots))
+        anchor_seed_set = set(ordered_anchor_seeds)
+        replay_chunks = [
+            chunk
+            for chunk in all_chunks
+            if any(seed in anchor_seed_set for seed in chunk)
+        ]
+        return all_chunks, replay_chunks
+    all_chunks = _replay_seed_chunks(ordered_anchor_seeds, int(replay_slots))
+    return all_chunks, all_chunks
+
+
 @dataclass
 class VSRConfig:
     """Configuration for pure-RL VSR + Ante 1-3 counterfactual ExIt."""
@@ -748,6 +851,84 @@ def _orig_action_from_decoded(decoded: Mapping[str, Any], row: int) -> PointerAc
     )
 
 
+def _eval_batch_canonical(
+    *,
+    model: Any,
+    buffers: dict[str, Any],
+    active: Sequence[str],
+    device: Any,
+    obs_version: str,
+    physics_skip: bool,
+    physics_skip_dim: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], Any]:
+    """Evaluate active rows in canonical seed-index order, then map outputs back.
+
+    ``NativeEvalArena`` assigns hard seeds to slots from a worker-thread race, so
+    repeated arena instances see different row permutations for the same seed set.
+    CPU transformer batch outputs are not guaranteed row-order invariant, which can
+    make pass1 and pass2 replay diverge. Sorting active rows by seed index before
+    the forward pass and unpermuting decoded outputs afterwards yields identical
+    batched inputs regardless of slot assignment, without extra forwards or syncs.
+
+    Returns ``(out_batch, decoded, canonical_buffers, row_to_canonical)`` where
+    ``out_batch`` and ``canonical_buffers`` are in canonical seed order and
+    ``decoded`` arrays are mapped back to the arena ``active`` row order.
+    """
+    k = len(active)
+    if k <= 1:
+        out_batch, decoded = _eval_batch(
+            model,
+            buffers=buffers,
+            k=k,
+            device=device,
+            obs_version=obs_version,
+            physics_skip=physics_skip,
+            physics_skip_dim=physics_skip_dim,
+        )
+        return out_batch, decoded, buffers, np.arange(k, dtype=np.int64)
+    order = sorted(
+        range(k),
+        key=lambda idx: int(active[idx][len(EXIT_TRAIN_PREFIX) :]),
+    )
+    if all(idx == order[idx] for idx in range(k)):
+        out_batch, decoded = _eval_batch(
+            model,
+            buffers=buffers,
+            k=k,
+            device=device,
+            obs_version=obs_version,
+            physics_skip=physics_skip,
+            physics_skip_dim=physics_skip_dim,
+        )
+        return out_batch, decoded, buffers, np.arange(k, dtype=np.int64)
+    perm = np.asarray(order, dtype=np.int64)
+    row_to_canonical = np.empty(k, dtype=np.int64)
+    row_to_canonical[perm] = np.arange(k, dtype=np.int64)
+    canonical_buffers = {
+        key: np.take(value[:k], perm, axis=0) for key, value in buffers.items()
+    }
+    out_batch, decoded_canonical = _eval_batch(
+        model,
+        buffers=canonical_buffers,
+        k=k,
+        device=device,
+        obs_version=obs_version,
+        physics_skip=physics_skip,
+        physics_skip_dim=physics_skip_dim,
+    )
+    decoded = {
+        key: (
+            value[row_to_canonical]
+            if isinstance(value, np.ndarray)
+            and value.ndim >= 1
+            and value.shape[0] == k
+            else value
+        )
+        for key, value in decoded_canonical.items()
+    }
+    return out_batch, decoded, canonical_buffers, row_to_canonical
+
+
 def collect_lost_decision_records(
     *,
     model: Any,
@@ -768,31 +949,20 @@ def collect_lost_decision_records(
     from balatro_fsd._native import NativeEvalArena
     from balatro_fsd.training.encoder import HYBRID_OBS_DIM
 
-    ordered = sorted(
-        lost_rows,
-        key=lambda row: int(str(row.get("seed", "")).split("_")[-1]),
+    ordered_seeds = _ordered_lost_seed_ids(
+        lost_rows, exit_seed_max_index=int(cfg.exit_seed_max_index)
     )
-    if not ordered:
+    if not ordered_seeds:
         return [], {"replay_chunks": 0, "replay_decisions": 0, "ring_transitions": 0}
-    replay_slots = max(1, min(int(cfg.replay_slots), len(ordered)))
+    chunks = _replay_seed_chunks(ordered_seeds, int(cfg.replay_slots))
     records: list[VSRDecisionRecord] = []
     ring_transitions = 0
     ring_missing = 0
-    for chunk_start in range(0, len(ordered), replay_slots):
-        chunk = ordered[chunk_start : chunk_start + replay_slots]
-        hard_seeds: list[str] = []
-        seed_to_index: dict[str, int] = {}
-        for row in chunk:
-            seed = validate_exit_train_seed(
-                str(row.get("seed", "")), max_index=int(cfg.exit_seed_max_index)
-            )
-            seed_index = int(seed[len(EXIT_TRAIN_PREFIX) :])
-            if not (V39D_SEED_START <= seed_index <= V39D_SEED_END):
-                raise ValueError(
-                    f"v39d seed {seed!r} outside EXIT_TRAIN_{V39D_SEED_START}..{V39D_SEED_END}"
-                )
-            hard_seeds.append(seed)
-            seed_to_index[seed] = seed_index
+    for chunk in chunks:
+        hard_seeds: list[str] = list(chunk)
+        seed_to_index = {
+            seed: int(seed[len(EXIT_TRAIN_PREFIX) :]) for seed in hard_seeds
+        }
         arena = NativeEvalArena(
             n_games=len(hard_seeds),
             seed_prefix=EXIT_TRAIN_PREFIX,
@@ -822,14 +992,16 @@ def collect_lost_decision_records(
             if len(active) != k:
                 raise RuntimeError(f"pass1 active seed mismatch {len(active)} != {k}")
             _write_batch_tokens_physics_masks(arena, buffers, k)
-            _out_batch, decoded = _eval_batch(
-                model,
-                buffers=buffers,
-                k=k,
-                device=device,
-                obs_version=obs_version,
-                physics_skip=physics_skip,
-                physics_skip_dim=physics_skip_dim,
+            _out_batch, decoded, _canonical_buffers, _row_to_canonical = (
+                _eval_batch_canonical(
+                    model=model,
+                    buffers=buffers,
+                    active=active,
+                    device=device,
+                    obs_version=obs_version,
+                    physics_skip=physics_skip,
+                    physics_skip_dim=physics_skip_dim,
+                )
             )
             step_at = np.zeros((k,), dtype=np.uint8)
             step_slot = np.zeros((k,), dtype=np.uint8)
@@ -887,10 +1059,8 @@ def collect_lost_decision_records(
                 batch_latency_ms=0.0,
             )
     return records, {
-        "replay_chunks": int(
-            (len(ordered) + replay_slots - 1) // replay_slots
-        ),
-        "replay_seeds": len(ordered),
+        "replay_chunks": len(chunks),
+        "replay_seeds": len(ordered_seeds),
         "replay_decisions": len(records),
         "ring_transitions_captured": int(ring_transitions),
         "ring_transitions_missing": int(ring_missing),
@@ -957,8 +1127,16 @@ def evaluate_selected_anchors(
     device: Any,
     timing: dict[str, float] | None = None,
     metrics: dict[str, float] | None = None,
+    pass1_lost_seeds: Sequence[str] | None = None,
 ) -> tuple[list[InflectionReview], dict[str, Any]]:
-    """Pass 2: materialize selected anchors and run paired-CRN snapshot pool."""
+    """Pass 2: materialize selected anchors and run paired-CRN snapshot pool.
+
+    When ``pass1_lost_seeds`` is provided, pass2 replays every hard-seed chunk from
+    pass1 that contains at least one selected anchor using the exact same seed
+    membership/order (including non-anchor lost seeds). This keeps batched model
+    forward composition identical to pass1 so tiny floating-point batch effects
+    cannot shift replay trajectories at anchor decisions.
+    """
     _require_torch_numpy()
     from balatro_fsd._native import NativeClosedLoopPool, NativeEvalArena
     from balatro_fsd.training.encoder import HYBRID_OBS_DIM
@@ -971,6 +1149,9 @@ def evaluate_selected_anchors(
         "snapshot_ring_verified": 0,
         "snapshot_capture_failures": 0,
         "world_seed_count": int(cfg.rollouts_k),
+        "replay_chunks_total": 0,
+        "replay_chunks_replayed": 0,
+        "replay_seeds_replayed": 0,
     }
     if not selection.anchors:
         return [], stats
@@ -980,11 +1161,15 @@ def evaluate_selected_anchors(
         anchor_by_seed.setdefault(anchor.record.seed_id, {})[
             int(anchor.record.decision_index)
         ] = anchor
-    ordered_seeds = sorted(
-        anchor_by_seed,
-        key=lambda s: int(s[len(EXIT_TRAIN_PREFIX) :]),
+    all_chunks, replay_chunks = _select_pass2_replay_chunks(
+        anchor_seeds=list(anchor_by_seed),
+        pass1_lost_seeds=pass1_lost_seeds,
+        replay_slots=int(cfg.replay_slots),
+        exit_seed_max_index=int(cfg.exit_seed_max_index),
     )
-    replay_slots = max(1, min(int(cfg.replay_slots), len(ordered_seeds)))
+    stats["replay_chunks_total"] = len(all_chunks)
+    stats["replay_chunks_replayed"] = len(replay_chunks)
+    stats["replay_seeds_replayed"] = sum(len(chunk) for chunk in replay_chunks)
     backend = PooledClosedLoopBackend(
         model=model,
         device=device,
@@ -996,16 +1181,14 @@ def evaluate_selected_anchors(
         metrics=metrics,
     )
     all_reviews: list[InflectionReview] = []
-    for chunk_start in range(0, len(ordered_seeds), replay_slots):
-        chunk = ordered_seeds[chunk_start : chunk_start + replay_slots]
+    for chunk in replay_chunks:
         hard_seeds: list[str] = []
         seed_to_index: dict[str, int] = {}
         remaining: dict[str, int] = {}
         for seed in chunk:
-            valid_seed = validate_exit_train_seed(
-                seed, max_index=int(cfg.exit_seed_max_index)
+            valid_seed, seed_index = _validate_vsr_replay_seed(
+                seed, exit_seed_max_index=int(cfg.exit_seed_max_index)
             )
-            seed_index = int(valid_seed[len(EXIT_TRAIN_PREFIX) :])
             hard_seeds.append(valid_seed)
             seed_to_index[valid_seed] = seed_index
             remaining[valid_seed] = len(anchor_by_seed.get(valid_seed, {}))
@@ -1039,14 +1222,16 @@ def evaluate_selected_anchors(
             if len(active) != k:
                 raise RuntimeError(f"pass2 active seed mismatch {len(active)} != {k}")
             _write_batch_tokens_physics_masks(arena, buffers, k)
-            out_batch, decoded = _eval_batch(
-                model,
-                buffers=buffers,
-                k=k,
-                device=device,
-                obs_version=obs_version,
-                physics_skip=physics_skip,
-                physics_skip_dim=physics_skip_dim,
+            out_batch, decoded, canonical_buffers, row_to_canonical = (
+                _eval_batch_canonical(
+                    model=model,
+                    buffers=buffers,
+                    active=active,
+                    device=device,
+                    obs_version=obs_version,
+                    physics_skip=physics_skip,
+                    physics_skip_dim=physics_skip_dim,
+                )
             )
             step_at = np.zeros((k,), dtype=np.uint8)
             step_slot = np.zeros((k,), dtype=np.uint8)
@@ -1116,8 +1301,8 @@ def evaluate_selected_anchors(
                         _card_target_candidates_for_row(
                             model,
                             out_batch,
-                            buffers,
-                            row,
+                            canonical_buffers,
+                            int(row_to_canonical[row]),
                             public_obs,
                             orig_action,
                             device=device,
@@ -1356,6 +1541,9 @@ def run_pure_rl_vsr(
     lost_rows.sort(key=lambda row: int(str(row.get("seed", "")).split("_")[-1]))
     if timing_out is not None:
         timing_out["phase1_outcomes_s"] = time.perf_counter() - t_phase1
+    pass1_lost_seeds = _ordered_lost_seed_ids(
+        lost_rows, exit_seed_max_index=int(config.exit_seed_max_index)
+    )
     t_pass1 = time.perf_counter()
     decision_records, pass1_stats = collect_lost_decision_records(
         model=model,
@@ -1393,6 +1581,7 @@ def run_pure_rl_vsr(
         device=device,
         timing=timing_out,
         metrics=metrics_out,
+        pass1_lost_seeds=pass1_lost_seeds,
     )
     if timing_out is not None:
         timing_out["pass2_snapshot_eval_s"] = time.perf_counter() - t_pass2
