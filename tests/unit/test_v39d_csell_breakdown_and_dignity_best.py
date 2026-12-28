@@ -571,7 +571,7 @@ class TestDignityBestSelectionGuard(unittest.TestCase):
                 m39b["effort_metrics"]["joker_count_drop"]["mean"], 1.041
             )
 
-            conv = self._conv()
+            conv = self._conv(["--dignity-guard-mode", "block"])
             d2 = self.mod.advance_v32a_convergence(
                 conv,
                 seg_num=2,
@@ -671,18 +671,20 @@ class TestDignityBestSelectionGuard(unittest.TestCase):
             )
             mb = self.mod.extract_dignity_metrics(base)
             mc = self.mod.extract_dignity_metrics(cand)
-            g = self.mod.evaluate_dignity_guard(mc, mb)
+            g = self.mod.evaluate_dignity_guard(mc, mb, config={"mode": "block"})
             self.assertTrue(g["blocked"])
             self.assertIn("csell_run_ratio_abs", " ".join(g["reasons"]))
             self.assertIn("csell_run_ratio_delta", " ".join(g["reasons"]))
             # Partial metrics (legacy cSell only) are marked missing but do not
             # block a healthy candidate.
-            g_base = self.mod.evaluate_dignity_guard(mb)
+            g_base = self.mod.evaluate_dignity_guard(
+                mb, config={"mode": "block"}
+            )
             self.assertFalse(g_base["blocked"])
             self.assertIn("final_hand_effort_retained", g_base["missing_metrics"])
 
     def test_missing_metrics_fail_closed_and_opt_out_promotes(self) -> None:
-        conv = self._conv()
+        conv = self._conv(["--dignity-guard-mode", "block"])
         d3_missing = self.mod.advance_v32a_convergence(
             conv,
             seg_num=3,
@@ -737,6 +739,7 @@ class TestDignityBestSelectionGuard(unittest.TestCase):
         )
         cfg = self.mod._dignity_guard_config_from_args(args)
         self.assertTrue(cfg["enabled"])
+        self.assertEqual(cfg["mode"], "warn")
         self.assertAlmostEqual(cfg["csell_run_ratio_cap"], 0.60)
         self.assertAlmostEqual(cfg["csell_fail_delta"], 0.10)
         self.assertAlmostEqual(cfg["effort_fail_drop"], 0.10)
@@ -775,6 +778,262 @@ class TestDignityBestSelectionGuard(unittest.TestCase):
         self.assertFalse(g["blocked"], g)
         self.assertAlmostEqual(conv2["dignity_thresholds"]["csell_run_ratio_cap"], 0.45)
 
+    def test_default_warn_mode_promotes_seg5_like_with_dignity_warn_telemetry(self) -> None:
+        conv = self._conv()
+        self.assertEqual(conv["dignity_guard_mode"], "warn")
+        self.assertTrue(conv["dignity_guard_enabled"])
+        healthy = _healthy_modern_metrics()
+        d3 = self.mod.advance_v32a_convergence(
+            conv,
+            seg_num=3,
+            checkpoint_rel="artifacts/seg3.pt",
+            gold_win_pct=39.2,
+            gold_mean_ante=5.542,
+            white_win_pct=94.0,
+            dignity_metrics=healthy,
+        )
+        self.assertTrue(d3["promoted_to_best"], d3)
+        self.assertEqual(d3["dignity_guard"]["status"], "pass")
+        self.assertFalse(d3["dignity_warned"])
+
+        warnish = _v39b_seg5_modern_metrics()
+        d4 = self.mod.advance_v32a_convergence(
+            conv,
+            seg_num=4,
+            checkpoint_rel="artifacts/seg4.pt",
+            gold_win_pct=39.8,
+            gold_mean_ante=5.61,
+            white_win_pct=94.0,
+            dignity_metrics=warnish,
+        )
+        # Default warn mode: dignity failures are telemetry only -> promotes.
+        self.assertTrue(d4["promoted_to_best"], d4)
+        self.assertFalse(d4["dignity_blocked"])
+        self.assertTrue(d4["dignity_warned"])
+        self.assertEqual(d4["dignity_mode"], "warn")
+        guard = d4["dignity_guard"]
+        self.assertEqual(guard["mode"], "warn")
+        self.assertEqual(guard["status"], "warn")
+        self.assertEqual(guard["raw_status"], "fail")
+        self.assertFalse(guard["blocked"])
+        self.assertTrue(guard["would_block"])
+        self.assertTrue(guard["enabled"])
+        reasons = " | ".join(guard["reasons"])
+        for needle in (
+            "csell_run_ratio_abs",
+            "joker_count_drop_abs",
+            "joker_count_drop_delta",
+            "final_hand_effort_retained",
+        ):
+            self.assertIn(needle, reasons)
+        self.assertTrue(guard["checks"])
+        self.assertAlmostEqual(guard["metrics"]["csell_run_ratio"], 0.518)
+        self.assertAlmostEqual(
+            guard["baseline_metrics"]["csell_run_ratio"], 0.356
+        )
+        self.assertEqual(conv["best_segment"], 4)
+        self.assertAlmostEqual(conv["best_gold_win_pct"], 39.8)
+        self.assertEqual(conv["no_improve_streak"], 0)
+        self.assertEqual(conv["dignity_blocked_candidates"], [])
+        self.assertTrue(
+            any("DIGNITY_WARN" in w and "mode=warn" in w for w in conv["warnings"])
+        )
+        self.assertFalse(any("DIGNITY_BLOCKED" in w for w in conv["warnings"]))
+        new_best_events = [e for e in conv["events"] if e.get("action") == "new_best"]
+        self.assertEqual(new_best_events[-1]["segment"], 4)
+        self.assertEqual(new_best_events[-1]["dignity_guard_status"], "warn")
+        self.assertEqual(new_best_events[-1]["dignity_guard_mode"], "warn")
+        self.assertTrue(new_best_events[-1]["dignity_warning"])
+
+        # White guard still blocks independently in warn mode.
+        d5 = self.mod.advance_v32a_convergence(
+            conv,
+            seg_num=5,
+            checkpoint_rel="artifacts/seg5.pt",
+            gold_win_pct=45.0,
+            gold_mean_ante=6.0,
+            white_win_pct=80.0,
+            dignity_metrics=healthy,
+        )
+        self.assertTrue(d5["white_blocked"])
+        self.assertFalse(d5["promoted_to_best"])
+        self.assertEqual(conv["best_segment"], 4)
+        self.assertEqual(conv["no_improve_streak"], 1)
+
+    def test_block_and_off_modes_explicit_and_legacy_aliases(self) -> None:
+        block_conv = self._conv(["--dignity-guard"])
+        self.assertEqual(block_conv["dignity_guard_mode"], "block")
+        self.assertTrue(block_conv["dignity_guard_enabled"])
+        d_block = self.mod.advance_v32a_convergence(
+            block_conv,
+            seg_num=3,
+            checkpoint_rel="artifacts/seg3.pt",
+            gold_win_pct=39.8,
+            gold_mean_ante=5.61,
+            white_win_pct=94.0,
+            dignity_metrics=_v39b_seg5_modern_metrics(),
+        )
+        self.assertTrue(d_block["dignity_blocked"])
+        self.assertFalse(d_block["promoted_to_best"])
+        self.assertEqual(d_block["dignity_guard"]["mode"], "block")
+        self.assertEqual(d_block["dignity_guard"]["status"], "fail")
+        self.assertTrue(d_block["dignity_guard"]["blocked"])
+
+        for argv in (
+            ["--no-dignity-guard"],
+            ["--dignity-guard-mode", "off"],
+        ):
+            with self.subTest(argv=argv):
+                off_conv = self._conv(argv)
+                self.assertEqual(off_conv["dignity_guard_mode"], "off")
+                self.assertFalse(off_conv["dignity_guard_enabled"])
+                d_off = self.mod.advance_v32a_convergence(
+                    off_conv,
+                    seg_num=3,
+                    checkpoint_rel="artifacts/seg3.pt",
+                    gold_win_pct=39.8,
+                    gold_mean_ante=5.61,
+                    white_win_pct=94.0,
+                    dignity_metrics=_v39b_seg5_modern_metrics(),
+                )
+                self.assertTrue(d_off["promoted_to_best"])
+                self.assertFalse(d_off["dignity_blocked"])
+                self.assertFalse(d_off["dignity_warned"])
+                self.assertEqual(d_off["dignity_guard"]["status"], "disabled")
+                self.assertEqual(d_off["dignity_guard"]["mode"], "off")
+                self.assertFalse(d_off["dignity_guard"]["blocked"])
+
+        warn_conv = self._conv(["--dignity-guard-mode", "warn"])
+        self.assertEqual(warn_conv["dignity_guard_mode"], "warn")
+        self.assertTrue(warn_conv["dignity_guard_enabled"])
+
+    def test_run_driver_default_warn_promotes_seg5_like_with_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            start_ckpt = td_p / "entity_token_v32a_seg1.pt"
+            start_ckpt.write_bytes(b"ckpt1")
+            args = self.mod.build_parser().parse_args(
+                [
+                    "--start-segment",
+                    "2",
+                    "--end-segment",
+                    "4",
+                    "--start-checkpoint",
+                    str(start_ckpt),
+                    "--segments-dir",
+                    str(td_p),
+                    "--progress-out",
+                    str(td_p / "progress.json"),
+                    "--steering-report-out",
+                    str(td_p / "steering.txt"),
+                ]
+            )
+            eval_payloads = {
+                2: {
+                    "win_rate_pct": 35.0,
+                    "mean_ante": 5.0,
+                    "missed": {
+                        "combat_sell_joker_count": 300,
+                        "combat_sell_joker_runs": 150,
+                    },
+                },
+                3: {
+                    "win_rate_pct": 39.2,
+                    "mean_ante": 5.542,
+                    "missed": {
+                        "combat_sell_joker_count": 417,
+                        "combat_sell_joker_runs": 178,
+                    },
+                },
+                4: {
+                    "win_rate_pct": 39.8,
+                    "mean_ante": 5.61,
+                    "missed": {
+                        "combat_sell_joker_count": 618,
+                        "combat_sell_joker_runs": 259,
+                    },
+                    "effort_metrics": _v39b_seg5_modern_metrics()[
+                        "effort_metrics"
+                    ],
+                },
+            }
+
+            def fake_train(spec, **_kw):
+                spec.checkpoint_out.write_bytes(b"ckpt")
+                spec.train_log.write_text("", encoding="utf-8")
+                spec.steering_out.write_text("", encoding="utf-8")
+                return {"ok": True}
+
+            def fake_eval(spec, *, which, **_kw):
+                payload = eval_payloads[spec.segment_index]
+                if which == "white":
+                    return {
+                        "win_rate_pct": 94.0,
+                        "mean_ante": 8.0,
+                        "nan_count": 0,
+                        "inf_count": 0,
+                    }
+                _write_eval_json(
+                    spec.eval_gold_out,
+                    win_rate_pct=payload["win_rate_pct"],
+                    mean_ante=payload["mean_ante"],
+                    missed=payload["missed"],
+                    effort_metrics=payload.get("effort_metrics"),
+                    effort_summary=(
+                        {"enabled": True, "available": True}
+                        if payload.get("effort_metrics")
+                        else None
+                    ),
+                )
+                return {
+                    "win_rate_pct": payload["win_rate_pct"],
+                    "mean_ante": payload["mean_ante"],
+                    "nan_count": 0,
+                    "inf_count": 0,
+                    "effort_metrics": payload.get("effort_metrics"),
+                }
+
+            with mock.patch.object(
+                self.mod, "read_checkpoint_online_state", return_value={}
+            ):
+                result = self.mod.run_driver(
+                    args,
+                    progress_path=Path(args.progress_out),
+                    report_path=Path(args.steering_report_out),
+                    segments_dir=td_p,
+                    train_fn=fake_train,
+                    eval_fn=fake_eval,
+                    log_fn=lambda _m: None,
+                )
+            self.assertEqual(result["convergence"]["best_segment"], 4)
+            self.assertAlmostEqual(
+                result["convergence"]["best_gold_win_pct"], 39.8
+            )
+            self.assertEqual(result["convergence"]["dignity_blocked_candidates"], [])
+            seg4 = result["segments"]["seg4"]
+            self.assertTrue(seg4["promoted_to_best"])
+            self.assertFalse(seg4["dignity_blocked"])
+            self.assertTrue(seg4["dignity_warned"])
+            self.assertEqual(seg4["dignity_guard_mode"], "warn")
+            self.assertEqual(seg4["dignity_guard"]["status"], "warn")
+            self.assertEqual(seg4["dignity_guard"]["mode"], "warn")
+            self.assertFalse(seg4["dignity_guard"]["blocked"])
+            self.assertIn("DIGNITY_WARN", seg4["steering_flags"])
+            self.assertIn(
+                "csell_run_ratio_abs",
+                " ".join(seg4["dignity_guard"]["reasons"]),
+            )
+            self.assertTrue(
+                any("DIGNITY_WARN" in w for w in result["convergence"]["warnings"])
+            )
+            report = Path(args.steering_report_out).read_text(encoding="utf-8")
+            self.assertIn("Dignity Guard", report)
+            self.assertIn("mode=warn", report)
+            self.assertIn("csell_run_ratio_abs", report)
+            self.assertIn("DIGNITY_WARN", report)
+            self.assertNotIn("Blocked candidates", report)
+            self.assertNotIn("/Users/", report)
+
     def test_run_driver_wiring_blocks_seg5_like_and_writes_telemetry_and_report(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -794,6 +1053,8 @@ class TestDignityBestSelectionGuard(unittest.TestCase):
                     str(td_p / "progress.json"),
                     "--steering-report-out",
                     str(td_p / "steering.txt"),
+                    "--dignity-guard-mode",
+                    "block",
                 ]
             )
             eval_payloads = {
@@ -977,12 +1238,12 @@ class TestOfflineV39ArtifactsIfPresent(unittest.TestCase):
         self.assertEqual(m39a["csell_runs"], 178)
         self.assertEqual(m39b["csell_events"], 618)
         self.assertEqual(m39b["csell_runs"], 259)
-        g39a = mod.evaluate_dignity_guard(m39a)
-        g39b = mod.evaluate_dignity_guard(m39b)
+        g39a = mod.evaluate_dignity_guard(m39a, config={"mode": "block"})
+        g39b = mod.evaluate_dignity_guard(m39b, config={"mode": "block"})
         self.assertFalse(g39a["blocked"])
         self.assertTrue(g39b["blocked"])
         self.assertIn("csell_run_ratio_abs", " ".join(g39b["reasons"]))
-        g_rel = mod.evaluate_dignity_guard(m39b, m39a)
+        g_rel = mod.evaluate_dignity_guard(m39b, m39a, config={"mode": "block"})
         self.assertTrue(g_rel["blocked"])
         self.assertIn("csell_run_ratio_delta", " ".join(g_rel["reasons"]))
 

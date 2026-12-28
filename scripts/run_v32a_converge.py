@@ -100,6 +100,17 @@ DEFAULT_WHITE_GUARD_PCT = 82.0
 # Dignity-aware BEST-selection guard. Relative thresholds align with
 # scripts/compare_checkpoints.py dignity axis; absolute caps are fail-closed
 # safety lines for legacy eval JSON that lacks effort metrics (e.g. v39b-era).
+#
+# Modes:
+#   - "warn"  (default): evaluate every check and record full telemetry, but
+#             never block BEST promotion solely on dignity (soft warning).
+#   - "block": legacy hard safety line (FAIL/missing -> promotion blocked).
+#   - "off":   skip dignity checks/blocking (status "disabled").
+# CLI precedence: explicit --dignity-guard-mode > legacy --dignity-guard
+# (-> "block") / --no-dignity-guard (-> "off") > default "warn". Conflicting
+# combinations (e.g. --dignity-guard --dignity-guard-mode off) are rejected.
+DEFAULT_DIGNITY_GUARD_MODE = "warn"
+DIGNITY_GUARD_MODES: tuple[str, ...] = ("warn", "block", "off")
 DEFAULT_DIGNITY_GUARD = True
 DEFAULT_DIGNITY_EFFORT_WARN_DROP = 0.02
 DEFAULT_DIGNITY_EFFORT_FAIL_DROP = 0.05
@@ -220,9 +231,69 @@ def _round_guard(value: Any) -> float | None:
     return round(float(num), 6)
 
 
+def normalize_dignity_guard_mode(value: Any) -> str:
+    """Validate/normalize a dignity guard mode string."""
+    mode = str(value).strip().lower()
+    if mode not in DIGNITY_GUARD_MODES:
+        raise ValueError(
+            f"invalid dignity guard mode {value!r}; expected one of "
+            f"{', '.join(DIGNITY_GUARD_MODES)}"
+        )
+    return mode
+
+
+def _legacy_dignity_mode(enabled: Any) -> str:
+    """Map legacy boolean dignity-guard flags to a mode (True->block, False->off)."""
+    return "block" if bool(enabled) else "off"
+
+
+def resolve_dignity_guard_mode_from_args(args: argparse.Namespace) -> str:
+    """Resolve effective dignity guard mode from parsed args (legacy-compatible)."""
+    mode_raw = getattr(args, "dignity_guard_mode", None)
+    legacy = getattr(args, "dignity_guard", None)
+    if mode_raw not in (None, ""):
+        return normalize_dignity_guard_mode(mode_raw)
+    if legacy is not None:
+        return _legacy_dignity_mode(legacy)
+    return DEFAULT_DIGNITY_GUARD_MODE
+
+
+def finalize_dignity_guard_args(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> argparse.Namespace:
+    """Resolve CLI mode/legacy flags with conflict validation on the namespace."""
+    mode_raw = getattr(args, "dignity_guard_mode", None)
+    legacy = getattr(args, "dignity_guard", None)
+    mode_val: str | None = None
+    if mode_raw not in (None, ""):
+        try:
+            mode_val = normalize_dignity_guard_mode(mode_raw)
+        except ValueError as exc:
+            parser.error(str(exc))
+    legacy_val = _legacy_dignity_mode(legacy) if legacy is not None else None
+    if mode_val is not None and legacy_val is not None and mode_val != legacy_val:
+        parser.error(
+            "conflicting dignity guard flags: --dignity-guard/--no-dignity-guard "
+            f"maps to mode={legacy_val!r}, but --dignity-guard-mode={mode_val!r}"
+        )
+    resolved = mode_val or legacy_val or DEFAULT_DIGNITY_GUARD_MODE
+    args.dignity_guard_mode = resolved
+    args.dignity_guard = resolved != "off"
+    return args
+
+
+class _ConvergeArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that resolves dignity guard mode/legacy flags post-parse."""
+
+    def parse_args(self, args: Any = None, namespace: Any = None) -> argparse.Namespace:
+        parsed = super().parse_args(args=args, namespace=namespace)
+        return finalize_dignity_guard_args(self, parsed)
+
+
 def default_dignity_guard_config() -> dict[str, Any]:
     """Return default dignity BEST-selection guard config (JSON-safe)."""
     return {
+        "mode": DEFAULT_DIGNITY_GUARD_MODE,
         "enabled": bool(DEFAULT_DIGNITY_GUARD),
         "effort_warn_drop": float(DEFAULT_DIGNITY_EFFORT_WARN_DROP),
         "effort_fail_drop": float(DEFAULT_DIGNITY_EFFORT_FAIL_DROP),
@@ -285,8 +356,10 @@ def dignity_thresholds_from_args(args: argparse.Namespace) -> dict[str, float]:
 
 
 def _dignity_guard_config_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    mode = resolve_dignity_guard_mode_from_args(args)
     return {
-        "enabled": bool(getattr(args, "dignity_guard", DEFAULT_DIGNITY_GUARD)),
+        "mode": mode,
+        "enabled": mode != "off",
         **dignity_thresholds_from_args(args),
     }
 
@@ -296,9 +369,23 @@ def resolve_dignity_guard_config(
     override: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg = default_dignity_guard_config()
+
+    def _apply_mode(payload: dict[str, Any]) -> None:
+        if payload.get("mode") not in (None, ""):
+            mode = normalize_dignity_guard_mode(payload.get("mode"))
+            cfg["mode"] = mode
+            cfg["enabled"] = mode != "off"
+        elif "enabled" in payload:
+            # Legacy state/config: boolean enabled implied hard-block semantics.
+            mode = _legacy_dignity_mode(payload.get("enabled"))
+            cfg["mode"] = mode
+            cfg["enabled"] = mode != "off"
+
     if isinstance(conv, dict):
-        if "dignity_guard_enabled" in conv:
-            cfg["enabled"] = bool(conv["dignity_guard_enabled"])
+        if "dignity_guard_mode" in conv:
+            _apply_mode({"mode": conv.get("dignity_guard_mode")})
+        elif "dignity_guard_enabled" in conv:
+            _apply_mode({"enabled": conv.get("dignity_guard_enabled")})
         stored = conv.get("dignity_thresholds")
         if isinstance(stored, dict):
             for key in _DIGNITY_THRESHOLD_KEYS:
@@ -306,8 +393,10 @@ def resolve_dignity_guard_config(
                 if val is not None:
                     cfg[key] = max(0.0, val)
     if isinstance(override, dict):
-        if "enabled" in override:
-            cfg["enabled"] = bool(override["enabled"])
+        if "mode" in override:
+            _apply_mode({"mode": override.get("mode")})
+        elif "enabled" in override:
+            _apply_mode({"enabled": override.get("enabled")})
         nested = override.get("thresholds")
         for key in _DIGNITY_THRESHOLD_KEYS:
             raw_val = override.get(key)
@@ -513,22 +602,36 @@ def evaluate_dignity_guard(
 ) -> dict[str, Any]:
     """Evaluate the dignity safety line for one candidate vs current-BEST baseline.
 
-    Conservative missing-metric policy (guard enabled):
+    Mode semantics:
+      * ``warn`` (default): full checks/reasons/metrics are computed and reported;
+        FAIL/missing conditions yield status ``warn`` with ``would_block=True``
+        but ``blocked=False`` (never blocks BEST promotion);
+      * ``block``: legacy hard safety line (``blocked=True`` on FAIL/missing);
+      * ``off``: checks skipped, status ``disabled``.
+
+    Conservative missing-metric policy while checks are active:
       * missing ``csell_run_ratio`` -> FAIL (fail-closed, aligned with
         compare_checkpoints hard fail-fast);
       * missing effort metrics on a legacy eval with cSell telemetry -> non-blocking
         ``MISSING_EFFORT_METRICS`` warning, absolute cSell caps still apply;
-      * all dignity metrics missing -> status ``missing`` and blocked.
+      * all dignity metrics missing -> raw status ``missing`` (block only in
+        ``block`` mode).
     """
     cfg = resolve_dignity_guard_config(None, config)
+    effective_mode = str(cfg.get("mode") or DEFAULT_DIGNITY_GUARD_MODE)
+    if not bool(cfg["enabled"]):
+        effective_mode = "off"
     cv = _extract_guard_values(candidate)
     bv = _extract_guard_values(baseline) if baseline is not None else _empty_guard_values()
     thresholds = {key: cfg[key] for key in _DIGNITY_THRESHOLD_KEYS}
-    if not cfg["enabled"]:
+    if effective_mode == "off":
         return {
             "status": "disabled",
+            "raw_status": "disabled",
             "blocked": False,
+            "would_block": False,
             "enabled": False,
+            "mode": "off",
             "reasons": [],
             "warnings": [],
             "checks": [],
@@ -809,17 +912,26 @@ def evaluate_dignity_guard(
     if missing_effort:
         warnings.append("MISSING_EFFORT_METRICS: " + ",".join(missing_effort))
 
-    blocked = any(ch["status"] == "FAIL" for ch in checks)
-    if blocked:
-        status = "fail" if cv["available"] else "missing"
+    any_fail = any(ch["status"] == "FAIL" for ch in checks)
+    if any_fail:
+        raw_status = "fail" if cv["available"] else "missing"
     elif warnings:
-        status = "warn"
+        raw_status = "warn"
     else:
-        status = "pass"
+        raw_status = "pass"
+    if effective_mode == "block":
+        blocked = bool(any_fail)
+        status = raw_status
+    else:
+        blocked = False
+        status = "warn" if (any_fail or warnings) else "pass"
     return {
         "status": status,
+        "raw_status": raw_status,
         "blocked": bool(blocked),
+        "would_block": bool(any_fail),
         "enabled": True,
+        "mode": effective_mode,
         "reasons": reasons,
         "warnings": warnings,
         "checks": checks,
@@ -834,6 +946,7 @@ def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
     seg_lr, seg_min_frac = compute_segment_lr_params(
         args.base_lr, args.lr_min_frac, args.lr_floor, 0
     )
+    dignity_mode = resolve_dignity_guard_mode_from_args(args)
     return {
         "base_lr": float(args.base_lr),
         "lr_min_frac": float(args.lr_min_frac),
@@ -845,9 +958,8 @@ def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
         "stop_patience": int(args.stop_patience),
         "warmup_segments": int(args.warmup_segments),
         "white_guard_pct": float(args.white_guard_pct),
-        "dignity_guard_enabled": bool(
-            getattr(args, "dignity_guard", DEFAULT_DIGNITY_GUARD)
-        ),
+        "dignity_guard_mode": dignity_mode,
+        "dignity_guard_enabled": dignity_mode != "off",
         "dignity_thresholds": dignity_thresholds_from_args(args),
         "best_gold_win_pct": None,
         "best_gold_mean_ante": None,
@@ -877,9 +989,14 @@ def advance_v32a_convergence(
 ) -> dict[str, Any]:
     """Update v32a convergence state for one finished segment.
 
-    Dignity guard (default ON): a win-rate-improving segment is promoted to BEST
-    only when ``evaluate_dignity_guard`` does not block it. Missing dignity
-    metrics fail closed (cSell ratio missing blocks; all-missing -> ``missing``).
+    Dignity guard mode semantics:
+      * ``warn`` (default): evaluate thresholds/checks and record full telemetry
+        plus ``DIGNITY_WARN`` warnings, but a win-rate-improving segment still
+        promotes to BEST (never blocked by dignity alone);
+      * ``block``: legacy hard block (FAIL/missing blocks promotion and records
+        ``dignity_blocked_candidates`` + no_improve_streak);
+      * ``off``: guard disabled (status ``disabled``), promotion unaffected.
+    White guard, LR decay, and stop-patience logic are unchanged in all modes.
     """
     warmup = int(conv.get("warmup_segments", DEFAULT_WARMUP_SEGMENTS))
     white_guard = float(conv.get("white_guard_pct", DEFAULT_WHITE_GUARD_PCT))
@@ -911,10 +1028,15 @@ def advance_v32a_convergence(
             "lr_decayed": False,
             "converged_stop": False,
             "dignity_blocked": False,
+            "dignity_mode": str(guard_cfg["mode"]),
+            "dignity_warned": False,
             "dignity_guard": {
                 "status": "warmup_deferred",
+                "raw_status": "warmup_deferred",
                 "blocked": False,
+                "would_block": False,
                 "enabled": bool(guard_cfg["enabled"]),
+                "mode": str(guard_cfg["mode"]),
                 "reasons": [],
                 "warnings": [],
                 "checks": [],
@@ -947,8 +1069,19 @@ def advance_v32a_convergence(
     guard = evaluate_dignity_guard(
         dignity_metrics, baseline_metrics, config=guard_cfg
     )
+    guard_mode = str(guard.get("mode") or guard_cfg["mode"])
+    dignity_warned = bool(
+        guard_mode == "warn" and guard.get("status") == "warn"
+    )
     dignity_blocked = bool(win_improved and guard.get("blocked"))
     improved = bool(win_improved and not dignity_blocked)
+
+    def _dignity_warn_message() -> str:
+        details = list(guard.get("reasons") or []) + list(
+            guard.get("warnings") or []
+        )
+        detail_txt = "; ".join(str(d) for d in details) or "threshold warning"
+        return f"seg{seg_num}: DIGNITY_WARN (mode=warn: {detail_txt})"
 
     lr_decayed = False
     converged_stop = False
@@ -959,7 +1092,9 @@ def advance_v32a_convergence(
         conv["best_checkpoint"] = str(checkpoint_rel)
         conv["best_dignity_metrics"] = guard.get("metrics")
         conv["no_improve_streak"] = 0
-        if guard.get("warnings"):
+        if dignity_warned:
+            warnings.append(_dignity_warn_message())
+        elif guard.get("warnings"):
             warnings.append(
                 f"seg{seg_num}: DIGNITY_GUARD_{str(guard.get('status')).upper()} "
                 f"({'; '.join(guard['warnings'])})"
@@ -972,6 +1107,8 @@ def advance_v32a_convergence(
                 "gold_mean_ante": float(gold_mean_ante),
                 "white_win_pct": float(white_win_pct),
                 "dignity_guard_status": guard.get("status"),
+                "dignity_guard_mode": guard_mode,
+                "dignity_warning": dignity_warned,
             }
         )
     else:
@@ -984,6 +1121,7 @@ def advance_v32a_convergence(
                 {
                     "segment": int(seg_num),
                     "status": guard.get("status"),
+                    "mode": guard_mode,
                     "reasons": list(guard.get("reasons") or []),
                     "warnings": list(guard.get("warnings") or []),
                     "metrics": guard.get("metrics"),
@@ -999,8 +1137,11 @@ def advance_v32a_convergence(
                     "white_win_pct": float(white_win_pct),
                     "reasons": list(guard.get("reasons") or []),
                     "guard_status": guard.get("status"),
+                    "guard_mode": guard_mode,
                 }
             )
+        elif dignity_warned:
+            warnings.append(_dignity_warn_message())
         streak = int(conv.get("no_improve_streak", 0)) + 1
         conv["no_improve_streak"] = streak
         if white_blocked:
@@ -1049,6 +1190,8 @@ def advance_v32a_convergence(
         "lr_decayed": bool(lr_decayed),
         "converged_stop": bool(converged_stop),
         "dignity_blocked": bool(dignity_blocked),
+        "dignity_mode": guard_mode,
+        "dignity_warned": bool(dignity_warned),
         "dignity_guard": guard,
     }
 
@@ -1598,7 +1741,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         dg_status = str(dg.get("status") or "-")
         if dg.get("blocked") or s.get("dignity_blocked"):
             dg_status += "!"
-        elif dg.get("reasons"):
+        elif dg.get("reasons") or dg.get("warnings"):
             dg_status += "!"
         m1s_pct = (
             100.0 * float(h["macro_miss_share"])
@@ -1665,6 +1808,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         lines.append(
             f"  seg{int(s.get('segment', 0)):>2d}: "
             f"status={dg.get('status', '-')} blocked={bool(dg.get('blocked'))} "
+            f"mode={dg.get('mode', s.get('dignity_guard_mode', '-'))} "
             f"cSellRatio={_fmt_num(gm.get('csell_run_ratio'), '5.4f')} "
             f"cSellEv/g={_fmt_num(gm.get('csell_events_per_game'), '5.3f')} "
             f"jokerDrop={_fmt_num(em.get('joker_count_drop'), '5.3f')} "
@@ -1913,6 +2057,8 @@ def parse_converge_args(
     actual_parser = parser or build_parser()
     argv_list = list(sys.argv[1:] if argv is None else argv)
     args = actual_parser.parse_args(argv_list)
+    if getattr(args, "dignity_guard_mode", None) is None:
+        finalize_dignity_guard_args(actual_parser, args)
     return resolve_converge_preset_args(
         actual_parser,
         args,
@@ -2258,6 +2404,12 @@ def run_driver(
             dignity_metrics=dignity_metrics,
             dignity_config=_dignity_guard_config_from_args(args),
         )
+        dg = decision.get("dignity_guard") or {}
+        if dg.get("mode") == "warn" and dg.get("status") == "warn":
+            seg_flags = list(diag.get("steering_flags") or [])
+            if "DIGNITY_WARN" not in seg_flags:
+                seg_flags.append("DIGNITY_WARN")
+            diag["steering_flags"] = seg_flags
 
         progress.setdefault("segments", {})[f"seg{seg_num}"] = {
             "segment": seg_num,
@@ -2273,8 +2425,10 @@ def run_driver(
             "warmup_deferred": bool(decision["warmup_deferred"]),
             "white_blocked": bool(decision["white_blocked"]),
             "dignity_blocked": bool(decision.get("dignity_blocked", False)),
+            "dignity_guard_mode": dg.get("mode", decision.get("dignity_mode")),
+            "dignity_warned": bool(decision.get("dignity_warned", False)),
             "dignity_metrics": dignity_metrics,
-            "dignity_guard": decision.get("dignity_guard"),
+            "dignity_guard": dg,
             **diag,
             "complete": True,
         }
@@ -2286,7 +2440,8 @@ def run_driver(
             f"seg{seg_num} done: White={white_pct:.1f}% ({white_ante:.2f}) "
             f"Gold={gold_pct:.1f}% ({gold_ante:.2f}) "
             f"best={decision['promoted_to_best']} "
-            f"dignity={(decision.get('dignity_guard') or {}).get('status', '-')} "
+            f"dignity={(dg.get('status', '-'))}"
+            f"[{(dg.get('mode', '-'))}] "
             f"flags={diag['steering_flags'] or ['OK']}"
         )
 
@@ -2297,7 +2452,9 @@ def run_driver(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="v32a local auto-convergence driver (Seg 2..10)")
+    p = _ConvergeArgumentParser(
+        description="v32a local auto-convergence driver (Seg 2..10)"
+    )
     p.add_argument("--start-segment", type=int, default=DEFAULT_START_SEGMENT)
     p.add_argument("--end-segment", type=int, default=DEFAULT_END_SEGMENT)
     p.add_argument("--start-checkpoint", default=DEFAULT_START_CHECKPOINT)
@@ -2343,13 +2500,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup-segments", type=int, default=DEFAULT_WARMUP_SEGMENTS)
     p.add_argument("--white-guard-pct", type=float, default=DEFAULT_WHITE_GUARD_PCT)
     p.add_argument(
+        "--dignity-guard-mode",
+        choices=DIGNITY_GUARD_MODES,
+        default=None,
+        help=(
+            "Dignity guard mode for BEST selection (default: warn). "
+            "warn=evaluate + record full telemetry/DIGNITY_WARN but never block "
+            "promotion; block=legacy hard safety line; off=disable checks. "
+            "Explicit mismatched legacy flags are rejected."
+        ),
+    )
+    p.add_argument(
         "--dignity-guard",
         action=argparse.BooleanOptionalAction,
-        default=DEFAULT_DIGNITY_GUARD,
+        default=None,
         help=(
-            "Dignity safety line for BEST selection (default ON; blocks promotion "
-            "when cSell/effort/joker-drop metrics breach safety thresholds). "
-            "Use --no-dignity-guard for legacy/experimental opt-out."
+            "Legacy alias: --dignity-guard maps to --dignity-guard-mode block; "
+            "--no-dignity-guard maps to --dignity-guard-mode off. Effective "
+            "default when neither is given is warn."
         ),
     )
     p.add_argument(
@@ -2445,7 +2613,8 @@ def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
         f"white_guard={args.white_guard_pct}%"
     )
     print(
-        f"[dry-run] dignity_guard={bool(d_cfg['enabled'])} "
+        f"[dry-run] dignity_guard_mode={d_cfg['mode']} "
+        f"dignity_guard={bool(d_cfg['enabled'])} "
         f"csell_run_ratio_cap={d_cfg['csell_run_ratio_cap']:.3f} "
         f"csell_events_per_game_cap={d_cfg['csell_events_per_game_cap']:.3f} "
         f"joker_drop_cap={d_cfg['joker_drop_cap']:.3f} "
