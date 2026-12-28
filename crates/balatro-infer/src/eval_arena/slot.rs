@@ -67,6 +67,10 @@ pub(super) struct EvalSlot {
     pub(super) recent_ante_ring: Option<RecentAnteRing>,
     /// Max Ante recorded in the ring (0 = unlimited; default 3 for early-Ante anchors).
     pub(super) recent_ante_max_ante: u32,
+    /// Last public Ante observed for the active episode, including out-of-window Antes that were
+    /// not pushed, so a rollback (e.g. Hieroglyph/Petroglyph) back to an already-stored Ante
+    /// label is still detected as a transition and recorded.
+    pub(super) recent_ante_last_observed: Option<u32>,
 
     pub(super) snap: Option<StateSnapshot>,
     pub(super) mask: Option<ActionMask>,
@@ -148,6 +152,7 @@ impl EvalSlot {
             postmortem_last_hand_score: None,
             recent_ante_ring: None,
             recent_ante_max_ante: 3,
+            recent_ante_last_observed: None,
             snap: None,
             mask: None,
             pointer_mask: None,
@@ -462,6 +467,7 @@ impl EvalSlot {
     pub(super) fn enable_recent_ante_ring(&mut self, max_ante: u32) {
         self.recent_ante_ring = Some(RecentAnteRing::new());
         self.recent_ante_max_ante = max_ante;
+        self.recent_ante_last_observed = None;
         self.record_recent_ante_snapshot();
     }
 
@@ -469,23 +475,37 @@ impl EvalSlot {
         if let Some(ring) = self.recent_ante_ring.as_mut() {
             ring.clear();
         }
+        self.recent_ante_last_observed = None;
     }
 
-    fn record_recent_ante_snapshot(&mut self) {
+    pub(super) fn record_recent_ante_snapshot(&mut self) {
         let Some(game) = self.game.as_ref() else {
             return;
         };
-        let Some(ring) = self.recent_ante_ring.as_mut() else {
+        if self.recent_ante_ring.is_none() {
             return;
-        };
+        }
         let ante = game.gs.round_resets.ante;
         if !ante.is_finite() || ante <= 0.0 {
             return;
         }
         let ante_u32 = ante.round().min(f64::from(u32::MAX)) as u32;
-        if self.recent_ante_max_ante == 0 || ante_u32 <= self.recent_ante_max_ante {
-            ring.record_ante_if_changed(game, DEFAULT_VIEW_KEY);
+        let changed = self.recent_ante_last_observed != Some(ante_u32);
+        self.recent_ante_last_observed = Some(ante_u32);
+        if !changed {
+            return;
         }
+        // Only capture Antes inside the configured window, but always push on a real observed
+        // Ante transition (including rollback to an Ante label already present in the ring and
+        // transitions returning from an out-of-window Ante). Using raw capture_and_push avoids
+        // record_ante_if_changed skipping because the newest retained entry has the same label.
+        if self.recent_ante_max_ante != 0 && ante_u32 > self.recent_ante_max_ante {
+            return;
+        }
+        let Some(ring) = self.recent_ante_ring.as_mut() else {
+            return;
+        };
+        let _ = ring.capture_and_push(game, DEFAULT_VIEW_KEY);
     }
 
     pub(super) fn recent_ante_snapshots_json(&self) -> Result<String, String> {

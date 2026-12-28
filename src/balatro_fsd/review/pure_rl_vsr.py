@@ -344,6 +344,67 @@ def _outcome_variance(p_win: float) -> float:
     return float(p * (1.0 - p)) if math.isfinite(p) and 0.0 <= p <= 1.0 else float("nan")
 
 
+def _canonical_json_text(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _ring_view_ante(view: Mapping[str, Any]) -> int:
+    game = view.get("game")
+    if not isinstance(game, Mapping):
+        return 0
+    try:
+        return int(round(float(game.get("ante", 0))))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _latest_recent_ante_snapshot(
+    ring_views: Sequence[Mapping[str, Any]], expected_ante: int
+) -> Mapping[str, Any] | None:
+    """Return the newest ring snapshot iff it matches ``expected_ante``.
+
+    Ring JSON is emitted oldest-to-newest insertion order. The native ring records every
+    observed Ante transition inside its configured window (including Ante decreases and
+    returns from an out-of-window Ante), so the newest entry is the unique current-state
+    snapshot even when an older entry shares the same Ante label after a rollback.
+    Failing closed when the newest entry does not match avoids silently selecting stale
+    duplicate-Ante history.
+    """
+    if not ring_views:
+        return None
+    newest = ring_views[-1]
+    if _ring_view_ante(newest) != int(expected_ante):
+        return None
+    return newest
+
+
+def _ring_snapshot_digest(view: Mapping[str, Any]) -> str:
+    return hashlib.sha256(_canonical_json_text(view).encode("utf-8")).hexdigest()
+
+
+def _verify_recent_ante_ring_snapshot(
+    ring_views: Sequence[Mapping[str, Any]],
+    *,
+    expected_ante: int,
+    expected_digest: str | None,
+    direct_view: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate the newest ring snapshot against pass1 digest and direct capture."""
+    match = _latest_recent_ante_snapshot(ring_views, expected_ante)
+    if match is None:
+        raise LookupError(
+            f"recent ante ring missing latest Ante {int(expected_ante)} snapshot"
+        )
+    if expected_digest is None:
+        raise LookupError("recent ante ring anchor missing pass1 snapshot digest")
+    match_text = _canonical_json_text(match)
+    if match_text != _canonical_json_text(direct_view):
+        raise ValueError("recent ante ring snapshot differs from direct capture")
+    if _ring_snapshot_digest(match) != str(expected_digest):
+        raise ValueError("recent ante ring snapshot digest differs from pass1")
+    return match
+
+
 def select_vsr_anchors(
     records: Sequence[VSRDecisionRecord],
     *,
@@ -795,27 +856,12 @@ def collect_lost_decision_records(
                 ring_digest: str | None = None
                 if ring_transition and ante <= int(cfg.ring_max_ante):
                     ring_views = json.loads(arena.recent_ante_snapshots_json(row))
-                    ring_views.sort(
-                        key=lambda v: (
-                            int(round(float(v.get("game", {}).get("round", 0)))),
-                        )
-                    )
-                    match = None
-                    for view in ring_views:
-                        v_ante = int(
-                            round(float(view.get("game", {}).get("ante", 0)))
-                        )
-                        if v_ante == ante:
-                            match = view
+                    match = _latest_recent_ante_snapshot(ring_views, ante)
                     if match is None:
                         ring_missing += 1
                     else:
                         ring_transitions += 1
-                        ring_digest = hashlib.sha256(
-                            json.dumps(
-                                match, sort_keys=True, separators=(",", ":")
-                            ).encode("utf-8")
-                        ).hexdigest()
+                        ring_digest = _ring_snapshot_digest(match)
                 records.append(
                     VSRDecisionRecord(
                         seed_id=seed_id,
@@ -1039,29 +1085,17 @@ def evaluate_selected_anchors(
                         ring_views = json.loads(
                             arena.recent_ante_snapshots_json(row)
                         )
-                        match = None
-                        for view in ring_views:
-                            v_ante = int(
-                                round(float(view.get("game", {}).get("ante", 0)))
+                        try:
+                            match = _verify_recent_ante_ring_snapshot(
+                                ring_views,
+                                expected_ante=int(anchor.record.ante),
+                                expected_digest=anchor.record.ring_snapshot_digest,
+                                direct_view=json.loads(direct_json),
                             )
-                            if v_ante == int(anchor.record.ante):
-                                match = view
-                        if match is None:
+                        except (LookupError, ValueError) as exc:
                             raise RuntimeError(
-                                f"recent ante ring missing Ante {anchor.record.ante} "
-                                f"snapshot for {seed_id}@{decision_index}"
-                            )
-                        if json.dumps(
-                            match, sort_keys=True, separators=(",", ":")
-                        ) != json.dumps(
-                            json.loads(direct_json),
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ):
-                            raise RuntimeError(
-                                f"recent ante ring snapshot differs from direct capture "
-                                f"for {seed_id}@{decision_index}"
-                            )
+                                f"{exc} for {seed_id}@{decision_index}"
+                            ) from exc
                         stats["snapshot_ring_verified"] += 1
                         snapshot_json = json.dumps(match, separators=(",", ":"))
                     snapshot_digest = hashlib.sha256(

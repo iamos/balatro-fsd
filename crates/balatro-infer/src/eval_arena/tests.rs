@@ -1549,6 +1549,153 @@ fn eval_arena_capture_public_snapshot_json_and_recent_ante_ring() {
 }
 
 #[test]
+fn eval_arena_recent_ante_ring_records_rollback_after_out_of_window_ante() {
+    use jackdaw_core::debug::SetField;
+
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        1,
+        0,
+        "EXIT_TRAIN_".to_string(),
+        8,
+        1,
+        1,
+        200,
+        36,
+        true,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("arena init");
+    arena
+        .enable_recent_ante_ring(3)
+        .expect("enable recent ante ring");
+
+    fn ring_views(arena: &NativeEvalArenaCore) -> Vec<Value> {
+        let raw = arena.recent_ante_snapshots_json(0).expect("ring snapshots");
+        serde_json::from_str(&raw).expect("ring json array")
+    }
+    fn view_ante(view: &Value) -> u64 {
+        view.get("game")
+            .and_then(|game| game.get("ante"))
+            .and_then(Value::as_f64)
+            .map(|ante| ante.round() as u64)
+            .expect("view ante")
+    }
+    fn direct_view(arena: &NativeEvalArenaCore) -> Value {
+        let raw = arena
+            .capture_public_snapshot_json(0, None)
+            .expect("direct capture");
+        serde_json::from_str(&raw).expect("direct json")
+    }
+
+    let initial = direct_view(&arena);
+    assert_eq!(ring_views(&arena), vec![initial]);
+
+    {
+        let slot = &mut arena.slots[0];
+        let game = slot.game.as_mut().expect("active game");
+        game.debug_set(SetField::Ante(2.0));
+        game.debug_set(SetField::Round(3.0));
+        game.debug_set(SetField::Money(20.0));
+        slot.record_recent_ante_snapshot();
+    }
+    assert_eq!(ring_views(&arena).len(), 2);
+    assert_eq!(view_ante(ring_views(&arena).last().unwrap()), 2);
+
+    {
+        let slot = &mut arena.slots[0];
+        let game = slot.game.as_mut().expect("active game");
+        game.debug_set(SetField::Ante(3.0));
+        game.debug_set(SetField::Round(6.0));
+        game.debug_set(SetField::Money(35.0));
+        slot.record_recent_ante_snapshot();
+    }
+    let ring = ring_views(&arena);
+    assert_eq!(ring.len(), 3);
+    assert_eq!(
+        ring.iter().map(view_ante).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    let ante3_old = ring.last().expect("old Ante 3").clone();
+    assert_eq!(&ante3_old, &direct_view(&arena));
+
+    // Out-of-window Ante 4 is not stored, but is still observed so returning to Ante 3
+    // (Hieroglyph/Petroglyph rollback) must record the current rolled-back state.
+    {
+        let slot = &mut arena.slots[0];
+        let game = slot.game.as_mut().expect("active game");
+        game.debug_set(SetField::Ante(4.0));
+        game.debug_set(SetField::Round(7.0));
+        game.debug_set(SetField::Money(40.0));
+        slot.record_recent_ante_snapshot();
+    }
+    let ring = ring_views(&arena);
+    assert_eq!(ring.len(), 3);
+    assert_eq!(
+        ring.iter().map(view_ante).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert_eq!(ring.last().unwrap(), &ante3_old);
+
+    {
+        let slot = &mut arena.slots[0];
+        let game = slot.game.as_mut().expect("active game");
+        game.debug_set(SetField::Ante(3.0));
+        game.debug_set(SetField::Round(9.0));
+        game.debug_set(SetField::Money(60.0));
+        slot.record_recent_ante_snapshot();
+    }
+    let ring = ring_views(&arena);
+    assert_eq!(ring.len(), 3);
+    assert_eq!(
+        ring.iter().map(view_ante).collect::<Vec<_>>(),
+        vec![2, 3, 3],
+        "oldest Ante 1 evicted; duplicate Ante 3 entries retain insertion order"
+    );
+    let rolled = ring.last().expect("newest rolled-back Ante 3");
+    assert_ne!(rolled, &ante3_old);
+    assert_eq!(rolled, &direct_view(&arena));
+    let rolled_json = serde_json::to_string(rolled).expect("serialize");
+    assert!(
+        rolled_json.contains("\"round\":9"),
+        "unexpected view {rolled_json}"
+    );
+    assert!(
+        rolled_json.contains("\"dollars\":60"),
+        "unexpected view {rolled_json}"
+    );
+
+    // Repeated observations within the same Ante do not push or evict.
+    {
+        let slot = &mut arena.slots[0];
+        let game = slot.game.as_mut().expect("active game");
+        game.debug_set(SetField::Money(61.0));
+        slot.record_recent_ante_snapshot();
+    }
+    let ring_after_same_ante = ring_views(&arena);
+    assert_eq!(ring_after_same_ante.len(), 3);
+    assert_eq!(ring_after_same_ante.last().unwrap(), rolled);
+
+    // Rollback within the configured window to a previously stored label still records a new
+    // snapshot as newest.
+    {
+        let slot = &mut arena.slots[0];
+        let game = slot.game.as_mut().expect("active game");
+        game.debug_set(SetField::Ante(2.0));
+        game.debug_set(SetField::Round(10.0));
+        game.debug_set(SetField::Money(70.0));
+        slot.record_recent_ante_snapshot();
+    }
+    let ring = ring_views(&arena);
+    assert_eq!(ring.len(), 3);
+    assert_eq!(
+        ring.iter().map(view_ante).collect::<Vec<_>>(),
+        vec![3, 3, 2]
+    );
+    assert_eq!(ring.last().unwrap(), &direct_view(&arena));
+}
+
+#[test]
 fn test_eval_arena_hard_seeds_replays_exact_subset() {
     let arena = NativeEvalArenaCore::new_with_order_back_and_seeds(
         99,

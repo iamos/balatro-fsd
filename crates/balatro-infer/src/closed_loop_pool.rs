@@ -325,6 +325,9 @@ impl ClosedLoopPool {
         let capacity = config.capacity;
         let thread_pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
+            // Large inlined init/step frames can recurse across Rayon's parallel split
+            // joins and exceed the default worker stack; give workers headroom.
+            .stack_size(8 * 1024 * 1024)
             .thread_name(|i| format!("closed-loop-pool-{i}"))
             .build()
             .map_err(|err| format!("closed-loop pool rayon init failed: {err}"))?;

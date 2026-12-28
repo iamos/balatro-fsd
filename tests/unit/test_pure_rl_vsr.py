@@ -20,6 +20,9 @@ from balatro_fsd.review.pure_rl_vsr import (
     AnchorSelection,
     VSRConfig,
     VSRDecisionRecord,
+    _latest_recent_ante_snapshot,
+    _ring_snapshot_digest,
+    _verify_recent_ante_ring_snapshot,
     audit_vsr_selection,
     build_vsr_extra_npz_arrays,
     select_vsr_anchors,
@@ -156,6 +159,86 @@ class TestPureRLVSRConfigAndWindow(unittest.TestCase):
             default_cmd = build_train_cmd(default_spec, root=REPO)
         self.assertNotIn("--async-prefetch-mode", default_cmd)
         self.assertNotIn("--public-baseline-source", default_cmd)
+
+
+class TestRecentAnteRingSelectionAndIdentity(unittest.TestCase):
+    @staticmethod
+    def _view(ante: int, round_no: int, dollars: int) -> dict:
+        return {
+            "format": "jackdaw.player_view/1",
+            "phase": "shop",
+            "game": {"ante": ante, "round": round_no, "dollars": dollars},
+        }
+
+    def test_rollback_same_ante_label_selects_newest_unique_snapshot(self) -> None:
+        old_a3 = self._view(3, 6, 30)
+        new_a3 = self._view(3, 9, 25)
+        ring = [self._view(2, 3, 12), old_a3, new_a3]
+        selected = _latest_recent_ante_snapshot(ring, 3)
+        self.assertIs(selected, new_a3)
+        # Older duplicate Ante 3 must not be selected once the rollback snapshot is newest.
+        self.assertIsNot(_latest_recent_ante_snapshot(ring, 3), old_a3)
+        # Fails closed if the newest entry does not match the expected Ante.
+        self.assertIsNone(_latest_recent_ante_snapshot(ring, 2))
+        self.assertIsNone(
+            _latest_recent_ante_snapshot(ring + [self._view(4, 10, 50)], 3)
+        )
+        self.assertIsNone(_latest_recent_ante_snapshot([], 3))
+
+    def test_pass1_digest_matches_pass2_snapshot_identity(self) -> None:
+        old_a3 = self._view(3, 6, 30)
+        new_a3 = self._view(3, 9, 25)
+        ring = [self._view(2, 3, 12), old_a3, new_a3]
+        pass1_snapshot = _latest_recent_ante_snapshot(ring, 3)
+        self.assertIs(pass1_snapshot, new_a3)
+        pass1_digest = _ring_snapshot_digest(pass1_snapshot)
+        # Canonical digest is stable across JSON key insertion order.
+        reordered = {
+            "game": {"dollars": 25, "round": 9, "ante": 3},
+            "phase": "shop",
+            "format": "jackdaw.player_view/1",
+        }
+        self.assertEqual(_ring_snapshot_digest(reordered), pass1_digest)
+
+        verified = _verify_recent_ante_ring_snapshot(
+            ring,
+            expected_ante=3,
+            expected_digest=pass1_digest,
+            direct_view=new_a3,
+        )
+        self.assertIs(verified, new_a3)
+
+        # Pass2 fails if the direct capture is the stale same-Ante snapshot.
+        with self.assertRaisesRegex(ValueError, "differs from direct capture"):
+            _verify_recent_ante_ring_snapshot(
+                ring,
+                expected_ante=3,
+                expected_digest=pass1_digest,
+                direct_view=old_a3,
+            )
+        # Pass2 fails if the ring entry does not match the exact pass1 digest even when
+        # both refer to the same Ante label.
+        with self.assertRaisesRegex(ValueError, "digest differs from pass1"):
+            _verify_recent_ante_ring_snapshot(
+                ring,
+                expected_ante=3,
+                expected_digest=_ring_snapshot_digest(old_a3),
+                direct_view=new_a3,
+            )
+        with self.assertRaisesRegex(LookupError, "missing pass1 snapshot digest"):
+            _verify_recent_ante_ring_snapshot(
+                ring,
+                expected_ante=3,
+                expected_digest=None,
+                direct_view=new_a3,
+            )
+        with self.assertRaisesRegex(LookupError, "missing latest Ante 3"):
+            _verify_recent_ante_ring_snapshot(
+                ring + [self._view(4, 10, 50)],
+                expected_ante=3,
+                expected_digest=pass1_digest,
+                direct_view=new_a3,
+            )
 
 
 class TestPureRLVSRAnchorSelection(unittest.TestCase):
