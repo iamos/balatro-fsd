@@ -1,0 +1,380 @@
+//! Public-view hydrate/reseed and multi-ante snapshot ring tests.
+
+use std::collections::HashSet;
+
+use balatro_core::PhaseKind;
+use balatro_core::public_reseed::{
+    PublicSnapshot, PublicSnapshotRing, RecentAnteRing, reseed_game_from_public_view,
+    restore_game_from_public_view,
+};
+use jackdaw_core::action::Action;
+use jackdaw_core::card::{EditionKind, Facing, Seal};
+use jackdaw_core::debug::{AddKey, AddSpec, SetField};
+use jackdaw_core::game::Game;
+use jackdaw_core::rebuild::{same_view, without_ids};
+use jackdaw_core::run::RunSpec;
+use jackdaw_data::{card_by_key, center_by_key, centers};
+
+const KEY: u64 = 0x51A7_0B5E_55ED;
+
+fn new_game(seed: &str) -> Game {
+    Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 1,
+        seed: seed.to_owned(),
+        challenge: None,
+    })
+    .expect("new run")
+}
+
+fn add_joker(game: &mut Game, key: &str, configure: impl FnOnce(&mut AddSpec)) {
+    let mut spec = AddSpec::new(AddKey::Joker(center_by_key(key).expect("joker center")));
+    configure(&mut spec);
+    game.debug_add(&spec).expect("add joker");
+}
+
+fn add_consumable(game: &mut Game, key: &str) {
+    let spec = AddSpec::new(AddKey::Consumable(
+        center_by_key(key).expect("consumable center"),
+    ));
+    game.debug_add(&spec).expect("add consumable");
+}
+
+fn hidden_hand_fronts(game: &Game) -> Vec<Option<u8>> {
+    game.gs
+        .areas
+        .hand()
+        .iter()
+        .map(|card| card.base.map(|base| base.front.0))
+        .collect()
+}
+
+fn deck_fronts(game: &Game) -> Vec<Option<u8>> {
+    game.gs
+        .areas
+        .deck()
+        .iter()
+        .map(|card| card.base.map(|base| base.front.0))
+        .collect()
+}
+
+fn assert_same_public_view(expected: &serde_json::Value, game: &Game, context: &str) {
+    let actual = game.player_view(KEY);
+    assert!(
+        same_view(expected, &actual),
+        "{context}: public view differs:\nexpected {}\nactual   {}",
+        without_ids(expected),
+        without_ids(&actual)
+    );
+}
+
+fn enter_shop(game: &mut Game) {
+    game.step(&Action::SelectBlind).expect("select blind");
+    game.debug_set(SetField::Chips(1_000_000.0));
+    game.step(&Action::PlayHand(vec![0])).expect("score hand");
+    if game.gs.phase.name() == "round_eval" {
+        game.step(&Action::CashOut).expect("cash out");
+    }
+    assert_eq!(game.gs.phase.name(), "shop", "expected shop phase");
+}
+
+#[test]
+fn public_state_round_and_shop_preserved_100_percent_after_reseed() {
+    // Rich SelectingHand state: counters, stickers, consumables, vouchers, tags, enhancement,
+    // seal, edition, face-down hand cards.
+    let mut round = new_game("PUBLIC_ROUND_STATE");
+    round.step(&Action::SelectBlind).expect("select blind");
+    add_joker(&mut round, "j_joker", |spec| {
+        spec.eternal = true;
+        spec.edition = Some(EditionKind::Foil);
+    });
+    add_joker(&mut round, "j_half", |spec| {
+        spec.perishable = Some(3.0);
+        spec.rental = true;
+    });
+    add_joker(&mut round, "j_wee", |_| {});
+    add_consumable(&mut round, "c_fool");
+    add_consumable(&mut round, "c_pluto");
+    let mut playing = AddSpec::new(AddKey::Playing(card_by_key("S_A").expect("card")));
+    playing.enhancement = center_by_key("m_glass");
+    playing.seal = Some(Seal::Red);
+    round.debug_add(&playing).expect("add playing card");
+    round.debug_set(SetField::Money(37.0));
+    round.debug_set(SetField::Ante(3.0));
+    round.debug_set(SetField::Round(7.0));
+    round.debug_set(SetField::Hands(2.0));
+    round.debug_set(SetField::Discards(1.0));
+    round
+        .gs
+        .sets
+        .used_vouchers
+        .insert(center_by_key("v_hone").expect("voucher"));
+    round.gs.tags.push(jackdaw_core::state::HeldTag::new(
+        jackdaw_data::tag_by_key("tag_handy").expect("tag"),
+    ));
+    round
+        .gs
+        .sim
+        .tag_history
+        .push(jackdaw_data::tag_by_key("tag_handy").expect("tag"));
+    let hand_ids: Vec<u32> = round.gs.areas.hand().iter().map(|c| c.sort_id).collect();
+    for id in hand_ids.into_iter().take(2) {
+        let card = round.gs.areas.card_mut(id).expect("hand card");
+        card.facing = Facing::Back;
+        card.wheel_flipped = true;
+    }
+
+    let key = 0x1234_5678_9ABC_DEF0;
+    let snapshot = PublicSnapshot::capture(&round, key);
+    assert_eq!(snapshot.ante(), 3);
+    assert_eq!(snapshot.round(), 7);
+    assert_eq!(snapshot.phase(), PhaseKind::SelectingHand);
+    let expected_view = round.player_view(key);
+    assert!(snapshot.matches_game(&round, key));
+    assert_eq!(snapshot.view(), &expected_view);
+
+    let parsed = PublicSnapshot::from_view(snapshot.view().clone()).expect("parse public view");
+    assert_eq!(parsed.ante(), snapshot.ante());
+    assert_eq!(parsed.round(), snapshot.round());
+    assert_eq!(parsed.phase(), snapshot.phase());
+
+    let restored_a = snapshot
+        .restore("PUBLIC_RESTORE_SEED_A")
+        .expect("restore A");
+    let restored_b = snapshot
+        .restore("PUBLIC_RESTORE_SEED_B")
+        .expect("restore B");
+    assert_same_public_view(&expected_view, &restored_a, "round restore A");
+    assert_same_public_view(&expected_view, &restored_b, "round restore B");
+    assert_eq!(
+        without_ids(&restored_a.player_view(KEY)),
+        without_ids(&restored_b.player_view(KEY)),
+        "different seeds must preserve identical public views"
+    );
+
+    // In-place public reseed helper also preserves the public view.
+    let mut target = new_game("PUBLIC_ROUND_TARGET");
+    snapshot
+        .restore_into(&mut target, "PUBLIC_TARGET_SEED")
+        .expect("restore into");
+    assert_same_public_view(&expected_view, &target, "restore_into");
+    reseed_game_from_public_view(&mut target, "PUBLIC_TARGET_SEED_2").expect("reseed in place");
+    assert_same_public_view(&expected_view, &target, "reseed in place");
+    let direct = restore_game_from_public_view(snapshot.view(), "PUBLIC_DIRECT_SEED")
+        .expect("direct restore");
+    assert_same_public_view(&expected_view, &direct, "direct restore");
+
+    // Shop state: public shop jokers/vouchers/boosters plus counters and a voucher redemption.
+    let mut shop = new_game("PUBLIC_SHOP_STATE");
+    enter_shop(&mut shop);
+    add_joker(&mut shop, "j_greedy_joker", |_spec| {});
+    let voucher_spec = AddSpec::new(AddKey::Voucher(
+        center_by_key("v_antimatter").expect("voucher center"),
+    ));
+    shop.debug_add(&voucher_spec).expect("add shop voucher");
+    shop.debug_set(SetField::Money(55.0));
+    shop.debug_set(SetField::Ante(4.0));
+    shop.debug_set(SetField::Round(11.0));
+    shop.gs
+        .sets
+        .used_vouchers
+        .insert(center_by_key("v_hone").expect("voucher center"));
+    let shop_snapshot = PublicSnapshot::capture(&shop, key);
+    assert_eq!(shop_snapshot.phase(), PhaseKind::Shop);
+    assert_eq!(shop_snapshot.ante(), 4);
+    assert_eq!(shop_snapshot.round(), 11);
+    let shop_view = shop.player_view(key);
+    assert!(shop_view.get("shop").is_some_and(|v| !v.is_null()));
+    let restored_shop = shop_snapshot
+        .restore("PUBLIC_SHOP_RESTORE_SEED")
+        .expect("restore shop");
+    assert_same_public_view(&shop_view, &restored_shop, "shop restore");
+}
+
+#[test]
+fn hidden_face_down_draw_order_and_unrevealed_voucher_are_resampled_not_leaked() {
+    let mut original = new_game("PUBLIC_HIDDEN_SOURCE");
+    original.step(&Action::SelectBlind).expect("select blind");
+    let hand_ids: Vec<u32> = original.gs.areas.hand().iter().map(|c| c.sort_id).collect();
+    for id in hand_ids {
+        let card = original.gs.areas.card_mut(id).expect("hand card");
+        card.facing = Facing::Back;
+        card.wheel_flipped = true;
+    }
+    let hidden_voucher = center_by_key("v_blank").expect("voucher");
+    original.gs.current_round.voucher = Some(hidden_voucher);
+    // Hidden future-pool / set state that the public view never shows.
+    let hidden_used_joker = center_by_key("j_baron").expect("joker");
+    original.gs.sets.used_jokers.insert(hidden_used_joker);
+    let hidden_pending_pack = center_by_key("p_arcana_normal_1").expect("booster");
+    original.gs.sim.pending_tag_packs.push(hidden_pending_pack);
+
+    let original_view = original.player_view(KEY);
+    let original_hidden = hidden_hand_fronts(&original);
+    let original_deck = deck_fronts(&original);
+    let original_voucher = original.gs.current_round.voucher;
+    assert!(
+        original_view["hand"]
+            .as_array()
+            .expect("hand array")
+            .iter()
+            .all(|card| card["key"].is_null()),
+        "all hand cards must be hidden in the public view"
+    );
+
+    let snapshot = PublicSnapshot::capture_default(&original);
+    let mut hidden_samples = Vec::new();
+    let mut deck_samples = Vec::new();
+    let mut voucher_samples = Vec::new();
+    let mut snapshots = HashSet::new();
+
+    for i in 0..16 {
+        let seed = format!("PUBLIC_HIDDEN_SEED_{i}");
+        let restored = snapshot.restore(&seed).expect("restore");
+        assert_same_public_view(&original_view, &restored, &seed);
+        let hidden = hidden_hand_fronts(&restored);
+        let deck = deck_fronts(&restored);
+        let voucher = restored.gs.current_round.voucher;
+        assert_ne!(deck, original_deck, "{seed}: hidden draw order was leaked");
+        assert!(
+            !restored.gs.sets.used_jokers.contains(hidden_used_joker),
+            "{seed}: hidden used_jokers state was leaked"
+        );
+        assert!(
+            restored.gs.sim.pending_tag_packs.is_empty(),
+            "{seed}: hidden pending tag packs were leaked"
+        );
+        snapshots.insert(restored.snapshot().to_string());
+        hidden_samples.push(hidden);
+        deck_samples.push(deck);
+        voucher_samples.push(voucher);
+    }
+
+    assert!(
+        hidden_samples
+            .iter()
+            .any(|sample| sample != &original_hidden),
+        "restored face-down card identities must not be fixed to the original hidden state"
+    );
+    assert!(
+        hidden_samples
+            .iter()
+            .any(|sample| sample != &hidden_samples[0]),
+        "different seeds must vary hidden face-down card identities"
+    );
+    assert!(
+        voucher_samples
+            .iter()
+            .any(|sample| sample != &original_voucher),
+        "reseeded unrevealed voucher must not stay fixed to the original"
+    );
+    assert!(
+        voucher_samples
+            .iter()
+            .any(|sample| sample != &voucher_samples[0]),
+        "different seeds must vary the unrevealed voucher"
+    );
+    assert!(
+        deck_samples.iter().any(|sample| sample != &deck_samples[0]),
+        "different seeds must vary the hidden draw order"
+    );
+    assert!(
+        snapshots.len() > 1,
+        "different seeds must vary hidden state"
+    );
+
+    // Deterministic given the same public view and new seed.
+    let a = snapshot
+        .restore("PUBLIC_HIDDEN_DETERMINISTIC")
+        .expect("restore a");
+    let b = snapshot
+        .restore("PUBLIC_HIDDEN_DETERMINISTIC")
+        .expect("restore b");
+    assert_eq!(a.snapshot(), b.snapshot());
+    assert_same_public_view(&original_view, &a, "deterministic restore");
+}
+
+#[test]
+fn multi_ante_ring_stores_only_recent_three_and_restores_public_views() {
+    let mut ring = PublicSnapshotRing::<3>::new();
+    assert_eq!(ring.capacity(), 3);
+    assert!(ring.is_empty());
+    assert_eq!(ring.evicted(), 0);
+    assert!(ring.newest().is_none());
+    assert!(ring.oldest().is_none());
+
+    let mut views = Vec::new();
+    for ante in 2..=5 {
+        let mut game = new_game(&format!("PUBLIC_RING_{ante}"));
+        game.debug_set(SetField::Ante(f64::from(ante)));
+        views.push((ante, game.player_view(KEY)));
+        let pushed = ring.capture_and_push(&game, KEY).expect("capture_and_push");
+        assert_eq!(pushed.ante(), ante);
+    }
+    assert_eq!(ring.len(), 3, "recent 3 Ante snapshots are kept");
+    assert_eq!(ring.evicted(), 1, "oldest Ante 2 snapshot was evicted");
+    let antes: Vec<u32> = ring.iter().map(PublicSnapshot::ante).collect();
+    assert_eq!(antes, vec![3, 4, 5]);
+    assert_eq!(ring.oldest().map(PublicSnapshot::ante), Some(3));
+    assert_eq!(ring.newest().map(PublicSnapshot::ante), Some(5));
+    assert_eq!(ring.get(0).map(PublicSnapshot::ante), Some(3));
+    assert_eq!(ring.get(2).map(PublicSnapshot::ante), Some(5));
+    assert!(ring.get(3).is_none());
+
+    let restored = ring
+        .restore(0, "PUBLIC_RING_SEED")
+        .expect("restore ring[0]");
+    assert_same_public_view(&views[1].1, &restored, "ring restore ante 3");
+    let newest = ring
+        .restore_newest("PUBLIC_RING_SEED_2")
+        .expect("newest exists")
+        .expect("restore newest");
+    assert_same_public_view(&views[3].1, &newest, "ring restore newest ante 5");
+    assert!(ring.restore(3, "PUBLIC_RING_SEED_3").is_err());
+
+    // Ante-transition recording only captures when the public ante changes.
+    let mut transition_ring = PublicSnapshotRing::<3>::new();
+    let mut game = new_game("PUBLIC_TRANSITION");
+    game.debug_set(SetField::Ante(2.0));
+    assert!(transition_ring.record_ante_if_changed(&game, KEY).is_some());
+    assert!(transition_ring.record_ante_if_changed(&game, KEY).is_none());
+    assert_eq!(transition_ring.len(), 1);
+    game.debug_set(SetField::Ante(3.0));
+    assert!(transition_ring.record_ante_if_changed(&game, KEY).is_some());
+    assert_eq!(transition_ring.len(), 2);
+
+    let mut cleared = RecentAnteRing::default();
+    assert_eq!(cleared.capacity(), 3);
+    assert!(cleared.is_empty());
+    cleared.capture_and_push(&game, KEY);
+    assert_eq!(cleared.len(), 1);
+    cleared.clear();
+    assert!(cleared.is_empty());
+
+    // Zero-capacity ring is a strict no-op (opt-in, no retained snapshots).
+    let mut zero = PublicSnapshotRing::<0>::new();
+    assert!(zero.capture_and_push(&game, KEY).is_none());
+    assert!(zero.is_empty());
+    assert_eq!(zero.evicted(), 1);
+    assert!(zero.restore_newest("ANY").is_none());
+}
+
+#[test]
+fn public_snapshot_from_view_rejects_malformed_documents() {
+    let mut bad = new_game("PUBLIC_BAD_VIEW").player_view(KEY);
+    bad["format"] = serde_json::json!("jackdaw.player_view/0");
+    assert!(PublicSnapshot::from_view(bad).is_err());
+    let mut bad = new_game("PUBLIC_BAD_VIEW").player_view(KEY);
+    bad["phase"] = serde_json::json!("not_a_phase");
+    assert!(PublicSnapshot::from_view(bad).is_err());
+    let mut bad = new_game("PUBLIC_BAD_VIEW").player_view(KEY);
+    bad["game"]["ante"] = serde_json::json!("three");
+    assert!(PublicSnapshot::from_view(bad).is_err());
+    // Ensure the API remains usable after malformed inputs.
+    let mut game = new_game("PUBLIC_VALID_VIEW");
+    game.step(&Action::SelectBlind).expect("select blind");
+    let snap = PublicSnapshot::from_view(game.player_view(KEY)).expect("valid view");
+    assert_eq!(snap.phase(), PhaseKind::SelectingHand);
+    let restored = snap.restore("PUBLIC_VALID_SEED").expect("restore valid");
+    assert_same_public_view(&game.player_view(KEY), &restored, "valid restore");
+}

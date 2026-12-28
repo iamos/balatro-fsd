@@ -6,6 +6,7 @@ pub mod extract;
 pub mod physics_summary;
 pub mod pointer;
 pub mod privileged;
+pub mod public_reseed;
 pub mod rules;
 pub mod schema;
 pub mod token_encoder;
