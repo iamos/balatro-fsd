@@ -2,7 +2,7 @@
 
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
-use jackdaw_core::card::{Card, Rank, Suit};
+use jackdaw_core::card::{Card, Facing, Rank, Suit};
 use jackdaw_core::event::Event;
 use jackdaw_core::game::Game;
 use jackdaw_core::hand_eval::HandType;
@@ -625,14 +625,46 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
     dst.most_played_hand = Some(Cow::Borrowed(
         gs.current_round.most_played_poker_hand.name(),
     ));
-    dst.round_idol_suit = Some(Cow::Borrowed(gs.current_round.idol_card.0.name()));
-    dst.round_idol_rank = Some(Cow::Borrowed(gs.current_round.idol_card.1.name()));
-    dst.round_mail_rank = Some(Cow::Borrowed(gs.current_round.mail_card.name()));
-    dst.round_ancient_suit = gs
-        .current_round
-        .ancient_card
-        .map(|s| Cow::Borrowed(s.name()));
-    dst.round_castle_suit = Some(Cow::Borrowed(gs.current_round.castle_card.name()));
+    // Public-State-Only (F1): mirror vendor `player_view::round_cards` visibility. Each
+    // round-card value is exposed only while the matching joker is face-up in Jokers,
+    // ShopJokers or PackCards; otherwise it stays hidden RNG state (None).
+    let round_card_shown = |name: &str| {
+        [AreaId::Jokers, AreaId::ShopJokers, AreaId::PackCards]
+            .iter()
+            .any(|&area| {
+                gs.areas
+                    .get(area)
+                    .iter()
+                    .any(|c| c.facing == Facing::Front && c.name() == name)
+            })
+    };
+    dst.round_idol_suit = if round_card_shown("The Idol") {
+        Some(Cow::Borrowed(gs.current_round.idol_card.0.name()))
+    } else {
+        None
+    };
+    dst.round_idol_rank = if round_card_shown("The Idol") {
+        Some(Cow::Borrowed(gs.current_round.idol_card.1.name()))
+    } else {
+        None
+    };
+    dst.round_mail_rank = if round_card_shown("Mail-In Rebate") {
+        Some(Cow::Borrowed(gs.current_round.mail_card.name()))
+    } else {
+        None
+    };
+    dst.round_ancient_suit = if round_card_shown("Ancient Joker") {
+        gs.current_round
+            .ancient_card
+            .map(|s| Cow::Borrowed(s.name()))
+    } else {
+        None
+    };
+    dst.round_castle_suit = if round_card_shown("Castle") {
+        Some(Cow::Borrowed(gs.current_round.castle_card.name()))
+    } else {
+        None
+    };
     dst.skips = gs.skips.max(0.0) as u32;
     dst.hands_played = gs.hands_played.max(0.0) as u32;
     dst.unused_discards = gs.unused_discards.max(0.0) as u32;

@@ -1,0 +1,82 @@
+{
+  "format": "zero_drop.pointer_action_contract/1",
+  "schema_version": "1.0.0",
+  "description": "Pointer action contract allowlist: legal-but-unrepresentable jackdaw_core::Action variants (F23) and pinned pointer-resolution exceptions / known gaps (F18-F26). Production code is unchanged; any new unrepresentable Action variant or changed exception behavior fails the contract tests until classified.",
+  "unrepresentable_actions": [
+    {
+      "variant": "SortHand",
+      "f_tag": "F23",
+      "reason": "Legal in SelectingHand (hand sort order) but has no pointer action type (sort/swap actions ignored by pointer.rs)."
+    },
+    {
+      "variant": "SwapHandLeft",
+      "f_tag": "F23",
+      "reason": "Legal hand drag reorder in SelectingHand and Arcana/Spectral packs; not representable in the 17 pointer action types."
+    },
+    {
+      "variant": "SwapHandRight",
+      "f_tag": "F23",
+      "reason": "Legal hand drag reorder in SelectingHand and Arcana/Spectral packs; not representable in the 17 pointer action types."
+    },
+    {
+      "variant": "SwapJokersLeft",
+      "f_tag": "F23",
+      "reason": "Legal joker drag reorder at every decision point (unpinned jokers); not representable in the 17 pointer action types."
+    },
+    {
+      "variant": "SwapJokersRight",
+      "f_tag": "F23",
+      "reason": "Legal joker drag reorder at every decision point (unpinned jokers); legacy macro id 5 alias only, not a pointer action type."
+    }
+  ],
+  "resolution_exceptions": [
+    {
+      "id": "mask_legality_not_enforced",
+      "f_tag": "F18",
+      "summary": "resolve_pointer_action does not validate action_type/entity_slot against PointerMask; illegal pointer selections resolve to invalid Action payloads and fail only at Game::step.",
+      "expected": "BlindSelect UseConsumable(slot 0, out-of-range) resolves Ok with index 255; PlaySubset outside SelectingHand resolves Ok to PlayHand(empty) with zero policy."
+    },
+    {
+      "id": "malformed_target_mask_returns_err",
+      "f_tag": "F19",
+      "summary": "Card-target masks that escape card_allowed_mask, omit card_forced_mask, or have cardinality outside card_min..=card_max return Err from resolve_pointer_action (batch step propagates Err) rather than falling back.",
+      "expected": "Err messages: 'pointer card target count ... outside ...', 'pointer card target mask ... escapes allowed mask ...', 'pointer card target mask ... omits forced card mask ...'."
+    },
+    {
+      "id": "play_discard_fallback_semantics",
+      "f_tag": "F20",
+      "summary": "Play/Discard resolve with non-zero card_mask attempts exact indices and stores solver fallback_action; invalid non-zero mask falls back to solver and sets card_mask_fallback; zero mask uses solver without attempt. Callers differ: hybrid_env uses fallback_action on step error, eval_arena passes None, closed_loop uses an empty ActionPolicy and ignores fallback_action.",
+      "expected": "fallback_action == Some(solver action) only when card_mask != 0 and decode succeeds; card_mask_attempt/card_mask_fallback flags as documented."
+    },
+    {
+      "id": "reroll_safety_cap_substitutes_next_round",
+      "f_tag": "F21",
+      "summary": "When rerolls_this_shop >= MAX_SHOP_REROLLS_SAFETY_BOUND (64) in Shop, pointer Reroll resolves to Action::NextRound with guard_overridden=true instead of Err or Reroll.",
+      "expected": "rerolls=64 -> Action::NextRound, guard_overridden=true, rerolls stays 64; macro resolve has the same substitution."
+    },
+    {
+      "id": "buy_and_use_targets_from_action_mask_not_target_mask",
+      "f_tag": "F22",
+      "summary": "BuyAndUse is a shop-entity pointer action (token slot 31..38, not a card-target entity); resolve_pointer_action copies targets from ActionMask.buy_and_use_choices[index] and ignores the model target_mask argument entirely. In current vanilla Shop legal actions, hand-targeting consumables are not usable, so legal BuyAndUse targets are None; when ActionMask carries Some targets, the model still cannot select them via target_mask.",
+      "expected": "Pointer BuyAndUse(index=1) with target_mask 0, 1, or 0xFFFF resolves to the same Action::BuyAndUse targets copied from ActionMask (None in legal Shop, Some([0,1]) when supplied by ActionMask)."
+    },
+    {
+      "id": "shop_overflow_rust_action_bit_without_entity",
+      "f_tag": "F24",
+      "summary": "Pointer extraction sets action_type bits even when the entity slot falls outside the 8 shop token slots; Rust and Python pointer mask builders diverge on shop overflow (Python omits action bits for dropped buy-and-use/voucher/booster slots; Python also binds pseudo entity slot 0 for non-entity action types while Rust keeps entity_mask=0).",
+      "expected": "Rust overflow (10 shop items incl. planet at index 9 + 1 voucher + 1 booster): action_type_mask=0x7e0 (bits 5,6,7,8,9,10), buy entity mask=0x7f80000000 (slots 31..38), buy-and-use/voucher/pack entity masks=0. Python _pointer_legal_masks current behavior: action_type mask bits 5,9,10 only (0x620). See tests/unit/test_zero_drop_sensitivity.py F24 contract."
+    },
+    {
+      "id": "card_target_mask_16bit_and_sorted_forced_rules",
+      "f_tag": "F25",
+      "summary": "validated_pointer_card_targets masks target_mask with 0xFFFF, decodes set bits in ascending index order, requires forced card inclusion, and enforces min..=max cardinality.",
+      "expected": "Target mask 0x10003 for Strength decodes to [0,1]; count 0 or 3 errors; Cerulean Bell forced card omission errors and inclusion decodes ascending sorted indices."
+    },
+    {
+      "id": "caller_refusal_accounting_out_of_core_scope",
+      "f_tag": "F26",
+      "summary": "Refusal accounting differences between closed_loop.rs, eval_arena/slot.rs, and hybrid_env/single.rs live in crates/balatro-infer callers (not observable from balatro-core integration tests). The contract test pins this manifest entry; caller-level refusal accounting is out of this phase's allowed edit scope.",
+      "expected": "Manifest entry present and F-tagged; no production caller changes this phase."
+    }
+  ]
+}

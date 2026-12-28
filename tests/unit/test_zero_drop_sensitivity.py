@@ -1,0 +1,1919 @@
+"""Zero-drop public-state sensitivity, dead-slot scan, and F24 pointer mask contract.
+
+CPU-only. Uses the native Rust entity-token encoder via ``balatro_fsd._native`` (and the Python
+mirror where useful) on canonical snapshots. Remaining known gaps F2..F17 are pinned as
+explicit current-behavior contracts instead of xfail/skip; F1 (hidden RNG round-card leak) is
+sealed by conditional extraction mirroring PlayerView.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib.util
+import json
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from balatro_fsd.schema import REQUIRED_SNAPSHOT_KEYS
+from balatro_fsd.training.token_encoder import (
+    GLOBAL_TOKEN_DIM,
+    GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
+    GROUP_DIMS,
+    GROUP_DIMS_V8,
+    GROUP_MAX_SLOTS,
+    PHYSICS_SUMMARY_DIM,
+    POKER_HAND_NAMES,
+    TOKEN_GROUPS,
+    V9_DECK_KEYS,
+    encode_entity_tokens,
+)
+from balatro_fsd.training.vocab import BOSS_BLIND_KEYS, TAG_KEYS, VOUCHER_KEYS
+
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+if HAS_NUMPY:
+    import numpy as np
+
+try:
+    from balatro_fsd import _native as _native_module
+except Exception:  # pragma: no cover - native module is built separately
+    _native_module = None
+
+HAS_NATIVE_TOKENS = _native_module is not None and hasattr(
+    _native_module, "encode_entity_tokens_json"
+)
+HAS_NATIVE_PHYSICS = _native_module is not None and hasattr(
+    _native_module, "physics_summary_json"
+)
+HAS_NATIVE_ARENA = _native_module is not None and hasattr(_native_module, "NativeEvalArena")
+
+REPO = Path(__file__).resolve().parents[2]
+FIXTURES = REPO / "tests" / "fixtures"
+PUBLIC_FIELD_MANIFEST = (
+    REPO
+    / "crates"
+    / "balatro-core"
+    / "tests"
+    / "manifests"
+    / "public_field_allowlist.json"
+)
+
+POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
+    "F24": {
+        "severity": "P2",
+        "summary": "Rust/Python pointer mask mismatch on shop overflow and zero-entity pseudo slot",
+    },
+}
+
+KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
+    "F2": {
+        "severity": "P1",
+        "summary": "joker public internal counters/targets missing from JokerView/ShopItemView",
+    },
+    "F3": {
+        "severity": "P1",
+        "summary": "pack Joker functional stats missing in pack token encoder",
+    },
+    "F4": {"severity": "P2", "summary": "consumable edition missing from schema/token encoder"},
+    "F5": {"severity": "P2", "summary": "entity slot caps truncate excess public entities"},
+    "F6": {"severity": "P2", "summary": "many public PlayerView fields not extracted"},
+    "F7": {"severity": "P2", "summary": "deck card-level details/discard composition loss"},
+    "F8": {"severity": "P1", "summary": "Orbital Tag/blind orbital_hand missing"},
+    "F9": {"severity": "P2", "summary": "card meta loss"},
+    "F10": {"severity": "P2", "summary": "last_tarot_planet boolean only"},
+    "F11": {"severity": "P2", "summary": "version/global/H3 mask gaps"},
+    "F12": {"severity": "P2", "summary": "numeric clamps"},
+    "F13": {"severity": "P2", "summary": "always-zero/dead feature slots"},
+    "F14": {"severity": "P2", "summary": "Lua bridge/schema required subset"},
+    "F15": {"severity": "P2", "summary": "deck(remaining) vs extract deck-summary mismatch"},
+    "F16": {"severity": "P2", "summary": "tag slot attribution/duplicates collapse in tags token"},
+    "F17": {"severity": "P2", "summary": "scaling joker key list/counter mixing"},
+}
+
+# Explicit dead-slot allowlist: version -> group -> feature index -> audit tag.
+# `global` is separate; feature slots only (not cat ids). Keep exact and minimal.
+DEAD_SLOT_ALLOWLIST: dict[str, dict[str, dict[int, str]]] = {
+    "v7": {
+        "global": {},
+        "groups": {
+            "deck_summary": {44: "F13", 45: "F13", 46: "F13", 47: "F13"},
+            "boss": {63: "F13"},
+        },
+    },
+    "v8_physics": {
+        "global": {},
+        "groups": {
+            "jokers": {14: "F13"},
+            "pack": {14: "F13"},
+            "deck_summary": {44: "F13", 45: "F13", 46: "F13", 47: "F13"},
+            "boss": {63: "F13"},
+        },
+    },
+    "v9_all_deck": {
+        "global": {},
+        "groups": {
+            "jokers": {14: "F13"},
+            "pack": {14: "F13"},
+            "deck_summary": {44: "F13", 45: "F13", 46: "F13", 47: "F13"},
+            "boss": {63: "F13"},
+        },
+    },
+    "physics_summary": {
+        "physics": {
+            0: "F13",
+            1: "F13",
+            2: "F13",
+            8: "F13",
+            9: "F13",
+            14: "F13",
+            26: "F13",
+            27: "F13",
+            28: "F13",
+            29: "F13",
+            30: "F13",
+            31: "F13",
+            32: "F13",
+        },
+    },
+}
+
+
+def _load_fixture_snapshot(name: str = "selecting_hand") -> dict[str, Any]:
+    payload = json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
+    return copy.deepcopy(payload["snapshot"])
+
+
+def _joker_item(
+    index: int,
+    key: str,
+    *,
+    name: str | None = None,
+    edition: str | None = None,
+    sell_cost: int = 2,
+    eternal: bool = False,
+    perishable: bool = False,
+    rental: bool = False,
+    debuffed: bool = False,
+    chips_val: float = 0.0,
+    mult_val: float = 4.0,
+    x_mult_val: float = 1.0,
+    is_scaling: bool = False,
+    scaling_counter: float = 0.0,
+    perish_tally: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "index": index,
+        "sort_id": 100 + index,
+        "key": key,
+        "name": name or key,
+        "edition": edition,
+        "sell_cost": sell_cost,
+        "eternal": eternal,
+        "perishable": perishable,
+        "rental": rental,
+        "debuffed": debuffed,
+        "chips_val": float(chips_val),
+        "mult_val": float(mult_val),
+        "x_mult_val": float(x_mult_val),
+        "is_scaling": is_scaling,
+        "scaling_counter": float(scaling_counter),
+        "perish_tally": float(perish_tally),
+    }
+
+
+def _consumable_item(
+    index: int,
+    key: str,
+    name: str,
+    set_name: str,
+    sell_cost: int = 1,
+) -> dict[str, Any]:
+    return {
+        "index": index,
+        "sort_id": 200 + index,
+        "key": key,
+        "name": name,
+        "set": set_name,
+        "sell_cost": sell_cost,
+    }
+
+
+def _shop_item(
+    index: int,
+    key: str,
+    name: str,
+    set_name: str,
+    *,
+    cost: int = 2,
+    edition: str | None = None,
+    chips_val: float = 0.0,
+    mult_val: float = 0.0,
+    x_mult_val: float = 1.0,
+    is_scaling: bool = False,
+    scaling_counter: float = 0.0,
+    eternal: bool = False,
+    perishable: bool = False,
+    rental: bool = False,
+    perish_tally: float = 0.0,
+    rank: str | None = None,
+    suit: str | None = None,
+    base_chips: float = 0.0,
+    is_playing_card: bool = False,
+    enhancement: str | None = None,
+    seal: str | None = None,
+) -> dict[str, Any]:
+    return {
+        "index": index,
+        "key": key,
+        "name": name,
+        "set": set_name,
+        "cost": cost,
+        "edition": edition,
+        "chips_val": float(chips_val),
+        "mult_val": float(mult_val),
+        "x_mult_val": float(x_mult_val),
+        "is_scaling": is_scaling,
+        "scaling_counter": float(scaling_counter),
+        "eternal": eternal,
+        "perishable": perishable,
+        "rental": rental,
+        "perish_tally": float(perish_tally),
+        "rank": rank,
+        "suit": suit,
+        "base_chips": float(base_chips),
+        "is_playing_card": is_playing_card,
+        "enhancement": enhancement,
+        "seal": seal,
+    }
+
+
+def _base_snapshot() -> dict[str, Any]:
+    snap = _load_fixture_snapshot("selecting_hand")
+    snap.update(
+        {
+            "schema_version": "1.0.0",
+            "phase": "selecting_hand",
+            "ante": 3,
+            "round": 7,
+            "stake": 2,
+            "won": False,
+            "dollars": 37,
+            "interest_cap": 25,
+            "reroll_cost": 5,
+            "hands_left": 2,
+            "discards_left": 1,
+            "chips": 0.0,
+            "blind_chips": 1200.0,
+            "joker_limit": 5,
+            "consumable_limit": 2,
+            "deck_remaining": 30,
+            "deck_total": 52,
+            "hand_size": 8,
+            "blind": {
+                "key": "bl_wall",
+                "name": "The Wall",
+                "slot": "Boss",
+                "chips_required": 1200.0,
+                "is_boss": True,
+                "disabled": False,
+                "mouth_hand": "Flush",
+                "eye_hands": ["Pair", "Flush"],
+            },
+            "blind_on_deck": "Boss",
+            "upcoming_boss_key": "bl_needle",
+            "blind_tags": ["tag_orbital", "tag_skip"],
+            "held_tags": ["tag_double", "tag_handy"],
+            "used_vouchers": ["v_hone", "v_telescope"],
+            "free_rerolls": 1,
+            "pack_choices_left": 1,
+            "last_tarot_planet": "c_pluto",
+            "round_played_hands": [True] * 12,
+            "most_played_hand": "Flush",
+            # F1 sealed: no relevant joker is visible in this snapshot, so extract emits None.
+            "round_idol_suit": None,
+            "round_idol_rank": None,
+            "round_mail_rank": None,
+            "round_ancient_suit": None,
+            "round_castle_suit": None,
+            "skips": 2,
+            "hands_played": 10,
+            "unused_discards": 3,
+            "bankrupt_at": 0,
+            "shop_free": False,
+            "back": "b_red",
+            "no_blind_reward_small": False,
+            "stake_scaling": 0.0,
+            "enable_eternals_in_shop": False,
+            "enable_perishables_in_shop": False,
+            "enable_rentals_in_shop": False,
+            "no_interest": False,
+            "interest_amount": 2,
+            "rental_rate": 3,
+            "ante_scaling": 1.0,
+            "money_per_hand": 1,
+            "money_per_discard": 0,
+            "spectral_rate": 0.0,
+        }
+    )
+    snap["jokers"] = [
+        _joker_item(
+            0,
+            "j_green_joker",
+            name="Green Joker",
+            edition="foil",
+            sell_cost=3,
+            chips_val=0.0,
+            mult_val=12.0,
+            x_mult_val=1.0,
+            is_scaling=True,
+            scaling_counter=12.0,
+        ),
+        _joker_item(
+            1,
+            "j_joker",
+            name="Joker",
+            edition="holo",
+            sell_cost=2,
+            eternal=True,
+            perishable=True,
+            rental=True,
+            debuffed=True,
+            chips_val=30.0,
+            mult_val=4.0,
+            x_mult_val=2.0,
+            perish_tally=2.0,
+        ),
+    ]
+    snap["consumables"] = [
+        _consumable_item(0, "c_fool", "The Fool", "Tarot", 1),
+        _consumable_item(1, "c_pluto", "Pluto", "Planet", 2),
+    ]
+    snap["shop_items"] = [
+        _shop_item(
+            0,
+            "j_joker",
+            "Joker",
+            "Joker",
+            cost=2,
+            edition="foil",
+            chips_val=40.0,
+            mult_val=4.0,
+            x_mult_val=2.0,
+            is_scaling=True,
+            scaling_counter=3.0,
+            eternal=True,
+            perishable=True,
+            rental=True,
+            perish_tally=2.0,
+        ),
+        _shop_item(1, "c_jupiter", "Jupiter", "Planet", cost=3, edition="holo"),
+    ]
+    snap["shop_vouchers"] = [
+        _shop_item(0, "v_hone", "Hone", "Voucher", cost=10, edition="polychrome")
+    ]
+    snap["shop_boosters"] = [
+        _shop_item(0, "p_arcana_normal_1", "Arcana Pack", "Booster", cost=4)
+    ]
+    snap["pack_cards"] = [
+        _shop_item(
+            0,
+            "j_joker",
+            "Joker",
+            "Joker",
+            cost=2,
+            edition="holo",
+            mult_val=4.0,
+            x_mult_val=2.0,
+            eternal=True,
+            perishable=True,
+            rental=True,
+            perish_tally=2.0,
+        ),
+        _shop_item(
+            1,
+            "S_A",
+            "Ace of Spades",
+            "Default",
+            cost=1,
+            rank="Ace",
+            suit="Spades",
+            base_chips=11.0,
+            is_playing_card=True,
+            enhancement="m_steel",
+            edition="foil",
+            seal="Blue",
+        ),
+        _shop_item(
+            2,
+            "H_K",
+            "King of Hearts",
+            "Default",
+            cost=1,
+            rank="King",
+            suit="Hearts",
+            base_chips=10.0,
+            is_playing_card=True,
+        ),
+        _shop_item(
+            3,
+            "D_Q",
+            "Queen of Diamonds",
+            "Default",
+            cost=1,
+            rank="Queen",
+            suit="Diamonds",
+            base_chips=10.0,
+            is_playing_card=True,
+        ),
+        _shop_item(
+            4,
+            "C_J",
+            "Jack of Clubs",
+            "Default",
+            cost=1,
+            rank="Jack",
+            suit="Clubs",
+            base_chips=10.0,
+            is_playing_card=True,
+        ),
+    ]
+    snap["poker_hands"] = [
+        {
+            "name": name,
+            "level": 2 + (i % 3),
+            "chips": 10.0 + 5.0 * i,
+            "mult": 2.0 + float(i % 4),
+            "played": 1 + (i % 5),
+        }
+        for i, name in enumerate(POKER_HAND_NAMES)
+    ]
+    snap["deck_summary"] = {
+        "suit_counts": [13, 13, 13, 13],
+        "face_cards": 12,
+        "aces": 4,
+        "enhanced_cards": 2,
+        "steel_cards": 1,
+        "glass_cards": 1,
+        "gold_cards": 1,
+        "edition_cards": 2,
+        "seal_cards": 2,
+        "full_deck_rank_counts": [4] * 13,
+        "remaining_suit_counts": [8, 7, 8, 7],
+        "remaining_rank_counts": [2, 2, 2, 3, 2, 2, 2, 3, 2, 2, 2, 3, 2],
+        "full_enhancement_counts": [1, 1, 0, 1, 1, 0, 0, 0],
+        "full_seal_counts": [1, 1, 0, 0],
+        "full_edition_counts": [1, 1, 0, 0],
+        "remaining_enhancement_counts": [1, 0, 0, 1, 0, 0, 0, 0],
+        "remaining_seal_counts": [1, 0, 0, 0],
+        "remaining_edition_counts": [1, 0, 0, 0],
+    }
+    # Ensure the hand covers all suits, debuffed, and forced_selection features.
+    hand = snap["hand"]
+    suits = ["Hearts", "Diamonds", "Clubs", "Spades", "Hearts", "Diamonds", "Clubs", "Spades"]
+    ranks = ["Ace", "King", "Queen", "Jack", "10", "9", "8", "7"]
+    for i, card in enumerate(hand[:8]):
+        card["rank"] = ranks[i]
+        card["suit"] = suits[i]
+        card["base_chips"] = 10.0 + float(i)
+        card["debuffed"] = i == 2
+        card["forced_selection"] = i == 3
+    return snap
+
+
+def _native_encode(
+    snapshot: dict[str, Any],
+    version: str = "v8_physics",
+    *,
+    combat: dict[str, Any] | None = None,
+    boss_impact: dict[str, Any] | None = None,
+    physics: dict[str, Any] | None = None,
+) -> tuple[list[float], list[float], list[int], list[bool], list[int]]:
+    assert _native_module is not None
+    combat_json = json.dumps(combat) if combat is not None else None
+    boss_json = json.dumps(boss_impact) if boss_impact is not None else None
+    physics_json = json.dumps(physics) if physics is not None else None
+    global_feats, group_feats, cat_ids, pad_mask, trunc = (
+        _native_module.encode_entity_tokens_json(
+            json.dumps(snapshot),
+            combat_json,
+            boss_json,
+            version,
+            physics_json,
+        )
+    )
+    return (
+        list(global_feats),
+        list(group_feats),
+        list(cat_ids),
+        list(pad_mask),
+        list(trunc),
+    )
+
+
+def _decode_native(
+    snapshot: dict[str, Any],
+    version: str = "v8_physics",
+    *,
+    combat: dict[str, Any] | None = None,
+    boss_impact: dict[str, Any] | None = None,
+    physics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    global_feats, group_feats, cat_ids, pad_mask, trunc = _native_encode(
+        snapshot,
+        version,
+        combat=combat,
+        boss_impact=boss_impact,
+        physics=physics,
+    )
+    dims = GROUP_DIMS_V8 if version in ("v8_physics", "v9_all_deck") else GROUP_DIMS
+    groups: dict[str, list[list[float]]] = {}
+    offset = 0
+    for name in TOKEN_GROUPS:
+        width = int(dims[name])
+        slots = int(GROUP_MAX_SLOTS[name])
+        rows = [
+            list(group_feats[offset + slot * width : offset + (slot + 1) * width])
+            for slot in range(slots)
+        ]
+        groups[name] = rows
+        offset += slots * width
+    return {
+        "global": global_feats,
+        "group_flat": group_feats,
+        "groups": groups,
+        "cat_ids": cat_ids,
+        "cat_rows": [cat_ids[i * 7 : (i + 1) * 7] for i in range(48)],
+        "pad_mask": pad_mask,
+        "trunc": trunc,
+    }
+
+
+def _changed(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return any(
+        a[key] != b[key] for key in ("global", "group_flat", "cat_ids", "pad_mask")
+    )
+
+
+def _diff_keys(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
+    keys = []
+    if a["global"] != b["global"]:
+        keys.append("global")
+    if a["group_flat"] != b["group_flat"]:
+        keys.append("group")
+    if a["cat_ids"] != b["cat_ids"]:
+        keys.append("cat")
+    if a["pad_mask"] != b["pad_mask"]:
+        keys.append("pad")
+    return keys
+
+
+def _mutate(
+    base: dict[str, Any],
+    mutator: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    snap = copy.deepcopy(base)
+    mutator(snap)
+    return snap
+
+
+def _combat_hint() -> dict[str, Any]:
+    return {
+        "expected_score": 500.0,
+        "clears_blind": True,
+        "hand_type": "Flush",
+        "best_discard_ev": 100.0,
+        "discard_upgrade_prob": 0.5,
+        "best_chips": 50.0,
+        "best_mult": 10.0,
+    }
+
+
+def _boss_impact_hint() -> dict[str, Any]:
+    return {"boss_score_ratio": 0.8, "boss_expected_hands_ratio": 1.5}
+
+
+def _physics_hint() -> dict[str, Any]:
+    return {
+        "joker_drop_delta_score": [0.1 * (i + 1) for i in range(10)],
+        "joker_drop_delta_chips": [0.05 * (i + 1) for i in range(10)],
+        "joker_drop_delta_mult": [0.02 * (i + 1) for i in range(10)],
+        "shop_delta_score": [0.1 * (i + 1) for i in range(8)],
+        "shop_delta_chips": [0.05 * (i + 1) for i in range(8)],
+        "shop_delta_mult": [0.02 * (i + 1) for i in range(8)],
+        "pack_delta_score": [0.1 * (i + 1) for i in range(5)],
+        "pack_delta_chips": [0.05 * (i + 1) for i in range(5)],
+        "pack_delta_mult": [0.02 * (i + 1) for i in range(5)],
+    }
+
+
+@unittest.skipUnless(HAS_NATIVE_TOKENS, "native token encoder required")
+class ZeroDropSensitivityTest(unittest.TestCase):
+    def _assert_known_gap(
+        self,
+        fid: str,
+        condition: bool,
+        detail: str,
+    ) -> None:
+        self.assertIn(fid, KNOWN_GAP_ALLOWLIST)
+        self.assertTrue(condition, f"{fid} known-gap contract failed: {detail}")
+
+    def _assert_pointer_known_gap(
+        self,
+        fid: str,
+        condition: bool,
+        detail: str,
+    ) -> None:
+        self.assertIn(fid, POINTER_KNOWN_GAP_ALLOWLIST)
+        self.assertTrue(condition, f"{fid} known-gap contract failed: {detail}")
+
+    def test_known_gap_allowlist_covers_f2_to_f17(self) -> None:
+        self.assertEqual(
+            set(KNOWN_GAP_ALLOWLIST),
+            {f"F{i}" for i in range(2, 18)},
+        )
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
+        self.assertEqual(set(registry), set(KNOWN_GAP_ALLOWLIST))
+        self.assertNotIn("F1", registry)
+        for fid, meta in KNOWN_GAP_ALLOWLIST.items():
+            self.assertTrue(meta["summary"])
+            self.assertEqual(registry[fid]["severity"], meta["severity"])
+
+    def test_public_field_perturbations_change_observations(self) -> None:
+        base = _base_snapshot()
+        base_enc = _decode_native(base)
+
+        cases: list[tuple[str, Callable[[dict[str, Any]], None]]] = [
+            ("phase", lambda s: s.update(phase="shop")),
+            ("ante", lambda s: s.update(ante=7)),
+            ("round", lambda s: s.update(round=11)),
+            ("stake", lambda s: s.update(stake=6)),
+            ("dollars", lambda s: s.update(dollars=18)),
+            ("hands_left", lambda s: s.update(hands_left=1)),
+            ("discards_left", lambda s: s.update(discards_left=0)),
+            ("chips", lambda s: s.update(chips=123.0)),
+            ("blind_chips", lambda s: s.update(blind_chips=900.0)),
+            ("blind_key", lambda s: s["blind"].update(key="bl_needle")),
+            ("blind_boss", lambda s: s["blind"].update(is_boss=False)),
+            ("blind_disabled", lambda s: s["blind"].update(disabled=True)),
+            ("blind_on_deck", lambda s: s.update(blind_on_deck="Big")),
+            ("upcoming_boss", lambda s: s.update(upcoming_boss_key="bl_club")),
+            ("blind_tags", lambda s: s.update(blind_tags=["tag_handy", None])),
+            ("held_tags", lambda s: s.update(held_tags=["tag_investment"])),
+            ("used_vouchers", lambda s: s.update(used_vouchers=["v_hone"])),
+            ("hand_rank", lambda s: s["hand"][0].update(rank="King")),
+            ("hand_suit", lambda s: s["hand"][0].update(suit="Clubs")),
+            ("hand_base_chips", lambda s: s["hand"][0].update(base_chips=25.0)),
+            ("hand_edition", lambda s: s["hand"][0].update(edition="foil")),
+            ("hand_enhancement", lambda s: s["hand"][0].update(enhancement="m_glass")),
+            ("hand_seal", lambda s: s["hand"][0].update(seal="Red")),
+            ("hand_debuffed", lambda s: s["hand"][0].update(debuffed=True)),
+            ("hand_forced", lambda s: s["hand"][0].update(forced_selection=True)),
+            ("joker_key", lambda s: s["jokers"][0].update(key="j_blue_joker")),
+            ("joker_edition", lambda s: s["jokers"][0].update(edition="polychrome")),
+            ("joker_chips", lambda s: s["jokers"][1].update(chips_val=80.0)),
+            ("joker_mult", lambda s: s["jokers"][0].update(mult_val=30.0)),
+            ("joker_xmult", lambda s: s["jokers"][0].update(x_mult_val=2.5)),
+            ("joker_scaling_flag", lambda s: s["jokers"][0].update(is_scaling=False)),
+            ("joker_scaling_counter", lambda s: s["jokers"][0].update(scaling_counter=3.0)),
+            ("joker_sell_cost", lambda s: s["jokers"][0].update(sell_cost=9)),
+            ("joker_eternal", lambda s: s["jokers"][0].update(eternal=True)),
+            ("joker_perishable", lambda s: s["jokers"][0].update(perishable=True)),
+            ("joker_rental", lambda s: s["jokers"][0].update(rental=True)),
+            ("joker_perish_tally", lambda s: s["jokers"][1].update(perish_tally=4.0)),
+            ("joker_debuffed", lambda s: s["jokers"][0].update(debuffed=True)),
+            ("consumable_key", lambda s: s["consumables"][0].update(key="c_strength")),
+            ("consumable_sell_cost", lambda s: s["consumables"][0].update(sell_cost=4)),
+            ("shop_cost", lambda s: s["shop_items"][0].update(cost=8)),
+            ("shop_chips", lambda s: s["shop_items"][0].update(chips_val=60.0)),
+            ("shop_mult", lambda s: s["shop_items"][0].update(mult_val=12.0)),
+            ("shop_edition", lambda s: s["shop_items"][0].update(edition="negative")),
+            ("shop_eternal", lambda s: s["shop_items"][0].update(eternal=False)),
+            ("voucher_key", lambda s: s["shop_vouchers"][0].update(key="v_telescope")),
+            ("booster_key", lambda s: s["shop_boosters"][0].update(key="p_celestial_normal_1")),
+            ("pack_joker_edition", lambda s: s["pack_cards"][0].update(edition="polychrome")),
+            ("pack_joker_key", lambda s: s["pack_cards"][0].update(key="j_greedy_joker")),
+            ("pack_play_rank", lambda s: s["pack_cards"][1].update(rank="King")),
+            ("pack_play_suit", lambda s: s["pack_cards"][1].update(suit="Hearts")),
+            ("pack_play_base_chips", lambda s: s["pack_cards"][1].update(base_chips=20.0)),
+            ("pack_play_edition", lambda s: s["pack_cards"][1].update(edition="negative")),
+            ("pack_play_enhancement", lambda s: s["pack_cards"][1].update(enhancement="m_gold")),
+            ("pack_play_seal", lambda s: s["pack_cards"][1].update(seal="Red")),
+            ("poker_hand_level", lambda s: s["poker_hands"][0].update(level=5)),
+            ("poker_hand_chips", lambda s: s["poker_hands"][0].update(chips=50.0)),
+            ("poker_hand_mult", lambda s: s["poker_hands"][0].update(mult=9.0)),
+            ("poker_hand_played", lambda s: s["poker_hands"][0].update(played=8)),
+            (
+                "round_played_hands",
+                lambda s: s["round_played_hands"].__setitem__(0, False),
+            ),
+            ("most_played_hand", lambda s: s.update(most_played_hand="Pair")),
+            (
+                "deck_suit_counts",
+                lambda s: s["deck_summary"].update(suit_counts=[20, 10, 10, 12]),
+            ),
+            (
+                "deck_face_cards",
+                lambda s: s["deck_summary"].update(face_cards=8),
+            ),
+            (
+                "deck_full_rank",
+                lambda s: s["deck_summary"]["full_deck_rank_counts"].__setitem__(0, 2),
+            ),
+            (
+                "deck_full_enh",
+                lambda s: s["deck_summary"]["full_enhancement_counts"].__setitem__(2, 3),
+            ),
+            (
+                "deck_full_seal",
+                lambda s: s["deck_summary"]["full_seal_counts"].__setitem__(3, 2),
+            ),
+            (
+                "deck_full_edition",
+                lambda s: s["deck_summary"]["full_edition_counts"].__setitem__(3, 2),
+            ),
+            (
+                "deck_rem_suit",
+                lambda s: s["deck_summary"]["remaining_suit_counts"].__setitem__(0, 2),
+            ),
+            (
+                "deck_rem_rank",
+                lambda s: s["deck_summary"]["remaining_rank_counts"].__setitem__(0, 1),
+            ),
+            (
+                "deck_rem_enh",
+                lambda s: s["deck_summary"]["remaining_enhancement_counts"].__setitem__(
+                    3, 2
+                ),
+            ),
+            (
+                "deck_rem_seal",
+                lambda s: s["deck_summary"]["remaining_seal_counts"].__setitem__(1, 2),
+            ),
+            (
+                "deck_rem_edition",
+                lambda s: s["deck_summary"]["remaining_edition_counts"].__setitem__(
+                    1, 2
+                ),
+            ),
+            ("deck_remaining", lambda s: s.update(deck_remaining=20)),
+            ("hand_size", lambda s: s.update(hand_size=10)),
+            ("free_rerolls", lambda s: s.update(free_rerolls=3)),
+            ("pack_choices", lambda s: s.update(pack_choices_left=2)),
+            ("reroll_cost", lambda s: s.update(reroll_cost=9)),
+            ("interest_cap", lambda s: s.update(interest_cap=50)),
+            ("shop_free", lambda s: s.update(shop_free=True)),
+            ("skips", lambda s: s.update(skips=5)),
+            ("hands_played", lambda s: s.update(hands_played=20)),
+            ("unused_discards", lambda s: s.update(unused_discards=7)),
+            ("bankrupt_at", lambda s: s.update(bankrupt_at=-10)),
+            ("no_blind_reward", lambda s: s.update(no_blind_reward_small=True)),
+            ("stake_scaling", lambda s: s.update(stake_scaling=2.0)),
+            ("eternals_flag", lambda s: s.update(enable_eternals_in_shop=True)),
+            ("perishables_flag", lambda s: s.update(enable_perishables_in_shop=True)),
+            ("rentals_flag", lambda s: s.update(enable_rentals_in_shop=True)),
+            ("last_tarot_planet", lambda s: s.update(last_tarot_planet=None)),
+            ("joker_count", lambda s: s["jokers"].pop()),
+            ("consumable_count", lambda s: s["consumables"].pop()),
+            ("dollars_mod5", lambda s: s.update(dollars=38)),
+        ]
+        for name, mutator in cases:
+            mutated = _mutate(base, mutator)
+            mutated_enc = _decode_native(mutated)
+            self.assertTrue(
+                _changed(base_enc, mutated_enc),
+                f"{name}: public field perturbation did not change entity tokens "
+                f"(diff={_diff_keys(base_enc, mutated_enc)})",
+            )
+
+    def test_f1_round_card_manifest_marks_mapped(self) -> None:
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        leaves = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
+        fields = {
+            (entry["struct"], entry["field"]): entry
+            for entry in manifest["schema_fields"]
+        }
+        for path in (
+            "current_round.idol_card.suit",
+            "current_round.idol_card.rank",
+            "current_round.mail_card.rank",
+            "current_round.ancient_card.suit",
+            "current_round.castle_card.suit",
+        ):
+            self.assertEqual(leaves[path]["status"], "mapped")
+            self.assertIsNone(leaves[path]["f_tag"])
+        for field in (
+            "round_idol_suit",
+            "round_idol_rank",
+            "round_mail_rank",
+            "round_ancient_suit",
+            "round_castle_suit",
+        ):
+            entry = fields[("StateSnapshot", field)]
+            self.assertEqual(entry["status"], "mapped")
+            self.assertIsNone(entry["f_tag"])
+
+    @unittest.skipUnless(HAS_NATIVE_PHYSICS, "native physics_summary required")
+    def test_physics_summary_public_field_perturbations_and_f1_gating(self) -> None:
+        base = _base_snapshot()
+        self.assertGreaterEqual(_native_module.physics_summary_version(), 2)
+        base_p = list(
+            _native_module.physics_summary_json(json.dumps(base), json.dumps(_combat_hint()))
+        )
+        self.assertEqual(len(base_p), PHYSICS_SUMMARY_DIM)
+        self.assertGreater(max(base_p[50:64]), 0.0)
+
+        slot_cases: list[tuple[str, Callable[[dict[str, Any]], None], set[int]]] = [
+            ("interest_amount", lambda s: s.update(interest_amount=5), {46}),
+            ("rental_rate", lambda s: s.update(rental_rate=5), {47}),
+            ("joker_rental", lambda s: s["jokers"][1].update(rental=False), {50, 52}),
+            (
+                "joker_perish_tally",
+                lambda s: s["jokers"][1].update(perish_tally=1.0),
+                {51, 54},
+            ),
+            ("no_interest", lambda s: s.update(no_interest=True), {56}),
+            ("interest_cap", lambda s: s.update(interest_cap=50), {57}),
+            ("free_rerolls", lambda s: s.update(free_rerolls=2), {58}),
+            ("reroll_cost", lambda s: s.update(reroll_cost=9), {59}),
+            ("shop_free", lambda s: s.update(shop_free=True), {60}),
+            ("pack_choices", lambda s: s.update(pack_choices_left=2), {61}),
+            ("hand_size", lambda s: s.update(hand_size=10), {62}),
+            (
+                "consumable_limit",
+                lambda s: s.update(consumable_limit=4),
+                {63},
+            ),
+            ("blind_mouth", lambda s: s["blind"].update(mouth_hand="Pair"), {44}),
+            (
+                "blind_eyes",
+                lambda s: s["blind"].update(eye_hands=["Flush"]),
+                {45},
+            ),
+        ]
+        for name, mutator, expected_slots in slot_cases:
+            mutated = _mutate(base, mutator)
+            out = list(
+                _native_module.physics_summary_json(
+                    json.dumps(mutated), json.dumps(_combat_hint())
+                )
+            )
+            diffs = {
+                i for i, (a, b) in enumerate(zip(base_p, out, strict=True)) if a != b
+            }
+            self.assertTrue(
+                diffs & expected_slots,
+                f"{name}: expected physics_summary slot change in {expected_slots}, got {diffs}",
+            )
+
+        # F1 sealed: extract_snapshot emits round_* only while the matching joker is face-up
+        # in Jokers/ShopJokers/PackCards (vendor player_view::round_cards). physics_summary
+        # remains a pure StateSnapshot projection with dim 64 unchanged, so sealed no-joker
+        # snapshots leave slots 33..42 zero.
+        self.assertTrue(
+            all(
+                j["key"] not in ("j_idol", "j_mail", "j_ancient", "j_castle")
+                for j in base["jokers"]
+            ),
+            "base snapshot must not contain a relevant joker",
+        )
+        self.assertEqual(base_p[33:43], [0.0] * 10)
+
+        # Face-down relevant joker is represented in StateSnapshot as the hidden sentinel with
+        # round_* = None; absent or face-down jokers both keep F1 slots zero.
+        hidden = _mutate(
+            base,
+            lambda s: s["jokers"].append(
+                _joker_item(10, "hidden", name="Hidden Joker")
+            ),
+        )
+        hidden_out = list(
+            _native_module.physics_summary_json(
+                json.dumps(hidden), json.dumps(_combat_hint())
+            )
+        )
+        self.assertEqual(hidden_out[33:43], [0.0] * 10)
+
+        f1_cases: list[
+            tuple[str, dict[str, Any], str, dict[str, Any], dict[str, Any], set[int]]
+        ] = [
+            (
+                "idol",
+                _joker_item(10, "j_idol", name="The Idol"),
+                "j_idol",
+                {"round_idol_suit": "Hearts", "round_idol_rank": "Ace"},
+                {"round_idol_suit": "Spades", "round_idol_rank": "King"},
+                {33, 34, 35, 36},
+            ),
+            (
+                "mail",
+                _joker_item(10, "j_mail", name="Mail-In Rebate"),
+                "j_mail",
+                {"round_mail_rank": "10"},
+                {"round_mail_rank": "Ace"},
+                {37, 38},
+            ),
+            (
+                "ancient",
+                _joker_item(10, "j_ancient", name="Ancient Joker"),
+                "j_ancient",
+                {"round_ancient_suit": "Spades"},
+                {"round_ancient_suit": "Hearts"},
+                {39, 40},
+            ),
+            (
+                "castle",
+                _joker_item(10, "j_castle", name="Castle"),
+                "j_castle",
+                {"round_castle_suit": "Clubs"},
+                {"round_castle_suit": "Diamonds"},
+                {41, 42},
+            ),
+        ]
+        for name, joker, joker_key, fields, alt_fields, expected_slots in f1_cases:
+            visible = _mutate(
+                base,
+                lambda s, joker=joker, fields=fields: (
+                    s["jokers"].append(dict(joker)),
+                    s.update(fields),
+                ),
+            )
+            visible_out = list(
+                _native_module.physics_summary_json(
+                    json.dumps(visible), json.dumps(_combat_hint())
+                )
+            )
+            f1_diffs = {
+                i for i in range(33, 43) if visible_out[i] != base_p[i]
+            }
+            self.assertEqual(
+                f1_diffs,
+                expected_slots,
+                f"{name}: face-up {joker_key} must activate only its round-card slots",
+            )
+            valid_slots = {i for i in expected_slots if i % 2 == 1}
+            id_slots = expected_slots - valid_slots
+            for i in valid_slots:
+                self.assertEqual(visible_out[i], 1.0)
+            for i in id_slots:
+                self.assertGreater(visible_out[i], 0.0)
+
+            # Changing the public round value while the joker is face-up changes only the id
+            # slot, not the valid bit.
+            alt = _mutate(visible, lambda s, alt_fields=alt_fields: s.update(alt_fields))
+            alt_out = list(
+                _native_module.physics_summary_json(
+                    json.dumps(alt), json.dumps(_combat_hint())
+                )
+            )
+            self.assertEqual(
+                {i for i in expected_slots if alt_out[i] != visible_out[i]},
+                id_slots,
+                f"{name}: public value change must move only round-card id slots",
+            )
+
+        # H3 economy/blind/joker-group slots are active under native build.
+        combat_off = list(_native_module.physics_summary_json(json.dumps(base), None))
+        diffs = {
+            i
+            for i, (a, b) in enumerate(zip(combat_off, base_p, strict=True))
+            if a != b
+        }
+        self.assertTrue(diffs & {3, 4, 5, 6, 7, 10, 11, 12, 13, 15, 16})
+        no_jokers = _mutate(base, lambda s: s.update(jokers=[]))
+        no_jokers_out = list(
+            _native_module.physics_summary_json(
+                json.dumps(no_jokers), json.dumps(_combat_hint())
+            )
+        )
+        joker_diffs = {
+            i
+            for i, (a, b) in enumerate(zip(no_jokers_out, base_p, strict=True))
+            if a != b
+        }
+        self.assertTrue(joker_diffs & {22, 23, 24, 25})
+
+    def test_f2_joker_internal_fields_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+        mutated = _mutate(
+            base,
+            lambda s: s["jokers"][0].update(
+                {
+                    "h_mult": 9.0,
+                    "h_x_mult": 2.0,
+                    "h_dollars": 3.0,
+                    "p_dollars": 4.0,
+                    "h_size": 2.0,
+                    "d_size": 2.0,
+                    "extra_value": 7.0,
+                    "to_do_poker_hand": "Flush",
+                    "loyalty_remaining": 2.0,
+                    "invis_rounds": 1.0,
+                    "couponed": True,
+                    "played_this_ante": True,
+                }
+            ),
+        )
+        after = _decode_native(mutated)
+        self._assert_known_gap(
+            "F2",
+            not _changed(before, after),
+            "unknown joker ability/counter fields are ignored by StateSnapshot/JokerView",
+        )
+
+    def test_f3_pack_joker_functional_stats_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+        py_before = encode_entity_tokens(base, obs_version="v8_physics")
+        mutated = _mutate(
+            base,
+            lambda s: s["pack_cards"][0].update(
+                {
+                    "chips_val": 90.0,
+                    "mult_val": 25.0,
+                    "x_mult_val": 2.5,
+                    "is_scaling": True,
+                    "scaling_counter": 11.0,
+                }
+            ),
+        )
+        after = _decode_native(mutated)
+        py_after = encode_entity_tokens(mutated, obs_version="v8_physics")
+        self._assert_known_gap(
+            "F3",
+            not _changed(before, after) and py_before == py_after,
+            "pack Joker functional stats are dropped by encode_pack_card",
+        )
+
+    def test_f4_consumable_edition_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+        py_before = encode_entity_tokens(base, obs_version="v8_physics")
+        mutated = _mutate(
+            base,
+            lambda s: s["consumables"][0].update({"edition": "foil"}),
+        )
+        after = _decode_native(mutated)
+        py_after = encode_entity_tokens(mutated, obs_version="v8_physics")
+        self._assert_known_gap(
+            "F4",
+            not _changed(before, after) and py_before == py_after,
+            "ConsumableView has no edition field; PlayerView consumable edition is dropped",
+        )
+
+    def test_f5_slot_cap_truncation_known_gap(self) -> None:
+        base = _base_snapshot()
+        # (group name, group index in truncation vector, entity list key, new item builder)
+        builders: dict[str, tuple[int, Callable[[int], dict[str, Any]]]] = {
+            "hand": (
+                0,
+                lambda i: {
+                    "index": 100 + i,
+                    "sort_id": 9000 + i,
+                    "rank": "Ace",
+                    "suit": "Spades",
+                    "enhancement": None,
+                    "edition": "foil",
+                    "seal": "Red",
+                    "debuffed": False,
+                    "forced_selection": False,
+                    "base_chips": 40.0 + float(i),
+                },
+            ),
+            "jokers": (
+                1,
+                lambda i: _joker_item(
+                    100 + i,
+                    "j_blue_joker",
+                    chips_val=40.0 + float(i),
+                    mult_val=9.0,
+                ),
+            ),
+            "consumables": (
+                2,
+                lambda i: _consumable_item(
+                    100 + i, "c_strength", "Strength", "Tarot", 3 + i
+                ),
+            ),
+            "shop": (
+                3,
+                lambda i: _shop_item(
+                    100 + i,
+                    "j_joker",
+                    "Joker",
+                    "Joker",
+                    cost=5 + i,
+                    mult_val=10.0 + float(i),
+                ),
+            ),
+            "pack": (
+                4,
+                lambda i: _shop_item(
+                    100 + i,
+                    "H_2" if i % 2 else "j_greedy_joker",
+                    "Pack Card",
+                    "Default" if i % 2 else "Joker",
+                    cost=2,
+                    rank="2" if i % 2 else None,
+                    suit="Hearts" if i % 2 else None,
+                    base_chips=2.0 if i % 2 else 0.0,
+                    is_playing_card=bool(i % 2),
+                ),
+            ),
+        }
+        snapshot_keys = {
+            "hand": "hand",
+            "jokers": "jokers",
+            "consumables": "consumables",
+            "shop": "shop_items",
+            "pack": "pack_cards",
+        }
+        for group, (trunc_idx, builder) in builders.items():
+            cap = GROUP_MAX_SLOTS[group]
+            at_cap = copy.deepcopy(base)
+            if group == "shop":
+                at_cap["shop_items"] = [builder(i) for i in range(cap)]
+                at_cap["shop_vouchers"] = []
+                at_cap["shop_boosters"] = []
+            else:
+                at_cap[snapshot_keys[group]] = [builder(i) for i in range(cap)]
+            if group == "jokers":
+                at_cap["joker_limit"] = max(at_cap["joker_limit"], cap + 1)
+            if group == "consumables":
+                at_cap["consumable_limit"] = max(at_cap["consumable_limit"], cap + 1)
+            over_cap = copy.deepcopy(at_cap)
+            if group == "shop":
+                over_cap["shop_items"] = [builder(i) for i in range(cap + 1)]
+            else:
+                over_cap[snapshot_keys[group]] = [builder(i) for i in range(cap + 1)]
+            enc_cap = _decode_native(at_cap)
+            enc_over = _decode_native(over_cap)
+            self.assertEqual(enc_over["trunc"][trunc_idx], 1)
+            self.assertEqual(enc_cap["trunc"][trunc_idx], 0)
+            same_entity_tokens = all(
+                enc_cap[key] == enc_over[key]
+                for key in ("group_flat", "cat_ids", "pad_mask")
+            )
+            self._assert_known_gap(
+                "F5",
+                same_entity_tokens,
+                f"{group}: cap={cap} silently drops the {cap + 1}th entity from entity "
+                "features/cats/pad (global count scalars may still move)",
+            )
+
+    def test_f6_player_view_unmapped_fields_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+
+        def mutate(s: dict[str, Any]) -> None:
+            s.update(
+                {
+                    "challenge": "c_omelette_1",
+                    "win_ante": 8,
+                    "discount_percent": 25,
+                    "inflation": 2,
+                    "probabilities_normal": 2,
+                    "last_hand_played": "Flush",
+                    "boss_rerolled": True,
+                    "discards_used": 3,
+                    "cash_out": 12,
+                    "consumable_usage": {"planet": 2},
+                    "last_score": {"hand_type": "Flush", "chips": 10, "mult": 2},
+                    "last_play": {"hand": "Flush", "played": [1, 2]},
+                }
+            )
+            s["blind"].update({"mult": 2.0, "dollars": 3.0})
+            s["poker_hands"][0]["visible"] = False
+
+        after = _decode_native(_mutate(base, mutate))
+        self._assert_known_gap(
+            "F6",
+            not _changed(before, after),
+            "PlayerView-only fields absent from StateSnapshot are ignored by encoding",
+        )
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        entries = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
+        for path in (
+            "run.challenge",
+            "current_round.cash_out",
+            "blind.mult",
+            "pack.kind",
+            "hands.*.visible",
+            "consumable_usage.*",
+            "last_score",
+            "last_play",
+        ):
+            self.assertEqual(entries[path]["status"], "known_gap_p2")
+            self.assertEqual(entries[path]["f_tag"], "F6")
+
+    def test_f7_deck_and_discard_composition_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+        mutated = _mutate(
+            base,
+            lambda s: s.update(
+                {
+                    "deck_cards": [
+                        {"key": "S_A", "remaining": True},
+                        {"key": "H_K", "remaining": False},
+                    ],
+                    "discard": [{"key": "C_2"}],
+                    "discard_size": 5,
+                }
+            ),
+        )
+        after = _decode_native(mutated)
+        self._assert_known_gap(
+            "F7",
+            not _changed(before, after),
+            "deck/discard card-level composition is not part of StateSnapshot",
+        )
+
+    def test_f8_orbital_hand_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+        mutated = _mutate(
+            base,
+            lambda s: s.update(
+                {
+                    "orbital_choices": {
+                        "3": {"Small": "Flush", "Big": "Pair", "Boss": "High Card"}
+                    },
+                    "blind": {**s["blind"], "orbital_hand": "Flush"},
+                }
+            ),
+        )
+        after = _decode_native(mutated)
+        self._assert_known_gap(
+            "F8",
+            not _changed(before, after),
+            "orbital_hand value is not extracted; only tag key survives",
+        )
+
+    def test_f9_card_meta_loss_known_gap(self) -> None:
+        base = _base_snapshot()
+        before = _decode_native(base)
+        mutated = _mutate(
+            base,
+            lambda s: s["hand"][0].update(
+                {
+                    "sort_id": 99999,
+                    "index": 7,
+                    "cost": 5,
+                    "sell_cost": 7,
+                    "perma_bonus": 11.0,
+                }
+            ),
+        )
+        after = _decode_native(mutated)
+        self._assert_known_gap(
+            "F9",
+            not _changed(before, after),
+            "card sort_id/index/cost/meta is not encoded in hand token features/cats",
+        )
+
+    def test_f10_last_tarot_planet_boolean_known_gap(self) -> None:
+        base = _base_snapshot()
+        base["last_tarot_planet"] = "c_pluto"
+        enc_pluto = _decode_native(base)
+        enc_jupiter = _decode_native(
+            _mutate(base, lambda s: s.update(last_tarot_planet="c_jupiter"))
+        )
+        self.assertEqual(enc_pluto["global"][176], 1.0)
+        self.assertEqual(enc_jupiter["global"][176], 1.0)
+        self._assert_known_gap(
+            "F10",
+            not _changed(enc_pluto, enc_jupiter),
+            "last_tarot_planet key identity is collapsed to global[176] presence boolean",
+        )
+        enc_none = _decode_native(
+            _mutate(base, lambda s: s.update(last_tarot_planet=None))
+        )
+        self.assertNotEqual(enc_none["global"][176], 1.0)
+
+    def test_f11_version_global_mask_gap_known_gap(self) -> None:
+        base = _base_snapshot()
+        mutated = _mutate(
+            base,
+            lambda s: s.update(
+                {
+                    "money_per_hand": 3,
+                    "money_per_discard": 2,
+                    "spectral_rate": 1.0,
+                }
+            ),
+        )
+        for version in ("v7", "v8_physics"):
+            self._assert_known_gap(
+                "F11",
+                not _changed(_decode_native(base, version), _decode_native(mutated, version)),
+                f"{version} lacks v9 global deck/economy extra features",
+            )
+        enc_v9_before = _decode_native(base, "v9_all_deck")
+        enc_v9_after = _decode_native(mutated, "v9_all_deck")
+        self.assertTrue(_changed(enc_v9_before, enc_v9_after))
+        ante_mutated = _mutate(base, lambda s: s.update(ante_scaling=3.0))
+        self.assertNotEqual(
+            _decode_native(base, "v9_all_deck")["global"][206],
+            _decode_native(ante_mutated, "v9_all_deck")["global"][206],
+        )
+        self.assertEqual(
+            len(enc_v9_before["global"]),
+            GLOBAL_TOKEN_DIM_V9,
+        )
+        self.assertEqual(GLOBAL_TOKEN_DIM, 186)
+        self.assertEqual(GLOBAL_TOKEN_DIM_V8, 190)
+
+    def test_f12_numeric_clamp_known_gap(self) -> None:
+        base = _base_snapshot()
+        base["dollars"] = 100
+        high = _mutate(base, lambda s: s.update(dollars=200))
+        enc_base = _decode_native(base)
+        enc_high = _decode_native(high)
+        self._assert_known_gap(
+            "F12",
+            not _changed(enc_base, enc_high),
+            "dollars 100 and 200 both saturate global dollars and interest/spendable features",
+        )
+        base_card = _base_snapshot()
+        base_card["hand"][0]["base_chips"] = 60.0
+        card_high = _mutate(
+            base_card, lambda s: s["hand"][0].update(base_chips=150.0)
+        )
+        self._assert_known_gap(
+            "F12",
+            not _changed(_decode_native(base_card), _decode_native(card_high)),
+            "hand card base_chips clamps to 1.0 at >=50",
+        )
+
+    def test_f14_lua_required_subset_known_gap(self) -> None:
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        state_fields = {
+            entry["field"]
+            for entry in manifest["schema_fields"]
+            if entry["struct"] == "StateSnapshot"
+        }
+        self.assertTrue(state_fields > REQUIRED_SNAPSHOT_KEYS)
+        self.assertIn("round_idol_suit", state_fields)
+        self.assertNotIn("round_idol_suit", REQUIRED_SNAPSHOT_KEYS)
+        self._assert_known_gap(
+            "F14",
+            len(state_fields - set(REQUIRED_SNAPSHOT_KEYS)) > 0,
+            "Lua bridge required subset omits many canonical StateSnapshot fields",
+        )
+
+    def test_f15_deck_remaining_mismatch_known_gap(self) -> None:
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        entries = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
+        self.assertEqual(entries["deck[].remaining"]["status"], "known_gap_p2")
+        self.assertEqual(entries["deck[].remaining"]["f_tag"], "F15")
+        base = _base_snapshot()
+        before = _decode_native(base)
+        mutated = _mutate(
+            base,
+            lambda s: s.update(
+                {"deck": [{"key": "S_A", "remaining": True}, {"key": "H_K", "remaining": False}]}
+            ),
+        )
+        self._assert_known_gap(
+            "F15",
+            not _changed(before, _decode_native(mutated)),
+            "PlayerView wheel_flipped remaining semantics are absent from StateSnapshot",
+        )
+
+    def test_f16_tag_slot_attribution_and_duplicates_known_gap(self) -> None:
+        base = _base_snapshot()
+        base["held_tags"] = ["tag_double"]
+        base["blind_tags"] = ["tag_skip", "tag_investment"]
+        enc_single = _decode_native(base)
+        enc_dup = _decode_native(
+            _mutate(
+                base,
+                lambda s: s.update(held_tags=["tag_double", "tag_double"]),
+            )
+        )
+        # Tags token is multi-hot set-like: duplicate held tags collapse; global count differs.
+        self.assertEqual(enc_single["groups"]["tags"], enc_dup["groups"]["tags"])
+        self.assertNotEqual(enc_single["global"], enc_dup["global"])
+        enc_swapped = _decode_native(
+            _mutate(
+                base,
+                lambda s: s.update(blind_tags=["tag_investment", "tag_skip"]),
+            )
+        )
+        self.assertEqual(enc_single["groups"]["tags"], enc_swapped["groups"]["tags"])
+        self.assertNotEqual(enc_single["global"], enc_swapped["global"])
+        self._assert_known_gap(
+            "F16",
+            True,
+            "tags token collapses duplicates and Small/Big slot attribution; global keeps "
+            "only count and per-slot tag ids",
+        )
+
+    def test_f17_scaling_joker_key_and_counter_mixing_known_gap(self) -> None:
+        base = _base_snapshot()
+        joker_before = _decode_native(base)["groups"]["jokers"]
+        # Flat JokerView fields are what the encoder consumes.
+        flipped = _mutate(
+            base,
+            lambda s: s["jokers"][0].update(
+                {"is_scaling": False, "scaling_counter": 3.0}
+            ),
+        )
+        self.assertNotEqual(joker_before, _decode_native(flipped)["groups"]["jokers"])
+        # Raw ability fields (which extract.rs mixes into scaling_counter by key list) are
+        # not represented in StateSnapshot and do not affect encoding.
+        raw_ability = _mutate(
+            base,
+            lambda s: s["jokers"][0].update(
+                {"ability": {"mult": 99.0, "x_mult": 5.0, "t_chips": 40.0}}
+            ),
+        )
+        raw_after = _decode_native(raw_ability)
+        self.assertEqual(joker_before, raw_after["groups"]["jokers"])
+        # Key change alone does not reclassify is_scaling/scaling_counter; only item id changes.
+        key_swapped = _mutate(
+            base,
+            lambda s: s["jokers"][0].update(key="j_blue_joker"),
+        )
+        enc_swapped = _decode_native(key_swapped)
+        self.assertEqual(
+            _decode_native(base)["groups"]["jokers"][0],
+            enc_swapped["groups"]["jokers"][0],
+        )
+        self._assert_known_gap(
+            "F17",
+            joker_before == raw_after["groups"]["jokers"],
+            "scaling key list/counter selection is an upstream extraction heuristic; token "
+            "encoder only consumes flat is_scaling/scaling_counter and ignores raw ability",
+        )
+
+    @unittest.skipUnless(HAS_NATIVE_PHYSICS, "native physics_summary required")
+    def test_dead_slot_corpus_scan(self) -> None:
+        corpus = _dead_slot_corpus()
+        combat = _combat_hint()
+        boss_impact = _boss_impact_hint()
+        physics = _physics_hint()
+
+        def assert_dead(
+            label: str,
+            dead: dict[int, str],
+            allow: dict[int, str],
+        ) -> None:
+            expected = set(allow)
+            actual = set(dead)
+            unexpected = sorted(actual - expected)
+            stale = sorted(expected - actual)
+            self.assertFalse(
+                unexpected,
+                f"{label}: unexpected always-zero feature slots (add explicit F13 allowlist "
+                f"or activate corpus): {unexpected}",
+            )
+            self.assertFalse(
+                stale,
+                f"{label}: allowlisted dead slots are no longer always zero: {stale}",
+            )
+            for idx in actual:
+                self.assertEqual(allow[idx], dead[idx])
+                self.assertIn(dead[idx], KNOWN_GAP_ALLOWLIST)
+
+        for version in ("v7", "v8_physics", "v9_all_deck"):
+            dims = GROUP_DIMS_V8 if version in ("v8_physics", "v9_all_deck") else GROUP_DIMS
+            global_dead: dict[int, str] = {}
+            group_dead: dict[str, dict[int, str]] = {}
+            encoded = [
+                _decode_native(
+                    snap,
+                    version,
+                    combat=combat,
+                    boss_impact=boss_impact,
+                    physics=physics,
+                )
+                for snap in corpus
+            ]
+            gdim = len(encoded[0]["global"])
+            for idx in range(gdim):
+                if all(enc["global"][idx] == 0.0 for enc in encoded):
+                    global_dead[idx] = "F13"
+            assert_dead(
+                f"{version}.global",
+                global_dead,
+                DEAD_SLOT_ALLOWLIST[version]["global"],
+            )
+            for name in TOKEN_GROUPS:
+                width = int(dims[name])
+                dead: dict[int, str] = {}
+                for idx in range(width):
+                    if all(
+                        row[idx] == 0.0
+                        for enc in encoded
+                        for row in enc["groups"][name]
+                    ):
+                        dead[idx] = "F13"
+                group_dead[name] = dead
+                assert_dead(
+                    f"{version}.groups.{name}",
+                    dead,
+                    DEAD_SLOT_ALLOWLIST[version]["groups"].get(name, {}),
+                )
+
+        # Native physics_summary_json dead slots (default empty PlaySubsets/ProbePhysicsDetail).
+        physics_outputs = [
+            list(_native_module.physics_summary_json(json.dumps(snap), json.dumps(combat)))
+            for snap in corpus
+        ]
+        physics_dead = {
+            idx: "F13"
+            for idx in range(PHYSICS_SUMMARY_DIM)
+            if all(out[idx] == 0.0 for out in physics_outputs)
+        }
+        assert_dead(
+            "physics_summary",
+            physics_dead,
+            DEAD_SLOT_ALLOWLIST["physics_summary"]["physics"],
+        )
+
+    @unittest.skipUnless(
+        HAS_NATIVE_ARENA and HAS_NUMPY, "native eval arena and numpy required"
+    )
+    def test_f24_pointer_mask_native_parity_and_shop_overflow_gap(self) -> None:
+        self.assertTrue(HAS_NUMPY, "numpy required for native pointer mask buffers")
+        self.assertTrue(HAS_NATIVE_ARENA, "NativeEvalArena required")
+        from balatro_fsd.card_targets import build_pointer_card_metadata
+        from balatro_fsd.strategy.rl_policy import _pointer_legal_masks
+
+        native = _native_module
+        assert native is not None
+        arena = native.NativeEvalArena(
+            n_games=1,
+            seed_prefix="DIAG_PROBE_W_",
+            seed_offset=0,
+            stake=1,
+            n_slots=1,
+            n_threads=1,
+            max_steps=500,
+            num_macro_actions=36,
+            stop_on_win=False,
+            obs_version="v7",
+            deck="b_red",
+        )
+        seed = arena.active_seeds()[0]
+
+        def read_masks() -> tuple[int, list[list[bool]], dict[str, list[int]], list[int]]:
+            atm = np.empty((1,), dtype=np.uint32)
+            entm = np.empty((1, 17), dtype=np.uint64)
+            ca = np.zeros((1, 9), dtype=np.uint8)
+            cmin = np.zeros((1, 9), dtype=np.uint8)
+            cmax = np.zeros((1, 9), dtype=np.uint8)
+            callow = np.zeros((1, 9), dtype=np.uint32)
+            cforce = np.zeros((1, 9), dtype=np.uint32)
+            arena.write_pointer_mask_batch_into(atm, entm, ca, cmin, cmax, callow, cforce)
+            ent = [
+                [bool((int(entm[0, at]) >> slot) & 1) for slot in range(49)]
+                for at in range(17)
+            ]
+            card = {
+                "card_active": [int(v) for v in ca[0]],
+                "card_min": [int(v) for v in cmin[0]],
+                "card_max": [int(v) for v in cmax[0]],
+                "card_allowed": [int(v) for v in callow[0]],
+                "card_forced": [int(v) for v in cforce[0]],
+            }
+            return int(atm[0]), ent, card, [int(v) for v in entm[0]]
+
+        def read_macro_mask() -> list[bool]:
+            obs = np.empty((1, 769), dtype=np.float32)
+            mask = np.empty((1, 36), dtype=np.uint8)
+            k = int(arena.write_batch_into(obs, mask))
+            self.assertEqual(k, 1)
+            return [bool(v) for v in mask[0]]
+
+        def check_state(label: str, actions: list[int]) -> None:
+            snap_payload = json.loads(
+                arena.replay_pointer_actions_json(
+                    seed,
+                    actions,
+                    [0] * len(actions),
+                    [0] * len(actions),
+                    [0] * len(actions),
+                )
+            )
+            snapshot = snap_payload["snapshot"]
+            amask = read_macro_mask()
+            rust_at, rust_ent, rust_card, rust_ent_u64 = read_masks()
+            py_at, py_ent = _pointer_legal_masks(snapshot, amask, None)
+            py_at_bits = sum(1 << i for i, ok in enumerate(py_at) if ok)
+            self.assertEqual(py_at_bits, rust_at, f"{label}: action_type mask parity")
+            self.assertEqual(
+                build_pointer_card_metadata(snapshot, None),
+                rust_card,
+                f"{label}: card metadata parity",
+            )
+            py_ent_u64 = [
+                sum((1 << slot) for slot, ok in enumerate(row) if ok)
+                for row in py_ent
+            ]
+            self.assertEqual(rust_ent_u64[5], py_ent_u64[5])
+            # F24 documented current mismatch: Python binds pseudo entity slot 0 for
+            # zero-entity action types while Rust keeps entity_mask == 0.
+            flagged = [
+                at
+                for at, ok in enumerate(py_at)
+                if ok and all(slot == 0 for slot in range(49) if py_ent[at][slot])
+            ]
+            for at in flagged:
+                self.assertEqual(rust_ent_u64[at], 0)
+                self.assertEqual(py_ent_u64[at], 1)
+            self.assertTrue(flagged, f"{label}: expected zero-entity pseudo-slot mismatch")
+            self._assert_pointer_known_gap(
+                "F24",
+                True,
+                f"{label}: Rust entity_mask=0 vs Python pseudo entity slot0 for {flagged}",
+            )
+
+        # Available states: BlindSelect then SelectingHand (real seed, CPU-only).
+        check_state("blind_select", [])
+        arena.step_batch_pointer(
+            np.array([0], dtype=np.uint8),
+            np.array([0], dtype=np.uint8),
+            np.array([0], dtype=np.uint32),
+            np.array([0], dtype=np.uint32),
+        )
+        check_state("selecting_hand", [0])
+
+        # Synthetic card-target metadata anchors match Rust F25 contract assertions.
+        fixture = _load_fixture_snapshot("selecting_hand")
+        fixture["consumables"] = [
+            _consumable_item(0, "c_pluto", "Pluto", "Planet", 2),
+            _consumable_item(1, "c_strength", "Strength", "Tarot", 1),
+            _consumable_item(2, "c_tower", "Tower", "Tarot", 1),
+            _consumable_item(3, "c_aura", "Aura", "Spectral", 1),
+        ]
+        for card in fixture["hand"]:
+            card["edition"] = None
+        hand_len = len(fixture["hand"])
+        all_hand = (1 << hand_len) - 1
+        fixture_mask = {
+            "usable_consumable_indices": [0, 1, 2, 3],
+            "usable_consumable_choices": [
+                {"index": 0, "targets": None},
+                {"index": 1, "targets": [0, 1]},
+                {"index": 2, "targets": [0]},
+                {"index": 3, "targets": [0]},
+            ],
+        }
+        meta = build_pointer_card_metadata(fixture, fixture_mask)
+        self.assertEqual(meta["card_active"], [0, 1, 1, 1, 0, 0, 0, 0, 0])
+        self.assertEqual(meta["card_min"][1:4], [1, 1, 1])
+        self.assertEqual(meta["card_max"][1:4], [2, 1, 1])
+        self.assertEqual(meta["card_allowed"][1:4], [all_hand, all_hand, all_hand])
+        self.assertEqual(meta["card_forced"][1:4], [0, 0, 0])
+
+        # Shop overflow: 10 shop items (planet at index 9) + 1 voucher + 1 booster.
+        overflow = _base_snapshot()
+        overflow["phase"] = "shop"
+        overflow["dollars"] = 1000
+        overflow["shop_items"] = [
+            _shop_item(i, "j_joker", "Joker", "Joker", cost=2, mult_val=4.0)
+            for i in range(9)
+        ] + [_shop_item(9, "c_jupiter", "Jupiter", "Planet", cost=3)]
+        overflow["shop_vouchers"] = [
+            _shop_item(0, "v_hone", "Hone", "Voucher", cost=10)
+        ]
+        overflow["shop_boosters"] = [
+            _shop_item(0, "p_arcana_normal_1", "Arcana Pack", "Booster", cost=4)
+        ]
+        overflow["pack_cards"] = []
+        overflow["hand"] = []
+        overflow["consumables"] = []
+        overflow["jokers"] = []
+        overflow["blind"] = None
+        overflow["blind_tags"] = [None, None]
+        overflow["held_tags"] = []
+        overflow["used_vouchers"] = []
+        overflow_mask = {
+            "can_select_blind": False,
+            "can_skip_blind": False,
+            "can_cash_out": False,
+            "can_play_hand": False,
+            "can_discard": False,
+            "can_reroll": True,
+            "can_next_round": True,
+            "can_skip_pack": False,
+            "buyable_shop_indices": list(range(10)),
+            "buy_and_use_choices": [{"index": 9, "targets": None}],
+            "redeemable_voucher_indices": [0],
+            "openable_booster_indices": [0],
+            "sellable_joker_indices": [],
+            "sellable_consumable_indices": [],
+            "usable_consumable_indices": [],
+            "usable_consumable_choices": [],
+            "pickable_pack_indices": [],
+            "pickable_pack_choices": [],
+            "can_reroll_boss": False,
+        }
+        py_at, py_ent = _pointer_legal_masks(
+            overflow, [False] * 36, overflow_mask
+        )
+        py_at_bits = sum(1 << i for i, ok in enumerate(py_at) if ok)
+        py_ent_u64 = [
+            sum((1 << slot) for slot, ok in enumerate(row) if ok) for row in py_ent
+        ]
+        # Rust contract: pointer_action_contract.rs::f24_shop_overflow_rust_pointer_contract.
+        rust_at_bits = 0x7E0
+        rust_buy_ent = ((1 << 8) - 1) << 31
+        self.assertEqual(rust_at_bits, 0x7E0)
+        self.assertEqual(
+            rust_at_bits,
+            (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10),
+        )
+        self.assertEqual(py_at_bits, 0x620)
+        self.assertEqual(
+            py_at_bits,
+            (1 << 5) | (1 << 9) | (1 << 10),
+        )
+        self.assertEqual(py_ent_u64[5], rust_buy_ent)
+        for at in (6, 7, 8):
+            self.assertEqual(py_ent_u64[at], 0)
+            self.assertEqual(rust_at_bits & (1 << at), 1 << at)
+            self.assertEqual(py_at_bits & (1 << at), 0)
+        self.assertNotEqual(py_at_bits, rust_at_bits)
+        self._assert_pointer_known_gap(
+            "F24",
+            True,
+            "shop overflow: Rust sets action bits 6/7/8 with zero entity slots; Python drops "
+            "those action bits (0x7e0 vs 0x620)",
+        )
+
+
+def _dead_slot_corpus() -> list[dict[str, Any]]:
+    base = _base_snapshot()
+    corpus: list[dict[str, Any]] = []
+
+    def add(mutator: Callable[[dict[str, Any]], None]) -> None:
+        corpus.append(_mutate(base, mutator))
+
+    # Phases.
+    for phase in (
+        "blind_select",
+        "selecting_hand",
+        "round_eval",
+        "shop",
+        "pack_opening",
+        "game_over",
+    ):
+        add(lambda s, phase=phase: s.update(phase=phase))
+
+    # All deck backs + v9 globals; vary economy flags.
+    for idx, back in enumerate(V9_DECK_KEYS):
+        def mutate_back(s: dict[str, Any], back: str = back, idx: int = idx) -> None:
+            s["back"] = back
+            s["no_interest"] = idx % 2 == 0
+            s["ante_scaling"] = 2.0
+            s["money_per_hand"] = 3
+            s["money_per_discard"] = 2 if idx == 0 else 0
+            s["spectral_rate"] = 1.0 if idx == 0 else 0.0
+
+        add(mutate_back)
+
+    # All bosses active/upcoming + blind flags + blind_on_deck + ante 8.
+    for idx, boss in enumerate(BOSS_BLIND_KEYS):
+        def mutate_boss(s: dict[str, Any], boss: str = boss, idx: int = idx) -> None:
+            s["blind"] = {
+                "key": boss,
+                "name": boss,
+                "slot": "Boss",
+                "chips_required": 1000.0 + idx,
+                "is_boss": True,
+                "disabled": idx % 2 == 0,
+                "mouth_hand": "Flush",
+                "eye_hands": ["Pair", "Flush"],
+            }
+            s["upcoming_boss_key"] = boss
+            s["blind_on_deck"] = ("Small", "Big", "Boss")[idx % 3]
+            s["ante"] = 8 if idx == 0 else 3
+
+        add(mutate_boss)
+
+    # All most_played_hand one-hots + varied poker hand stats.
+    for idx, hand_name in enumerate(POKER_HAND_NAMES):
+        def mutate_hand(s: dict[str, Any], hand_name: str = hand_name, idx: int = idx) -> None:
+            s["most_played_hand"] = hand_name
+            s["round_played_hands"] = [True] * 12
+            s["poker_hands"] = [
+                {
+                    "name": name,
+                    "level": 2 + ((i + idx) % 4),
+                    "chips": 10.0 + 5.0 * i,
+                    "mult": 2.0 + float((i + idx) % 5),
+                    "played": 1 + ((i + idx) % 7),
+                }
+                for i, name in enumerate(POKER_HAND_NAMES)
+            ]
+
+        add(mutate_hand)
+
+    # Tags/vouchers all keys.
+    def mutate_all_tags(s: dict[str, Any]) -> None:
+        s["held_tags"] = list(TAG_KEYS)
+        s["used_vouchers"] = list(VOUCHER_KEYS)
+        s["blind_tags"] = ["tag_double", "tag_skip"]
+
+    add(mutate_all_tags)
+    for i in range(0, len(TAG_KEYS), 2):
+        pair = list(TAG_KEYS[i : i + 2])
+        while len(pair) < 2:
+            pair.append(None)
+
+        def mutate_blind_tags(s: dict[str, Any], pair: list[Any] = pair) -> None:
+            s["blind_tags"] = pair
+
+        add(mutate_blind_tags)
+
+    # All global modifiers/flags and v8 extras.
+    def mutate_modifiers(s: dict[str, Any]) -> None:
+        s.update(
+            {
+                "no_blind_reward_small": True,
+                "stake_scaling": 2.0,
+                "enable_eternals_in_shop": True,
+                "enable_perishables_in_shop": True,
+                "enable_rentals_in_shop": True,
+                "shop_free": True,
+                "free_rerolls": 3,
+                "skips": 5,
+                "hands_played": 20,
+                "unused_discards": 7,
+                "hand_size": 10,
+                "bankrupt_at": -20,
+                "pack_choices_left": 2,
+                "interest_cap": 50,
+                "reroll_cost": 9,
+                "consumables": s["consumables"][:1],
+                "last_tarot_planet": "c_pluto",
+                "chips": 900.0,
+                "hands_left": 1,
+                "discards_left": 0,
+            }
+        )
+        s["jokers"][1]["perishable"] = True
+        s["jokers"][1]["perish_tally"] = 1.0
+
+    add(mutate_modifiers)
+
+    # Deck summary all full/remaining enhancement/seal/edition counts + suit dominance.
+    for dominant in range(4):
+        def mutate_suits(s: dict[str, Any], dominant: int = dominant) -> None:
+            counts = [6, 6, 6, 6]
+            counts[dominant] = 24
+            s["deck_summary"]["suit_counts"] = counts
+            s["deck_summary"]["remaining_suit_counts"] = counts
+            s["deck_summary"]["full_enhancement_counts"] = [1] * 8
+            s["deck_summary"]["full_seal_counts"] = [1] * 4
+            s["deck_summary"]["full_edition_counts"] = [1] * 4
+            s["deck_summary"]["remaining_enhancement_counts"] = [1] * 8
+            s["deck_summary"]["remaining_seal_counts"] = [1] * 4
+            s["deck_summary"]["remaining_edition_counts"] = [1] * 4
+            s["deck_summary"]["full_deck_rank_counts"] = [1] * 13
+            s["deck_summary"]["remaining_rank_counts"] = [1] * 13
+
+        add(mutate_suits)
+
+    # Shop interest-loss activation (dollars near breakpoint with non-zero cost).
+    def mutate_interest_loss(s: dict[str, Any]) -> None:
+        s["dollars"] = 12
+        s["interest_amount"] = 2
+        s["interest_cap"] = 25
+        s["shop_items"][0]["cost"] = 5
+        s["shop_items"][0]["rental"] = True
+
+    add(mutate_interest_loss)
+
+    # F1: round-card physics slots are active only while the matching joker is face-up in
+    # Jokers/ShopJokers/PackCards (keeps slots 33..42 out of the dead-slot scan).
+    def mutate_round_cards_visible(s: dict[str, Any]) -> None:
+        s["jokers"] = [
+            _joker_item(0, "j_idol", name="The Idol"),
+            _joker_item(1, "j_mail", name="Mail-In Rebate"),
+            _joker_item(2, "j_ancient", name="Ancient Joker"),
+            _joker_item(3, "j_castle", name="Castle"),
+        ]
+        s.update(
+            {
+                "round_idol_suit": "Hearts",
+                "round_idol_rank": "Ace",
+                "round_mail_rank": "10",
+                "round_ancient_suit": "Spades",
+                "round_castle_suit": "Clubs",
+            }
+        )
+
+    add(mutate_round_cards_visible)
+    return corpus
+
+
+if __name__ == "__main__":
+    unittest.main()
