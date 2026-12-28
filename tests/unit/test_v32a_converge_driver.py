@@ -234,8 +234,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
             for c in range(1, 26):
                 log_lines.append(
                     f"[ppo] cycle={c}/3056 progress=0.001 beta=0.00000 lr=1.400e-05 "
-                    f"decay_started=False prev_approx_kl=0.01 prev_ev=0.9 "
-                    f"critic_burnin=False freeze_macro_trunk=False"
+                    f"decay_started=False prev_approx_kl=0.01 prev_ev=0.9"
                 )
                 log_lines.append(
                     f"[ppo] cycle={c} beta=0.00000 pre_ev=0.6500 pre_mse=0.0100 "
@@ -263,8 +262,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
                 "\n".join(
                     [
                         "[ppo] cycle=1/3056 progress=0.001 beta=0.02500 lr=3.500e-05 "
-                        "decay_started=False prev_approx_kl=0.01 prev_ev=0.9 "
-                        "critic_burnin=False freeze_macro_trunk=False",
+                        "decay_started=False prev_approx_kl=0.01 prev_ev=0.9",
                         "[ppo] cycle=1 beta=0.02500 pre_ev=0.6500 pre_mse=0.0100 "
                         "val_mean=0.1800 approx_kl=0.0120 clip=0.100 pg=-0.0020 "
                         "vf=0.4500 kl_t1=0.3000 kl_t15=1.2000 epochs=4 macro_ent=0.4200 "

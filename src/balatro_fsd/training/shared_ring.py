@@ -638,103 +638,31 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             )
             for shm in slot_shms
         ]
-        use_pingpong = bool(
-            config.get("producer_pingpong", False)
-            and bool(config["pointer_mode"])
-            and bool(config["enable_subset_scorer"])
-            and int(config["n_envs"]) >= 2
-            and int(config["n_envs"]) % 2 == 0
+        env_state = mod.NativeTokenRolloutState(
+            n_envs=int(config["n_envs"]),
+            n_threads=int(config["env_n_threads"]),
+            stake=int(config["stake"]),
+            seed_prefix=str(config["env_prefix"]),
+            max_steps=int(config["max_steps"]),
+            reward_mode=str(config["reward_mode"]),
+            reward_cfg=dict(config["reward_cfg"]),
+            hard_seeds=config.get("hard_seeds"),
+            stop_on_win=bool(config["stop_on_win"]),
+            stake_mixture=config.get("stake_mixture"),
+            enable_subset_scorer=bool(config["enable_subset_scorer"]),
+            pointer_mode=bool(config["pointer_mode"]),
+            optimize_order=bool(config["optimize_order"]),
+            obs_version=str(config["obs_version"]),
+            deck=str(config.get("deck", "b_red")),
+            back=config.get("back"),
+            fdr_mix_ratio=float(config.get("fdr_mix_ratio", 0.0)),
+            fdr_min_ante=int(config.get("fdr_min_ante", 2)),
+            fdr_max_ante=int(config.get("fdr_max_ante", 5)),
+            fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
+            fdr_max_replays=int(config.get("fdr_max_replays", 4)),
+            use_physics_skip=bool(config.get("use_physics_skip", False)),
+            physics_skip_dim=int(config.get("physics_skip_dim", 64)),
         )
-        use_compile = bool(config.get("producer_compile", False))
-        forward_fn = None
-        if use_compile:
-            try:
-                def _infer_fwd(
-                    g,
-                    groups,
-                    cats,
-                    pad,
-                    privileged=None,
-                    entity_mask=None,
-                    compute_pointer_entity=False,
-                    physics_summary=None,
-                    compute_aux_heads=False,
-                ):
-                    fwd_kwargs = {
-                        "privileged": privileged,
-                        "entity_mask": entity_mask,
-                        "compute_pointer_entity": compute_pointer_entity,
-                        "compute_aux_heads": compute_aux_heads,
-                    }
-                    if physics_summary is not None:
-                        fwd_kwargs["physics_summary"] = physics_summary
-                    return model(g, groups, cats, pad, **fwd_kwargs)
-
-                forward_fn = torch.compile(_infer_fwd, dynamic=False)
-                print("[async-ring] producer torch.compile enabled", flush=True)
-            except Exception as _ce:
-                print(
-                    f"[async-ring] producer torch.compile fallback to eager: {_ce}",
-                    flush=True,
-                )
-                forward_fn = None
-        if use_pingpong:
-            env_state = mod.NativePingPongRolloutState(
-                n_envs=int(config["n_envs"]),
-                n_threads=int(config["env_n_threads"]),
-                stake=int(config["stake"]),
-                seed_prefix=str(config["env_prefix"]),
-                max_steps=int(config["max_steps"]),
-                reward_mode=str(config["reward_mode"]),
-                reward_cfg=dict(config["reward_cfg"]),
-                hard_seeds=config.get("hard_seeds"),
-                stop_on_win=bool(config["stop_on_win"]),
-                stake_mixture=config.get("stake_mixture"),
-                enable_subset_scorer=bool(config["enable_subset_scorer"]),
-                pointer_mode=bool(config["pointer_mode"]),
-                optimize_order=bool(config["optimize_order"]),
-                obs_version=str(config["obs_version"]),
-                deck=str(config.get("deck", "b_red")),
-                back=config.get("back"),
-                fdr_mix_ratio=float(config.get("fdr_mix_ratio", 0.0)),
-                fdr_min_ante=int(config.get("fdr_min_ante", 2)),
-                fdr_max_ante=int(config.get("fdr_max_ante", 5)),
-                fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
-                fdr_max_replays=int(config.get("fdr_max_replays", 4)),
-                use_physics_skip=bool(config.get("use_physics_skip", False)),
-                physics_skip_dim=int(config.get("physics_skip_dim", 64)),
-            )
-            print(
-                f"[async-ring] producer ping-pong enabled (half={env_state.half} x 2)",
-                flush=True,
-            )
-        else:
-            env_state = mod.NativeTokenRolloutState(
-                n_envs=int(config["n_envs"]),
-                n_threads=int(config["env_n_threads"]),
-                stake=int(config["stake"]),
-                seed_prefix=str(config["env_prefix"]),
-                max_steps=int(config["max_steps"]),
-                reward_mode=str(config["reward_mode"]),
-                reward_cfg=dict(config["reward_cfg"]),
-                hard_seeds=config.get("hard_seeds"),
-                stop_on_win=bool(config["stop_on_win"]),
-                stake_mixture=config.get("stake_mixture"),
-                enable_subset_scorer=bool(config["enable_subset_scorer"]),
-                pointer_mode=bool(config["pointer_mode"]),
-                plr_manager=None,
-                optimize_order=bool(config["optimize_order"]),
-                obs_version=str(config["obs_version"]),
-                deck=str(config.get("deck", "b_red")),
-                back=config.get("back"),
-                fdr_mix_ratio=float(config.get("fdr_mix_ratio", 0.0)),
-                fdr_min_ante=int(config.get("fdr_min_ante", 2)),
-                fdr_max_ante=int(config.get("fdr_max_ante", 5)),
-                fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
-                fdr_max_replays=int(config.get("fdr_max_replays", 4)),
-                use_physics_skip=bool(config.get("use_physics_skip", False)),
-                physics_skip_dim=int(config.get("physics_skip_dim", 64)),
-            )
         conn.send(("ready", int(os.getpid())))
         current_generation = initial_generation
         while True:
@@ -757,67 +685,38 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             buf = slot_buffers[int(slot_idx)]
             buf.size = 0
             generator = torch.Generator().manual_seed(int(generator_seed))
-            if use_pingpong:
-                buffer, _advantages, _returns, info = mod.collect_rollout_native_pingpong(
-                    model=model,
-                    device=device,
-                    n_envs=env_state.n_envs,
-                    n_threads=int(config["env_n_threads"]),
-                    rollout_steps=int(config["rollout_steps"]),
-                    cycle_prefix=env_state.env_prefix,
-                    stake=int(config["stake"]),
-                    max_steps=int(config["max_steps"]),
-                    reward_mode=str(config["reward_mode"]),
-                    reward_cfg=dict(config["reward_cfg"]),
-                    action_mode="sample",
-                    generator=generator,
-                    value_std=1.0,
-                    gamma=float(config["gamma"]),
-                    gae_lambda=float(config["gae_lambda"]),
-                    state=env_state,
-                    obs_version=str(config["obs_version"]),
-                    value_std_state=None,
-                    buffer_override=buf,
-                    defer_gae=True,
-                    profile_collector=bool(config.get("profile_collector", False)),
-                    forward_fn=forward_fn,
-                    fixed_buckets=True,
-                )
-            else:
-                buffer, _advantages, _returns, info = mod.collect_rollout_native(
-                    model=model,
-                    teacher_policy=None,
-                    device=device,
-                    teacher_device=torch.device("cpu"),
-                    n_envs=env_state.n_envs,
-                    n_threads=int(config["env_n_threads"]),
-                    rollout_steps=int(config["rollout_steps"]),
-                    cycle_prefix=env_state.env_prefix,
-                    stake=int(config["stake"]),
-                    max_steps=int(config["max_steps"]),
-                    reward_mode=str(config["reward_mode"]),
-                    reward_cfg=dict(config["reward_cfg"]),
-                    action_mode="sample",
-                    generator=generator,
-                    value_std=1.0,
-                    gamma=float(config["gamma"]),
-                    gae_lambda=float(config["gae_lambda"]),
-                    hard_seeds=env_state.hard_seeds,
-                    state=env_state,
-                    stop_on_win=bool(config["stop_on_win"]),
-                    stake_mixture=config.get("stake_mixture"),
-                    pin_buffer=False,
-                    enable_subset_scorer=bool(config["enable_subset_scorer"]),
-                    pointer_mode=bool(config["pointer_mode"]),
-                    plr_manager=None,
-                    optimize_order=bool(config["optimize_order"]),
-                    obs_version=str(config["obs_version"]),
-                    value_std_state=None,
-                    buffer_override=buf,
-                    defer_gae=True,
-                    profile_collector=bool(config.get("profile_collector", False)),
-                    forward_fn=forward_fn,
-                )
+            buffer, _advantages, _returns, info = mod.collect_rollout_native(
+                model=model,
+                teacher_policy=None,
+                device=device,
+                teacher_device=torch.device("cpu"),
+                n_envs=env_state.n_envs,
+                n_threads=int(config["env_n_threads"]),
+                rollout_steps=int(config["rollout_steps"]),
+                cycle_prefix=env_state.env_prefix,
+                stake=int(config["stake"]),
+                max_steps=int(config["max_steps"]),
+                reward_mode=str(config["reward_mode"]),
+                reward_cfg=dict(config["reward_cfg"]),
+                action_mode="sample",
+                generator=generator,
+                value_std=1.0,
+                gamma=float(config["gamma"]),
+                gae_lambda=float(config["gae_lambda"]),
+                hard_seeds=env_state.hard_seeds,
+                state=env_state,
+                stop_on_win=bool(config["stop_on_win"]),
+                stake_mixture=config.get("stake_mixture"),
+                pin_buffer=False,
+                enable_subset_scorer=bool(config["enable_subset_scorer"]),
+                pointer_mode=bool(config["pointer_mode"]),
+                optimize_order=bool(config["optimize_order"]),
+                obs_version=str(config["obs_version"]),
+                value_std_state=None,
+                buffer_override=buf,
+                defer_gae=True,
+                profile_collector=bool(config.get("profile_collector", False)),
+            )
             if buffer is not buf:
                 raise RuntimeError("producer collector did not write into the shared slot")
             steering = json.loads(env_state.env.steering_metrics_json())

@@ -253,7 +253,6 @@ def build_segment_spec(
         kl_beta0=float(args.kl_beta0),
         gamma=float(args.gamma),
         gae_lambda=float(args.gae_lambda),
-        critic_burnin_cycles=int(args.critic_burnin_cycles),
         reset_online_state=bool(args.reset_online_state and seg_num == 1),
         play_score_prior_init=args.play_score_prior_init,
         resume_partial=False,
@@ -503,7 +502,6 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-beta0", type=float, default=0.0)
     parser.add_argument("--gamma", type=float, default=0.999)
     parser.add_argument("--gae-lambda", type=float, default=0.95)
-    parser.add_argument("--critic-burnin-cycles", type=int, default=0)
     parser.add_argument("--play-score-prior-init", type=float, default=None)
     parser.add_argument("--reset-online-state", action="store_true")
     parser.add_argument("--allow-v8-to-v9-warmstart", action="store_true")

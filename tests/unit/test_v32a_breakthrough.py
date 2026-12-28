@@ -367,12 +367,10 @@ class TestV32ABreakthrough(unittest.TestCase):
             shop_ent_mult=1.0,
             combat_ent_mult=1.0,
             shop_kl_mult=1.0,
-            phase_kl_mode="sample",
             kl_temp=1.0,
             max_grad_norm=10.0,
             target_kl=10.0,
             enable_subset_scorer=True,
-            freeze_macro_trunk=False,
             value_clip=0.0,
         )
         returns = np.zeros(n, dtype=np.float32)
