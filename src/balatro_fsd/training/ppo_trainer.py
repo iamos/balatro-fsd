@@ -1236,24 +1236,24 @@ def _extract_pwin_pending_blocks(
         if ts.size == 0:
             continue
         rows = env * steps + ts.astype(np.int64, copy=False)
+        # Integer fancy indexing already returns a fresh writable copy per key;
+        # only dtype conversion may allocate again.
         block: dict[str, np.ndarray] = {
-            "global": np.asarray(buffer.global_feats[rows], dtype=np.float32).copy(),
-            "cat_ids": np.asarray(buffer.cat_ids[rows]).astype(
-                np.int32, copy=True
-            ),
-            "pad_mask": np.asarray(buffer.pad_mask[rows], dtype=bool).copy(),
+            "global": np.asarray(buffer.global_feats[rows], dtype=np.float32),
+            "cat_ids": np.asarray(buffer.cat_ids[rows], dtype=np.int32),
+            "pad_mask": np.asarray(buffer.pad_mask[rows], dtype=bool),
         }
         for name in TOKEN_GROUPS:
             groups = getattr(buffer, "groups", None)
             if groups is not None and name in groups:
                 block[f"group.{name}"] = np.asarray(
                     groups[name][rows], dtype=np.float32
-                ).copy()
+                )
         phys = getattr(buffer, "physics_summary", None)
         if phys is not None:
             block["physics_summary"] = np.asarray(
                 phys[rows], dtype=np.float32
-            ).copy()
+            )
         blocks[int(env)] = block
     return blocks
 
@@ -1306,6 +1306,28 @@ def _prepare_pwin_replay_batch_cpu(
     return out
 
 
+def _stage_pwin_replay_batch_to_device(
+    replay_batch: dict[str, Any],
+    device: torch.device,
+) -> dict[str, Any]:
+    """Stage CPU replay tensors once per cycle so microbatches slice on-device."""
+    out: dict[str, Any] = {
+        "global": replay_batch["global"].to(device=device, dtype=torch.float32),
+        "groups": [
+            g.to(device=device, dtype=torch.float32)
+            for g in replay_batch["groups"]
+        ],
+        "cat_ids": replay_batch["cat_ids"].to(device=device, dtype=torch.long),
+        "pad_mask": replay_batch["pad_mask"].to(device=device, dtype=torch.bool),
+        "targets": replay_batch["targets"].to(device=device, dtype=torch.float32),
+    }
+    if replay_batch.get("physics_summary") is not None:
+        out["physics_summary"] = replay_batch["physics_summary"].to(
+            device=device, dtype=torch.float32
+        )
+    return out
+
+
 def _slice_pwin_replay_batch(
     replay_batch: dict[str, Any] | None,
     *,
@@ -1320,7 +1342,15 @@ def _slice_pwin_replay_batch(
     total = int(targets.shape[0])
     if total <= 0:
         return None
-    idx = (torch.arange(int(start), int(end), dtype=torch.long) + int(offset)) % total
+    idx = (
+        torch.arange(
+            int(start),
+            int(end),
+            dtype=torch.long,
+            device=targets.device,
+        )
+        + int(offset)
+    ) % total
     out: dict[str, torch.Tensor] = {
         "global": replay_batch["global"].index_select(0, idx).to(
             device=device, dtype=torch.float32
@@ -1719,6 +1749,7 @@ def ppo_update(
         )
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
+    p_win_replay_batch_device: dict[str, Any] | None = None
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -2248,8 +2279,14 @@ def ppo_update(
                         replay_offset = (
                             int(_epoch) * replay_total_n
                         ) // max(1, int(args.n_epochs))
+                        if p_win_replay_batch_device is None:
+                            p_win_replay_batch_device = (
+                                _stage_pwin_replay_batch_to_device(
+                                    p_win_replay_batch, device
+                                )
+                            )
                         rep_micro = _slice_pwin_replay_batch(
-                            p_win_replay_batch,
+                            p_win_replay_batch_device,
                             start=micro_r_start,
                             end=micro_r_end,
                             offset=replay_offset,
