@@ -180,6 +180,14 @@ class TestAsyncLag1RealSpawn(unittest.TestCase):
                 self.assertTrue(rollout["public_value_baseline"])
                 self.assertTrue(rollout["public_bootstrap_baseline"])
                 self.assertEqual(rollout["public_bootstrap_source"], "producer")
+                # Legacy privileged critic (no value_pub head) safely falls back
+                # to learner public forward and preserves legacy offset semantics.
+                self.assertEqual(rollout["public_baseline_source"], "learner_forward")
+                self.assertFalse(rollout["public_baseline_skipped_forward"])
+                self.assertEqual(
+                    rec["async_ring"]["public_bootstrap_lag_offset_cycles"],
+                    rec["async_ring"]["policy_lag_cycles"],
+                )
                 self.assertNotIn("_bootstrap_values_public", rollout)
                 self.assertNotIn("_bootstrap_values", rollout)
                 self.assertEqual(rec["async_ring"]["prefetch_mode"], "lag1")

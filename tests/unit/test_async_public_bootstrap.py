@@ -1107,14 +1107,20 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
         result = self._run_async(public_value_baseline=True)
         self.assertIsNone(result["caught_error"])
         self.assertTrue(result["child_configs"][0]["public_value_bootstrap"])
+        self.assertTrue(result["child_configs"][0]["capture_value_pub"])
         summary = result["summary"]
         self.assertIsNotNone(summary)
         self.assertTrue(summary["runtime_config"]["async_public_value_bootstrap"])
+        self.assertTrue(summary["runtime_config"]["collector_capture_value_pub"])
         self.assertTrue(summary["async_ring_buffer"]["public_value_bootstrap"])
         rollout = summary["cycles"][0]["rollout"]
         self.assertTrue(rollout["public_value_baseline"])
         self.assertTrue(rollout["public_bootstrap_baseline"])
         self.assertEqual(rollout["public_bootstrap_source"], "producer")
+        # Legacy privileged critic has no public value_pub head in the action
+        # forward, so collector reuse is invalid and safely falls back.
+        self.assertEqual(rollout["public_baseline_source"], "learner_forward")
+        self.assertFalse(rollout["public_baseline_skipped_forward"])
         self.assertNotIn("_bootstrap_values_public", rollout)
         self.assertTrue(result["sessions"][0].stopped)
 
@@ -1124,9 +1130,11 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
         )
         self.assertIsNone(result["caught_error"])
         self.assertFalse(result["child_configs"][0]["public_value_bootstrap"])
+        self.assertFalse(result["child_configs"][0]["capture_value_pub"])
         summary = result["summary"]
         self.assertIsNotNone(summary)
         self.assertFalse(summary["runtime_config"]["async_public_value_bootstrap"])
+        self.assertFalse(summary["runtime_config"]["collector_capture_value_pub"])
         self.assertFalse(summary["async_ring_buffer"]["public_value_bootstrap"])
         rollout = summary["cycles"][0]["rollout"]
         self.assertFalse(rollout["public_value_baseline"])
@@ -1192,11 +1200,16 @@ class TestAsyncPublicBootstrapRunPpo(unittest.TestCase):
             self.assertTrue(rollout["public_bootstrap_baseline"])
             # lag1 producer tail bootstrap stays public-only (never V_priv).
             self.assertEqual(rollout["public_bootstrap_source"], "producer")
+            # Legacy privileged critic falls back to learner public forward.
+            self.assertEqual(rollout["public_baseline_source"], "learner_forward")
+            self.assertFalse(rollout["public_baseline_skipped_forward"])
             self.assertNotIn("_bootstrap_values_public", rollout)
             self.assertNotIn("_bootstrap_values", rollout)
             ar = rec["async_ring"]
             self.assertEqual(ar["prefetch_mode"], "lag1")
             self.assertEqual(ar["policy_lag_cycles"], idx)
+            self.assertEqual(ar["public_baseline_source"], "learner_forward")
+            self.assertFalse(ar["public_baseline_skipped_forward"])
             self.assertEqual(
                 ar["public_bootstrap_behavior_weight_generation"], 1
             )
