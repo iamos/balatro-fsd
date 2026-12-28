@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from balatro_fsd.training.obs_versions import OBS_VERSION_V9
+
 REVIEW_SCRIPT = "review_lost_games.py"
 TRAIN_SCRIPT = "train_token_ppo.py"
 CALIBRATE_SCRIPT = "calibrate_pwin_grvc.py"
@@ -664,7 +666,7 @@ def _train_v38c_auto_preset(device: str) -> dict[str, Any]:
     return {
         "device": device,
         "deck": "b_red",
-        "obs_version": "v9_all_deck",
+        "obs_version": OBS_VERSION_V9,
         "policy_head_mode": "pointer_v1",
         "enable_subset_scorer": True,
         "reward_mode": "pure_win",

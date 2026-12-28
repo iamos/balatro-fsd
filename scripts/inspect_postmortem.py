@@ -34,6 +34,7 @@ from balatro_fsd.review.postmortem import (  # noqa: E402
     normalize_board_snapshot,
     summarize_postmortem,
 )
+from balatro_fsd.training.obs_versions import OBS_VERSION_V9  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -81,7 +82,7 @@ def _replay_snapshot(record: dict[str, Any], cache: dict[tuple[Any, ...], Any]) 
         int(record.get("stake", 8)),
         str(record.get("deck", "b_red")),
         record.get("back"),
-        str(record.get("obs_version", "v9_all_deck")),
+        str(record.get("obs_version", OBS_VERSION_V9)),
         int(record.get("max_steps", 2000)),
         bool(record.get("stop_on_win", True)),
         bool(record.get("optimize_order", False)),

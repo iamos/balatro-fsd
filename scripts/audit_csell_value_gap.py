@@ -10,6 +10,7 @@ Read-only checkpoint access; no training or reward code is touched.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 import time
@@ -24,15 +25,21 @@ if str(_REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT / "src"))
 
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
+
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM  # noqa: E402
-from balatro_fsd.training.token_encoder import (  # noqa: E402
-    GROUP_DIMS,
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    ENTITY_SLOTS,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    PHYSICS_SUMMARY_DIM,
+    OBS_VERSION_V9,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_dims_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
     POINTER_ENTITY_SEQ_LEN,
@@ -47,8 +54,6 @@ from balatro_fsd.training.token_online import (  # noqa: E402
     sample_pointer_policy,
 )
 
-import importlib.util  # noqa: E402
-
 _spec = importlib.util.spec_from_file_location(
     "_audit_eval_helpers", str(_SCRIPT_DIR / "eval_token_transformer.py")
 )
@@ -60,7 +65,7 @@ _model_out = _eval_mod._model_out
 load_token_model = _eval_mod.load_token_model
 
 NUM_MACRO_ACTIONS = 36
-CAT_STRIDE = 48 * NUM_CAT_FIELDS
+CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 
 
 def _stats(values: list[float]) -> dict[str, float | int | None]:
@@ -84,14 +89,16 @@ def run_audit(args: argparse.Namespace) -> dict:
         Path(args.checkpoint), device, use_ema=bool(args.use_ema)
     )
     model.eval()
-    obs_version = normalize_obs_version(str(cfg.get("obs_version", "v9_all_deck")))
+    obs_version = normalize_obs_version(str(cfg.get("obs_version", OBS_VERSION_V9)))
     physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))
-    group_dims = getattr(model, "group_dims", GROUP_DIMS)
+    group_dims = getattr(model, "group_dims", group_dims_for_version(obs_version))
     group_flat_dim = sum(
         GROUP_MAX_SLOTS[n] * int(group_dims[n]) for n in TOKEN_GROUPS
     )
-    global_dim = int(getattr(model, "global_token_dim", 211))
+    global_dim = int(
+        getattr(model, "global_token_dim", global_token_dim_for_version(obs_version))
+    )
     n_slots = max(1, min(int(args.games), int(args.n_slots)))
     arena = NativeEvalArena(
         n_games=int(args.games),

@@ -31,6 +31,10 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    OBS_VERSION_CHOICES,
+    OBS_VERSION_V8,
+)
 from balatro_fsd.training.segment_runner import (  # noqa: E402
     CommandTimeoutError,
     ConvergenceSpec,
@@ -40,11 +44,8 @@ from balatro_fsd.training.segment_runner import (  # noqa: E402
     build_eval_cmd,
     build_train_cmd,
     ensure_eval,
-    evaluate_white_guard,
-    env_with_pythonpath,
     initial_convergence_state,
     rel_path,
-    run_cmd,
     run_train_segment,
     update_best_checkpoint,
     write_markdown_report,
@@ -52,7 +53,7 @@ from balatro_fsd.training.segment_runner import (  # noqa: E402
 
 DEFAULT_REWARD_MODE = "pure_win"
 DEFAULT_STAKE_MIX = "8:0.75,7:0.15,6:0.05,1:0.05"
-DEFAULT_OBS_VERSION = "v8_physics"
+DEFAULT_OBS_VERSION = OBS_VERSION_V8
 DEFAULT_LR_LADDER = (2.5e-5, 1.25e-5, 6.25e-6)
 DEFAULT_PATIENCE = 3
 DEFAULT_WHITE_GUARD_PCT = 82.0
@@ -480,7 +481,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--checkpoint-in", type=Path, default=None)
     parser.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        choices=OBS_VERSION_CHOICES,
         default=DEFAULT_OBS_VERSION,
     )
     parser.add_argument("--deck", default="b_red")

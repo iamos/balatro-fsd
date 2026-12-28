@@ -27,29 +27,19 @@ from balatro_fsd.training.encoder import (
     HYBRID_OBS_DIM,
     NUM_MACRO_ACTIONS,
 )
-from balatro_fsd.training.token_encoder import (
-    CAT_FIELDS,
-    CONTEXT_GROUPS,
+from balatro_fsd.training.obs_versions import (
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
-    GLOBAL_TOKEN_DIM,
-    GLOBAL_TOKEN_DIM_V8,
-    GLOBAL_TOKEN_DIM_V9,
-    GROUP_DIMS,
-    GROUP_DIMS_V8,
-    GROUP_FLAT_DIM_V8,
-    GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    OBS_VERSION,
-    OBS_VERSION_V8,
-    OBS_VERSION_V9,
-    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
     group_dims_for_version,
+    group_flat_dim_for_version,
     normalize_obs_version,
-    reset_truncation_counters,
-    truncation_counters,
+)
+from balatro_fsd.training.token_encoder import (
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (
     POINTER_CARD_ENTITY_SLOTS,
@@ -359,7 +349,7 @@ class NativeTokenRolloutState:
         enable_subset_scorer: bool = False,
         pointer_mode: bool = False,
         optimize_order: bool = False,
-        obs_version: str = "v7",
+        obs_version: str = DEFAULT_OBS_VERSION,
         deck: str = "b_red",
         back: str | None = None,
         fdr_mix_ratio: float = 0.0,
@@ -389,9 +379,7 @@ class NativeTokenRolloutState:
         self.fdr_max_replays = int(fdr_max_replays)
         self.global_token_dim = global_token_dim_for_version(self.obs_version)
         self.group_dims = group_dims_for_version(self.obs_version)
-        self.group_flat_dim = sum(
-            GROUP_MAX_SLOTS[name] * self.group_dims[name] for name in TOKEN_GROUPS
-        )
+        self.group_flat_dim = group_flat_dim_for_version(self.obs_version)
         self.n_envs = max(1, int(n_envs))
         self.env_prefix = str(seed_prefix)
         self.hard_seeds = list(hard_seeds) if hard_seeds else None
@@ -657,7 +645,7 @@ def collect_rollout_native(
     enable_subset_scorer: bool = False,
     pointer_mode: bool = False,
     optimize_order: bool = False,
-    obs_version: str = "v7",
+    obs_version: str = DEFAULT_OBS_VERSION,
     deck: str = "b_red",
     back: str | None = None,
     value_std_state: dict[str, Any] | None = None,

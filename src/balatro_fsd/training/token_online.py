@@ -18,6 +18,7 @@ from balatro_fsd.training.checkpoint import (
 )
 from balatro_fsd.training.metrics import *  # noqa: F401,F403
 from balatro_fsd.training.metrics import _PhaseAgg, _ValueAgg
+from balatro_fsd.training.obs_versions import *  # noqa: F401,F403
 from balatro_fsd.training.policy_math import *  # noqa: F401,F403
 from balatro_fsd.training.policy_math import _macro_to_pointer_map
 from balatro_fsd.training.rollout_buffer import *  # noqa: F401,F403

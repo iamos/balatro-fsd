@@ -30,22 +30,25 @@ if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
 from balatro_fsd._native import NativeEvalArena, NativeHybridVecEnv, hybrid_obs_dim  # noqa: E402
+
 from balatro_fsd.training.encoder import ITEM_KEY_TO_ID  # noqa: E402
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
+    GLOBAL_TOKEN_DIM_V8,
     GROUP_DIMS_V8,
+    GROUP_FLAT_DIM_V8,
     GROUP_FLAT_OFFSETS_V8,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
 )
+from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS  # noqa: E402
 
 HYBRID_OBS_DIM = hybrid_obs_dim()
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
-GLOBAL_V8 = 190
-GROUP_V8 = 825
-assert GLOBAL_V8 == 190 and GROUP_V8 == 825
+GLOBAL_V8 = GLOBAL_TOKEN_DIM_V8
+GROUP_V8 = GROUP_FLAT_DIM_V8
 
 ID_TO_ITEM = {v: k for k, v in ITEM_KEY_TO_ID.items()}
 TOKEN_GROUP_START: dict[str, int] = {}
@@ -391,7 +394,7 @@ def gate1() -> tuple[bool, str]:
         num_macro_actions=36,
         stop_on_win=True,
         optimize_order=True,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         deck="b_red",
     )
     m = int(arena.max_slots)
@@ -487,7 +490,7 @@ def gate2() -> tuple[bool, str]:
         num_macro_actions=36,
         stop_on_win=True,
         optimize_order=True,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         deck="b_red",
     )
     m = int(arena.max_slots)
@@ -720,7 +723,7 @@ def gate3() -> tuple[bool, str]:
         num_macro_actions=36,
         stop_on_win=True,
         optimize_order=True,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         deck="b_red",
     )
     m = int(arena.max_slots)
@@ -875,7 +878,7 @@ def gate4() -> tuple[bool, str]:
         num_macro_actions=36,
         stop_on_win=True,
         optimize_order=True,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         deck="b_red",
     )
     m = int(arena.max_slots)
@@ -1012,7 +1015,7 @@ def _make_g5_env(deck: str) -> NativeHybridVecEnv:
         reward_mode="v2",
         num_macro_actions=36,
         stop_on_win=True,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         deck=deck,
     )
 
@@ -1202,12 +1205,12 @@ def gate6() -> tuple[bool, str]:
             reward_mode="v2",
             num_macro_actions=36,
             stop_on_win=True,
-            obs_version="v8_physics",
+            obs_version=OBS_VERSION_V8,
             deck=key,
         )
         b = VecBuf()
         env.reset_all_tokens_into(b.obs, b.masks, b.g, b.grp, b.cat, b.pad)
-        if b.g.shape != (1, 190) or b.grp.shape != (1, 825):
+        if b.g.shape != (1, GLOBAL_V8) or b.grp.shape != (1, GROUP_V8):
             failures.append(f"{key}: token dims {b.g.shape}/{b.grp.shape}")
         for step in range(15):
             if not (
@@ -1247,7 +1250,7 @@ def gate6() -> tuple[bool, str]:
         and not failures
     )
     metric = (
-        f"decks={len(decks)}/15, global_shape=(190,), group_shape=(825,), "
+        f"decks={len(decks)}/15, global_shape=({GLOBAL_V8},), group_shape=({GROUP_V8},), "
         f"steps/deck=15, NaN/Inf={total_nan_inf}, refused={total_refused}, "
         f"softlocks={total_softlocks}, bad_decks_rejected={bad_ok}"
         + (f", failures={failures}" if failures else "")

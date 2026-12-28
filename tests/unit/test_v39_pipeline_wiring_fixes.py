@@ -296,8 +296,11 @@ class TestP01PipelinePresetPropagation(unittest.TestCase):
             self.assertAlmostEqual(float(slots[1, 0]), 0.5, places=6)
         import inspect
 
-        self.assertIn("v10_zero_drop", inspect.getsource(agl.main))
-        self.assertIn("v10_zero_drop", inspect.getsource(acp.main))
+        from balatro_fsd.training.obs_versions import OBS_VERSION_V10
+
+        self.assertIn("v10_zero_drop", OBS_VERSION_V10)
+        self.assertIn("OBS_VERSION_AUTO_CHOICES", inspect.getsource(agl.main))
+        self.assertIn("OBS_VERSION_AUTO_CHOICES", inspect.getsource(acp.main))
         self.assertIn("group_flat_dim_for_version", inspect.getsource(acp))
 
     def test_pipeline_segment_command_passes_preset_and_device_to_converge(self) -> None:

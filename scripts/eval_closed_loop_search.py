@@ -51,11 +51,16 @@ from balatro_fsd.training.checkpoint import (  # noqa: E402
     ensure_obs_version_match,
     load_token_checkpoint,
 )
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
-    PHYSICS_SUMMARY_DIM,
+    OBS_VERSION_AUTO_CHOICES,
     TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_flat_dim_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
     POINTER_ENTITY_SEQ_LEN,
@@ -66,8 +71,6 @@ from balatro_fsd.training.token_model import (  # noqa: E402
 )
 from balatro_fsd.training.token_online import (  # noqa: E402
     POINTER_ENTITY_ACTION_TYPES,
-    global_token_dim_for_version,
-    group_flat_dim_for_version,
     native_token_tensors,
     sample_pointer_policy,
     slice_token_inputs_for_model,
@@ -1882,7 +1885,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument(
         "--obs-version",
-        choices=("auto", "v7", "v8_physics", "v9_all_deck", "v10_zero_drop"),
+        choices=OBS_VERSION_AUTO_CHOICES,
         default="auto",
     )
     parser.add_argument("--max-steps", type=int, default=2000)

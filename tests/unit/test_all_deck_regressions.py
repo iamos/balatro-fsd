@@ -189,14 +189,18 @@ class AllDeckPythonRegressionTest(unittest.TestCase):
         self.assertAlmostEqual(float(out["groups"]["shop"][0][15]), 0.4, places=5)
 
     def test_p0_3_cli_and_native_v9_deck_plumbing(self) -> None:
+        from balatro_fsd.training.obs_versions import OBS_VERSION_CHOICES
+
+        self.assertIn("v9_all_deck", OBS_VERSION_CHOICES)
         for rel in (
             "scripts/train_token_ppo.py",
             "scripts/eval_token_transformer.py",
             "scripts/audit_resolver_ceiling_pointer.py",
         ):
             source = (REPO / rel).read_text(encoding="utf-8")
-            self.assertIn("v9_all_deck", source, rel)
-            self.assertRegex(
+            self.assertIn("from balatro_fsd.training.obs_versions import", source, rel)
+            self.assertIn("choices=OBS_VERSION_", source, rel)
+            self.assertNotRegex(
                 source,
                 re.compile(r"choices=\[[^\]]*\"v9_all_deck\"[^\]]*\]", re.S),
                 rel,

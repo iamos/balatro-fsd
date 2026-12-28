@@ -232,9 +232,20 @@ class Sim2SimDiffTest(unittest.TestCase):
         self.assertEqual(result2.counts, {"missing": 0, "extra": 0, "mismatch": 0})
 
     def test_stale_f1_fixture_round_cards_reported(self) -> None:
-        result = self.module.verify_sim2sim(PLAYER_VIEW_SHOP, SHOP_FIXTURE)
+        stale_payload = json.loads(SHOP_FIXTURE.read_text(encoding="utf-8"))
+        stale_payload["snapshot"].update(
+            {
+                "round_idol_suit": "Spades",
+                "round_idol_rank": 5,
+                "round_mail_rank": 4,
+                "round_ancient_suit": "Clubs",
+                "round_castle_suit": "Spades",
+            }
+        )
+        stale_path = self._write_json("stale_shop_f1.json", stale_payload)
+        result = self.module.verify_sim2sim(PLAYER_VIEW_SHOP, stale_path)
         self.assertFalse(result.ok)
-        paths = {d.path for d in result.differences}
+        by_path = {d.path: d for d in result.differences}
         for field in (
             "snapshot.round_idol_suit",
             "snapshot.round_idol_rank",
@@ -242,7 +253,8 @@ class Sim2SimDiffTest(unittest.TestCase):
             "snapshot.round_ancient_suit",
             "snapshot.round_castle_suit",
         ):
-            self.assertIn(field, paths)
+            self.assertIn(field, by_path)
+            self.assertIn(by_path[field].kind, ("mismatch", "extra"))
         # Mask still matches canonical shop fixture.
         self.assertFalse(any(d.path.startswith("mask.") for d in result.differences))
 

@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from balatro_fsd.training.obs_versions import OBS_VERSION_V8
 
 # ---------------------------------------------------------------------------
 # Atomic JSON / process supervision
@@ -492,7 +493,7 @@ class SegmentSpec:
     lr_min_frac: float = 1.0
     reward_mode: str = "pure_win"
     stake_mix: str = "8:0.75,7:0.15,6:0.05,1:0.05"
-    obs_version: str = "v8_physics"
+    obs_version: str = OBS_VERSION_V8
     deck: str = "b_red"
     back: str | None = None
     policy_head_mode: str = "pointer_v1"

@@ -41,19 +41,23 @@ from balatro_fsd.training.encoder import (
     MAX_ENTITIES,
     encode_hybrid_obs_and_mask,
 )
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.obs_versions import (
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM,
     GROUP_DIMS,
     GROUP_MAX_SLOTS,
+    OBS_VERSION_CHOICES,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_VERSION_H3,
     PHYSICS_SUMMARY_VERSION_LEGACY,
-    TOKEN_GROUPS,
-    TOKEN_SEQ_LEN,
     encode_entity_tokens,
-    normalize_obs_version,
 )
 from balatro_fsd.training.token_model import (
     POINTER_CARD_MAX_STEPS,
@@ -80,7 +84,6 @@ from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
-GROUP_FLAT_DIM = sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS)
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 EFFORT_METRIC_KEYS = (
     "final_blind_score_ratio",
@@ -219,7 +222,7 @@ def _model_out(
 def check_fixture_logit_parity(
     model: BalatroEntityTokenTransformer,
     device: torch.device,
-    obs_version: str = "v7",
+    obs_version: str = DEFAULT_OBS_VERSION,
 ) -> float:
     """Deterministic inference parity gate (`max_logit_diff == 0.0`) on schema fixtures.
 
@@ -338,7 +341,7 @@ def _run_student_native(
     n_slots = max(1, min(int(args.n_slots), int(args.games)))
     n_threads = max(1, min(int(args.n_threads), n_slots))
     requested_version = normalize_obs_version(
-        getattr(args, "obs_version", getattr(model, "obs_version", "v7"))
+        getattr(args, "obs_version", getattr(model, "obs_version", DEFAULT_OBS_VERSION))
     )
     arena = NativeEvalArena(
         n_games=int(args.games),
@@ -651,7 +654,7 @@ def _run_student_pointer_native(
     n_slots = max(1, min(int(args.n_slots), int(args.games)))
     n_threads = max(1, min(int(args.n_threads), n_slots))
     requested_version = normalize_obs_version(
-        getattr(args, "obs_version", getattr(model, "obs_version", "v7"))
+        getattr(args, "obs_version", getattr(model, "obs_version", DEFAULT_OBS_VERSION))
     )
     arena = NativeEvalArena(
         n_games=int(args.games),
@@ -1396,7 +1399,7 @@ def _run_teacher_native(
         num_macro_actions=NUM_MACRO_ACTIONS,
         stop_on_win=bool(getattr(args, "stop_on_win", False)),
         optimize_order=bool(getattr(args, "optimize_order", False)),
-        obs_version=normalize_obs_version(getattr(args, "obs_version", "v7")),
+        obs_version=normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION)),
         deck=str(getattr(args, "deck", "b_red") or "b_red"),
         back=getattr(args, "back", None),
     )
@@ -1471,9 +1474,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
-        default="v7",
-        help="Expected checkpoint observation layout version (default v7).",
+        choices=OBS_VERSION_CHOICES,
+        default=DEFAULT_OBS_VERSION,
+        help=(
+            f"Expected checkpoint observation layout version "
+            f"(default {DEFAULT_OBS_VERSION})."
+        ),
     )
     parser.add_argument(
         "--deck",

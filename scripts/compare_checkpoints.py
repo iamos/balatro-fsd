@@ -64,16 +64,19 @@ from balatro_fsd.training.checkpoint import (  # noqa: E402
     load_token_checkpoint,
 )
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM  # noqa: E402
-from balatro_fsd.training.policy_math import sample_pointer_policy  # noqa: E402
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
-    GROUP_DIMS,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_dims_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.policy_math import sample_pointer_policy  # noqa: E402
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
     POINTER_ENTITY_SEQ_LEN,
@@ -2451,8 +2454,16 @@ def evaluate_checkpoint(
     max_slots = int(arena.max_slots)
     obs = np.empty((max_slots, HYBRID_OBS_DIM), dtype=np.float32)
     masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
-    model_global_dim = int(getattr(model, "global_token_dim", 211))
-    model_group_dims = getattr(model, "group_dims", GROUP_DIMS)
+    model_global_dim = int(
+        getattr(
+            model,
+            "global_token_dim",
+            global_token_dim_for_version(requested_version),
+        )
+    )
+    model_group_dims = getattr(
+        model, "group_dims", group_dims_for_version(requested_version)
+    )
     model_group_flat_dim = sum(
         int(GROUP_MAX_SLOTS[name]) * int(model_group_dims[name]) for name in TOKEN_GROUPS
     )

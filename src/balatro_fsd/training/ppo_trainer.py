@@ -24,33 +24,21 @@ import torch.nn.functional as F
 from balatro_fsd.training.encoder import (
     NUM_MACRO_ACTIONS,
 )
-from balatro_fsd.training.token_encoder import (
-    CAT_FIELDS,
+from balatro_fsd.training.obs_versions import (
     CONTEXT_GROUPS,
-    ENTITY_SLOTS,
-    GLOBAL_TOKEN_DIM,
-    GLOBAL_TOKEN_DIM_V8,
-    GLOBAL_TOKEN_DIM_V9,
-    GROUP_DIMS,
-    GROUP_DIMS_V8,
-    GROUP_DIMS_V10,
-    GROUP_FLAT_DIM_V8,
+    DEFAULT_OBS_VERSION,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
     OBS_VERSION,
-    OBS_VERSION_V8,
-    OBS_VERSION_V9,
-    OBS_VERSION_V10,
-    PHYSICS_SUMMARY_DIM,
-    PHYSICS_SUMMARY_VERSION_H3,
-    PHYSICS_SUMMARY_VERSION_LEGACY,
+    OBS_VERSION_V7,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
-    global_token_dim_for_version,
-    group_dims_for_version,
     normalize_obs_version,
-    reset_truncation_counters,
-    truncation_counters,
+    obs_layout_for_version,
+)
+from balatro_fsd.training.token_encoder import (
+    CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
 )
 from balatro_fsd.training.token_model import (
     POINTER_CARD_ENTITY_SLOTS,
@@ -1015,7 +1003,7 @@ def _collect_public_bootstrap_value(
             rollout_state.cat_buf,
             rollout_state.pad_buf,
             device=device,
-            obs_version=str(getattr(rollout_state, "obs_version", "v7")),
+            obs_version=str(getattr(rollout_state, "obs_version", DEFAULT_OBS_VERSION)),
         )
         fwd_kwargs: dict[str, Any] = {
             "privileged": None,
@@ -3429,7 +3417,7 @@ def run_critic(
         getattr(args, "enable_subset_scorer", False)
     ):
         args.enable_subset_scorer = True
-    requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
+    requested_version = normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION))
     allow_v8_to_v9 = bool(getattr(args, "allow_v8_to_v9_warmstart", False))
     allow_v9_to_v10 = bool(getattr(args, "allow_v9_to_v10_warmstart", False))
     want_ps_version = int(
@@ -3898,7 +3886,7 @@ def fresh_token_config(
     dim_feedforward: int = 1024,
     enable_subset_scorer: bool = False,
     use_privileged_critic: bool = False,
-    obs_version: str = "v7",
+    obs_version: str = DEFAULT_OBS_VERSION,
     policy_head_mode: str = "phase_multi",
     play_score_prior_init: float = 0.0,
     critic_mode: str = "scalar",
@@ -3924,22 +3912,12 @@ def fresh_token_config(
     use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
-    version = normalize_obs_version(obs_version)
-    is_v10 = version == OBS_VERSION_V10
-    is_v9 = version in (OBS_VERSION_V9, OBS_VERSION_V10)
-    is_v8 = version == OBS_VERSION_V8 or is_v9
-    saved_version = (
-        OBS_VERSION_V10
-        if is_v10
-        else (OBS_VERSION_V9 if is_v9 else (OBS_VERSION_V8 if is_v8 else OBS_VERSION))
-    )
-    group_dims = GROUP_DIMS_V10 if is_v10 else (GROUP_DIMS_V8 if is_v8 else GROUP_DIMS)
-    if is_v9:
-        global_dim = GLOBAL_TOKEN_DIM_V9
-    elif is_v8:
-        global_dim = GLOBAL_TOKEN_DIM_V8
-    else:
-        global_dim = GLOBAL_TOKEN_DIM
+    layout = obs_layout_for_version(obs_version)
+    version = layout.version
+    is_v8 = version != OBS_VERSION_V7
+    saved_version = OBS_VERSION if version == OBS_VERSION_V7 else version
+    group_dims = layout.group_dims
+    global_dim = layout.global_token_dim
     return {
         "d_model": int(d_model),
         "nhead": int(nhead),
@@ -4000,7 +3978,7 @@ def init_fresh_token_model(
     enable_subset_scorer: bool = False,
     use_privileged_critic: bool = False,
     num_layers: int = 4,
-    obs_version: str = "v7",
+    obs_version: str = DEFAULT_OBS_VERSION,
     policy_head_mode: str = "phase_multi",
     play_score_prior_init: float = 0.0,
     critic_mode: str = "scalar",
@@ -4364,7 +4342,7 @@ def run_ppo(
     reward_cfg: dict[str, float],
     ppo_cfg: dict[str, Any],
 ) -> None:
-    requested_version = normalize_obs_version(getattr(args, "obs_version", "v7"))
+    requested_version = normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION))
     requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
     if requested_head_mode not in ("phase_multi", "pointer_v1"):
         raise ValueError(

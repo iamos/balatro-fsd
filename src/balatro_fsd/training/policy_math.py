@@ -12,25 +12,18 @@ import torch
 import torch.nn.functional as F
 
 from balatro_fsd.training.encoder import ENTITY_DIM, GLOBAL_DIM, MAX_ENTITIES
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.obs_versions import (
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
-    GLOBAL_TOKEN_DIM,
-    GLOBAL_TOKEN_DIM_V8,
-    GLOBAL_TOKEN_DIM_V9,
-    GROUP_DIMS,
-    GROUP_FLAT_DIM_V8,
-    GROUP_FLAT_DIM_V10,
-    GROUP_FLAT_OFFSETS_V8,
-    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    OBS_VERSION_V8,
-    OBS_VERSION_V9,
-    OBS_VERSION_V10,
     TOKEN_GROUPS,
-    encode_entity_tokens,
     group_dims_for_version,
+    group_flat_offsets_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (
+    NUM_CAT_FIELDS,
+    encode_entity_tokens,
 )
 from balatro_fsd.training.token_model import (
     POINTER_CARD_MAX_STEPS,
@@ -44,38 +37,6 @@ from balatro_fsd.training.token_model import (
 
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
 NUM_MACRO_ACTIONS = 36
-# Flattened group offsets in the native Rust token buffer
-# (`[hand, jokers, consumables, shop, pack]`).
-GROUP_FLAT_OFFSETS: tuple[int, ...] = tuple(
-    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
-    for i in range(len(TOKEN_GROUPS) + 1)
-)
-GROUP_FLAT_DIM = GROUP_FLAT_OFFSETS[-1]
-
-
-def group_flat_offsets_for_version(version: str = "v7") -> tuple[int, ...]:
-    normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V10:
-        return GROUP_FLAT_OFFSETS_V10
-    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
-        return GROUP_FLAT_OFFSETS_V8
-    return GROUP_FLAT_OFFSETS
-
-
-def group_flat_dim_for_version(version: str = "v7") -> int:
-    normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V10:
-        return GROUP_FLAT_DIM_V10
-    return GROUP_FLAT_DIM_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_FLAT_DIM
-
-
-def global_token_dim_for_version(version: str = "v7") -> int:
-    normalized = normalize_obs_version(version)
-    if normalized in (OBS_VERSION_V9, OBS_VERSION_V10):
-        return GLOBAL_TOKEN_DIM_V9
-    if normalized == OBS_VERSION_V8:
-        return GLOBAL_TOKEN_DIM_V8
-    return GLOBAL_TOKEN_DIM
 
 # Canonical phase one-hot order (matches encoder.py / Rust encoder):
 # 0=blind_select, 1=selecting_hand, 2=round_eval, 3=shop, 4=pack_opening, 5=game_over.
@@ -763,7 +724,7 @@ def encode_step(
     amask: np.ndarray | list[bool],
     combat: dict[str, Any] | None = None,
     boss_impact: dict[str, Any] | None = None,
-    obs_version: str = "v7",
+    obs_version: str = DEFAULT_OBS_VERSION,
     physics: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Encode one canonical snapshot into entity-token arrays plus action mask."""
@@ -804,7 +765,9 @@ def single_token_tensors(
     return g, groups, cats, pad
 
 
-def flat_group_arrays(group_flat: np.ndarray, obs_version: str = "v7") -> list[np.ndarray]:
+def flat_group_arrays(
+    group_flat: np.ndarray, obs_version: str = DEFAULT_OBS_VERSION
+) -> list[np.ndarray]:
     """Split a native `[B, group_flat_dim]` float32 buffer into per-group `[B, slots, dim]`."""
     arr = np.asarray(group_flat, dtype=np.float32)
     version = normalize_obs_version(obs_version)
@@ -882,7 +845,7 @@ def native_token_tensors(
     pad_buf: np.ndarray,
     *,
     device: torch.device,
-    obs_version: str = "v7",
+    obs_version: str = DEFAULT_OBS_VERSION,
 ):
     """Convert native Rust token batch buffers (views/slices) into model input tensors."""
     g = torch.from_numpy(np.ascontiguousarray(global_buf, dtype=np.float32)).to(device)
