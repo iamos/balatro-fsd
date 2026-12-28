@@ -154,10 +154,10 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "P0-1 balanced extraction: round-robin all lost seeds, combat/noncombat "
-            "per-seed quota, cPS blind dedup, and crisis-cPS reserved slots "
-            "(v38g-validated default ON; opt-out with --no-balanced-extraction; "
-            "requires --rollout-engine pool)."
+            "P0-1 balanced extraction: action-agnostic category/seed round-robin "
+            "with combat/noncombat per-seed quota (no CPS-specific dedup/quota; "
+            "default ON; opt-out with --no-balanced-extraction; requires "
+            "--rollout-engine pool)."
         ),
     )
     parser.add_argument(
@@ -192,16 +192,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cps-max-per-blind",
         type=int,
-        default=2,
-        help="Max combat_panic_sell rows per blind under balanced extraction (default 2).",
+        default=0,
+        help=(
+            "Deprecated no-op legacy flag retained for CLI compatibility "
+            "(default 0 = quiet); any nonzero value emits a UserWarning and "
+            "balanced extraction still applies no CPS per-blind dedup."
+        ),
     )
     parser.add_argument(
         "--cps-reserved-slots",
         type=int,
         default=0,
         help=(
-            "Global combat_panic_sell reserved slots under balanced extraction "
-            "(default 0 = auto 10%% of max_inflections)."
+            "Deprecated no-op legacy flag retained for CLI compatibility "
+            "(default 0 = quiet); any nonzero value emits a UserWarning and no "
+            "CPS reserved quota is applied (requested/selected stay 0)."
         ),
     )
     parser.add_argument(
@@ -266,22 +271,25 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "P1-1: rescue combat_panic_sell Type A via single-blind "
-            "candidate_clear_rate delta/z gate (v38g-validated default ON; "
-            "opt-out with --no-cps-single-blind-aux)."
+            "Deprecated no-op legacy flag retained for CLI compatibility; "
+            "CPS-specific single-blind aux rescue is replaced by the action-agnostic "
+            "low-win tie-break gate."
         ),
     )
     parser.add_argument(
         "--cps-clear-rate-min-delta",
         type=float,
         default=0.0625,
-        help="Minimum single-blind clear-rate delta for P1-1 aux accept (default 0.0625).",
+        help=(
+            "Deprecated no-op legacy threshold retained for CLI compatibility "
+            "(low-win clear_rate fallback uses the action-agnostic tie-break gate)."
+        ),
     )
     parser.add_argument(
         "--cps-clear-rate-z",
         type=float,
         default=1.645,
-        help="Combined-SE z threshold for P1-1 aux accept (default 1.645).",
+        help="Deprecated no-op legacy threshold retained for CLI compatibility.",
     )
     parser.add_argument(
         "--min-orig-pwin",

@@ -6,13 +6,14 @@ the existing public-state-only Rust closed-loop rollout batcher:
 * Samples **lost** episodes from the strict training-only `EXIT_TRAIN_0..1999`
   namespace (never benchmark or sealed holdout seeds).
 * Extracts high-leverage inflection points from public-state snapshots:
-  sharp calibrated p_win drops, combat SellJoker (non-Verdant-Leaf), critical
-  combat (hands_left <= 2 or Boss Blind), and high-leverage shop states
-  (dollars >= 6 with a legal buyable joker / pack / voucher).
-* For each inflection, takes the top-M legal policy candidates (always forcing
-  at least one legal PlayHand candidate when the original action was SellJoker
-  or Discard), and evaluates every candidate over fresh randomized future RNG
-  seeds via the native public-state-only closed-loop simulator. The original
+  sharp calibrated p_win drops, low-win/critical/boss combat states (including
+  combat SellJoker situations without action-specific bans), and
+  high-leverage shop states (dollars >= 6 with a legal buyable joker / pack /
+  voucher).
+* For each inflection, takes the top-M legal policy candidates plus legal
+  public-state coverage (original action always retained), and evaluates every
+  candidate over fresh randomized future RNG seeds via the native
+  public-state-only closed-loop simulator. The original
   episode's future RNG seed is never reused: rollout seed identities are derived
   from the public observation digest and candidate/rollout indices, and the
   Rust simulator re-seeds the hidden deck and RNG from the public snapshot hash.
@@ -161,6 +162,10 @@ VERDANT_LEAF_BOSS_KEY = "bl_final_leaf"
 PWIN_DROP_THRESHOLD = -0.15
 SHOP_HIGH_LEVERAGE_DOLLARS = 6
 CRITICAL_COMBAT_HANDS_LEFT = 2
+# Action-agnostic public combat low-win trigger / fair low-win gate scaling.
+LOW_WIN_COMBAT_PWIN_MAX = 0.10
+LOW_WIN_RELATIVE_MIN_DELTA = 0.25
+LOW_WIN_MIN_DELTA_FLOOR = 0.01
 
 CL_RUNNING = 0
 CL_CLEARED = 1
@@ -658,6 +663,17 @@ def _has_legal_entity_buy(public_obs: PublicObs) -> bool:
     return False
 
 
+def has_legal_sell_joker(public_obs: PublicObs) -> bool:
+    """True if the public legal mask exposes any SellJoker entity target."""
+    if np is None:
+        return False
+    action_type = int(POINTER_SELL_JOKER)
+    if not (int(public_obs.action_type_mask) & (1 << action_type)):
+        return False
+    em = np.asarray(public_obs.entity_mask, dtype=np.uint64).reshape(-1)
+    return bool(action_type < em.size and int(em[action_type]) != 0)
+
+
 def has_buyable_joker_pack_voucher(public_obs: PublicObs, dollars: int) -> bool:
     """True if a legal joker/pack/voucher offer is affordable in the public shop."""
     if np is None:
@@ -782,14 +798,17 @@ def classify_inflection(
     is_boss = bool(meta["is_boss"])
     hands_left = int(meta["hands_left"])
     dollars = int(meta["dollars"])
-    active_boss_key = meta.get("active_boss_key")
     orig_type = int(view.orig_action.action_type)
     if phase_idx == 1:  # selecting_hand
-        # R2 action-agnostic gate: trigger only on public combat state, never on
-        # a specific original action type (SellJoker trigger neutralized; the
-        # legacy category label remains available as diagnostic telemetry).
+        # Action-agnostic public-state triggers: never depend on the original
+        # action type. Low-win combat states (including combat SellJoker panic
+        # situations) and critical/boss states remain reachable as inflections.
         if hands_left <= CRITICAL_COMBAT_HANDS_LEFT or is_boss:
             triggers.append("critical_combat")
+        if math.isfinite(float(view.p_win_prob)) and float(
+            view.p_win_prob
+        ) <= LOW_WIN_COMBAT_PWIN_MAX:
+            triggers.append("low_win_combat")
     buyable_shop = False
     if phase_idx == 3:  # shop
         buyable_shop = has_buyable_joker_pack_voucher(obs, dollars)
@@ -805,10 +824,21 @@ def classify_inflection(
         return None
     lethal_play = has_lethal_play_candidate(obs)
     if phase_idx == 1:
+        # Public-state categories: boss/low-win/pwin-drop/legal-sell state
+        # determine boss_blunder/combat_panic_sell independently of the
+        # original action. The legacy missed_lethal_discard extraction label
+        # intentionally still requires the original action to be Discard plus
+        # a public lethal PlayHand; it is a diagnostic label only and never
+        # changes the action-agnostic paired gate or excludes any action.
+        # Verdant Leaf boss rows remain boss_blunder and are judged fairly.
         if orig_type == POINTER_DISCARD and lethal_play:
             category = CATEGORY_MISSED_LETHAL_DISCARD
         elif is_boss:
             category = CATEGORY_BOSS_BLUNDER
+        elif has_legal_sell_joker(obs) and (
+            "low_win_combat" in triggers or "pwin_drop" in triggers
+        ):
+            category = CATEGORY_COMBAT_PANIC_SELL
         else:
             category = CATEGORY_COMBAT_CRITICAL
     elif phase_idx == 3:
@@ -2244,6 +2274,9 @@ def paired_rollout_gate(
     gate_mode: str = PAIRED_GATE_SPLIT_HALF,
     fallback_full_k_holm: bool = False,
     enable_tie_break: bool = True,
+    low_win_pwin_max: float = LOW_WIN_COMBAT_PWIN_MAX,
+    low_win_relative_min_delta: float = LOW_WIN_RELATIVE_MIN_DELTA,
+    low_win_min_delta_floor: float = LOW_WIN_MIN_DELTA_FLOOR,
     candidate_guard_override: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
     """Full R2 action-agnostic paired CRN gate (split-half + Holm fallback + tie)."""
@@ -2275,6 +2308,21 @@ def paired_rollout_gate(
     if len(guard_flags) != m:
         raise ValueError("candidate_guard_override length must equal M")
     fold_a, fold_b = split_world_folds(public_digest, k)
+    orig_valid = base_valid[oi]
+    orig_pwin_mean = (
+        float(np.mean(arr[oi][orig_valid])) if bool(np.any(orig_valid)) else 0.0
+    )
+    low_win_active = bool(
+        math.isfinite(orig_pwin_mean)
+        and orig_pwin_mean <= max(0.0, float(low_win_pwin_max))
+    )
+    eff_min_delta = float(min_delta_pwin)
+    if low_win_active:
+        rel = max(0.0, float(low_win_relative_min_delta)) * max(
+            0.0, orig_pwin_mean
+        )
+        low_floor = max(0.0, float(low_win_min_delta_floor))
+        eff_min_delta = min(eff_min_delta, max(low_floor, rel))
     cand_rows: list[dict[str, Any]] = []
     for cand in range(m):
         at = None
@@ -2396,7 +2444,7 @@ def paired_rollout_gate(
             return False, "insufficient_pairs"
         if st_b.n_pairs < int(min_pairs_fold):
             return False, "insufficient_pairs"
-        if st_b.mean < float(min_delta_pwin):
+        if st_b.mean < float(eff_min_delta):
             return False, "below_min_delta"
         lcb_ok = bool(
             (st_b.zero_variance and st_b.zero_variance_accept)
@@ -2411,7 +2459,7 @@ def paired_rollout_gate(
             i for i in alt_indices
             if bool(cand_rows[i]["eligible"])
             and math.isfinite(float(cand_rows[i]["delta_full"]))
-            and float(cand_rows[i]["delta_full"]) >= float(min_delta_pwin)
+            and float(cand_rows[i]["delta_full"]) >= float(eff_min_delta)
         ]
         if not candidates:
             return False, None, "insufficient_pairs"
@@ -2491,14 +2539,17 @@ def paired_rollout_gate(
     # Action-agnostic tie-break only when primary was not accepted.
     if bool(enable_tie_break) and not bool(out["accepted_primary"]):
         metric = str(secondary_metric or "score_ratio").strip().lower()
-        if metric == "clear_rate":
-            sec_mat = clear_scores
-            sec_min = float(clear_rate_min_delta)
-        else:
-            sec_mat = secondary_scores
-            sec_min = float(secondary_min_delta)
-        if sec_mat is not None:
-            tie = paired_tie_break_decision(
+
+        def _eval_tie(metric_name: str) -> dict[str, Any] | None:
+            if metric_name == "clear_rate":
+                sec_mat = clear_scores
+                sec_min = float(clear_rate_min_delta)
+            else:
+                sec_mat = secondary_scores
+                sec_min = float(secondary_min_delta)
+            if sec_mat is None:
+                return None
+            tie_local = paired_tie_break_decision(
                 arr,
                 orig_index=oi,
                 public_digest=public_digest,
@@ -2510,19 +2561,38 @@ def paired_rollout_gate(
                 min_pairs_fold=min_pairs_fold,
                 min_nonzero_pairs=min_nonzero_pairs,
             )
-            tie["metric"] = metric
+            tie_local["metric"] = metric_name
             # Guard-overridden candidate cannot win a tie-break.
-            ci = tie.get("candidate_index")
-            if tie.get("applied") and ci is not None and guard_flags[int(ci)]:
-                tie["applied"] = False
-                tie["reason"] = "candidate_guard_override"
-            out["tie_break"] = tie
-        else:
-            out["tie_break"] = {
+            ci = tie_local.get("candidate_index")
+            if (
+                tie_local.get("applied")
+                and ci is not None
+                and guard_flags[int(ci)]
+            ):
+                tie_local["applied"] = False
+                tie_local["reason"] = "candidate_guard_override"
+            return tie_local
+
+        tie = _eval_tie(metric)
+        # Low-win fairness: when the configured metric has no confirmed signal,
+        # evaluate the alternative bounded fixed-denominator metric on the same
+        # split-half/equivalence gate. No action/category condition is used.
+        if low_win_active and (tie is None or not bool(tie.get("applied"))):
+            alt_metric = "clear_rate" if metric != "clear_rate" else "score_ratio"
+            alt_tie = _eval_tie(alt_metric)
+            if alt_tie is not None and bool(alt_tie.get("applied")):
+                alt_tie["fallback_from_metric"] = metric
+                alt_tie["low_win_fair_fallback"] = True
+                tie = alt_tie
+            elif tie is None and alt_tie is not None:
+                tie = alt_tie
+        if tie is None:
+            tie = {
                 "applied": False,
                 "reason": "no_secondary_metric",
                 "metric": metric,
             }
+        out["tie_break"] = tie
     elif bool(enable_tie_break):
         out["tie_break"] = {
             "applied": False,
@@ -2683,7 +2753,12 @@ class ReviewConfig:
     ante_stratified_noncombat: bool = True
     noncombat_exploration_injection: bool = True
     noncombat_candidates_m: int = 8
-    cps_max_per_blind: int = 2
+    # Deprecated no-op legacy CPS knobs retained for CLI/API/schema
+    # compatibility. Defaults are 0 so normal invocations stay quiet; any
+    # nonzero value emits a one-time UserWarning and has no selection effect.
+    # Balanced extraction is strictly action-agnostic category round-robin:
+    # no CPS per-blind dedup or reserved quota is applied.
+    cps_max_per_blind: int = 0
     cps_reserved_slots: int = 0
     balanced_combat_frac: float = 0.5
     # R2 action-agnostic tie-break (default ON; --no-pwin-tie-score-ratio opts out).
@@ -2693,6 +2768,10 @@ class ReviewConfig:
     pwin_tie_metric: str = "score_ratio"
     pwin_tie_clear_rate_min_delta: float = 0.0625
     score_ratio_min_delta: float = 0.02
+    # Low-win public-state fairness (action-agnostic: derived from scores only).
+    low_win_pwin_max: float = LOW_WIN_COMBAT_PWIN_MAX
+    low_win_relative_min_delta: float = LOW_WIN_RELATIVE_MIN_DELTA
+    low_win_min_delta_floor: float = LOW_WIN_MIN_DELTA_FLOOR
     # Legacy B1 flags retained for CLI/schema compatibility; CPS aux rescue and
     # CPS quota branches are neutralized by the R2 action-agnostic gate.
     cps_single_blind_aux: bool = False
@@ -2741,6 +2820,13 @@ class ReviewConfig:
     positive_curriculum_warmup: int = 10
     positive_curriculum_ramp: int = 30
     positive_curriculum_target: float = 0.15
+
+    def __post_init__(self) -> None:
+        _warn_deprecated_cps_knobs(
+            self.cps_max_per_blind,
+            self.cps_reserved_slots,
+            context="ReviewConfig",
+        )
 
     def validate(self) -> None:
         _validate_exit_seed_max_index(self.exit_seed_max_index)
@@ -2847,19 +2933,8 @@ class ReviewConfig:
             )
         if int(self.rayon_threads) < 1:
             raise ValueError(f"rayon_threads must be >= 1, got {self.rayon_threads}")
-        if int(self.cps_max_per_blind) < 1:
-            raise ValueError(
-                f"cps_max_per_blind must be >= 1, got {self.cps_max_per_blind}"
-            )
-        if int(self.cps_reserved_slots) < 0:
-            raise ValueError(
-                f"cps_reserved_slots must be >= 0, got {self.cps_reserved_slots}"
-            )
-        if int(self.cps_reserved_slots) > int(self.max_inflections):
-            raise ValueError(
-                f"cps_reserved_slots ({self.cps_reserved_slots}) must be <= "
-                f"max_inflections ({self.max_inflections})"
-            )
+        # cps_max_per_blind / cps_reserved_slots are deprecated no-op legacy
+        # knobs; no CPS quota/dedup validation is enforced.
         if (
             not math.isfinite(float(self.balanced_combat_frac))
             or float(self.balanced_combat_frac) <= 0.0
@@ -2902,6 +2977,31 @@ class ReviewConfig:
             raise ValueError(
                 "score_ratio_min_delta must be finite and >= 0, got "
                 f"{self.score_ratio_min_delta}"
+            )
+        if (
+            not math.isfinite(float(self.low_win_pwin_max))
+            or float(self.low_win_pwin_max) < 0.0
+            or float(self.low_win_pwin_max) > 1.0
+        ):
+            raise ValueError(
+                "low_win_pwin_max must be finite and in [0, 1], got "
+                f"{self.low_win_pwin_max}"
+            )
+        if (
+            not math.isfinite(float(self.low_win_relative_min_delta))
+            or float(self.low_win_relative_min_delta) < 0.0
+        ):
+            raise ValueError(
+                "low_win_relative_min_delta must be finite and >= 0, got "
+                f"{self.low_win_relative_min_delta}"
+            )
+        if (
+            not math.isfinite(float(self.low_win_min_delta_floor))
+            or float(self.low_win_min_delta_floor) < 0.0
+        ):
+            raise ValueError(
+                "low_win_min_delta_floor must be finite and >= 0, got "
+                f"{self.low_win_min_delta_floor}"
             )
         if (
             not math.isfinite(float(self.cps_clear_rate_min_delta))
@@ -3557,6 +3657,9 @@ class CounterfactualSimulator:
             gate_mode=str(cfg.paired_gate_mode),
             fallback_full_k_holm=bool(cfg.paired_fallback_full_k_holm),
             enable_tie_break=bool(cfg.pwin_tie_score_ratio),
+            low_win_pwin_max=float(cfg.low_win_pwin_max),
+            low_win_relative_min_delta=float(cfg.low_win_relative_min_delta),
+            low_win_min_delta_floor=float(cfg.low_win_min_delta_floor),
             candidate_guard_override=candidates_guard_flags,
         )
         gate = paired_rollout_gate(base_matrix, **gate_kwargs)
@@ -3829,11 +3932,18 @@ class CounterfactualSimulator:
                     accepted = False
                     best_idx = orig_idx
                     reject_reason = "best_is_original"
-                else:
+                elif candidates_guard_flags[tie_idx]:
                     accepted = False
+                    best_idx = orig_idx
+                    reject_reason = "candidate_guard_override"
+                else:
+                    # Confirmed split-half tie-break: primary p_win equivalence
+                    # (both folds) + secondary bounded metric gain confirmed on
+                    # fold B with LCB > 0. Emit the action-agnostic correction.
+                    accepted = True
                     best_idx = tie_idx
                     tie_break_applied = True
-                    reject_reason = "tie_break_applied"
+                    reject_reason = "tie_break_accepted"
             else:
                 accepted = False
                 # Keep legacy diagnostic top-pwin best_action for rejected rows.
@@ -5860,27 +5970,31 @@ def assign_review_eb_and_row_weights(
                 )
             else:
                 w_gate = 0.25
-        elif rev.accepted:
-            w_kind = 1.0
-            lcb_b = None
-            selected = prov.get("selected_index")
-            if selected is not None:
-                for r in prov.get("candidates", []) or []:
-                    if int(r.get("candidate_index", -1)) == int(selected):
-                        sb = r.get("stats_b") or {}
-                        lcb_b = sb.get("lcb")
-                        break
-            if lcb_b is None:
-                lcb_b = prov.get("lcb_best", 0.0)
-            w_gate = _clip_linear(float(lcb_b or 0.0) / 0.10, 0.25, 1.0)
         elif rev.tie_break_applied:
             w_kind = 1.0
-            tie = prov.get("tie_break") or {}
-            w_gate = _clip_linear(float(tie.get("secondary_lcb_b") or 0.0) / 0.10, 0.25, 1.0)
+            # Tie-break was confirmed on both split halves (primary equivalence
+            # + secondary LCB > 0); it is a full confirmed anchor weight.
+            w_gate = 1.0
+        elif rev.accepted:
+            w_kind = 1.0
+            # Gate-confirmed split-half correction: full anchor weight. The
+            # gate already enforces fold-B LCB > 0 and effect-size thresholds.
+            w_gate = 1.0
         else:
             w_kind = 1.0
             w_gate = 0.25
         w_eb = float(lam) if enable_eb else 1.0
+        if (
+            (bool(rev.accepted) or bool(rev.tie_break_applied))
+            and float(w_eb) > 0.0
+        ):
+            # EB lambda shrinks candidate effect magnitude (used in GISE
+            # targets), not anchor-row confidence. Using lambda as row weight
+            # collapsed v39b accepted rows to 0.37% weight share because
+            # rejected se=0 rows dominated the MoM tau^2 estimate. Keep a
+            # zero-lambda (degenerate tau=0) row at zero weight for audit
+            # invariant safety.
+            w_eb = 1.0
         w_source = 1.0
         rev.weight_components = {
             "w_kind": float(w_kind),
@@ -7007,49 +7121,67 @@ def _balanced_round_robin_noncombat_by_ante(
     return out
 
 
+def _warn_deprecated_cps_knobs(
+    cps_max_per_blind: Any,
+    cps_reserved_slots: Any,
+    *,
+    context: str,
+) -> None:
+    """Emit one UserWarning when deprecated nonzero CPS quota knobs are used.
+
+    Default/zero values are completely silent. These legacy knobs are no-ops
+    under action-agnostic balanced extraction.
+    """
+    try:
+        max_v = int(cps_max_per_blind)
+    except (TypeError, ValueError):
+        max_v = cps_max_per_blind
+    try:
+        res_v = int(cps_reserved_slots)
+    except (TypeError, ValueError):
+        res_v = cps_reserved_slots
+    if max_v != 0 or res_v != 0:
+        warnings.warn(
+            "Deprecated no-op CPS quota/dedup knob(s) supplied "
+            f"({context}): cps_max_per_blind={max_v}, "
+            f"cps_reserved_slots={res_v}. Action-agnostic balanced extraction "
+            "ignores these values (no CPS per-blind dedup or reserved quota "
+            "is applied).",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _select_balanced_seed_events(
     events: Sequence[dict[str, Any]],
     *,
     max_per_seed: int,
     combat_frac: float,
-    cps_max_per_blind: int,
+    cps_max_per_blind: int = 0,
     ante_stratified_noncombat: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Per-seed extraction: cPS blind dedup + combat/noncombat balanced quota."""
+    """Per-seed extraction: combat/noncombat balanced quota + action-agnostic RR.
+
+    ``cps_max_per_blind`` is a deprecated no-op legacy parameter retained for
+    CLI/API compatibility (default 0 = silent); any nonzero value emits one
+    UserWarning per call. No CPS-specific per-blind dedup/quota or category
+    priority is applied; all combat categories round-robin uniformly.
+    """
+    _warn_deprecated_cps_knobs(
+        cps_max_per_blind, 0, context="_select_balanced_seed_events"
+    )
     ordered = sorted(events, key=lambda e: (int(e["decision_index"])))
-    # R2 action-agnostic extraction: CPS-specific per-blind quota removed.
-    # cps_max_per_blind kept for CLI/schema compatibility; telemetry reports 0.
-    deduped: list[dict[str, Any]] = list(ordered)
-    cps_dedup_skipped = 0
     combat_events = [
-        e for e in deduped if str(e["category"]) in BALANCED_COMBAT_CATEGORIES
+        e for e in ordered if str(e["category"]) in BALANCED_COMBAT_CATEGORIES
     ]
     noncombat_events = [
-        e for e in deduped if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
+        e for e in ordered if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
     ]
-    # R2: no CPS-specific crisis/lethal priority. Uniform category round-robin
-    # over all non-lethal combat categories; lethal-flagged cps demoted last as
-    # diagnostic priority only (kept for public lethal-play telemetry).
-    lethal_cps = sorted(
-        (
-            e
-            for e in combat_events
-            if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-            and bool(e.get("lethal_play_available", False))
-        ),
-        key=lambda e: (int(e["decision_index"])),
-    )
-    nonlethal_combat = [
-        e
-        for e in combat_events
-        if not (
-            str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-            and bool(e.get("lethal_play_available", False))
-        )
-    ]
+    # Action-agnostic category round-robin over all combat events (including
+    # lethal-play-flagged rows, which are telemetry-only, not special-cased).
     combat_order = _balanced_round_robin_by_category(
-        nonlethal_combat, sorted(BALANCED_COMBAT_CATEGORIES)
-    ) + lethal_cps
+        combat_events, sorted(BALANCED_COMBAT_CATEGORIES)
+    )
     if bool(ante_stratified_noncombat):
         noncombat_order = _balanced_round_robin_noncombat_by_ante(
             noncombat_events, sorted(BALANCED_NONCOMBAT_CATEGORIES)
@@ -7100,9 +7232,16 @@ def _select_balanced_seed_events(
         take_combat = not take_combat
     stats = {
         "triggers": int(len(ordered)),
-        "after_dedup": int(len(deduped)),
-        "cps_dedup_skipped": int(cps_dedup_skipped),
-        "cps_lethal_events": int(len(lethal_cps)),
+        # Legacy report key: no dedup stage exists, so count is unchanged.
+        "after_dedup": int(len(ordered)),
+        "cps_lethal_events": int(
+            sum(
+                1
+                for e in ordered
+                if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
+                and bool(e.get("lethal_play_available", False))
+            )
+        ),
         "selected": int(len(selected)),
         "selected_combat": int(
             sum(1 for e in selected if str(e["category"]) in BALANCED_COMBAT_CATEGORIES)
@@ -7133,73 +7272,25 @@ def _select_balanced_global_events(
     per_seed: Mapping[int, dict[str, Any]],
     *,
     max_inflections: int,
-    cps_reserved_slots: int,
+    cps_reserved_slots: int = 0,
     ante_stratified_noncombat: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Global round-robin seed coverage (R2: CPS reserved quota neutralized)."""
+    """Global round-robin seed coverage (strictly action-agnostic).
+
+    ``cps_reserved_slots`` is a deprecated no-op legacy parameter retained for
+    CLI/API compatibility (default 0 = silent); any nonzero value emits one
+    UserWarning per call. No CPS-specific reserved quota, crisis branch, or
+    per-blind dedup is applied; telemetry reports requested/selected quota as
+    0 while ``cps_selected`` counts actual selected combat_panic_sell rows
+    under general category/seed round-robin.
+    """
+    _warn_deprecated_cps_knobs(
+        0, cps_reserved_slots, context="_select_balanced_global_events"
+    )
     seed_indices = sorted(int(si) for si in per_seed)
     max_inflections = max(1, int(max_inflections))
-    # R2 action-agnostic extraction: no CPS-specific reserved quota.
-    reserved = 0
     selected: list[dict[str, Any]] = []
     selected_keys: set[tuple[int, int]] = set()
-    cps_crisis: dict[int, list[dict[str, Any]]] = {}
-    cps_lethal: dict[int, list[dict[str, Any]]] = {}
-    for si in seed_indices:
-        events = list(per_seed[si]["events"])
-        crisis = sorted(
-            (
-                e
-                for e in events
-                if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-                and not bool(e.get("lethal_play_available", False))
-            ),
-            key=lambda e: int(e["decision_index"]),
-        )
-        lethal = sorted(
-            (
-                e
-                for e in events
-                if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-                and bool(e.get("lethal_play_available", False))
-            ),
-            key=lambda e: int(e["decision_index"]),
-        )
-        if crisis:
-            cps_crisis[si] = crisis
-        if lethal:
-            cps_lethal[si] = lethal
-    reserved_left = reserved
-
-    def _take_round_robin_cps(
-        buckets: Mapping[int, list[dict[str, Any]]], limit: int
-    ) -> int:
-        pos = {si: 0 for si in buckets}
-        while limit > 0:
-            progressed = False
-            for si in sorted(buckets):
-                if limit <= 0:
-                    break
-                bucket = buckets[si]
-                while pos[si] < len(bucket):
-                    event = bucket[pos[si]]
-                    pos[si] += 1
-                    key = (si, int(event["decision_index"]))
-                    if key in selected_keys:
-                        continue
-                    selected.append(event)
-                    selected_keys.add(key)
-                    limit -= 1
-                    progressed = True
-                    break
-            if not progressed:
-                break
-        return limit
-
-    reserved_left = _take_round_robin_cps(cps_crisis, reserved_left)
-    if reserved_left > 0:
-        reserved_left = _take_round_robin_cps(cps_lethal, reserved_left)
-    cps_reserved_selected = int(reserved - reserved_left)
     remaining = max_inflections - len(selected)
     remaining_order: list[tuple[int, list[dict[str, Any]]]] = []
     for si in seed_indices:
@@ -7299,8 +7390,10 @@ def _select_balanced_global_events(
         "selected_by_category": dict(sorted(by_cat.items())),
         "selected_decision_index_median": med,
         "selected_decision_index_max": max_dec,
-        "cps_reserved_slots_requested": int(reserved),
-        "cps_reserved_selected": int(cps_reserved_selected),
+        # Deprecated quota keys retained for report/schema compatibility.
+        # Quota is removed: both requested and selected are truthfully 0.
+        "cps_reserved_slots_requested": 0,
+        "cps_reserved_selected": 0,
         "cps_selected": int(cps_selected),
         "cps_lethal_selected": int(
             sum(
@@ -7346,7 +7439,6 @@ def _collect_balanced_events_pooled(
     agg = {
         "triggers": 0,
         "after_dedup": 0,
-        "cps_dedup_skipped": 0,
         "cps_lethal_events": 0,
         "per_seed_selected": 0,
     }
@@ -7533,14 +7625,15 @@ def _collect_balanced_events_pooled(
                 states[seed_id]["events"],
                 max_per_seed=int(cfg.max_inflections_per_seed),
                 combat_frac=float(cfg.balanced_combat_frac),
-                cps_max_per_blind=int(cfg.cps_max_per_blind),
+                # ReviewConfig.__post_init__ already warned once for any
+                # deprecated nonzero knob; pass 0 to avoid per-seed spam.
+                cps_max_per_blind=0,
                 ante_stratified_noncombat=bool(
                     cfg.ante_stratified_noncombat
                 ),
             )
             agg["triggers"] += stats["triggers"]
             agg["after_dedup"] += stats["after_dedup"]
-            agg["cps_dedup_skipped"] += stats["cps_dedup_skipped"]
             agg["cps_lethal_events"] += stats["cps_lethal_events"]
             agg["per_seed_selected"] += stats["selected"]
             per_seed[int(seed_index)] = {
@@ -7895,7 +7988,9 @@ def _replay_lost_seeds_balanced_pooled(
     selected, global_stats = _select_balanced_global_events(
         per_seed,
         max_inflections=int(cfg.max_inflections),
-        cps_reserved_slots=int(cfg.cps_reserved_slots),
+        # ReviewConfig.__post_init__ already warned once for any deprecated
+        # nonzero knob; pass 0 to avoid per-seed spam.
+        cps_reserved_slots=0,
         ante_stratified_noncombat=bool(cfg.ante_stratified_noncombat),
     )
     if review_stats_out is not None:
@@ -9495,12 +9590,15 @@ def build_autopsy_report(
     accepted_reviews = [r for r in reviews if r.accepted]
     rejected_count = len([r for r in reviews if not r.accepted])
     # R2 gate/EB/weight/guard/positive aggregate telemetry.
+    # Primary/fallback counts are primary-gate-only (exclude tie-break accepted
+    # rows, which are reported separately via tie_break_applied).
     accepted_primary_n = int(
         sum(
             1
             for r in reviews
             if r.accepted
             and not r.positive
+            and not r.tie_break_applied
             and not bool(
                 (r.paired_gate or {}).get("fallback_used", False)
             )
@@ -9512,6 +9610,7 @@ def build_autopsy_report(
             for r in reviews
             if r.accepted
             and not r.positive
+            and not r.tie_break_applied
             and bool((r.paired_gate or {}).get("fallback_used", False))
         )
     )
