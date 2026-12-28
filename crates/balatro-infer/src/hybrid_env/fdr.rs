@@ -2,11 +2,12 @@
 //!
 //! Snapshots are captured only at decision boundaries inside the configured ante window
 //! (Shop entry or the first turn of a blind), kept as one pending candidate per env, and
-//! moved into a shared fixed-capacity ring only when that episode ends in a loss. A win or
-//! truncation discards the pending candidate. Restores copy the saved `Game` with
-//! `Game::clone_from`, then re-seed the engine RNG with the new episode's seed and shuffle the
-//! remaining hidden draw pile using that fresh RNG stream. No strategy or card-value logic
-//! lives here.
+//! moved into a shared fixed-capacity ring only when that episode ends in a loss. A win or a
+//! truncation discards the pending candidate. Only the public `PlayerView` (plus ante metadata)
+//! is stored: no raw `Game`, RNG state, or hidden card order is kept in the ring. Restores
+//! rebuild a determinized `Game` from that public view under the new episode's seed, then
+//! reset the engine RNG and shuffle the hidden remaining draw pile from that fresh seed. No
+//! strategy or card-value logic lives here.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -14,10 +15,10 @@ use std::sync::{Arc, Mutex};
 use super::{lock_unpoisoned, sanitize_game_sort_ids};
 
 use balatro_core::PhaseKind;
+use balatro_core::public_reseed::PublicSnapshot;
 use jackdaw_core::area::AreaId;
 use jackdaw_core::game::Game;
 use jackdaw_core::rng::Rng;
-use jackdaw_core::run::RunSpec;
 use jackdaw_data::CenterId;
 use serde_json::{Value, json};
 
@@ -103,12 +104,12 @@ pub struct FdrRestoreMeta {
 }
 
 struct PendingFdrSnapshot {
-    game: Game,
+    snapshot: PublicSnapshot,
     source_ante: u8,
 }
 
 struct FdrSnapshot {
-    game: Game,
+    snapshot: PublicSnapshot,
     source_ante: u8,
     replays: u32,
 }
@@ -148,18 +149,16 @@ impl FdrSnapshotRing {
         self.entries.is_empty()
     }
 
-    pub(super) fn push(&mut self, game: Game, source_ante: u8) {
+    pub(super) fn push(&mut self, snapshot: PublicSnapshot, source_ante: u8) {
         if self.cap == 0 {
             return;
         }
-        let mut game = game;
-        sanitize_game_sort_ids(&mut game);
         if self.entries.len() >= self.cap {
             self.entries.pop_front();
             self.stats.evicted += 1;
         }
         self.entries.push_back(FdrSnapshot {
-            game,
+            snapshot,
             source_ante,
             replays: 0,
         });
@@ -187,22 +186,59 @@ impl FdrSnapshotRing {
         Some(((u * n as f64) as usize).min(n - 1))
     }
 
-    /// Restore `entries[idx]` into `dst` via `Game::clone_from`, increment its replay count,
-    /// and remove it once `max_replays` restores have been consumed.
-    pub(super) fn restore_into(&mut self, idx: usize, dst: &mut Game) -> Option<FdrRestoreMeta> {
-        let (source_ante, replays) = {
+    /// Take a copy of `entries[idx]` for a restore, increment its replay count, and remove it
+    /// once `max_replays` restores have been consumed.
+    pub(super) fn take_restore(&mut self, idx: usize) -> Option<(PublicSnapshot, FdrRestoreMeta)> {
+        let (snapshot, source_ante, replays) = {
             let entry = self.entries.get_mut(idx)?;
-            dst.clone_from(&entry.game);
-            sanitize_game_sort_ids(dst);
             entry.replays += 1;
-            (entry.source_ante, entry.replays)
+            (entry.snapshot.clone(), entry.source_ante, entry.replays)
         };
         self.stats.sampled += 1;
         if self.max_replays == 0 || replays >= self.max_replays {
             self.entries.remove(idx);
             self.stats.expired += 1;
         }
-        Some(FdrRestoreMeta { source_ante })
+        Some((snapshot, FdrRestoreMeta { source_ante }))
+    }
+
+    /// Remove a snapshot whose restore failed so it cannot be retried forever. Matches the
+    /// stored public snapshot by equality, which is safe if the ring changed concurrently.
+    pub(super) fn discard_failed(&mut self, snapshot: &PublicSnapshot, source_ante: u8) -> bool {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.snapshot == *snapshot && entry.source_ante == source_ante)
+        {
+            self.entries.remove(pos);
+            self.stats.expired += 1;
+            return true;
+        }
+        false
+    }
+
+    /// Determinized restore of `entries[idx]` into `dst` under `episode_seed`: rebuild from the
+    /// stored public view with the fresh seed, then reset the RNG and reshuffle hidden cards.
+    #[cfg(test)]
+    pub(super) fn restore_into(
+        &mut self,
+        idx: usize,
+        dst: &mut Game,
+        episode_seed: &str,
+    ) -> Result<Option<FdrRestoreMeta>, String> {
+        let Some((snapshot, meta)) = self.take_restore(idx) else {
+            return Ok(None);
+        };
+        let mut game = match snapshot.restore(episode_seed) {
+            Ok(game) => game,
+            Err(_) => {
+                self.discard_failed(&snapshot, meta.source_ante);
+                return Ok(None);
+            }
+        };
+        finalize_fdr_restored_game(&mut game, episode_seed);
+        *dst = game;
+        Ok(Some(meta))
     }
 
     pub(super) fn stats_json(&self, config: FdrConfig) -> Value {
@@ -287,7 +323,7 @@ impl FdrRuntime {
 
     pub(super) fn snapshot_game(&mut self, game: &Game, ante: u32) {
         self.pending = Some(PendingFdrSnapshot {
-            game: game.clone(),
+            snapshot: PublicSnapshot::capture_default(game),
             source_ante: ante.min(u32::from(u8::MAX)) as u8,
         });
     }
@@ -298,7 +334,7 @@ impl FdrRuntime {
         };
         let mut ring = lock_unpoisoned(&self.ring);
         if done && !won {
-            ring.push(pending.game, pending.source_ante);
+            ring.push(pending.snapshot, pending.source_ante);
         } else if truncated {
             ring.note_discarded_truncated();
         } else {
@@ -326,16 +362,29 @@ pub(super) fn should_capture_fdr_snapshot(
     shop_entry || blind_first_turn
 }
 
-/// Public-State-Only fairness reseed for a restored snapshot: replace every prior RNG stream
-/// with a fresh stream keyed by the new episode seed, then re-shuffle only the hidden remaining
-/// draw pile (`AreaId::Deck`) using that fresh seed. Card sets and all visible/public areas
-/// (hand, jokers, shop inventory, blind) are left exactly as captured.
-pub(super) fn reseed_fdr_restored_game(game: &mut Game, episode_seed: &str) {
+/// Reset the restored run's RNG to a clean stream keyed by `episode_seed` and re-shuffle only
+/// the hidden remaining draw pile (`AreaId::Deck`). Visible areas and every public field stay
+/// as rebuilt from the public view.
+fn finalize_fdr_restored_game(game: &mut Game, episode_seed: &str) {
     game.gs.rng = Rng::new(episode_seed);
     game.gs
         .areas
         .shuffle(AreaId::Deck, &mut game.gs.rng, "shuffle");
     sanitize_game_sort_ids(game);
+}
+
+/// Public-State-Only fairness reseed for a restored snapshot: rebuild `game` from its public
+/// `PlayerView` under `episode_seed` (resampling hidden face-down cards, unrevealed future
+/// rolls, and draw order), then replace every prior RNG stream with a fresh stream keyed by
+/// the new episode seed and re-shuffle the hidden remaining draw pile. Public state is
+/// preserved exactly.
+#[cfg(test)]
+pub(super) fn reseed_fdr_restored_game(game: &mut Game, episode_seed: &str) -> bool {
+    if balatro_core::public_reseed::reseed_game_from_public_view(game, episode_seed).is_err() {
+        return false;
+    }
+    finalize_fdr_restored_game(game, episode_seed);
+    true
 }
 
 pub(super) fn fdr_disabled_stats_json(config: FdrConfig) -> Value {
@@ -359,18 +408,19 @@ pub(super) fn fdr_disabled_stats_json(config: FdrConfig) -> Value {
 }
 
 /// Try to restore a buffered snapshot for the reset that is starting a new episode seeded with
-/// `episode_seed`. The ring lock is held only for the clone/restore bookkeeping; the RNG reseed
-/// and hidden draw-pile shuffle run after releasing it.
+/// `episode_seed`. The ring lock is held only to pick the public snapshot and update restore
+/// bookkeeping; rebuilding the game from the public view with the fresh seed, the RNG reset,
+/// and the hidden draw-pile shuffle run after releasing it.
 pub(super) fn try_restore_fdr_snapshot(
     fdr: &mut FdrRuntime,
     episode_seed: &str,
-    old_game: &mut Option<Game>,
-    back: CenterId,
-    stake: u8,
+    _old_game: &mut Option<Game>,
+    _back: CenterId,
+    _stake: u8,
 ) -> Result<Option<(Game, FdrRestoreMeta)>, String> {
     let config = fdr.config;
     let mut state = fdr.rng_state;
-    let mut restored: Option<(Game, FdrRestoreMeta)> = None;
+    let mut picked = None;
     {
         let mut ring = lock_unpoisoned(&fdr.ring);
         if ring.is_empty() {
@@ -380,26 +430,25 @@ pub(super) fn try_restore_fdr_snapshot(
         if roll < config.mix_ratio {
             let pick = FdrRuntime::draw_unit(&mut state);
             if let Some(idx) = ring.pick_index(pick) {
-                let mut target = match old_game.take() {
-                    Some(game) => game,
-                    None => Game::new_run(&RunSpec {
-                        back,
-                        stake,
-                        seed: episode_seed.to_string(),
-                        challenge: None,
-                    })?,
-                };
-                match ring.restore_into(idx, &mut target) {
-                    Some(meta) => restored = Some((target, meta)),
-                    None => *old_game = Some(target),
-                }
+                picked = ring.take_restore(idx);
             }
         }
     }
     fdr.rng_state = state;
-    if let Some((mut game, _meta)) = restored.take() {
-        reseed_fdr_restored_game(&mut game, episode_seed);
-        return Ok(Some((game, _meta)));
+    if let Some((snapshot, meta)) = picked {
+        match snapshot.restore(episode_seed) {
+            Ok(mut game) => {
+                finalize_fdr_restored_game(&mut game, episode_seed);
+                return Ok(Some((game, meta)));
+            }
+            Err(_) => {
+                // Fail safe: discard the invalid snapshot (never reinsert it) and let the
+                // caller fall back to its fresh-seed reset path.
+                let mut ring = lock_unpoisoned(&fdr.ring);
+                ring.discard_failed(&snapshot, meta.source_ante);
+                return Ok(None);
+            }
+        }
     }
     Ok(None)
 }
@@ -407,7 +456,19 @@ pub(super) fn try_restore_fdr_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jackdaw_data::centers;
+    use jackdaw_core::action::Action;
+    use jackdaw_core::card::Facing;
+    use jackdaw_core::rebuild::same_view;
+    use jackdaw_core::run::RunSpec;
+    use jackdaw_data::{center_by_key, centers};
+
+    const TEST_VIEW_KEY: u64 = 0x5EED_F0D2;
+
+    type HiddenSample = (
+        Vec<Option<u8>>,
+        Vec<Option<u8>>,
+        Option<jackdaw_data::CenterId>,
+    );
 
     fn sample_game(seed: &str) -> Game {
         Game::new_run(&RunSpec {
@@ -419,8 +480,34 @@ mod tests {
         .expect("new run")
     }
 
+    fn corrupt_public_snapshot() -> PublicSnapshot {
+        let mut game = sample_game("FDR_CORRUPT_VIEW");
+        game.step(&Action::SelectBlind).expect("select blind");
+        let mut view = game.player_view(TEST_VIEW_KEY);
+        view.as_object_mut().expect("view object").remove("run");
+        PublicSnapshot::from_view(view).expect("metadata-valid corrupt view")
+    }
+
     fn deck_order(game: &Game) -> Vec<u32> {
         game.gs.areas.deck().iter().map(|c| c.sort_id).collect()
+    }
+
+    fn hidden_fronts(game: &Game) -> Vec<Option<u8>> {
+        game.gs
+            .areas
+            .hand()
+            .iter()
+            .map(|c| c.base.map(|b| b.front.0))
+            .collect()
+    }
+
+    fn deck_fronts(game: &Game) -> Vec<Option<u8>> {
+        game.gs
+            .areas
+            .deck()
+            .iter()
+            .map(|c| c.base.map(|b| b.front.0))
+            .collect()
     }
 
     #[test]
@@ -520,33 +607,49 @@ mod tests {
     #[test]
     fn ring_evicts_oldest_fifo_and_expires_at_max_replays() {
         let mut ring = FdrSnapshotRing::new(2, 2);
-        ring.push(sample_game("RING_A"), 2);
-        ring.push(sample_game("RING_B"), 3);
+        ring.push(PublicSnapshot::capture_default(&sample_game("RING_A")), 2);
+        ring.push(PublicSnapshot::capture_default(&sample_game("RING_B")), 3);
         assert_eq!(ring.len(), 2);
         // Third push evicts the oldest (ante 2), keeping ante 3 then ante 4.
-        ring.push(sample_game("RING_C"), 4);
+        ring.push(PublicSnapshot::capture_default(&sample_game("RING_C")), 4);
         assert_eq!(ring.len(), 2);
         assert_eq!(ring.stats.evicted, 1);
 
         let mut dst = sample_game("RING_DST");
         let idx = ring.pick_index(0.0).expect("index");
-        let meta = ring.restore_into(idx, &mut dst).expect("first restore");
+        let meta = ring
+            .restore_into(idx, &mut dst, "RING_SEED_1")
+            .expect("restore ok")
+            .expect("first restore");
         assert_eq!(meta.source_ante, 3, "oldest surviving entry is ante 3");
         assert_eq!(ring.len(), 2, "one replay keeps the entry alive");
         let idx = ring.pick_index(0.0).expect("index");
-        let meta = ring.restore_into(idx, &mut dst).expect("second restore");
+        let meta = ring
+            .restore_into(idx, &mut dst, "RING_SEED_2")
+            .expect("restore ok")
+            .expect("second restore");
         assert_eq!(meta.source_ante, 3);
         assert_eq!(ring.len(), 1, "max_replays=2 removes the entry");
         assert_eq!(ring.stats.expired, 1);
         let idx = ring.pick_index(0.0).expect("index");
-        let meta = ring.restore_into(idx, &mut dst).expect("next entry");
+        let meta = ring
+            .restore_into(idx, &mut dst, "RING_SEED_3")
+            .expect("restore ok")
+            .expect("next entry");
         assert_eq!(meta.source_ante, 4);
         assert_eq!(ring.len(), 1, "ante 4 entry has one replay left");
         let idx = ring.pick_index(0.0).expect("index");
-        let meta = ring.restore_into(idx, &mut dst).expect("last replay");
+        let meta = ring
+            .restore_into(idx, &mut dst, "RING_SEED_4")
+            .expect("restore ok")
+            .expect("last replay");
         assert_eq!(meta.source_ante, 4);
         assert_eq!(ring.len(), 0);
-        assert!(ring.restore_into(0, &mut dst).is_none());
+        assert!(
+            ring.restore_into(0, &mut dst, "RING_SEED_5")
+                .expect("restore ok")
+                .is_none()
+        );
         assert_eq!(ring.stats.sampled, 4);
     }
 
@@ -605,7 +708,11 @@ mod tests {
         let mut runtime = FdrRuntime::new(cfg, "FDR_UT_", None).expect("enabled runtime");
         let src = sample_game("FDR_RING_SRC");
         let src_order = deck_order(&src);
-        runtime.ring.lock().unwrap().push(src, 4);
+        runtime
+            .ring
+            .lock()
+            .unwrap()
+            .push(PublicSnapshot::capture_default(&src), 4);
 
         let mut old = None;
         let (game, meta) =
@@ -628,6 +735,143 @@ mod tests {
                 .expect("empty ring")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn restore_from_public_view_preserves_public_state_and_resamples_hidden_state() {
+        let mut src = sample_game("FDR_HIDDEN_SRC");
+        src.step(&Action::SelectBlind).expect("select blind");
+        let hand_ids: Vec<u32> = src.gs.areas.hand().iter().map(|c| c.sort_id).collect();
+        for id in hand_ids {
+            let card = src.gs.areas.card_mut(id).expect("hand card");
+            card.facing = Facing::Back;
+            card.wheel_flipped = true;
+        }
+        let hidden_voucher = center_by_key("v_blank").expect("voucher");
+        src.gs.current_round.voucher = Some(hidden_voucher);
+        let original_view = src.player_view(TEST_VIEW_KEY);
+        let original_hidden = hidden_fronts(&src);
+        let original_deck = deck_fronts(&src);
+        let original_voucher = src.gs.current_round.voucher;
+
+        let cfg = FdrConfig {
+            mix_ratio: 1.0,
+            min_ante: 2,
+            max_ante: 5,
+            ring_cap: 4,
+            max_replays: 64,
+        };
+        let mut runtime = FdrRuntime::new(cfg, "FDR_HIDDEN_", None).expect("enabled runtime");
+        runtime.snapshot_game(&src, 3);
+        runtime.finalize_episode(true, false, false);
+        assert_eq!(runtime.ring.lock().unwrap().len(), 1);
+
+        let mut old = None;
+        let mut samples: Vec<HiddenSample> = Vec::new();
+        let mut distinct_snapshots = std::collections::HashSet::new();
+        for i in 0..16 {
+            let seed = format!("FDR_HIDDEN_SEED_{i}");
+            let (game, meta) =
+                try_restore_fdr_snapshot(&mut runtime, &seed, &mut old, centers::B_RED, 1)
+                    .expect("restore result")
+                    .expect("restored snapshot");
+            assert_eq!(meta.source_ante, 3);
+            assert_eq!(game.gs.rng.seed_str(), seed);
+            assert!(
+                same_view(&original_view, &game.player_view(TEST_VIEW_KEY)),
+                "restore {i} must preserve every public field"
+            );
+            let sample = (
+                hidden_fronts(&game),
+                deck_fronts(&game),
+                game.gs.current_round.voucher,
+            );
+            assert_ne!(
+                sample.0, original_hidden,
+                "restore {i} leaked the original hidden face-down card identities"
+            );
+            assert_ne!(
+                sample.1, original_deck,
+                "restore {i} leaked the original hidden draw order"
+            );
+            distinct_snapshots.insert(game.snapshot().to_string());
+            samples.push(sample);
+        }
+        assert!(
+            samples.iter().any(|s| s.0 != samples[0].0),
+            "different episode seeds must vary hidden face-down identities"
+        );
+        assert!(
+            samples.iter().any(|s| s.1 != samples[0].1),
+            "different episode seeds must vary hidden draw order"
+        );
+        assert!(
+            samples.iter().any(|s| s.2 != original_voucher),
+            "restore leaked the original unrevealed voucher"
+        );
+        assert!(
+            samples.iter().any(|s| s.2 != samples[0].2),
+            "different episode seeds must vary the unrevealed voucher"
+        );
+        assert!(
+            distinct_snapshots.len() > 1,
+            "different episode seeds must produce different hidden states"
+        );
+
+        // Same episode seed deterministically reproduces the same hidden state.
+        let mut old = None;
+        let (a, _) =
+            try_restore_fdr_snapshot(&mut runtime, "FDR_HIDDEN_DET", &mut old, centers::B_RED, 1)
+                .expect("restore result")
+                .expect("restored a");
+        let (b, _) =
+            try_restore_fdr_snapshot(&mut runtime, "FDR_HIDDEN_DET", &mut old, centers::B_RED, 1)
+                .expect("restore result")
+                .expect("restored b");
+        assert_eq!(a.snapshot(), b.snapshot());
+    }
+
+    #[test]
+    fn restore_error_discards_failed_snapshot_and_returns_none() {
+        let cfg = FdrConfig {
+            mix_ratio: 1.0,
+            min_ante: 2,
+            max_ante: 5,
+            ring_cap: 4,
+            max_replays: 4,
+        };
+        let mut runtime = FdrRuntime::new(cfg, "FDR_CORRUPT_", None).expect("enabled runtime");
+        let corrupt = corrupt_public_snapshot();
+        assert!(corrupt.restore("FDR_CORRUPT_CHECK").is_err());
+        runtime.ring.lock().unwrap().push(corrupt, 3);
+
+        let mut old = Some(sample_game("FDR_CORRUPT_OLD"));
+        let restored =
+            try_restore_fdr_snapshot(&mut runtime, "FDR_CORRUPT_NEW", &mut old, centers::B_RED, 1)
+                .expect("restore failure must not propagate Err");
+        assert!(restored.is_none());
+        assert_eq!(
+            runtime.ring.lock().unwrap().len(),
+            0,
+            "failed snapshot must be discarded even with replays remaining"
+        );
+        assert!(old.is_some(), "old game must be retained for fallback");
+        let stats = runtime.stats_json();
+        assert_eq!(stats["sampled"], 1);
+        assert_eq!(stats["expired"], 1);
+        assert_eq!(stats["ring_len"], 0);
+
+        // No retry loop: the next reset sees an empty ring and returns Ok(None).
+        let mut old = None;
+        let restored = try_restore_fdr_snapshot(
+            &mut runtime,
+            "FDR_CORRUPT_NEXT",
+            &mut old,
+            centers::B_RED,
+            1,
+        )
+        .expect("empty ring restore must stay Ok(None)");
+        assert!(restored.is_none());
     }
 
     #[test]

@@ -1886,6 +1886,34 @@ fn fdr_test_env(config: FdrConfig, stop_on_win: bool) -> HybridEnvCore {
     env
 }
 
+fn corrupt_fdr_public_snapshot_for_test() -> balatro_core::public_reseed::PublicSnapshot {
+    let mut game = Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 1,
+        seed: "FDR_CORRUPT_VIEW".to_string(),
+        challenge: None,
+    })
+    .expect("new run");
+    game.step(&Action::SelectBlind).expect("select blind");
+    let mut view = game.player_view(0x51A7_0B5E_55ED);
+    view.as_object_mut().expect("view object").remove("run");
+    let snapshot = balatro_core::public_reseed::PublicSnapshot::from_view(view)
+        .expect("metadata-valid corrupt view");
+    assert!(snapshot.restore("FDR_CORRUPT_CHECK").is_err());
+    snapshot
+}
+
+fn inject_corrupt_fdr_snapshot(env: &mut HybridEnvCore, source_ante: u8) {
+    let snapshot = corrupt_fdr_public_snapshot_for_test();
+    {
+        let fdr = env.fdr.as_ref().expect("fdr runtime");
+        let mut ring = lock_unpoisoned(&fdr.ring);
+        ring.push(snapshot, source_ante);
+        assert_eq!(ring.len(), 1);
+    }
+    assert_eq!(env.fdr_ring_len(), 1);
+}
+
 #[test]
 fn fdr_captures_at_blind_start_enqueues_on_loss_restores_and_expires() {
     let cfg = FdrConfig {
@@ -1954,6 +1982,133 @@ fn fdr_captures_at_blind_start_enqueues_on_loss_restores_and_expires() {
     let out_fresh = env.step(0, false).expect("fresh select blind");
     assert!(!out_fresh.is_fdr_restart);
     assert_eq!(out_fresh.fdr_source_ante, 0);
+}
+
+#[test]
+fn fdr_corrupt_snapshot_normal_reset_falls_back_fresh_without_retry_loop() {
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 4,
+        max_replays: 4,
+    };
+    let mut env = fdr_test_env(cfg, false);
+    inject_corrupt_fdr_snapshot(&mut env, 2);
+    let old_seed = env.current_run_seed.clone();
+
+    env.reset(None)
+        .expect("normal reset must fall back to a fresh seed without Err");
+    assert_eq!(env.fdr_ring_len(), 0, "corrupt snapshot must be discarded");
+    assert!(!env.episode_fdr_restart);
+    assert_eq!(env.episode_fdr_source_ante, 0);
+    assert_eq!(env.snapshot.phase, PhaseKind::BlindSelect);
+    assert_ne!(env.current_run_seed, old_seed);
+    assert_eq!(
+        env.game.as_ref().expect("fresh game").gs.rng.seed_str(),
+        env.current_run_seed
+    );
+    let out = env
+        .step(0, false)
+        .expect("fresh episode must step normally");
+    assert!(!out.refused && !out.is_fdr_restart);
+
+    // No infinite retry: another reset on the now-empty ring stays fresh.
+    env.reset(None).expect("second reset after discard");
+    assert_eq!(env.fdr_ring_len(), 0);
+    assert!(!env.episode_fdr_restart);
+    assert!(env.game.is_some());
+}
+
+#[test]
+fn fdr_corrupt_snapshot_step_auto_reset_falls_back_fresh_without_err() {
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 4,
+        max_replays: 4,
+    };
+    let mut env = fdr_test_env(cfg, false);
+    let out_select = env.step(0, false).expect("select blind");
+    assert!(!out_select.refused);
+    // Do not capture a new pending snapshot on this forced-loss step: test the injected one.
+    env.fdr.as_mut().expect("fdr runtime").clear_pending();
+    inject_corrupt_fdr_snapshot(&mut env, 2);
+    {
+        let game = env.game.as_mut().expect("game");
+        game.gs.chips = 0.0;
+        game.gs.current_round.hands_left = 1.0;
+    }
+    let old_seed = env.current_run_seed.clone();
+    let out = vec_pool::step_env_guarded(&mut env, |e| e.step_with_card_mask(3, 1, true))
+        .expect("step auto-reset must fall back without Err or panic");
+    assert!(out.done && !out.won);
+    assert!(!out.upstream_panic_reset);
+    assert_eq!(out.episode_seed.as_deref(), Some(old_seed.as_str()));
+    assert!(!env.episode_fdr_restart);
+    assert_eq!(env.episode_fdr_source_ante, 0);
+    assert_eq!(env.fdr_ring_len(), 0, "corrupt snapshot must be discarded");
+    assert_eq!(env.snapshot.phase, PhaseKind::BlindSelect);
+    assert_ne!(env.current_run_seed, old_seed);
+    assert_eq!(
+        env.game
+            .as_ref()
+            .expect("auto-reset game")
+            .gs
+            .rng
+            .seed_str(),
+        env.current_run_seed
+    );
+    let out_next = env
+        .step(0, false)
+        .expect("next episode must proceed normally");
+    assert!(!out_next.refused && !out_next.is_fdr_restart);
+}
+
+#[test]
+fn fdr_corrupt_snapshot_queued_reset_path_completes_and_discards_next_eligible_reset() {
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 4,
+        max_replays: 4,
+    };
+    let mut env = fdr_test_env(cfg, false);
+    inject_corrupt_fdr_snapshot(&mut env, 2);
+    let queued_seed = "FDR_CORRUPT_QUEUED_SEED".to_string();
+    env.reset_queue
+        .lock()
+        .unwrap()
+        .push_back((queued_seed.clone(), 6));
+
+    // queued_before path through the vec-pool reset guard must not return Err/PyValueError.
+    let panicked = vec_pool::reset_env_guarded(&mut env, true)
+        .expect("queued reset path must complete without Err/PyValueError");
+    assert!(!panicked);
+    assert_eq!(env.current_run_seed, queued_seed);
+    assert_eq!(env.current_stake, 6);
+    assert!(env.reset_queue.lock().unwrap().is_empty());
+    assert!(!env.episode_fdr_restart);
+    assert_eq!(
+        env.game
+            .as_ref()
+            .expect("queued fresh game")
+            .gs
+            .rng
+            .seed_str(),
+        queued_seed
+    );
+    // Queued resets intentionally bypass FDR (explicit PLR seed); the corrupt snapshot is
+    // discarded on the next FDR-eligible reset without propagating Err.
+    env.reset(None)
+        .expect("next FDR-eligible reset must fall back and discard corrupt snapshot");
+    assert_eq!(env.fdr_ring_len(), 0);
+    assert!(!env.episode_fdr_restart);
+    assert_eq!(env.snapshot.phase, PhaseKind::BlindSelect);
+    let out = env.step(0, false).expect("fresh episode after fallback");
+    assert!(!out.refused && !out.is_fdr_restart);
 }
 
 #[test]

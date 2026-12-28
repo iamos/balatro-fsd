@@ -728,7 +728,10 @@ impl HybridEnvCore {
         let restored = if seed.is_none() && !from_queue {
             match self.fdr.as_mut() {
                 Some(fdr) => {
-                    try_restore_fdr_snapshot(fdr, &run_seed, &mut old_game, self.back, stake)?
+                    // An invalid FDR snapshot must never abort the reset or discard old_game:
+                    // fall through to the fresh-seed reset path below.
+                    try_restore_fdr_snapshot(fdr, &run_seed, &mut old_game, self.back, stake)
+                        .unwrap_or_default()
                 }
                 None => None,
             }
