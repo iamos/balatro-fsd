@@ -1231,7 +1231,6 @@ def build_v32a_segment_spec(
         kl_beta0=float(args.kl_beta0),
         gamma=float(args.gamma),
         gae_lambda=float(args.gae_lambda),
-        critic_burnin_cycles=0,
         reset_online_state=False,
         play_score_prior_init=float(args.play_score_prior_init),
         resume_partial=False,

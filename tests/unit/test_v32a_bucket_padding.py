@@ -213,6 +213,89 @@ class TestV32ABucketPadding(unittest.TestCase):
                 gdiff = float((grad_u[name] - grad_p[name]).abs().max().item())
                 self.assertLessEqual(gdiff, tol, f"grad mismatch {name}={gdiff} on {dev}")
 
+    def test_subset_fixed_buckets_equivalence(self) -> None:
+        import numpy as np
+
+        from balatro_fsd.training.policy_math import _score_and_select_active_subsets
+        from balatro_fsd.training.token_model import (
+            SUBSET_FEAT_DIM,
+            SUBSET_MAX,
+            BalatroEntityTokenTransformer,
+        )
+
+        torch.manual_seed(123)
+        model = BalatroEntityTokenTransformer(
+            d_model=64,
+            nhead=2,
+            num_layers=1,
+            dim_feedforward=128,
+            dropout=0.0,
+            enable_subset_scorer=True,
+            policy_head_mode="pointer_v1",
+            obs_version="v9_all_deck",
+            critic_mode="hl_gauss",
+            critic_num_bins=51,
+            critic_sigma_ratio=0.75,
+        )
+        model.eval()
+        device = torch.device("cpu")
+        bsz = 10
+        cls_out = torch.randn(bsz, 64, device=device)
+        hand_out = torch.randn(bsz, 16, 64, device=device)
+        hand_pad = torch.zeros(bsz, 16, dtype=torch.bool, device=device)
+        actions = torch.tensor([3, 3, 3, 4, 4, 0, 3, 3, 4, 0], dtype=torch.long)
+        pm = np.ones((bsz, SUBSET_MAX), dtype=np.uint16)
+        pf = np.random.default_rng(0).standard_normal(
+            (bsz, SUBSET_MAX, SUBSET_FEAT_DIM)
+        ).astype(np.float32)
+        pc = np.full(bsz, 5, dtype=np.int32)
+        dm = np.ones((bsz, SUBSET_MAX), dtype=np.uint16)
+        df = np.random.default_rng(1).standard_normal(
+            (bsz, SUBSET_MAX, SUBSET_FEAT_DIM)
+        ).astype(np.float32)
+        dc = np.full(bsz, 4, dtype=np.int32)
+        with torch.inference_mode():
+            i0, lp0 = _score_and_select_active_subsets(
+                model=model,
+                cls_out=cls_out,
+                hand_out=hand_out,
+                hand_pad_mask=hand_pad,
+                actions_cpu=actions,
+                play_masks_np=pm,
+                play_feats_np=pf,
+                play_counts_np=pc,
+                disc_masks_np=dm,
+                disc_feats_np=df,
+                disc_counts_np=dc,
+                action_mode="argmax",
+                generator=None,
+                device=device,
+                return_device_tensors=False,
+                fixed_buckets=False,
+            )
+            i1, lp1 = _score_and_select_active_subsets(
+                model=model,
+                cls_out=cls_out,
+                hand_out=hand_out,
+                hand_pad_mask=hand_pad,
+                actions_cpu=actions,
+                play_masks_np=pm,
+                play_feats_np=pf,
+                play_counts_np=pc,
+                disc_masks_np=dm,
+                disc_feats_np=df,
+                disc_counts_np=dc,
+                action_mode="argmax",
+                generator=None,
+                device=device,
+                return_device_tensors=False,
+                fixed_buckets=True,
+            )
+        t_i0 = i0.cpu() if isinstance(i0, torch.Tensor) else torch.from_numpy(i0)
+        t_i1 = i1.cpu() if isinstance(i1, torch.Tensor) else torch.from_numpy(i1)
+        self.assertTrue(torch.equal(t_i0, t_i1))
+        self.assertTrue(torch.allclose(lp0.cpu(), lp1.cpu(), atol=1e-5, rtol=1e-5))
+
 
 if __name__ == "__main__":
     unittest.main()

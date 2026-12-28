@@ -512,7 +512,6 @@ class SegmentSpec:
     kl_beta0: float = 0.0
     gamma: float = 0.999
     gae_lambda: float = 0.95
-    critic_burnin_cycles: int = 0
     reset_online_state: bool = False
     play_score_prior_init: float | None = None
     resume_partial: bool = False

@@ -150,13 +150,11 @@ from balatro_fsd.training.hardware import (
 )
 from balatro_fsd.training.native_collector import (
     _STAKE_BUCKET_KEYS,
-    NativePingPongRolloutState,
     NativeTokenRolloutState,
     _empty_stake_bucket_totals,
     _stake_bucket_totals,
     _stake_cycle_telemetry,
     collect_rollout_native,
-    collect_rollout_native_pingpong,
     finalize_rollout_gae,
     load_config_file,
     load_hard_seeds,
@@ -519,30 +517,6 @@ def set_critic_only_trainable(model: Any, critic_only: bool) -> None:
             p.requires_grad_(True)
 
 
-def set_cycle_trainable(
-    model: Any,
-    *,
-    critic_only: bool,
-    freeze_macro_trunk: bool = False,
-) -> None:
-    """Configure requires_grad for the current PPO cycle.
-
-    With ``freeze_macro_trunk`` the encoder + 36-macro trunk (and aux heads) stay frozen
-    for the entire run.  During critic burn-in only ``value_head.*`` / ``critic_mlp.*``
-    train; afterwards ``play_scorer.*`` / ``disc_scorer.*`` are unfrozen as well.
-    """
-    if not freeze_macro_trunk:
-        set_critic_only_trainable(model, critic_only)
-        return
-    allowed = (
-        CRITIC_HEAD_PREFIXES
-        if critic_only
-        else SUBSET_HEAD_PREFIXES + CRITIC_HEAD_PREFIXES
-    )
-    for name, p in model.named_parameters():
-        p.requires_grad_(name.startswith(allowed))
-
-
 from balatro_fsd.training.policy_math import (
     POINTER_ENTITY_ACTION_TYPES,
     _score_and_select_active_subsets,
@@ -630,7 +604,6 @@ def ppo_update(
     args: argparse.Namespace,
     device: torch.device,
     non_blocking_staging: bool = False,
-    critic_only: bool = False,
     critic_warmup_updates_remaining: int = 0,
     amp_bf16: bool = False,
     staged: dict[str, Any] | None = None,
@@ -655,16 +628,6 @@ def ppo_update(
         raise ValueError(
             f"microbatch_size must be in 1..minibatch_size, got {microbatch_size} "
             f"(minibatch_size={minibatch_size})"
-        )
-    # Gradient accumulation is mathematically exact for the separable sample-weighted
-    # KL reduction. The non-separable phase-macro reduction is rejected to avoid silent
-    # drift from the unaccumulated minibatch math.
-    if (
-        microbatch_size != minibatch_size
-        and getattr(args, "phase_kl_mode", "sample") == "macro"
-    ):
-        raise ValueError(
-            "--microbatch-size gradient accumulation requires --phase-kl-mode sample"
         )
     if returns_t is None:
         returns_t = torch.from_numpy(returns.astype(np.float32)).to(device)
@@ -730,14 +693,7 @@ def ppo_update(
             buffer.card_active[:n],
             buffer.pointer_entity_slots[:n],
         )
-    freeze_macro_trunk = bool(getattr(args, "freeze_macro_trunk", False))
-    if freeze_macro_trunk and not use_subset:
-        raise RuntimeError(
-            "--freeze-macro-trunk requires --enable-subset-scorer (subset heads are the only actor parameters unfrozen after burn-in)"
-        )
-    kl_active = (
-        (not critic_only) and (not freeze_macro_trunk) and (float(beta) > 0.0)
-    )
+    kl_active = float(beta) > 0.0
     use_subset_kl = bool(
         kl_active
         and use_subset
@@ -770,9 +726,7 @@ def ppo_update(
     exit_accs: list[float] = []
     exit_eff_betas: list[float] = []
     exit_active = bool(
-        (not critic_only)
-        and exit_dataset is not None
-        and float(exit_beta) > 0.0
+        exit_dataset is not None and float(exit_beta) > 0.0
     )
     if exit_active and exit_rng is None:
         exit_rng = np.random.default_rng(38001)
@@ -805,8 +759,7 @@ def ppo_update(
 
     aux_surv_coef = float(getattr(args, "aux_survival_coef", 0.0) or 0.0)
     aux_surv_active = bool(
-        (not critic_only)
-        and aux_surv_coef > 0.0
+        aux_surv_coef > 0.0
         and getattr(model, "aux_survival_head", None) is not None
     )
     aux_surv_targets_t: torch.Tensor | None = None
@@ -831,12 +784,9 @@ def ppo_update(
 
     p_win_coef = float(getattr(args, "p_win_coef", 0.0) or 0.0)
     p_win_head_present = getattr(model, "p_win_calib_head", None) is not None
-    p_win_active = bool(
-        (not critic_only) and p_win_coef > 0.0 and p_win_head_present
-    )
+    p_win_active = bool(p_win_coef > 0.0 and p_win_head_present)
     use_mc_pwin_adv = bool(
-        (not critic_only)
-        and bool(getattr(args, "use_mc_pwin_advantage", False))
+        bool(getattr(args, "use_mc_pwin_advantage", False))
         and p_win_head_present
     )
     p_win_targets_t: torch.Tensor | None = None
@@ -931,19 +881,12 @@ def ppo_update(
             mb_count = int(mb_idx.numel())
             if mb_count <= 0:
                 continue
-            warmup_active = bool(
-                (not critic_only) and critic_warmup_remaining > 0
-            )
-            mb_critic_only = bool(critic_only or warmup_active)
+            warmup_active = bool(critic_warmup_remaining > 0)
             if warmup_active:
-                set_cycle_trainable(
-                    model, critic_only=True, freeze_macro_trunk=freeze_macro_trunk
-                )
+                set_critic_only_trainable(model, critic_only=True)
                 critic_warmup_frozen_now = True
-            elif critic_warmup_frozen_now and not critic_only:
-                set_cycle_trainable(
-                    model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
-                )
+            elif critic_warmup_frozen_now:
+                set_critic_only_trainable(model, critic_only=False)
                 critic_warmup_frozen_now = False
             # Advantage normalization is defined over the full logical minibatch so
             # splitting it into gradient-accumulation microbatches keeps the same math.
@@ -967,7 +910,6 @@ def ppo_update(
             old_lp_parts: list[torch.Tensor] = []
             mb_finite = torch.ones((), dtype=torch.bool, device=device)
             shop_kl_mult = float(getattr(args, "shop_kl_mult", 1.0))
-            phase_kl_mode = getattr(args, "phase_kl_mode", "sample")
 
             for micro_start in range(0, mb_count, microbatch_size):
                 micro_end = min(mb_count, micro_start + microbatch_size)
@@ -1273,9 +1215,7 @@ def ppo_update(
                 entropy_loss = -(ent_weights * entropy_rows).mean()
 
                 kl_needs_grad = (
-                    (not mb_critic_only)
-                    and (not freeze_macro_trunk)
-                    and (float(beta) != 0.0)
+                    (not warmup_active) and (float(beta) != 0.0)
                 )
                 if compute_kl:
                     kl_ctx = (
@@ -1347,52 +1287,31 @@ def ppo_update(
                             kl_temp_samples = kl_temp_samples + ent_kl_samples
                             if float(args.kl_temp) == 1.0:
                                 kl_t1_samples = kl_t1_samples + ent_kl_samples
-                    kl_temp_macro = (
-                        phase_macro_mean(kl_temp_samples, phase_idx_mb)
-                        if phase_kl_mode == "macro"
-                        else logits.new_zeros(())
-                    )
                     if shop_kl_mult != 1.0:
                         w_shop = batch["global"][:, 3].to(kl_temp_samples.dtype)
                         kl_samples_weighted = kl_temp_samples * (
                             1.0 + (shop_kl_mult - 1.0) * w_shop
                         )
-                        kl_temp_for_loss = (
-                            phase_macro_mean(kl_samples_weighted, phase_idx_mb)
-                            if phase_kl_mode == "macro"
-                            else kl_samples_weighted.mean()
-                        )
+                        kl_temp_for_loss = kl_samples_weighted.mean()
                     else:
-                        kl_temp_for_loss = (
-                            kl_temp_macro if phase_kl_mode == "macro" else kl_temp_samples.mean()
-                        )
+                        kl_temp_for_loss = kl_temp_samples.mean()
                     kl_temp = kl_temp_for_loss
                     kl_t1 = kl_t1_samples.mean()
                 else:
                     kl_temp_samples = logits.new_zeros(logits.shape[0])
                     kl_t1_samples = kl_temp_samples
-                    kl_temp_macro = logits.new_zeros(())
-                    kl_temp = kl_temp_macro
-                    kl_t1 = kl_temp_macro
+                    kl_temp = logits.new_zeros(())
+                    kl_t1 = kl_temp
 
                 eff_sub_ent_coef = (
                     float(subset_ent_coef_override)
                     if subset_ent_coef_override is not None
                     else float(getattr(args, "subset_ent_coef", 0.002))
                 )
-                if mb_critic_only:
-                    # Actor/encoder/subset are frozen during burn-in/warmup and only the
+                if warmup_active:
+                    # Actor/encoder/subset are frozen during critic warm-up and only the
                     # PureWin critic objective contributes to the loss.
                     loss_raw = float(args.vf_coef) * value_loss
-                elif freeze_macro_trunk:
-                    # Encoder + 36-macro trunk are frozen: drop the macro entropy term
-                    # (and macro KL term) so only subset policy loss, subset entropy,
-                    # and the critic value loss update the trainable heads.
-                    loss_raw = (
-                        policy_loss
-                        + float(args.vf_coef) * value_loss
-                        + eff_sub_ent_coef * subset_entropy_loss
-                    )
                 else:
                     loss_raw = (
                         policy_loss
@@ -1405,7 +1324,7 @@ def ppo_update(
                 aux_surv_loss = logits.new_zeros(())
                 if (
                     aux_surv_active
-                    and not mb_critic_only
+                    and not warmup_active
                     and aux_surv_targets_t is not None
                     and aux_surv_valid_t is not None
                     and "aux_survival_logits" in out
@@ -1422,7 +1341,7 @@ def ppo_update(
                 p_win_loss = logits.new_zeros(())
                 if (
                     p_win_active
-                    and not mb_critic_only
+                    and not warmup_active
                     and p_win_targets_t is not None
                     and p_win_valid_t is not None
                     and "p_win_calib_logit" in out
@@ -1485,7 +1404,6 @@ def ppo_update(
 
             if (
                 exit_active
-                and not critic_only
                 and critic_warmup_remaining <= 0
                 and end >= n
                 and exit_dataset is not None
@@ -1546,12 +1464,8 @@ def ppo_update(
             if warmup_active:
                 critic_warmup_remaining -= 1
                 if critic_warmup_remaining <= 0:
-                    if critic_warmup_frozen_now and not critic_only:
-                        set_cycle_trainable(
-                            model,
-                            critic_only=False,
-                            freeze_macro_trunk=freeze_macro_trunk,
-                        )
+                    if critic_warmup_frozen_now:
+                        set_critic_only_trainable(model, critic_only=False)
                         critic_warmup_frozen_now = False
             if ema_state_dict is not None and float(ema_decay) > 0.0:
                 update_ema_state_dict(
@@ -1677,10 +1591,8 @@ def ppo_update(
                 module_update_ratios[g] = float(f"{ratio:.6e}")
     del w_before
 
-    if critic_warmup_frozen_now and not critic_only:
-        set_cycle_trainable(
-            model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
-        )
+    if critic_warmup_frozen_now:
+        set_critic_only_trainable(model, critic_only=False)
         critic_warmup_frozen_now = False
     result = {
         "epochs_run": epochs_run,
@@ -1716,8 +1628,6 @@ def ppo_update(
         "subset_entropy": _mean(subset_entropies),
         "subset_entropy_loss": round(-_mean(subset_entropies), 6),
         "grad_norm": round(float(last_grad_norm), 6),
-        "freeze_macro_trunk": freeze_macro_trunk,
-        "macro_entropy_in_loss": not bool(freeze_macro_trunk),
         "kl_scope": "macro_only",
         "ema_warmup_step": int(cur_ema_warmup_step),
     }
@@ -2418,7 +2328,6 @@ def _collect_value_support_probe_batch(
                 getattr(args, "enable_subset_scorer", False) or pointer_mode
             ),
             pointer_mode=bool(pointer_mode),
-            plr_manager=None,
             optimize_order=bool(getattr(args, "optimize_order", False)),
             obs_version=requested_version,
             deck=str(getattr(args, "deck", "b_red") or "b_red"),
@@ -2649,7 +2558,7 @@ def run_critic(
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable,
-        lr=float(getattr(args, "critic_lr", 3e-4)),
+        lr=3e-4,
         weight_decay=0.0,
         fused=(device.type in ("mps", "cuda")),
     )
@@ -3262,18 +3171,12 @@ def run_ppo(
             f"--reward-mode {reward_mode} requires --shop-ent-mult <= 1.0 "
             f"(got {shop_ent_mult})"
         )
-    freeze_macro_trunk = bool(getattr(args, "freeze_macro_trunk", False))
-    if freeze_macro_trunk and not bool(getattr(args, "enable_subset_scorer", False)):
-        raise ValueError(
-            "--freeze-macro-trunk requires --enable-subset-scorer (subset heads are the only actor parameters unfrozen after burn-in)"
-        )
     print(
         f"[config] reward_mode={reward_mode} shop_ent_mult={shop_ent_mult:.6g} "
         f"combat_ent_mult={combat_ent_mult:.6g} "
         f"subset_ent_coef={float(getattr(args, 'subset_ent_coef', 0.0)):.6g} "
         f"policy_head_mode={requested_head_mode} "
         f"enable_subset_scorer={bool(getattr(args, 'enable_subset_scorer', False))} "
-        f"freeze_macro_trunk={freeze_macro_trunk} "
         f"amp_bf16={bool(getattr(args, 'amp_bf16', False))} "
         f"pipelined_rollout={bool(getattr(args, 'pipelined_rollout', False))} "
         f"play_score_prior_init={float(getattr(args, 'play_score_prior_init', 0.0)):.6g}",
@@ -3603,9 +3506,6 @@ def run_ppo(
             + " only; encoder/policy/subset weights untouched",
             flush=True,
         )
-    burnin_cycles = int(getattr(args, "critic_burnin_cycles", 0) or 0)
-    if burnin_cycles < 0:
-        raise ValueError(f"--critic-burnin-cycles must be >= 0, got {burnin_cycles}")
     critic_warmup_done = int(
         online_state.get("critic_warmup_updates_done", 0)
         if isinstance(online_state, dict)
@@ -3751,93 +3651,6 @@ def run_ppo(
     mlp_teacher_loaded = bool(teacher_policy is not None)
     hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
     stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
-    plr_manager = None
-    plr_restored = False
-    if bool(getattr(args, "enable_plr", False)):
-        from balatro_fsd.training.plr import PLRBatchManager, PrioritizedLevelReplayBuffer
-
-        if hard_seeds:
-            raise ValueError(
-                "--enable-plr schedules explicit (seed, stake) resets and is "
-                "incompatible with --hard-seeds"
-            )
-        plr_seed_prefix = str(getattr(args, "seed_prefix", ""))
-        effective_stake_mixture = (
-            list(stake_mixture)
-            if stake_mixture
-            else [(int(args.stake), 1.0)]
-        )
-        plr_capacity_arg = getattr(args, "plr_capacity", None)
-        plr_effective_capacity = int(
-            plr_capacity_arg
-            if plr_capacity_arg is not None
-            else getattr(args, "plr_buffer_size", 4096)
-        )
-        plr_temp_alias = getattr(args, "plr_temp", None)
-        plr_effective_temperature = float(
-            plr_temp_alias
-            if plr_temp_alias is not None
-            else getattr(args, "plr_temperature", 1.0)
-        )
-        plr_warmup_arg = getattr(args, "plr_warmup_seeds", None)
-        plr_effective_warmup = int(
-            plr_warmup_arg
-            if plr_warmup_arg is not None
-            else getattr(args, "plr_ready_size", 512)
-        )
-        plr_stratified = bool(getattr(args, "plr_stratified", False))
-        plr_max_replays = int(getattr(args, "plr_max_replays", 8))
-        plr_score_mode = str(getattr(args, "plr_score_mode", "abs_gae"))
-        plr_buffer = PrioritizedLevelReplayBuffer(
-            capacity=plr_effective_capacity,
-            staleness_coef=float(getattr(args, "plr_staleness_coef", 0.30)),
-            temperature=plr_effective_temperature,
-            ready_size=plr_effective_warmup,
-            allowed_prefix=plr_seed_prefix,
-            max_replays=plr_max_replays,
-        )
-        plr_manager = PLRBatchManager(
-            buffer=plr_buffer,
-            seed_prefix=plr_seed_prefix,
-            stake_mixture=effective_stake_mixture,
-            replay_prob=float(getattr(args, "plr_replay_prob", 0.30)),
-            seed=int(args.seed) + 7919,
-            stratified=plr_stratified,
-            capacity=plr_effective_capacity,
-            warmup_seeds=plr_effective_warmup,
-            max_replays=plr_max_replays,
-            score_mode=plr_score_mode,
-        )
-        if online_state.get("plr"):
-            plr_manager.load_state_dict(online_state["plr"])
-            plr_restored = True
-        plr_per_stake_cap = (
-            max(1, plr_effective_capacity // len(plr_manager.buffers))
-            if plr_manager.buffers is not None and plr_manager.buffers
-            else plr_effective_capacity
-        )
-        plr_per_stake_warmup = (
-            max(1, plr_effective_warmup // len(plr_manager.buffers))
-            if plr_manager.buffers is not None and plr_manager.buffers
-            else plr_effective_warmup
-        )
-        print(
-            "[plr] "
-            f"enabled=True restored={plr_restored} seed_prefix={plr_seed_prefix} "
-            f"stratified={plr_stratified} score_mode={plr_score_mode} "
-            f"max_replays={plr_max_replays} "
-            f"buffer={plr_manager.total_buffer_size}/{plr_manager.total_capacity} "
-            f"per_stake_capacity={plr_per_stake_cap} "
-            f"ready_size={plr_manager.total_ready_size} "
-            f"per_stake_warmup={plr_per_stake_warmup} "
-            f"replay_prob={plr_manager.replay_prob:.3g} "
-            f"staleness_coef={plr_buffer.staleness_coef:.3g} "
-            f"temp={plr_buffer.temperature:.3g} "
-            f"stake_mix={plr_manager.stake_mixture} "
-            f"next_seed_counter={plr_manager.next_seed_counter}",
-            flush=True,
-        )
-
     warm_start_meta = online_state.get("warm_start")
     critic_cycle = int(online_state.get("critic_cycle", 0))
     ppo_cycle = int(online_state.get("ppo_cycle", 0))
@@ -4095,9 +3908,7 @@ def run_ppo(
     async_requested = bool(getattr(args, "async_ring_buffer", False))
     async_fallback_reason: str | None = None
     if async_requested:
-        if plr_manager is not None:
-            async_fallback_reason = "plr_enabled"
-        elif teacher_policy is not None:
+        if teacher_policy is not None:
             async_fallback_reason = "teacher_policy_enabled"
     async_active = bool(async_requested and async_fallback_reason is None)
     pipeline_requested = bool(getattr(args, "pipelined_rollout", False))
@@ -4105,8 +3916,6 @@ def run_ppo(
     if pipeline_requested:
         if async_active:
             pipeline_fallback_reason = "async_ring_buffer_active"
-        elif plr_manager is not None:
-            pipeline_fallback_reason = "plr_enabled"
         elif teacher_policy is not None:
             pipeline_fallback_reason = "teacher_policy_enabled"
     pipeline_active = bool(
@@ -4130,7 +3939,6 @@ def run_ppo(
             stake_mixture=stake_mixture,
             enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
             pointer_mode=bool(pointer_mode),
-            plr_manager=plr_manager,
             optimize_order=bool(getattr(args, "optimize_order", False)),
             obs_version=requested_version,
             deck=str(getattr(args, "deck", "b_red") or "b_red"),
@@ -4234,7 +4042,6 @@ def run_ppo(
             pin_buffer=bool(use_pinned_rollout and rollout_device.type == "cuda"),
             enable_subset_scorer=bool(getattr(args, "enable_subset_scorer", False)),
             pointer_mode=bool(pointer_mode),
-            plr_manager=plr_manager,
             optimize_order=bool(getattr(args, "optimize_order", False)),
             value_std_state=value_std_state_snapshot,
         )
@@ -4418,8 +4225,6 @@ def run_ppo(
                 "collector_script": str(Path(__file__).resolve()),
                 "producer_device": str(async_producer_device),
                 "producer_bf16": bool(getattr(args, "producer_bf16", True)),
-                "producer_pingpong": bool(getattr(args, "producer_pingpong", False)),
-                "producer_compile": bool(getattr(args, "producer_compile", False)),
                 "profile_collector": bool(getattr(args, "profile_collector", False)),
                 "torch_threads": int(args.torch_threads),
                 "model_cfg": dict(cfg),
@@ -4596,29 +4401,20 @@ def run_ppo(
                 )
             else:
                 beta = schedule.beta(progress, approx_kl=prev_approx, explained_variance=prev_ev)
-            critic_only_cycle = local_cycle < burnin_cycles
-            if critic_only_cycle:
-                set_cycle_trainable(
-                    model, critic_only=True, freeze_macro_trunk=freeze_macro_trunk
-                )
-                # Dedicated critic warm-up LR while only value_head/critic_mlp train.
-                lr_now = float(getattr(args, "critic_lr", args.lr))
-            else:
-                set_cycle_trainable(
-                    model, critic_only=False, freeze_macro_trunk=freeze_macro_trunk
-                )
-                lr_factor = linear_lr_factor(progress, float(getattr(args, "lr_min_frac", 1.0)))
-                warmup_mult = lr_warmup_factor(
-                    local_cycle, int(getattr(args, "lr_warmup_cycles", 0) or 0)
-                )
-                lr_now = float(args.lr) * lr_factor * warmup_mult
+            set_critic_only_trainable(model, critic_only=False)
+            lr_factor = linear_lr_factor(
+                progress, float(getattr(args, "lr_min_frac", 1.0))
+            )
+            warmup_mult = lr_warmup_factor(
+                local_cycle, int(getattr(args, "lr_warmup_cycles", 0) or 0)
+            )
+            lr_now = float(args.lr) * lr_factor * warmup_mult
             for group in optimizer.param_groups:
                 group["lr"] = lr_now * float(group.get("lr_mult", 1.0))
             print(
                 f"[ppo] cycle={cycle_global + 1}/{total_cycles} progress={progress:.3f} "
                 f"beta={beta:.5f} lr={lr_now:.3e} decay_started={schedule.decay_started} "
-                f"prev_approx_kl={prev_approx} prev_ev={prev_ev} "
-                f"critic_burnin={critic_only_cycle} freeze_macro_trunk={freeze_macro_trunk}",
+                f"prev_approx_kl={prev_approx} prev_ev={prev_ev}",
                 flush=True,
             )
 
@@ -4879,7 +4675,7 @@ def run_ppo(
                     prev_exit_acc=prev_exit_acc,
                     prev_sub_ent=prev_sub_ent,
                 )
-                if exit_dataset is not None and not critic_only_cycle
+                if exit_dataset is not None
                 else 0.0
             )
             ppo_stats = ppo_update(
@@ -4892,7 +4688,6 @@ def run_ppo(
                 args=args,
                 device=device,
                 non_blocking_staging=bool(runtime_cfg["non_blocking_staging"]),
-                critic_only=critic_only_cycle,
                 critic_warmup_updates_remaining=critic_warmup_remaining,
                 amp_bf16=bool(runtime_cfg.get("bf16_autocast", False)),
                 staged=staged_cycle,
@@ -4925,7 +4720,7 @@ def run_ppo(
                     online_state["critic_warmup_updates_done"] = int(
                         critic_warmup_total - critic_warmup_remaining
                     )
-            if exit_dataset is not None and not critic_only_cycle:
+            if exit_dataset is not None:
                 exit_cycle_idx += 1
                 prev_exit_acc = float(ppo_stats.get("exit_acc", 0.0))
                 if ppo_stats.get("subset_entropy") is not None:
@@ -5030,16 +4825,6 @@ def run_ppo(
                 macro_trunk_before_cycle != macro_trunk_after_cycle
             )
             subset_hash_changed_cycle = subset_before_cycle != subset_after_cycle
-            if critic_only_cycle and actor_after != actor_before:
-                raise RuntimeError(
-                    "Critic burn-in modified encoder/actor/subset weights "
-                    f"(cycle {cycle_global + 1})"
-                )
-            if freeze_macro_trunk and macro_trunk_hash_changed_cycle:
-                raise RuntimeError(
-                    "--freeze-macro-trunk violated: encoder/36-macro weights changed "
-                    f"(cycle {cycle_global + 1})"
-                )
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             cycle_elapsed_s = round(time.monotonic() - cycle_t0, 2)
@@ -5049,8 +4834,6 @@ def run_ppo(
                 "progress": round(progress, 6),
                 "beta": round(float(beta), 8),
                 "lr": round(lr_now, 10),
-                "critic_burnin_cycle": bool(critic_only_cycle),
-                "freeze_macro_trunk": bool(freeze_macro_trunk),
                 "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
                 "reward_mode": reward_mode,
                 "shop_ent_mult": round(float(effective_shop_ent_mult), 6),
@@ -5115,16 +4898,6 @@ def run_ppo(
                     if staleness_stats is not None
                     else 0.0
                 )
-            if plr_manager is not None:
-                plr_now = rollout_info.get("plr") or plr_manager.telemetry()
-                record["plr"] = plr_now
-                for key in (
-                    "plr_buffer_size",
-                    "plr_unique_seeds_seen",
-                    "plr_replay_fraction",
-                    "plr_mean_score",
-                ):
-                    record[key] = plr_now[key]
             records.append(record)
             print(
                 f"[ppo] cycle={cycle_global + 1} beta={beta:.5f} "
@@ -5228,16 +5001,6 @@ def run_ppo(
                 steering_line["async_ring"] = dict(
                     rollout_info.get("async_ring") or {}
                 )
-            if plr_manager is not None:
-                plr_now = rollout_info.get("plr") or plr_manager.telemetry()
-                steering_line["plr"] = plr_now
-                for key in (
-                    "plr_buffer_size",
-                    "plr_unique_seeds_seen",
-                    "plr_replay_fraction",
-                    "plr_mean_score",
-                ):
-                    steering_line[key] = plr_now[key]
             fdr_ep_now = int(rollout_info.get("fdr_episodes_completed", 0) or 0)
             fdr_wins_now = int(rollout_info.get("fdr_wins", 0) or 0)
             fdr_wr_now = float(rollout_info.get("fdr_win_rate", 0.0) or 0.0)
@@ -5429,8 +5192,6 @@ def run_ppo(
                     if value_std_state is not None
                     else {}
                 )
-            if plr_manager is not None:
-                online_state["plr"] = plr_manager.state_dict()
             if warm_start_meta:
                 online_state["warm_start"] = warm_start_meta
             if value_transition_meta:
@@ -5517,10 +5278,6 @@ def run_ppo(
     macro_trunk_hash_after_all = hashes_prev["macro_trunk"]
     subset_hash_after_all = hashes_prev["subset"]
     macro_trunk_hash_changed = macro_trunk_hash_before_all != macro_trunk_hash_after_all
-    if freeze_macro_trunk and macro_trunk_hash_changed:
-        raise RuntimeError(
-            "--freeze-macro-trunk violated: encoder/36-macro weights changed during training"
-        )
     summary = {
         "stage": "ppo",
         "runtime_config": runtime_cfg,
@@ -5543,7 +5300,6 @@ def run_ppo(
         "subset_hash_before": subset_hash_before_all,
         "subset_hash_after": subset_hash_after_all,
         "subset_hash_changed": bool(subset_hash_before_all != subset_hash_after_all),
-        "freeze_macro_trunk": bool(freeze_macro_trunk),
         "asymmetric_macro_kl_only": bool(asymmetric_macro_kl_only),
         "mlp_teacher_loaded": bool(mlp_teacher_loaded),
         "kl_anchor_checkpoint": (
@@ -5597,11 +5353,9 @@ def run_ppo(
         ),
         "stop_on_win": bool(args.stop_on_win),
         "reset_critic_head": bool(reset_critic_head_requested),
-        "critic_burnin_cycles": int(burnin_cycles),
         "critic_warmup_updates": int(critic_warmup_total),
         "value_v_min": float(cfg.get("value_v_min", getattr(model, "critic_vmin", 0.0))),
         "value_v_max": float(cfg.get("value_v_max", getattr(model, "critic_vmax", 1.0))),
-        "critic_burnin_lr": float(getattr(args, "critic_lr", args.lr)),
         "detach_value_trunk": bool(getattr(model, "detach_value_trunk", False)),
         "steering_log": str(steering_log_path),
         "steering_final": (
@@ -5658,27 +5412,6 @@ def run_ppo(
             "staleness_kl_by_cycle": [
                 round(float(v), 8) for v in staleness_values
             ],
-        }
-    if plr_manager is not None:
-        summary["plr"] = {
-            "enabled": True,
-            "restored_from_checkpoint": bool(plr_restored),
-            "seed_prefix": str(getattr(args, "seed_prefix", "")),
-            "replay_prob": float(getattr(args, "plr_replay_prob", 0.30)),
-            "buffer_size": int(plr_effective_capacity),
-            "capacity": int(plr_effective_capacity),
-            "per_stake_capacity": int(plr_per_stake_cap),
-            "staleness_coef": float(getattr(args, "plr_staleness_coef", 0.30)),
-            "temperature": float(plr_effective_temperature),
-            "ready_size": int(plr_effective_warmup),
-            "per_stake_warmup": int(plr_per_stake_warmup),
-            "stratified": bool(plr_stratified),
-            "max_replays": int(plr_max_replays),
-            "score_mode": str(plr_score_mode),
-            "stake_mixture": [
-                [int(s), float(w)] for s, w in plr_manager.stake_mixture
-            ],
-            "final": plr_manager.telemetry(),
         }
     summary_path = args.summary_out or args.out.with_suffix(".summary.json")
     atomic_write_json(summary_path, summary)

@@ -671,7 +671,7 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
                 physics_summary=np.zeros((2, PHYSICS_SUMMARY_DIM - 1), dtype=np.float32),
             )
 
-    def test_collector_pingpong_rollout_buffer_and_anchor_paths_skip_summary(
+    def test_collector_rollout_buffer_and_anchor_paths_skip_summary(
         self,
     ) -> None:
         import numpy as np
@@ -679,10 +679,8 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
 
         from balatro_fsd.env.hybrid_env import DEFAULT_REWARD_CONFIG
         from balatro_fsd.training.native_collector import (
-            NativePingPongRolloutState,
             NativeTokenRolloutState,
             collect_rollout_native,
-            collect_rollout_native_pingpong,
         )
         from balatro_fsd.training.rollout_buffer import (
             evaluate_buffer,
@@ -777,43 +775,6 @@ class TestRolloutBufferAndNativeSummary(unittest.TestCase):
         self.assertTrue(np.isfinite(buf.teacher_type_log_probs[:4]).all())
         self.assertIsNotNone(buf.teacher_subset_log_probs)
         self.assertIsNotNone(buf.teacher_pointer_entity_log_probs)
-
-        # Ping-pong collector exercises the disjoint device summary buffers.
-        pp_state = NativePingPongRolloutState(
-            n_envs=2,
-            n_threads=2,
-            stake=1,
-            seed_prefix="V34_PP_",
-            max_steps=50,
-            **common,
-        )
-        pp_buf, _pa, _pr, pp_info = collect_rollout_native_pingpong(
-            model=model,
-            device=device,
-            n_envs=2,
-            n_threads=2,
-            rollout_steps=4,
-            cycle_prefix="V34_PP_",
-            stake=1,
-            max_steps=50,
-            reward_mode="pure_win",
-            reward_cfg=DEFAULT_REWARD_CONFIG,
-            action_mode="argmax",
-            generator=torch.Generator().manual_seed(11),
-            value_std=1.0,
-            gamma=0.996,
-            gae_lambda=0.96,
-            state=pp_state,
-            obs_version="v9_all_deck",
-        )
-        self.assertTrue(pp_buf.use_physics_skip)
-        self.assertEqual(pp_buf.size, 4)
-        pps = pp_buf.physics_summary[:4]
-        self.assertTrue(np.isfinite(pps).all())
-        self.assertTrue(np.isfinite(pps[:, 50:]).all())
-        self.assertTrue(bool(np.any(pps[:, 50:] != 0.0)))
-        self.assertGreater(float(np.abs(pps).sum()), 0.0)
-        self.assertEqual(int(pp_info.get("refused_actions", 0)), 0)
 
 
 if __name__ == "__main__":
