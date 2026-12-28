@@ -141,6 +141,122 @@ class TestGRVC(unittest.TestCase):
             validate_exit_train_seed_range(0, 2001)
         self.assertEqual(len(exit_train_seeds(0, 5)), 5)
 
+    def test_v39c_grvc_subwindow_collect_load_and_calibrate_guard(self) -> None:
+        from balatro_fsd.review.grvc_calibration import (
+            calibrate_pwin_head,
+            collect_greedy_calibration,
+            load_grvc_dataset,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            ckpt = _tiny_checkpoint(tmp / "tiny.pt")
+            train_npz = tmp / "train_18000_18001.npz"
+            val_npz = tmp / "val_19600_19601.npz"
+            with self.assertRaises(ValueError):
+                collect_greedy_calibration(
+                    checkpoint=ckpt,
+                    out_path=tmp / "bad_window.npz",
+                    seeds_start=17999,
+                    num_seeds=2,
+                    max_steps=10,
+                    n_slots=2,
+                    n_threads=1,
+                    torch_threads=1,
+                    exit_seed_max_index=19999,
+                    v39c_guard=True,
+                )
+            with self.assertRaises(ValueError):
+                collect_greedy_calibration(
+                    checkpoint=ckpt,
+                    out_path=tmp / "bad_max.npz",
+                    seeds_start=18000,
+                    num_seeds=2,
+                    max_steps=10,
+                    n_slots=2,
+                    n_threads=1,
+                    torch_threads=1,
+                    exit_seed_max_index=19998,
+                    v39c_guard=True,
+                )
+            s_train = collect_greedy_calibration(
+                checkpoint=ckpt,
+                out_path=train_npz,
+                seeds_start=18000,
+                num_seeds=2,
+                stake=8,
+                device="cpu",
+                max_steps=200,
+                n_slots=2,
+                n_threads=1,
+                torch_threads=1,
+                max_samples_per_seed=4,
+                exit_seed_max_index=19999,
+                v39c_guard=True,
+            )
+            s_val = collect_greedy_calibration(
+                checkpoint=ckpt,
+                out_path=val_npz,
+                seeds_start=19600,
+                num_seeds=2,
+                stake=8,
+                device="cpu",
+                max_steps=200,
+                n_slots=2,
+                n_threads=1,
+                torch_threads=1,
+                max_samples_per_seed=4,
+                exit_seed_max_index=19999,
+                v39c_guard=True,
+            )
+            self.assertEqual((s_train["seeds_start"], s_train["num_seeds"]), (18000, 2))
+            self.assertEqual((s_val["seeds_start"], s_val["num_seeds"]), (19600, 2))
+            train_data = load_grvc_dataset(
+                train_npz, exit_seed_max_index=19999, v39c_guard=True
+            )
+            val_data = load_grvc_dataset(
+                val_npz, exit_seed_max_index=19999, v39c_guard=True
+            )
+            self.assertTrue(
+                set(str(x) for x in train_data["seed_ids"])
+                <= {"EXIT_TRAIN_18000", "EXIT_TRAIN_18001"}
+            )
+            self.assertTrue(
+                set(str(x) for x in val_data["seed_ids"])
+                <= {"EXIT_TRAIN_19600", "EXIT_TRAIN_19601"}
+            )
+            report = calibrate_pwin_head(
+                checkpoint=ckpt,
+                train_data_path=train_npz,
+                val_data_path=val_npz,
+                out_checkpoint=tmp / "calibrated.pt",
+                out_report=tmp / "grvc_report.json",
+                device="cpu",
+                epochs=1,
+                lr=5.0e-2,
+                batch_size=64,
+                seed=0,
+                torch_threads=1,
+                exit_seed_max_index=19999,
+                v39c_guard=True,
+            )
+            self.assertEqual(report["train"]["seed_min_max"], [18000, 18001])
+            self.assertEqual(report["val"]["seed_min_max"], [19600, 19601])
+            self.assertEqual(report["exit_seed_max_index"], 19999)
+            # Train/val overlap remains rejected under the v39c guard.
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                calibrate_pwin_head(
+                    checkpoint=ckpt,
+                    train_data_path=train_npz,
+                    val_data_path=train_npz,
+                    out_checkpoint=tmp / "bad.pt",
+                    device="cpu",
+                    epochs=1,
+                    torch_threads=1,
+                    exit_seed_max_index=19999,
+                    v39c_guard=True,
+                )
+
     def test_collect_and_calibrate_pwin_head_policy_invariant(self) -> None:
         from balatro_fsd.review.grvc_calibration import (
             calibrate_pwin_head,

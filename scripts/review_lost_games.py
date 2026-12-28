@@ -691,7 +691,10 @@ def main(argv: list[str] | None = None) -> int:
                 "enabled",
                 "selected_for_eval",
                 "accepted_positive",
+                "accepted_positive_pre_prune",
+                "pruned_positive_rows",
                 "discarded_positive",
+                "final_positive_rows",
                 "final_positive_row_share",
             )
         }

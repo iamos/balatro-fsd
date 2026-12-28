@@ -245,6 +245,78 @@ def validate_v39c_seed_window(
     return start, count
 
 
+def validate_v39c_grvc_seed_window(
+    seeds_start: int,
+    num_seeds: int,
+    exit_seed_max_index: int,
+    *,
+    seed_ids: tuple[str, ...] | list[str] | None = None,
+) -> tuple[int, int]:
+    """Validate a v39c GRVC EXIT_TRAIN sub-window inside 18000..19999.
+
+    GRVC collect/train may split the full v39c window into disjoint train/val
+    sub-windows (e.g. 18000..19599 + 19600..19999, 18000..19799 + 19800..19999),
+    but each window must be contiguous, non-empty, fully contained in
+    EXIT_TRAIN_18000..19999, and bind exit_seed_max_index=19999. Forbidden
+    sealed/benchmark prefixes, legacy 0..1999 fallback, and previous-generation
+    reserved windows remain rejected exactly as for the full-window contract.
+    """
+    try:
+        start = int(seeds_start)
+        count = int(num_seeds)
+        max_idx = int(exit_seed_max_index)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "v39c seeds_start, num_seeds, and exit_seed_max_index must be integers"
+        ) from exc
+    if start != seeds_start or count != num_seeds or max_idx != exit_seed_max_index:
+        raise ValueError(
+            "v39c seeds_start, num_seeds, and exit_seed_max_index must be exact integers"
+        )
+    if count <= 0:
+        raise ValueError(f"v39c num_seeds must be > 0, got {count}")
+    if start < 0:
+        raise ValueError(f"v39c seeds_start must be >= 0, got {start}")
+    end = start + count - 1
+    if seed_ids is not None:
+        validate_v39c_seed_ids(seed_ids)
+    if start == 0 and count == 2000 and end == 1999:
+        raise ValueError(
+            "v39c path fell back to default EXIT_TRAIN_0..1999; "
+            f"requires a GRVC sub-window inside EXIT_TRAIN_{V39C_SEED_START}.."
+            f"{V39C_SEED_END} (outside the legacy window) with "
+            f"exit_seed_max_index={V39C_EXIT_SEED_MAX_INDEX}"
+        )
+    for window in V39C_RESERVED_SEED_WINDOWS:
+        w_start = int(window["start"])
+        w_end = int(window["end"])
+        if start <= w_end and w_start <= end:
+            raise ValueError(
+                f"v39c seed window EXIT_TRAIN_{start}..{end} overlaps reserved/"
+                f"used window {window['name']} EXIT_TRAIN_{w_start}..{w_end} "
+                f"(outside v39c window EXIT_TRAIN_{V39C_SEED_START}.."
+                f"{V39C_SEED_END}); v39c GRVC requires a sub-window inside "
+                f"EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END}"
+            )
+    if max_idx > V39C_EXIT_SEED_MAX_INDEX:
+        raise ValueError(
+            f"v39c exit_seed_max_index={max_idx} exceeds max index "
+            f"{V39C_EXIT_SEED_MAX_INDEX}"
+        )
+    if max_idx != V39C_EXIT_SEED_MAX_INDEX:
+        raise ValueError(
+            f"v39c GRVC requires exit_seed_max_index="
+            f"{V39C_EXIT_SEED_MAX_INDEX}, got {max_idx} (range "
+            f"EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END})"
+        )
+    if start < V39C_SEED_START or end > V39C_SEED_END:
+        raise ValueError(
+            f"v39c seed window EXIT_TRAIN_{start}..{end} is outside "
+            f"EXIT_TRAIN_{V39C_SEED_START}..{V39C_SEED_END}"
+        )
+    return start, count
+
+
 def is_v39c_preset(preset_name: str | None) -> bool:
     return str(preset_name or "").strip().lower() in V39C_PRESET_NAMES
 

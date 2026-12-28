@@ -28,6 +28,7 @@ from balatro_fsd.cli_presets import (  # noqa: E402
     effective_config_json,
     is_v39c_preset,
     parse_args_with_preset,
+    validate_v39c_grvc_seed_window,
     validate_v39c_seed_ids,
     validate_v39c_seed_window,
 )
@@ -118,7 +119,9 @@ def validate_v39c_cli_args(args: argparse.Namespace) -> bool:
         seeds_start = int(args.seeds_start)
         num_seeds = int(args.num_seeds)
         exit_seed_max_index = int(args.exit_seed_max_index)
-        validate_v39c_seed_window(seeds_start, num_seeds, exit_seed_max_index)
+        validate_v39c_grvc_seed_window(
+            seeds_start, num_seeds, exit_seed_max_index
+        )
         validate_v39c_seed_ids(
             exit_train_seeds(
                 seeds_start, num_seeds, max_index=exit_seed_max_index
