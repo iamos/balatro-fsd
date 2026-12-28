@@ -1,14 +1,16 @@
 //! Zero-drop contract: every public `jackdaw.player_view/1` leaf and every `schema.rs` struct
 //! field is classified in `tests/manifests/public_field_allowlist.json`.
 //!
-//! Production code is intentionally unchanged in this phase. Known extraction gaps (F1..F17)
-//! are pinned as explicit `known_gap_p1` / `known_gap_p2` allowlist entries and current-behavior
-//! assertions instead of xfail/skip. Any new public PlayerView field (observed leaf or source
-//! literal) or schema field fails the test until classified.
+//! Remaining known extraction gaps (F2..F17) are pinned as explicit `known_gap_p1` /
+//! `known_gap_p2` allowlist entries and current-behavior assertions instead of xfail/skip. F1
+//! (hidden RNG round-card leak) is sealed: extraction mirrors PlayerView's conditional
+//! visibility. Any new public PlayerView field (observed leaf or source literal) or schema
+//! field fails the test until classified.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use balatro_core::extract_snapshot;
+use balatro_core::schema::StateSnapshot;
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
 use jackdaw_core::card::{
@@ -650,13 +652,71 @@ fn round_card_expected(field: &str) -> Value {
     }
 }
 
+fn assert_extract_round_cards_hidden(snap: &StateSnapshot, context: &str) {
+    assert!(
+        snap.round_idol_suit.is_none(),
+        "{context}: round_idol_suit must be None without a face-up Idol joker"
+    );
+    assert!(
+        snap.round_idol_rank.is_none(),
+        "{context}: round_idol_rank must be None without a face-up Idol joker"
+    );
+    assert!(
+        snap.round_mail_rank.is_none(),
+        "{context}: round_mail_rank must be None without a face-up Mail-In Rebate joker"
+    );
+    assert!(
+        snap.round_ancient_suit.is_none(),
+        "{context}: round_ancient_suit must be None without a face-up Ancient Joker"
+    );
+    assert!(
+        snap.round_castle_suit.is_none(),
+        "{context}: round_castle_suit must be None without a face-up Castle joker"
+    );
+}
+
+fn assert_extract_round_card(snap: &StateSnapshot, field: &str, context: &str) {
+    let (idol_suit, idol_rank, mail_rank, ancient_suit, castle_suit) = match field {
+        "idol_card" => (Some("Hearts"), Some("Ace"), None, None, None),
+        "mail_card" => (None, None, Some("10"), None, None),
+        "ancient_card" => (None, None, None, Some("Spades"), None),
+        "castle_card" => (None, None, None, None, Some("Clubs")),
+        other => panic!("unknown round card field {other}"),
+    };
+    assert_eq!(
+        snap.round_idol_suit.as_deref(),
+        idol_suit,
+        "{context}: round_idol_suit"
+    );
+    assert_eq!(
+        snap.round_idol_rank.as_deref(),
+        idol_rank,
+        "{context}: round_idol_rank"
+    );
+    assert_eq!(
+        snap.round_mail_rank.as_deref(),
+        mail_rank,
+        "{context}: round_mail_rank"
+    );
+    assert_eq!(
+        snap.round_ancient_suit.as_deref(),
+        ancient_suit,
+        "{context}: round_ancient_suit"
+    );
+    assert_eq!(
+        snap.round_castle_suit.as_deref(),
+        castle_suit,
+        "{context}: round_castle_suit"
+    );
+}
+
 #[test]
 fn f1_round_card_visibility_contract() {
-    // Known gap F1 (P1, hidden RNG leak; production unchanged this phase):
-    // PlayerView hides Idol/Mail-In/Ancient/Castle round values unless the matching joker is
-    // visible face-up in Jokers/ShopJokers/PackCards (player_view.rs:270-300), while
-    // extract_snapshot unconditionally fills round_idol_suit/rank, round_mail_rank,
-    // round_ancient_suit, round_castle_suit (extract.rs:628-635).
+    // F1 sealed: extract mirrors vendor PlayerView round_cards visibility
+    // (player_view.rs:270-300). Each round-card value is public only while the matching joker
+    // is face-up in Jokers, ShopJokers, or PackCards; absent/face-down/other-area -> None.
+    const ROUND_FIELDS: [&str; 4] = ["idol_card", "mail_card", "ancient_card", "castle_card"];
+
     let mut hidden = new_game("F1_HIDDEN_ROUND_CARDS");
     hidden.step(&Action::SelectBlind).expect("select blind");
     set_round_cards(&mut hidden);
@@ -664,37 +724,49 @@ fn f1_round_card_visibility_contract() {
     let current_round = view["current_round"]
         .as_object()
         .expect("current_round object");
-    for field in ["idol_card", "mail_card", "ancient_card", "castle_card"] {
+    for field in ROUND_FIELDS {
         assert!(
             !current_round.contains_key(field),
             "PlayerView must not expose {field} without the matching joker"
         );
     }
-    let snap = extract_snapshot(&hidden);
-    assert_eq!(snap.round_idol_suit.as_deref(), Some("Hearts"));
-    assert_eq!(snap.round_idol_rank.as_deref(), Some("Ace"));
-    assert_eq!(snap.round_mail_rank.as_deref(), Some("10"));
-    assert_eq!(snap.round_ancient_suit.as_deref(), Some("Spades"));
-    assert_eq!(snap.round_castle_suit.as_deref(), Some("Clubs"));
+    assert_extract_round_cards_hidden(&extract_snapshot(&hidden), "no relevant joker");
 
-    // Visibility per joker: face-up in Jokers shows the card value; face-down hides it.
+    // Visibility per joker: face-up in Jokers shows only the matching card value in both
+    // PlayerView and extract; face-down hides all round-card fields.
     let cases = [
-        ("j_idol", "idol_card"),
-        ("j_mail", "mail_card"),
-        ("j_ancient", "ancient_card"),
-        ("j_castle", "castle_card"),
+        ("j_idol", "The Idol", "idol_card"),
+        ("j_mail", "Mail-In Rebate", "mail_card"),
+        ("j_ancient", "Ancient Joker", "ancient_card"),
+        ("j_castle", "Castle", "castle_card"),
     ];
-    for (joker_key, field) in cases {
+    for (joker_key, _joker_name, field) in cases {
         let mut game = new_game(&format!("F1_SHOW_{field}"));
         game.step(&Action::SelectBlind).expect("select blind");
         set_round_cards(&mut game);
-        let card = joker(9001, joker_key);
-        game.gs.areas.push(AreaId::Jokers, card);
+        game.gs.areas.push(AreaId::Jokers, joker(9001, joker_key));
         let view = game.player_view(KEY);
-        assert_eq!(
-            view["current_round"].get(field),
-            Some(&round_card_expected(field)),
-            "face-up {joker_key} must expose {field}"
+        let current_round = view["current_round"]
+            .as_object()
+            .expect("current_round object");
+        for other in ROUND_FIELDS {
+            if other == field {
+                assert_eq!(
+                    view["current_round"].get(other),
+                    Some(&round_card_expected(other)),
+                    "face-up {joker_key} must expose {other}"
+                );
+            } else {
+                assert!(
+                    !current_round.contains_key(other),
+                    "face-up {joker_key} must not expose {other}"
+                );
+            }
+        }
+        assert_extract_round_card(
+            &extract_snapshot(&game),
+            field,
+            &format!("face-up {joker_key} in Jokers"),
         );
 
         let mut face_down = new_game(&format!("F1_HIDE_{field}"));
@@ -711,27 +783,68 @@ fn f1_round_card_visibility_contract() {
                 .contains_key(field),
             "face-down {joker_key} must hide {field}"
         );
+        assert_extract_round_cards_hidden(
+            &extract_snapshot(&face_down),
+            &format!("face-down {joker_key} in Jokers"),
+        );
     }
 
-    // Visibility also holds when the joker is face-up in ShopJokers or PackCards.
+    // Visibility also holds when the joker is face-up in ShopJokers or PackCards; face-down
+    // hides the value in those areas for extract as well.
     for area in [AreaId::ShopJokers, AreaId::PackCards] {
-        let mut game = new_game("F1_SHOP_OR_PACK");
+        for (joker_key, _joker_name, field) in cases {
+            let mut game = new_game(&format!("F1_AREA_{field}"));
+            game.step(&Action::SelectBlind).expect("select blind");
+            set_round_cards(&mut game);
+            let mut card = joker(9003, joker_key);
+            card.facing = Facing::Back;
+            game.gs.areas.push(area, card);
+            assert!(
+                !game.player_view(KEY)["current_round"]
+                    .as_object()
+                    .expect("current_round object")
+                    .contains_key(field),
+                "face-down {joker_key} in {} must hide {field}",
+                area.name()
+            );
+            assert_extract_round_cards_hidden(
+                &extract_snapshot(&game),
+                &format!("face-down {joker_key} in {}", area.name()),
+            );
+            let card = game.gs.areas.card_mut(9003).expect("card");
+            card.facing = Facing::Front;
+            assert_eq!(
+                game.player_view(KEY)["current_round"].get(field),
+                Some(&round_card_expected(field)),
+                "face-up {joker_key} in {} must expose {field}",
+                area.name()
+            );
+            assert_extract_round_card(
+                &extract_snapshot(&game),
+                field,
+                &format!("face-up {joker_key} in {}", area.name()),
+            );
+        }
+    }
+
+    // Vendor shown() scans only Jokers/ShopJokers/PackCards; a joker placed elsewhere never
+    // exposes the round card in PlayerView or extract.
+    for area in [AreaId::ShopVouchers, AreaId::Consumables] {
+        let mut game = new_game("F1_OTHER_AREA");
         game.step(&Action::SelectBlind).expect("select blind");
         set_round_cards(&mut game);
-        let mut card = joker(9003, "j_idol");
-        card.facing = Facing::Back;
-        game.gs.areas.push(area, card);
+        game.gs.areas.push(area, joker(9004, "j_idol"));
         assert!(
             !game.player_view(KEY)["current_round"]
                 .as_object()
                 .expect("current_round object")
-                .contains_key("idol_card")
+                .contains_key("idol_card"),
+            "joker in {} must not expose idol_card",
+            area.name()
         );
-        let card = game.gs.areas.card_mut(9003).expect("card");
-        card.facing = Facing::Front;
-        assert_eq!(
-            game.player_view(KEY)["current_round"].get("idol_card"),
-            Some(&round_card_expected("idol_card"))
+        assert_extract_round_cards_hidden(
+            &extract_snapshot(&game),
+            &format!("joker in {}", area.name()),
         );
     }
 }

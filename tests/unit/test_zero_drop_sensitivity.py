@@ -1,8 +1,9 @@
 """Zero-drop public-state sensitivity, dead-slot scan, and F24 pointer mask contract.
 
 CPU-only. Uses the native Rust entity-token encoder via ``balatro_fsd._native`` (and the Python
-mirror where useful) on canonical snapshots. Production behavior is unchanged this phase:
-known gaps F1..F17 are pinned as explicit current-behavior contracts instead of xfail/skip.
+mirror where useful) on canonical snapshots. Remaining known gaps F2..F17 are pinned as
+explicit current-behavior contracts instead of xfail/skip; F1 (hidden RNG round-card leak) is
+sealed by conditional extraction mirroring PlayerView.
 """
 
 from __future__ import annotations
@@ -67,10 +68,6 @@ POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
 }
 
 KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
-    "F1": {
-        "severity": "P1",
-        "summary": "hidden RNG round-card leak (Idol/Mail-In/Ancient/Castle round fields)",
-    },
     "F2": {
         "severity": "P1",
         "summary": "joker public internal counters/targets missing from JokerView/ShopItemView",
@@ -294,11 +291,12 @@ def _base_snapshot() -> dict[str, Any]:
             "last_tarot_planet": "c_pluto",
             "round_played_hands": [True] * 12,
             "most_played_hand": "Flush",
-            "round_idol_suit": "Hearts",
-            "round_idol_rank": "Ace",
-            "round_mail_rank": "10",
-            "round_ancient_suit": "Spades",
-            "round_castle_suit": "Clubs",
+            # F1 sealed: no relevant joker is visible in this snapshot, so extract emits None.
+            "round_idol_suit": None,
+            "round_idol_rank": None,
+            "round_mail_rank": None,
+            "round_ancient_suit": None,
+            "round_castle_suit": None,
             "skips": 2,
             "hands_played": 10,
             "unused_discards": 3,
@@ -630,14 +628,15 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         self.assertIn(fid, POINTER_KNOWN_GAP_ALLOWLIST)
         self.assertTrue(condition, f"{fid} known-gap contract failed: {detail}")
 
-    def test_known_gap_allowlist_covers_f1_to_f17(self) -> None:
+    def test_known_gap_allowlist_covers_f2_to_f17(self) -> None:
         self.assertEqual(
             set(KNOWN_GAP_ALLOWLIST),
-            {f"F{i}" for i in range(1, 18)},
+            {f"F{i}" for i in range(2, 18)},
         )
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
         self.assertEqual(set(registry), set(KNOWN_GAP_ALLOWLIST))
+        self.assertNotIn("F1", registry)
         for fid, meta in KNOWN_GAP_ALLOWLIST.items():
             self.assertTrue(meta["summary"])
             self.assertEqual(registry[fid]["severity"], meta["severity"])
@@ -789,8 +788,35 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 f"(diff={_diff_keys(base_enc, mutated_enc)})",
             )
 
+    def test_f1_round_card_manifest_marks_mapped(self) -> None:
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        leaves = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
+        fields = {
+            (entry["struct"], entry["field"]): entry
+            for entry in manifest["schema_fields"]
+        }
+        for path in (
+            "current_round.idol_card.suit",
+            "current_round.idol_card.rank",
+            "current_round.mail_card.rank",
+            "current_round.ancient_card.suit",
+            "current_round.castle_card.suit",
+        ):
+            self.assertEqual(leaves[path]["status"], "mapped")
+            self.assertIsNone(leaves[path]["f_tag"])
+        for field in (
+            "round_idol_suit",
+            "round_idol_rank",
+            "round_mail_rank",
+            "round_ancient_suit",
+            "round_castle_suit",
+        ):
+            entry = fields[("StateSnapshot", field)]
+            self.assertEqual(entry["status"], "mapped")
+            self.assertIsNone(entry["f_tag"])
+
     @unittest.skipUnless(HAS_NATIVE_PHYSICS, "native physics_summary required")
-    def test_physics_summary_public_field_perturbations_and_f1_leak(self) -> None:
+    def test_physics_summary_public_field_perturbations_and_f1_gating(self) -> None:
         base = _base_snapshot()
         self.assertGreaterEqual(_native_module.physics_summary_version(), 2)
         base_p = list(
@@ -800,11 +826,6 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         self.assertGreater(max(base_p[50:64]), 0.0)
 
         slot_cases: list[tuple[str, Callable[[dict[str, Any]], None], set[int]]] = [
-            ("round_idol_suit", lambda s: s.update(round_idol_suit="Spades"), {34}),
-            ("round_idol_rank", lambda s: s.update(round_idol_rank="King"), {36}),
-            ("round_mail_rank", lambda s: s.update(round_mail_rank="Ace"), {38}),
-            ("round_ancient_suit", lambda s: s.update(round_ancient_suit="Clubs"), {40}),
-            ("round_castle_suit", lambda s: s.update(round_castle_suit="Hearts"), {42}),
             ("interest_amount", lambda s: s.update(interest_amount=5), {46}),
             ("rental_rate", lambda s: s.update(rental_rate=5), {47}),
             ("joker_rental", lambda s: s["jokers"][1].update(rental=False), {50, 52}),
@@ -846,17 +867,112 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 diffs & expected_slots,
                 f"{name}: expected physics_summary slot change in {expected_slots}, got {diffs}",
             )
-            if name.startswith("round_"):
-                # F1 known gap (P1): round-card physics slots are filled unconditionally
-                # even with no Idol/Mail-In/Ancient/Castle joker in the snapshot.
-                self._assert_known_gap(
-                    "F1",
-                    not any(
-                        j["key"] in ("j_idol", "j_mail", "j_ancient", "j_castle")
-                        for j in base["jokers"]
-                    ),
-                    f"{name} must be a no-joker hidden round value",
+
+        # F1 sealed: extract_snapshot emits round_* only while the matching joker is face-up
+        # in Jokers/ShopJokers/PackCards (vendor player_view::round_cards). physics_summary
+        # remains a pure StateSnapshot projection with dim 64 unchanged, so sealed no-joker
+        # snapshots leave slots 33..42 zero.
+        self.assertTrue(
+            all(
+                j["key"] not in ("j_idol", "j_mail", "j_ancient", "j_castle")
+                for j in base["jokers"]
+            ),
+            "base snapshot must not contain a relevant joker",
+        )
+        self.assertEqual(base_p[33:43], [0.0] * 10)
+
+        # Face-down relevant joker is represented in StateSnapshot as the hidden sentinel with
+        # round_* = None; absent or face-down jokers both keep F1 slots zero.
+        hidden = _mutate(
+            base,
+            lambda s: s["jokers"].append(
+                _joker_item(10, "hidden", name="Hidden Joker")
+            ),
+        )
+        hidden_out = list(
+            _native_module.physics_summary_json(
+                json.dumps(hidden), json.dumps(_combat_hint())
+            )
+        )
+        self.assertEqual(hidden_out[33:43], [0.0] * 10)
+
+        f1_cases: list[
+            tuple[str, dict[str, Any], str, dict[str, Any], dict[str, Any], set[int]]
+        ] = [
+            (
+                "idol",
+                _joker_item(10, "j_idol", name="The Idol"),
+                "j_idol",
+                {"round_idol_suit": "Hearts", "round_idol_rank": "Ace"},
+                {"round_idol_suit": "Spades", "round_idol_rank": "King"},
+                {33, 34, 35, 36},
+            ),
+            (
+                "mail",
+                _joker_item(10, "j_mail", name="Mail-In Rebate"),
+                "j_mail",
+                {"round_mail_rank": "10"},
+                {"round_mail_rank": "Ace"},
+                {37, 38},
+            ),
+            (
+                "ancient",
+                _joker_item(10, "j_ancient", name="Ancient Joker"),
+                "j_ancient",
+                {"round_ancient_suit": "Spades"},
+                {"round_ancient_suit": "Hearts"},
+                {39, 40},
+            ),
+            (
+                "castle",
+                _joker_item(10, "j_castle", name="Castle"),
+                "j_castle",
+                {"round_castle_suit": "Clubs"},
+                {"round_castle_suit": "Diamonds"},
+                {41, 42},
+            ),
+        ]
+        for name, joker, joker_key, fields, alt_fields, expected_slots in f1_cases:
+            visible = _mutate(
+                base,
+                lambda s, joker=joker, fields=fields: (
+                    s["jokers"].append(dict(joker)),
+                    s.update(fields),
+                ),
+            )
+            visible_out = list(
+                _native_module.physics_summary_json(
+                    json.dumps(visible), json.dumps(_combat_hint())
                 )
+            )
+            f1_diffs = {
+                i for i in range(33, 43) if visible_out[i] != base_p[i]
+            }
+            self.assertEqual(
+                f1_diffs,
+                expected_slots,
+                f"{name}: face-up {joker_key} must activate only its round-card slots",
+            )
+            valid_slots = {i for i in expected_slots if i % 2 == 1}
+            id_slots = expected_slots - valid_slots
+            for i in valid_slots:
+                self.assertEqual(visible_out[i], 1.0)
+            for i in id_slots:
+                self.assertGreater(visible_out[i], 0.0)
+
+            # Changing the public round value while the joker is face-up changes only the id
+            # slot, not the valid bit.
+            alt = _mutate(visible, lambda s, alt_fields=alt_fields: s.update(alt_fields))
+            alt_out = list(
+                _native_module.physics_summary_json(
+                    json.dumps(alt), json.dumps(_combat_hint())
+                )
+            )
+            self.assertEqual(
+                {i for i in expected_slots if alt_out[i] != visible_out[i]},
+                id_slots,
+                f"{name}: public value change must move only round-card id slots",
+            )
 
         # H3 economy/blind/joker-group slots are active under native build.
         combat_off = list(_native_module.physics_summary_json(json.dumps(base), None))
@@ -1775,6 +1891,27 @@ def _dead_slot_corpus() -> list[dict[str, Any]]:
         s["shop_items"][0]["rental"] = True
 
     add(mutate_interest_loss)
+
+    # F1: round-card physics slots are active only while the matching joker is face-up in
+    # Jokers/ShopJokers/PackCards (keeps slots 33..42 out of the dead-slot scan).
+    def mutate_round_cards_visible(s: dict[str, Any]) -> None:
+        s["jokers"] = [
+            _joker_item(0, "j_idol", name="The Idol"),
+            _joker_item(1, "j_mail", name="Mail-In Rebate"),
+            _joker_item(2, "j_ancient", name="Ancient Joker"),
+            _joker_item(3, "j_castle", name="Castle"),
+        ]
+        s.update(
+            {
+                "round_idol_suit": "Hearts",
+                "round_idol_rank": "Ace",
+                "round_mail_rank": "10",
+                "round_ancient_suit": "Spades",
+                "round_castle_suit": "Clubs",
+            }
+        )
+
+    add(mutate_round_cards_visible)
     return corpus
 
 

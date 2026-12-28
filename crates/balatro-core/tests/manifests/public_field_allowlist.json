@@ -1,12 +1,12 @@
 {
   "format": "zero_drop.public_field_allowlist/1",
   "schema_version": "1.0.0",
-  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). known_gap_* entries require an F1..F17 registry tag. Production code is unchanged; known gaps are pinned current behavior.",
+  "description": "Zero-drop contract allowlist for public jackdaw.player_view/1 leaves and balatro-core schema.rs fields. Every leaf observed from representative Game states must match exactly one entry; every entry must be observed (no stale entries). known_gap_* entries require an F2..F17 registry tag (F1 hidden RNG round-card leak is sealed by conditional extraction mirroring PlayerView). Remaining known gaps are pinned current behavior.",
   "classification_rules": {
     "mapped": "PlayerView leaf is represented (exactly or via documented derivation/aggregation) in StateSnapshot/extraction.",
     "intentional_omit": "Public presentation/tracking metadata, non-applicable null placeholders, or face-down placeholders intentionally not part of the state/observation schema.",
-    "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F1..F17; pinned current behavior.",
-    "known_gap_p2": "Public PlayerView leaf dropped or lossy with P2 audit finding tag F1..F17; pinned current behavior."
+    "known_gap_p1": "Public PlayerView leaf dropped, hidden-visibility-leaking, or lossy with P1 audit finding tag F2..F17; pinned current behavior.",
+    "known_gap_p2": "Public PlayerView leaf dropped or lossy with P2 audit finding tag F2..F17; pinned current behavior."
   },
   "non_key_source_literals": [
     "jackdaw.player_view/1",
@@ -398,9 +398,9 @@
     },
     {
       "path": "current_round.ancient_card.suit",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs mirrors this gating and emits None otherwise (F1 sealed)"
     },
     {
       "path": "current_round.cash_out",
@@ -410,9 +410,9 @@
     },
     {
       "path": "current_round.castle_card.suit",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs mirrors this gating and emits None otherwise (F1 sealed)"
     },
     {
       "path": "current_round.discards_left",
@@ -446,21 +446,21 @@
     },
     {
       "path": "current_round.idol_card.rank",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs mirrors this gating and emits None otherwise (F1 sealed)"
     },
     {
       "path": "current_round.idol_card.suit",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs mirrors this gating and emits None otherwise (F1 sealed)"
     },
     {
       "path": "current_round.mail_card.rank",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 extracts unconditionally (hidden RNG leak)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "PlayerView exposes this round card only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs mirrors this gating and emits None otherwise (F1 sealed)"
     },
     {
       "path": "current_round.reroll_cost",
@@ -3420,37 +3420,37 @@
     {
       "struct": "StateSnapshot",
       "field": "round_idol_suit",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "conditionally extracted only when The Idol joker is face-up in Jokers/ShopJokers/PackCards per PlayerView round_cards; None otherwise (F1 sealed)"
     },
     {
       "struct": "StateSnapshot",
       "field": "round_idol_rank",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "conditionally extracted only when The Idol joker is face-up in Jokers/ShopJokers/PackCards per PlayerView round_cards; None otherwise (F1 sealed)"
     },
     {
       "struct": "StateSnapshot",
       "field": "round_mail_rank",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "conditionally extracted only when Mail-In Rebate joker is face-up in Jokers/ShopJokers/PackCards per PlayerView round_cards; None otherwise (F1 sealed)"
     },
     {
       "struct": "StateSnapshot",
       "field": "round_ancient_suit",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "conditionally extracted only when Ancient Joker is face-up in Jokers/ShopJokers/PackCards per PlayerView round_cards; None otherwise (F1 sealed)"
     },
     {
       "struct": "StateSnapshot",
       "field": "round_castle_suit",
-      "status": "known_gap_p1",
-      "f_tag": "F1",
-      "note": "extracted unconditionally from hidden current_round state; PlayerView only exposes it when the matching joker is face-up (F1)"
+      "status": "mapped",
+      "f_tag": null,
+      "note": "conditionally extracted only when Castle joker is face-up in Jokers/ShopJokers/PackCards per PlayerView round_cards; None otherwise (F1 sealed)"
     },
     {
       "struct": "StateSnapshot",
@@ -3853,16 +3853,6 @@
     }
   ],
   "known_gap_registry": [
-    {
-      "id": "F1",
-      "severity": "P1",
-      "title": "hidden RNG round-card leak",
-      "summary": "PlayerView exposes Idol/Mail-In/Ancient/Castle round card values only while the matching joker is visible face-up (player_view.rs:270-300); extract.rs:628-635 and physics_summary.rs:269-298 fill round_idol/mail/ancient/castle unconditionally.",
-      "tests": [
-        "crates/balatro-core/tests/public_field_contract.rs::f1_round_card_visibility_contract",
-        "tests/unit/test_zero_drop_sensitivity.py"
-      ]
-    },
     {
       "id": "F2",
       "severity": "P1",
