@@ -316,6 +316,8 @@ def build_pipeline_plan(
     reset_exit_schedule: bool | None = None,
     obs_version: str | None = None,
     allow_v9_to_v10_warmstart: bool | None = None,
+    allow_v9_to_v11_warmstart: bool | None = None,
+    allow_v10_to_v11_warmstart: bool | None = None,
     torch_module: Any | None = None,
 ) -> dict[str, Any]:
     """Build the deterministic pipeline plan without touching disk.
@@ -362,6 +364,21 @@ def build_pipeline_plan(
         if allow_v9_to_v10_warmstart is not None
         else False
     )
+    warm_v9_to_v11 = (
+        bool(allow_v9_to_v11_warmstart)
+        if allow_v9_to_v11_warmstart is not None
+        else False
+    )
+    warm_v10_to_v11 = (
+        bool(allow_v10_to_v11_warmstart)
+        if allow_v10_to_v11_warmstart is not None
+        else False
+    )
+    warm_flags = [
+        *(["--allow-v9-to-v10-warmstart"] if warm_v9_to_v10 else []),
+        *(["--allow-v9-to-v11-warmstart"] if warm_v9_to_v11 else []),
+        *(["--allow-v10-to-v11-warmstart"] if warm_v10_to_v11 else []),
+    ]
 
     v39c_preset = is_v39c_preset(preset_name)
     v39c_requested = bool(
@@ -691,11 +708,7 @@ def build_pipeline_plan(
                 *direct_train_flags,
                 "--obs-version",
                 resolved_obs_version,
-                *(
-                    ["--allow-v9-to-v10-warmstart"]
-                    if warm_v9_to_v10
-                    else []
-                ),
+                *warm_flags,
             ]
             train_cmd = _stage_cmd(
                 "scripts/train_token_ppo.py",
@@ -728,9 +741,7 @@ def build_pipeline_plan(
                 if reset_exit_schedule_enabled
                 else []
             )
-            converge_warm_flags = (
-                ["--allow-v9-to-v10-warmstart"] if warm_v9_to_v10 else []
-            )
+            converge_warm_flags = list(warm_flags)
             train_cmd = _stage_cmd(
                 "scripts/run_v32a_converge.py",
                 "--start-segment",
@@ -836,6 +847,8 @@ def build_pipeline_plan(
         "reset_exit_schedule": reset_exit_schedule_enabled,
         "obs_version": resolved_obs_version,
         "allow_v9_to_v10_warmstart": warm_v9_to_v10,
+        "allow_v9_to_v11_warmstart": warm_v9_to_v11,
+        "allow_v10_to_v11_warmstart": warm_v10_to_v11,
         **fighting,
         "exit_dataset_train_arg": exit_dataset_arg,
         "train_override_flags": list(direct_train_flags),
@@ -871,6 +884,8 @@ def build_pipeline_plan(
         "reset_exit_schedule": reset_exit_schedule_enabled,
         "obs_version": resolved_obs_version,
         "allow_v9_to_v10_warmstart": warm_v9_to_v10,
+        "allow_v9_to_v11_warmstart": warm_v9_to_v11,
+        "allow_v10_to_v11_warmstart": warm_v10_to_v11,
         "defaults": dict(STANDARD_DEFAULTS),
         "resolved": resolved,
         "resolved_config": resolved,
@@ -1115,6 +1130,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--allow-v9-to-v11-warmstart",
+        action="store_true",
+        help=(
+            "Allow v9_all_deck checkpoint warm-start into v11_zero_drop_p2 training "
+            "(zero-pads appended group and global projection columns)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-v10-to-v11-warmstart",
+        action="store_true",
+        help=(
+            "Allow v10_zero_drop checkpoint warm-start into v11_zero_drop_p2 training "
+            "(zero-pads only global_proj.0.weight columns 211..252)."
+        ),
+    )
+    parser.add_argument(
         "--seeds-start",
         type=int,
         default=DEFAULT_SEEDS_START,
@@ -1315,6 +1346,12 @@ def main(argv: list[str] | None = None) -> int:
             reset_exit_schedule=args.reset_exit_schedule,
             obs_version=args.obs_version,
             allow_v9_to_v10_warmstart=bool(args.allow_v9_to_v10_warmstart),
+            allow_v9_to_v11_warmstart=bool(
+                getattr(args, "allow_v9_to_v11_warmstart", False)
+            ),
+            allow_v10_to_v11_warmstart=bool(
+                getattr(args, "allow_v10_to_v11_warmstart", False)
+            ),
             loss_terminal_score_coef=args.loss_terminal_score_coef,
             value_v_min=args.value_v_min,
             critic_warmup_updates=args.critic_warmup_updates,

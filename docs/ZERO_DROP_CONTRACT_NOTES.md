@@ -1,9 +1,10 @@
-# Zero-Drop Contract Notes (F1 Verification Memo)
+# Zero-Drop Contract Notes
 
-Scope: read-only verification of public-state visibility for the four joker-named round card
-values. F1 was confirmed as a P1 hidden RNG leak in the verification phase and is sealed in
-this fix commit; other zero-drop findings (F2..F17) and production paths outside F1 remain
-unchanged. `vendor/jackdaw-balatro` stays byte-identical (0 diff).
+Scope: cumulative public-state visibility and extraction contract for the Engine↔Model
+zero-drop audit. F1 (P1 round-card visibility leak), F2/F3/F8 (P1 public ability/pack/orbital
+fields), and F6/F10 (P2 round/usage scalars + `last_tarot_planet` one-hot) are sealed/mapped;
+the remaining OPTIONAL_LOW known gaps and explicit exclusions are documented below.
+`vendor/jackdaw-balatro` stays byte-identical (0 diff).
 
 ## F1: Idol / Mail-In Rebate / Ancient Joker / Castle round-card visibility
 
@@ -129,3 +130,101 @@ remain frozen bit-for-bit so legacy checkpoints and goldens are unaffected.
   snapshot through native `encode_entity_tokens_json(..., "v10_zero_drop", ...)`.
 - `load_token_checkpoint` records `zero_padded_groups` metadata for v8->v10 warm-start;
   `_clamp_finite` preserves IEEE `-0.0` exactly like Rust `f64::clamp` (bitwise parity test).
+
+## F6 / F10 P2 closure and `v11_zero_drop_p2` layout (Stage 2B)
+
+F6 (round/usage public counters) and F10 (`last_tarot_planet` key identity) are mapped in the
+opt-in append-only observation version `v11_zero_drop_p2` (alias `v11`). Defaults stay unchanged
+(`v7` default; `v11_zero_drop_p2` is opt-in).
+
+### Schema / Public-State-Only extraction (F6)
+
+Seven public `StateSnapshot` fields (`#[serde(default)]`, Rust/Python JSON 1:1 via fixtures):
+
+| StateSnapshot field | Public source (`jackdaw_core::Game`) | v11 GLOBAL slot |
+| --- | --- | ---: |
+| `round_hands_played` | `gs.current_round.hands_played` | 211 |
+| `round_discards_used` | `gs.current_round.discards_used` | 212 |
+| `round_cash_out` | `gs.sim.pending_cashout` | 213 |
+| `usage_tarot` | `gs.consumeable_usage.totals["tarot"]` | 214 |
+| `usage_planet` | `gs.consumeable_usage.totals["planet"]` | 215 |
+| `usage_spectral` | `gs.consumeable_usage.totals["spectral"]` | 216 |
+| `usage_all` | `gs.consumeable_usage.totals["all"]` | 217 |
+
+All seven mirror public `PlayerView` `current_round` counters / `cash_out` and the public
+`consumeable_usage` totals map; no hidden RNG, draw order, or unrevealed data is consulted.
+Counters use `max(0.0) as u32` truncation in extraction (same convention as `hands_left` /
+`discards_left`); `round_cash_out` stays `f64`.
+
+### `v11_zero_drop_p2` token layout (append-only GLOBAL only)
+
+- `GLOBAL_TOKEN_DIM_V11 = 252` (`211 -> 252`, +41). `v9`/`v10` prefixes `GLOBAL[0..211]`
+  remain bit-exact, including the original `GLOBAL[176]` `last_tarot_planet` presence boolean.
+- No token slots added (`TOKEN_SEQ_LEN = 49`, `ENTITY_SLOTS = 48`); group dims and flat group
+  layout are identical to v10 (`GROUP_FLAT_DIM_V11 = 1497`,
+  `offsets = [0,128,558,562,914,1154,1232,1316,1416,1449,1497]`); `physics_summary` stays
+  64-d unchanged. Only `GLOBAL[211..252]` is appended (F6 7 + F10 34).
+- F6 normalization (Rust/Python bit-exact, bounded):
+  - `round_hands_played / 8` clamped `[0, 2]`
+  - `round_discards_used / 6` clamped `[0, 2]`
+  - `log1p(max(round_cash_out, 0)) / 4` clamped `[0, 3]`
+  - `log1p(usage_*) / 4` clamped `[0, 3]` for `tarot`, `planet`, `spectral`, `all`
+- F10 `last_tarot_planet` canonical one-hot at `GLOBAL[218..252]` (34 dims, canonical order =
+  22 Tarot then 12 Planet, matching repo consumable key spellings incl. `c_heirophant`):
+  - Tarot: `c_fool, c_magician, c_high_priestess, c_empress, c_emperor, c_heirophant,
+    c_lovers, c_chariot, c_justice, c_hermit, c_wheel_of_fortune, c_strength, c_hanged_man,
+    c_death, c_temperance, c_devil, c_tower, c_star, c_moon, c_sun, c_judgement, c_world`
+  - Planet: `c_pluto, c_mercury, c_uranus, c_venus, c_saturn, c_jupiter, c_earth, c_mars,
+    c_neptune, c_planet_x, c_ceres, c_eris`
+  - Unknown/non-Tarot/Planet keys (e.g. Spectral) and `None` leave all 34 dims zero; `g[176]`
+    presence remains unchanged in the prefix.
+
+Rust `TokenVersion::V11ZeroDropP2` / Python `normalize_obs_version` are registered in the
+SSOT (`obs_versions.py` + `token_encoder.rs`); CLI choices, token encoders, checkpoint/model
+config, pipeline/converge drivers, audits, exit dataset validator, and eval scripts consume
+the SSOT and accept `v11_zero_drop_p2` automatically.
+
+### Warm-start (strict opt-in, function-preserving)
+
+- `--allow-v9-to-v11-warmstart` (`allow_v9_to_v11_warmstart`): v9 -> v11 widens v9->v10 group
+  projection columns (jokers/shop/pack/boss) and `global_proj.0.weight` `211 -> 252` to exact
+  `0.0`; existing columns/keys/group weights are bit-identical except appended zero columns.
+- `--allow-v10-to-v11-warmstart` (`allow_v10_to_v11_warmstart`): v10 -> v11 widens only
+  `global_proj.0.weight` new columns `[:, 211:252]` to exact `0.0`; group weights/keys are
+  unchanged (`adapt_v10_state_dict_to_v11`).
+- v8 -> v11 requires the three sequential flags (`allow_v8_to_v9_warmstart` +
+  `allow_v9_to_v10_warmstart` + `allow_v10_to_v11_warmstart`). Existing v8->v9, v8->v10 and
+  v9->v10 strict/opt-in behavior is preserved; missing flags fail fast with
+  `ObsVersionMismatchError`/`ValueError`.
+- Warm-start metadata is recorded under `online_state["warm_start"]` with `from`, `to`,
+  `zero_padded_global_columns`, `group_dims_from/to`, `zero_padded_groups`, and
+  `optimizer_reset: true` (optimizer is freshly created/reset as in the existing pattern).
+- Step-0 parity tests use synthetic pointer_v1 + subset scorer + p_win checkpoints and
+  arbitrary non-zero F6/F10 inputs, proving `policy_logits`, `value`, `p_win_prob`,
+  `pointer_entity_logits`, `play_subset_logits`, `disc_subset_logits` parity (`<=1e-6`) for
+  both v9->v11 and v10->v11.
+
+### P2 allowlist closure (`public_field_allowlist.json` / `unrepresentable_actions.json`)
+
+- Sealed/mapped: F1, F2, F3, F6, F8, F10.
+- `EXPLICIT_EXCLUDE` closed with `mapped`/`intentional_omit` statuses + rationale (no f_tag):
+  - Field allowlist (`explicit_exclude_registry`): **F4** (intentional_omit), **F9**
+    (intentional_omit), **F11** (mapped), **F13** (intentional_omit), **F14**
+    (intentional_omit), **F15** (intentional_omit). Corresponding `player_view_leaves`
+    entries were reclassified (F4/F9/F15/F6 leftovers -> `intentional_omit`; F6 mapped paths
+    `current_round.hands_played/discards_used/cash_out`, `consumable_usage.*` -> `mapped`;
+    new 7 schema fields -> `mapped`).
+  - Pointer manifest (`unrepresentable_actions.json`): **F18, F19, F20, F21, F22, F23, F25,
+    F26** marked `status: intentional_omit` + rationale (behavior still contract-pinned).
+- OPTIONAL_LOW remaining known gaps (`known_gap_registry` with `priority: OPTIONAL_LOW`):
+  **F5, F7, F12, F16, F17**.
+- **F24** (shop-overflow Rust/Python pointer action-type mask divergence) intentionally
+  remains the single pointer `known_gap_p2`; zero-entity masks are aligned.
+
+`crates/balatro-core/tests/public_field_contract.rs` validates the closure registry and
+F6/F10 extraction+encoding; `tests/unit/test_zero_drop_sensitivity.py` verifies F6 7-field
+mutation only affects v11 appended slots, F10 34 key one-hots / None all-zero, v9/v10 prefix
+bit-exactness, and extends the dead-slot corpus with all F6 fields + 34 keys. Fixtures were
+regenerated (`cargo run -p balatro-infer --features legacy-heuristic -- --export-fixtures
+tests/fixtures`), and `scripts/verify_solver_signoff.py` checks v8/v9/v10/v11 parity
+`max_abs_diff = 0.0` with v11 global/group prefix checks.

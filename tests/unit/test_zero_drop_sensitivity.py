@@ -1,9 +1,11 @@
 """Zero-drop public-state sensitivity, dead-slot scan, and F24 pointer mask contract.
 
 CPU-only. Uses the native Rust entity-token encoder via ``balatro_fsd._native`` (and the Python
-mirror where useful) on canonical snapshots. Remaining known gaps F4..F17 are pinned as
-explicit current-behavior contracts instead of xfail/skip; F1 (hidden RNG round-card leak) and
-F2/F3/F8 P1 public-field gaps are sealed (v10_zero_drop appends their public state fields).
+mirror where useful) on canonical snapshots. F1 (hidden RNG round-card leak), F2/F3/F8 (P1
+fields), and F6/F10 (v11_zero_drop_p2 round/usage scalars + last_tarot_planet one-hot) are
+sealed/mapped. EXPLICIT_EXCLUDE tags F4/F9/F11/F13/F14/F15 are closed with
+mapped/intentional_omit statuses; F5/F7/F12/F16/F17 remain OPTIONAL_LOW known gaps pinned as
+explicit current-behavior contracts instead of xfail/skip.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import math
 import struct as _struct
 import unittest
 from collections.abc import Callable
@@ -18,24 +21,35 @@ from pathlib import Path
 from typing import Any
 
 from balatro_fsd.schema import REQUIRED_MASK_KEYS, REQUIRED_SNAPSHOT_KEYS
+from balatro_fsd.training.obs_versions import obs_layout_for_version
 from balatro_fsd.training.token_encoder import (
     BOSS_ORBITAL_FEAT_DIM,
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
     GLOBAL_TOKEN_DIM_V10,
+    GLOBAL_TOKEN_DIM_V11,
     GROUP_DIMS_V8,
     GROUP_DIMS_V10,
+    GROUP_DIMS_V11,
     GROUP_FLAT_DIM_V10,
+    GROUP_FLAT_DIM_V11,
     GROUP_FLAT_OFFSETS_V10,
+    GROUP_FLAT_OFFSETS_V11,
     GROUP_MAX_SLOTS,
     JOKER_ABILITY_FEAT_DIM,
     OBS_VERSION_V10,
+    OBS_VERSION_V11,
     PACK_JOKER_FUNC_FEAT_DIM,
     PHYSICS_SUMMARY_DIM,
     POKER_HAND_NAMES,
     TOKEN_GROUPS,
     V9_DECK_KEYS,
+    V11_LAST_TAROT_PLANET_DIM,
+    V11_LAST_TAROT_PLANET_KEYS,
+    V11_PLANET_KEYS,
+    V11_ROUND_USAGE_FEAT_DIM,
+    V11_TAROT_KEYS,
     encode_entity_tokens,
     group_dims_for_version,
     group_flat_dim_for_version,
@@ -78,19 +92,20 @@ POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
 }
 
 KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
-    "F4": {"severity": "P2", "summary": "consumable edition missing from schema/token encoder"},
     "F5": {"severity": "P2", "summary": "entity slot caps truncate excess public entities"},
-    "F6": {"severity": "P2", "summary": "many public PlayerView fields not extracted"},
     "F7": {"severity": "P2", "summary": "deck card-level details/discard composition loss"},
-    "F9": {"severity": "P2", "summary": "card meta loss"},
-    "F10": {"severity": "P2", "summary": "last_tarot_planet boolean only"},
-    "F11": {"severity": "P2", "summary": "version/global/H3 mask gaps"},
     "F12": {"severity": "P2", "summary": "numeric clamps"},
-    "F13": {"severity": "P2", "summary": "always-zero/dead feature slots"},
-    "F14": {"severity": "P2", "summary": "Lua bridge/schema required subset"},
-    "F15": {"severity": "P2", "summary": "deck(remaining) vs extract deck-summary mismatch"},
     "F16": {"severity": "P2", "summary": "tag slot attribution/duplicates collapse in tags token"},
     "F17": {"severity": "P2", "summary": "scaling joker key list/counter mixing"},
+}
+
+EXPLICIT_EXCLUDE_ALLOWLIST: dict[str, dict[str, str]] = {
+    "F4": {"status": "intentional_omit", "summary": "consumable edition omitted"},
+    "F9": {"status": "intentional_omit", "summary": "card meta fields omitted"},
+    "F11": {"status": "mapped", "summary": "deck/economy globals mapped in v9+ layout"},
+    "F13": {"status": "intentional_omit", "summary": "legacy dead slots frozen in prefixes"},
+    "F14": {"status": "intentional_omit", "summary": "Lua bridge required subset"},
+    "F15": {"status": "intentional_omit", "summary": "deck remaining semantic mismatch excluded"},
 }
 
 # Explicit dead-slot allowlist: version -> group -> feature index -> audit tag.
@@ -122,6 +137,15 @@ DEAD_SLOT_ALLOWLIST: dict[str, dict[str, dict[int, str]]] = {
         },
     },
     "v10_zero_drop": {
+        "global": {},
+        "groups": {
+            "jokers": {14: "F13"},
+            "pack": {14: "F13"},
+            "deck_summary": {44: "F13", 45: "F13", 46: "F13", 47: "F13"},
+            "boss": {63: "F13"},
+        },
+    },
+    "v11_zero_drop_p2": {
         "global": {},
         "groups": {
             "jokers": {14: "F13"},
@@ -645,17 +669,37 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 float(py_v), float(native_v), places=6, msg=f"f32 parity mismatch at {idx}"
             )
 
-    def test_known_gap_allowlist_covers_f4_to_f17(self) -> None:
-        expected = {f"F{i}" for i in (4, 5, 6, 7)} | {f"F{i}" for i in range(9, 18)}
+    def test_known_gap_allowlist_covers_optional_low_and_explicit_exclude(self) -> None:
+        expected = {"F5", "F7", "F12", "F16", "F17"}
         self.assertEqual(set(KNOWN_GAP_ALLOWLIST), expected)
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
         self.assertEqual(set(registry), set(KNOWN_GAP_ALLOWLIST))
-        for resolved in ("F1", "F2", "F3", "F8"):
-            self.assertNotIn(resolved, registry)
         for fid, meta in KNOWN_GAP_ALLOWLIST.items():
             self.assertTrue(meta["summary"])
             self.assertEqual(registry[fid]["severity"], meta["severity"])
+            self.assertEqual(registry[fid]["priority"], "OPTIONAL_LOW")
+        explicit = {
+            entry["id"]: entry
+            for entry in manifest["explicit_exclude_registry"]
+        }
+        self.assertEqual(set(explicit), set(EXPLICIT_EXCLUDE_ALLOWLIST))
+        for fid, meta in EXPLICIT_EXCLUDE_ALLOWLIST.items():
+            self.assertEqual(explicit[fid]["status"], meta["status"])
+            self.assertTrue(explicit[fid]["rationale"].strip())
+            self.assertNotIn(fid, registry)
+        closed_tags = set(EXPLICIT_EXCLUDE_ALLOWLIST) | {
+            "F1",
+            "F2",
+            "F3",
+            "F6",
+            "F8",
+            "F10",
+        }
+        for entry in manifest["player_view_leaves"] + manifest["schema_fields"]:
+            self.assertNotIn(entry.get("f_tag"), closed_tags, entry)
+            if entry["status"] == "intentional_omit":
+                self.assertTrue(str(entry.get("note", "")).strip(), entry)
 
     def test_public_field_perturbations_change_observations(self) -> None:
         base = _base_snapshot()
@@ -900,6 +944,69 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             self.assertIsNone(fields[(struct, field)]["f_tag"])
         registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
         for resolved in ("F2", "F3", "F8"):
+            self.assertNotIn(resolved, registry)
+
+    def test_v11_zero_drop_p2_layout_prefix_parity_and_manifest(self) -> None:
+        self.assertEqual(OBS_VERSION_V11, "v11_zero_drop_p2")
+        self.assertEqual(GLOBAL_TOKEN_DIM_V11, 252)
+        self.assertEqual(GLOBAL_TOKEN_DIM_V11, GLOBAL_TOKEN_DIM_V10 + 7 + 34)
+        self.assertEqual(V11_ROUND_USAGE_FEAT_DIM, 7)
+        self.assertEqual(V11_LAST_TAROT_PLANET_DIM, 34)
+        self.assertEqual(len(V11_TAROT_KEYS), 22)
+        self.assertEqual(len(V11_PLANET_KEYS), 12)
+        self.assertEqual(GROUP_DIMS_V11, GROUP_DIMS_V10)
+        self.assertEqual(GROUP_FLAT_DIM_V11, GROUP_FLAT_DIM_V10)
+        self.assertEqual(GROUP_FLAT_OFFSETS_V11, GROUP_FLAT_OFFSETS_V10)
+        self.assertEqual(GROUP_FLAT_DIM_V11, 1497)
+        self.assertEqual(
+            group_flat_dim_for_version("v11_zero_drop_p2"), GROUP_FLAT_DIM_V11
+        )
+        self.assertEqual(group_dims_for_version("v11_zero_drop_p2"), GROUP_DIMS_V11)
+        layout = obs_layout_for_version("v11_zero_drop_p2")
+        self.assertEqual(layout.global_token_dim, 252)
+        self.assertEqual(layout.group_flat_dim, 1497)
+        self.assertEqual(layout.group_dims, GROUP_DIMS_V10)
+        # No new token slots: 49 tokens preserved.
+        self.assertEqual(layout.group_flat_offsets[-1], 1497)
+        base = _base_snapshot()
+        v10 = _decode_native(base, "v10_zero_drop")
+        v11 = _decode_native(base, "v11_zero_drop_p2")
+        self.assertEqual(len(v10["global"]), GLOBAL_TOKEN_DIM_V10)
+        self.assertEqual(len(v11["global"]), GLOBAL_TOKEN_DIM_V11)
+        self.assertEqual(
+            b"".join(_struct.pack("<f", v) for v in v11["global"][:GLOBAL_TOKEN_DIM_V10]),
+            b"".join(_struct.pack("<f", v) for v in v10["global"]),
+        )
+        self.assertEqual(v11["group_flat"], v10["group_flat"])
+        self.assertEqual(v11["cat_ids"], v10["cat_ids"])
+        self.assertEqual(v11["pad_mask"], v10["pad_mask"])
+        self.assertEqual(len(v11["pad_mask"]), 49)
+        self.assertEqual(len(v11["cat_ids"]), 48 * 7)
+        # Prefix groups are bit-exact in float32 bit patterns.
+        v11_group_bits = b"".join(_struct.pack("<f", v) for v in v11["group_flat"])
+        v10_group_bits = b"".join(_struct.pack("<f", v) for v in v10["group_flat"])
+        self.assertEqual(v11_group_bits, v10_group_bits)
+
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        fields = {
+            (entry["struct"], entry["field"]): entry
+            for entry in manifest["schema_fields"]
+        }
+        for field in (
+            "round_hands_played",
+            "round_discards_used",
+            "round_cash_out",
+            "usage_tarot",
+            "usage_planet",
+            "usage_spectral",
+            "usage_all",
+        ):
+            self.assertEqual(
+                fields[("StateSnapshot", field)]["status"], "mapped", field
+            )
+            self.assertIsNone(fields[("StateSnapshot", field)]["f_tag"], field)
+        registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
+        for resolved in ("F4", "F6", "F9", "F10", "F11", "F13", "F14", "F15"):
             self.assertNotIn(resolved, registry)
 
     def test_v10_negative_zero_bitwise_parity(self) -> None:
@@ -1296,7 +1403,7 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             py_after["groups"]["pack"][0][15:], pack_after[15:]
         )
 
-    def test_f4_consumable_edition_known_gap(self) -> None:
+    def test_f4_consumable_edition_explicit_exclude(self) -> None:
         base = _base_snapshot()
         before = _decode_native(base)
         py_before = encode_entity_tokens(base, obs_version="v8_physics")
@@ -1306,11 +1413,17 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         )
         after = _decode_native(mutated)
         py_after = encode_entity_tokens(mutated, obs_version="v8_physics")
-        self._assert_known_gap(
-            "F4",
-            not _changed(before, after) and py_before == py_after,
-            "ConsumableView has no edition field; PlayerView consumable edition is dropped",
+        self.assertTrue(not _changed(before, after) and py_before == py_after)
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "F4", {e["id"] for e in manifest["known_gap_registry"]}
         )
+        explicit = {e["id"]: e for e in manifest["explicit_exclude_registry"]}
+        self.assertEqual(explicit["F4"]["status"], "intentional_omit")
+        entries = {e["path"]: e for e in manifest["player_view_leaves"]}
+        self.assertEqual(entries["consumables[].edition"]["status"], "intentional_omit")
+        self.assertIsNone(entries["consumables[].edition"]["f_tag"])
+        self.assertIn("F4", entries["consumables[].edition"]["note"])
 
     def test_f5_slot_cap_truncation_known_gap(self) -> None:
         base = _base_snapshot()
@@ -1412,11 +1525,63 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 "features/cats/pad (global count scalars may still move)",
             )
 
-    def test_f6_player_view_unmapped_fields_known_gap(self) -> None:
+    def test_f6_round_usage_fields_mapped_in_v11(self) -> None:
         base = _base_snapshot()
-        before = _decode_native(base)
+        v10_before = _decode_native(base, "v10_zero_drop")
+        v11_before = _decode_native(base, "v11_zero_drop_p2")
+        self.assertEqual(len(v11_before["global"]), GLOBAL_TOKEN_DIM_V11)
+        self.assertEqual(v11_before["global"][:GLOBAL_TOKEN_DIM_V10], v10_before["global"])
+        f6_fields: tuple[tuple[str, Any, int, float], ...] = (
+            ("round_hands_played", 5, 211, 5.0 / 8.0),
+            ("round_discards_used", 3, 212, 3.0 / 6.0),
+            ("round_cash_out", 12.0, 213, math.log1p(12.0) / 4.0),
+            ("usage_tarot", 1, 214, math.log1p(1.0) / 4.0),
+            ("usage_planet", 2, 215, math.log1p(2.0) / 4.0),
+            ("usage_spectral", 3, 216, math.log1p(3.0) / 4.0),
+            ("usage_all", 6, 217, math.log1p(6.0) / 4.0),
+        )
+        for field_name, value, idx, expected in f6_fields:
+            mutated = _mutate(
+                base,
+                lambda s, f=field_name, v=value: s.update({f: v}),
+            )
+            v10_after = _decode_native(mutated, "v10_zero_drop")
+            v11_after = _decode_native(mutated, "v11_zero_drop_p2")
+            self.assertEqual(v10_before["global"], v10_after["global"], field_name)
+            self.assertEqual(
+                v11_before["global"][:GLOBAL_TOKEN_DIM_V10],
+                v11_after["global"][:GLOBAL_TOKEN_DIM_V10],
+                field_name,
+            )
+            self.assertAlmostEqual(
+                v11_after["global"][idx], expected, places=5, msg=field_name
+            )
+            for other in range(211, 218):
+                if other != idx:
+                    self.assertEqual(v11_after["global"][other], 0.0, field_name)
+            py = encode_entity_tokens(mutated, obs_version="v11_zero_drop_p2")
+            self._assert_f32_close(py["global"], v11_after["global"])
 
-        def mutate(s: dict[str, Any]) -> None:
+        # Saturation bounds are bounded to [0,2] / [0,3].
+        saturated = _mutate(
+            base,
+            lambda s: s.update(
+                {
+                    "round_hands_played": 99,
+                    "round_discards_used": 99,
+                    "round_cash_out": 1.0e9,
+                    "usage_all": 1_000_000,
+                }
+            ),
+        )
+        enc_sat = _decode_native(saturated, "v11_zero_drop_p2")
+        self.assertEqual(enc_sat["global"][211], 2.0)
+        self.assertEqual(enc_sat["global"][212], 2.0)
+        self.assertEqual(enc_sat["global"][213], 3.0)
+        self.assertEqual(enc_sat["global"][217], 3.0)
+
+        # Remaining F6 PlayerView-only fields stay intentionally ignored.
+        def mutate_legacy(s: dict[str, Any]) -> None:
             s.update(
                 {
                     "challenge": "c_omelette_1",
@@ -1426,9 +1591,6 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                     "probabilities_normal": 2,
                     "last_hand_played": "Flush",
                     "boss_rerolled": True,
-                    "discards_used": 3,
-                    "cash_out": 12,
-                    "consumable_usage": {"planet": 2},
                     "last_score": {"hand_type": "Flush", "chips": 10, "mult": 2},
                     "last_play": {"hand": "Flush", "played": [1, 2]},
                 }
@@ -1436,26 +1598,53 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             s["blind"].update({"mult": 2.0, "dollars": 3.0})
             s["poker_hands"][0]["visible"] = False
 
-        after = _decode_native(_mutate(base, mutate))
-        self._assert_known_gap(
-            "F6",
-            not _changed(before, after),
-            "PlayerView-only fields absent from StateSnapshot are ignored by encoding",
-        )
+        ignored = _decode_native(_mutate(base, mutate_legacy), "v11_zero_drop_p2")
+        self.assertEqual(v11_before["global"], ignored["global"])
+        self.assertEqual(v11_before["group_flat"], ignored["group_flat"])
+
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         entries = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
         for path in (
-            "run.challenge",
+            "current_round.hands_played",
+            "current_round.discards_used",
             "current_round.cash_out",
+            "consumable_usage.*",
+        ):
+            self.assertEqual(entries[path]["status"], "mapped", path)
+            self.assertIsNone(entries[path]["f_tag"])
+        for path in (
+            "run.challenge",
             "blind.mult",
             "pack.kind",
             "hands.*.visible",
-            "consumable_usage.*",
             "last_score",
             "last_play",
         ):
-            self.assertEqual(entries[path]["status"], "known_gap_p2")
-            self.assertEqual(entries[path]["f_tag"], "F6")
+            self.assertEqual(entries[path]["status"], "intentional_omit")
+            self.assertIsNone(entries[path]["f_tag"])
+        fields = {
+            (entry["struct"], entry["field"]): entry
+            for entry in manifest["schema_fields"]
+        }
+        for field_name in (
+            "round_hands_played",
+            "round_discards_used",
+            "round_cash_out",
+            "usage_tarot",
+            "usage_planet",
+            "usage_spectral",
+            "usage_all",
+        ):
+            self.assertEqual(
+                fields[("StateSnapshot", field_name)]["status"], "mapped"
+            )
+            self.assertIsNone(fields[("StateSnapshot", field_name)]["f_tag"])
+        self.assertNotIn(
+            "F6", {e["id"] for e in manifest["known_gap_registry"]}
+        )
+        self.assertNotIn(
+            "F6", {e["id"] for e in manifest["explicit_exclude_registry"]}
+        )
 
     def test_f7_deck_and_discard_composition_known_gap(self) -> None:
         base = _base_snapshot()
@@ -1520,7 +1709,7 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             py_after["groups"]["boss"][0][75:], boss_after[75:]
         )
 
-    def test_f9_card_meta_loss_known_gap(self) -> None:
+    def test_f9_card_meta_loss_explicit_exclude(self) -> None:
         base = _base_snapshot()
         before = _decode_native(base)
         mutated = _mutate(
@@ -1536,32 +1725,100 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             ),
         )
         after = _decode_native(mutated)
-        self._assert_known_gap(
-            "F9",
-            not _changed(before, after),
-            "card sort_id/index/cost/meta is not encoded in hand token features/cats",
+        self.assertTrue(not _changed(before, after))
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "F9", {e["id"] for e in manifest["known_gap_registry"]}
         )
+        explicit = {e["id"]: e for e in manifest["explicit_exclude_registry"]}
+        self.assertEqual(explicit["F9"]["status"], "intentional_omit")
+        f9_paths = [
+            entry
+            for entry in manifest["player_view_leaves"]
+            if str(entry.get("note", "")).startswith("F9")
+        ]
+        self.assertTrue(f9_paths)
+        for entry in f9_paths:
+            self.assertEqual(entry["status"], "intentional_omit", entry["path"])
+            self.assertIsNone(entry["f_tag"], entry["path"])
+            self.assertIn("F9", entry["note"], entry["path"])
 
-    def test_f10_last_tarot_planet_boolean_known_gap(self) -> None:
+    def test_f10_last_tarot_planet_one_hot_v11(self) -> None:
         base = _base_snapshot()
         base["last_tarot_planet"] = "c_pluto"
-        enc_pluto = _decode_native(base)
+        enc_pluto = _decode_native(base, "v10_zero_drop")
         enc_jupiter = _decode_native(
-            _mutate(base, lambda s: s.update(last_tarot_planet="c_jupiter"))
+            _mutate(base, lambda s: s.update(last_tarot_planet="c_jupiter")),
+            "v10_zero_drop",
         )
         self.assertEqual(enc_pluto["global"][176], 1.0)
         self.assertEqual(enc_jupiter["global"][176], 1.0)
-        self._assert_known_gap(
-            "F10",
-            not _changed(enc_pluto, enc_jupiter),
-            "last_tarot_planet key identity is collapsed to global[176] presence boolean",
+        self.assertEqual(enc_pluto, enc_jupiter)
+        self.assertEqual(len(V11_LAST_TAROT_PLANET_KEYS), 34)
+        self.assertEqual(len(V11_TAROT_KEYS), 22)
+        self.assertEqual(len(V11_PLANET_KEYS), 12)
+        self.assertEqual(V11_LAST_TAROT_PLANET_DIM, 34)
+        onehot_start = GLOBAL_TOKEN_DIM_V10 + V11_ROUND_USAGE_FEAT_DIM
+        self.assertEqual(onehot_start + V11_LAST_TAROT_PLANET_DIM, GLOBAL_TOKEN_DIM_V11)
+        enc_v11_pluto = _decode_native(base, "v11_zero_drop_p2")
+        self.assertEqual(len(enc_v11_pluto["global"]), GLOBAL_TOKEN_DIM_V11)
+        self.assertEqual(
+            enc_v11_pluto["global"][:GLOBAL_TOKEN_DIM_V10], enc_pluto["global"]
         )
+        self.assertEqual(
+            enc_v11_pluto["group_flat"], enc_pluto["group_flat"]
+        )
+        self.assertEqual(enc_v11_pluto["cat_ids"], enc_pluto["cat_ids"])
+        self.assertEqual(enc_v11_pluto["pad_mask"], enc_pluto["pad_mask"])
+        for idx, key in enumerate(V11_LAST_TAROT_PLANET_KEYS):
+            mutated = _mutate(
+                base, lambda s, k=key: s.update(last_tarot_planet=k)
+            )
+            enc = _decode_native(mutated, "v11_zero_drop_p2")
+            self.assertEqual(enc["global"][176], 1.0, key)
+            self.assertEqual(
+                enc["global"][:GLOBAL_TOKEN_DIM_V10],
+                enc_pluto["global"],
+                key,
+            )
+            expected = [
+                1.0 if j == idx else 0.0
+                for j in range(V11_LAST_TAROT_PLANET_DIM)
+            ]
+            self._assert_f32_close(
+                enc["global"][onehot_start : onehot_start + V11_LAST_TAROT_PLANET_DIM],
+                expected,
+            )
+            py = encode_entity_tokens(mutated, obs_version="v11_zero_drop_p2")
+            self._assert_f32_close(py["global"], enc["global"])
         enc_none = _decode_native(
-            _mutate(base, lambda s: s.update(last_tarot_planet=None))
+            _mutate(base, lambda s: s.update(last_tarot_planet=None)),
+            "v11_zero_drop_p2",
         )
-        self.assertNotEqual(enc_none["global"][176], 1.0)
+        self.assertEqual(enc_none["global"][176], 0.0)
+        self.assertEqual(
+            enc_none["global"][onehot_start : onehot_start + V11_LAST_TAROT_PLANET_DIM],
+            [0.0] * V11_LAST_TAROT_PLANET_DIM,
+        )
+        # Non Tarot/Planet keys (e.g. Spectral) keep g[176] but leave one-hot zero.
+        spectral = _decode_native(
+            _mutate(base, lambda s: s.update(last_tarot_planet="c_soul")),
+            "v11_zero_drop_p2",
+        )
+        self.assertEqual(spectral["global"][176], 1.0)
+        self.assertEqual(
+            spectral["global"][onehot_start : onehot_start + V11_LAST_TAROT_PLANET_DIM],
+            [0.0] * V11_LAST_TAROT_PLANET_DIM,
+        )
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "F10", {e["id"] for e in manifest["known_gap_registry"]}
+        )
+        entries = {e["path"]: e for e in manifest["player_view_leaves"]}
+        self.assertEqual(entries["game.last_tarot_planet"]["status"], "mapped")
+        self.assertIsNone(entries["game.last_tarot_planet"]["f_tag"])
 
-    def test_f11_version_global_mask_gap_known_gap(self) -> None:
+    def test_f11_version_global_mask_explicit_exclude(self) -> None:
         base = _base_snapshot()
         mutated = _mutate(
             base,
@@ -1574,10 +1831,24 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             ),
         )
         for version in ("v7", "v8_physics"):
-            self._assert_known_gap(
-                "F11",
-                not _changed(_decode_native(base, version), _decode_native(mutated, version)),
-                f"{version} lacks v9 global deck/economy extra features",
+            self.assertFalse(
+                _changed(
+                    _decode_native(base, version), _decode_native(mutated, version)
+                ),
+                f"{version} deliberately keeps frozen legacy global layout",
+            )
+        manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
+        self.assertNotIn(
+            "F11", {e["id"] for e in manifest["known_gap_registry"]}
+        )
+        explicit = {e["id"]: e for e in manifest["explicit_exclude_registry"]}
+        self.assertEqual(explicit["F11"]["status"], "mapped")
+        for version in ("v9_all_deck", "v10_zero_drop", "v11_zero_drop_p2"):
+            self.assertTrue(
+                _changed(
+                    _decode_native(base, version), _decode_native(mutated, version)
+                ),
+                version,
             )
         enc_v9_before = _decode_native(base, "v9_all_deck")
         enc_v9_after = _decode_native(mutated, "v9_all_deck")
@@ -1616,7 +1887,7 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             "hand card base_chips clamps to 1.0 at >=50",
         )
 
-    def test_f14_lua_required_subset_known_gap(self) -> None:
+    def test_f14_lua_required_subset_explicit_exclude(self) -> None:
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         state_fields = {
             entry["field"]
@@ -1626,17 +1897,24 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         self.assertTrue(state_fields > REQUIRED_SNAPSHOT_KEYS)
         self.assertIn("round_idol_suit", state_fields)
         self.assertNotIn("round_idol_suit", REQUIRED_SNAPSHOT_KEYS)
-        self._assert_known_gap(
-            "F14",
-            len(state_fields - set(REQUIRED_SNAPSHOT_KEYS)) > 0,
-            "Lua bridge required subset omits many canonical StateSnapshot fields",
+        self.assertNotIn(
+            "F14", {e["id"] for e in manifest["known_gap_registry"]}
         )
+        explicit = {e["id"]: e for e in manifest["explicit_exclude_registry"]}
+        self.assertEqual(explicit["F14"]["status"], "intentional_omit")
+        self.assertGreater(len(state_fields - set(REQUIRED_SNAPSHOT_KEYS)), 0)
 
-    def test_f15_deck_remaining_mismatch_known_gap(self) -> None:
+    def test_f15_deck_remaining_mismatch_explicit_exclude(self) -> None:
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         entries = {entry["path"]: entry for entry in manifest["player_view_leaves"]}
-        self.assertEqual(entries["deck[].remaining"]["status"], "known_gap_p2")
-        self.assertEqual(entries["deck[].remaining"]["f_tag"], "F15")
+        self.assertEqual(entries["deck[].remaining"]["status"], "intentional_omit")
+        self.assertIsNone(entries["deck[].remaining"]["f_tag"])
+        self.assertIn("F15", entries["deck[].remaining"]["note"])
+        self.assertNotIn(
+            "F15", {e["id"] for e in manifest["known_gap_registry"]}
+        )
+        explicit = {e["id"]: e for e in manifest["explicit_exclude_registry"]}
+        self.assertEqual(explicit["F15"]["status"], "intentional_omit")
         base = _base_snapshot()
         before = _decode_native(base)
         mutated = _mutate(
@@ -1645,11 +1923,7 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 {"deck": [{"key": "S_A", "remaining": True}, {"key": "H_K", "remaining": False}]}
             ),
         )
-        self._assert_known_gap(
-            "F15",
-            not _changed(before, _decode_native(mutated)),
-            "PlayerView wheel_flipped remaining semantics are absent from StateSnapshot",
-        )
+        self.assertTrue(not _changed(before, _decode_native(mutated)))
 
     def test_f16_tag_slot_attribution_and_duplicates_known_gap(self) -> None:
         base = _base_snapshot()
@@ -1745,9 +2019,21 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             )
             for idx in actual:
                 self.assertEqual(allow[idx], dead[idx])
-                self.assertIn(dead[idx], KNOWN_GAP_ALLOWLIST)
+                tag = dead[idx]
+                self.assertIn(tag, EXPLICIT_EXCLUDE_ALLOWLIST)
+                self.assertTrue(
+                    tag == "F13"
+                    or tag in KNOWN_GAP_ALLOWLIST,
+                    f"unexpected dead-slot tag {tag}",
+                )
 
-        for version in ("v7", "v8_physics", "v9_all_deck", "v10_zero_drop"):
+        for version in (
+            "v7",
+            "v8_physics",
+            "v9_all_deck",
+            "v10_zero_drop",
+            "v11_zero_drop_p2",
+        ):
             dims = group_dims_for_version(version)
             global_dead: dict[int, str] = {}
             group_dead: dict[str, dict[int, str]] = {}
@@ -2170,6 +2456,25 @@ def _dead_slot_corpus() -> list[dict[str, Any]]:
         )
 
     add(mutate_round_cards_visible)
+
+    # v11_zero_drop_p2 F6 round/usage scalars + F10 all 34 Tarot/Planet keys must be active
+    # in the dead-slot scan (no false dead slots in GLOBAL[211..252]).
+    def mutate_v11_f6_fields(s: dict[str, Any]) -> None:
+        s.update(
+            {
+                "round_hands_played": 5,
+                "round_discards_used": 3,
+                "round_cash_out": 12.0,
+                "usage_tarot": 1,
+                "usage_planet": 2,
+                "usage_spectral": 3,
+                "usage_all": 6,
+            }
+        )
+
+    add(mutate_v11_f6_fields)
+    for key in V11_LAST_TAROT_PLANET_KEYS:
+        add(lambda s, key=key: s.update(last_tarot_planet=key))
 
     # v10_zero_drop F2/F3/F8 appended feature blocks must be active in the dead-slot scan.
     def mutate_v10_appended_features(s: dict[str, Any]) -> None:

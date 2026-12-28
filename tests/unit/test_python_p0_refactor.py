@@ -46,9 +46,12 @@ if HAS_TORCH_STACK:
     from balatro_fsd.training.token_encoder import (  # noqa: E402
         ENTITY_SLOTS,
         GLOBAL_TOKEN_DIM,
+        GLOBAL_TOKEN_DIM_V10,
+        GLOBAL_TOKEN_DIM_V11,
         GROUP_DIMS,
         GROUP_DIMS_V8,
         GROUP_DIMS_V10,
+        GROUP_DIMS_V11,
         GROUP_FLAT_DIM_V10,
         GROUP_MAX_SLOTS,
         NUM_CAT_FIELDS,
@@ -56,6 +59,7 @@ if HAS_TORCH_STACK:
         TOKEN_SEQ_LEN,
     )
     from balatro_fsd.training.token_model import (  # noqa: E402
+        SUBSET_FEAT_DIM,
         BalatroEntityTokenTransformer,
         model_kwargs_from_config,
     )
@@ -66,6 +70,7 @@ if HAS_TORCH_STACK:
         actor_hash,
         adapt_v8_state_dict_to_v9,
         adapt_v9_state_dict_to_v10,
+        adapt_v10_state_dict_to_v11,
         capture_rng_state,
         critic_hash,
         ensure_obs_version_match,
@@ -883,6 +888,256 @@ class CheckpointWarmstartAndHotPathTest(unittest.TestCase):
                 float((out8["value"] - out10["value"]).abs().max()),
                 1e-6,
             )
+
+    def test_v10_to_v11_and_v9_to_v11_warmstart_step0_parity(self) -> None:
+        def rich_cfg(obs_version: str) -> dict:
+            return {
+                "d_model": 64,
+                "nhead": 2,
+                "num_layers": 1,
+                "dim_feedforward": 128,
+                "dropout": 0.0,
+                "policy_head_mode": "pointer_v1",
+                "enable_subset_scorer": True,
+                "use_p_win_head": True,
+                "obs_version": obs_version,
+            }
+
+        for source_version, flag_name in (
+            ("v10_zero_drop", "allow_v10_to_v11_warmstart"),
+            ("v9_all_deck", "allow_v9_to_v11_warmstart"),
+        ):
+            with self.subTest(source_version=source_version):
+                cfg_src = rich_cfg(source_version)
+                torch.manual_seed(31 if source_version == "v10_zero_drop" else 37)
+                model_src = BalatroEntityTokenTransformer(
+                    **model_kwargs_from_config(cfg_src)
+                )
+                sd_src = model_src.state_dict()
+                self.assertEqual(
+                    tuple(sd_src["global_proj.0.weight"].shape),
+                    (64, GLOBAL_TOKEN_DIM_V10),
+                )
+                if source_version == "v10_zero_drop":
+                    n_keys = len(sd_src)
+                    sd_adapted = adapt_v10_state_dict_to_v11(sd_src)
+                    self.assertEqual(len(sd_adapted), n_keys)
+                    self.assertEqual(
+                        tuple(sd_adapted["global_proj.0.weight"].shape),
+                        (64, GLOBAL_TOKEN_DIM_V11),
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            sd_adapted["global_proj.0.weight"][
+                                :, :GLOBAL_TOKEN_DIM_V10
+                            ],
+                            sd_src["global_proj.0.weight"],
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            sd_adapted["global_proj.0.weight"][
+                                :, GLOBAL_TOKEN_DIM_V10 :
+                            ],
+                            torch.zeros(64, GLOBAL_TOKEN_DIM_V11 - GLOBAL_TOKEN_DIM_V10),
+                        )
+                    )
+                    for key in sd_src:
+                        if key != "global_proj.0.weight":
+                            self.assertTrue(torch.equal(sd_adapted[key], sd_src[key]), key)
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / f"{source_version}.pt"
+                    save_token_checkpoint(path, model_src, cfg_src, {}, {})
+                    with self.assertRaises(ValueError):
+                        load_token_checkpoint(
+                            path, target_obs_version="v11_zero_drop_p2"
+                        )
+                    wrong_flag = (
+                        "allow_v9_to_v11_warmstart"
+                        if flag_name == "allow_v10_to_v11_warmstart"
+                        else "allow_v10_to_v11_warmstart"
+                    )
+                    with self.assertRaises(ValueError):
+                        load_token_checkpoint(
+                            path,
+                            target_obs_version="v11_zero_drop_p2",
+                            **{wrong_flag: True},
+                        )
+                    with self.assertRaises(ValueError):
+                        ensure_obs_version_match(
+                            {"obs_version": source_version}, "v11_zero_drop_p2"
+                        )
+                    self.assertEqual(
+                        ensure_obs_version_match(
+                            {"obs_version": source_version},
+                            "v11_zero_drop_p2",
+                            **{flag_name: True},
+                        ),
+                        "v11_zero_drop_p2",
+                    )
+                    model_v11, cfg11, _, _, _, online11 = load_token_checkpoint(
+                        path,
+                        device="cpu",
+                        target_obs_version="v11_zero_drop_p2",
+                        **{flag_name: True},
+                    )
+                    self.assertEqual(cfg11["obs_version"], "v11_zero_drop_p2")
+                    self.assertEqual(cfg11["global_token_dim"], GLOBAL_TOKEN_DIM_V11)
+                    self.assertEqual(cfg11["group_dims"], GROUP_DIMS_V11)
+                    ws = online11["warm_start"]
+                    self.assertEqual(ws["from"], source_version)
+                    self.assertEqual(ws["to"], "v11_zero_drop_p2")
+                    self.assertEqual(
+                        ws["zero_padded_global_columns"],
+                        [GLOBAL_TOKEN_DIM_V10, GLOBAL_TOKEN_DIM_V11],
+                    )
+                    self.assertTrue(ws["optimizer_reset"])
+                    self.assertEqual(ws["group_dims_to"], GROUP_DIMS_V11)
+                    old_group_dims = (
+                        GROUP_DIMS_V8
+                        if source_version == "v9_all_deck"
+                        else GROUP_DIMS_V10
+                    )
+                    expected_zero_groups = {
+                        name: [int(old_group_dims[name]), int(GROUP_DIMS_V11[name])]
+                        for name in TOKEN_GROUPS
+                        if int(GROUP_DIMS_V11[name]) > int(old_group_dims[name])
+                    }
+                    self.assertEqual(ws["zero_padded_groups"], expected_zero_groups)
+                    if source_version == "v10_zero_drop":
+                        self.assertEqual(expected_zero_groups, {})
+                    else:
+                        self.assertEqual(
+                            set(expected_zero_groups),
+                            {"jokers", "shop", "pack", "boss"},
+                        )
+                    target_sd = model_v11.state_dict()
+                    self.assertEqual(set(target_sd), set(sd_src))
+                    self.assertTrue(
+                        torch.equal(
+                            target_sd["global_proj.0.weight"][:, :GLOBAL_TOKEN_DIM_V10],
+                            sd_src["global_proj.0.weight"],
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            target_sd["global_proj.0.weight"][:, GLOBAL_TOKEN_DIM_V10:],
+                            torch.zeros(
+                                64, GLOBAL_TOKEN_DIM_V11 - GLOBAL_TOKEN_DIM_V10
+                            ),
+                        )
+                    )
+                    for idx, name in enumerate(TOKEN_GROUPS):
+                        key = f"group_projs.{idx}.0.weight"
+                        old_dim = int(old_group_dims[name])
+                        new_dim = int(GROUP_DIMS_V11[name])
+                        w = target_sd[key]
+                        self.assertTrue(torch.equal(w[:, :old_dim], sd_src[key][:, :old_dim]), name)
+                        if new_dim > old_dim:
+                            self.assertTrue(
+                                torch.equal(
+                                    w[:, old_dim:],
+                                    torch.zeros(int(w.shape[0]), new_dim - old_dim),
+                                ),
+                                name,
+                            )
+                        else:
+                            self.assertTrue(torch.equal(w, sd_src[key]), name)
+                        self.assertTrue(
+                            torch.equal(
+                                target_sd[f"group_projs.{idx}.0.bias"],
+                                sd_src[f"group_projs.{idx}.0.bias"],
+                            )
+                        )
+
+                    torch.manual_seed(41)
+                    g_src = torch.randn(2, GLOBAL_TOKEN_DIM_V10)
+                    # Arbitrary non-zero F6/F10 appended input must contribute zero.
+                    g_new = torch.cat(
+                        [
+                            g_src,
+                            torch.randn(
+                                2, GLOBAL_TOKEN_DIM_V11 - GLOBAL_TOKEN_DIM_V10
+                            )
+                            * 3.0
+                            + 1.0,
+                        ],
+                        dim=1,
+                    )
+                    old_groups = [
+                        torch.randn(
+                            2, GROUP_MAX_SLOTS[name], int(old_group_dims[name])
+                        )
+                        for name in TOKEN_GROUPS
+                    ]
+                    new_groups = []
+                    for name, grp in zip(TOKEN_GROUPS, old_groups, strict=True):
+                        old_dim = int(old_group_dims[name])
+                        new_dim = int(GROUP_DIMS_V11[name])
+                        if new_dim > old_dim:
+                            new_groups.append(
+                                torch.cat(
+                                    [
+                                        grp,
+                                        torch.randn(
+                                            2,
+                                            GROUP_MAX_SLOTS[name],
+                                            new_dim - old_dim,
+                                        )
+                                        * 2.0,
+                                    ],
+                                    dim=-1,
+                                )
+                            )
+                        else:
+                            new_groups.append(grp)
+                    cats = torch.zeros(2, TOKEN_SEQ_LEN - 1, NUM_CAT_FIELDS, dtype=torch.long)
+                    pad = torch.zeros(2, TOKEN_SEQ_LEN, dtype=torch.bool)
+                    play_masks = torch.tensor(
+                        [[0b11, 0b101, 0, 0], [0b1, 0b11, 0b111, 0]], dtype=torch.long
+                    )
+                    disc_masks = torch.tensor(
+                        [[0b1, 0b11, 0, 0], [0b101, 0b11, 0b111, 0]], dtype=torch.long
+                    )
+                    play_feats = torch.randn(2, 4, SUBSET_FEAT_DIM)
+                    disc_feats = torch.randn(2, 4, SUBSET_FEAT_DIM)
+                    play_counts = torch.tensor([2, 3], dtype=torch.long)
+                    disc_counts = torch.tensor([2, 3], dtype=torch.long)
+                    subset_kwargs = {
+                        "play_masks": play_masks,
+                        "play_feats": play_feats,
+                        "play_counts": play_counts,
+                        "disc_masks": disc_masks,
+                        "disc_feats": disc_feats,
+                        "disc_counts": disc_counts,
+                    }
+                    model_src.eval()
+                    model_v11.eval()
+                    with torch.no_grad():
+                        out_src = model_src(
+                            g_src, old_groups, cats, pad, **subset_kwargs
+                        )
+                        out_v11 = model_v11(
+                            g_new, new_groups, cats, pad, **subset_kwargs
+                        )
+                    for key in (
+                        "policy_logits",
+                        "value",
+                        "p_win_prob",
+                        "p_win_calib_logit",
+                        "p_win_logit",
+                        "ante_pred",
+                        "pointer_entity_logits",
+                        "play_subset_logits",
+                        "disc_subset_logits",
+                    ):
+                        self.assertIn(key, out_src)
+                        self.assertIn(key, out_v11)
+                        max_diff = float(
+                            (out_src[key] - out_v11[key]).abs().max()
+                        )
+                        self.assertLessEqual(max_diff, 1e-6, f"{source_version}:{key}")
 
     def test_legacy_checkpoint_load_and_partial_resume_metadata(self) -> None:
         cfg = _small_cfg("v8_physics")

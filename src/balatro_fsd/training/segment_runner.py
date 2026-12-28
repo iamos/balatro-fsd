@@ -518,6 +518,8 @@ class SegmentSpec:
     resume_partial: bool = False
     allow_v8_to_v9_warmstart: bool = False
     allow_v9_to_v10_warmstart: bool = False
+    allow_v9_to_v11_warmstart: bool = False
+    allow_v10_to_v11_warmstart: bool = False
     device: str | None = None
     torch_threads: int | None = None
     eval_device: str = "cpu"
@@ -620,6 +622,10 @@ def build_train_cmd(
         cmd.append("--allow-v8-to-v9-warmstart")
     if spec.allow_v9_to_v10_warmstart:
         cmd.append("--allow-v9-to-v10-warmstart")
+    if spec.allow_v9_to_v11_warmstart:
+        cmd.append("--allow-v9-to-v11-warmstart")
+    if spec.allow_v10_to_v11_warmstart:
+        cmd.append("--allow-v10-to-v11-warmstart")
     if spec.play_score_prior_init is not None:
         cmd.extend(["--play-score-prior-init", repr(float(spec.play_score_prior_init))])
     if spec.checkpoint_in is not None:

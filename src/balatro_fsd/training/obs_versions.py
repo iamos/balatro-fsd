@@ -21,6 +21,7 @@ OBS_VERSION_V7: str = "v7"
 OBS_VERSION_V8: str = "v8_physics"
 OBS_VERSION_V9: str = "v9_all_deck"
 OBS_VERSION_V10: str = "v10_zero_drop"
+OBS_VERSION_V11: str = "v11_zero_drop_p2"
 DEFAULT_OBS_VERSION: str = OBS_VERSION_V7
 
 CANONICAL_OBS_VERSIONS: tuple[str, ...] = (
@@ -28,6 +29,7 @@ CANONICAL_OBS_VERSIONS: tuple[str, ...] = (
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     OBS_VERSION_V10,
+    OBS_VERSION_V11,
 )
 OBS_VERSION_CHOICES: tuple[str, ...] = CANONICAL_OBS_VERSIONS
 OBS_VERSION_AUTO_CHOICES: tuple[str, ...] = ("auto", *CANONICAL_OBS_VERSIONS)
@@ -38,6 +40,11 @@ OBS_VERSION_SPELLINGS: dict[str, tuple[str, ...]] = {
     OBS_VERSION_V8: (OBS_VERSION_V8, "entity_token_v8_physics", "v8"),
     OBS_VERSION_V9: (OBS_VERSION_V9, "entity_token_v9_all_deck", "v9"),
     OBS_VERSION_V10: (OBS_VERSION_V10, "entity_token_v10_zero_drop", "v10"),
+    OBS_VERSION_V11: (
+        OBS_VERSION_V11,
+        "entity_token_v11_zero_drop_p2",
+        "v11",
+    ),
 }
 
 OBS_VERSION_ALIASES: dict[str, str] = {"": OBS_VERSION_V7}
@@ -49,7 +56,7 @@ for _canonical, _spellings in OBS_VERSION_SPELLINGS.items():
 
 
 def normalize_obs_version(version: Any = OBS_VERSION_V7) -> str:
-    """Normalize `obs_version` spellings to v7/v8_physics/v9_all_deck/v10_zero_drop."""
+    """Normalize `obs_version` spellings to v7..v11 canonical tokens."""
     key = str(version or "").strip().lower()
     canonical = OBS_VERSION_ALIASES.get(key)
     if canonical is None:
@@ -140,6 +147,57 @@ GLOBAL_TOKEN_DIM: int = GLOBAL_DIM + 4 + 5
 GLOBAL_TOKEN_DIM_V8: int = 190
 GLOBAL_TOKEN_DIM_V9: int = 211
 GLOBAL_TOKEN_DIM_V10: int = 211
+# v11_zero_drop_p2 appends F6 round/usage scalars (+7) and F10 last_tarot_planet
+# canonical one-hot (22 Tarot + 12 Planet = 34) to the GLOBAL token only.
+V11_ROUND_USAGE_FEAT_DIM: int = 7
+V11_TAROT_KEYS: tuple[str, ...] = (
+    "c_fool",
+    "c_magician",
+    "c_high_priestess",
+    "c_empress",
+    "c_emperor",
+    "c_heirophant",
+    "c_lovers",
+    "c_chariot",
+    "c_justice",
+    "c_hermit",
+    "c_wheel_of_fortune",
+    "c_strength",
+    "c_hanged_man",
+    "c_death",
+    "c_temperance",
+    "c_devil",
+    "c_tower",
+    "c_star",
+    "c_moon",
+    "c_sun",
+    "c_judgement",
+    "c_world",
+)
+V11_PLANET_KEYS: tuple[str, ...] = (
+    "c_pluto",
+    "c_mercury",
+    "c_uranus",
+    "c_venus",
+    "c_saturn",
+    "c_jupiter",
+    "c_earth",
+    "c_mars",
+    "c_neptune",
+    "c_planet_x",
+    "c_ceres",
+    "c_eris",
+)
+V11_LAST_TAROT_PLANET_KEYS: tuple[str, ...] = V11_TAROT_KEYS + V11_PLANET_KEYS
+V11_LAST_TAROT_PLANET_DIM: int = len(V11_LAST_TAROT_PLANET_KEYS)
+assert V11_ROUND_USAGE_FEAT_DIM == 7
+assert len(V11_TAROT_KEYS) == 22
+assert len(V11_PLANET_KEYS) == 12
+assert V11_LAST_TAROT_PLANET_DIM == 34
+GLOBAL_TOKEN_DIM_V11: int = (
+    GLOBAL_TOKEN_DIM_V10 + V11_ROUND_USAGE_FEAT_DIM + V11_LAST_TAROT_PLANET_DIM
+)
+assert GLOBAL_TOKEN_DIM_V11 == 252
 
 V9_DECK_KEYS: tuple[str, ...] = (
     "b_red",
@@ -176,6 +234,10 @@ GROUP_FLAT_OFFSETS_V8: tuple[int, ...] = _compute_group_flat_offsets(GROUP_DIMS_
 GROUP_FLAT_DIM_V8: int = GROUP_FLAT_OFFSETS_V8[-1]
 GROUP_FLAT_OFFSETS_V10: tuple[int, ...] = _compute_group_flat_offsets(GROUP_DIMS_V10)
 GROUP_FLAT_DIM_V10: int = GROUP_FLAT_OFFSETS_V10[-1]
+# v11 keeps the exact v10 group layout (no new slots / group dims / flat width).
+GROUP_DIMS_V11: dict[str, int] = dict(GROUP_DIMS_V10)
+GROUP_FLAT_OFFSETS_V11: tuple[int, ...] = GROUP_FLAT_OFFSETS_V10
+GROUP_FLAT_DIM_V11: int = GROUP_FLAT_DIM_V10
 
 
 @dataclass(frozen=True)
@@ -218,6 +280,13 @@ OBS_VERSION_LAYOUTS: dict[str, ObsLayout] = {
         group_flat_offsets=GROUP_FLAT_OFFSETS_V10,
         group_flat_dim=GROUP_FLAT_DIM_V10,
     ),
+    OBS_VERSION_V11: ObsLayout(
+        version=OBS_VERSION_V11,
+        global_token_dim=GLOBAL_TOKEN_DIM_V11,
+        group_dims=GROUP_DIMS_V11,
+        group_flat_offsets=GROUP_FLAT_OFFSETS_V11,
+        group_flat_dim=GROUP_FLAT_DIM_V11,
+    ),
 }
 
 
@@ -257,15 +326,19 @@ __all__ = [
     "GLOBAL_TOKEN_DIM_V8",
     "GLOBAL_TOKEN_DIM_V9",
     "GLOBAL_TOKEN_DIM_V10",
+    "GLOBAL_TOKEN_DIM_V11",
     "GROUP_DIMS",
     "GROUP_DIMS_V8",
     "GROUP_DIMS_V10",
+    "GROUP_DIMS_V11",
     "GROUP_FLAT_DIM",
     "GROUP_FLAT_DIM_V8",
     "GROUP_FLAT_DIM_V10",
+    "GROUP_FLAT_DIM_V11",
     "GROUP_FLAT_OFFSETS",
     "GROUP_FLAT_OFFSETS_V8",
     "GROUP_FLAT_OFFSETS_V10",
+    "GROUP_FLAT_OFFSETS_V11",
     "GROUP_MAX_SLOTS",
     "JOKER_ABILITY_FEAT_DIM",
     "OBS_VERSION",
@@ -278,12 +351,18 @@ __all__ = [
     "OBS_VERSION_V8",
     "OBS_VERSION_V9",
     "OBS_VERSION_V10",
+    "OBS_VERSION_V11",
     "ObsLayout",
     "PACK_JOKER_FUNC_FEAT_DIM",
     "TAG_FEAT_DIM",
     "TOKEN_GROUPS",
     "TOKEN_SEQ_LEN",
     "V9_DECK_KEYS",
+    "V11_LAST_TAROT_PLANET_DIM",
+    "V11_LAST_TAROT_PLANET_KEYS",
+    "V11_PLANET_KEYS",
+    "V11_ROUND_USAGE_FEAT_DIM",
+    "V11_TAROT_KEYS",
     "VOUCHER_FEAT_DIM",
     "global_token_dim_for_version",
     "group_dims_for_version",

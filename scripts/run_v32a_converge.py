@@ -2178,6 +2178,12 @@ def build_v32a_segment_spec(
         allow_v9_to_v10_warmstart=bool(
             getattr(args, "allow_v9_to_v10_warmstart", False)
         ),
+        allow_v9_to_v11_warmstart=bool(
+            getattr(args, "allow_v9_to_v11_warmstart", False)
+        ),
+        allow_v10_to_v11_warmstart=bool(
+            getattr(args, "allow_v10_to_v11_warmstart", False)
+        ),
         device=args.device,
         torch_threads=(
             int(args.torch_threads) if getattr(args, "torch_threads", None) is not None else None
@@ -2500,6 +2506,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-kickstart-steps", type=int, default=DEFAULT_KL_KICKSTART_STEPS)
     p.add_argument("--play-score-prior-init", type=float, default=DEFAULT_PLAY_SCORE_PRIOR_INIT)
     p.add_argument("--allow-v9-to-v10-warmstart", action="store_true")
+    p.add_argument("--allow-v9-to-v11-warmstart", action="store_true")
+    p.add_argument("--allow-v10-to-v11-warmstart", action="store_true")
     p.add_argument("--shop-ent-target", type=float, default=DEFAULT_SHOP_ENT_TARGET)
     p.add_argument("--shop-ent-mult", type=float, default=DEFAULT_SHOP_ENT_MULT)
     p.add_argument("--shop-ent-lr", type=float, default=DEFAULT_SHOP_ENT_LR)

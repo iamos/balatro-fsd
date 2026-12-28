@@ -1,6 +1,8 @@
 //! Pointer action contract: legal pointer action/entity combinations resolve to valid actions,
 //! unrepresentable `jackdaw_core::Action` variants are explicitly allowlisted (F23), and
-//! pointer-resolution exceptions/known gaps (F18-F26) are pinned as current behavior.
+//! pointer-resolution behaviors are pinned as current behavior. F18-F23/F25-F26 are closed as
+//! explicit `intentional_omit` excludes; F24 (shop overflow mask divergence) remains the only
+//! pinned OPTIONAL_LOW known gap.
 //!
 //! Production code is unchanged in this phase.
 
@@ -1412,4 +1414,50 @@ fn f25_card_target_mask_16bit_sorted_forced_rules() {
 #[test]
 fn f26_caller_refusal_accounting_manifest_pinned() {
     assert_exception("F26", "caller_refusal_accounting_out_of_core_scope");
+}
+
+#[test]
+fn pointer_manifest_explicit_exclude_closure() {
+    let manifest = manifest();
+    let rules = manifest["classification_rules"]
+        .as_object()
+        .expect("classification_rules");
+    assert!(rules.contains_key("intentional_omit"));
+    assert!(rules.contains_key("known_gap_p2"));
+    let unrepresentable = manifest["unrepresentable_actions"]
+        .as_array()
+        .expect("unrepresentable_actions");
+    assert!(!unrepresentable.is_empty());
+    for entry in unrepresentable {
+        assert_eq!(entry["f_tag"].as_str(), Some("F23"));
+        assert_eq!(entry["status"].as_str(), Some("intentional_omit"));
+        assert!(
+            entry["rationale"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "F23 rationale required"
+        );
+    }
+    let exceptions = manifest["resolution_exceptions"]
+        .as_array()
+        .expect("resolution_exceptions");
+    for entry in exceptions {
+        let tag = entry["f_tag"].as_str().expect("f_tag");
+        let status = entry["status"].as_str().expect("status");
+        assert!(
+            entry["rationale"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "{tag}: rationale required"
+        );
+        if tag == "F24" {
+            assert_eq!(status, "known_gap_p2");
+        } else {
+            assert!(
+                matches!(tag, "F18" | "F19" | "F20" | "F21" | "F22" | "F25" | "F26"),
+                "unexpected exception tag {tag}"
+            );
+            assert_eq!(status, "intentional_omit", "{tag}");
+        }
+    }
 }

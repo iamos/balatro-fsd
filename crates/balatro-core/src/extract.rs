@@ -443,6 +443,13 @@ pub fn extract_snapshot(game: &Game) -> StateSnapshot {
         money_per_hand: 1,
         money_per_discard: 0,
         spectral_rate: 0.0,
+        round_hands_played: 0,
+        round_discards_used: 0,
+        round_cash_out: 0.0,
+        usage_tarot: 0,
+        usage_planet: 0,
+        usage_spectral: 0,
+        usage_all: 0,
     };
     extract_snapshot_into(game, &mut snap);
     snap
@@ -899,6 +906,17 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
         .and_then(LuaValue::as_num)
         .map_or(0, |v| v.round() as i32);
     dst.spectral_rate = gs.spectral_rate;
+    // F6 public round/usage counters (v11_zero_drop_p2): PlayerView exposes
+    // current_round.hands_played/discards_used, current_round.cash_out and the
+    // consumeable_usage totals map directly from public game state.
+    dst.round_hands_played = gs.current_round.hands_played.max(0.0) as u32;
+    dst.round_discards_used = gs.current_round.discards_used.max(0.0) as u32;
+    dst.round_cash_out = gs.sim.pending_cashout;
+    let usage = &gs.consumeable_usage.totals;
+    dst.usage_tarot = usage.get("tarot").copied().unwrap_or(0.0).max(0.0) as u32;
+    dst.usage_planet = usage.get("planet").copied().unwrap_or(0.0).max(0.0) as u32;
+    dst.usage_spectral = usage.get("spectral").copied().unwrap_or(0.0).max(0.0) as u32;
+    dst.usage_all = usage.get("all").copied().unwrap_or(0.0).max(0.0) as u32;
 }
 
 /// Reset `mask` in place to an empty mask for `game` (reusing vector capacities).

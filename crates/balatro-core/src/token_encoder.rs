@@ -1,5 +1,5 @@
 //! Bit-exact entity-group token encoder (`entity_token_v7` / `v8_physics` / `v9_all_deck` /
-//! `v10_zero_drop`, 49 tokens) mirroring Python
+//! `v10_zero_drop` / `v11_zero_drop_p2`, 49 tokens) mirroring Python
 //! `balatro_fsd.training.token_encoder.encode_entity_tokens`.
 //!
 //! One game object (hand card, joker, consumable, shop item/voucher/booster, pack card)
@@ -16,6 +16,10 @@
 //! `v10_zero_drop` keeps the full v9 prefix (`GLOBAL[0..211]` and each group's v8/v9 columns)
 //! bit-identical and appends F2 joker ability fields (jokers/shop/pack), F3 pack joker
 //! functional stats, and F8 Orbital Tag `orbital_hand` values (boss group).
+//! `v11_zero_drop_p2` keeps the full v10 prefix (`GLOBAL[0..211]`, all 1497 group features,
+//! cat ids and pad mask bit-identical) and appends 41 GLOBAL features only:
+//! F6 round/usage scalars (7) + F10 `last_tarot_planet` canonical one-hot (22 Tarot + 12
+//! Planet = 34). No token slots or group dims change.
 //! Numeric features are computed in `f64` and stored as `f32` to match Python's list ->
 //! `np.float32` conversion bit-for-bit.
 
@@ -133,10 +137,61 @@ pub const GROUP_FLAT_OFFSETS_V10: [usize; TOKEN_GROUPS + 1] =
     [0, 128, 558, 562, 914, 1154, 1232, 1316, 1416, 1449, 1497];
 pub const GROUP_FLAT_DIM_V10: usize = 1497;
 
-/// Maximum-width storage sizes (v10). v7/v8/v9 active prefixes are `186/666`, `190/825`,
-/// and `211/825` respectively.
-pub const MAX_GLOBAL_TOKEN_DIM: usize = GLOBAL_TOKEN_DIM_V10;
-pub const MAX_GROUP_FLAT_DIM: usize = GROUP_FLAT_DIM_V10;
+// ---------------------------------------------------------------------------------------
+// v11_zero_drop_p2 layout (append-only GLOBAL features on top of v10; groups unchanged).
+// ---------------------------------------------------------------------------------------
+pub const V11_ROUND_USAGE_FEAT_DIM: usize = 7;
+/// Fixed 22 Tarot keys (canonical order, matching repo consumable key spelling).
+pub const V11_TAROT_KEYS: [&str; 22] = [
+    "c_fool",
+    "c_magician",
+    "c_high_priestess",
+    "c_empress",
+    "c_emperor",
+    "c_heirophant",
+    "c_lovers",
+    "c_chariot",
+    "c_justice",
+    "c_hermit",
+    "c_wheel_of_fortune",
+    "c_strength",
+    "c_hanged_man",
+    "c_death",
+    "c_temperance",
+    "c_devil",
+    "c_tower",
+    "c_star",
+    "c_moon",
+    "c_sun",
+    "c_judgement",
+    "c_world",
+];
+/// Fixed 12 Planet keys (canonical order).
+pub const V11_PLANET_KEYS: [&str; 12] = [
+    "c_pluto",
+    "c_mercury",
+    "c_uranus",
+    "c_venus",
+    "c_saturn",
+    "c_jupiter",
+    "c_earth",
+    "c_mars",
+    "c_neptune",
+    "c_planet_x",
+    "c_ceres",
+    "c_eris",
+];
+pub const V11_LAST_TAROT_PLANET_DIM: usize = V11_TAROT_KEYS.len() + V11_PLANET_KEYS.len();
+pub const GLOBAL_TOKEN_DIM_V11: usize =
+    GLOBAL_TOKEN_DIM_V10 + V11_ROUND_USAGE_FEAT_DIM + V11_LAST_TAROT_PLANET_DIM;
+pub const GROUP_DIMS_V11: [usize; TOKEN_GROUPS] = GROUP_DIMS_V10;
+pub const GROUP_FLAT_OFFSETS_V11: [usize; TOKEN_GROUPS + 1] = GROUP_FLAT_OFFSETS_V10;
+pub const GROUP_FLAT_DIM_V11: usize = GROUP_FLAT_DIM_V10;
+
+/// Maximum-width storage sizes (v11). v7/v8/v9/v10 active prefixes are `186/666`, `190/825`,
+/// `211/825`, and `211/1497` respectively.
+pub const MAX_GLOBAL_TOKEN_DIM: usize = GLOBAL_TOKEN_DIM_V11;
+pub const MAX_GROUP_FLAT_DIM: usize = GROUP_FLAT_DIM_V11;
 
 /// Active observation/token version.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -146,6 +201,7 @@ pub enum TokenVersion {
     V8Physics,
     V9AllDeck,
     V10ZeroDrop,
+    V11ZeroDropP2,
 }
 
 impl TokenVersion {
@@ -156,6 +212,9 @@ impl TokenVersion {
             "v8_physics" | "entity_token_v8_physics" | "v8" => Some(Self::V8Physics),
             "v9_all_deck" | "entity_token_v9_all_deck" | "v9" => Some(Self::V9AllDeck),
             "v10_zero_drop" | "entity_token_v10_zero_drop" | "v10" => Some(Self::V10ZeroDrop),
+            "v11_zero_drop_p2" | "entity_token_v11_zero_drop_p2" | "v11" => {
+                Some(Self::V11ZeroDropP2)
+            }
             _ => None,
         }
     }
@@ -166,13 +225,17 @@ impl TokenVersion {
             Self::V8Physics => "v8_physics",
             Self::V9AllDeck => "v9_all_deck",
             Self::V10ZeroDrop => "v10_zero_drop",
+            Self::V11ZeroDropP2 => "v11_zero_drop_p2",
         }
     }
 
     /// True for append-only physics layouts that include the v8 group/global features.
     #[inline]
     pub fn uses_v8_layout(self) -> bool {
-        matches!(self, Self::V8Physics | Self::V9AllDeck | Self::V10ZeroDrop)
+        matches!(
+            self,
+            Self::V8Physics | Self::V9AllDeck | Self::V10ZeroDrop | Self::V11ZeroDropP2
+        )
     }
 
     #[inline]
@@ -181,6 +244,7 @@ impl TokenVersion {
             Self::V7 => GLOBAL_TOKEN_DIM,
             Self::V8Physics => GLOBAL_TOKEN_DIM_V8,
             Self::V9AllDeck | Self::V10ZeroDrop => GLOBAL_TOKEN_DIM_V9,
+            Self::V11ZeroDropP2 => GLOBAL_TOKEN_DIM_V11,
         }
     }
 
@@ -190,6 +254,7 @@ impl TokenVersion {
             Self::V7 => &GROUP_DIMS,
             Self::V8Physics | Self::V9AllDeck => &GROUP_DIMS_V8,
             Self::V10ZeroDrop => &GROUP_DIMS_V10,
+            Self::V11ZeroDropP2 => &GROUP_DIMS_V11,
         }
     }
 
@@ -199,6 +264,7 @@ impl TokenVersion {
             Self::V7 => &GROUP_FLAT_OFFSETS,
             Self::V8Physics | Self::V9AllDeck => &GROUP_FLAT_OFFSETS_V8,
             Self::V10ZeroDrop => &GROUP_FLAT_OFFSETS_V10,
+            Self::V11ZeroDropP2 => &GROUP_FLAT_OFFSETS_V11,
         }
     }
 
@@ -208,6 +274,7 @@ impl TokenVersion {
             Self::V7 => GROUP_FLAT_DIM,
             Self::V8Physics | Self::V9AllDeck => GROUP_FLAT_DIM_V8,
             Self::V10ZeroDrop => GROUP_FLAT_DIM_V10,
+            Self::V11ZeroDropP2 => GROUP_FLAT_DIM_V11,
         }
     }
 }
@@ -886,7 +953,10 @@ fn encode_boss_context(
         }
         feats[74] = ((8.0 - snapshot.ante as f64).max(0.0) / 8.0).clamp(0.0, 1.0);
     }
-    if version == TokenVersion::V10ZeroDrop {
+    if matches!(
+        version,
+        TokenVersion::V10ZeroDrop | TokenVersion::V11ZeroDropP2
+    ) {
         let orbital_slots = [
             snapshot.orbital_hand_small.as_deref(),
             snapshot.orbital_hand_big.as_deref(),
@@ -1171,6 +1241,39 @@ fn encode_v9_deck_extra(snapshot: &StateSnapshot) -> [f64; 15 + V9_DECK_RULE_DIM
     feats
 }
 
+/// v11_zero_drop_p2 GLOBAL[211..252]: F6 round/usage scalars (+7) + F10
+/// `last_tarot_planet` canonical one-hot (22 Tarot + 12 Planet = 34).
+///
+/// Normalization (documented in docs/ZERO_DROP_CONTRACT_NOTES.md):
+/// - `round_hands_played / 8` clamped `[0, 2]`
+/// - `round_discards_used / 6` clamped `[0, 2]`
+/// - `log1p(max(round_cash_out, 0)) / 4` clamped `[0, 3]`
+/// - `log1p(usage_*) / 4` clamped `[0, 3]` for tarot/planet/spectral/all
+/// - canonical key one-hot: Tarot 22 followed by Planet 12; `None` or unknown all zero.
+fn encode_v11_p2_global_extra(
+    snapshot: &StateSnapshot,
+) -> [f64; V11_ROUND_USAGE_FEAT_DIM + V11_LAST_TAROT_PLANET_DIM] {
+    let mut feats = [0.0f64; V11_ROUND_USAGE_FEAT_DIM + V11_LAST_TAROT_PLANET_DIM];
+    feats[0] = clamp_finite(snapshot.round_hands_played as f64 / 8.0, 0.0, 2.0);
+    feats[1] = clamp_finite(snapshot.round_discards_used as f64 / 6.0, 0.0, 2.0);
+    feats[2] = clamp_finite(log_scale(snapshot.round_cash_out, 4.0), 0.0, 3.0);
+    feats[3] = clamp_finite(log_scale(snapshot.usage_tarot as f64, 4.0), 0.0, 3.0);
+    feats[4] = clamp_finite(log_scale(snapshot.usage_planet as f64, 4.0), 0.0, 3.0);
+    feats[5] = clamp_finite(log_scale(snapshot.usage_spectral as f64, 4.0), 0.0, 3.0);
+    feats[6] = clamp_finite(log_scale(snapshot.usage_all as f64, 4.0), 0.0, 3.0);
+    if let Some(key) = snapshot.last_tarot_planet.as_deref() {
+        let key = key.trim();
+        if let Some(idx) = V11_TAROT_KEYS
+            .iter()
+            .chain(V11_PLANET_KEYS.iter())
+            .position(|candidate| key.eq_ignore_ascii_case(candidate))
+        {
+            feats[V11_ROUND_USAGE_FEAT_DIM + idx] = 1.0;
+        }
+    }
+    feats
+}
+
 /// Encode a canonical snapshot (plus optional combat/boss-impact hints) into 49 v7 tokens.
 pub fn encode_entity_tokens(
     snapshot: &StateSnapshot,
@@ -1258,9 +1361,21 @@ fn encode_entity_tokens_impl(
             *dst = src as f32;
         }
     }
-    if matches!(version, TokenVersion::V9AllDeck | TokenVersion::V10ZeroDrop) {
+    if matches!(
+        version,
+        TokenVersion::V9AllDeck | TokenVersion::V10ZeroDrop | TokenVersion::V11ZeroDropP2
+    ) {
         let extra = encode_v9_deck_extra(snapshot);
         for (dst, &src) in tokens.global[GLOBAL_TOKEN_DIM_V8..GLOBAL_TOKEN_DIM_V9]
+            .iter_mut()
+            .zip(extra.iter())
+        {
+            *dst = src as f32;
+        }
+    }
+    if version == TokenVersion::V11ZeroDropP2 {
+        let extra = encode_v11_p2_global_extra(snapshot);
+        for (dst, &src) in tokens.global[GLOBAL_TOKEN_DIM_V10..GLOBAL_TOKEN_DIM_V11]
             .iter_mut()
             .zip(extra.iter())
         {
@@ -1440,6 +1555,12 @@ mod tests {
         assert_eq!(GLOBAL_TOKEN_DIM_V8, 190);
         assert_eq!(GLOBAL_TOKEN_DIM_V9, 211);
         assert_eq!(GLOBAL_TOKEN_DIM_V10, 211);
+        assert_eq!(GLOBAL_TOKEN_DIM_V11, 252);
+        assert_eq!(GROUP_FLAT_DIM_V11, 1497);
+        assert_eq!(V11_ROUND_USAGE_FEAT_DIM, 7);
+        assert_eq!(V11_TAROT_KEYS.len(), 22);
+        assert_eq!(V11_PLANET_KEYS.len(), 12);
+        assert_eq!(V11_LAST_TAROT_PLANET_DIM, 34);
         assert_eq!(V9_DECK_KEYS.len(), 15);
         assert_eq!(VOUCHER_FEAT_DIM, 33);
         assert_eq!(TAG_FEAT_DIM, 48);
@@ -1468,6 +1589,9 @@ mod tests {
         }
         assert_eq!(flat10, GROUP_FLAT_DIM_V10);
         assert_eq!(GROUP_FLAT_OFFSETS_V10[TOKEN_GROUPS], GROUP_FLAT_DIM_V10);
+        assert_eq!(GROUP_DIMS_V11, GROUP_DIMS_V10);
+        assert_eq!(GROUP_FLAT_OFFSETS_V11, GROUP_FLAT_OFFSETS_V10);
+        assert_eq!(GROUP_FLAT_DIM_V11, GROUP_FLAT_DIM_V10);
     }
 
     #[test]
@@ -1947,5 +2071,112 @@ mod tests {
         assert!((v10.group_feats[boss_off + 75] - 7.0 / 12.0).abs() < 1e-6);
         assert!((v10.group_feats[boss_off + 76] - 11.0 / 12.0).abs() < 1e-6);
         assert_eq!(v10.group_feats[boss_off + 77], 0.0);
+    }
+
+    #[test]
+    fn v11_zero_drop_p2_prefix_parity_and_f6_f10_features() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/round_eval.json"))
+                .expect("fixture json");
+        let base: StateSnapshot =
+            serde_json::from_value(fixture["snapshot"].clone()).expect("fixture snapshot");
+        assert_eq!(
+            TokenVersion::parse("v11_zero_drop_p2"),
+            Some(TokenVersion::V11ZeroDropP2)
+        );
+        assert_eq!(
+            TokenVersion::parse("v11"),
+            Some(TokenVersion::V11ZeroDropP2)
+        );
+        assert_eq!(
+            TokenVersion::parse("entity_token_v11_zero_drop_p2"),
+            Some(TokenVersion::V11ZeroDropP2)
+        );
+        assert_eq!(TokenVersion::V11ZeroDropP2.as_str(), "v11_zero_drop_p2");
+        assert_eq!(TokenVersion::V11ZeroDropP2.global_dim(), 252);
+        assert_eq!(TokenVersion::V11ZeroDropP2.group_flat_dim(), 1497);
+        assert_eq!(TokenVersion::V11ZeroDropP2.group_dims(), &GROUP_DIMS_V10);
+        assert_eq!(
+            TokenVersion::V11ZeroDropP2.group_flat_offsets(),
+            &GROUP_FLAT_OFFSETS_V10
+        );
+
+        let mut snap = base.clone();
+        snap.round_hands_played = 6;
+        snap.round_discards_used = 3;
+        snap.round_cash_out = 12.0;
+        snap.usage_tarot = 5;
+        snap.usage_planet = 2;
+        snap.usage_spectral = 1;
+        snap.usage_all = 9;
+        snap.last_tarot_planet = Some("c_pluto".to_string().into());
+        let v10 = encode_entity_tokens_for(TokenVersion::V10ZeroDrop, &snap, None, None, None);
+        let v11 = encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &snap, None, None, None);
+        assert_eq!(v11.global_active().len(), 252);
+        assert_eq!(v11.group_active().len(), 1497);
+        assert_eq!(v10.global_active(), &v11.global[..GLOBAL_TOKEN_DIM_V10]);
+        assert_eq!(v10.group_active(), v11.group_active());
+        assert_eq!(v10.cat_ids, v11.cat_ids);
+        assert_eq!(v10.pad_mask, v11.pad_mask);
+        // Prefix boolean g[176] stays unchanged.
+        assert_eq!(v11.global[176], 1.0);
+        assert!((v11.global[211] - 6.0 / 8.0).abs() < 1e-6);
+        assert!((v11.global[212] - 3.0 / 6.0).abs() < 1e-6);
+        assert!((v11.global[213] - (12.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+        assert!((v11.global[214] - (5.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+        assert!((v11.global[215] - (2.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+        assert!((v11.global[216] - (1.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+        assert!((v11.global[217] - (9.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+        let onehot_start = GLOBAL_TOKEN_DIM_V10 + V11_ROUND_USAGE_FEAT_DIM;
+        // c_pluto is first Planet key -> index 22 after 22 Tarot keys.
+        assert_eq!(v11.global[onehot_start + 22], 1.0);
+        assert_eq!(
+            v11.global[onehot_start..onehot_start + V11_LAST_TAROT_PLANET_DIM]
+                .iter()
+                .filter(|&&v| v == 1.0)
+                .count(),
+            1
+        );
+
+        for (idx, key) in V11_TAROT_KEYS
+            .iter()
+            .chain(V11_PLANET_KEYS.iter())
+            .enumerate()
+        {
+            let mut keyed = base.clone();
+            keyed.last_tarot_planet = Some((*key).to_string().into());
+            let tokens =
+                encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &keyed, None, None, None);
+            assert_eq!(tokens.global[176], 1.0, "prefix presence for {key}");
+            for j in 0..V11_LAST_TAROT_PLANET_DIM {
+                assert_eq!(
+                    tokens.global[onehot_start + j],
+                    if j == idx { 1.0 } else { 0.0 },
+                    "key {key} one-hot slot {j}"
+                );
+            }
+        }
+        let mut none_snap = base.clone();
+        none_snap.last_tarot_planet = None;
+        let none_tokens =
+            encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &none_snap, None, None, None);
+        assert_eq!(none_tokens.global[176], 0.0);
+        assert!(
+            none_tokens.global[onehot_start..onehot_start + V11_LAST_TAROT_PLANET_DIM]
+                .iter()
+                .all(|&v| v == 0.0)
+        );
+        // Saturation clamps for F6 normalization.
+        let mut high = base.clone();
+        high.round_hands_played = 100;
+        high.round_discards_used = 100;
+        high.round_cash_out = 1.0e9;
+        high.usage_all = 1_000_000;
+        let high_tokens =
+            encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &high, None, None, None);
+        assert_eq!(high_tokens.global[211], 2.0);
+        assert_eq!(high_tokens.global[212], 2.0);
+        assert_eq!(high_tokens.global[213], 3.0);
+        assert_eq!(high_tokens.global[217], 3.0);
     }
 }

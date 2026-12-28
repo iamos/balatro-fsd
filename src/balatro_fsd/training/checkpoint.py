@@ -27,12 +27,15 @@ from balatro_fsd.training.obs_versions import (
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
     GLOBAL_TOKEN_DIM_V10,
+    GLOBAL_TOKEN_DIM_V11,
     GROUP_DIMS_V8,
     GROUP_DIMS_V10,
+    GROUP_DIMS_V11,
     GROUP_MAX_SLOTS,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     OBS_VERSION_V10,
+    OBS_VERSION_V11,
     TOKEN_GROUPS,
     normalize_obs_version,
 )
@@ -176,6 +179,8 @@ def ensure_obs_version_match(
     source: str = "checkpoint",
     allow_v8_to_v9_warmstart: bool = False,
     allow_v9_to_v10_warmstart: bool = False,
+    allow_v9_to_v11_warmstart: bool = False,
+    allow_v10_to_v11_warmstart: bool = False,
 ) -> str:
     ckpt_version = checkpoint_obs_version(cfg)
     requested = normalize_obs_version(requested_version)
@@ -193,10 +198,30 @@ def ensure_obs_version_match(
         ):
             return requested
         if (
+            allow_v9_to_v11_warmstart
+            and ckpt_version == OBS_VERSION_V9
+            and requested == OBS_VERSION_V11
+        ):
+            return requested
+        if (
+            allow_v10_to_v11_warmstart
+            and ckpt_version == OBS_VERSION_V10
+            and requested == OBS_VERSION_V11
+        ):
+            return requested
+        if (
             allow_v8_to_v9_warmstart
             and allow_v9_to_v10_warmstart
             and ckpt_version == OBS_VERSION_V8
             and requested == OBS_VERSION_V10
+        ):
+            return requested
+        if (
+            allow_v8_to_v9_warmstart
+            and allow_v9_to_v10_warmstart
+            and allow_v10_to_v11_warmstart
+            and ckpt_version == OBS_VERSION_V8
+            and requested == OBS_VERSION_V11
         ):
             return requested
         raise ObsVersionMismatchError(
@@ -299,6 +324,45 @@ def adapt_v9_state_dict_to_v10(
                         continue
         out[key] = tensor.clone()
     _ = padded
+    return out
+
+
+def adapt_v10_state_dict_to_v11(
+    state_dict: dict[str, torch.Tensor],
+    *,
+    v10_global_dim: int = GLOBAL_TOKEN_DIM_V10,
+    v11_global_dim: int = GLOBAL_TOKEN_DIM_V11,
+) -> dict[str, torch.Tensor]:
+    """Explicit opt-in warm-start adapter: v10 ``global_proj.0.weight`` zero-padding.
+
+    ``v11_zero_drop_p2`` appends 41 GLOBAL feature columns (F6 7 + F10 34) and keeps
+    the v10 group layout unchanged (1497 flat dims). Only
+    ``global_proj.0.weight`` grows from ``(*, 211)`` to ``(*, 252)``;
+    ``[:, 211:252]`` is exactly zero so step-0 outputs are identical to the source
+    v10 model even with arbitrary non-zero F6/F10 inputs. All other keys/tensors are
+    preserved bit-identically.
+    """
+    if "global_proj.0.weight" not in state_dict:
+        raise ValueError("v10 state_dict missing global_proj.0.weight")
+    src = state_dict["global_proj.0.weight"]
+    if src.ndim != 2 or int(src.shape[1]) != int(v10_global_dim):
+        raise ValueError(
+            "adapt_v10_state_dict_to_v11 expects global_proj.0.weight shape "
+            f"(*, {int(v10_global_dim)}), got {tuple(src.shape)}"
+        )
+    if int(v11_global_dim) < int(v10_global_dim):
+        raise ValueError(
+            "adapt_v10_state_dict_to_v11 shrinks global width "
+            f"{int(v10_global_dim)} -> {int(v11_global_dim)}"
+        )
+    out: dict[str, torch.Tensor] = {}
+    for key, tensor in state_dict.items():
+        if key == "global_proj.0.weight":
+            expanded = tensor.new_zeros((int(tensor.shape[0]), int(v11_global_dim)))
+            expanded[:, : int(v10_global_dim)] = tensor
+            out[key] = expanded
+        else:
+            out[key] = tensor.clone()
     return out
 
 
@@ -1377,6 +1441,8 @@ def load_token_checkpoint(
     play_score_prior_init: float | None = None,
     allow_v8_to_v9_warmstart: bool = False,
     allow_v9_to_v10_warmstart: bool = False,
+    allow_v9_to_v11_warmstart: bool = False,
+    allow_v10_to_v11_warmstart: bool = False,
     target_obs_version: str | None = None,
     use_post_readout_queries: bool | None = None,
     num_readout_queries: int | None = None,
@@ -1408,9 +1474,10 @@ def load_token_checkpoint(
     privileged critic starts function-preserving. ``enable_subset_scorer`` optionally
     enables the pure-physics Play/Discard subset scorer; when loading a legacy
     checkpoint that predates it, only ``play_scorer.*`` and ``disc_scorer.*`` are
-    freshly initialized. Optional ``allow_v8_to_v9_warmstart`` + ``target_obs_version``
-    explicitly upgrades a v8 checkpoint into a v9 model by zero-padding only
-    ``global_proj.0.weight``. Returns
+    freshly initialized. Optional ``allow_v8_to_v9_warmstart``,
+    ``allow_v9_to_v10_warmstart``, ``allow_v9_to_v11_warmstart``, and
+    ``allow_v10_to_v11_warmstart`` + ``target_obs_version`` explicitly upgrade legacy
+    checkpoints by zero-padding only the new projection columns. Returns
     ``(model, config, stats, value_mean, value_std, online_state)``.
     """
     try:
@@ -1529,14 +1596,53 @@ def load_token_checkpoint(
         legacy_group_dims = {
             str(k): int(v) for k, v in legacy_group_dims.items()
         }
+    elif source_version in (OBS_VERSION_V10, OBS_VERSION_V11):
+        legacy_group_dims = dict(GROUP_DIMS_V10)
     else:
         legacy_group_dims = dict(GROUP_DIMS_V8)
     upgrade_v8_to_v9 = False
     upgrade_v9_to_v10 = False
+    upgrade_v10_to_v11 = False
     if target_obs_version is not None:
         requested_target = normalize_obs_version(target_obs_version)
         if source_version != requested_target:
-            if requested_target == OBS_VERSION_V10:
+            if requested_target == OBS_VERSION_V11:
+                if source_version == OBS_VERSION_V10 and allow_v10_to_v11_warmstart:
+                    upgrade_v10_to_v11 = True
+                elif source_version == OBS_VERSION_V9 and allow_v9_to_v11_warmstart:
+                    upgrade_v9_to_v10 = True
+                    upgrade_v10_to_v11 = True
+                elif (
+                    source_version == OBS_VERSION_V8
+                    and allow_v8_to_v9_warmstart
+                    and allow_v9_to_v10_warmstart
+                    and allow_v10_to_v11_warmstart
+                ):
+                    upgrade_v8_to_v9 = True
+                    upgrade_v9_to_v10 = True
+                    upgrade_v10_to_v11 = True
+                else:
+                    ensure_obs_version_match(
+                        cfg,
+                        requested_target,
+                        source=str(path),
+                        allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
+                        allow_v9_to_v10_warmstart=bool(allow_v9_to_v10_warmstart),
+                        allow_v9_to_v11_warmstart=bool(allow_v9_to_v11_warmstart),
+                        allow_v10_to_v11_warmstart=bool(allow_v10_to_v11_warmstart),
+                    )
+                if (
+                    upgrade_v8_to_v9
+                    or upgrade_v9_to_v10
+                    or upgrade_v10_to_v11
+                ):
+                    cfg["obs_version"] = OBS_VERSION_V11
+                    cfg["global_token_dim"] = GLOBAL_TOKEN_DIM_V11
+                    cfg["group_dims"] = dict(GROUP_DIMS_V11)
+                    cfg["group_max_slots"] = dict(GROUP_MAX_SLOTS)
+                    cfg["token_groups"] = list(TOKEN_GROUPS)
+                    cfg["context_key_visible"] = True
+            elif requested_target == OBS_VERSION_V10:
                 if source_version == OBS_VERSION_V9 and allow_v9_to_v10_warmstart:
                     upgrade_v9_to_v10 = True
                 elif (
@@ -1553,6 +1659,8 @@ def load_token_checkpoint(
                         source=str(path),
                         allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
                         allow_v9_to_v10_warmstart=bool(allow_v9_to_v10_warmstart),
+                        allow_v9_to_v11_warmstart=bool(allow_v9_to_v11_warmstart),
+                        allow_v10_to_v11_warmstart=bool(allow_v10_to_v11_warmstart),
                     )
                 if upgrade_v9_to_v10 or upgrade_v8_to_v9:
                     cfg["obs_version"] = OBS_VERSION_V10
@@ -1577,6 +1685,8 @@ def load_token_checkpoint(
                     source=str(path),
                     allow_v8_to_v9_warmstart=bool(allow_v8_to_v9_warmstart),
                     allow_v9_to_v10_warmstart=bool(allow_v9_to_v10_warmstart),
+                    allow_v9_to_v11_warmstart=bool(allow_v9_to_v11_warmstart),
+                    allow_v10_to_v11_warmstart=bool(allow_v10_to_v11_warmstart),
                 )
     kwargs = model_kwargs_from_config(cfg, dropout=float(dropout))
     kwargs["critic_vmin"] = target_v_min
@@ -1662,6 +1772,8 @@ def load_token_checkpoint(
             v10_group_dims=GROUP_DIMS_V10,
             token_groups=TOKEN_GROUPS,
         )
+    if upgrade_v10_to_v11:
+        state_dict = adapt_v10_state_dict_to_v11(state_dict)
     if (
         bool(kwargs.get("use_split_phase_heads", False))
         or bool(kwargs.get("use_physics_skip", False))
@@ -1841,7 +1953,29 @@ def load_token_checkpoint(
                 model.critic_mlp.residual[-1].bias.zero_()
     model.to(device)
     model.eval()
-    if upgrade_v8_to_v9 and upgrade_v9_to_v10:
+    if upgrade_v10_to_v11:
+        source_global_dim = {
+            OBS_VERSION_V8: int(GLOBAL_TOKEN_DIM_V8),
+            OBS_VERSION_V9: int(GLOBAL_TOKEN_DIM_V9),
+            OBS_VERSION_V10: int(GLOBAL_TOKEN_DIM_V10),
+        }.get(source_version, int(GLOBAL_TOKEN_DIM_V10))
+        online_state["warm_start"] = {
+            "from": source_version,
+            "to": OBS_VERSION_V11,
+            "zero_padded_global_columns": [
+                source_global_dim,
+                int(GLOBAL_TOKEN_DIM_V11),
+            ],
+            "group_dims_from": dict(legacy_group_dims),
+            "group_dims_to": dict(GROUP_DIMS_V11),
+            "zero_padded_groups": {
+                name: [int(legacy_group_dims[name]), int(GROUP_DIMS_V11[name])]
+                for name in TOKEN_GROUPS
+                if int(GROUP_DIMS_V11[name]) > int(legacy_group_dims.get(name, 0))
+            },
+            "optimizer_reset": True,
+        }
+    elif upgrade_v8_to_v9 and upgrade_v9_to_v10:
         online_state["warm_start"] = {
             "from": source_version,
             "to": OBS_VERSION_V10,

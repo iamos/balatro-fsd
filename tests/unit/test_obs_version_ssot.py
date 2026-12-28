@@ -26,18 +26,21 @@ EXPECTED_GLOBAL_DIMS = {
     "v8_physics": 190,
     "v9_all_deck": 211,
     "v10_zero_drop": 211,
+    "v11_zero_drop_p2": 252,
 }
 EXPECTED_GROUP_FLAT_DIMS = {
     "v7": 666,
     "v8_physics": 825,
     "v9_all_deck": 825,
     "v10_zero_drop": 1497,
+    "v11_zero_drop_p2": 1497,
 }
 EXPECTED_GROUP_FLAT_OFFSETS = {
     "v7": (0, 128, 238, 242, 338, 393, 457, 517, 585, 618, 666),
     "v8_physics": (0, 128, 278, 282, 410, 485, 560, 644, 744, 777, 825),
     "v9_all_deck": (0, 128, 278, 282, 410, 485, 560, 644, 744, 777, 825),
     "v10_zero_drop": (0, 128, 558, 562, 914, 1154, 1232, 1316, 1416, 1449, 1497),
+    "v11_zero_drop_p2": (0, 128, 558, 562, 914, 1154, 1232, 1316, 1416, 1449, 1497),
 }
 EXPECTED_GROUP_DIMS = {
     "v7": {
@@ -78,6 +81,7 @@ EXPECTED_GROUP_DIMS = {
     },
 }
 EXPECTED_GROUP_DIMS["v9_all_deck"] = EXPECTED_GROUP_DIMS["v8_physics"]
+EXPECTED_GROUP_DIMS["v11_zero_drop_p2"] = EXPECTED_GROUP_DIMS["v10_zero_drop"]
 
 LAYOUT_CONST_NAMES = {
     "OBS_VERSION",
@@ -85,6 +89,7 @@ LAYOUT_CONST_NAMES = {
     "OBS_VERSION_V8",
     "OBS_VERSION_V9",
     "OBS_VERSION_V10",
+    "OBS_VERSION_V11",
     "ENTITY_TOKEN_GROUPS",
     "CONTEXT_GROUPS",
     "TOKEN_GROUPS",
@@ -107,13 +112,22 @@ LAYOUT_CONST_NAMES = {
     "GLOBAL_TOKEN_DIM_V8",
     "GLOBAL_TOKEN_DIM_V9",
     "GLOBAL_TOKEN_DIM_V10",
+    "GLOBAL_TOKEN_DIM_V11",
+    "GROUP_DIMS_V11",
     "GROUP_FLAT_OFFSETS",
     "GROUP_FLAT_DIM",
     "GROUP_FLAT_OFFSETS_V8",
     "GROUP_FLAT_DIM_V8",
     "GROUP_FLAT_OFFSETS_V10",
     "GROUP_FLAT_DIM_V10",
+    "GROUP_FLAT_OFFSETS_V11",
+    "GROUP_FLAT_DIM_V11",
     "V9_DECK_KEYS",
+    "V11_ROUND_USAGE_FEAT_DIM",
+    "V11_TAROT_KEYS",
+    "V11_PLANET_KEYS",
+    "V11_LAST_TAROT_PLANET_KEYS",
+    "V11_LAST_TAROT_PLANET_DIM",
 }
 HELPER_NAMES = {
     "normalize_obs_version",
@@ -123,7 +137,7 @@ HELPER_NAMES = {
     "group_flat_offsets_for_version",
     "obs_layout_for_version",
 }
-SENSITIVE_LAYOUT_LITERALS = {186, 190, 211, 666, 825, 1497}
+SENSITIVE_LAYOUT_LITERALS = {186, 190, 211, 252, 666, 825, 1497}
 
 
 def _parse(rel: str) -> ast.Module:
@@ -156,7 +170,7 @@ class TestObsVersionsSSOT(unittest.TestCase):
     def test_canonical_tokens_spellings_and_normalization(self) -> None:
         self.assertEqual(
             ov.CANONICAL_OBS_VERSIONS,
-            ("v7", "v8_physics", "v9_all_deck", "v10_zero_drop"),
+            ("v7", "v8_physics", "v9_all_deck", "v10_zero_drop", "v11_zero_drop_p2"),
         )
         self.assertEqual(ov.OBS_VERSION_CHOICES, ov.CANONICAL_OBS_VERSIONS)
         self.assertEqual(ov.OBS_VERSION_AUTO_CHOICES, ("auto", *ov.CANONICAL_OBS_VERSIONS))
@@ -176,6 +190,9 @@ class TestObsVersionsSSOT(unittest.TestCase):
             "v10_zero_drop": "v10_zero_drop",
             "entity_token_v10_zero_drop": "v10_zero_drop",
             "v10": "v10_zero_drop",
+            "v11_zero_drop_p2": "v11_zero_drop_p2",
+            "entity_token_v11_zero_drop_p2": "v11_zero_drop_p2",
+            "v11": "v11_zero_drop_p2",
         }
         for raw, canonical in expected_aliases.items():
             with self.subTest(raw=raw):
@@ -184,7 +201,7 @@ class TestObsVersionsSSOT(unittest.TestCase):
                     ov.normalize_obs_version(f"  {raw.upper()}  "),
                     canonical,
                 )
-        for bad in ("v11", "v11_zero_drop", "unknown", "entity_token_v11"):
+        for bad in ("v12", "v12_zero_drop", "unknown", "entity_token_v12"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ov.normalize_obs_version(bad)
 
@@ -233,9 +250,11 @@ class TestObsVersionsSSOT(unittest.TestCase):
         self.assertEqual(ov.GLOBAL_TOKEN_DIM_V8, EXPECTED_GLOBAL_DIMS["v8_physics"])
         self.assertEqual(ov.GLOBAL_TOKEN_DIM_V9, EXPECTED_GLOBAL_DIMS["v9_all_deck"])
         self.assertEqual(ov.GLOBAL_TOKEN_DIM_V10, EXPECTED_GLOBAL_DIMS["v10_zero_drop"])
+        self.assertEqual(ov.GLOBAL_TOKEN_DIM_V11, EXPECTED_GLOBAL_DIMS["v11_zero_drop_p2"])
         self.assertEqual(ov.GROUP_FLAT_DIM, EXPECTED_GROUP_FLAT_DIMS["v7"])
         self.assertEqual(ov.GROUP_FLAT_DIM_V8, EXPECTED_GROUP_FLAT_DIMS["v8_physics"])
         self.assertEqual(ov.GROUP_FLAT_DIM_V10, EXPECTED_GROUP_FLAT_DIMS["v10_zero_drop"])
+        self.assertEqual(ov.GROUP_FLAT_DIM_V11, EXPECTED_GROUP_FLAT_DIMS["v11_zero_drop_p2"])
         self.assertEqual(ov.ENTITY_SLOTS, 48)
         self.assertEqual(ov.TOKEN_SEQ_LEN, 49)
         self.assertEqual(len(ov.V9_DECK_KEYS), 15)
@@ -246,8 +265,13 @@ class TestObsVersionsSSOT(unittest.TestCase):
             15 + ov.PACK_JOKER_FUNC_FEAT_DIM + ov.JOKER_ABILITY_FEAT_DIM,
         )
         self.assertEqual(ov.GROUP_DIMS_V10["boss"], 75 + ov.BOSS_ORBITAL_FEAT_DIM)
+        self.assertEqual(ov.GROUP_DIMS_V11, ov.GROUP_DIMS_V10)
+        self.assertEqual(ov.V11_ROUND_USAGE_FEAT_DIM, 7)
+        self.assertEqual(len(ov.V11_TAROT_KEYS), 22)
+        self.assertEqual(len(ov.V11_PLANET_KEYS), 12)
+        self.assertEqual(ov.V11_LAST_TAROT_PLANET_DIM, 34)
         with self.assertRaises(ValueError):
-            ov.obs_layout_for_version("v11")
+            ov.obs_layout_for_version("v12")
 
     def test_token_encoder_reexports_ssot_without_duplication(self) -> None:
         from balatro_fsd.training import token_encoder as te
@@ -258,6 +282,7 @@ class TestObsVersionsSSOT(unittest.TestCase):
             "OBS_VERSION_V8",
             "OBS_VERSION_V9",
             "OBS_VERSION_V10",
+            "OBS_VERSION_V11",
             "DEFAULT_OBS_VERSION",
             "OBS_VERSION_CHOICES",
             "OBS_VERSION_AUTO_CHOICES",
@@ -266,20 +291,29 @@ class TestObsVersionsSSOT(unittest.TestCase):
             "GLOBAL_TOKEN_DIM_V8",
             "GLOBAL_TOKEN_DIM_V9",
             "GLOBAL_TOKEN_DIM_V10",
+            "GLOBAL_TOKEN_DIM_V11",
             "GROUP_DIMS",
             "GROUP_DIMS_V8",
             "GROUP_DIMS_V10",
+            "GROUP_DIMS_V11",
             "GROUP_FLAT_OFFSETS",
             "GROUP_FLAT_DIM",
             "GROUP_FLAT_OFFSETS_V8",
             "GROUP_FLAT_DIM_V8",
             "GROUP_FLAT_OFFSETS_V10",
             "GROUP_FLAT_DIM_V10",
+            "GROUP_FLAT_OFFSETS_V11",
+            "GROUP_FLAT_DIM_V11",
             "GROUP_MAX_SLOTS",
             "TOKEN_GROUPS",
             "TOKEN_SEQ_LEN",
             "ENTITY_SLOTS",
             "V9_DECK_KEYS",
+            "V11_ROUND_USAGE_FEAT_DIM",
+            "V11_TAROT_KEYS",
+            "V11_PLANET_KEYS",
+            "V11_LAST_TAROT_PLANET_KEYS",
+            "V11_LAST_TAROT_PLANET_DIM",
         ):
             with self.subTest(name=name):
                 self.assertIn(name, te.__all__)

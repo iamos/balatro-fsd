@@ -1,11 +1,12 @@
 //! Zero-drop contract: every public `jackdaw.player_view/1` leaf and every `schema.rs` struct
 //! field is classified in `tests/manifests/public_field_allowlist.json`.
 //!
-//! Remaining known extraction gaps (F4..F17) are pinned as explicit `known_gap_p1` /
-//! `known_gap_p2` allowlist entries and current-behavior assertions instead of xfail/skip. F1
-//! (hidden RNG round-card leak) and F2/F3/F8 P1 public-field gaps are sealed: extraction mirrors
-//! PlayerView's conditional visibility and preserves public joker ability/pack/orbital state. Any new public PlayerView field (observed leaf or source literal) or schema
-//! field fails the test until classified.
+//! F1 (hidden RNG round-card leak), F2/F3/F8 (P1 public fields), and F6/F10 (v11_zero_drop_p2
+//! round/usage scalars + last_tarot_planet one-hot) are sealed/mapped. EXPLICIT_EXCLUDE tags
+//! F4/F9/F11/F13/F14/F15 are closed via `intentional_omit`/`mapped` statuses and rationale;
+//! remaining F5/F7/F12/F16/F17 are OPTIONAL_LOW known gaps pinned as current behavior. Any new
+//! public PlayerView field (observed leaf or source literal) or schema field fails the test
+//! until classified.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,6 +15,10 @@ use balatro_core::encoder::{NUM_MACRO_ACTIONS, encode_macro_mask};
 use balatro_core::extract::{extract_action_mask, extract_snapshot};
 use balatro_core::pointer::{POINTER_ACT_REROLL_BOSS, extract_pointer_mask};
 use balatro_core::schema::StateSnapshot;
+use balatro_core::token_encoder::{
+    GLOBAL_TOKEN_DIM_V10, GLOBAL_TOKEN_DIM_V11, TokenVersion, V11_LAST_TAROT_PLANET_DIM,
+    V11_PLANET_KEYS, V11_ROUND_USAGE_FEAT_DIM, V11_TAROT_KEYS, encode_entity_tokens_for,
+};
 use jackdaw_core::action::Action;
 use jackdaw_core::area::AreaId;
 use jackdaw_core::card::{
@@ -128,7 +133,19 @@ fn rich_selecting() -> Game {
     game.gs
         .consumeable_usage
         .totals
+        .insert("tarot".to_string(), 1.0);
+    game.gs
+        .consumeable_usage
+        .totals
         .insert("planet".to_string(), 2.0);
+    game.gs
+        .consumeable_usage
+        .totals
+        .insert("spectral".to_string(), 3.0);
+    game.gs
+        .consumeable_usage
+        .totals
+        .insert("all".to_string(), 6.0);
     game.gs.consumeable_usage.by_key.insert("c_pluto", 2.0);
 
     let mut idol = joker(5001, "j_idol");
@@ -945,6 +962,221 @@ fn f2_f8_public_ability_and_orbital_hand_contract() {
     assert_eq!(
         gated_view["blinds"]["Big"]["orbital_hand"],
         json!("High Card")
+    );
+}
+
+#[test]
+fn zero_drop_registry_closure_contract() {
+    let manifest: Value = serde_json::from_str(MANIFEST_JSON).expect("parse allowlist manifest");
+    let registry: BTreeMap<String, Value> = manifest["known_gap_registry"]
+        .as_array()
+        .expect("known_gap_registry")
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_str().expect("registry id").to_string(),
+                e.clone(),
+            )
+        })
+        .collect();
+    let expected_optional: BTreeSet<String> = ["F5", "F7", "F12", "F16", "F17"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        registry.keys().cloned().collect::<BTreeSet<_>>(),
+        expected_optional,
+        "known_gap_registry must keep only OPTIONAL_LOW gaps"
+    );
+    for (id, entry) in &registry {
+        assert_eq!(entry["priority"].as_str(), Some("OPTIONAL_LOW"), "{id}");
+        assert_eq!(entry["severity"].as_str(), Some("P2"), "{id}");
+    }
+
+    let explicit: BTreeMap<String, Value> = manifest["explicit_exclude_registry"]
+        .as_array()
+        .expect("explicit_exclude_registry")
+        .iter()
+        .map(|e| {
+            (
+                e["id"].as_str().expect("explicit id").to_string(),
+                e.clone(),
+            )
+        })
+        .collect();
+    let expected_explicit: BTreeSet<String> = ["F4", "F9", "F11", "F13", "F14", "F15"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        explicit.keys().cloned().collect::<BTreeSet<_>>(),
+        expected_explicit,
+        "explicit_exclude_registry must close F4/F9/F11/F13/F14/F15"
+    );
+    for (id, entry) in &explicit {
+        let status = entry["status"].as_str().expect("explicit status");
+        assert!(
+            matches!(status, "mapped" | "intentional_omit"),
+            "{id}: explicit exclude status must be mapped/intentional_omit, got {status}"
+        );
+        assert!(
+            entry.get("f_tag").is_none(),
+            "{id}: explicit exclude must not carry f_tag"
+        );
+        let rationale = entry["rationale"].as_str().expect("rationale");
+        assert!(!rationale.trim().is_empty(), "{id}: rationale required");
+        assert!(
+            !registry.contains_key(id),
+            "{id}: still in known_gap_registry"
+        );
+    }
+    let closed_tags: BTreeSet<String> = expected_explicit
+        .union(
+            &["F1", "F2", "F3", "F6", "F8", "F10"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )
+        .cloned()
+        .collect();
+    for entry in manifest["player_view_leaves"]
+        .as_array()
+        .expect("player_view_leaves")
+        .iter()
+        .chain(
+            manifest["schema_fields"]
+                .as_array()
+                .expect("schema_fields")
+                .iter(),
+        )
+    {
+        if let Some(tag) = entry["f_tag"].as_str() {
+            assert!(
+                !closed_tags.contains(tag),
+                "closed/resolved tag {tag} still attached to entry {}",
+                entry
+            );
+        }
+        if entry["status"].as_str() == Some("intentional_omit") {
+            let note = entry["note"].as_str().unwrap_or("");
+            assert!(
+                !note.trim().is_empty(),
+                "intentional_omit entry needs rationale note"
+            );
+        }
+    }
+    let leaves: BTreeMap<String, Value> = manifest["player_view_leaves"]
+        .as_array()
+        .expect("player_view_leaves")
+        .iter()
+        .map(|e| (e["path"].as_str().expect("path").to_string(), e.clone()))
+        .collect();
+    for path in [
+        "current_round.hands_played",
+        "current_round.discards_used",
+        "current_round.cash_out",
+        "consumable_usage.*",
+        "game.last_tarot_planet",
+    ] {
+        assert_eq!(leaves[path]["status"], "mapped", "{path}");
+        assert!(leaves[path]["f_tag"].is_null(), "{path}");
+    }
+    let schema_fields: BTreeMap<(String, String), Value> = manifest["schema_fields"]
+        .as_array()
+        .expect("schema_fields")
+        .iter()
+        .map(|e| {
+            (
+                (
+                    e["struct"].as_str().expect("struct").to_string(),
+                    e["field"].as_str().expect("field").to_string(),
+                ),
+                e.clone(),
+            )
+        })
+        .collect();
+    for field in [
+        "round_hands_played",
+        "round_discards_used",
+        "round_cash_out",
+        "usage_tarot",
+        "usage_planet",
+        "usage_spectral",
+        "usage_all",
+    ] {
+        let entry = &schema_fields[&("StateSnapshot".to_string(), field.to_string())];
+        assert_eq!(entry["status"], "mapped", "{field}");
+        assert!(entry["f_tag"].is_null(), "{field}");
+    }
+}
+
+#[test]
+fn f6_f10_v11_global_extension_contract() {
+    let rich = rich_selecting();
+    let snap = extract_snapshot(&rich);
+    assert_eq!(snap.round_hands_played, 2);
+    assert_eq!(snap.round_discards_used, 3);
+    assert_eq!(snap.round_cash_out, 12.0);
+    assert_eq!(snap.usage_tarot, 1);
+    assert_eq!(snap.usage_planet, 2);
+    assert_eq!(snap.usage_spectral, 3);
+    assert_eq!(snap.usage_all, 6);
+    assert_eq!(snap.last_tarot_planet.as_deref(), Some("c_pluto"));
+    let view = rich.player_view(KEY);
+    assert_eq!(view["current_round"]["hands_played"], json!(2));
+    assert_eq!(view["current_round"]["discards_used"], json!(3));
+    assert_eq!(view["current_round"]["cash_out"], json!(12));
+    assert_eq!(view["consumable_usage"]["all"], json!(6));
+
+    let v10 = encode_entity_tokens_for(TokenVersion::V10ZeroDrop, &snap, None, None, None);
+    let v11 = encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &snap, None, None, None);
+    assert_eq!(v11.global_active().len(), GLOBAL_TOKEN_DIM_V11);
+    assert_eq!(
+        v11.global[..GLOBAL_TOKEN_DIM_V10],
+        v10.global[..GLOBAL_TOKEN_DIM_V10]
+    );
+    assert_eq!(v11.group_active(), v10.group_active());
+    assert_eq!(v11.cat_ids, v10.cat_ids);
+    assert_eq!(v11.pad_mask, v10.pad_mask);
+    assert_eq!(
+        v11.global[176], 1.0,
+        "prefix last_tarot_planet boolean unchanged"
+    );
+    assert_eq!(v11.global[211], 0.25);
+    assert_eq!(v11.global[212], 0.5);
+    assert!((v11.global[213] - (12.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+    assert!((v11.global[214] - (1.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+    assert!((v11.global[215] - (2.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+    assert!((v11.global[216] - (3.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+    assert!((v11.global[217] - (6.0f64.ln_1p() / 4.0) as f32).abs() < 1e-6);
+    let onehot_base = GLOBAL_TOKEN_DIM_V10 + V11_ROUND_USAGE_FEAT_DIM;
+    for (idx, key) in V11_TAROT_KEYS
+        .iter()
+        .chain(V11_PLANET_KEYS.iter())
+        .enumerate()
+    {
+        let mut keyed = snap.clone();
+        keyed.last_tarot_planet = Some((*key).to_string().into());
+        let tokens =
+            encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &keyed, None, None, None);
+        for j in 0..V11_LAST_TAROT_PLANET_DIM {
+            assert_eq!(
+                tokens.global[onehot_base + j],
+                if j == idx { 1.0 } else { 0.0 },
+                "key {key} slot {j}"
+            );
+        }
+        assert_eq!(tokens.global[176], 1.0);
+    }
+    let mut none = snap.clone();
+    none.last_tarot_planet = None;
+    let none_tokens =
+        encode_entity_tokens_for(TokenVersion::V11ZeroDropP2, &none, None, None, None);
+    assert_eq!(none_tokens.global[176], 0.0);
+    assert!(
+        none_tokens.global[onehot_base..onehot_base + V11_LAST_TAROT_PLANET_DIM]
+            .iter()
+            .all(|&v| v == 0.0)
     );
 }
 

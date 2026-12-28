@@ -259,7 +259,14 @@
     "ante_scaling": 1.0,
     "money_per_hand": 1,
     "money_per_discard": 0,
-    "spectral_rate": 0.0
+    "spectral_rate": 0.0,
+    "round_hands_played": 0,
+    "round_discards_used": 0,
+    "round_cash_out": 0.0,
+    "usage_tarot": 0,
+    "usage_planet": 0,
+    "usage_spectral": 0,
+    "usage_all": 0
   },
   "mask": {
     "phase": "blind_select",
@@ -313,7 +320,7 @@
     ],
     "expected_score": null,
     "p_win": null,
-    "latency_ms": 0.035375,
+    "latency_ms": 0.020625,
     "source": "heuristic-blind"
   }
 }
