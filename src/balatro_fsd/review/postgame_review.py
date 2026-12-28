@@ -2754,9 +2754,11 @@ class ReviewConfig:
     noncombat_exploration_injection: bool = True
     noncombat_candidates_m: int = 8
     # Deprecated no-op legacy CPS knobs retained for CLI/API/schema
-    # compatibility. Balanced extraction is strictly action-agnostic category
-    # round-robin; no CPS per-blind dedup or reserved quota is applied.
-    cps_max_per_blind: int = 2
+    # compatibility. Defaults are 0 so normal invocations stay quiet; any
+    # nonzero value emits a one-time UserWarning and has no selection effect.
+    # Balanced extraction is strictly action-agnostic category round-robin:
+    # no CPS per-blind dedup or reserved quota is applied.
+    cps_max_per_blind: int = 0
     cps_reserved_slots: int = 0
     balanced_combat_frac: float = 0.5
     # R2 action-agnostic tie-break (default ON; --no-pwin-tie-score-ratio opts out).
@@ -2818,6 +2820,13 @@ class ReviewConfig:
     positive_curriculum_warmup: int = 10
     positive_curriculum_ramp: int = 30
     positive_curriculum_target: float = 0.15
+
+    def __post_init__(self) -> None:
+        _warn_deprecated_cps_knobs(
+            self.cps_max_per_blind,
+            self.cps_reserved_slots,
+            context="ReviewConfig",
+        )
 
     def validate(self) -> None:
         _validate_exit_seed_max_index(self.exit_seed_max_index)
@@ -7112,21 +7121,55 @@ def _balanced_round_robin_noncombat_by_ante(
     return out
 
 
+def _warn_deprecated_cps_knobs(
+    cps_max_per_blind: Any,
+    cps_reserved_slots: Any,
+    *,
+    context: str,
+) -> None:
+    """Emit one UserWarning when deprecated nonzero CPS quota knobs are used.
+
+    Default/zero values are completely silent. These legacy knobs are no-ops
+    under action-agnostic balanced extraction.
+    """
+    try:
+        max_v = int(cps_max_per_blind)
+    except (TypeError, ValueError):
+        max_v = cps_max_per_blind
+    try:
+        res_v = int(cps_reserved_slots)
+    except (TypeError, ValueError):
+        res_v = cps_reserved_slots
+    if max_v != 0 or res_v != 0:
+        warnings.warn(
+            "Deprecated no-op CPS quota/dedup knob(s) supplied "
+            f"({context}): cps_max_per_blind={max_v}, "
+            f"cps_reserved_slots={res_v}. Action-agnostic balanced extraction "
+            "ignores these values (no CPS per-blind dedup or reserved quota "
+            "is applied).",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _select_balanced_seed_events(
     events: Sequence[dict[str, Any]],
     *,
     max_per_seed: int,
     combat_frac: float,
-    cps_max_per_blind: int = 2,
+    cps_max_per_blind: int = 0,
     ante_stratified_noncombat: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Per-seed extraction: combat/noncombat balanced quota + action-agnostic RR.
 
     ``cps_max_per_blind`` is a deprecated no-op legacy parameter retained for
-    CLI/API compatibility. No CPS-specific per-blind dedup/quota or category
+    CLI/API compatibility (default 0 = silent); any nonzero value emits one
+    UserWarning per call. No CPS-specific per-blind dedup/quota or category
     priority is applied; all combat categories round-robin uniformly.
     """
-    _ = int(cps_max_per_blind)
+    _warn_deprecated_cps_knobs(
+        cps_max_per_blind, 0, context="_select_balanced_seed_events"
+    )
     ordered = sorted(events, key=lambda e: (int(e["decision_index"])))
     combat_events = [
         e for e in ordered if str(e["category"]) in BALANCED_COMBAT_CATEGORIES
@@ -7235,12 +7278,15 @@ def _select_balanced_global_events(
     """Global round-robin seed coverage (strictly action-agnostic).
 
     ``cps_reserved_slots`` is a deprecated no-op legacy parameter retained for
-    CLI/API compatibility. No CPS-specific reserved quota, crisis branch, or
+    CLI/API compatibility (default 0 = silent); any nonzero value emits one
+    UserWarning per call. No CPS-specific reserved quota, crisis branch, or
     per-blind dedup is applied; telemetry reports requested/selected quota as
     0 while ``cps_selected`` counts actual selected combat_panic_sell rows
     under general category/seed round-robin.
     """
-    _ = int(cps_reserved_slots)
+    _warn_deprecated_cps_knobs(
+        0, cps_reserved_slots, context="_select_balanced_global_events"
+    )
     seed_indices = sorted(int(si) for si in per_seed)
     max_inflections = max(1, int(max_inflections))
     selected: list[dict[str, Any]] = []
@@ -7579,8 +7625,9 @@ def _collect_balanced_events_pooled(
                 states[seed_id]["events"],
                 max_per_seed=int(cfg.max_inflections_per_seed),
                 combat_frac=float(cfg.balanced_combat_frac),
-                # Deprecated no-op config retained for compatibility.
-                cps_max_per_blind=int(cfg.cps_max_per_blind),
+                # ReviewConfig.__post_init__ already warned once for any
+                # deprecated nonzero knob; pass 0 to avoid per-seed spam.
+                cps_max_per_blind=0,
                 ante_stratified_noncombat=bool(
                     cfg.ante_stratified_noncombat
                 ),
@@ -7941,8 +7988,9 @@ def _replay_lost_seeds_balanced_pooled(
     selected, global_stats = _select_balanced_global_events(
         per_seed,
         max_inflections=int(cfg.max_inflections),
-        # Deprecated no-op config retained for compatibility (no quota).
-        cps_reserved_slots=int(cfg.cps_reserved_slots),
+        # ReviewConfig.__post_init__ already warned once for any deprecated
+        # nonzero knob; pass 0 to avoid per-seed spam.
+        cps_reserved_slots=0,
         ante_stratified_noncombat=bool(cfg.ante_stratified_noncombat),
     )
     if review_stats_out is not None:

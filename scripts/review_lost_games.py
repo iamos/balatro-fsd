@@ -192,10 +192,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cps-max-per-blind",
         type=int,
-        default=2,
+        default=0,
         help=(
-            "Deprecated no-op legacy flag retained for CLI compatibility; "
-            "balanced extraction applies no CPS per-blind dedup (action-agnostic RR)."
+            "Deprecated no-op legacy flag retained for CLI compatibility "
+            "(default 0 = quiet); any nonzero value emits a UserWarning and "
+            "balanced extraction still applies no CPS per-blind dedup."
         ),
     )
     parser.add_argument(
@@ -203,8 +204,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help=(
-            "Deprecated no-op legacy flag retained for CLI compatibility; no CPS "
-            "reserved quota is applied (reported requested/selected are always 0)."
+            "Deprecated no-op legacy flag retained for CLI compatibility "
+            "(default 0 = quiet); any nonzero value emits a UserWarning and no "
+            "CPS reserved quota is applied (requested/selected stay 0)."
         ),
     )
     parser.add_argument(

@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 try:
@@ -111,7 +112,7 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertTrue(cfg.ante_stratified_noncombat)
         self.assertTrue(cfg.noncombat_exploration_injection)
         self.assertEqual(cfg.noncombat_candidates_m, 8)
-        self.assertEqual(cfg.cps_max_per_blind, 2)
+        self.assertEqual(cfg.cps_max_per_blind, 0)
         self.assertEqual(cfg.cps_reserved_slots, 0)
         self.assertAlmostEqual(cfg.balanced_combat_frac, 0.5)
         # R2: action-agnostic tie-break default ON with explicit opt-out.
@@ -147,10 +148,13 @@ class TestV38gConfigAndCli(unittest.TestCase):
         ).validate()
         with self.assertRaises(ValueError):
             ReviewConfig(noncombat_candidates_m=1).validate()
-        # Deprecated no-op CPS knobs are accepted without quota validation.
+        # Deprecated no-op CPS knobs are accepted without quota validation;
+        # zero stays quiet, nonzero emits one UserWarning.
         ReviewConfig(cps_max_per_blind=0).validate()
-        ReviewConfig(cps_reserved_slots=-1).validate()
-        ReviewConfig(max_inflections=10, cps_reserved_slots=11).validate()
+        with self.assertWarns(UserWarning):
+            ReviewConfig(cps_reserved_slots=-1).validate()
+        with self.assertWarns(UserWarning):
+            ReviewConfig(max_inflections=10, cps_reserved_slots=11).validate()
         with self.assertRaises(ValueError):
             ReviewConfig(balanced_combat_frac=0.0).validate()
         with self.assertRaises(ValueError):
@@ -169,9 +173,13 @@ class TestV38gConfigAndCli(unittest.TestCase):
         import review_lost_games  # type: ignore[import-not-found]
 
         parser = review_lost_games.build_parser()
-        cfg_default = review_lost_games.args_to_config(
-            parser.parse_args(["--checkpoint", "artifacts/dummy.pt"])
-        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cfg_default = review_lost_games.args_to_config(
+                parser.parse_args(["--checkpoint", "artifacts/dummy.pt"])
+            )
+        self.assertEqual(caught, [])
+        self.assertEqual(cfg_default.cps_reserved_slots, 0)
         self.assertTrue(cfg_default.balanced_extraction)
         self.assertTrue(cfg_default.ante_stratified_noncombat)
         self.assertTrue(cfg_default.noncombat_exploration_injection)
@@ -182,7 +190,7 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertAlmostEqual(cfg_default.pwin_tie_clear_rate_min_delta, 0.0625)
         self.assertTrue(cfg_default.cps_single_blind_aux)
         self.assertEqual(cfg_default.rollout_engine, "pool")
-        self.assertEqual(cfg_default.cps_max_per_blind, 2)
+        self.assertEqual(cfg_default.cps_max_per_blind, 0)
         cfg_optout = review_lost_games.args_to_config(
             parser.parse_args(
                 [
@@ -197,37 +205,38 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertFalse(cfg_optout.balanced_extraction)
         self.assertFalse(cfg_optout.pwin_tie_score_ratio)
         self.assertFalse(cfg_optout.cps_single_blind_aux)
-        cfg_custom = review_lost_games.args_to_config(
-            parser.parse_args(
-                [
-                    "--checkpoint",
-                    "artifacts/dummy.pt",
-                    "--balanced-extraction",
-                    "--cps-max-per-blind",
-                    "1",
-                    "--cps-reserved-slots",
-                    "30",
-                    "--balanced-combat-frac",
-                    "0.6",
-                    "--pwin-tie-score-ratio",
-                    "--pwin-tie-eps",
-                    "1e-5",
-                    "--pwin-tie-se-mult",
-                    "1.5",
-                    "--pwin-tie-metric",
-                    "clear_rate",
-                    "--pwin-tie-clear-rate-min-delta",
-                    "0.08",
-                    "--score-ratio-min-delta",
-                    "0.03",
-                    "--cps-single-blind-aux",
-                    "--cps-clear-rate-min-delta",
-                    "0.1",
-                    "--cps-clear-rate-z",
-                    "2.0",
-                ]
+        with self.assertWarnsRegex(UserWarning, "Deprecated no-op CPS"):
+            cfg_custom = review_lost_games.args_to_config(
+                parser.parse_args(
+                    [
+                        "--checkpoint",
+                        "artifacts/dummy.pt",
+                        "--balanced-extraction",
+                        "--cps-max-per-blind",
+                        "1",
+                        "--cps-reserved-slots",
+                        "30",
+                        "--balanced-combat-frac",
+                        "0.6",
+                        "--pwin-tie-score-ratio",
+                        "--pwin-tie-eps",
+                        "1e-5",
+                        "--pwin-tie-se-mult",
+                        "1.5",
+                        "--pwin-tie-metric",
+                        "clear_rate",
+                        "--pwin-tie-clear-rate-min-delta",
+                        "0.08",
+                        "--score-ratio-min-delta",
+                        "0.03",
+                        "--cps-single-blind-aux",
+                        "--cps-clear-rate-min-delta",
+                        "0.1",
+                        "--cps-clear-rate-z",
+                        "2.0",
+                    ]
+                )
             )
-        )
         self.assertTrue(cfg_custom.balanced_extraction)
         self.assertEqual(cfg_custom.rollout_engine, "pool")
         self.assertEqual(cfg_custom.cps_max_per_blind, 1)
@@ -283,7 +292,6 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             events,
             max_per_seed=6,
             combat_frac=0.5,
-            cps_max_per_blind=2,
         )
         # Cleaned action-agnostic extraction: no CPS dedup stage/key exists.
         self.assertNotIn("cps_dedup_skipped", stats)
@@ -331,7 +339,6 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             events,
             max_per_seed=8,
             combat_frac=0.5,
-            cps_max_per_blind=2,
             ante_stratified_noncombat=False,
         )
         _old_nc = [
@@ -343,7 +350,6 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             events,
             max_per_seed=8,
             combat_frac=0.5,
-            cps_max_per_blind=2,
             ante_stratified_noncombat=True,
         )
         new_nc = [
@@ -377,7 +383,6 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         selected_old, _ = _select_balanced_global_events(
             per_seed,
             max_inflections=8,
-            cps_reserved_slots=0,
             ante_stratified_noncombat=False,
         )
         old_nc = [
@@ -388,7 +393,6 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         selected_new, stats = _select_balanced_global_events(
             per_seed,
             max_inflections=8,
-            cps_reserved_slots=0,
             ante_stratified_noncombat=True,
         )
         new_nc = [
@@ -412,11 +416,12 @@ class TestV38gBalancedExtraction(unittest.TestCase):
                 "seed_id": f"EXIT_TRAIN_{si}",
                 "events": evs,
             }
-        selected, stats = _select_balanced_global_events(
-            per_seed,
-            max_inflections=20,
-            cps_reserved_slots=10,
-        )
+        with self.assertWarnsRegex(UserWarning, "Deprecated no-op CPS"):
+            selected, stats = _select_balanced_global_events(
+                per_seed,
+                max_inflections=20,
+                cps_reserved_slots=10,
+            )
         self.assertEqual(stats["selected_rows"], 20)
         self.assertEqual(stats["seeds_with_selected"], 10)
         self.assertAlmostEqual(stats["covered_seed_pct"], 100.0)

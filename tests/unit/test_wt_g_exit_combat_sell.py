@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import unittest
+import warnings
 
 try:
     import numpy as np
@@ -489,20 +490,64 @@ class TestWtGWeightsNoncombatGateInvariants(unittest.TestCase):
                     }
                 )
                 decision += 1
-        sel_a, stats_a = pr._select_balanced_seed_events(
-            events,
-            max_per_seed=6,
-            combat_frac=0.5,
-            cps_max_per_blind=1,
-        )
-        sel_b, stats_b = pr._select_balanced_seed_events(
-            events,
-            max_per_seed=6,
-            combat_frac=0.5,
-            cps_max_per_blind=999,
-        )
+        # Default/zero deprecated knobs are silent; ReviewConfig defaults are 0.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cfg_default = pr.ReviewConfig()
+            cfg_zero = pr.ReviewConfig(
+                cps_max_per_blind=0, cps_reserved_slots=0
+            )
+            sel_default, stats_default = pr._select_balanced_seed_events(
+                events, max_per_seed=6, combat_frac=0.5
+            )
+            sel_zero, stats_zero = pr._select_balanced_seed_events(
+                events,
+                max_per_seed=6,
+                combat_frac=0.5,
+                cps_max_per_blind=0,
+            )
+        self.assertEqual(caught, [])
+        self.assertEqual(cfg_default.cps_max_per_blind, 0)
+        self.assertEqual(cfg_default.cps_reserved_slots, 0)
+        self.assertEqual(cfg_zero.cps_max_per_blind, 0)
+        self.assertEqual(sel_default, sel_zero)
+        self.assertEqual(stats_default, stats_zero)
+
+        # Nonzero deprecated values emit exactly one warning per construction/call.
+        with warnings.catch_warnings(record=True) as caught_cfg:
+            warnings.simplefilter("always")
+            cfg_warn = pr.ReviewConfig(
+                cps_max_per_blind=2, cps_reserved_slots=10
+            )
+        self.assertEqual(len(caught_cfg), 1)
+        self.assertTrue(issubclass(caught_cfg[0].category, UserWarning))
+        self.assertIn("Deprecated no-op CPS", str(caught_cfg[0].message))
+        self.assertEqual(cfg_warn.cps_max_per_blind, 2)
+        self.assertEqual(cfg_warn.cps_reserved_slots, 10)
+
+        with warnings.catch_warnings(record=True) as caught_a:
+            warnings.simplefilter("always")
+            sel_a, stats_a = pr._select_balanced_seed_events(
+                events,
+                max_per_seed=6,
+                combat_frac=0.5,
+                cps_max_per_blind=1,
+            )
+        self.assertEqual(len(caught_a), 1)
+        self.assertIn("cps_max_per_blind=1", str(caught_a[0].message))
+        with warnings.catch_warnings(record=True) as caught_b:
+            warnings.simplefilter("always")
+            sel_b, stats_b = pr._select_balanced_seed_events(
+                events,
+                max_per_seed=6,
+                combat_frac=0.5,
+                cps_max_per_blind=999,
+            )
+        self.assertEqual(len(caught_b), 1)
+        self.assertIn("cps_max_per_blind=999", str(caught_b[0].message))
         self.assertEqual(sel_a, sel_b)
         self.assertEqual(stats_a, stats_b)
+        self.assertEqual(stats_a, stats_default)
         self.assertNotIn("cps_dedup_skipped", stats_a)
         self.assertEqual(stats_a["after_dedup"], stats_a["triggers"])
         self.assertEqual(stats_a["cps_lethal_events"], 1)
@@ -518,12 +563,19 @@ class TestWtGWeightsNoncombatGateInvariants(unittest.TestCase):
             }
             for si in range(6)
         }
-        selected_0, stats_0 = pr._select_balanced_global_events(
-            per_seed, max_inflections=12, cps_reserved_slots=0
-        )
-        selected_10, stats_10 = pr._select_balanced_global_events(
-            per_seed, max_inflections=12, cps_reserved_slots=10
-        )
+        with warnings.catch_warnings(record=True) as caught_g0:
+            warnings.simplefilter("always")
+            selected_0, stats_0 = pr._select_balanced_global_events(
+                per_seed, max_inflections=12, cps_reserved_slots=0
+            )
+        self.assertEqual(caught_g0, [])
+        with warnings.catch_warnings(record=True) as caught_g10:
+            warnings.simplefilter("always")
+            selected_10, stats_10 = pr._select_balanced_global_events(
+                per_seed, max_inflections=12, cps_reserved_slots=10
+            )
+        self.assertEqual(len(caught_g10), 1)
+        self.assertIn("cps_reserved_slots=10", str(caught_g10[0].message))
         self.assertEqual(selected_0, selected_10)
         for stats in (stats_0, stats_10):
             self.assertEqual(stats["cps_reserved_slots_requested"], 0)
