@@ -147,14 +147,10 @@ class TestV38gConfigAndCli(unittest.TestCase):
         ).validate()
         with self.assertRaises(ValueError):
             ReviewConfig(noncombat_candidates_m=1).validate()
-        with self.assertRaises(ValueError):
-            ReviewConfig(cps_max_per_blind=0).validate()
-        with self.assertRaises(ValueError):
-            ReviewConfig(cps_reserved_slots=-1).validate()
-        with self.assertRaises(ValueError):
-            ReviewConfig(
-                max_inflections=10, cps_reserved_slots=11
-            ).validate()
+        # Deprecated no-op CPS knobs are accepted without quota validation.
+        ReviewConfig(cps_max_per_blind=0).validate()
+        ReviewConfig(cps_reserved_slots=-1).validate()
+        ReviewConfig(max_inflections=10, cps_reserved_slots=11).validate()
         with self.assertRaises(ValueError):
             ReviewConfig(balanced_combat_frac=0.0).validate()
         with self.assertRaises(ValueError):
@@ -289,7 +285,10 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             combat_frac=0.5,
             cps_max_per_blind=2,
         )
-        self.assertEqual(stats["cps_dedup_skipped"], 0)
+        # Cleaned action-agnostic extraction: no CPS dedup stage/key exists.
+        self.assertNotIn("cps_dedup_skipped", stats)
+        self.assertEqual(stats["after_dedup"], stats["triggers"])
+        self.assertEqual(stats["cps_lethal_events"], 1)
         cats = [e["category"] for e in selected]
         # R2: no CPS priority/quota; combat categories round-robin uniformly.
         self.assertEqual(cats.count("combat_panic_sell"), 1)
@@ -421,8 +420,23 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         self.assertEqual(stats["selected_rows"], 20)
         self.assertEqual(stats["seeds_with_selected"], 10)
         self.assertAlmostEqual(stats["covered_seed_pct"], 100.0)
-        # R2: CPS-specific reserved quota neutralized; generic seed RR still covers all.
+        # Deprecated quota knobs are no-ops: telemetry truthfully reports 0
+        # requested/selected and cps_selected equals actual selected rows.
+        self.assertEqual(stats["cps_reserved_slots_requested"], 0)
         self.assertEqual(stats["cps_reserved_selected"], 0)
+        self.assertEqual(
+            stats["cps_selected"],
+            stats["selected_by_category"].get("combat_panic_sell", 0),
+        )
+        self.assertEqual(
+            stats["cps_lethal_selected"],
+            sum(
+                1
+                for e in selected
+                if e["category"] == "combat_panic_sell"
+                and bool(e.get("lethal_play_available", False))
+            ),
+        )
         counts = {}
         for e in selected:
             counts[int(e["seed_index"])] = counts.get(int(e["seed_index"]), 0) + 1

@@ -6,13 +6,14 @@ the existing public-state-only Rust closed-loop rollout batcher:
 * Samples **lost** episodes from the strict training-only `EXIT_TRAIN_0..1999`
   namespace (never benchmark or sealed holdout seeds).
 * Extracts high-leverage inflection points from public-state snapshots:
-  sharp calibrated p_win drops, combat SellJoker (non-Verdant-Leaf), critical
-  combat (hands_left <= 2 or Boss Blind), and high-leverage shop states
-  (dollars >= 6 with a legal buyable joker / pack / voucher).
-* For each inflection, takes the top-M legal policy candidates (always forcing
-  at least one legal PlayHand candidate when the original action was SellJoker
-  or Discard), and evaluates every candidate over fresh randomized future RNG
-  seeds via the native public-state-only closed-loop simulator. The original
+  sharp calibrated p_win drops, low-win/critical/boss combat states (including
+  combat SellJoker situations without action-specific bans), and
+  high-leverage shop states (dollars >= 6 with a legal buyable joker / pack /
+  voucher).
+* For each inflection, takes the top-M legal policy candidates plus legal
+  public-state coverage (original action always retained), and evaluates every
+  candidate over fresh randomized future RNG seeds via the native
+  public-state-only closed-loop simulator. The original
   episode's future RNG seed is never reused: rollout seed identities are derived
   from the public observation digest and candidate/rollout indices, and the
   Rust simulator re-seeds the hidden deck and RNG from the public snapshot hash.
@@ -823,10 +824,13 @@ def classify_inflection(
         return None
     lethal_play = has_lethal_play_candidate(obs)
     if phase_idx == 1:
-        # Category assignment is action-agnostic too: it depends only on the
-        # public boss state, lethal discard availability, low-win/pwin-drop
-        # state, and public legal SellJoker availability. Verdant Leaf boss
-        # rows remain boss_blunder and are never excluded from judgment.
+        # Public-state categories: boss/low-win/pwin-drop/legal-sell state
+        # determine boss_blunder/combat_panic_sell independently of the
+        # original action. The legacy missed_lethal_discard extraction label
+        # intentionally still requires the original action to be Discard plus
+        # a public lethal PlayHand; it is a diagnostic label only and never
+        # changes the action-agnostic paired gate or excludes any action.
+        # Verdant Leaf boss rows remain boss_blunder and are judged fairly.
         if orig_type == POINTER_DISCARD and lethal_play:
             category = CATEGORY_MISSED_LETHAL_DISCARD
         elif is_boss:
@@ -2749,6 +2753,9 @@ class ReviewConfig:
     ante_stratified_noncombat: bool = True
     noncombat_exploration_injection: bool = True
     noncombat_candidates_m: int = 8
+    # Deprecated no-op legacy CPS knobs retained for CLI/API/schema
+    # compatibility. Balanced extraction is strictly action-agnostic category
+    # round-robin; no CPS per-blind dedup or reserved quota is applied.
     cps_max_per_blind: int = 2
     cps_reserved_slots: int = 0
     balanced_combat_frac: float = 0.5
@@ -2917,19 +2924,8 @@ class ReviewConfig:
             )
         if int(self.rayon_threads) < 1:
             raise ValueError(f"rayon_threads must be >= 1, got {self.rayon_threads}")
-        if int(self.cps_max_per_blind) < 1:
-            raise ValueError(
-                f"cps_max_per_blind must be >= 1, got {self.cps_max_per_blind}"
-            )
-        if int(self.cps_reserved_slots) < 0:
-            raise ValueError(
-                f"cps_reserved_slots must be >= 0, got {self.cps_reserved_slots}"
-            )
-        if int(self.cps_reserved_slots) > int(self.max_inflections):
-            raise ValueError(
-                f"cps_reserved_slots ({self.cps_reserved_slots}) must be <= "
-                f"max_inflections ({self.max_inflections})"
-            )
+        # cps_max_per_blind / cps_reserved_slots are deprecated no-op legacy
+        # knobs; no CPS quota/dedup validation is enforced.
         if (
             not math.isfinite(float(self.balanced_combat_frac))
             or float(self.balanced_combat_frac) <= 0.0
@@ -7121,44 +7117,28 @@ def _select_balanced_seed_events(
     *,
     max_per_seed: int,
     combat_frac: float,
-    cps_max_per_blind: int,
+    cps_max_per_blind: int = 2,
     ante_stratified_noncombat: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Per-seed extraction: cPS blind dedup + combat/noncombat balanced quota."""
+    """Per-seed extraction: combat/noncombat balanced quota + action-agnostic RR.
+
+    ``cps_max_per_blind`` is a deprecated no-op legacy parameter retained for
+    CLI/API compatibility. No CPS-specific per-blind dedup/quota or category
+    priority is applied; all combat categories round-robin uniformly.
+    """
+    _ = int(cps_max_per_blind)
     ordered = sorted(events, key=lambda e: (int(e["decision_index"])))
-    # R2 action-agnostic extraction: CPS-specific per-blind quota removed.
-    # cps_max_per_blind kept for CLI/schema compatibility; telemetry reports 0.
-    deduped: list[dict[str, Any]] = list(ordered)
-    cps_dedup_skipped = 0
     combat_events = [
-        e for e in deduped if str(e["category"]) in BALANCED_COMBAT_CATEGORIES
+        e for e in ordered if str(e["category"]) in BALANCED_COMBAT_CATEGORIES
     ]
     noncombat_events = [
-        e for e in deduped if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
+        e for e in ordered if str(e["category"]) not in BALANCED_COMBAT_CATEGORIES
     ]
-    # R2: no CPS-specific crisis/lethal priority. Uniform category round-robin
-    # over all non-lethal combat categories; lethal-flagged cps demoted last as
-    # diagnostic priority only (kept for public lethal-play telemetry).
-    lethal_cps = sorted(
-        (
-            e
-            for e in combat_events
-            if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-            and bool(e.get("lethal_play_available", False))
-        ),
-        key=lambda e: (int(e["decision_index"])),
-    )
-    nonlethal_combat = [
-        e
-        for e in combat_events
-        if not (
-            str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-            and bool(e.get("lethal_play_available", False))
-        )
-    ]
+    # Action-agnostic category round-robin over all combat events (including
+    # lethal-play-flagged rows, which are telemetry-only, not special-cased).
     combat_order = _balanced_round_robin_by_category(
-        nonlethal_combat, sorted(BALANCED_COMBAT_CATEGORIES)
-    ) + lethal_cps
+        combat_events, sorted(BALANCED_COMBAT_CATEGORIES)
+    )
     if bool(ante_stratified_noncombat):
         noncombat_order = _balanced_round_robin_noncombat_by_ante(
             noncombat_events, sorted(BALANCED_NONCOMBAT_CATEGORIES)
@@ -7209,9 +7189,16 @@ def _select_balanced_seed_events(
         take_combat = not take_combat
     stats = {
         "triggers": int(len(ordered)),
-        "after_dedup": int(len(deduped)),
-        "cps_dedup_skipped": int(cps_dedup_skipped),
-        "cps_lethal_events": int(len(lethal_cps)),
+        # Legacy report key: no dedup stage exists, so count is unchanged.
+        "after_dedup": int(len(ordered)),
+        "cps_lethal_events": int(
+            sum(
+                1
+                for e in ordered
+                if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
+                and bool(e.get("lethal_play_available", False))
+            )
+        ),
         "selected": int(len(selected)),
         "selected_combat": int(
             sum(1 for e in selected if str(e["category"]) in BALANCED_COMBAT_CATEGORIES)
@@ -7242,73 +7229,22 @@ def _select_balanced_global_events(
     per_seed: Mapping[int, dict[str, Any]],
     *,
     max_inflections: int,
-    cps_reserved_slots: int,
+    cps_reserved_slots: int = 0,
     ante_stratified_noncombat: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Global round-robin seed coverage (R2: CPS reserved quota neutralized)."""
+    """Global round-robin seed coverage (strictly action-agnostic).
+
+    ``cps_reserved_slots`` is a deprecated no-op legacy parameter retained for
+    CLI/API compatibility. No CPS-specific reserved quota, crisis branch, or
+    per-blind dedup is applied; telemetry reports requested/selected quota as
+    0 while ``cps_selected`` counts actual selected combat_panic_sell rows
+    under general category/seed round-robin.
+    """
+    _ = int(cps_reserved_slots)
     seed_indices = sorted(int(si) for si in per_seed)
     max_inflections = max(1, int(max_inflections))
-    # R2 action-agnostic extraction: no CPS-specific reserved quota.
-    reserved = 0
     selected: list[dict[str, Any]] = []
     selected_keys: set[tuple[int, int]] = set()
-    cps_crisis: dict[int, list[dict[str, Any]]] = {}
-    cps_lethal: dict[int, list[dict[str, Any]]] = {}
-    for si in seed_indices:
-        events = list(per_seed[si]["events"])
-        crisis = sorted(
-            (
-                e
-                for e in events
-                if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-                and not bool(e.get("lethal_play_available", False))
-            ),
-            key=lambda e: int(e["decision_index"]),
-        )
-        lethal = sorted(
-            (
-                e
-                for e in events
-                if str(e["category"]) == CATEGORY_COMBAT_PANIC_SELL
-                and bool(e.get("lethal_play_available", False))
-            ),
-            key=lambda e: int(e["decision_index"]),
-        )
-        if crisis:
-            cps_crisis[si] = crisis
-        if lethal:
-            cps_lethal[si] = lethal
-    reserved_left = reserved
-
-    def _take_round_robin_cps(
-        buckets: Mapping[int, list[dict[str, Any]]], limit: int
-    ) -> int:
-        pos = {si: 0 for si in buckets}
-        while limit > 0:
-            progressed = False
-            for si in sorted(buckets):
-                if limit <= 0:
-                    break
-                bucket = buckets[si]
-                while pos[si] < len(bucket):
-                    event = bucket[pos[si]]
-                    pos[si] += 1
-                    key = (si, int(event["decision_index"]))
-                    if key in selected_keys:
-                        continue
-                    selected.append(event)
-                    selected_keys.add(key)
-                    limit -= 1
-                    progressed = True
-                    break
-            if not progressed:
-                break
-        return limit
-
-    reserved_left = _take_round_robin_cps(cps_crisis, reserved_left)
-    if reserved_left > 0:
-        reserved_left = _take_round_robin_cps(cps_lethal, reserved_left)
-    cps_reserved_selected = int(reserved - reserved_left)
     remaining = max_inflections - len(selected)
     remaining_order: list[tuple[int, list[dict[str, Any]]]] = []
     for si in seed_indices:
@@ -7408,8 +7344,10 @@ def _select_balanced_global_events(
         "selected_by_category": dict(sorted(by_cat.items())),
         "selected_decision_index_median": med,
         "selected_decision_index_max": max_dec,
-        "cps_reserved_slots_requested": int(reserved),
-        "cps_reserved_selected": int(cps_reserved_selected),
+        # Deprecated quota keys retained for report/schema compatibility.
+        # Quota is removed: both requested and selected are truthfully 0.
+        "cps_reserved_slots_requested": 0,
+        "cps_reserved_selected": 0,
         "cps_selected": int(cps_selected),
         "cps_lethal_selected": int(
             sum(
@@ -7455,7 +7393,6 @@ def _collect_balanced_events_pooled(
     agg = {
         "triggers": 0,
         "after_dedup": 0,
-        "cps_dedup_skipped": 0,
         "cps_lethal_events": 0,
         "per_seed_selected": 0,
     }
@@ -7642,6 +7579,7 @@ def _collect_balanced_events_pooled(
                 states[seed_id]["events"],
                 max_per_seed=int(cfg.max_inflections_per_seed),
                 combat_frac=float(cfg.balanced_combat_frac),
+                # Deprecated no-op config retained for compatibility.
                 cps_max_per_blind=int(cfg.cps_max_per_blind),
                 ante_stratified_noncombat=bool(
                     cfg.ante_stratified_noncombat
@@ -7649,7 +7587,6 @@ def _collect_balanced_events_pooled(
             )
             agg["triggers"] += stats["triggers"]
             agg["after_dedup"] += stats["after_dedup"]
-            agg["cps_dedup_skipped"] += stats["cps_dedup_skipped"]
             agg["cps_lethal_events"] += stats["cps_lethal_events"]
             agg["per_seed_selected"] += stats["selected"]
             per_seed[int(seed_index)] = {
@@ -8004,6 +7941,7 @@ def _replay_lost_seeds_balanced_pooled(
     selected, global_stats = _select_balanced_global_events(
         per_seed,
         max_inflections=int(cfg.max_inflections),
+        # Deprecated no-op config retained for compatibility (no quota).
         cps_reserved_slots=int(cfg.cps_reserved_slots),
         ante_stratified_noncombat=bool(cfg.ante_stratified_noncombat),
     )
@@ -9604,12 +9542,15 @@ def build_autopsy_report(
     accepted_reviews = [r for r in reviews if r.accepted]
     rejected_count = len([r for r in reviews if not r.accepted])
     # R2 gate/EB/weight/guard/positive aggregate telemetry.
+    # Primary/fallback counts are primary-gate-only (exclude tie-break accepted
+    # rows, which are reported separately via tie_break_applied).
     accepted_primary_n = int(
         sum(
             1
             for r in reviews
             if r.accepted
             and not r.positive
+            and not r.tie_break_applied
             and not bool(
                 (r.paired_gate or {}).get("fallback_used", False)
             )
@@ -9621,6 +9562,7 @@ def build_autopsy_report(
             for r in reviews
             if r.accepted
             and not r.positive
+            and not r.tie_break_applied
             and bool((r.paired_gate or {}).get("fallback_used", False))
         )
     )

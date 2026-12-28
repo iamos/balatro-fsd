@@ -462,6 +462,146 @@ class TestWtGWeightsNoncombatGateInvariants(unittest.TestCase):
             self.assertNotIn(cand.action.action_type, (13, 14))
 
 
+    def test_balanced_extraction_no_dead_cps_quota_or_misleading_telemetry(self) -> None:
+        # Passing deprecated quota/dedup knobs must not change action-agnostic RR
+        # selection or silently claim a reserved quota.
+        events = []
+        decision = 0
+        for cat, n in (
+            ("combat_panic_sell", 3),
+            ("combat_critical", 2),
+            ("boss_blunder", 2),
+            ("shop_decision", 2),
+            ("blind_select", 2),
+        ):
+            for i in range(n):
+                events.append(
+                    {
+                        "seed_id": "EXIT_TRAIN_0",
+                        "seed_index": 0,
+                        "decision_index": decision,
+                        "category": cat,
+                        "lethal_play_available": (cat == "combat_panic_sell" and i == 2),
+                        "ante": 1,
+                        "round": 0,
+                        "is_boss": False,
+                        "boss_key": None,
+                    }
+                )
+                decision += 1
+        sel_a, stats_a = pr._select_balanced_seed_events(
+            events,
+            max_per_seed=6,
+            combat_frac=0.5,
+            cps_max_per_blind=1,
+        )
+        sel_b, stats_b = pr._select_balanced_seed_events(
+            events,
+            max_per_seed=6,
+            combat_frac=0.5,
+            cps_max_per_blind=999,
+        )
+        self.assertEqual(sel_a, sel_b)
+        self.assertEqual(stats_a, stats_b)
+        self.assertNotIn("cps_dedup_skipped", stats_a)
+        self.assertEqual(stats_a["after_dedup"], stats_a["triggers"])
+        self.assertEqual(stats_a["cps_lethal_events"], 1)
+
+        per_seed = {
+            si: {
+                "seed_id": f"EXIT_TRAIN_{si}",
+                "events": [
+                    dict(events[0], seed_index=si, seed_id=f"EXIT_TRAIN_{si}", decision_index=10),
+                    dict(events[1], seed_index=si, seed_id=f"EXIT_TRAIN_{si}", decision_index=20),
+                    dict(events[3], seed_index=si, seed_id=f"EXIT_TRAIN_{si}", decision_index=30),
+                ],
+            }
+            for si in range(6)
+        }
+        selected_0, stats_0 = pr._select_balanced_global_events(
+            per_seed, max_inflections=12, cps_reserved_slots=0
+        )
+        selected_10, stats_10 = pr._select_balanced_global_events(
+            per_seed, max_inflections=12, cps_reserved_slots=10
+        )
+        self.assertEqual(selected_0, selected_10)
+        for stats in (stats_0, stats_10):
+            self.assertEqual(stats["cps_reserved_slots_requested"], 0)
+            self.assertEqual(stats["cps_reserved_selected"], 0)
+            self.assertEqual(
+                stats["cps_selected"],
+                stats["selected_by_category"].get("combat_panic_sell", 0),
+            )
+        # No dead quota/dedup machinery or stale field in source.
+        global_src = inspect.getsource(pr._select_balanced_global_events)
+        seed_src = inspect.getsource(pr._select_balanced_seed_events)
+        self.assertNotIn("_take_round_robin_cps", global_src)
+        self.assertNotIn("cps_crisis", global_src)
+        self.assertNotIn("cps_lethal =", global_src)
+        self.assertNotIn("cps_lethal:", global_src)
+        self.assertNotIn("cps_dedup_skipped", seed_src)
+
+    def test_classification_label_comment_consistency(self) -> None:
+        # Low-win combat SellJoker with lethal PlayHand available remains
+        # combat_panic_sell; the legacy missed_lethal_discard label is only for
+        # original Discard + public lethal play, with no gate/action exclusion.
+        ent = np.zeros((17,), dtype=np.uint64)
+        ent[13] = 1 << 0
+        play_masks = np.zeros((256,), dtype=np.uint16)
+        play_masks[0] = 5
+        play_feats = np.zeros((256, 10), dtype=np.float32)
+        play_feats[0, 2] = 1.0  # public lethal play available
+        obs = pr.make_public_obs(
+            global_obs=_global_obs(phase_idx=1, hands_left=3),
+            action_type_mask=(1 << 3) | (1 << 4) | (1 << 13),
+            entity_mask=ent,
+            play_masks=play_masks,
+            play_feats=play_feats,
+            play_counts=1,
+            macro_action_mask=np.ones((36,), dtype=np.uint8),
+        )
+        cls_sell = pr.classify_inflection(
+            _view(obs=obs, orig_action=pr.PointerAction(13, 0, 0, 0), pwin=0.02)
+        )
+        self.assertIsNotNone(cls_sell)
+        assert cls_sell is not None
+        self.assertEqual(cls_sell.category, pr.CATEGORY_COMBAT_PANIC_SELL)
+        cls_disc = pr.classify_inflection(
+            _view(obs=obs, orig_action=pr.PointerAction(4, 0, 3, 0), pwin=0.02)
+        )
+        self.assertIsNotNone(cls_disc)
+        assert cls_disc is not None
+        self.assertEqual(cls_disc.category, pr.CATEGORY_MISSED_LETHAL_DISCARD)
+
+    def test_autopsy_paired_gate_primary_excludes_tie_break(self) -> None:
+        primary = _review_for_weights(
+            "EXIT_TRAIN_0", accepted=True, delta=0.20, se=0.02
+        )
+        primary.reject_reason = "accepted"
+        primary.paired_gate = {"fallback_used": False}
+        tie = _review_for_weights(
+            "EXIT_TRAIN_1", accepted=True, delta=0.0, se=0.0
+        )
+        tie.tie_break_applied = True
+        tie.reject_reason = "tie_break_accepted"
+        tie.paired_gate = {"fallback_used": False}
+        report = pr.build_autopsy_report(
+            config=pr.ReviewConfig(balanced_extraction=False, rollout_engine="pool"),
+            outcomes=[{"seed": "EXIT_TRAIN_0", "won": False, "ante": 5}],
+            reviews=[primary, tie],
+            checkpoint_name="dummy.pt",
+            obs_version="v9_all_deck",
+        )
+        gate = report["paired_gate"]
+        self.assertEqual(gate["accepted_primary"], 1)
+        self.assertEqual(gate["accepted_holm_fallback"], 0)
+        self.assertEqual(gate["tie_break_applied"], 1)
+        # Primary + fallback + tie-break = all accepted non-positive rows (no double count).
+        self.assertEqual(
+            gate["accepted_primary"] + gate["accepted_holm_fallback"] + gate["tie_break_applied"],
+            2,
+        )
+
     def test_action_agnostic_gate_unchanged_and_split_half_16_16(self) -> None:
         sig = inspect.signature(pr.paired_rollout_gate)
         self.assertNotIn("category", sig.parameters)
