@@ -613,6 +613,45 @@ def _public_value_baseline_enabled(model: Any, args: Any) -> bool:
     )
 
 
+def validate_wth_cli_args(args: Any) -> None:
+    """Fail-fast validation for WT-H public-baseline/p_win replay CLI knobs."""
+    consistency_raw = getattr(args, "public_private_consistency_coef", 0.0)
+    consistency = 0.0 if consistency_raw is None else float(consistency_raw)
+    if not math.isfinite(consistency) or consistency < 0.0:
+        raise ValueError(
+            "--public-private-consistency-coef must be finite and >= 0, "
+            f"got {consistency_raw}"
+        )
+    max_ece_raw = getattr(args, "mc_pwin_adv_max_ece", None)
+    if max_ece_raw is not None:
+        max_ece = float(max_ece_raw)
+        if not math.isfinite(max_ece) or max_ece < 0.0 or max_ece > 1.0:
+            raise ValueError(
+                "--mc-pwin-adv-max-ece must be finite and in [0, 1], "
+                f"got {max_ece_raw}"
+            )
+    min_valid_raw = getattr(args, "mc_pwin_adv_min_valid", None)
+    if min_valid_raw is not None:
+        min_valid = int(min_valid_raw)
+        if min_valid < 1:
+            raise ValueError(
+                f"--mc-pwin-adv-min-valid must be >= 1, got {min_valid_raw}"
+            )
+    max_pending_raw = getattr(args, "pwin_replay_max_pending_per_env", 512)
+    max_pending = 512 if max_pending_raw is None else int(max_pending_raw)
+    if max_pending < 1:
+        raise ValueError(
+            "--pwin-replay-max-pending-per-env must be >= 1, "
+            f"got {max_pending_raw}"
+        )
+    max_rows_raw = getattr(args, "pwin_replay_max_rows", 4096)
+    max_rows = 4096 if max_rows_raw is None else int(max_rows_raw)
+    if max_rows < 1:
+        raise ValueError(
+            f"--pwin-replay-max-rows must be >= 1, got {max_rows_raw}"
+        )
+
+
 def collect_public_value_baseline(
     model: Any,
     buffer: TokenRolloutBuffer,
@@ -632,7 +671,11 @@ def collect_public_value_baseline(
     if n <= 0:
         return out
     was_training = bool(model.training)
+    has_bf16_attr = hasattr(model, "use_bf16_autocast")
+    prev_bf16 = getattr(model, "use_bf16_autocast", None)
     model.eval()
+    if has_bf16_attr:
+        model.use_bf16_autocast = False
     bs = max(1, int(batch_size))
     try:
         with torch.no_grad():
@@ -665,6 +708,8 @@ def collect_public_value_baseline(
                 v = res.get("value_pub", res["value"]).reshape(-1).float()
                 out[start:end] = v.detach().cpu().numpy().astype(np.float32, copy=False)
     finally:
+        if has_bf16_attr:
+            model.use_bf16_autocast = prev_bf16
         if was_training:
             model.train()
     return out
@@ -705,13 +750,19 @@ def _collect_public_bootstrap_value(
                 np.ascontiguousarray(ps_buf, dtype=np.float32)
             ).to(device)
         was_training = bool(model.training)
+        has_bf16_attr = hasattr(model, "use_bf16_autocast")
+        prev_bf16 = getattr(model, "use_bf16_autocast", None)
         model.eval()
+        if has_bf16_attr:
+            model.use_bf16_autocast = False
         try:
             with torch.no_grad():
                 res = model(g, groups, cats, pad, **fwd_kwargs)
                 v = res.get("value_pub", res["value"]).reshape(-1).float()
                 return v.detach().cpu().numpy().astype(np.float32, copy=False)
         finally:
+            if has_bf16_attr:
+                model.use_bf16_autocast = prev_bf16
             if was_training:
                 model.train()
     except Exception:
@@ -749,8 +800,16 @@ def finalize_rollout_gae_public(
             "collect_rollout_native must run with defer_gae=True"
         )
     bootstrap = np.asarray(info.pop("_bootstrap_values"), dtype=np.float32).reshape(-1)
+    public_bootstrap_payload = info.pop("_bootstrap_values_public", None)
     public_baseline = _public_value_baseline_enabled(model, args)
+    n_envs = int(getattr(args, "n_envs", 0) or 0)
+    steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
+    if n_envs <= 0 or steps_per_env <= 0:
+        raise ValueError(
+            f"GAE finalize layout mismatch: n={n} n_envs={n_envs}"
+        )
     bootstrap_public: np.ndarray | None = None
+    bootstrap_public_source: str | None = None
     if public_baseline:
         baseline_values = collect_public_value_baseline(
             model, buffer, device=device, batch_size=batch_size
@@ -758,6 +817,30 @@ def finalize_rollout_gae_public(
         bootstrap_public = _collect_public_bootstrap_value(
             model, rollout_state, device=device
         )
+        if bootstrap_public is not None:
+            bootstrap_public_source = "rollout_state"
+        elif public_bootstrap_payload is not None:
+            bootstrap_public = np.asarray(
+                public_bootstrap_payload, dtype=np.float32
+            ).reshape(-1)
+            if bootstrap_public.shape[0] != n_envs:
+                raise ValueError(
+                    "public bootstrap length mismatch: "
+                    f"got {bootstrap_public.shape[0]}, expected {n_envs}"
+                )
+            bootstrap_public_source = "producer"
+        if bootstrap_public is None:
+            raise RuntimeError(
+                "public value baseline is enabled but no public bootstrap values "
+                "are available (in-process rollout_state missing and rollout payload "
+                "lacked producer _bootstrap_values_public); refusing to mix V_priv "
+                "tail bootstrap with V_pub baseline"
+            )
+        if bootstrap_public.shape[0] != n_envs:
+            raise ValueError(
+                "public bootstrap length mismatch: "
+                f"got {bootstrap_public.shape[0]}, expected {n_envs}"
+            )
     else:
         baseline_values = np.asarray(buffer.values[:n], dtype=np.float32)
     bootstrap_used = (
@@ -783,12 +866,6 @@ def finalize_rollout_gae_public(
     )
     gae_lambda_combat = getattr(args, "gae_lambda_combat", None)
     gae_lambda_macro = getattr(args, "gae_lambda_macro", None)
-    n_envs = int(getattr(args, "n_envs", 0) or 0)
-    steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
-    if n_envs <= 0 or steps_per_env <= 0:
-        raise ValueError(
-            f"GAE finalize layout mismatch: n={n} n_envs={n_envs}"
-        )
     transition_split = bool(
         actions_arr is not None
         and (gae_lambda_combat is not None or gae_lambda_macro is not None)
@@ -839,6 +916,7 @@ def finalize_rollout_gae_public(
     info.update(stats)
     info["public_value_baseline"] = bool(public_baseline)
     info["public_bootstrap_baseline"] = bool(bootstrap_public is not None)
+    info["public_bootstrap_source"] = bootstrap_public_source
     info["transition_class_lambda"] = bool(transition_split)
     return adv, ret
 
@@ -3814,6 +3892,7 @@ def run_ppo(
         raise ValueError(
             f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
         )
+    validate_wth_cli_args(args)
     if requested_head_mode == "pointer_v1" and not bool(
         getattr(args, "enable_subset_scorer", False)
     ):
@@ -4687,6 +4766,10 @@ def run_ppo(
     runtime_cfg["async_max_policy_lag_cycles"] = (
         int(async_max_policy_lag_cycles) if async_active else None
     )
+    public_value_baseline_active = bool(_public_value_baseline_enabled(model, args))
+    runtime_cfg["async_public_value_bootstrap"] = (
+        bool(public_value_baseline_active) if async_active else None
+    )
     print(
         f"[pipeline] requested={pipeline_requested} active={pipeline_active} "
         f"fallback_reason={pipeline_fallback_reason} "
@@ -4835,7 +4918,7 @@ def run_ppo(
         PwinReplayCache(
             int(args.n_envs),
             max_pending_per_env=int(
-                getattr(args, "pwin_replay_max_pending_per_env", 128) or 128
+                getattr(args, "pwin_replay_max_pending_per_env", 512) or 512
             ),
             max_replay_rows=int(
                 getattr(args, "pwin_replay_max_rows", 4096) or 4096
@@ -4969,6 +5052,7 @@ def run_ppo(
                 "producer_device": str(async_producer_device),
                 "producer_bf16": bool(getattr(args, "producer_bf16", True)),
                 "profile_collector": bool(getattr(args, "profile_collector", False)),
+                "public_value_bootstrap": bool(public_value_baseline_active),
                 "torch_threads": int(args.torch_threads),
                 "model_cfg": dict(cfg),
                 "model_flags": model_flags,
@@ -5191,6 +5275,14 @@ def run_ppo(
                 if "_bootstrap_values" not in async_info:
                     raise RuntimeError(
                         "async producer payload missing deferred bootstrap values"
+                    )
+                if (
+                    public_value_baseline_active
+                    and "_bootstrap_values_public" not in async_info
+                ):
+                    raise RuntimeError(
+                        "async producer payload missing public bootstrap values while "
+                        "public value baseline is enabled (refusing V_priv/V_pub mixing)"
                     )
                 # True policy lag: behavior weights vs learner's latest published
                 # generation at rollout consumption (no hardcoded 0/1 assumption).
@@ -6203,6 +6295,9 @@ def run_ppo(
             "policy_lag_cycles_by_cycle": list(lag_values),
             "max_allowed_policy_lag_cycles": (
                 int(async_max_policy_lag_cycles) if async_active else None
+            ),
+            "public_value_bootstrap": (
+                bool(public_value_baseline_active) if async_active else None
             ),
             "slot_capacity": int(total_steps_async) if async_active else None,
             "steps_per_env": int(steps_per_env_async) if async_active else None,
