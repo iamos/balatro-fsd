@@ -1786,6 +1786,46 @@ class PwinReplayCache:
             out[k] = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
         return out
 
+    @classmethod
+    def _concat_blocks_selected(
+        cls,
+        blocks: list[dict[str, np.ndarray]],
+        idx: np.ndarray,
+    ) -> dict[str, np.ndarray]:
+        """Select sorted global row indices across blocks without full concat."""
+        if not blocks:
+            return {}
+        keys = tuple(blocks[0].keys())
+        for block in blocks[1:]:
+            if tuple(block.keys()) != keys:
+                raise ValueError(
+                    "PwinReplayCache feature keys mismatch across blocks: "
+                    f"{keys} vs {tuple(block.keys())}"
+                )
+        idx_arr = np.asarray(idx, dtype=np.int64).reshape(-1)
+        row_counts = [cls._row_count(block) for block in blocks]
+        offsets = np.cumsum([0] + row_counts, dtype=np.int64)
+        bounds = np.searchsorted(idx_arr, offsets, side="left")
+        pieces: dict[str, list[np.ndarray]] = {k: [] for k in keys}
+        for i, block in enumerate(blocks):
+            start = int(bounds[i])
+            end = int(bounds[i + 1])
+            if end <= start:
+                continue
+            local = idx_arr[start:end] - offsets[i]
+            for k in keys:
+                pieces[k].append(block[k][local])
+        out: dict[str, np.ndarray] = {}
+        for k in keys:
+            parts = pieces[k]
+            if not parts:
+                out[k] = blocks[0][k][np.empty(0, dtype=np.int64)]
+            elif len(parts) == 1:
+                out[k] = parts[0]
+            else:
+                out[k] = np.concatenate(parts, axis=0)
+        return out
+
     def clear_env(self, env: int) -> None:
         e = int(env)
         if 0 <= e < self.n_envs:
@@ -1818,11 +1858,11 @@ class PwinReplayCache:
         blocks.append(copied)
         self._pending_rows[e] += n_rows
         if self._pending_rows[e] > self.max_pending_per_env:
-            merged = self._concat_blocks(blocks)
+            n_total = sum(self._row_count(block) for block in blocks)
             idx = _uniform_subsample_indices(
-                self._row_count(merged), self.max_pending_per_env
+                n_total, self.max_pending_per_env
             )
-            sub = {k: v[idx] for k, v in merged.items()}
+            sub = self._concat_blocks_selected(blocks, idx)
             self._pending[e] = [sub]
             self._pending_rows[e] = int(self._row_count(sub))
 
@@ -1841,18 +1881,26 @@ class PwinReplayCache:
                 f"settled_envs/settled_targets length mismatch: "
                 f"{s_envs.shape[0]} vs {s_targets.shape[0]}"
             )
-        replay_blocks: list[dict[str, np.ndarray]] = []
-        replay_targets: list[np.ndarray] = []
+        replay_blocks: list[list[dict[str, np.ndarray]]] = []
+        replay_row_counts: list[int] = []
+        replay_target_vals: list[float] = []
         for e_raw, t_raw in zip(s_envs, s_targets, strict=False):
             e = int(e_raw)
             blocks = self._pending[e] if 0 <= e < self.n_envs else []
             if blocks:
-                merged = self._concat_blocks(blocks)
-                n_rows = self._row_count(merged)
-                replay_blocks.append(merged)
-                replay_targets.append(
-                    np.full(n_rows, float(t_raw), dtype=np.float32)
-                )
+                if len(blocks) > 1:
+                    keys = tuple(blocks[0].keys())
+                    for block in blocks[1:]:
+                        if tuple(block.keys()) != keys:
+                            raise ValueError(
+                                "PwinReplayCache feature keys mismatch across blocks: "
+                                f"{keys} vs {tuple(block.keys())}"
+                            )
+                n_rows = sum(self._row_count(block) for block in blocks)
+                if n_rows > 0:
+                    replay_blocks.append(list(blocks))
+                    replay_row_counts.append(int(n_rows))
+                    replay_target_vals.append(float(t_raw))
             self.clear_env(e)
         for e_raw in np.asarray(discarded_envs, dtype=np.int64).reshape(-1):
             self.clear_env(int(e_raw))
@@ -1861,31 +1909,50 @@ class PwinReplayCache:
                 self.append_env(int(e_raw), block)
         if not replay_blocks:
             return None
-        keys = tuple(replay_blocks[0].keys())
-        for block in replay_blocks[1:]:
-            if tuple(block.keys()) != keys:
+        keys = tuple(replay_blocks[0][0].keys())
+        for blocks in replay_blocks[1:]:
+            block_keys = tuple(blocks[0].keys())
+            if block_keys != keys:
                 raise ValueError(
                     "PwinReplayCache replay feature keys mismatch: "
-                    f"{keys} vs {tuple(block.keys())}"
+                    f"{keys} vs {block_keys}"
                 )
-        merged_features: dict[str, np.ndarray] = {
-            k: (
-                np.concatenate([b[k] for b in replay_blocks], axis=0)
-                if len(replay_blocks) > 1
-                else replay_blocks[0][k]
-            )
-            for k in keys
-        }
-        targets = (
-            np.concatenate(replay_targets, axis=0)
-            if len(replay_targets) > 1
-            else replay_targets[0]
-        )
-        n_total = int(targets.shape[0])
+        n_total = int(sum(replay_row_counts))
+        flat_blocks = [block for blocks in replay_blocks for block in blocks]
         if n_total > self.max_replay_rows:
             idx = _uniform_subsample_indices(n_total, self.max_replay_rows)
-            merged_features = {k: v[idx] for k, v in merged_features.items()}
-            targets = targets[idx]
+            merged_features = self._concat_blocks_selected(flat_blocks, idx)
+            selected_targets: list[np.ndarray] = []
+            offset = 0
+            for n_rows, target_val in zip(
+                replay_row_counts, replay_target_vals, strict=False
+            ):
+                next_offset = offset + n_rows
+                start = int(np.searchsorted(idx, offset, side="left"))
+                end = int(np.searchsorted(idx, next_offset, side="left"))
+                if end > start:
+                    selected_targets.append(
+                        np.full(end - start, target_val, dtype=np.float32)
+                    )
+                offset = next_offset
+            targets = (
+                np.concatenate(selected_targets, axis=0)
+                if len(selected_targets) > 1
+                else selected_targets[0]
+            )
+        else:
+            merged_features = self._concat_blocks(flat_blocks)
+            target_parts = [
+                np.full(n_rows, target_val, dtype=np.float32)
+                for n_rows, target_val in zip(
+                    replay_row_counts, replay_target_vals, strict=False
+                )
+            ]
+            targets = (
+                np.concatenate(target_parts, axis=0)
+                if len(target_parts) > 1
+                else target_parts[0]
+            )
         out: dict[str, np.ndarray] = dict(merged_features)
         out["targets"] = targets.astype(np.float32, copy=False)
         return out

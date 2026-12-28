@@ -43,11 +43,17 @@ from balatro_fsd.training.token_encoder import (
 )
 from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
 from balatro_fsd.training.ppo_trainer import (
+    ASYNC_PREFETCH_MODES,
     DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
+    DEFAULT_ASYNC_PREFETCH_MODE,
+    DEFAULT_PUBLIC_BASELINE_SOURCE,
+    PUBLIC_BASELINE_SOURCES,
     _checkpoint_stats_scale_bits,
     _save_cycle_checkpoint,
     _score_and_select_active_subsets,
     _sparse_subset_log_prob_and_entropy,
+    validate_async_prefetch_args,
+    validate_public_baseline_source_args,
     validate_wth_cli_args,
 )
 
@@ -553,6 +559,19 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--public-baseline-source",
+        choices=list(PUBLIC_BASELINE_SOURCES),
+        default=DEFAULT_PUBLIC_BASELINE_SOURCE,
+        help=(
+            "Source of the public V_pub(s) row baseline when --public-value-baseline "
+            "is active: 'collector' (default) reuses the V_pub already computed by the "
+            "collector action forward (zero extra full-batch learner forward; safely "
+            "falls back to learner forward if collector values are missing/invalid, "
+            "e.g. legacy privileged critics) or 'learner' (legacy full-batch "
+            "collect_public_value_baseline forward)."
+        ),
+    )
+    parser.add_argument(
         "--public-private-consistency-coef",
         type=float,
         default=0.0,
@@ -760,6 +779,21 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default {int(DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES)}; 0 requires exact "
             "freshness). Exceeding the bound fails fast with RuntimeError instead of "
             "silently consuming stale rollouts."
+        ),
+    )
+    parser.add_argument(
+        "--async-prefetch-mode",
+        choices=list(ASYNC_PREFETCH_MODES),
+        default=DEFAULT_ASYNC_PREFETCH_MODE,
+        help=(
+            "Async ring prefetch launch ordering: 'lag0' (default) serial order "
+            "PPO update -> publish generation N+1 -> prefetch cycle t+1 with "
+            "generation N+1 (steady policy lag 0, zero update/collection overlap). "
+            "'lag1' launches cycle t+1 prefetch with the currently published "
+            "generation N BEFORE the learner PPO update/publish of N+1 so producer "
+            "collection overlaps the learner update while keeping true steady-state "
+            "policy_lag_cycles == 1; requires --async-ring-buffer and "
+            "--async-max-policy-lag-cycles >= 1."
         ),
     )
     parser.add_argument(
@@ -1120,6 +1154,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     try:
         args = parse_args_with_preset(parser, TRAIN_SCRIPT, argv)
+    except ValueError as exc:
+        print(f"[train] rejected: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    try:
+        validate_async_prefetch_args(args)
+        validate_public_baseline_source_args(args)
     except ValueError as exc:
         print(f"[train] rejected: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc

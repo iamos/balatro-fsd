@@ -607,6 +607,27 @@ def finalize_rollout_gae(
     return advantages, returns, stats
 
 
+def _extract_public_value_for_capture(
+    out: dict[str, Any], *, privileged_passed: bool
+) -> torch.Tensor | None:
+    """Return public V_pub from an already-computed action forward, or None.
+
+    - Dual privileged critics expose ``out["value_pub"]`` (computed from the
+      public features/head only, regardless of whether ``privileged`` was passed).
+    - Only when the forward received ``privileged=None`` is ``out["value"]``
+      guaranteed public; a legacy privileged critic forward with privileged
+      features passed returns private ``out["value"]`` and MUST NOT be captured.
+    """
+    value_pub = out.get("value_pub")
+    if value_pub is not None:
+        return value_pub
+    if not privileged_passed:
+        value = out.get("value")
+        if value is not None:
+            return value
+    return None
+
+
 def collect_rollout_native(
     *,
     model: Any,
@@ -644,6 +665,7 @@ def collect_rollout_native(
     buffer_override: TokenRolloutBuffer | None = None,
     defer_gae: bool = False,
     public_value_bootstrap: bool = False,
+    capture_value_pub: bool = False,
     profile_collector: bool = False,
     fixed_buckets: bool = False,
     fdr_mix_ratio: float = 0.0,
@@ -789,6 +811,7 @@ def collect_rollout_native(
     pointer_card_decisions = 0
     pointer_card_selected_total = 0
     pointer_card_max_selected = 0
+    value_pub_captured_rows = 0
     if use_subset:
         play_m = state.play_masks
         play_f = state.play_feats
@@ -951,6 +974,13 @@ def collect_rollout_native(
                 actions_dev = actions_cpu.to(device)
                 logp_act = log_probs.gather(1, actions_dev.unsqueeze(1)).squeeze(1)
             values_t = out["value"].reshape(-1).float()
+            value_pub_t: torch.Tensor | None = None
+            if capture_value_pub:
+                # Reuse the already-computed action forward output (zero extra
+                # model calls); stored below as fp32 even under producer bf16.
+                value_pub_t = _extract_public_value_for_capture(
+                    out, privileged_passed=priv_t is not None
+                )
             if use_subset:
                 subset_idx_dev, subset_logp_dev = _score_and_select_active_subsets(
                     model=model,
@@ -1148,6 +1178,26 @@ def collect_rollout_native(
         buffer.actions[idx] = actions_np
         buffer.log_probs[idx] = logp_np
         buffer.values[idx] = values_np
+        if capture_value_pub and value_pub_t is not None:
+            value_pub_np = (
+                value_pub_t.detach()
+                .reshape(-1)
+                .float()
+                .cpu()
+                .numpy()
+                .astype(np.float32, copy=False)
+            )
+            if value_pub_np.shape[0] == n_envs:
+                value_pub_valid_np = np.isfinite(value_pub_np)
+                buffer.value_pub[idx] = value_pub_np
+                buffer.value_pub_valid[idx] = value_pub_valid_np
+                value_pub_captured_rows += int(value_pub_valid_np.sum())
+            else:
+                buffer.value_pub[idx] = 0.0
+                buffer.value_pub_valid[idx] = False
+        else:
+            buffer.value_pub[idx] = 0.0
+            buffer.value_pub_valid[idx] = False
         buffer.phase_idx[idx] = phase_idx_np
         buffer.ante[idx] = ante_np
         buffer.dollars[idx] = dollars_np
@@ -1485,7 +1535,10 @@ def collect_rollout_native(
         "collect_elapsed_s": round(elapsed, 4),
         "throughput_steps_per_s": round(float(n) / elapsed, 1),
         "token_truncation": {"counts": trunc_counts, "total": trunc_counts["total"]},
+        "capture_value_pub": bool(capture_value_pub),
     }
+    if capture_value_pub:
+        info["value_pub_captured_rows"] = int(value_pub_captured_rows)
     if use_subset:
         info["subset_rollout"] = {
             "play_steps": int(subset_play_steps),

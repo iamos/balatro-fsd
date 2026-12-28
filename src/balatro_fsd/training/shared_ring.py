@@ -688,9 +688,16 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                     expected_generation=generation_i,
                 )
                 current_generation = generation_i
+            if bool(config.get("ack_weights_applied", False)):
+                # lag1 overlap handshake: the learner waits for this ack before
+                # overwriting shared weights with generation N+1, guaranteeing the
+                # producer already finished reading generation N (or verified it
+                # was current) and can never observe half-written weights.
+                conn.send(("weights_applied", generation_i))
             buf = slot_buffers[int(slot_idx)]
             buf.size = 0
             public_value_bootstrap = bool(config.get("public_value_bootstrap", False))
+            capture_value_pub = bool(config.get("capture_value_pub", False))
             generator = torch.Generator().manual_seed(int(generator_seed))
             buffer, _advantages, _returns, info = mod.collect_rollout_native(
                 model=model,
@@ -723,6 +730,7 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 buffer_override=buf,
                 defer_gae=True,
                 public_value_bootstrap=public_value_bootstrap,
+                capture_value_pub=capture_value_pub,
                 profile_collector=bool(config.get("profile_collector", False)),
             )
             if buffer is not buf:

@@ -447,29 +447,169 @@ def apply_subset_ent_floor_boost(
     return min(float(max_coef), max(0.0, boosted))
 
 
-def update_ema_state_dict(
+_EMA_FOREACH_DTYPES = (torch.float32, torch.float64)
+_EMA_FOREACH_DEVICE_SUPPORT: dict[str, bool] = {}
+
+
+def _ema_foreach_supported(device: torch.device) -> bool:
+    """Probe once per device type whether batched scalar foreach ops are usable."""
+    key = device.type
+    cached = _EMA_FOREACH_DEVICE_SUPPORT.get(key)
+    if cached is not None:
+        return cached
+    ok = hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_")
+    if ok:
+        try:
+            with torch.no_grad():
+                probe_a = torch.ones((1,), dtype=torch.float32, device=device)
+                probe_b = torch.ones((2,), dtype=torch.float32, device=device)
+                torch._foreach_mul_([probe_a, probe_b], 0.9)
+                torch._foreach_add_([probe_a, probe_b], [probe_a, probe_b], alpha=0.1)
+        except (RuntimeError, NotImplementedError, TypeError):
+            ok = False
+    _EMA_FOREACH_DEVICE_SUPPORT[key] = ok
+    return ok
+
+
+def _build_ema_update_plan(
     ema_state_dict: dict[str, torch.Tensor],
     model: torch.nn.Module,
-    decay: float,
     *,
     warmup_keys: set[str] | frozenset[str] | None = None,
-    warmup_step: int | None = None,
-) -> None:
-    """In-place exponential moving average update of shadow eval weights.
+) -> dict[str, Any]:
+    """Capture source/EMA parameter pairs once for repeated shadow updates.
 
-    When ``warmup_keys`` and ``warmup_step`` are supplied, newly initialized
-    parameters use the standard warmup ramp ``min(decay, (1 + step) / (10 + step))``
-    to eliminate cold-start lag while preserving ``decay`` for pretrained weights.
+    The plan keeps the exact per-parameter ``mul_(d).add_(src, alpha=1-d)``
+    arithmetic. Homogeneous contiguous float32/float64 tensors on one device are
+    grouped into batched ``_foreach_mul_``/``_foreach_add_`` calls (bit-identical
+    to the scalar ops on CPU); float16/bfloat16, non-contiguous, mismatched
+    device/dtype tensors and aliased state fall back to the exact scalar path.
     """
-    d = float(decay)
-    if d <= 0.0:
-        return
-    use_warmup = bool(warmup_keys) and warmup_step is not None
-    d_warm = (
-        min(d, (1.0 + float(warmup_step)) / (10.0 + float(warmup_step)))
-        if use_warmup and warmup_step is not None
-        else d
-    )
+    normal_groups: dict[
+        tuple[torch.device, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    warm_groups: dict[
+        tuple[torch.device, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    fallback: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
+    copy_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    legacy_entries: list[tuple[torch.Tensor, torch.Tensor, bool, bool]] = []
+    storage_ptrs: set[int] = set()
+    aliased = False
+    with torch.no_grad():
+        for key, param in model.state_dict().items():
+            ema_t = ema_state_dict.get(key)
+            if ema_t is None:
+                # Let the exact legacy loop perform clone-and-skip semantics.
+                return {"incomplete": True}
+            src = param.detach()
+            for tensor in (ema_t, src):
+                try:
+                    ptr = int(tensor.untyped_storage().data_ptr())
+                except (AttributeError, RuntimeError):
+                    ptr = 0
+                if ptr != 0:
+                    if ptr in storage_ptrs:
+                        aliased = True
+                    else:
+                        storage_ptrs.add(ptr)
+            is_warm = bool(warmup_keys and key in warmup_keys)
+            is_float = bool(ema_t.is_floating_point())
+            legacy_entries.append((ema_t, src, is_warm, is_float))
+            if not is_float:
+                copy_pairs.append((ema_t, src))
+                continue
+            if (
+                ema_t.layout == torch.strided
+                and src.layout == torch.strided
+                and ema_t.device == src.device
+                and ema_t.dtype == src.dtype
+                and ema_t.dtype in _EMA_FOREACH_DTYPES
+                and ema_t.shape == src.shape
+                and ema_t.is_contiguous()
+                and src.is_contiguous()
+            ):
+                target_groups = warm_groups if is_warm else normal_groups
+                bucket = target_groups.setdefault((ema_t.device, ema_t.dtype), ([], []))
+                bucket[0].append(ema_t)
+                bucket[1].append(src)
+            else:
+                fallback.append((ema_t, src, is_warm))
+    if aliased:
+        return {
+            "legacy": True,
+            "entries": legacy_entries,
+        }
+    for groups, is_warm in ((normal_groups, False), (warm_groups, True)):
+        if not groups:
+            continue
+        device = next(iter(groups))[0]
+        if not _ema_foreach_supported(device):
+            for emas, srcs in groups.values():
+                fallback.extend(
+                    (ema, src, is_warm)
+                    for ema, src in zip(emas, srcs, strict=False)
+                )
+            groups.clear()
+    return {
+        "normal_groups": normal_groups,
+        "warm_groups": warm_groups,
+        "fallback": fallback,
+        "copy_pairs": copy_pairs,
+    }
+
+
+def _apply_ema_update_plan(
+    plan: dict[str, Any],
+    d: float,
+    d_warm: float,
+    *,
+    use_warmup: bool,
+) -> None:
+    with torch.no_grad():
+        if plan.get("legacy"):
+            for ema_t, src, is_warm, is_float in plan["entries"]:
+                if src.device != ema_t.device:
+                    src = src.to(device=ema_t.device)
+                if is_float:
+                    eff_d = d_warm if (use_warmup and is_warm) else d
+                    ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
+                else:
+                    ema_t.copy_(src)
+            return
+        for groups, eff_d in (
+            (plan["normal_groups"], d),
+            (plan["warm_groups"], d_warm if use_warmup else d),
+        ):
+            alpha = 1.0 - eff_d
+            for emas, srcs in groups.values():
+                if len(emas) == 1:
+                    emas[0].mul_(eff_d).add_(srcs[0], alpha=alpha)
+                else:
+                    torch._foreach_mul_(emas, eff_d)
+                    torch._foreach_add_(emas, srcs, alpha=alpha)
+        for ema_t, src, is_warm in plan["fallback"]:
+            if src.device != ema_t.device:
+                src = src.to(device=ema_t.device)
+            eff_d = d_warm if (use_warmup and is_warm) else d
+            ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
+        for ema_t, src in plan["copy_pairs"]:
+            if src.device != ema_t.device:
+                src = src.to(device=ema_t.device)
+            ema_t.copy_(src)
+
+
+def _update_ema_state_dict_legacy(
+    ema_state_dict: dict[str, torch.Tensor],
+    model: torch.nn.Module,
+    d: float,
+    d_warm: float,
+    *,
+    warmup_keys: set[str] | frozenset[str] | None,
+    use_warmup: bool,
+) -> None:
     with torch.no_grad():
         for key, param in model.state_dict().items():
             ema_t = ema_state_dict.get(key)
@@ -480,10 +620,57 @@ def update_ema_state_dict(
             if src.device != ema_t.device:
                 src = src.to(device=ema_t.device)
             if ema_t.is_floating_point():
-                eff_d = d_warm if (use_warmup and warmup_keys and key in warmup_keys) else d
+                eff_d = (
+                    d_warm
+                    if (use_warmup and warmup_keys and key in warmup_keys)
+                    else d
+                )
                 ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
             else:
                 ema_t.copy_(src)
+
+
+def update_ema_state_dict(
+    ema_state_dict: dict[str, torch.Tensor],
+    model: torch.nn.Module,
+    decay: float,
+    *,
+    warmup_keys: set[str] | frozenset[str] | None = None,
+    warmup_step: int | None = None,
+    plan: dict[str, Any] | None = None,
+) -> None:
+    """In-place exponential moving average update of shadow eval weights.
+
+    When ``warmup_keys`` and ``warmup_step`` are supplied, newly initialized
+    parameters use the standard warmup ramp ``min(decay, (1 + step) / (10 + step))``
+    to eliminate cold-start lag while preserving ``decay`` for pretrained weights.
+    ``plan`` may be prebuilt once with ``_build_ema_update_plan`` to avoid a
+    ``model.state_dict()`` rebuild on every minibatch; behavior is identical.
+    """
+    d = float(decay)
+    if d <= 0.0:
+        return
+    use_warmup = bool(warmup_keys) and warmup_step is not None
+    d_warm = (
+        min(d, (1.0 + float(warmup_step)) / (10.0 + float(warmup_step)))
+        if use_warmup and warmup_step is not None
+        else d
+    )
+    if plan is None:
+        plan = _build_ema_update_plan(
+            ema_state_dict, model, warmup_keys=warmup_keys
+        )
+    if plan.get("incomplete"):
+        _update_ema_state_dict_legacy(
+            ema_state_dict,
+            model,
+            d,
+            d_warm,
+            warmup_keys=warmup_keys,
+            use_warmup=use_warmup,
+        )
+        return
+    _apply_ema_update_plan(plan, d, d_warm, use_warmup=use_warmup)
 
 
 def reset_critic_head(model: Any) -> None:
@@ -605,11 +792,75 @@ def _fast_clip_grad_norm_(
     return torch.nn.utils.clip_grad_norm_(parameters, float(max_norm), foreach=True)
 
 
+PUBLIC_BASELINE_SOURCES = ("collector", "learner")
+DEFAULT_PUBLIC_BASELINE_SOURCE = "collector"
+
+
 def _public_value_baseline_enabled(model: Any, args: Any) -> bool:
     """Use public-state V_pub(s) as the GAE baseline for privileged critics."""
     return bool(
         model_uses_privileged_inputs(model)
         and bool(getattr(args, "public_value_baseline", True))
+    )
+
+
+def validate_public_baseline_source_args(args: Any) -> str:
+    """Validate ``--public-baseline-source`` (collector reuse vs learner forward)."""
+    raw = getattr(args, "public_baseline_source", DEFAULT_PUBLIC_BASELINE_SOURCE)
+    source = DEFAULT_PUBLIC_BASELINE_SOURCE if raw in (None, "") else str(raw)
+    if source not in PUBLIC_BASELINE_SOURCES:
+        raise ValueError(
+            "--public-baseline-source must be one of "
+            f"{list(PUBLIC_BASELINE_SOURCES)}, got {raw!r}"
+        )
+    return source
+
+
+def apply_async_public_baseline_telemetry(
+    async_ring_info: dict[str, Any],
+    *,
+    public_baseline_active: bool,
+    behavior_weight_generation: int,
+    latest_published_generation: int,
+    policy_lag_cycles: int,
+    rollout_info: dict[str, Any] | None,
+) -> None:
+    """Populate public V_pub baseline telemetry on an async-ring cycle record.
+
+    With collector reuse, both the row V_pub baseline and the producer public
+    tail bootstrap come from the same behavior generation N, so the public
+    baseline lag offset is exactly 0 even when the actor policy lag is 1.
+    Learner-forward fallback preserves the legacy offset == policy_lag_cycles.
+    """
+    if not public_baseline_active:
+        async_ring_info["public_bootstrap_behavior_weight_generation"] = None
+        async_ring_info["public_baseline_learner_weight_generation"] = None
+        async_ring_info["public_baseline_weight_generation"] = None
+        async_ring_info["public_baseline_source"] = None
+        async_ring_info["public_baseline_skipped_forward"] = False
+        async_ring_info["public_bootstrap_lag_offset_cycles"] = None
+        return
+    info = rollout_info or {}
+    source = info.get("public_baseline_source")
+    if source not in ("collector_reused", "learner_forward"):
+        source = "learner_forward"
+    skipped = bool(info.get("public_baseline_skipped_forward", False))
+    reused = source == "collector_reused"
+    async_ring_info["public_bootstrap_behavior_weight_generation"] = int(
+        behavior_weight_generation
+    )
+    async_ring_info["public_baseline_learner_weight_generation"] = int(
+        latest_published_generation
+    )
+    async_ring_info["public_baseline_weight_generation"] = (
+        int(behavior_weight_generation)
+        if reused
+        else int(latest_published_generation)
+    )
+    async_ring_info["public_baseline_source"] = source
+    async_ring_info["public_baseline_skipped_forward"] = skipped
+    async_ring_info["public_bootstrap_lag_offset_cycles"] = (
+        0 if reused else int(policy_lag_cycles)
     )
 
 
@@ -650,6 +901,7 @@ def validate_wth_cli_args(args: Any) -> None:
         raise ValueError(
             f"--pwin-replay-max-rows must be >= 1, got {max_rows_raw}"
         )
+    validate_public_baseline_source_args(args)
 
 
 def collect_public_value_baseline(
@@ -713,6 +965,33 @@ def collect_public_value_baseline(
         if was_training:
             model.train()
     return out
+
+
+def _collector_value_pub_baseline(
+    buffer: Any, n: int
+) -> np.ndarray | None:
+    """Return collector-captured ``V_pub(s)`` rows when complete and finite.
+
+    Returns ``None`` (learner safe fallback) for legacy buffers lacking the
+    fields, opt-out/legacy-privileged rows marked invalid, non-finite rows, or
+    row-count/layout mismatches. Never returns private ``buffer.values``.
+    """
+    values_raw = getattr(buffer, "value_pub", None)
+    valid_raw = getattr(buffer, "value_pub_valid", None)
+    if values_raw is None or valid_raw is None:
+        return None
+    try:
+        values = np.asarray(values_raw[:n], dtype=np.float32).reshape(-1)
+        valid = np.asarray(valid_raw[:n], dtype=bool).reshape(-1)
+    except Exception:
+        return None
+    if values.shape[0] != n or valid.shape[0] != n:
+        return None
+    if not bool(valid.all()):
+        return None
+    if not bool(np.isfinite(values).all()):
+        return None
+    return np.ascontiguousarray(values, dtype=np.float32)
 
 
 def _collect_public_bootstrap_value(
@@ -802,6 +1081,7 @@ def finalize_rollout_gae_public(
     bootstrap = np.asarray(info.pop("_bootstrap_values"), dtype=np.float32).reshape(-1)
     public_bootstrap_payload = info.pop("_bootstrap_values_public", None)
     public_baseline = _public_value_baseline_enabled(model, args)
+    requested_public_source = validate_public_baseline_source_args(args)
     n_envs = int(getattr(args, "n_envs", 0) or 0)
     steps_per_env = n // n_envs if n_envs > 0 and n % n_envs == 0 else 0
     if n_envs <= 0 or steps_per_env <= 0:
@@ -810,10 +1090,25 @@ def finalize_rollout_gae_public(
         )
     bootstrap_public: np.ndarray | None = None
     bootstrap_public_source: str | None = None
+    public_baseline_source: str | None = None
+    public_baseline_skipped_forward = False
     if public_baseline:
-        baseline_values = collect_public_value_baseline(
-            model, buffer, device=device, batch_size=batch_size
-        )
+        collector_values: np.ndarray | None = None
+        if requested_public_source == "collector":
+            collector_values = _collector_value_pub_baseline(buffer, n)
+        if collector_values is not None:
+            # Zero-extra-forward reuse: row V_pub was captured from the existing
+            # collector action forward (same behavior weights generation as the
+            # producer public tail bootstrap when async).
+            baseline_values = collector_values
+            public_baseline_source = "collector_reused"
+            public_baseline_skipped_forward = True
+        else:
+            baseline_values = collect_public_value_baseline(
+                model, buffer, device=device, batch_size=batch_size
+            )
+            public_baseline_source = "learner_forward"
+            public_baseline_skipped_forward = False
         bootstrap_public = _collect_public_bootstrap_value(
             model, rollout_state, device=device
         )
@@ -843,6 +1138,8 @@ def finalize_rollout_gae_public(
             )
     else:
         baseline_values = np.asarray(buffer.values[:n], dtype=np.float32)
+        public_baseline_source = None
+        public_baseline_skipped_forward = False
     bootstrap_used = (
         bootstrap_public if bootstrap_public is not None else bootstrap
     )
@@ -917,6 +1214,9 @@ def finalize_rollout_gae_public(
     info["public_value_baseline"] = bool(public_baseline)
     info["public_bootstrap_baseline"] = bool(bootstrap_public is not None)
     info["public_bootstrap_source"] = bootstrap_public_source
+    info["public_baseline_source"] = public_baseline_source
+    info["public_baseline_skipped_forward"] = bool(public_baseline_skipped_forward)
+    info["public_baseline_source_requested"] = requested_public_source
     info["transition_class_lambda"] = bool(transition_split)
     return adv, ret
 
@@ -936,24 +1236,24 @@ def _extract_pwin_pending_blocks(
         if ts.size == 0:
             continue
         rows = env * steps + ts.astype(np.int64, copy=False)
+        # Integer fancy indexing already returns a fresh writable copy per key;
+        # only dtype conversion may allocate again.
         block: dict[str, np.ndarray] = {
-            "global": np.asarray(buffer.global_feats[rows], dtype=np.float32).copy(),
-            "cat_ids": np.asarray(buffer.cat_ids[rows]).astype(
-                np.int32, copy=True
-            ),
-            "pad_mask": np.asarray(buffer.pad_mask[rows], dtype=bool).copy(),
+            "global": np.asarray(buffer.global_feats[rows], dtype=np.float32),
+            "cat_ids": np.asarray(buffer.cat_ids[rows], dtype=np.int32),
+            "pad_mask": np.asarray(buffer.pad_mask[rows], dtype=bool),
         }
         for name in TOKEN_GROUPS:
             groups = getattr(buffer, "groups", None)
             if groups is not None and name in groups:
                 block[f"group.{name}"] = np.asarray(
                     groups[name][rows], dtype=np.float32
-                ).copy()
+                )
         phys = getattr(buffer, "physics_summary", None)
         if phys is not None:
             block["physics_summary"] = np.asarray(
                 phys[rows], dtype=np.float32
-            ).copy()
+            )
         blocks[int(env)] = block
     return blocks
 
@@ -1006,6 +1306,28 @@ def _prepare_pwin_replay_batch_cpu(
     return out
 
 
+def _stage_pwin_replay_batch_to_device(
+    replay_batch: dict[str, Any],
+    device: torch.device,
+) -> dict[str, Any]:
+    """Stage CPU replay tensors once per cycle so microbatches slice on-device."""
+    out: dict[str, Any] = {
+        "global": replay_batch["global"].to(device=device, dtype=torch.float32),
+        "groups": [
+            g.to(device=device, dtype=torch.float32)
+            for g in replay_batch["groups"]
+        ],
+        "cat_ids": replay_batch["cat_ids"].to(device=device, dtype=torch.long),
+        "pad_mask": replay_batch["pad_mask"].to(device=device, dtype=torch.bool),
+        "targets": replay_batch["targets"].to(device=device, dtype=torch.float32),
+    }
+    if replay_batch.get("physics_summary") is not None:
+        out["physics_summary"] = replay_batch["physics_summary"].to(
+            device=device, dtype=torch.float32
+        )
+    return out
+
+
 def _slice_pwin_replay_batch(
     replay_batch: dict[str, Any] | None,
     *,
@@ -1020,7 +1342,15 @@ def _slice_pwin_replay_batch(
     total = int(targets.shape[0])
     if total <= 0:
         return None
-    idx = (torch.arange(int(start), int(end), dtype=torch.long) + int(offset)) % total
+    idx = (
+        torch.arange(
+            int(start),
+            int(end),
+            dtype=torch.long,
+            device=targets.device,
+        )
+        + int(offset)
+    ) % total
     out: dict[str, torch.Tensor] = {
         "global": replay_batch["global"].index_select(0, idx).to(
             device=device, dtype=torch.float32
@@ -1101,6 +1431,7 @@ def ppo_update(
     ema_decay: float = 0.0,
     ema_warmup_keys: set[str] | frozenset[str] | None = None,
     ema_warmup_step: int = 0,
+    ema_update_plan: dict[str, Any] | None = None,
     has_teacher: bool = True,
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
@@ -1408,8 +1739,18 @@ def ppo_update(
             ) * mc_adv_valid_t
             mc_pwin_adv_enabled = True
     cur_ema_warmup_step = int(ema_warmup_step)
+    if (
+        ema_update_plan is None
+        and ema_state_dict is not None
+        and float(ema_decay) > 0.0
+    ):
+        ema_update_plan = _build_ema_update_plan(
+            ema_state_dict, model, warmup_keys=ema_warmup_keys
+        )
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
+    ran_any_minibatch = False
+    p_win_replay_batch_device: dict[str, Any] | None = None
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -1419,6 +1760,7 @@ def ppo_update(
         epoch_stat_rows: list[torch.Tensor] = []
         epoch_grad_norms: list[torch.Tensor] = []
         epoch_finite_flags: list[torch.Tensor] = []
+        epoch_exit_betas: list[float | None] = []
         for start in range(0, n, minibatch_size):
             end = min(n, start + minibatch_size)
             mb_idx = perm[start:end]
@@ -1939,8 +2281,14 @@ def ppo_update(
                         replay_offset = (
                             int(_epoch) * replay_total_n
                         ) // max(1, int(args.n_epochs))
+                        if p_win_replay_batch_device is None:
+                            p_win_replay_batch_device = (
+                                _stage_pwin_replay_batch_to_device(
+                                    p_win_replay_batch, device
+                                )
+                            )
                         rep_micro = _slice_pwin_replay_batch(
-                            p_win_replay_batch,
+                            p_win_replay_batch_device,
                             start=micro_r_start,
                             end=micro_r_end,
                             offset=replay_offset,
@@ -2010,6 +2358,10 @@ def ppo_update(
                 logp_parts.append(logp_act.detach())
                 old_lp_parts.append(old_lp.detach())
 
+            exit_row_ce = zero_s
+            exit_row_acc = zero_s
+            exit_row_present = zero_s
+            exit_row_beta: float | None = None
             if (
                 exit_active
                 and critic_warmup_remaining <= 0
@@ -2055,20 +2407,20 @@ def ppo_update(
                     ),
                 )
                 mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
-                exit_acc_val = float(exit_acc_t.detach().item())
                 eff_exit_beta = float(exit_beta)
+                exit_row_ce = exit_ce_t.detach().float()
+                exit_row_acc = exit_acc_t.detach().float()
+                exit_row_present = torch.ones(
+                    (), dtype=torch.float32, device=device
+                )
+                exit_row_beta = eff_exit_beta
                 (eff_exit_beta * exit_ce_t).backward()
-                exit_ce_losses.append(float(exit_ce_t.detach().item()))
-                exit_accs.append(exit_acc_val)
-                exit_eff_betas.append(eff_exit_beta)
 
             grad_norm_t = _fast_clip_grad_norm_(
                 model.parameters(), args.max_grad_norm, device=device
             ).detach()
-            if end >= n:
-                with torch.no_grad():
-                    last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
             optimizer.step()
+            ran_any_minibatch = True
             if warmup_active:
                 critic_warmup_remaining -= 1
                 if critic_warmup_remaining <= 0:
@@ -2082,6 +2434,7 @@ def ppo_update(
                     float(ema_decay),
                     warmup_keys=ema_warmup_keys,
                     warmup_step=cur_ema_warmup_step,
+                    plan=ema_update_plan,
                 )
                 cur_ema_warmup_step += 1
 
@@ -2122,13 +2475,17 @@ def ppo_update(
                     stat_sums.get("val_calib", zero_s).float(),
                     stat_sums.get("aux_surv", zero_s).float(),
                     stat_sums.get("p_win", zero_s).float(),
+                    exit_row_ce.float(),
+                    exit_row_acc.float(),
+                    exit_row_present.float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
             epoch_grad_norms.append(grad_norm_t.float())
             epoch_finite_flags.append(mb_finite)
+            epoch_exit_betas.append(exit_row_beta)
 
-        # Single device->host sync per epoch (stats + grad norms + finite flag together).
+        # Single device->host sync per epoch (stats + exit scalars + grad norms + finite flag).
         if epoch_stat_rows:
             epoch_stats_t = torch.stack(epoch_stat_rows, dim=0)
             epoch_gnorms_t = torch.stack(epoch_grad_norms, dim=0).unsqueeze(1)
@@ -2138,13 +2495,16 @@ def ppo_update(
                 .cpu()
                 .numpy()
             )
-            stats_np = packed_np[:, :-2]
+            stats_np = packed_np[:, :19]
+            exit_ce_np = packed_np[:, 19]
+            exit_acc_np = packed_np[:, 20]
+            exit_present_np = packed_np[:, 21]
             gnorms_np = packed_np[:, -2]
             finite_ok = bool((packed_np[:, -1] > 0.5).all())
             if not finite_ok:
                 raise RuntimeError("Non-finite PPO loss detected in epoch")
             last_grad_norm = float(gnorms_np[-1])
-            for r in stats_np:
+            for row_i, r in enumerate(stats_np):
                 policy_losses.append(float(r[0]))
                 value_losses.append(float(r[1]))
                 entropy_losses.append(float(r[2]))
@@ -2168,6 +2528,13 @@ def ppo_update(
                 val_calib_losses.append(float(r[16]))
                 aux_surv_losses.append(float(r[17]))
                 p_win_losses.append(float(r[18]))
+                if exit_present_np[row_i] > 0.5:
+                    exit_ce_losses.append(float(exit_ce_np[row_i]))
+                    exit_accs.append(float(exit_acc_np[row_i]))
+                    row_beta = epoch_exit_betas[row_i]
+                    exit_eff_betas.append(
+                        float(row_beta) if row_beta is not None else 0.0
+                    )
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -2178,6 +2545,12 @@ def ppo_update(
             epoch_approx_kls.append(epoch_approx_mean)
             if args.target_kl is not None and epoch_approx_mean > 1.5 * args.target_kl:
                 break
+
+    # Only the last executed epoch's pre-step gradients are reported; compute once
+    # after the loop (including target_kl early breaks) instead of every epoch.
+    if ran_any_minibatch:
+        with torch.no_grad():
+            last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
 
     def _mean(xs: list[float]) -> float:
         return round(float(np.mean(xs)), 6) if xs else 0.0
@@ -3727,6 +4100,9 @@ def build_infer_snapshot_model(model: Any, cfg: dict[str, Any], device: torch.de
             PHYSICS_SUMMARY_VERSION_LEGACY,
         )
     )
+    kwargs["use_dual_privileged_critic"] = bool(
+        getattr(model, "use_dual_privileged_critic", False)
+    )
     infer = BalatroEntityTokenTransformer(**kwargs)
     if hasattr(model, "detach_value_trunk"):
         infer.detach_value_trunk = bool(model.detach_value_trunk)
@@ -3748,6 +4124,88 @@ def sync_infer_snapshot(infer_model: Any, model: Any) -> None:
 
 
 DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES = 2
+ASYNC_PREFETCH_MODES = ("lag0", "lag1")
+DEFAULT_ASYNC_PREFETCH_MODE = "lag0"
+
+
+def validate_async_prefetch_args(args: Any) -> str:
+    """Fail-fast validation for async-ring prefetch mode and lag guard config."""
+    mode = str(
+        getattr(args, "async_prefetch_mode", DEFAULT_ASYNC_PREFETCH_MODE)
+        or DEFAULT_ASYNC_PREFETCH_MODE
+    )
+    if mode not in ASYNC_PREFETCH_MODES:
+        raise ValueError(
+            "--async-prefetch-mode must be one of "
+            f"{list(ASYNC_PREFETCH_MODES)}, got {mode!r}"
+        )
+    max_lag = int(
+        getattr(
+            args,
+            "async_max_policy_lag_cycles",
+            DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
+        )
+    )
+    if max_lag < 0:
+        raise ValueError(
+            f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}"
+        )
+    if mode == "lag1":
+        if not bool(getattr(args, "async_ring_buffer", False)):
+            raise ValueError(
+                "--async-prefetch-mode lag1 requires --async-ring-buffer"
+            )
+        if max_lag < 1:
+            raise ValueError(
+                "--async-prefetch-mode lag1 requires "
+                f"--async-max-policy-lag-cycles >= 1, got {max_lag} "
+                "(lag1 prefetches with the currently published generation while "
+                "the learner publishes the next generation, so steady-state true "
+                "policy_lag_cycles == 1)"
+            )
+    return mode
+
+
+def compute_async_lag1_overlap_saved_s(
+    *,
+    prefetch_send_t: float,
+    update_start_t: float,
+    update_end_t: float,
+    collect_elapsed_s: float,
+    receive_t: float | None = None,
+) -> float:
+    """Estimate actual overlap (seconds) between lag1 collection and update/publish.
+
+    Formula (monotonic timestamps on the learner plus the producer-reported
+    ``collect_elapsed_s`` duration of ``collect_rollout_native``):
+
+        update_s = max(0, update_end_t - update_start_t)
+        collect_s = clamp(collect_elapsed_s, 0, receive_t - prefetch_send_t)
+        overlap = max(0, min(update_end_t, prefetch_send_t + collect_s)
+                         - max(update_start_t, prefetch_send_t))
+        overlap_saved_s = min(overlap, update_s, collect_s)
+
+    The collection interval is anchored at the prefetch send timestamp (the
+    producer starts collecting only after receiving the command and applying/
+    confirming weights, so this is a tight upper bound capped by both the
+    update/publish duration and the reported collection duration). lag0 never
+    overlaps update/publish because prefetch is sent after publish completes, so
+    lag0 always records exactly 0.0.
+    """
+    send_t = float(prefetch_send_t)
+    update_start = float(update_start_t)
+    update_end = float(update_end_t)
+    update_s = max(0.0, update_end - update_start)
+    collect_s = max(0.0, float(collect_elapsed_s))
+    if receive_t is not None:
+        collect_s = min(collect_s, max(0.0, float(receive_t) - send_t))
+    if update_s <= 0.0 or collect_s <= 0.0:
+        return 0.0
+    overlap = max(
+        0.0,
+        min(update_end, send_t + collect_s) - max(update_start, send_t),
+    )
+    return max(0.0, min(overlap, update_s, collect_s))
 
 
 def compute_policy_lag_cycles(
@@ -3803,6 +4261,33 @@ def enforce_async_policy_lag_bound(
             "investigate shared-weight generation sync)"
         )
     return lag
+
+
+def consume_async_weights_applied_ack(
+    session: Any,
+    *,
+    expected_generation: int,
+    timeout_s: float = 120.0,
+) -> int:
+    """Consume/verify a lag1 producer ``weights_applied`` ack message.
+
+    The producer sends this ack only when ``ack_weights_applied`` is enabled
+    (lag1) and always sends it after verifying/applying the requested shared
+    weight generation and BEFORE starting rollout collection. Consuming it for
+    both the initial prime collect and every later prefetch guarantees the
+    learner never overwrites shared weights with N+1 while the producer is still
+    reading generation N.
+    """
+    ack_msg = recv_async_message(
+        session, expected_type="weights_applied", timeout_s=float(timeout_s)
+    )
+    ack_generation = int(ack_msg[1])
+    if ack_generation != int(expected_generation):
+        raise RuntimeError(
+            "async producer weight-apply ack generation mismatch: "
+            f"expected {int(expected_generation)}, got {ack_generation}"
+        )
+    return ack_generation
 
 
 def publish_weights_and_prefetch_async(
@@ -3893,6 +4378,7 @@ def run_ppo(
             f"--critic-warmup-updates must be >= 0, got {critic_warmup_total}"
         )
     validate_wth_cli_args(args)
+    async_prefetch_mode = validate_async_prefetch_args(args)
     if requested_head_mode == "pointer_v1" and not bool(
         getattr(args, "enable_subset_scorer", False)
     ):
@@ -4487,6 +4973,7 @@ def run_ppo(
     if not (0.0 <= ema_decay < 1.0):
         raise ValueError(f"--ema-decay must be in [0.0, 1.0), got {ema_decay}")
     ema_state_dict: dict[str, torch.Tensor] | None = None
+    ema_update_plan: dict[str, Any] | None = None
     ema_warmup_keys: set[str] = set()
     ema_warmup_step = int(online_state.get("ema_warmup_step", 0) or 0)
     if ema_decay > 0.0:
@@ -4540,6 +5027,10 @@ def run_ppo(
         prev_warm_keys = online_state.get("ema_warmup_keys")
         if not ema_warmup_keys and isinstance(prev_warm_keys, list) and ema_warmup_step < 5000:
             ema_warmup_keys = {str(k) for k in prev_warm_keys if str(k) in ema_state_dict}
+        if ema_state_dict is not None:
+            ema_update_plan = _build_ema_update_plan(
+                ema_state_dict, model, warmup_keys=ema_warmup_keys
+            )
     exit_dataset_path = getattr(args, "exit_dataset", None)
     _exit_c0_raw = getattr(args, "exit_coef", None)
     _exit_cf_raw = getattr(args, "exit_coef_final", None)
@@ -4766,7 +5257,19 @@ def run_ppo(
     runtime_cfg["async_max_policy_lag_cycles"] = (
         int(async_max_policy_lag_cycles) if async_active else None
     )
+    runtime_cfg["async_prefetch_mode_requested"] = async_prefetch_mode
+    runtime_cfg["async_prefetch_mode"] = (
+        async_prefetch_mode if async_active else None
+    )
     public_value_baseline_active = bool(_public_value_baseline_enabled(model, args))
+    public_baseline_source_requested = validate_public_baseline_source_args(args)
+    collector_capture_value_pub = bool(
+        public_value_baseline_active
+        and public_baseline_source_requested == "collector"
+    )
+    runtime_cfg["public_value_baseline"] = bool(public_value_baseline_active)
+    runtime_cfg["public_baseline_source_requested"] = public_baseline_source_requested
+    runtime_cfg["collector_capture_value_pub"] = bool(collector_capture_value_pub)
     runtime_cfg["async_public_value_bootstrap"] = (
         bool(public_value_baseline_active) if async_active else None
     )
@@ -4781,6 +5284,7 @@ def run_ppo(
         f"fallback_reason={async_fallback_reason} "
         f"producer_device={async_producer_device if async_active else None} "
         f"learner_device={device.type} "
+        f"prefetch_mode={async_prefetch_mode if async_active else None} "
         f"max_policy_lag_cycles={async_max_policy_lag_cycles if async_active else None}",
         flush=True,
     )
@@ -4828,6 +5332,7 @@ def run_ppo(
             optimize_order=bool(getattr(args, "optimize_order", False)),
             value_std_state=value_std_state_snapshot,
             defer_gae=True,
+            capture_value_pub=bool(collector_capture_value_pub),
         )
         # Snapshot cumulative steering on the collector side before any next
         # pipelined collection mutates the env.
@@ -4935,6 +5440,9 @@ def run_ppo(
     async_main_buffers: dict[str, TokenRolloutBuffer] = {}
     async_latest_generation = 1
     async_policy_lag_values: list[int] = []
+    # Timestamp window of the previous cycle's lag1 prefetch/update-publish overlap.
+    pending_lag1_prefetch: dict[str, Any] | None = None
+    lag1_prefetch_info: dict[str, Any] | None = None
     async_cleanup: dict[str, Any] | None = None
     async_producer_pid: int | None = None
     last_steering_final: dict[str, Any] | None = None
@@ -5053,6 +5561,11 @@ def run_ppo(
                 "producer_bf16": bool(getattr(args, "producer_bf16", True)),
                 "profile_collector": bool(getattr(args, "profile_collector", False)),
                 "public_value_bootstrap": bool(public_value_baseline_active),
+                "capture_value_pub": bool(collector_capture_value_pub),
+                "prefetch_mode": str(async_prefetch_mode),
+                # lag1 requires a weights-applied ack from the producer before
+                # the learner overwrites shared weights with the next generation.
+                "ack_weights_applied": bool(async_prefetch_mode == "lag1"),
                 "torch_threads": int(args.torch_threads),
                 "model_cfg": dict(cfg),
                 "model_flags": model_flags,
@@ -5144,6 +5657,15 @@ def run_ppo(
                             int(prime_seed),
                         )
                     )
+                    if async_prefetch_mode == "lag1":
+                        # lag1: producer acks the prime collect's behavior
+                        # generation before starting cycle-1 collection. Consume
+                        # it now (generation-checked) so the first collected wait
+                        # cannot desync on a pending weights_applied message.
+                        consume_async_weights_applied_ack(
+                            async_session,
+                            expected_generation=int(async_latest_generation),
+                        )
                     print(
                         f"[async-ring] primed slot=A cycle={ppo_cycle + 1} "
                         f"generation={async_latest_generation}",
@@ -5251,6 +5773,7 @@ def run_ppo(
                 collected_msg = recv_async_message(
                     async_session, expected_type="collected", timeout_s=900.0
                 )
+                recv_done_t = time.monotonic()
                 (
                     _msg_type,
                     got_cycle,
@@ -5293,17 +5816,52 @@ def run_ppo(
                     cycle=int(cycle_global) + 1,
                 )
                 async_policy_lag_values.append(int(policy_lag_cycles))
+                # lag1 overlaps cycle t-1's learner update/publish with this
+                # cycle's producer collection. Compute the truthful overlap from
+                # monotonic timestamps + producer-reported collect_elapsed_s; lag0
+                # prefetch is sent only after publish, so overlap is exactly 0.
+                overlap_saved_s = 0.0
+                if (
+                    async_prefetch_mode == "lag1"
+                    and pending_lag1_prefetch is not None
+                ):
+                    overlap_saved_s = compute_async_lag1_overlap_saved_s(
+                        prefetch_send_t=float(pending_lag1_prefetch["send_t"]),
+                        update_start_t=float(
+                            pending_lag1_prefetch["update_start_t"]
+                        ),
+                        update_end_t=float(pending_lag1_prefetch["update_end_t"]),
+                        collect_elapsed_s=float(
+                            async_info.get("collect_elapsed_s", 0.0) or 0.0
+                        ),
+                        receive_t=float(recv_done_t),
+                    )
+                # Public V_pub tail bootstrap is computed by the producer under
+                # the behavior generation. The learner row baseline source is
+                # resolved during finalize_rollout_payload: collector reuse uses
+                # the same behavior generation N (public offset 0 even at lag1);
+                # learner-forward fallback preserves the legacy offset
+                # policy_lag_cycles. Never mix V_priv into the public baseline.
                 async_info["async_ring"] = {
+                    "prefetch_mode": str(async_prefetch_mode),
                     "slot": slot_name,
                     "slot_index": int(slot_idx),
                     "behavior_weight_generation": int(weight_generation),
                     "latest_published_generation": int(async_latest_generation),
+                    "post_update_weight_generation": None,
                     "policy_lag_cycles": int(policy_lag_cycles),
                     "max_allowed_policy_lag_cycles": int(
                         async_max_policy_lag_cycles
                     ),
                     "prefetch_slot": None,
                     "prefetch_weight_generation": None,
+                    "overlap_saved_s": round(float(overlap_saved_s), 6),
+                    "public_bootstrap_behavior_weight_generation": None,
+                    "public_baseline_learner_weight_generation": None,
+                    "public_baseline_weight_generation": None,
+                    "public_baseline_source": None,
+                    "public_baseline_skipped_forward": False,
+                    "public_bootstrap_lag_offset_cycles": None,
                 }
                 current_rollout = {
                     "buffer": buffer,
@@ -5314,7 +5872,56 @@ def run_ppo(
                     "cycle_idx": int(got_cycle),
                     "pipeline_slot": f"async_{slot_name}",
                 }
+                lag1_prefetch_info = None
+                if (
+                    async_prefetch_mode == "lag1"
+                    and local_cycle + 1 < int(effective_cycles)
+                ):
+                    # lag1 overlap ordering: launch cycle t+1 collection with the
+                    # CURRENTLY published generation N BEFORE the learner PPO update
+                    # (which later publishes N+1). The producer collects t+1 with
+                    # gen N concurrently with finalize + update + publish; next
+                    # cycle consumes behavior gen N against latest published N+1 ->
+                    # true steady-state policy_lag_cycles == 1.
+                    next_cycle_lag1 = int(cycle_global) + 1
+                    opposite_slot_lag1 = 1 - int(slot_idx)
+                    prefetch_seed_lag1 = int(args.seed) + 10_000 + next_cycle_lag1
+                    prefetch_generation_lag1 = int(async_latest_generation)
+                    prefetch_slot_lag1 = "A" if opposite_slot_lag1 == 0 else "B"
+                    prefetch_send_t = time.monotonic()
+                    async_session.conn.send(
+                        (
+                            "collect",
+                            int(next_cycle_lag1),
+                            int(opposite_slot_lag1),
+                            int(prefetch_generation_lag1),
+                            int(prefetch_seed_lag1),
+                        )
+                    )
+                    lag1_prefetch_info = {
+                        "send_t": prefetch_send_t,
+                        "slot": prefetch_slot_lag1,
+                        "slot_idx": int(opposite_slot_lag1),
+                        "generation": int(prefetch_generation_lag1),
+                    }
+                    async_ring_info = async_info.get("async_ring")
+                    if isinstance(async_ring_info, dict):
+                        async_ring_info["prefetch_slot"] = prefetch_slot_lag1
+                        async_ring_info["prefetch_weight_generation"] = int(
+                            prefetch_generation_lag1
+                        )
+                pending_lag1_prefetch = None
                 finalize_rollout_payload(current_rollout)
+                async_ring_dict = async_info.get("async_ring")
+                if isinstance(async_ring_dict, dict):
+                    apply_async_public_baseline_telemetry(
+                        async_ring_dict,
+                        public_baseline_active=bool(public_value_baseline_active),
+                        behavior_weight_generation=int(weight_generation),
+                        latest_published_generation=int(async_latest_generation),
+                        policy_lag_cycles=int(policy_lag_cycles),
+                        rollout_info=async_info,
+                    )
                 pipeline_slot = f"async_{slot_name}"
                 pipeline_policy_lag = int(policy_lag_cycles)
             elif pipeline_active:
@@ -5547,6 +6154,7 @@ def run_ppo(
                 if exit_dataset is not None
                 else 0.0
             )
+            update_phase_t0 = time.monotonic()
             ppo_stats = ppo_update(
                 model=model,
                 optimizer=optimizer,
@@ -5570,6 +6178,7 @@ def run_ppo(
                 ema_decay=ema_decay,
                 ema_warmup_keys=ema_warmup_keys,
                 ema_warmup_step=ema_warmup_step,
+                ema_update_plan=ema_update_plan,
                 has_teacher=has_teacher_cycle,
                 returns_t=returns_t_cycle,
                 old_log_probs_t=old_lp_t_cycle,
@@ -5672,22 +6281,41 @@ def run_ppo(
                     or async_session is None
                 ):
                     raise RuntimeError("async ring weight block is not initialized")
-                # Strict order: PPO update (already finished above) -> publish new
-                # weight generation -> prefetch cycle t+1 on the opposite slot using
-                # that freshly published generation.
-                next_cycle_global: int | None = (
-                    int(cycle_global) + 1
-                    if local_cycle + 1 < int(effective_cycles)
-                    else None
-                )
-                opposite_slot: int | None = (
-                    1 - int(slot_idx) if next_cycle_global is not None else None
-                )
-                next_cycle_seed: int | None = (
-                    int(args.seed) + 10_000 + int(next_cycle_global)
-                    if next_cycle_global is not None
-                    else None
-                )
+                if async_prefetch_mode == "lag1":
+                    # lag1 safety handshake: producer confirmed it already loaded
+                    # (or was already current at) the behavior generation requested
+                    # by this cycle's prefetch, so writing N+1 to shared weights
+                    # can never race a producer weight copy (no half-written read).
+                    if lag1_prefetch_info is not None:
+                        consume_async_weights_applied_ack(
+                            async_session,
+                            expected_generation=int(
+                                lag1_prefetch_info["generation"]
+                            ),
+                        )
+                    # Prefetch was already launched before the PPO update with
+                    # generation N; publishing N+1 here only writes shared weights
+                    # and advances the generation header (no prefetch send).
+                    next_cycle_global: int | None = None
+                    opposite_slot: int | None = None
+                    next_cycle_seed: int | None = None
+                else:
+                    # lag0 strict order: PPO update (already finished above) ->
+                    # publish new generation N+1 -> prefetch cycle t+1 on the
+                    # opposite slot using that freshly published generation.
+                    next_cycle_global = (
+                        int(cycle_global) + 1
+                        if local_cycle + 1 < int(effective_cycles)
+                        else None
+                    )
+                    opposite_slot = (
+                        1 - int(slot_idx) if next_cycle_global is not None else None
+                    )
+                    next_cycle_seed = (
+                        int(args.seed) + 10_000 + int(next_cycle_global)
+                        if next_cycle_global is not None
+                        else None
+                    )
                 sd_now = dict(model.state_dict())
                 (
                     async_latest_generation,
@@ -5705,13 +6333,23 @@ def run_ppo(
                     prefetch_slot_idx=opposite_slot,
                     next_cycle_seed=next_cycle_seed,
                 )
+                update_publish_end_t = time.monotonic()
                 async_ring_info = rollout_info.get("async_ring")
                 if isinstance(async_ring_info, dict):
                     async_ring_info["post_update_weight_generation"] = int(
                         async_latest_generation
                     )
-                    async_ring_info["prefetch_slot"] = prefetch_slot
-                    async_ring_info["prefetch_weight_generation"] = prefetch_generation
+                    if async_prefetch_mode == "lag0":
+                        async_ring_info["prefetch_slot"] = prefetch_slot
+                        async_ring_info["prefetch_weight_generation"] = (
+                            prefetch_generation
+                        )
+                if async_prefetch_mode == "lag1" and lag1_prefetch_info is not None:
+                    pending_lag1_prefetch = {
+                        **lag1_prefetch_info,
+                        "update_start_t": float(update_phase_t0),
+                        "update_end_t": float(update_publish_end_t),
+                    }
             else:
                 hashes_after_cycle = model_weight_hashes(model)
             actor_after = hashes_after_cycle["actor"]
@@ -5899,6 +6537,12 @@ def run_ppo(
                 steering_line["async_ring"] = dict(
                     rollout_info.get("async_ring") or {}
                 )
+            steering_line["public_baseline_source"] = rollout_info.get(
+                "public_baseline_source"
+            )
+            steering_line["public_baseline_skipped_forward"] = bool(
+                rollout_info.get("public_baseline_skipped_forward", False)
+            )
             fdr_ep_now = int(rollout_info.get("fdr_episodes_completed", 0) or 0)
             fdr_wins_now = int(rollout_info.get("fdr_wins", 0) or 0)
             fdr_wr_now = float(rollout_info.get("fdr_win_rate", 0.0) or 0.0)
@@ -6176,6 +6820,17 @@ def run_ppo(
         runtime_cfg["async_policy_lag_cycles"] = (
             int(max(async_policy_lag_values)) if async_policy_lag_values else 0
         )
+    if records:
+        last_rollout_info = records[-1].get("rollout") or {}
+        runtime_cfg["public_baseline_source"] = last_rollout_info.get(
+            "public_baseline_source"
+        )
+        runtime_cfg["public_baseline_skipped_forward"] = bool(
+            last_rollout_info.get("public_baseline_skipped_forward", False)
+        )
+    else:
+        runtime_cfg["public_baseline_source"] = None
+        runtime_cfg["public_baseline_skipped_forward"] = False
     actor_after_all = hashes_prev["actor"]
     macro_trunk_hash_after_all = hashes_prev["macro_trunk"]
     subset_hash_after_all = hashes_prev["subset"]
@@ -6244,6 +6899,7 @@ def run_ppo(
             else 0.0
         ),
         "policy_head_mode": requested_head_mode,
+        "public_baseline_source_requested": public_baseline_source_requested,
         "enable_subset_scorer": bool(getattr(args, "enable_subset_scorer", False)),
         "subset_ent_coef": float(getattr(args, "subset_ent_coef", 0.0)),
         "value_scale_before": {
@@ -6281,10 +6937,17 @@ def run_ppo(
             if isinstance(r.get("async_ring"), dict)
             and r["async_ring"].get("policy_lag_cycles") is not None
         ]
+        overlap_values = [
+            float(r["async_ring"].get("overlap_saved_s", 0.0))
+            for r in records
+            if isinstance(r.get("async_ring"), dict)
+        ]
         summary["async_ring_buffer"] = {
             "requested": bool(async_requested),
             "active": bool(async_active),
             "fallback_reason": async_fallback_reason,
+            "prefetch_mode": async_prefetch_mode if async_active else None,
+            "prefetch_mode_requested": async_prefetch_mode,
             "producer_device": async_producer_device if async_active else None,
             "producer_pid": async_producer_pid,
             "policy_lag_cycles": (max(lag_values) if lag_values else 0),
@@ -6296,9 +6959,46 @@ def run_ppo(
             "max_allowed_policy_lag_cycles": (
                 int(async_max_policy_lag_cycles) if async_active else None
             ),
+            "overlap_saved_s_mean": (
+                round(float(np.mean(overlap_values)), 6)
+                if overlap_values
+                else None
+            ),
+            "overlap_saved_s_sum": (
+                round(float(np.sum(overlap_values)), 6)
+                if overlap_values
+                else 0.0
+            ),
+            "overlap_saved_s_max": (
+                round(float(np.max(overlap_values)), 6)
+                if overlap_values
+                else None
+            ),
+            "overlap_saved_s_by_cycle": [
+                round(float(v), 6) for v in overlap_values
+            ],
             "public_value_bootstrap": (
                 bool(public_value_baseline_active) if async_active else None
             ),
+            "public_baseline_source_requested": public_baseline_source_requested,
+            "public_baseline_source_by_cycle": [
+                (r.get("rollout") or {}).get("public_baseline_source")
+                for r in records
+            ],
+            "public_baseline_skipped_forward_by_cycle": [
+                bool(
+                    (r.get("rollout") or {}).get(
+                        "public_baseline_skipped_forward", False
+                    )
+                )
+                for r in records
+            ],
+            "public_bootstrap_lag_offset_cycles_by_cycle": [
+                (r.get("async_ring") or {}).get(
+                    "public_bootstrap_lag_offset_cycles"
+                )
+                for r in records
+            ],
             "slot_capacity": int(total_steps_async) if async_active else None,
             "steps_per_env": int(steps_per_env_async) if async_active else None,
             "shared_memory": (

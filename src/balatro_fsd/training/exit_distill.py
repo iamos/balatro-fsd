@@ -2113,19 +2113,18 @@ def compute_gise_soft_target(
                 & (tie_gain >= min_delta)
             )
             apply = apply_mask
-            if bool(apply_mask.any().item()):
-                tie_masked = torch.where(legal, tie_vals, q_vals)
-                q_eff = torch.where(apply_mask.unsqueeze(1), tie_masked, q_vals)
+            # Branchless: when no row applies, torch.where selects q_vals bitwise.
+            tie_masked = torch.where(legal, tie_vals, q_vals)
+            q_eff = torch.where(apply_mask.unsqueeze(1), tie_masked, q_vals)
         v_mix = (pi_prior * q_eff).sum(dim=-1, keepdim=True)
-        if (
-            apply is not None
-            and score_ratio_tie_tau is not None
-            and bool(apply.any().item())
-        ):
+        if apply is not None and score_ratio_tie_tau is not None:
+            has_any_apply = apply.any()
             tie_tau = torch.full_like(q_eff, float(score_ratio_tie_tau))
             gise_tau_t = torch.full_like(q_eff, float(gise_tau))
             tau_eff = torch.where(apply.unsqueeze(1), tie_tau, gise_tau_t)
-            adv = ((q_eff - v_mix) / tau_eff).clamp(-5.0, 5.0)
+            adv_apply = ((q_eff - v_mix) / tau_eff).clamp(-5.0, 5.0)
+            adv_plain = ((q_eff - v_mix) / float(gise_tau)).clamp(-5.0, 5.0)
+            adv = torch.where(has_any_apply, adv_apply, adv_plain)
         else:
             adv = ((q_eff - v_mix) / float(gise_tau)).clamp(-5.0, 5.0)
         imp_logits = torch.where(

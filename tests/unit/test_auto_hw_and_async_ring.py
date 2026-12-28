@@ -393,7 +393,7 @@ class AsyncRingCleanupTest(unittest.TestCase):
             "gamma": 0.99,
             "gae_lambda": 0.95,
         }
-        return storage, config
+        return storage, config, model
 
     def test_async_session_normal_stop_cleans_child_and_shm(self):
         from multiprocessing import get_context, shared_memory
@@ -404,7 +404,7 @@ class AsyncRingCleanupTest(unittest.TestCase):
             recv_async_message,
         )
 
-        storage, config = self._build_case()
+        storage, config, _model = self._build_case()
         names = dict(storage.names)
         session = AsyncRingSession(
             storage=storage,
@@ -429,6 +429,79 @@ class AsyncRingCleanupTest(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 shared_memory.SharedMemory(name=name, create=False)
 
+    def test_async_producer_lag1_weights_applied_ack_and_generation_apply(
+        self,
+    ):
+        from multiprocessing import get_context, shared_memory
+
+        import torch
+
+        from balatro_fsd.training.shared_ring import (
+            AsyncRingSession,
+            async_producer_process,
+            recv_async_message,
+            write_state_dict_to_shared,
+        )
+
+        storage, config, model = self._build_case()
+        config["ack_weights_applied"] = True
+        config["prefetch_mode"] = "lag1"
+        names = dict(storage.names)
+        session = AsyncRingSession(
+            storage=storage,
+            ctx=get_context("spawn"),
+            target=async_producer_process,
+            target_args=(config,),
+            install_signal_handlers=False,
+        )
+        try:
+            session.start()
+            ready = recv_async_message(session, expected_type="ready", timeout_s=120.0)
+            self.assertEqual(ready[0], "ready")
+            # Publish generation 2, then collect requesting gen 2: producer must
+            # apply shared weights and ack BEFORE starting rollout collection.
+            with torch.no_grad():
+                next(model.parameters()).add_(0.01)
+            write_state_dict_to_shared(
+                storage.weights,
+                config["weight_layout"],
+                dict(model.state_dict()),
+                generation=2,
+            )
+            session.conn.send(("collect", 0, 0, 2, 4321))
+            ack = recv_async_message(
+                session, expected_type="weights_applied", timeout_s=60.0
+            )
+            self.assertEqual(ack[0], "weights_applied")
+            self.assertEqual(int(ack[1]), 2)
+            collected = recv_async_message(
+                session, expected_type="collected", timeout_s=120.0
+            )
+            self.assertEqual(collected[0], "collected")
+            self.assertEqual(int(collected[1]), 0)
+            self.assertEqual(int(collected[2]), 0)
+            self.assertEqual(int(collected[3]), 2)
+            # Re-requesting the already-loaded generation still acks (no apply).
+            session.conn.send(("collect", 1, 1, 2, 4322))
+            ack_same = recv_async_message(
+                session, expected_type="weights_applied", timeout_s=60.0
+            )
+            self.assertEqual(int(ack_same[1]), 2)
+            collected_same = recv_async_message(
+                session, expected_type="collected", timeout_s=120.0
+            )
+            self.assertEqual(int(collected_same[1]), 1)
+            self.assertEqual(int(collected_same[2]), 1)
+            self.assertEqual(int(collected_same[3]), 2)
+        finally:
+            cleanup = session.graceful_stop(graceful_timeout=10.0)
+        self.assertTrue(cleanup["child_joined"])
+        self.assertTrue(cleanup["shm_cleaned"])
+        self.assertEqual(cleanup["child_exitcode"], 0)
+        for name in names.values():
+            with self.assertRaises(FileNotFoundError):
+                shared_memory.SharedMemory(name=name, create=False)
+
     def test_async_session_error_and_learner_exception_cleanup(self):
         from multiprocessing import get_context, shared_memory
 
@@ -438,7 +511,7 @@ class AsyncRingCleanupTest(unittest.TestCase):
             recv_async_message,
         )
 
-        storage, config = self._build_case(bad_slot=True)
+        storage, config, _model = self._build_case(bad_slot=True)
         names = dict(storage.names)
         session = AsyncRingSession(
             storage=storage,

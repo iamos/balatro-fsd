@@ -176,6 +176,12 @@ def rollout_buffer_field_specs(
     _add("actions", (cap,), np.int64, torch.int64)
     _add("log_probs", (cap,), np.float32, torch.float32)
     _add("values", (cap,), np.float32, torch.float32)
+    # Collector-captured public-state critic baseline V_pub(s) from the existing
+    # action forward (dual critic value_pub head, or public-only value fallback).
+    # `value_pub_valid` distinguishes captured rows from opt-out/legacy rows so
+    # the learner never mistakes private V values or zero padding for V_pub.
+    _add("value_pub", (cap,), np.float32, torch.float32)
+    _add("value_pub_valid", (cap,), np.bool_, torch.bool)
     _add("rewards", (cap,), np.float32, torch.float32)
     _add("dones", (cap,), np.bool_, torch.bool)
     # Per-step TimeLimit truncation bit (subset of dones; truncated steps are not
@@ -348,6 +354,8 @@ class TokenRolloutBuffer:
         self.actions = arrays["actions"]
         self.log_probs = arrays["log_probs"]
         self.values = arrays["values"]
+        self.value_pub = arrays["value_pub"]
+        self.value_pub_valid = arrays["value_pub_valid"]
         self.rewards = arrays["rewards"]
         self.dones = arrays["dones"]
         self.truncated = arrays["truncated"]
@@ -396,6 +404,8 @@ class TokenRolloutBuffer:
                 self.actions,
                 self.log_probs,
                 self.values,
+                self.value_pub,
+                self.value_pub_valid,
                 self.rewards,
                 self.dones,
                 self.truncated,
@@ -456,6 +466,7 @@ class TokenRolloutBuffer:
         privileged: np.ndarray | None = None,
         physics_summary: np.ndarray | None = None,
         truncated: bool = False,
+        value_pub: float | None = None,
     ) -> None:
         if self.size >= self.capacity:
             raise IndexError("TokenRolloutBuffer capacity exceeded")
@@ -475,6 +486,12 @@ class TokenRolloutBuffer:
         self.actions[i] = int(action)
         self.log_probs[i] = float(log_prob)
         self.values[i] = float(value)
+        if value_pub is not None and math.isfinite(float(value_pub)):
+            self.value_pub[i] = float(value_pub)
+            self.value_pub_valid[i] = True
+        else:
+            self.value_pub[i] = 0.0
+            self.value_pub_valid[i] = False
         self.rewards[i] = float(reward)
         self.dones[i] = bool(done)
         self.truncated[i] = bool(truncated)
