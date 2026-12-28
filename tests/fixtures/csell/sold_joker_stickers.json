@@ -1,0 +1,132 @@
+{
+  "description": "Diagnostic fixture for public-state cSell sold-joker sticker telemetry (not a canonical schema snapshot). Each row describes one combat SellJoker decision with public ante/dollars/blind/hands metadata and the public jokers token-group sticker flags at the selected entity slot.",
+  "rows": [
+    {
+      "seed": "csell_norm_a",
+      "won": true,
+      "phase": 1,
+      "action": 13,
+      "ante": 3,
+      "dollars": 0,
+      "hands_left": 1,
+      "boss": false,
+      "entity_slot": 17,
+      "jokers": [
+        {
+          "slot": 0,
+          "eternal": false,
+          "perishable": false,
+          "rental": false,
+          "perish_tally": 0
+        }
+      ]
+    },
+    {
+      "seed": "csell_rent_1",
+      "won": false,
+      "phase": 1,
+      "action": 13,
+      "ante": 4,
+      "dollars": 5,
+      "hands_left": 2,
+      "boss": false,
+      "entity_slot": 18,
+      "jokers": [
+        {
+          "slot": 0,
+          "eternal": false,
+          "perishable": false,
+          "rental": false,
+          "perish_tally": 0
+        },
+        {
+          "slot": 1,
+          "eternal": false,
+          "perishable": false,
+          "rental": true,
+          "perish_tally": 0
+        }
+      ]
+    },
+    {
+      "seed": "csell_perish_1",
+      "won": false,
+      "phase": 1,
+      "action": 13,
+      "ante": 5,
+      "dollars": 10,
+      "hands_left": 1,
+      "boss": true,
+      "entity_slot": 19,
+      "jokers": [
+        {
+          "slot": 2,
+          "eternal": false,
+          "perishable": true,
+          "rental": false,
+          "perish_tally": 3
+        }
+      ]
+    },
+    {
+      "seed": "csell_eternal_1",
+      "won": false,
+      "phase": 1,
+      "action": 13,
+      "ante": 6,
+      "dollars": 20,
+      "hands_left": 2,
+      "boss": true,
+      "entity_slot": 20,
+      "jokers": [
+        {
+          "slot": 3,
+          "eternal": true,
+          "perishable": false,
+          "rental": false,
+          "perish_tally": 0
+        }
+      ]
+    },
+    {
+      "seed": "csell_multi_1",
+      "won": false,
+      "phase": 1,
+      "action": 13,
+      "ante": 7,
+      "dollars": 30,
+      "hands_left": 1,
+      "boss": false,
+      "entity_slot": 21,
+      "jokers": [
+        {
+          "slot": 4,
+          "eternal": false,
+          "perishable": true,
+          "rental": true,
+          "perish_tally": 5
+        }
+      ]
+    },
+    {
+      "seed": "csell_norm_b",
+      "won": true,
+      "phase": 1,
+      "action": 13,
+      "ante": 8,
+      "dollars": 50,
+      "hands_left": 2,
+      "boss": true,
+      "entity_slot": 26,
+      "jokers": [
+        {
+          "slot": 9,
+          "eternal": false,
+          "perishable": false,
+          "rental": false,
+          "perish_tally": 0
+        }
+      ]
+    }
+  ]
+}
