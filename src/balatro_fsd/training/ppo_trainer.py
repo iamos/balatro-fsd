@@ -447,29 +447,169 @@ def apply_subset_ent_floor_boost(
     return min(float(max_coef), max(0.0, boosted))
 
 
-def update_ema_state_dict(
+_EMA_FOREACH_DTYPES = (torch.float32, torch.float64)
+_EMA_FOREACH_DEVICE_SUPPORT: dict[str, bool] = {}
+
+
+def _ema_foreach_supported(device: torch.device) -> bool:
+    """Probe once per device type whether batched scalar foreach ops are usable."""
+    key = device.type
+    cached = _EMA_FOREACH_DEVICE_SUPPORT.get(key)
+    if cached is not None:
+        return cached
+    ok = hasattr(torch, "_foreach_mul_") and hasattr(torch, "_foreach_add_")
+    if ok:
+        try:
+            with torch.no_grad():
+                probe_a = torch.ones((1,), dtype=torch.float32, device=device)
+                probe_b = torch.ones((2,), dtype=torch.float32, device=device)
+                torch._foreach_mul_([probe_a, probe_b], 0.9)
+                torch._foreach_add_([probe_a, probe_b], [probe_a, probe_b], alpha=0.1)
+        except (RuntimeError, NotImplementedError, TypeError):
+            ok = False
+    _EMA_FOREACH_DEVICE_SUPPORT[key] = ok
+    return ok
+
+
+def _build_ema_update_plan(
     ema_state_dict: dict[str, torch.Tensor],
     model: torch.nn.Module,
-    decay: float,
     *,
     warmup_keys: set[str] | frozenset[str] | None = None,
-    warmup_step: int | None = None,
-) -> None:
-    """In-place exponential moving average update of shadow eval weights.
+) -> dict[str, Any]:
+    """Capture source/EMA parameter pairs once for repeated shadow updates.
 
-    When ``warmup_keys`` and ``warmup_step`` are supplied, newly initialized
-    parameters use the standard warmup ramp ``min(decay, (1 + step) / (10 + step))``
-    to eliminate cold-start lag while preserving ``decay`` for pretrained weights.
+    The plan keeps the exact per-parameter ``mul_(d).add_(src, alpha=1-d)``
+    arithmetic. Homogeneous contiguous float32/float64 tensors on one device are
+    grouped into batched ``_foreach_mul_``/``_foreach_add_`` calls (bit-identical
+    to the scalar ops on CPU); float16/bfloat16, non-contiguous, mismatched
+    device/dtype tensors and aliased state fall back to the exact scalar path.
     """
-    d = float(decay)
-    if d <= 0.0:
-        return
-    use_warmup = bool(warmup_keys) and warmup_step is not None
-    d_warm = (
-        min(d, (1.0 + float(warmup_step)) / (10.0 + float(warmup_step)))
-        if use_warmup and warmup_step is not None
-        else d
-    )
+    normal_groups: dict[
+        tuple[torch.device, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    warm_groups: dict[
+        tuple[torch.device, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    fallback: list[tuple[torch.Tensor, torch.Tensor, bool]] = []
+    copy_pairs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    legacy_entries: list[tuple[torch.Tensor, torch.Tensor, bool, bool]] = []
+    storage_ptrs: set[int] = set()
+    aliased = False
+    with torch.no_grad():
+        for key, param in model.state_dict().items():
+            ema_t = ema_state_dict.get(key)
+            if ema_t is None:
+                # Let the exact legacy loop perform clone-and-skip semantics.
+                return {"incomplete": True}
+            src = param.detach()
+            for tensor in (ema_t, src):
+                try:
+                    ptr = int(tensor.untyped_storage().data_ptr())
+                except (AttributeError, RuntimeError):
+                    ptr = 0
+                if ptr != 0:
+                    if ptr in storage_ptrs:
+                        aliased = True
+                    else:
+                        storage_ptrs.add(ptr)
+            is_warm = bool(warmup_keys and key in warmup_keys)
+            is_float = bool(ema_t.is_floating_point())
+            legacy_entries.append((ema_t, src, is_warm, is_float))
+            if not is_float:
+                copy_pairs.append((ema_t, src))
+                continue
+            if (
+                ema_t.layout == torch.strided
+                and src.layout == torch.strided
+                and ema_t.device == src.device
+                and ema_t.dtype == src.dtype
+                and ema_t.dtype in _EMA_FOREACH_DTYPES
+                and ema_t.shape == src.shape
+                and ema_t.is_contiguous()
+                and src.is_contiguous()
+            ):
+                target_groups = warm_groups if is_warm else normal_groups
+                bucket = target_groups.setdefault((ema_t.device, ema_t.dtype), ([], []))
+                bucket[0].append(ema_t)
+                bucket[1].append(src)
+            else:
+                fallback.append((ema_t, src, is_warm))
+    if aliased:
+        return {
+            "legacy": True,
+            "entries": legacy_entries,
+        }
+    for groups, is_warm in ((normal_groups, False), (warm_groups, True)):
+        if not groups:
+            continue
+        device = next(iter(groups))[0]
+        if not _ema_foreach_supported(device):
+            for emas, srcs in groups.values():
+                fallback.extend(
+                    (ema, src, is_warm)
+                    for ema, src in zip(emas, srcs, strict=False)
+                )
+            groups.clear()
+    return {
+        "normal_groups": normal_groups,
+        "warm_groups": warm_groups,
+        "fallback": fallback,
+        "copy_pairs": copy_pairs,
+    }
+
+
+def _apply_ema_update_plan(
+    plan: dict[str, Any],
+    d: float,
+    d_warm: float,
+    *,
+    use_warmup: bool,
+) -> None:
+    with torch.no_grad():
+        if plan.get("legacy"):
+            for ema_t, src, is_warm, is_float in plan["entries"]:
+                if src.device != ema_t.device:
+                    src = src.to(device=ema_t.device)
+                if is_float:
+                    eff_d = d_warm if (use_warmup and is_warm) else d
+                    ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
+                else:
+                    ema_t.copy_(src)
+            return
+        for groups, eff_d in (
+            (plan["normal_groups"], d),
+            (plan["warm_groups"], d_warm if use_warmup else d),
+        ):
+            alpha = 1.0 - eff_d
+            for emas, srcs in groups.values():
+                if len(emas) == 1:
+                    emas[0].mul_(eff_d).add_(srcs[0], alpha=alpha)
+                else:
+                    torch._foreach_mul_(emas, eff_d)
+                    torch._foreach_add_(emas, srcs, alpha=alpha)
+        for ema_t, src, is_warm in plan["fallback"]:
+            if src.device != ema_t.device:
+                src = src.to(device=ema_t.device)
+            eff_d = d_warm if (use_warmup and is_warm) else d
+            ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
+        for ema_t, src in plan["copy_pairs"]:
+            if src.device != ema_t.device:
+                src = src.to(device=ema_t.device)
+            ema_t.copy_(src)
+
+
+def _update_ema_state_dict_legacy(
+    ema_state_dict: dict[str, torch.Tensor],
+    model: torch.nn.Module,
+    d: float,
+    d_warm: float,
+    *,
+    warmup_keys: set[str] | frozenset[str] | None,
+    use_warmup: bool,
+) -> None:
     with torch.no_grad():
         for key, param in model.state_dict().items():
             ema_t = ema_state_dict.get(key)
@@ -480,10 +620,57 @@ def update_ema_state_dict(
             if src.device != ema_t.device:
                 src = src.to(device=ema_t.device)
             if ema_t.is_floating_point():
-                eff_d = d_warm if (use_warmup and warmup_keys and key in warmup_keys) else d
+                eff_d = (
+                    d_warm
+                    if (use_warmup and warmup_keys and key in warmup_keys)
+                    else d
+                )
                 ema_t.mul_(eff_d).add_(src, alpha=1.0 - eff_d)
             else:
                 ema_t.copy_(src)
+
+
+def update_ema_state_dict(
+    ema_state_dict: dict[str, torch.Tensor],
+    model: torch.nn.Module,
+    decay: float,
+    *,
+    warmup_keys: set[str] | frozenset[str] | None = None,
+    warmup_step: int | None = None,
+    plan: dict[str, Any] | None = None,
+) -> None:
+    """In-place exponential moving average update of shadow eval weights.
+
+    When ``warmup_keys`` and ``warmup_step`` are supplied, newly initialized
+    parameters use the standard warmup ramp ``min(decay, (1 + step) / (10 + step))``
+    to eliminate cold-start lag while preserving ``decay`` for pretrained weights.
+    ``plan`` may be prebuilt once with ``_build_ema_update_plan`` to avoid a
+    ``model.state_dict()`` rebuild on every minibatch; behavior is identical.
+    """
+    d = float(decay)
+    if d <= 0.0:
+        return
+    use_warmup = bool(warmup_keys) and warmup_step is not None
+    d_warm = (
+        min(d, (1.0 + float(warmup_step)) / (10.0 + float(warmup_step)))
+        if use_warmup and warmup_step is not None
+        else d
+    )
+    if plan is None:
+        plan = _build_ema_update_plan(
+            ema_state_dict, model, warmup_keys=warmup_keys
+        )
+    if plan.get("incomplete"):
+        _update_ema_state_dict_legacy(
+            ema_state_dict,
+            model,
+            d,
+            d_warm,
+            warmup_keys=warmup_keys,
+            use_warmup=use_warmup,
+        )
+        return
+    _apply_ema_update_plan(plan, d, d_warm, use_warmup=use_warmup)
 
 
 def reset_critic_head(model: Any) -> None:
@@ -1214,6 +1401,7 @@ def ppo_update(
     ema_decay: float = 0.0,
     ema_warmup_keys: set[str] | frozenset[str] | None = None,
     ema_warmup_step: int = 0,
+    ema_update_plan: dict[str, Any] | None = None,
     has_teacher: bool = True,
     returns_t: torch.Tensor | None = None,
     old_log_probs_t: torch.Tensor | None = None,
@@ -1521,6 +1709,14 @@ def ppo_update(
             ) * mc_adv_valid_t
             mc_pwin_adv_enabled = True
     cur_ema_warmup_step = int(ema_warmup_step)
+    if (
+        ema_update_plan is None
+        and ema_state_dict is not None
+        and float(ema_decay) > 0.0
+    ):
+        ema_update_plan = _build_ema_update_plan(
+            ema_state_dict, model, warmup_keys=ema_warmup_keys
+        )
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
 
@@ -2195,6 +2391,7 @@ def ppo_update(
                     float(ema_decay),
                     warmup_keys=ema_warmup_keys,
                     warmup_step=cur_ema_warmup_step,
+                    plan=ema_update_plan,
                 )
                 cur_ema_warmup_step += 1
 
@@ -4713,6 +4910,7 @@ def run_ppo(
     if not (0.0 <= ema_decay < 1.0):
         raise ValueError(f"--ema-decay must be in [0.0, 1.0), got {ema_decay}")
     ema_state_dict: dict[str, torch.Tensor] | None = None
+    ema_update_plan: dict[str, Any] | None = None
     ema_warmup_keys: set[str] = set()
     ema_warmup_step = int(online_state.get("ema_warmup_step", 0) or 0)
     if ema_decay > 0.0:
@@ -4766,6 +4964,10 @@ def run_ppo(
         prev_warm_keys = online_state.get("ema_warmup_keys")
         if not ema_warmup_keys and isinstance(prev_warm_keys, list) and ema_warmup_step < 5000:
             ema_warmup_keys = {str(k) for k in prev_warm_keys if str(k) in ema_state_dict}
+        if ema_state_dict is not None:
+            ema_update_plan = _build_ema_update_plan(
+                ema_state_dict, model, warmup_keys=ema_warmup_keys
+            )
     exit_dataset_path = getattr(args, "exit_dataset", None)
     _exit_c0_raw = getattr(args, "exit_coef", None)
     _exit_cf_raw = getattr(args, "exit_coef_final", None)
@@ -5913,6 +6115,7 @@ def run_ppo(
                 ema_decay=ema_decay,
                 ema_warmup_keys=ema_warmup_keys,
                 ema_warmup_step=ema_warmup_step,
+                ema_update_plan=ema_update_plan,
                 has_teacher=has_teacher_cycle,
                 returns_t=returns_t_cycle,
                 old_log_probs_t=old_lp_t_cycle,
