@@ -1739,9 +1739,12 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         flags = ",".join(s.get("steering_flags") or []) or "OK"
         dg = s.get("dignity_guard") or {}
         dg_status = str(dg.get("status") or "-")
-        if dg.get("blocked") or s.get("dignity_blocked"):
-            dg_status += "!"
-        elif dg.get("reasons") or dg.get("warnings"):
+        if (
+            dg.get("blocked")
+            or s.get("dignity_blocked")
+            or dg.get("reasons")
+            or dg.get("warnings")
+        ):
             dg_status += "!"
         m1s_pct = (
             100.0 * float(h["macro_miss_share"])
