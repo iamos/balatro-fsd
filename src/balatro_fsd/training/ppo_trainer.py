@@ -768,10 +768,19 @@ def ppo_update(
         n_envs_aux = int(getattr(args, "n_envs", 0) or 0)
         if n_envs_aux > 0 and n % n_envs_aux == 0:
             steps_aux = n // n_envs_aux
+            trunc_aux_raw = getattr(buffer, "truncated", None)
+            trunc_aux_2d = (
+                np.asarray(trunc_aux_raw[:n], dtype=bool).reshape(
+                    n_envs_aux, steps_aux
+                )
+                if trunc_aux_raw is not None
+                else None
+            )
             t_np, v_np = compute_aux_survival_targets_2d(
                 buffer.global_feats[:n].reshape(n_envs_aux, steps_aux, -1),
                 buffer.dones[:n].reshape(n_envs_aux, steps_aux),
                 buffer.rewards[:n].reshape(n_envs_aux, steps_aux),
+                truncated_2d=trunc_aux_2d,
             )
             aux_surv_targets_t = torch.from_numpy(
                 t_np.reshape(n, 2)
@@ -795,9 +804,16 @@ def ppo_update(
         n_envs_pw = int(getattr(args, "n_envs", 0) or 0)
         if n_envs_pw > 0 and n % n_envs_pw == 0:
             steps_pw = n // n_envs_pw
+            trunc_pw_raw = getattr(buffer, "truncated", None)
+            trunc_pw_2d = (
+                np.asarray(trunc_pw_raw[:n], dtype=bool).reshape(n_envs_pw, steps_pw)
+                if trunc_pw_raw is not None
+                else None
+            )
             pw_t_np, pw_v_np = compute_undiscounted_win_targets_2d(
                 buffer.dones[:n].reshape(n_envs_pw, steps_pw),
                 buffer.rewards[:n].reshape(n_envs_pw, steps_pw),
+                truncated_2d=trunc_pw_2d,
             )
             p_win_targets_t = torch.from_numpy(
                 pw_t_np.reshape(n)

@@ -1282,16 +1282,27 @@ def compute_aux_survival_targets_2d(
     global_feats_2d: np.ndarray,
     dones_2d: np.ndarray,
     rewards_2d: np.ndarray,
+    truncated_2d: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute public-state-only survival labels `[n_envs, steps, 2]` and valid masks.
 
     Label 0: ``clear_blind`` (round counter advances strictly past current round, or won).
     Label 1: ``survive_next_ante`` (ante advances strictly past current ante, or won).
     Truncated rollout tails whose outcome is not yet determined receive ``valid = 0.0``.
+    If ``truncated_2d`` is provided (e.g. max_steps TimeLimit), truncated steps clear
+    ``ep_ended`` so their episode is masked out (``valid = 0.0``) instead of labeled as
+    a loss.
     """
     gf = np.asarray(global_feats_2d, dtype=np.float32)
     dones = np.asarray(dones_2d, dtype=bool)
     rewards = np.asarray(rewards_2d, dtype=np.float32)
+    truncated = (
+        np.asarray(truncated_2d, dtype=bool) if truncated_2d is not None else None
+    )
+    if truncated is not None and truncated.shape != dones.shape:
+        raise ValueError(
+            f"truncated_2d shape {truncated.shape} != dones_2d shape {dones.shape}"
+        )
     n_envs, steps, _ = gf.shape
     antes = np.rint(gf[:, :, 6] * 8.0).astype(np.int32)
     rounds = np.rint(gf[:, :, 7] * 24.0).astype(np.int32)
@@ -1309,8 +1320,19 @@ def compute_aux_survival_targets_2d(
         if np.any(d_t):
             max_rnd[d_t] = -1
             max_ante[d_t] = -1
-            ep_ended[d_t] = True
-            ep_won[d_t] = rewards[d_t, t] > 0.5
+            if truncated is not None:
+                tr_t = truncated[:, t]
+                real_done = d_t & ~tr_t
+                trunc_done = d_t & tr_t
+                if np.any(trunc_done):
+                    ep_ended[trunc_done] = False
+                    ep_won[trunc_done] = False
+                if np.any(real_done):
+                    ep_ended[real_done] = True
+                    ep_won[real_done] = rewards[real_done, t] > 0.5
+            else:
+                ep_ended[d_t] = True
+                ep_won[d_t] = rewards[d_t, t] > 0.5
         a_t = antes[:, t]
         r_t = rounds[:, t]
         max_rnd = np.maximum(max_rnd, r_t)

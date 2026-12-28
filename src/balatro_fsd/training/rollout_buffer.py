@@ -178,6 +178,9 @@ def rollout_buffer_field_specs(
     _add("values", (cap,), np.float32, torch.float32)
     _add("rewards", (cap,), np.float32, torch.float32)
     _add("dones", (cap,), np.bool_, torch.bool)
+    # Per-step TimeLimit truncation bit (subset of dones; truncated steps are not
+    # true terminals and bootstrap V(s') in GAE / mask unknown aux outcomes).
+    _add("truncated", (cap,), np.bool_, torch.bool)
     _add("teacher_logits", (cap, NUM_MACRO_ACTIONS), np.float32, torch.float32)
     _add("teacher_values", (cap,), np.float32, torch.float32)
     _add("phase_idx", (cap,), np.int64, torch.int64)
@@ -347,6 +350,7 @@ class TokenRolloutBuffer:
         self.values = arrays["values"]
         self.rewards = arrays["rewards"]
         self.dones = arrays["dones"]
+        self.truncated = arrays["truncated"]
         self.teacher_logits = arrays["teacher_logits"]
         self.teacher_values = arrays["teacher_values"]
         self.phase_idx = arrays["phase_idx"]
@@ -394,6 +398,7 @@ class TokenRolloutBuffer:
                 self.values,
                 self.rewards,
                 self.dones,
+                self.truncated,
                 self.teacher_logits,
                 self.teacher_values,
                 self.phase_idx,
@@ -450,6 +455,7 @@ class TokenRolloutBuffer:
         dollars: float = 0.0,
         privileged: np.ndarray | None = None,
         physics_summary: np.ndarray | None = None,
+        truncated: bool = False,
     ) -> None:
         if self.size >= self.capacity:
             raise IndexError("TokenRolloutBuffer capacity exceeded")
@@ -471,6 +477,7 @@ class TokenRolloutBuffer:
         self.values[i] = float(value)
         self.rewards[i] = float(reward)
         self.dones[i] = bool(done)
+        self.truncated[i] = bool(truncated)
         if teacher_logits is None:
             self.teacher_logits[i] = 0.0
         else:

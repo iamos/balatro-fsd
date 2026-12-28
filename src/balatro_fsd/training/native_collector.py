@@ -526,12 +526,29 @@ def finalize_rollout_gae(
         )
     values = buffer.values[:n].astype(np.float32)
     dones_bool = buffer.dones[:n].astype(bool, copy=False)
+    truncated_attr = getattr(buffer, "truncated", None)
+    if truncated_attr is not None:
+        truncated_bool = np.asarray(truncated_attr[:n], dtype=bool)
+        if truncated_bool.shape != dones_bool.shape:
+            raise ValueError(
+                f"truncated mask shape {truncated_bool.shape} != dones shape "
+                f"{dones_bool.shape}"
+            )
+    else:
+        # Backward compatibility for legacy buffers without per-step truncation.
+        truncated_bool = np.zeros(n, dtype=bool)
     values_2d = values.reshape(env_n, steps)
     dones_2d = dones_bool.reshape(env_n, steps)
+    truncated_2d = truncated_bool.reshape(env_n, steps)
+    # TimeLimit truncation is not a true terminal: bootstrap V(s') from the next
+    # recorded value (or rollout-tail bootstrap) instead of zeroing the TD target.
+    # Episode-boundary recursion is still cut at every done/truncated step because the
+    # next row belongs to a new auto-reset episode.
+    terminal_2d = dones_2d & ~truncated_2d
     next_2d = np.zeros_like(values_2d)
     if steps > 1:
-        next_2d[:, :-1] = np.where(dones_2d[:, :-1], 0.0, values_2d[:, 1:])
-    next_2d[:, -1] = np.where(dones_2d[:, -1], 0.0, boot)
+        next_2d[:, :-1] = np.where(terminal_2d[:, :-1], 0.0, values_2d[:, 1:])
+    next_2d[:, -1] = np.where(terminal_2d[:, -1], 0.0, boot)
     gae_dones = dones_2d.copy()
     gae_dones[:, -1] = True
     value_std_used = float(value_std)
@@ -1291,6 +1308,7 @@ def collect_rollout_native(
                 ).astype(np.float32)
         buffer.rewards[idx] = rewards
         buffer.dones[idx] = dones.astype(bool, copy=False)
+        truncated_step = np.zeros(n_envs, dtype=bool)
         info_rows = (
             ((int(info["_env_index"]), info) for info in infos)
             if (use_fused_pointer and not need_full_infos)
@@ -1300,6 +1318,7 @@ def collect_rollout_native(
             refused += 1 if info.get("refused") else 0
             if dones[i]:
                 is_truncated = bool(info.get("TimeLimit.truncated", False))
+                truncated_step[i] = is_truncated
                 truncated += 1 if is_truncated else 0
                 won_episode = bool(info.get("won", False))
                 is_fdr_restart = bool(info.get("is_fdr_restart", False))
@@ -1327,6 +1346,7 @@ def collect_rollout_native(
                     }
                 )
                 episode_counters[i] += 1
+        buffer.truncated[idx] = truncated_step
 
     # Bootstrap values for each environment's unfinished rollout tail (current buffers
     # hold the post-last-step state, automatically reset for envs that ended).
