@@ -43,6 +43,7 @@ from balatro_fsd.training.token_encoder import (
 )
 from balatro_fsd.training.ppo_trainer import *  # noqa: F401,F403
 from balatro_fsd.training.ppo_trainer import (
+    DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
     _checkpoint_stats_scale_bits,
     _save_cycle_checkpoint,
     _score_and_select_active_subsets,
@@ -690,6 +691,17 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Device for the async rollout producer (default auto = learner device type). "
             "Use cpu to isolate producer inference from the learner's MPS GPU context."
+        ),
+    )
+    parser.add_argument(
+        "--async-max-policy-lag-cycles",
+        type=int,
+        default=int(DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES),
+        help=(
+            "Maximum tolerated true async-ring policy lag in learner weight generations "
+            f"(default {int(DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES)}; 0 requires exact "
+            "freshness). Exceeding the bound fails fast with RuntimeError instead of "
+            "silently consuming stale rollouts."
         ),
     )
     parser.add_argument(

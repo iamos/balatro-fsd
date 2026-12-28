@@ -674,6 +674,12 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
                 raise ValueError(f"unknown producer command: {msg[0]!r}")
             _, cycle_idx, slot_idx, generation, generator_seed = msg
             generation_i = int(generation)
+            header_generation = read_weight_generation(weight_shm)
+            if header_generation != generation_i:
+                raise RuntimeError(
+                    "shared weight generation mismatch at collect: "
+                    f"requested={generation_i} shared_header={header_generation}"
+                )
             if generation_i != current_generation:
                 apply_weights_from_shared(
                     model,

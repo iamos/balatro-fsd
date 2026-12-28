@@ -3135,6 +3135,125 @@ def sync_infer_snapshot(infer_model: Any, model: Any) -> None:
     infer_model.eval()
 
 
+DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES = 2
+
+
+def compute_policy_lag_cycles(
+    behavior_weight_generation: int, latest_published_generation: int
+) -> int:
+    """Return true learner weight-generation lag of a rollout's behavior policy.
+
+    Weight generations increment by exactly one per completed learner PPO update
+    (``write_state_dict_to_shared`` publish), so
+    ``max(0, latest_published_generation - behavior_weight_generation)`` equals the
+    number of policy updates between the weights used for collection and the latest
+    weights published by the learner when the rollout is consumed.
+    """
+    behavior = int(behavior_weight_generation)
+    latest = int(latest_published_generation)
+    if behavior <= 0 or latest <= 0:
+        raise ValueError(
+            "weight generations must be positive integers: "
+            f"behavior={behavior} latest={latest}"
+        )
+    return max(0, latest - behavior)
+
+
+def enforce_async_policy_lag_bound(
+    *,
+    behavior_weight_generation: int,
+    latest_published_generation: int,
+    max_policy_lag_cycles: int,
+    cycle: int,
+) -> int:
+    """Validate true async policy lag against the configured freshness bound.
+
+    Returns the computed lag. Raises ``RuntimeError`` with actionable diagnostics when
+    the rollout is staler than ``max_policy_lag_cycles`` so stale data can never be
+    silently consumed or hang the ring producer.
+    """
+    max_lag = int(max_policy_lag_cycles)
+    if max_lag < 0:
+        raise ValueError(
+            f"--async-max-policy-lag-cycles must be >= 0, got {max_lag}"
+        )
+    lag = compute_policy_lag_cycles(
+        behavior_weight_generation, latest_published_generation
+    )
+    if lag > max_lag:
+        raise RuntimeError(
+            "async ring policy staleness guard triggered: "
+            f"cycle={int(cycle)} "
+            f"behavior_weight_generation={int(behavior_weight_generation)} "
+            f"latest_published_generation={int(latest_published_generation)} "
+            f"policy_lag_cycles={lag} > max_policy_lag_cycles={max_lag}; "
+            "refusing stale rollout (increase --async-max-policy-lag-cycles or "
+            "investigate shared-weight generation sync)"
+        )
+    return lag
+
+
+def publish_weights_and_prefetch_async(
+    *,
+    storage: Any,
+    weight_layout: dict[str, Any],
+    state_dict: dict[str, Any],
+    latest_published_generation: int,
+    session: Any | None = None,
+    next_cycle: int | None = None,
+    prefetch_slot_idx: int | None = None,
+    next_cycle_seed: int | None = None,
+) -> tuple[int, dict[str, Any] | None, dict[str, str], str | None, int | None]:
+    """Publish updated weights, then prefetch the next rollout on the opposite slot.
+
+    Ordering contract: call this only AFTER the learner PPO update finishes. Shared
+    weights are written and their generation header increments to ``N + 1`` BEFORE the
+    ``collect`` command is sent with generation ``N + 1``, so the producer always
+    collects cycle ``t + 1`` with the freshly published weights. When ``next_cycle`` is
+    ``None`` (final cycle) only the weight publish occurs.
+    """
+    new_generation = int(latest_published_generation) + 1
+    cpu_sd = write_state_dict_to_shared(
+        storage.weights,
+        weight_layout,
+        state_dict,
+        generation=new_generation,
+        return_cpu_dict=True,
+    )
+    prefetch_slot: str | None = None
+    prefetch_generation: int | None = None
+    if next_cycle is not None:
+        if session is None or prefetch_slot_idx is None or next_cycle_seed is None:
+            raise ValueError(
+                "prefetch requires session, prefetch_slot_idx, and next_cycle_seed"
+            )
+        if int(prefetch_slot_idx) not in (0, 1):
+            raise ValueError(f"invalid prefetch slot index {prefetch_slot_idx}")
+        prefetch_slot = "A" if int(prefetch_slot_idx) == 0 else "B"
+        prefetch_generation = int(new_generation)
+        session.conn.send(
+            (
+                "collect",
+                int(next_cycle),
+                int(prefetch_slot_idx),
+                int(prefetch_generation),
+                int(next_cycle_seed),
+            )
+        )
+    hashes = model_weight_hashes_from_shared(
+        storage.weights,
+        weight_layout,
+        key_order=list(state_dict.keys()),
+    )
+    return (
+        new_generation,
+        cpu_sd,
+        hashes,
+        prefetch_slot,
+        prefetch_generation,
+    )
+
+
 def run_ppo(
     args: argparse.Namespace,
     *,
@@ -3922,6 +4041,18 @@ def run_ppo(
         )
 
     async_requested = bool(getattr(args, "async_ring_buffer", False))
+    async_max_policy_lag_cycles = int(
+        getattr(
+            args,
+            "async_max_policy_lag_cycles",
+            DEFAULT_ASYNC_MAX_POLICY_LAG_CYCLES,
+        )
+    )
+    if async_max_policy_lag_cycles < 0:
+        raise ValueError(
+            "--async-max-policy-lag-cycles must be >= 0, "
+            f"got {async_max_policy_lag_cycles}"
+        )
     async_fallback_reason: str | None = None
     if async_requested:
         if teacher_policy is not None:
@@ -4003,7 +4134,10 @@ def run_ppo(
         int(args.torch_threads) if async_active else None
     )
     runtime_cfg["async_env_n_threads"] = int(args.n_threads) if async_active else None
-    runtime_cfg["async_policy_lag_cycles"] = 1 if async_active else 0
+    runtime_cfg["async_policy_lag_cycles"] = 0
+    runtime_cfg["async_max_policy_lag_cycles"] = (
+        int(async_max_policy_lag_cycles) if async_active else None
+    )
     print(
         f"[pipeline] requested={pipeline_requested} active={pipeline_active} "
         f"fallback_reason={pipeline_fallback_reason} "
@@ -4014,7 +4148,8 @@ def run_ppo(
         f"[async-ring] requested={async_requested} active={async_active} "
         f"fallback_reason={async_fallback_reason} "
         f"producer_device={async_producer_device if async_active else None} "
-        f"learner_device={device.type}",
+        f"learner_device={device.type} "
+        f"max_policy_lag_cycles={async_max_policy_lag_cycles if async_active else None}",
         flush=True,
     )
 
@@ -4125,6 +4260,7 @@ def run_ppo(
     async_weight_layout: dict[str, Any] | None = None
     async_main_buffers: dict[str, TokenRolloutBuffer] = {}
     async_latest_generation = 1
+    async_policy_lag_values: list[int] = []
     async_cleanup: dict[str, Any] | None = None
     async_producer_pid: int | None = None
     last_steering_final: dict[str, Any] | None = None
@@ -4466,25 +4602,15 @@ def run_ppo(
                     raise RuntimeError(
                         "async producer payload missing deferred bootstrap values"
                     )
-                # Launch cycle t+1 collection (latest synchronized weights) on the
-                # opposite shared-memory slot before main performs GAE + PPO update.
-                prefetch_slot: str | None = None
-                prefetch_generation: int | None = None
-                if local_cycle + 1 < int(effective_cycles):
-                    next_cycle = int(cycle_global) + 1
-                    opposite_slot = 1 - int(slot_idx)
-                    prefetch_slot = "A" if opposite_slot == 0 else "B"
-                    prefetch_generation = int(async_latest_generation)
-                    next_cycle_seed = int(args.seed) + 10_000 + int(next_cycle)
-                    async_session.conn.send(
-                        (
-                            "collect",
-                            int(next_cycle),
-                            int(opposite_slot),
-                            int(prefetch_generation),
-                            int(next_cycle_seed),
-                        )
-                    )
+                # True policy lag: behavior weights vs learner's latest published
+                # generation at rollout consumption (no hardcoded 0/1 assumption).
+                policy_lag_cycles = enforce_async_policy_lag_bound(
+                    behavior_weight_generation=weight_generation,
+                    latest_published_generation=int(async_latest_generation),
+                    max_policy_lag_cycles=int(async_max_policy_lag_cycles),
+                    cycle=int(cycle_global) + 1,
+                )
+                async_policy_lag_values.append(int(policy_lag_cycles))
                 advantages, returns, adv_stats = finalize_rollout_gae(
                     buffer,
                     n_envs=max(1, int(args.n_envs)),
@@ -4502,14 +4628,17 @@ def run_ppo(
                 )
                 async_info.update(adv_stats)
                 adopt_rollout_value_scale({"info": async_info})
-                policy_lag_cycles = 0 if local_cycle == 0 else 1
                 async_info["async_ring"] = {
                     "slot": slot_name,
                     "slot_index": int(slot_idx),
                     "behavior_weight_generation": int(weight_generation),
+                    "latest_published_generation": int(async_latest_generation),
                     "policy_lag_cycles": int(policy_lag_cycles),
-                    "prefetch_slot": prefetch_slot,
-                    "prefetch_weight_generation": prefetch_generation,
+                    "max_allowed_policy_lag_cycles": int(
+                        async_max_policy_lag_cycles
+                    ),
+                    "prefetch_slot": None,
+                    "prefetch_weight_generation": None,
                 }
                 current_rollout = {
                     "buffer": buffer,
@@ -4810,27 +4939,52 @@ def run_ppo(
                 raise RuntimeError(f"Non-finite PPO stats: {ppo_stats}")
             cpu_sd_cycle: dict[str, Any] | None = None
             if async_active:
-                if async_storage is None or async_weight_layout is None:
+                if (
+                    async_storage is None
+                    or async_weight_layout is None
+                    or async_session is None
+                ):
                     raise RuntimeError("async ring weight block is not initialized")
-                async_latest_generation += 1
-                sd_now = dict(model.state_dict())
-                cpu_sd_cycle = write_state_dict_to_shared(
-                    async_storage.weights,
-                    async_weight_layout,
-                    sd_now,
-                    generation=int(async_latest_generation),
-                    return_cpu_dict=True,
+                # Strict order: PPO update (already finished above) -> publish new
+                # weight generation -> prefetch cycle t+1 on the opposite slot using
+                # that freshly published generation.
+                next_cycle_global: int | None = (
+                    int(cycle_global) + 1
+                    if local_cycle + 1 < int(effective_cycles)
+                    else None
                 )
-                hashes_after_cycle = model_weight_hashes_from_shared(
-                    async_storage.weights,
-                    async_weight_layout,
-                    key_order=list(sd_now.keys()),
+                opposite_slot: int | None = (
+                    1 - int(slot_idx) if next_cycle_global is not None else None
+                )
+                next_cycle_seed: int | None = (
+                    int(args.seed) + 10_000 + int(next_cycle_global)
+                    if next_cycle_global is not None
+                    else None
+                )
+                sd_now = dict(model.state_dict())
+                (
+                    async_latest_generation,
+                    cpu_sd_cycle,
+                    hashes_after_cycle,
+                    prefetch_slot,
+                    prefetch_generation,
+                ) = publish_weights_and_prefetch_async(
+                    storage=async_storage,
+                    weight_layout=async_weight_layout,
+                    state_dict=sd_now,
+                    latest_published_generation=int(async_latest_generation),
+                    session=async_session,
+                    next_cycle=next_cycle_global,
+                    prefetch_slot_idx=opposite_slot,
+                    next_cycle_seed=next_cycle_seed,
                 )
                 async_ring_info = rollout_info.get("async_ring")
                 if isinstance(async_ring_info, dict):
                     async_ring_info["post_update_weight_generation"] = int(
                         async_latest_generation
                     )
+                    async_ring_info["prefetch_slot"] = prefetch_slot
+                    async_ring_info["prefetch_weight_generation"] = prefetch_generation
             else:
                 hashes_after_cycle = model_weight_hashes(model)
             actor_after = hashes_after_cycle["actor"]
@@ -5010,10 +5164,11 @@ def run_ppo(
                 "stake_telemetry": stake_telemetry,
                 "steering": steering_now,
             }
-            if async_active and staleness_stats is not None:
-                steering_line["staleness_kl"] = float(
-                    staleness_stats["staleness_kl"]
-                )
+            if async_active:
+                if staleness_stats is not None:
+                    steering_line["staleness_kl"] = float(
+                        staleness_stats["staleness_kl"]
+                    )
                 steering_line["async_ring"] = dict(
                     rollout_info.get("async_ring") or {}
                 )
@@ -5290,6 +5445,10 @@ def run_ppo(
                     flush=True,
                 )
 
+    if async_active:
+        runtime_cfg["async_policy_lag_cycles"] = (
+            int(max(async_policy_lag_values)) if async_policy_lag_values else 0
+        )
     actor_after_all = hashes_prev["actor"]
     macro_trunk_hash_after_all = hashes_prev["macro_trunk"]
     subset_hash_after_all = hashes_prev["subset"]
@@ -5389,13 +5548,27 @@ def run_ppo(
         staleness_values = [
             float(r.get("staleness_kl", 0.0)) for r in records if "staleness_kl" in r
         ]
+        lag_values = [
+            int(r["async_ring"]["policy_lag_cycles"])
+            for r in records
+            if isinstance(r.get("async_ring"), dict)
+            and r["async_ring"].get("policy_lag_cycles") is not None
+        ]
         summary["async_ring_buffer"] = {
             "requested": bool(async_requested),
             "active": bool(async_active),
             "fallback_reason": async_fallback_reason,
             "producer_device": async_producer_device if async_active else None,
             "producer_pid": async_producer_pid,
-            "policy_lag_cycles": 1 if async_active else 0,
+            "policy_lag_cycles": (max(lag_values) if lag_values else 0),
+            "policy_lag_cycles_mean": (
+                round(float(np.mean(lag_values)), 6) if lag_values else None
+            ),
+            "policy_lag_cycles_max": max(lag_values) if lag_values else None,
+            "policy_lag_cycles_by_cycle": list(lag_values),
+            "max_allowed_policy_lag_cycles": (
+                int(async_max_policy_lag_cycles) if async_active else None
+            ),
             "slot_capacity": int(total_steps_async) if async_active else None,
             "steps_per_env": int(steps_per_env_async) if async_active else None,
             "shared_memory": (
