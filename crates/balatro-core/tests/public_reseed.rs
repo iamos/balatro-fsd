@@ -554,6 +554,50 @@ fn recent_ante_ring_keeps_older_antes_across_same_ante_rounds_and_clears_on_new_
 }
 
 #[test]
+fn recent_ante_ring_records_rollback_back_to_existing_ante_label() {
+    let mut ring = RecentAnteRing::new();
+    let mut game = new_game("PUBLIC_ANTE_ROLLBACK");
+    game.debug_set(SetField::Ante(3.0));
+    game.debug_set(SetField::Round(5.0));
+    game.debug_set(SetField::Money(10.0));
+    ring.record_ante_if_changed(&game, KEY)
+        .expect("initial Ante 3 capture");
+    let ante3_old = ring.newest().expect("old Ante 3").view().clone();
+    assert_eq!(ring.newest().map(PublicSnapshot::ante), Some(3));
+
+    game.debug_set(SetField::Ante(4.0));
+    game.debug_set(SetField::Round(6.0));
+    game.debug_set(SetField::Money(20.0));
+    ring.record_ante_if_changed(&game, KEY)
+        .expect("Ante 4 capture");
+    assert_eq!(ring.newest().map(PublicSnapshot::ante), Some(4));
+
+    // Ante rollback (Hieroglyph/Petroglyph) back to an already-stored label must capture the
+    // rolled-back state instead of treating the Ante label as unchanged.
+    game.debug_set(SetField::Ante(3.0));
+    game.debug_set(SetField::Round(7.0));
+    game.debug_set(SetField::Money(30.0));
+    ring.record_ante_if_changed(&game, KEY)
+        .expect("rollback Ante 3 capture");
+    assert_eq!(ring.len(), 3);
+    assert_eq!(ring.evicted(), 0);
+    assert_eq!(
+        ring.iter().map(PublicSnapshot::ante).collect::<Vec<_>>(),
+        vec![3, 4, 3]
+    );
+    let rolled = ring.newest().expect("rolled-back Ante 3");
+    assert_eq!(rolled.ante(), 3);
+    assert_eq!(rolled.round(), 7);
+    assert_ne!(rolled.view(), &ante3_old);
+    assert!(same_view(rolled.view(), &game.player_view(KEY)));
+    let restored = ring
+        .restore_newest("PUBLIC_ANTE_ROLLBACK_SEED")
+        .expect("newest exists")
+        .expect("restore rolled-back newest");
+    assert_same_public_view(rolled.view(), &restored, "rolled-back Ante 3 restore");
+}
+
+#[test]
 fn public_snapshot_from_view_rejects_malformed_documents() {
     let mut bad = new_game("PUBLIC_BAD_VIEW").player_view(KEY);
     bad["format"] = serde_json::json!("jackdaw.player_view/0");
