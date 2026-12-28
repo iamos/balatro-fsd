@@ -18,6 +18,167 @@ _PTR_PLAY = 3
 _PTR_DISCARD = 4
 _PTR_SELL_JOKER = 13
 
+# Public phase one-hot order: crates/balatro-core/src/encoder.rs `encode_global_feats`
+# `g[0..5]` and scripts/eval_token_transformer.py `pm_phase_names`.
+SELL_JOKER_PHASE_NAMES: tuple[str, ...] = (
+    "blind_select",
+    "selecting_hand",
+    "round_eval",
+    "shop",
+    "pack_opening",
+    "game_over",
+)
+
+# Public global token feature indices (crates/balatro-core/src/encoder.rs):
+#   g[6] = min(ante / 8.0, 1.5)          -> decode round(g[6] * 8), capped at 12
+#   g[9] = clamp(dollars / 25.0, -0.5, 2.0) -> decode round(g[9] * 25), saturated at 50
+# No privileged state is read for cSell telemetry.
+GLOBAL_ANTE_FEAT_INDEX = 6
+GLOBAL_ANTE_SCALE = 8.0
+GLOBAL_ANTE_MAX_DECODABLE = 12
+GLOBAL_DOLLARS_FEAT_INDEX = 9
+GLOBAL_DOLLARS_SCALE = 25.0
+GLOBAL_DOLLARS_MIN_DECODABLE = -12.5
+GLOBAL_DOLLARS_MAX_DECODABLE = 50.0
+# Boss context token feature indices (src/balatro_fsd/training/token_encoder.py
+# `_encode_boss_context`): feats[56] = blind.is_boss, feats[57] = blind.disabled.
+BOSS_TOKEN_IS_BOSS_FEAT_INDEX = 56
+
+_ANTE_BUCKETS: tuple[str, ...] = ("1-3", "4-5", "6-7", "8+", "unknown")
+_BLIND_BUCKETS: tuple[str, ...] = ("normal", "boss", "unknown")
+_HANDS_LEFT_BUCKETS: tuple[str, ...] = ("hl1", "hl_gt1", "unknown")
+_OUTCOME_BUCKETS: tuple[str, ...] = ("won", "lost", "unknown")
+_DOLLAR_BUCKETS: tuple[str, ...] = (
+    "<0",
+    "0",
+    "1-4",
+    "5-9",
+    "10-19",
+    "20-29",
+    "30-39",
+    "40-49",
+    "50+",
+    "unknown",
+)
+
+
+def _optional_row_int(arr: Any, row: int) -> int | None:
+    """Return a finite rounded int from an optional per-row array, else None."""
+    if arr is None:
+        return None
+    try:
+        if row < 0 or row >= len(arr):
+            return None
+        val = float(arr[row])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return int(round(val))
+
+
+def _optional_row_bool(arr: Any, row: int) -> bool | None:
+    if arr is None:
+        return None
+    try:
+        if row < 0 or row >= len(arr):
+            return None
+        return bool(arr[row])
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _ante_bucket(ante: int | None) -> str:
+    if ante is None or ante < 1:
+        return "unknown"
+    if ante <= 3:
+        return "1-3"
+    if ante <= 5:
+        return "4-5"
+    if ante <= 7:
+        return "6-7"
+    return "8+"
+
+
+def _dollar_bucket(dollars: int | None) -> str:
+    if dollars is None:
+        return "unknown"
+    if dollars < 0:
+        return "<0"
+    if dollars == 0:
+        return "0"
+    if dollars <= 4:
+        return "1-4"
+    if dollars <= 9:
+        return "5-9"
+    if dollars <= 19:
+        return "10-19"
+    if dollars <= 29:
+        return "20-29"
+    if dollars <= 39:
+        return "30-39"
+    if dollars <= 49:
+        return "40-49"
+    return "50+"
+
+
+def _percentile(sorted_vals: list[float], q: float) -> float | None:
+    if not sorted_vals:
+        return None
+    if len(sorted_vals) == 1:
+        return float(sorted_vals[0])
+    pos = (len(sorted_vals) - 1) * float(q)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    frac = pos - float(lo)
+    return float(sorted_vals[lo]) + (float(sorted_vals[hi]) - float(sorted_vals[lo])) * frac
+
+
+def extract_csell_public_metadata(
+    global_feats_np: Any,
+    group_feats_np: Any,
+    n_rows: int,
+    *,
+    boss_group_offset: int,
+) -> dict[str, Any]:
+    """Decode public ante/dollars/boss flags from token buffers for cSell telemetry.
+
+    Returns numpy arrays (or ``None`` when a feature group is unavailable) suitable
+    for ``MissedOneshotTracker.record_batch`` optional keyword arguments. Only public
+    token features are decoded (see module-level feature index constants).
+    """
+    import numpy as np
+
+    k = max(0, int(n_rows))
+    g = global_feats_np[:k]
+    ante_np = np.rint(
+        g[:, GLOBAL_ANTE_FEAT_INDEX].astype(np.float64) * GLOBAL_ANTE_SCALE
+    )
+    ante_np = np.clip(ante_np, 0.0, float(GLOBAL_ANTE_MAX_DECODABLE)).astype(np.int64)
+    dollars_np = np.rint(
+        g[:, GLOBAL_DOLLARS_FEAT_INDEX].astype(np.float64) * GLOBAL_DOLLARS_SCALE
+    )
+    dollars_np = np.clip(
+        dollars_np,
+        float(GLOBAL_DOLLARS_MIN_DECODABLE),
+        float(GLOBAL_DOLLARS_MAX_DECODABLE),
+    ).astype(np.int64)
+    is_boss_blind_np = None
+    if (
+        group_feats_np is not None
+        and int(boss_group_offset) >= 0
+        and k > 0
+        and getattr(group_feats_np, "ndim", 0) == 2
+    ):
+        boss_off = int(boss_group_offset) + BOSS_TOKEN_IS_BOSS_FEAT_INDEX
+        if 0 <= boss_off < int(group_feats_np.shape[1]):
+            is_boss_blind_np = group_feats_np[:k, boss_off] >= 0.5
+    return {
+        "ante_np": ante_np,
+        "dollars_np": dollars_np,
+        "is_boss_blind_np": is_boss_blind_np,
+    }
+
 
 def svd_effective_rank(mat: Any) -> dict[str, Any]:
     """Compute centered/uncentered SVD Effective Rank and 90%/95% energy dims."""
@@ -511,6 +672,15 @@ class MissedOneshotTracker:
         # Combat panic-sell telemetry: SellJoker during SELECTING_HAND when boss != Verdant Leaf.
         self._combat_sell_joker_count: int = 0
         self._combat_sell_joker_seeds: set[str] = set()
+        # Fine-grained default-on cSell breakdown state (public-state metadata only).
+        self._combat_sell_events: list[dict[str, Any]] = []
+        self._sell_joker_phase_counts: dict[str, int] = {
+            name: 0 for name in SELL_JOKER_PHASE_NAMES
+        }
+        self._sell_joker_phase_counts["unknown"] = 0
+        self._sell_joker_total: int = 0
+        self._verdant_sell_joker_count: int = 0
+        self._verdant_sell_joker_seeds: set[str] = set()
 
     def record_batch(
         self,
@@ -523,20 +693,49 @@ class MissedOneshotTracker:
         hands_left_np: Any,
         *,
         is_verdant_leaf: Any = None,
+        ante_np: Any = None,
+        dollars_np: Any = None,
+        is_boss_blind: Any = None,
         play_action_id: int = _PTR_PLAY,
         discard_action_id: int = _PTR_DISCARD,
         sell_joker_action_id: int = _PTR_SELL_JOKER,
     ) -> None:
         k = len(seeds)
         for row in range(k):
-            if int(phases_np[row]) != 1:
-                continue
+            phase = int(phases_np[row])
             act = int(actions_np[row])
-            if act == sell_joker_action_id and not (
-                is_verdant_leaf is not None and bool(is_verdant_leaf[row])
-            ):
-                self._combat_sell_joker_count += 1
-                self._combat_sell_joker_seeds.add(str(seeds[row]))
+            if act == sell_joker_action_id:
+                phase_name = (
+                    SELL_JOKER_PHASE_NAMES[phase]
+                    if 0 <= phase < len(SELL_JOKER_PHASE_NAMES)
+                    else "unknown"
+                )
+                self._sell_joker_phase_counts[phase_name] += 1
+                self._sell_joker_total += 1
+                is_verdant_row = is_verdant_leaf is not None and bool(
+                    is_verdant_leaf[row]
+                )
+                if phase == 1:
+                    if is_verdant_row:
+                        self._verdant_sell_joker_count += 1
+                        self._verdant_sell_joker_seeds.add(str(seeds[row]))
+                    else:
+                        self._combat_sell_joker_count += 1
+                        seed_key = str(seeds[row])
+                        self._combat_sell_joker_seeds.add(seed_key)
+                        hl1_val = _optional_row_int(hands_left_np, row)
+                        self._combat_sell_events.append(
+                            {
+                                "seed": seed_key,
+                                "ante": _optional_row_int(ante_np, row),
+                                "boss": _optional_row_bool(is_boss_blind, row),
+                                "hl1": bool(hl1_val is not None and hl1_val <= 1),
+                                "hands_left_missing": hl1_val is None,
+                                "dollars": _optional_row_int(dollars_np, row),
+                            }
+                        )
+            if phase != 1:
+                continue
             pc = int(play_counts_np[row])
             if pc <= 0:
                 continue
@@ -555,6 +754,139 @@ class MissedOneshotTracker:
             else:
                 miss_kind = "macro_other"
             self._by_seed[str(seeds[row])].append((miss_kind, hl1))
+
+    def _build_combat_sell_breakdown(
+        self, outcomes: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        win_by_seed: dict[str, bool] = {}
+        for item in outcomes:
+            if isinstance(item, dict) and "seed" in item:
+                win_by_seed[str(item["seed"])] = bool(item.get("won", False))
+
+        ante_events = {b: 0 for b in _ANTE_BUCKETS}
+        ante_seeds: dict[str, set[str]] = {b: set() for b in _ANTE_BUCKETS}
+        blind_events = {b: 0 for b in _BLIND_BUCKETS}
+        blind_seeds: dict[str, set[str]] = {b: set() for b in _BLIND_BUCKETS}
+        hands_events = {b: 0 for b in _HANDS_LEFT_BUCKETS}
+        hands_seeds: dict[str, set[str]] = {b: set() for b in _HANDS_LEFT_BUCKETS}
+        outcome_events = {b: 0 for b in _OUTCOME_BUCKETS}
+        outcome_seeds: dict[str, set[str]] = {b: set() for b in _OUTCOME_BUCKETS}
+        dollar_buckets = {b: 0 for b in _DOLLAR_BUCKETS}
+        dollar_values: list[float] = []
+        all_combat_seeds: set[str] = set()
+
+        for ev in self._combat_sell_events:
+            seed = str(ev["seed"])
+            all_combat_seeds.add(seed)
+            ab = _ante_bucket(ev.get("ante"))
+            ante_events[ab] += 1
+            ante_seeds[ab].add(seed)
+            boss = ev.get("boss")
+            if boss is None:
+                bb = "unknown"
+            elif bool(boss):
+                bb = "boss"
+            else:
+                bb = "normal"
+            blind_events[bb] += 1
+            blind_seeds[bb].add(seed)
+            if ev.get("hands_left_missing"):
+                hb = "unknown"
+            else:
+                hb = "hl1" if bool(ev.get("hl1")) else "hl_gt1"
+            hands_events[hb] += 1
+            hands_seeds[hb].add(seed)
+            if seed not in win_by_seed:
+                ob = "unknown"
+            elif win_by_seed[seed]:
+                ob = "won"
+            else:
+                ob = "lost"
+            outcome_events[ob] += 1
+            outcome_seeds[ob].add(seed)
+            dollars = ev.get("dollars")
+            dollar_buckets[_dollar_bucket(dollars)] += 1
+            if dollars is not None:
+                dollar_values.append(float(dollars))
+
+        sorted_dollars = sorted(dollar_values)
+        n_dollars = len(sorted_dollars)
+        dollar_stats: dict[str, Any] = {
+            "count": int(n_dollars),
+            "missing_count": int(len(self._combat_sell_events) - n_dollars),
+            "sum": round(sum(sorted_dollars), 6) if n_dollars else 0.0,
+            "mean": round(sum(sorted_dollars) / n_dollars, 6) if n_dollars else None,
+            "median": (
+                round(
+                    sorted_dollars[n_dollars // 2]
+                    if n_dollars % 2
+                    else 0.5
+                    * (
+                        sorted_dollars[n_dollars // 2 - 1]
+                        + sorted_dollars[n_dollars // 2]
+                    ),
+                    6,
+                )
+                if n_dollars
+                else None
+            ),
+            "p10": (
+                round(_percentile(sorted_dollars, 0.10), 6) if n_dollars else None
+            ),
+            "p90": (
+                round(_percentile(sorted_dollars, 0.90), 6) if n_dollars else None
+            ),
+            "min": round(sorted_dollars[0], 6) if n_dollars else None,
+            "max": round(sorted_dollars[-1], 6) if n_dollars else None,
+            "buckets": {k: int(v) for k, v in dollar_buckets.items()},
+            "feature_index": int(GLOBAL_DOLLARS_FEAT_INDEX),
+            "scale": float(GLOBAL_DOLLARS_SCALE),
+            "max_decodable": float(GLOBAL_DOLLARS_MAX_DECODABLE),
+        }
+        return {
+            "total_events": int(len(self._combat_sell_events)),
+            "total_runs": int(len(all_combat_seeds)),
+            "by_ante": {
+                b: {"events": int(ante_events[b]), "runs": int(len(ante_seeds[b]))}
+                for b in _ANTE_BUCKETS
+            },
+            "by_blind": {
+                b: {"events": int(blind_events[b]), "runs": int(len(blind_seeds[b]))}
+                for b in _BLIND_BUCKETS
+            },
+            "by_hands_left": {
+                b: {"events": int(hands_events[b]), "runs": int(len(hands_seeds[b]))}
+                for b in _HANDS_LEFT_BUCKETS
+            },
+            "by_outcome": {
+                b: {"events": int(outcome_events[b]), "runs": int(len(outcome_seeds[b]))}
+                for b in _OUTCOME_BUCKETS
+            },
+            "dollars_at_sell": dollar_stats,
+            "verdant_leaf_excluded": {
+                "events": int(self._verdant_sell_joker_count),
+                "runs": int(len(self._verdant_sell_joker_seeds)),
+            },
+            "ante_feature_index": int(GLOBAL_ANTE_FEAT_INDEX),
+            "ante_scale": float(GLOBAL_ANTE_SCALE),
+            "blind_feature_index": int(BOSS_TOKEN_IS_BOSS_FEAT_INDEX),
+        }
+
+    def _build_sell_joker_by_phase(self) -> dict[str, Any]:
+        by_phase = {
+            name: int(self._sell_joker_phase_counts.get(name, 0))
+            for name in SELL_JOKER_PHASE_NAMES
+        }
+        by_phase["unknown"] = int(self._sell_joker_phase_counts.get("unknown", 0))
+        total = int(self._sell_joker_total)
+        combat = int(self._combat_sell_joker_count)
+        return {
+            **by_phase,
+            "total": total,
+            "combat_events": combat,
+            "noncombat_events": int(total - combat),
+            "verdant_leaf_selecting_hand_events": int(self._verdant_sell_joker_count),
+        }
 
     def finalize(self, outcomes: list[dict[str, Any]]) -> dict[str, Any]:
         lost_seeds = {str(o["seed"]) for o in outcomes if not bool(o.get("won", False))}
@@ -593,6 +925,8 @@ class MissedOneshotTracker:
             "hl1_fatal_rate": round(hl1_fatal / total, 4) if total > 0 else 0.0,
             "combat_sell_joker_count": int(self._combat_sell_joker_count),
             "combat_sell_joker_runs": int(len(self._combat_sell_joker_seeds)),
+            "combat_sell_joker_breakdown": self._build_combat_sell_breakdown(outcomes),
+            "sell_joker_by_phase": self._build_sell_joker_by_phase(),
         }
 
 

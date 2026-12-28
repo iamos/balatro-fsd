@@ -32,6 +32,33 @@ def _load_driver():
     return mod
 
 
+def _healthy_dignity_metrics() -> dict:
+    """v39a_seg4-like healthy dignity metrics for guard-aware convergence tests."""
+    return {
+        "games": 500,
+        "csell_events": 417,
+        "csell_runs": 178,
+        "csell_run_ratio": 0.356,
+        "csell_events_per_game": 0.834,
+        "effort_metrics": {
+            "final_blind_score_ratio": {
+                "count": 300, "mean": 0.9, "median": 0.9, "lt_0.5_ratio": 0.1
+            },
+            "final_hand_effort_current": {
+                "count": 300, "mean": 0.95, "median": 0.95, "lt_0.5_ratio": 0.1
+            },
+            "final_hand_effort_retained": {
+                "count": 300, "mean": 1.245, "median": 1.24, "lt_0.5_ratio": 0.05
+            },
+            "joker_count_drop": {
+                "count": 300, "mean": 0.51, "median": 0.5, "lt_0.5_ratio": 0.4
+            },
+        },
+        "missing_metrics": [],
+        "available": True,
+    }
+
+
 class TestV32AConvergeDriver(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = _load_driver()
@@ -118,6 +145,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
         self.assertEqual(conv["no_improve_streak"], 0)
         self.assertIsNone(conv["best_segment"])
 
+        healthy_dignity = _healthy_dignity_metrics()
         # Seg 3 promotes BEST.
         d3 = self.mod.advance_v32a_convergence(
             conv,
@@ -126,6 +154,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
             gold_win_pct=15.0,
             gold_mean_ante=4.2,
             white_win_pct=88.0,
+            dignity_metrics=healthy_dignity,
         )
         self.assertTrue(d3["promoted_to_best"])
         self.assertEqual(conv["best_segment"], 3)
@@ -140,6 +169,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
                 gold_win_pct=14.0 if seg_n != 5 else 20.0,
                 gold_mean_ante=4.0,
                 white_win_pct=white_p,
+                dignity_metrics=healthy_dignity,
             )
             self.assertFalse(d["promoted_to_best"])
             if seg_n == 5:
@@ -158,6 +188,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
             gold_win_pct=14.5,
             gold_mean_ante=4.1,
             white_win_pct=88.0,
+            dignity_metrics=healthy_dignity,
         )
         self.assertTrue(d7["converged_stop"])
         self.assertEqual(conv["status"], "converged_stop")
@@ -217,6 +248,45 @@ class TestV32AConvergeDriver(unittest.TestCase):
                                     {"won": False, "ante": 7},
                                     {"won": True, "ante": 8},
                                 ],
+                                "missed_oneshot_audit": {
+                                    "combat_sell_joker_count": 1,
+                                    "combat_sell_joker_runs": 1,
+                                },
+                                "effort_metrics": {
+                                    "final_blind_score_ratio": {
+                                        "count": 4,
+                                        "mean": 0.9,
+                                        "median": 0.9,
+                                        "lt_0.5_ratio": 0.25,
+                                    },
+                                    "final_hand_effort_current": {
+                                        "count": 4,
+                                        "mean": 0.95,
+                                        "median": 0.95,
+                                        "lt_0.5_ratio": 0.25,
+                                    },
+                                    "final_hand_effort_retained": {
+                                        "count": 4,
+                                        "mean": 1.245,
+                                        "median": 1.24,
+                                        "lt_0.5_ratio": 0.0,
+                                    },
+                                    "joker_count_drop": {
+                                        "count": 4,
+                                        "mean": 0.51,
+                                        "median": 0.5,
+                                        "lt_0.5_ratio": 0.5,
+                                    },
+                                },
+                                "effort_summary": {
+                                    "enabled": True,
+                                    "available": True,
+                                    "lost_records": 4,
+                                    "csell_events": 1,
+                                    "csell_runs": 1,
+                                    "csell_run_ratio": 0.2,
+                                    "csell_run_pct": 20.0,
+                                },
                             }
                         }
                     }
