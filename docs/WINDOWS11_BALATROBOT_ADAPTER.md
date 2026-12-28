@@ -20,10 +20,11 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
 - `src/balatro_fsd/bridge/balatrobot_adapter.py`
   (`BalatroBotRPCClient`, `StateTranslator`, `ActionTranslator`)
 - `scripts/run_balatrobot_agent.py` (실행 CLI)
-- `scripts/win11/install.ps1` (Windows 11 멱등 원라인 설치 스크립트)
-- `scripts/win11/bootstrap_win11.py` (Python 3.14 `.venv` / PyTorch / `_native.pyd` / Release SHA-256 / Zero-Shell HUD 부트스트랩)
+- `scripts/win11/install.ps1` (Windows 11 멱등 원라인 설치 스크립트; pinned Lovely/Steamodded/BalatroBot + Lua Exporter/HUD 설치·버전 검증)
+- `scripts/win11/bootstrap_win11.py` (Python 3.14 `.venv` / pinned `torch==2.16.0` + `numpy==2.5.4` / Release prebuilt `_native.pyd` SHA-256 검증·원자적 설치 / checkpoint `.pt`+`.sha256` / Zero-Shell HUD 부트스트랩)
+- `scripts/win11/start_balatrobot_server.ps1` (pinned `balatrobot==1.5.2` 서버 시작 + JSON-RPC `health` 대기)
 - `scripts/win11/start_balatrobot_agent.ps1` (Windows 11 PowerShell 래퍼)
-- `scripts/win11/sync_and_launch_live.ps1` (Windows 11 백그라운드 자동 동기화 / 최신 Release 체크포인트 / 조건부 `_native.pyd` 재빌드 / 에이전트 실행)
+- `scripts/win11/sync_and_launch_live.ps1` (Windows 11 백그라운드 자동 동기화 / Release prebuilt `_native.pyd`+`SHA256SUMS.txt` 우선 설치 / 최신 Release 체크포인트 / 조건부 로컬 `_native.pyd` 재빌드 / pinned BalatroBot 서버 healthcheck 후 에이전트 실행)
 - `scripts/win11/install_hud_mod.ps1` (`BalatroFSD_HUD` 동반 모드 원클릭 설치 + repo-root 설정/메타데이터 기록)
 - `scripts/win11/setup_zero_shell.py` (Zero-Shell HUD 설정 생성)
 - `mods/BalatroFSD_HUD/` (`BalatroFSD_HUD.json`, `BalatroFSD_HUD.lua` — 게임 내부 통합 HUD + Windows 자동 동기화 훅)
@@ -54,6 +55,12 @@ powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/<ow
 powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 ```
 
+Windows 11 시작 순서(고정): **pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 →
+BalatroBot v1.5.2 → BalatroFSD_Exporter + BalatroFSD_HUD) → Balatro 실행 →
+pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전트/HUD 실행**.
+`sync_and_launch_live.ps1`도 에이전트 실행 전에 같은 healthcheck를 수행하고,
+서버가 없을 때만 pinned `balatrobot==1.5.2`를 시작합니다.
+
 - 옵션: `-Repo <git-url>`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`,
   `-SkipMods`, `-RebuildNative`.
 - 체크아웃 밖에서 실행할 때는 `-Repo https://github.com/<owner>/balatro-fsd.git`를
@@ -66,12 +73,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 | CLI 도구 | `git`, `uv`, `cargo`/`rustc`, `gh` 누락 시 `winget install` 실행 (`-DryRun`은 명령만 출력) |
 | 저장소 | 체크아웃 내부면 clean 시 `git pull --ff-only`, 아니면 `-Repo`를 `-InstallDir`로 clone |
 | Balatro 경로 | `HKCU:\Software\Valve\Steam` + `libraryfolders.vdf` 스캔, fallback `C:\Program Files (x86)\Steam\steamapps\common\Balatro` |
-| Lovely Injector | `winmm.dll`이 없을 때만 `ethangreen-dev/lovely-injector` 최신 Windows 릴리스 zip에서 추출 |
-| Steamodded | `%APPDATA%\Balatro\Mods\smods`가 없을 때만 `Steamodded/smods` clone |
-| BalatroBot | `%APPDATA%\Balatro\Mods\balatrobot\balatrobot.lua`가 없을 때만 `coder/balatrobot` clone |
-| Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + `uv pip install` 수행, `nvidia-smi` 감지 시 CUDA / 아니면 CPU PyTorch |
-| `_native.pyd` | 누락 시 또는 `-RebuildNative` 시에만 `PYO3_PYTHON=<venv_python> cargo build --release -p balatro-py` 후 `target/release/*.dll` 복사 |
-| Release SHA-256 | `gh release view --json tagName,body,assets`(API fallback)로 본문/`.sha256` 자산 해시를 `artifacts/<asset>`과 비교, 일치 시 다운로드 생략, 누락/불일치 시 다운로드 후 재검증(불일치 즉시 실패) |
+| Lovely Injector | `ethangreen-dev/lovely-injector` **v0.10.0** 고정 asset(`lovely-x86_64-pc-windows-msvc.zip`, SHA-256 `7f48…07ab`)과 `winmm.dll` SHA-256(`6f70…fea2`)을 검증 후 원자적 temp+replace로 설치(기존 파일 hash 불일치 시 pinned 재설치) |
+| Steamodded | `Steamodded/smods` 태그 **26.1223.0**(commit `980e5264ca22200bc219856d082e51656c1230be`) clone + HEAD commit/version 검증 후 `%APPDATA%\Balatro\Mods\smods` 설치 |
+| BalatroBot | `coder/balatrobot` 태그 **v1.5.2**(commit `9052d76f14723293f6c6b2cecaa791a5c4ae68f3`) clone + HEAD commit 검증 후 `%APPDATA%\Balatro\Mods\balatrobot` 설치, pinned commit 마커 검증 |
+| BalatroFSD Exporter/HUD | `mods/BalatroFSD_Exporter`, `mods/BalatroFSD_HUD`를 `%APPDATA%\Balatro\Mods\`에 설치하고 manifest id/version 일치 검증 |
+| Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + pinned `torch==2.16.0`(nvidia-smi 감지 시 CUDA `cu132`, 아니면 CPU) + `numpy==2.5.4` 설치, 설치 후 버전 재검증(불일치 즉시 실패) |
+| `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt`를 우선 다운로드해 SHA-256/PE x86_64/`PyInit__native` 검증 후 temp+replace 원자적 설치. 로컬 `cargo build`는 `-RebuildNative`/`--native-source local` 명시 또는 검증 실패 로그 시에만 fallback |
+| Release `.pt` + `.sha256` | `gh release view --json tagName,body,assets`(API fallback)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 non-empty SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선); 누락/불일치 시 해당 경로 ERROR 거부, fallback은 companion `.pt.sha256`으로 검증된 로컬 `.pt`만 허용 |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개,
@@ -85,16 +93,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 ### 1. Balatro + Lovely Injector + Steamodded
 
 1. Steam에서 Balatro(1.0.1+)를 설치합니다.
-2. [Lovely Injector](https://github.com/ethangreen-dev/lovely-injector)를 설치하고
-   최신 Windows 릴리스의 `winmm.dll`을 Balatro 설치 폴더(예: `C:\Program Files (x86)\Steam\steamapps\common\Balatro\`)
-   에 둡니다.
-3. [Steamodded](https://github.com/Steamodded/smods)을 설치합니다.
+2. [Lovely Injector](https://github.com/ethangreen-dev/lovely-injector) **v0.10.0** 고정
+   asset(`lovely-x86_64-pc-windows-msvc.zip`, SHA-256 `7f48…07ab`)의 `winmm.dll`
+   (SHA-256 `6f70…fea2`)을 Balatro 설치 폴더(예: `C:\Program Files (x86)\Steam\steamapps\common\Balatro\`)
+   에 둡니다. `install.ps1`이 해시 검증 후 원자적으로 설치합니다.
+3. [Steamodded](https://github.com/Steamodded/smods) **26.1223.0**
+   (commit `980e5264ca22200bc219856d082e51656c1230be`)을 설치합니다.
    Balatro 모드 폴더는 `%APPDATA%\Balatro\Mods\` 이며, 그 안에 `smods\`가 있어야 합니다.
 
 ### 2. coder/balatrobot 모드 설치
 
-[coder/balatrobot releases](https://github.com/coder/balatrobot/releases)에서 최신
-릴리스를 받아 아래 구조가 되도록 복사합니다.
+[coder/balatrobot releases](https://github.com/coder/balatrobot/releases)의 pinned
+**v1.5.2** (commit `9052d76f14723293f6c6b2cecaa791a5c4ae68f3`)를 받아 아래 구조가
+되도록 복사합니다(`install.ps1`은 태그 clone + HEAD commit 검증 수행).
 
 ```text
 %APPDATA%\Balatro\Mods\
@@ -105,14 +116,22 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
     └── src\lua\...
 ```
 
-`uv`가 없다면 설치한 뒤, Balatro를 balatrobot CLI로 실행합니다.
+`uv`가 없다면 설치한 뒤, pinned `balatrobot==1.5.2`로 서버를 시작합니다.
+BalatroBot 서버는 항상 pinned 패키지로 실행하고, 시작 순서는 **(1) pinned 모드 설치 →
+(2) Balatro 실행 → (3) pinned BalatroBot 서버 시작 + JSON-RPC `health` 확인 →
+(4) FSD 에이전트/HUD 런처**입니다.
 
 ```powershell
-# 로컬(Windows 11 단독) 실행: 기본 127.0.0.1:12346
-uvx balatrobot serve --fast
+# 로컬(Windows 11 단독) 실행: 기본 127.0.0.1:12346, pinned balatrobot==1.5.2
+.\scripts\win11\start_balatrobot_server.ps1 -Url http://127.0.0.1:12346
+# 내부적으로: uv run --no-project --with balatrobot==1.5.2 balatrobot serve --host 127.0.0.1 --port 12346 --fast
+# 시작 후 POST / method=health 가 ok 일 때까지 대기합니다.
+
+# 직접 실행하는 경우에도 반드시 pinned spec을 사용합니다.
+uvx --from balatrobot==1.5.2 balatrobot serve --fast
 
 # LAN 원격 추론을 받으려면 모든 인터페이스에 바인딩 (신뢰된 사설 LAN에서만 사용)
-uvx balatrobot serve --host 0.0.0.0 --port 12346 --fast
+uvx --from balatrobot==1.5.2 balatrobot serve --host 0.0.0.0 --port 12346 --fast
 ```
 
 연결 확인(PowerShell):
@@ -157,16 +176,27 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
    Balatro 재시작/Lua 모드 리로드 시 중복 `run_balatrobot_agent.py` 실행을 방지합니다(죽은 PID는 안전하게 회수).
 2. 작업 트리가 깨끗할 때만(`git status --porcelain` 비어 있음) `git pull --ff-only origin main`을 시도하고,
    실패/오프라인은 경고 로그 후 계속 진행합니다.
-3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `.pt` 자산이
-   `artifacts\`에 없으면 `gh release download <tag> ... --dir artifacts\.tmp` 후 atomic rename으로 배치합니다.
-   gh/네트워크 실패(offline) 시 `artifacts\`에서 가장 최신 로컬 `.pt`로 fallback합니다.
-4. `git rev-parse HEAD:crates`와 `git rev-parse HEAD:vendor/jackdaw-balatro/crates` 트리 해시를
-   결합한 SHA-256 해시를 `artifacts\.native_crates_tree` 스탬프와 비교해 crates 또는 vendored
-   jackdaw crates가 실제로 변경되었거나 스탬프/`_native.pyd`가 누락된 경우에만
-   `cargo build --release -p balatro-py --features pyo3/extension-module`을
-   실행하고 `target\release\_native.dll`을 `src\balatro_fsd\_native.pyd`로 복사합니다. 변경이 없으면 빌드를 0s로 건너뜁니다.
+3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `<ckpt>.pt` +
+   `<ckpt>.pt.sha256`(또는 release asset digest) 자산으로 **비어 있지 않은 SHA-256을 반드시 확보**해
+   검증한 뒤 `artifacts\`에 없거나 불일치하면 `gh release download <tag> ... --dir artifacts\.tmp`
+   후 검증/atomic rename으로 배치합니다. digest 메타데이터와 `.sha256` 자산이 모두 없거나
+   다운로드/파싱/검증에 실패하면 해당 체크포인트 경로를 ERROR로 거부하고 unverified `.pt`를
+   설치·이동·수용하지 않습니다. fallback은 companion `<ckpt>.pt.sha256`으로 SHA-256이 검증된
+   로컬 `.pt`만 허용하며(검증 없는 로컬 파일은 경고 후 거부), 검증 실패/offline(오프라인)/gh
+   부재 시 경고 로그 후 그 검증된 로컬 `.pt`로만 fallback합니다.
+4. Release에 `_native.pyd` + `SHA256SUMS.txt`가 있으면 먼저 다운로드해 SHA-256, PE x86_64,
+   `PyInit__native`(금지 `heuristic-v3` 부재)를 검증하고 temp 파일 -> `src\balatro_fsd\_native.pyd`
+   원자적 교체로 설치합니다. 검증 성공 시 로컬 빌드를 건너뜁니다.
+   release prebuilt가 없거나 검증 실패 시 경고를 남기고 fallback으로 `git rev-parse HEAD:crates`와
+   `git rev-parse HEAD:vendor/jackdaw-balatro/crates` 트리 해시를 결합한 SHA-256 해시를
+   `artifacts\.native_crates_tree` 스탬프와 비교해 crates 또는 vendored jackdaw crates가 변경되었거나
+   스탬프/`_native.pyd`가 누락된 경우에만 `PYO3_PYTHON=<venv> cargo build --release -p balatro-py --features pyo3/extension-module`을
+   실행해 `target\release\_native.dll`을 임시 파일 후 atomic 교체합니다. 변경이 없으면 빌드를 0s로 건너뜁니다.
    빌드 실패는 경고만 기록하고 기존 `_native.pyd`를 유지합니다.
-5. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
+5. 에이전트 실행 전 `POST /` JSON-RPC `health`로 BalatroBot 서버를 확인합니다. healthy가 아니면
+   pinned `uv run --no-project --with balatrobot==1.5.2 balatrobot serve --host 127.0.0.1 --port 12346 --fast`를
+   시작하고 health=ok까지 대기한 뒤에만 다음 단계로 진행합니다(실패 시 경고 후 에이전트의 `--wait-for-server`에 위임).
+6. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
    (추가로 `--mode auto --wait-for-server --exit-on-disconnect --single-instance-lock ... --log-file artifacts\live_agent.log`)를
    백그라운드로 실행합니다.
 
@@ -198,10 +228,10 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 
 ### 모드 A — Windows 11 단독 실행 (CUDA 자동 감지, 없으면 CPU)
 
-터미널 1에서 BalatroBot 서버 실행:
+터미널 1에서 pinned BalatroBot 서버 실행(또는 `scripts\win11\start_balatrobot_server.ps1`):
 
 ```powershell
-uvx balatrobot serve --fast
+uvx --from balatrobot==1.5.2 balatrobot serve --fast
 ```
 
 터미널 2에서 래퍼 실행:
@@ -238,7 +268,7 @@ New-NetFirewallRule -DisplayName "Balatrobot LAN 12346" `
   -Direction Inbound -Protocol TCP -LocalPort 12346 `
   -Profile Private -Action Allow
 
-uvx balatrobot serve --host 0.0.0.0 --port 12346 --fast
+uvx --from balatrobot==1.5.2 balatrobot serve --host 0.0.0.0 --port 12346 --fast
 ```
 
 Mac Studio(또는 GPU 머신)에서 저장소를 두고, BalatroBot URL만 Windows 11 호스트로

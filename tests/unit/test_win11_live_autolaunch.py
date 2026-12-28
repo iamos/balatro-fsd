@@ -48,10 +48,15 @@ def _script_path(repo: str) -> str:
 
 
 def _extract_ps_function(text: str, name: str) -> str:
-    """Return the full body of a PowerShell top-level function (brace-balanced)."""
-    match = re.search(rf"(?m)^function\s+{re.escape(name)}\s*\{{", text)
-    if match is None:
+    """Return the full body of a unique PowerShell top-level function (brace-balanced)."""
+    matches = list(re.finditer(rf"(?m)^function\s+{re.escape(name)}\s*\{{", text))
+    if not matches:
         raise AssertionError(f"PowerShell function not found: {name}")
+    if len(matches) > 1:
+        raise AssertionError(
+            f"Duplicate PowerShell top-level function definitions: {name} ({len(matches)})"
+        )
+    match = matches[0]
     start = match.start()
     brace_start = text.index("{", match.start())
     depth = 0

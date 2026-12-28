@@ -8,10 +8,43 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 
 - **Git history stays binary-free**: large `.pt` checkpoints, `artifacts/`, and
   built native extensions are never committed. They are distributed as GitHub
-  Release assets (`gh release create <tag> <checkpoint>.pt`).
+  Release assets (`gh release create <tag> <checkpoint>.pt <checkpoint>.pt.sha256`).
 - **Checkpoints**: `.pt` milestone checkpoints are attached to the GitHub
-  Release for the corresponding release tag. Release notes record the `main`
-  commit hash, file SHA-256 and size, evaluation metrics, and key flags.
+  Release for the corresponding release tag together with a companion
+  `<checkpoint>.sha256` asset (for example `entity_token_v36a_seg6.pt` +
+  `entity_token_v36a_seg6.pt.sha256`). Release notes record the `main` commit
+  hash, file SHA-256 and size (MB), `GOLD_BENCH_0..499`/`WHITE_100` metrics,
+  key flags, and Public-State-Only/EMA inference compatibility (`privileged=None`).
+  ### Required Release Note Fields
+
+  Every checkpoint release note must record: `main` commit hash, file SHA-256 and
+  size (MB), `GOLD_BENCH_0..499` and `WHITE_100` win rates/mean Ante, key flags,
+  and Public-State-Only/EMA inference compatibility (`privileged=None`).
+
+  The companion `<checkpoint>.sha256` file uses standard `sha256sum` format:
+
+  ```text
+  <64-character lowercase SHA-256 hex>  <checkpoint>.pt
+  ```
+
+  `scripts/win11/bootstrap_win11.py` and `scripts/win11/sync_and_launch_live.ps1`
+  prefer the companion `.sha256` asset over free-form release notes, require a
+  non-empty verified SHA-256, download to a same-directory temp file, re-verify,
+  and atomically replace `artifacts/<checkpoint>.pt`. A missing/mismatched
+  checksum fails that checkpoint path clearly instead of installing, moving, or
+  accepting an unverified `.pt` (the launcher never labels a checkpoint
+  validated without a digest). The background launcher may fall back only to a
+  local `artifacts/<checkpoint>.pt` that has a valid companion
+  `artifacts/<checkpoint>.pt.sha256` (same strict single-line format); local
+  checkpoints without a verified sidecar are refused with a warning.
+- **Native extension asset alignment**: every Windows release that ships
+  `_native.pyd` must also ship `SHA256SUMS.txt` (exactly one line for
+  `_native.pyd`, format below). Windows bootstrap/launcher prefer this verified
+  release prebuilt over a local Rust build. Local `cargo build` is used only
+  when explicitly requested (`--rebuild-native` / `--native-source local`) or
+  after a logged release-artifact validation failure/absence; it is never a
+  silent fallback. The checksum/PE policy is validated again on the Windows
+  runner by importing the staged `_native.pyd` before upload.
 - **Prebuilt Windows native extension**: `_native.pyd` and `SHA256SUMS.txt` are
   attached to the same existing GitHub Release by the release-native workflow.
   The extension is built from the repository's `vendor/jackdaw-balatro` path
@@ -30,16 +63,26 @@ release-only native workflow (`.github/workflows/release-native.yml`).
   - **No legacy heuristic strategy**: the default build does not enable
     `legacy-heuristic`; the built binary must contain zero occurrences of the
     `heuristic-v3` string (the workflow fails otherwise).
+  - **Windows runner import smoke**: after staging `src/balatro_fsd/_native.pyd`,
+    the workflow installs pinned `numpy==2.5.4`, sets `PYTHONPATH` to `src`,
+    imports `balatro_fsd._native`, and asserts core native exports
+    (`hybrid_obs_dim()`, `num_macro_actions()`, `physics_summary_version()`,
+    `NativeEvalArena`, `NativeHybridVecEnv`, `physics_summary_json`). Any
+    import/smoke failure fails the release build before upload.
   - `CARGO_NET_OFFLINE=true` with `--offline` after `cargo fetch --locked`, so
     the release build itself performs no network access.
 - **Checksum format**: `SHA256SUMS.txt` contains exactly one ASCII LF-terminated
-  line with two spaces between hash and filename:
+  line with a lowercase SHA-256 hex digest, two spaces, and the filename:
 
   ```text
   <64-character lowercase SHA-256 hex>  _native.pyd
   ```
 
-  This format is directly compatible with `sha256sum -c SHA256SUMS.txt`.
+  Exactly one entry is required with at most a single trailing LF or CRLF line
+  terminator; blank/extra lines, lone CR, unknown filenames, uppercase hex, and
+  `*` binary markers are rejected consistently by the release workflow,
+  `bootstrap_win11.py`, and `sync_and_launch_live.ps1`. This format is directly
+  compatible with `sha256sum -c SHA256SUMS.txt`.
 
 ## 2. Workflow Triggers, Jobs, and Permissions
 
@@ -60,7 +103,8 @@ release-only native workflow (`.github/workflows/release-native.yml`).
      offline, verifies the PE x86_64 machine, `PyInit__native` marker,
      `abi3-py312`, and `heuristic-v3` count == 0, copies the result to
      `src/balatro_fsd/_native.pyd` and `dist/windows-x86_64/_native.pyd`, writes
-     `dist/windows-x86_64/SHA256SUMS.txt`, and uploads both files as the
+     `dist/windows-x86_64/SHA256SUMS.txt`, runs the Windows runner import smoke
+     on the staged `_native.pyd`, and uploads both files as the
      `balatro-fsd-native-windows-x86_64` Actions artifact.
   2. `attach-release-assets` (`ubuntu-latest`, only when
      `github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')`):
@@ -82,8 +126,10 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 ### Manual / tag flow
 
 ```bash
-# 1. Create the release and attach checkpoints manually (never auto-created).
-gh release create <tag> artifacts/<checkpoint>.pt --title "<tag>" --notes "<release notes>"
+# 1. Create the release and attach checkpoints + companion checksums manually
+#    (never auto-created).
+gh release create <tag> artifacts/<checkpoint>.pt artifacts/<checkpoint>.pt.sha256 \
+  --title "<tag>" --notes "<release notes>"
 
 # 2. Push the release tag (matches v*-release-* or v39*), or trigger the
 #    workflow manually for artifact-only builds:
@@ -94,7 +140,8 @@ Release assets for a successfully completed tag run:
 
 - `_native.pyd` (Windows x86_64 MSVC PyO3 abi3 extension)
 - `SHA256SUMS.txt`
-- existing `.pt` checkpoint assets and release notes
+- existing `.pt` checkpoint assets + companion `<checkpoint>.pt.sha256` files
+- release notes containing the required fields listed in Section 1
 
 ### Verify checksum and install
 
@@ -102,8 +149,13 @@ Download `_native.pyd` and `SHA256SUMS.txt` from the same Release/run and verify
 before use. On Windows PowerShell:
 
 ```powershell
-$line = (Get-Content -Raw .\SHA256SUMS.txt).Trim()
-if ($line -notmatch '^([0-9a-f]{64})  _native\.pyd$') { throw "Bad SHA256SUMS.txt format" }
+$raw = [System.IO.File]::ReadAllText((Resolve-Path .\SHA256SUMS.txt))
+if ($raw.EndsWith("`r`n")) { $line = $raw.Substring(0, $raw.Length - 2) }
+elseif ($raw.EndsWith("`n")) { $line = $raw.Substring(0, $raw.Length - 1) }
+else { $line = $raw }
+if (-not $line -or ($line -match '[\r\n]') -or ($line -notmatch '^([0-9a-f]{64})  _native\.pyd$')) {
+    throw "Bad SHA256SUMS.txt format"
+}
 $expected = $Matches[1]
 $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath .\_native.pyd).Hash.ToLowerInvariant()
 if ($actual -ne $expected) { throw "SHA-256 mismatch" }
@@ -119,8 +171,19 @@ sha256sum -c SHA256SUMS.txt
 # Python
 python - <<'PY'
 import hashlib, pathlib, re
-line = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8").strip()
-expected = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", line).group(1)
+raw = pathlib.Path("SHA256SUMS.txt").read_text(encoding="utf-8")
+if raw.endswith("\r\n"):
+    line = raw[:-2]
+elif raw.endswith("\n"):
+    line = raw[:-1]
+else:
+    line = raw
+if not line or "\r" in line or "\n" in line:
+    raise SystemExit("Bad SHA256SUMS.txt format: expected one line")
+match = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", line)
+if match is None:
+    raise SystemExit("Bad SHA256SUMS.txt format")
+expected = match.group(1)
 actual = hashlib.sha256(pathlib.Path("_native.pyd").read_bytes()).hexdigest()
 assert actual == expected, (actual, expected)
 print("SHA-256 OK")
@@ -130,6 +193,24 @@ PY
 The target location inside the repository checkout is
 `src/balatro_fsd/_native.pyd` (the macOS/Linux development file is
 `src/balatro_fsd/_native.abi3.so`; do not mix platforms).
+
+### Windows install precedence (native + checkpoint)
+
+1. **Native extension**: prefer the release prebuilt `_native.pyd` verified
+   against `SHA256SUMS.txt` (SHA-256 + PE x86_64 `PyInit__native` marker, no
+   `heuristic-v3`), staged in a temp file and atomically moved into
+   `src/balatro_fsd/_native.pyd`. Local Cargo rebuild is an explicit/logged
+   fallback only (`--rebuild-native`, `--native-source local`, or after
+   reported validation failure/absence).
+2. **Checkpoint**: require release digest metadata or companion
+   `<checkpoint>.pt.sha256` (strict single-line `<sha256>  <checkpoint>.pt`)
+   verification into `artifacts/<checkpoint>.pt` (temp + re-verify + atomic
+   replace). Missing/invalid digest refuses that checkpoint path; local
+   `artifacts/*.pt` fallback is accepted only with a verified companion
+   `<checkpoint>.pt.sha256` sidecar and logged offline/validation fallback.
+3. **Python runtime**: Python 3.14 virtualenv with pinned `torch==2.16.0`
+   (CUDA index `cu132` when `nvidia-smi` detects a GPU, otherwise CPU index)
+   and `numpy==2.5.4`; bootstrap verifies installed versions and fails on drift.
 
 ## 4. Windows 11 Live Integration Context
 
@@ -143,12 +224,26 @@ The target location inside the repository checkout is
   goes in the Balatro install directory. The release-native workflow does not
   bundle or modify these mods.
 - The prebuilt `_native.pyd` remains compatible with the pinned Windows 11
-  live stack documented in `docs/WINDOWS11_BALATROBOT_ADAPTER.md`: Lovely
-  Injector (`winmm.dll` in the Balatro install directory), Steamodded
-  (`%APPDATA%\Balatro\Mods\smods`), and the `coder/balatrobot` **v1.5.2** API
-  view, used with the Python 3.14 `.venv`. The one-click launcher resolves
-  mods into `%AppData%/Balatro/Mods/`; the release workflow only publishes the
-  Python native extension and never bundles mods.
+  live stack documented in `docs/WINDOWS11_BALATROBOT_ADAPTER.md`:
+  - Lovely Injector **v0.10.0** (`winmm.dll` zip SHA-256
+    `7f481f984ab8ee633c90ce18220c88a2da8f93ca86b6c3e3ff70a725c05807ab`,
+    `winmm.dll` SHA-256
+    `6f707d32ff022f155584340bfb19cd93205cb47234e8bec80ccfc747222dfea2`)
+    in the Balatro install directory;
+  - Steamodded **26.1223.0** (`Steamodded/smods` tag `26.1223.0`, commit
+    `980e5264ca22200bc219856d082e51656c1230be`) in
+    `%APPDATA%\Balatro\Mods\smods`;
+  - `coder/balatrobot` **v1.5.2** (commit
+    `9052d76f14723293f6c6b2cecaa791a5c4ae68f3`, PyPI/server pinned
+    `balatrobot==1.5.2`) in `%APPDATA%\Balatro\Mods\balatrobot`;
+  - repo Lua mods `mods/BalatroFSD_Exporter` and `mods/BalatroFSD_HUD`
+    copied to `%APPDATA%\Balatro\Mods\` with manifest id/version checks.
+  The one-click launcher resolves mods into `%AppData%/Balatro/Mods/`; the
+  release workflow only publishes the Python native extension and never bundles
+  mods. Start order: install pinned mods -> start Balatro -> start pinned
+  BalatroBot server (`scripts/win11/start_balatrobot_server.ps1`) and wait for
+  JSON-RPC `health` -> FSD agent/HUD launcher (which re-checks server health and
+  starts the pinned server only if unhealthy).
 - The same `.pyd` is intended for offline/zero-build Windows installs; local
   rebuilds remain available for development when crate sources change.
 
@@ -168,3 +263,6 @@ executing the Windows runner. Before relying on a release artifact, verify on
    `workflow_dispatch` produces artifacts without attempting a Release upload.
 5. A tag push with an existing release attaches both assets with
    `contents: write`; a missing release fails clearly without creating one.
+6. The Windows import-smoke step succeeds on `windows-latest` Python 3.14 x64
+   with pinned `numpy==2.5.4`, and a deliberately broken `_native.pyd` fails
+   the build before upload.

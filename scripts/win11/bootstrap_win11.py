@@ -28,10 +28,15 @@ from typing import Any
 
 PYTHON_VERSION = "3.14"
 NATIVE_FILENAME = "_native.pyd"
-CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu128"
+NATIVE_ASSET_NAME = "_native.pyd"
+NATIVE_SHA256SUMS_NAME = "SHA256SUMS.txt"
+TORCH_VERSION = "2.16.0"
+NUMPY_VERSION = "2.5.4"
+CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu132"
 CPU_INDEX_URL = "https://download.pytorch.org/whl/cpu"
 CORE_TOOLS = ("git", "uv", "cargo", "rustc", "gh", "nvidia-smi")
 SHA256_HEX_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])")
+SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
 
 class ChecksumMismatchError(RuntimeError):
@@ -40,6 +45,10 @@ class ChecksumMismatchError(RuntimeError):
 
 class MissingToolError(RuntimeError):
     """Raised when a required command-line tool is not installed."""
+
+
+class ReleaseAssetMissingError(RuntimeError):
+    """Raised when a required release asset is absent from release metadata."""
 
 
 def _require_release_mapping(release: Any) -> dict[str, Any]:
@@ -159,6 +168,152 @@ def parse_sha256_from_text(text: str, asset_name: str | None = None) -> str | No
     return None
 
 
+def parse_sha256sums_text(text: str, asset_name: str) -> str:
+    """Parse SHA256SUMS.txt: exactly one lowercase ``<sha256>  <asset_name>`` line.
+
+    The contract matches the release workflow and PowerShell launcher: one
+    LF-terminated (or final-line) entry, lowercase hex, two spaces, no extra
+    blank lines, unknown entries, or ``*`` binary markers.
+    """
+    asset_name = _validate_asset_name(asset_name)
+    if not isinstance(text, str) or not text:
+        raise ValueError("SHA256SUMS.txt is empty or unreadable")
+    normalized = text.replace("\r\n", "\n")
+    if normalized.endswith("\n"):
+        normalized = normalized[:-1]
+    if not normalized or "\r" in normalized or "\n" in normalized:
+        raise ValueError("SHA256SUMS.txt must contain exactly one non-empty line")
+    match = SHA256SUMS_LINE_RE.fullmatch(normalized)
+    if match is None:
+        raise ValueError(f"Malformed SHA256SUMS.txt line: {normalized!r}")
+    if match.group(2) != asset_name:
+        raise ValueError(
+            f"SHA256SUMS.txt entry is for {match.group(2)!r}, expected {asset_name!r}"
+        )
+    return match.group(1)
+
+
+def validate_native_binary_bytes(data: bytes, *, asset_name: str = NATIVE_ASSET_NAME) -> None:
+    """Validate the Windows x86_64 PyO3 extension header and policy markers."""
+    if len(data) < 64:
+        raise ValueError(f"{asset_name} is unexpectedly small ({len(data)} bytes)")
+    if data[:2] != b"MZ":
+        raise ValueError(f"{asset_name} does not start with an MZ/PE header")
+    pe_offset = int.from_bytes(data[0x3C:0x40], "little")
+    if pe_offset + 6 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\0\0":
+        raise ValueError(f"Invalid PE signature in {asset_name}")
+    machine = int.from_bytes(data[pe_offset + 4 : pe_offset + 6], "little")
+    if machine != 0x8664:
+        raise ValueError(
+            f"Expected x86_64 PE machine 0x8664 in {asset_name}, got 0x{machine:04x}"
+        )
+    if b"PyInit__native" not in data:
+        raise ValueError(f"PyInit__native entry point marker missing from {asset_name}")
+    if b"heuristic-v3" in data:
+        raise ValueError(f"heuristic-v3 must not appear in release {asset_name}")
+
+
+def _select_release_asset_by_name(release: dict[str, Any], asset_name: str) -> dict[str, Any]:
+    release = _require_release_mapping(release)
+    assets = _require_release_assets(release)
+    for asset in assets:
+        if str(asset.get("name") or "") == asset_name:
+            return asset
+    raise ReleaseAssetMissingError(f"GitHub release asset not found: {asset_name}")
+
+
+def sync_native_from_release(
+    repo_dir: Path | str,
+    release: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    check_only: bool = False,
+    download_asset: Callable[[dict[str, Any], Path], None] | None = None,
+    fetch_asset_text: Callable[[str], str] | None = None,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Verify or download the prebuilt ``_native.pyd`` using ``SHA256SUMS.txt``."""
+    repo = Path(repo_dir)
+    release = _require_release_mapping(release)
+    native_asset = _select_release_asset_by_name(release, NATIVE_ASSET_NAME)
+    _select_release_asset_by_name(release, NATIVE_SHA256SUMS_NAME)
+    native_path = repo / "src" / "balatro_fsd" / NATIVE_FILENAME
+    expected: str | None = None
+    if fetch_asset_text is not None:
+        sums_text = fetch_asset_text(NATIVE_SHA256SUMS_NAME)
+        expected = parse_sha256sums_text(sums_text, NATIVE_ASSET_NAME)
+
+    local_sha = sha256_file(native_path) if native_path.is_file() else None
+    base_info: dict[str, Any] = {
+        "asset_name": NATIVE_ASSET_NAME,
+        "path": str(native_path),
+        "native_path": str(native_path),
+        "expected_sha256": expected,
+        "local_sha256": local_sha,
+        "verified": False,
+        "downloaded": False,
+        "skipped": True,
+    }
+
+    if expected is not None and local_sha is not None and local_sha.lower() == expected.lower():
+        log(f"[native] release prebuilt SHA-256 verified; skipping download: {native_path}")
+        return {**base_info, "verified": True, "source": "release"}
+
+    if check_only:
+        reason = "missing" if local_sha is None else "mismatch"
+        log(f"[check] release prebuilt {NATIVE_ASSET_NAME}: {reason} (expected {expected})")
+        return {**base_info, "reason": reason}
+
+    if dry_run:
+        action = "download" if local_sha is None else "replace mismatched file via download"
+        log(
+            f"[dry-run] would {action}: release {NATIVE_ASSET_NAME} + "
+            f"{NATIVE_SHA256SUMS_NAME} -> {native_path} with SHA-256 verification and "
+            "atomic temp+replace install"
+        )
+        return {**base_info, "dry_run": True}
+
+    if expected is None:
+        raise RuntimeError("fetch_asset_text callback is required to verify SHA256SUMS.txt")
+    native_path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = native_path.with_name(native_path.name + ".part")
+    if temp_path.exists():
+        temp_path.unlink()
+    try:
+        if download_asset is None:
+            raise RuntimeError("download_asset callback is required when download is needed")
+        download_asset(native_asset, temp_path)
+        if not temp_path.is_file():
+            raise ChecksumMismatchError(
+                f"Downloader did not create temporary native extension: {temp_path}"
+            )
+        data = temp_path.read_bytes()
+        downloaded_sha = hashlib.sha256(data).hexdigest()
+        if downloaded_sha.lower() != expected.lower():
+            raise ChecksumMismatchError(
+                f"SHA-256 mismatch for {NATIVE_ASSET_NAME}: "
+                f"expected {expected}, got {downloaded_sha}"
+            )
+        validate_native_binary_bytes(data)
+        os.replace(temp_path, native_path)
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
+
+    log(
+        f"[native] Downloaded and verified release prebuilt: {native_path} "
+        f"(SHA-256 {downloaded_sha})"
+    )
+    return {
+        **base_info,
+        "local_sha256": downloaded_sha,
+        "verified": True,
+        "downloaded": True,
+        "skipped": False,
+        "source": "release",
+    }
+
+
 def select_checkpoint_asset(
     release: dict[str, Any],
     preferred_name: str | None = None,
@@ -211,43 +366,91 @@ def extract_expected_sha256(
     asset_name: str,
     *,
     fetch_asset_text: Callable[[str], str] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> str:
-    """Resolve expected SHA-256 from release body or a companion ``.sha256`` asset."""
+    """Resolve expected SHA-256 from companion ``.sha256`` asset or release body.
+
+    Companion assets are authoritative when present: if one exists but cannot
+    be fetched or fails strict parsing, raise instead of silently falling back
+    to free-form release notes. Release-body parsing is only used when no
+    companion checksum asset exists.
+    """
     release = _require_release_mapping(release)
     asset_name = _validate_asset_name(asset_name)
     body_raw = release.get("body")
     if body_raw is not None and not isinstance(body_raw, str):
         raise ValueError("GitHub release 'body' must be a string")
     body = str(body_raw or "")
-    expected = parse_sha256_from_text(body, asset_name)
-    if expected:
-        return expected
-
     assets = _require_release_assets(release)
     sha_suffixes = (".sha256", ".sha256.txt", ".sha256sum")
+    companion_priority = [
+        f"{asset_name}.sha256",
+        f"{asset_name}.sha256.txt",
+        f"{asset_name}.sha256sum",
+    ]
     candidates: list[str] = []
     for asset in assets:
         name = str(asset.get("name") or "")
-        lowered = name.lower()
-        if lowered.endswith(sha_suffixes) and lowered.startswith(asset_name.lower()):
+        if name in companion_priority:
             candidates.append(name)
+    if not candidates:
+        for asset in assets:
+            name = str(asset.get("name") or "")
+            lowered = name.lower()
+            if lowered.endswith(sha_suffixes) and lowered.startswith(asset_name.lower()):
+                candidates.append(name)
     if not candidates:
         candidates = [
             str(asset.get("name") or "")
             for asset in assets
             if str(asset.get("name") or "").lower().endswith(sha_suffixes)
         ]
-    if fetch_asset_text is not None:
+    candidates = sorted(
+        set(candidates),
+        key=lambda name: (
+            companion_priority.index(name) if name in companion_priority else 99,
+            name,
+        ),
+    )
+    if candidates:
+        if fetch_asset_text is None:
+            raise ValueError(
+                f"Companion SHA-256 asset(s) present for {asset_name} ({', '.join(candidates)}) "
+                "but no fetch callback is available; refusing release-body fallback"
+            )
+        failures: list[str] = []
         for name in candidates:
             try:
                 text = fetch_asset_text(name)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - report every fetch failure clearly
+                message = f"{name}: download failed: {type(exc).__name__}: {exc}"
+                failures.append(message)
+                if log is not None:
+                    log(f"[release] WARN companion checksum {message}")
                 continue
-            expected = parse_sha256_from_text(text, asset_name)
-            if expected:
-                return expected
+            try:
+                expected = parse_sha256sums_text(text, asset_name)
+            except ValueError as exc:
+                message = f"{name}: {exc}"
+                failures.append(message)
+                if log is not None:
+                    log(f"[release] WARN companion checksum rejected: {message}")
+                continue
+            if log is not None:
+                log(f"[release] SHA-256 verified from companion checksum asset: {name}")
+            return expected
+        raise ValueError(
+            f"Companion SHA-256 asset verification failed for {asset_name}: "
+            + "; ".join(failures)
+        )
+    expected = parse_sha256_from_text(body, asset_name)
+    if expected:
+        if log is not None:
+            log(f"[release] SHA-256 resolved from release notes for {asset_name}")
+        return expected
     raise ValueError(
-        f"Could not find expected SHA-256 for {asset_name} in release body or .sha256 asset"
+        f"Could not find expected SHA-256 for {asset_name} in companion .sha256 "
+        "asset or release body"
     )
 
 
@@ -269,7 +472,7 @@ def sync_checkpoint_from_release(
     asset_name = _validate_asset_name(asset.get("name"))
     checkpoint_path = repo / "artifacts" / asset_name
     expected = extract_expected_sha256(
-        release, asset_name, fetch_asset_text=fetch_asset_text
+        release, asset_name, fetch_asset_text=fetch_asset_text, log=log
     )
 
     local_sha = sha256_file(checkpoint_path) if checkpoint_path.is_file() else None
@@ -551,14 +754,19 @@ def find_venv_python(venv_dir: Path | str) -> Path | None:
     return None
 
 
-def torch_is_usable(
+def inspect_runtime_pins(
     python_exe: Path | str,
     *,
-    want_cuda: bool,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> bool:
-    """Return True when the venv can import a compatible PyTorch build."""
-    code = "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')"
+) -> dict[str, Any] | None:
+    """Query torch/numpy versions and CUDA availability from the venv interpreter."""
+    code = (
+        "import importlib.metadata as m, json, torch; "
+        "print(json.dumps({"
+        "'torch': m.version('torch'), "
+        "'numpy': m.version('numpy'), "
+        "'cuda': bool(torch.cuda.is_available())}))"
+    )
     try:
         completed = runner(
             [str(python_exe), "-c", code],
@@ -568,16 +776,74 @@ def torch_is_usable(
             timeout=120,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
     if completed.returncode != 0:
-        return False
+        return None
     lines = completed.stdout.strip().splitlines()
     if not lines:
+        return None
+    try:
+        payload = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def verify_runtime_pins(
+    python_exe: Path | str,
+    *,
+    want_cuda: bool | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> dict[str, Any]:
+    """Ensure torch/numpy match the pinned runtime versions (raise on drift)."""
+    payload = inspect_runtime_pins(python_exe, runner=runner)
+    if payload is None:
+        raise RuntimeError(
+            "Could not inspect installed torch/numpy runtime versions in the virtualenv"
+        )
+    torch_version = str(payload.get("torch") or "")
+    numpy_version = str(payload.get("numpy") or "")
+    if torch_version.split("+", 1)[0] != TORCH_VERSION:
+        raise RuntimeError(
+            f"torch version mismatch: expected {TORCH_VERSION}, got {torch_version or 'missing'}"
+        )
+    if numpy_version != NUMPY_VERSION:
+        raise RuntimeError(
+            f"numpy version mismatch: expected {NUMPY_VERSION}, got {numpy_version or 'missing'}"
+        )
+    if want_cuda is True and not payload.get("cuda"):
+        raise RuntimeError(
+            f"CUDA torch wheel required (torch=={TORCH_VERSION}) but "
+            "torch.cuda.is_available() is false"
+        )
+    return {
+        "torch": torch_version,
+        "numpy": numpy_version,
+        "cuda": bool(payload.get("cuda")),
+    }
+
+
+def torch_is_usable(
+    python_exe: Path | str,
+    *,
+    want_cuda: bool,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> bool:
+    """Return True when the venv has the pinned torch+numpy build and backend."""
+    payload = inspect_runtime_pins(python_exe, runner=runner)
+    if payload is None:
         return False
-    device = lines[-1].strip()
+    torch_version = str(payload.get("torch") or "")
+    numpy_version = str(payload.get("numpy") or "")
+    if torch_version.split("+", 1)[0] != TORCH_VERSION:
+        return False
+    if numpy_version != NUMPY_VERSION:
+        return False
     if want_cuda:
-        return device == "cuda"
-    return device in ("cpu", "cuda")
+        return bool(payload.get("cuda"))
+    return True
 
 
 def bootstrap_venv(
@@ -623,6 +889,8 @@ def bootstrap_venv(
         log(f"[venv] Reusing existing virtualenv interpreter: {python_exe}")
 
     python_display = str(python_exe) if python_exe else str(venv_dir / "Scripts" / "python.exe")
+    torch_spec = f"torch=={TORCH_VERSION}"
+    numpy_spec = f"numpy=={NUMPY_VERSION}"
     torch_cmd = [
         uv or "uv",
         "pip",
@@ -631,7 +899,15 @@ def bootstrap_venv(
         python_display,
         "--index-url",
         index_url,
-        "torch",
+        torch_spec,
+    ]
+    numpy_cmd = [
+        uv or "uv",
+        "pip",
+        "install",
+        "--python",
+        python_display,
+        numpy_spec,
     ]
     project_cmd = [
         uv or "uv",
@@ -644,7 +920,9 @@ def bootstrap_venv(
     ]
 
     if dry_run:
+        log(f"[dry-run] pinned runtime: torch=={TORCH_VERSION} numpy=={NUMPY_VERSION}")
         log(f"[dry-run] would run: {' '.join(torch_cmd)}")
+        log(f"[dry-run] would run: {' '.join(numpy_cmd)}")
         log(f"[dry-run] would run: {' '.join(project_cmd)}")
         return {
             "venv_dir": str(venv_dir),
@@ -653,9 +931,13 @@ def bootstrap_venv(
             "index_url": index_url,
             "created": False,
             "installed": False,
+            "pins": {"torch": TORCH_VERSION, "numpy": NUMPY_VERSION},
         }
     if check_only:
         log(f"[check] torch backend target: {backend} ({index_url})")
+        log(f"[check] pinned runtime: torch=={TORCH_VERSION} numpy=={NUMPY_VERSION}")
+        payload = inspect_runtime_pins(python_display, runner=runner)
+        log(f"[check] installed runtime: {payload or 'unavailable'}")
         return {
             "venv_dir": str(venv_dir),
             "python": python_display,
@@ -663,6 +945,7 @@ def bootstrap_venv(
             "index_url": index_url,
             "created": False,
             "installed": False,
+            "pins": {"torch": TORCH_VERSION, "numpy": NUMPY_VERSION},
         }
 
     if not uv:
@@ -676,12 +959,25 @@ def bootstrap_venv(
         and not created
         and torch_is_usable(python_exe, want_cuda=(backend == "cuda"), runner=runner)
     ):
-        log(f"[venv] Compatible PyTorch already present ({backend}); skipping install")
+        log(
+            f"[venv] Pinned PyTorch torch=={TORCH_VERSION} and numpy=={NUMPY_VERSION} "
+            f"already present ({backend}); skipping install"
+        )
+        runtime = verify_runtime_pins(
+            python_exe, want_cuda=(backend == "cuda"), runner=runner
+        )
     else:
         runner(torch_cmd, cwd=str(repo), check=True)
+        runner(numpy_cmd, cwd=str(repo), check=True)
         runner(project_cmd, cwd=str(repo), check=True)
+        runtime = verify_runtime_pins(
+            python_display, want_cuda=(backend == "cuda"), runner=runner
+        )
         installed = True
-        log(f"[venv] Installed PyTorch ({backend}) from {index_url} and editable project")
+        log(
+            f"[venv] Installed pinned PyTorch ({backend}) torch=={TORCH_VERSION} "
+            f"numpy=={NUMPY_VERSION} from {index_url} and editable project"
+        )
 
     return {
         "venv_dir": str(venv_dir),
@@ -690,6 +986,8 @@ def bootstrap_venv(
         "index_url": index_url,
         "created": created,
         "installed": installed,
+        "pins": {"torch": TORCH_VERSION, "numpy": NUMPY_VERSION},
+        "runtime": runtime,
     }
 
 
@@ -841,7 +1139,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rebuild-native",
         action="store_true",
-        help="Rebuild and overwrite src/balatro_fsd/_native.pyd even if it already exists.",
+        help="Build locally and overwrite src/balatro_fsd/_native.pyd (explicit local override).",
+    )
+    parser.add_argument(
+        "--native-source",
+        choices=("auto", "release", "local"),
+        default="auto",
+        help=(
+            "Native extension policy: auto prefers release prebuilt _native.pyd + "
+            "SHA256SUMS.txt and logs fallback to local build; release requires the "
+            "verified prebuilt; local builds from source."
+        ),
     )
     return parser
 
@@ -860,15 +1168,53 @@ def _dry_run_plan(
         runner=subprocess.run,
     )
     log(f"[dry-run] torch backend target: {backend} (index {index_url})")
+    log(f"[dry-run] pinned runtime versions: torch=={TORCH_VERSION} numpy=={NUMPY_VERSION}")
     bootstrap_venv(repo_dir, dry_run=True, log=log, which=lambda name: tools.get(name))
     native_path = repo_dir / "src" / "balatro_fsd" / NATIVE_FILENAME
-    if native_path.is_file() and not args.rebuild_native:
-        log(f"[dry-run] native extension already present (skip): {native_path}")
-    else:
+    log(
+        "[dry-run] native policy: prefer release prebuilt _native.pyd + SHA256SUMS.txt "
+        "(download temp -> SHA-256/PE verify -> atomic replace); fallback to local cargo "
+        "build only when --native-source local/--rebuild-native or after logged artifact "
+        "validation failure"
+    )
+    if args.rebuild_native or args.native_source == "local":
         bootstrap_native(
             repo_dir,
             None,
-            rebuild_native=args.rebuild_native,
+            rebuild_native=True,
+            dry_run=True,
+            log=log,
+        )
+    elif args.native_source == "release":
+        log(
+            "[dry-run] native policy (--native-source release): requires verified release "
+            "prebuilt _native.pyd + SHA256SUMS.txt; no local cargo build fallback"
+        )
+        if native_path.is_file():
+            log(
+                f"[dry-run] existing {native_path} would only be accepted after release "
+                "SHA256SUMS.txt verification"
+            )
+        else:
+            log(
+                "[dry-run] would download release prebuilt _native.pyd + SHA256SUMS.txt, "
+                "verify strict single-line SHA-256 and PE x86_64 policy, then atomically "
+                "install; missing/invalid artifact fails instead of building locally"
+            )
+    elif native_path.is_file():
+        log(
+            f"[dry-run] native extension already present (release prebuilt verification "
+            f"still preferred; local fallback not planned): {native_path}"
+        )
+    else:
+        log(
+            "[dry-run] release prebuilt preferred; local cargo build fallback plan "
+            "(logged fallback only if release artifact missing/invalid):"
+        )
+        bootstrap_native(
+            repo_dir,
+            None,
+            rebuild_native=False,
             dry_run=True,
             log=log,
         )
@@ -909,6 +1255,11 @@ def _check_only(
     native_path = repo_dir / "src" / "balatro_fsd" / NATIVE_FILENAME
     native_state = "present" if native_path.is_file() else "missing"
     log(f"[check] native extension: {native_path} ({native_state})")
+    log(
+        "[check] native source policy: release prebuilt _native.pyd + SHA256SUMS.txt preferred; "
+        "local build fallback explicit/logged"
+    )
+    log(f"[check] pinned runtime: torch=={TORCH_VERSION} numpy=={NUMPY_VERSION}")
     artifacts_dir = repo_dir / "artifacts"
     local_pts = sorted(artifacts_dir.glob("*.pt")) if artifacts_dir.is_dir() else []
     if local_pts:
@@ -950,24 +1301,7 @@ def main(
         raise MissingToolError(
             "uv is required. Install with: winget install --id astral-sh.uv -e"
         )
-    native_path = repo_dir / "src" / "balatro_fsd" / NATIVE_FILENAME
-    need_build = args.rebuild_native or not native_path.is_file()
-    if need_build:
-        if not tools.get("cargo") or not tools.get("rustc"):
-            raise MissingToolError(
-                "cargo/rustc are required to build _native.pyd. "
-                "Install with: winget install --id Rustlang.Rustup -e"
-            )
-
     venv_info = bootstrap_venv(repo_dir, log=log, runner=runner, which=which)
-    native_info = bootstrap_native(
-        repo_dir,
-        venv_info["python"],
-        rebuild_native=args.rebuild_native,
-        log=log,
-        runner=runner,
-        which=which,
-    )
     release = fetch_release_json(
         repo_dir, tag=args.release_tag or None, runner=runner, which=which
     )
@@ -980,6 +1314,45 @@ def main(
         download_release_asset(
             repo_dir, tag, asset, destination, runner=runner, which=which
         )
+
+    local_only = args.rebuild_native or args.native_source == "local"
+    if local_only:
+        log("[native] local build explicitly requested; skipping release prebuilt sync")
+        native_info = bootstrap_native(
+            repo_dir,
+            venv_info["python"],
+            rebuild_native=True,
+            log=log,
+            runner=runner,
+            which=which,
+        )
+    else:
+        try:
+            native_info = sync_native_from_release(
+                repo_dir,
+                release,
+                download_asset=_download,
+                fetch_asset_text=_fetch_text,
+                log=log,
+            )
+            if not native_info.get("verified"):
+                raise ChecksumMismatchError("Release prebuilt _native.pyd was not verified")
+        except Exception as exc:  # noqa: BLE001 - explicit logged fallback policy
+            if args.native_source == "release":
+                raise
+            log(
+                f"[native] WARN release prebuilt unavailable/invalid "
+                f"({type(exc).__name__}: {exc}); falling back to local build"
+            )
+            native_info = bootstrap_native(
+                repo_dir,
+                venv_info["python"],
+                rebuild_native=True,
+                log=log,
+                runner=runner,
+                which=which,
+            )
+            native_info["fallback_reason"] = f"{type(exc).__name__}: {exc}"
 
     release_info = sync_checkpoint_from_release(
         repo_dir,
@@ -1003,6 +1376,7 @@ def main(
     log(
         "[done] Windows 11 bootstrap complete: "
         f"venv={venv_info['python']} native={native_info['path']} "
+        f"native_source={native_info.get('source') or 'local'} "
         f"checkpoint={release_info['checkpoint_path']} hud={zero_shell_info.get('ran')}"
     )
     return 0

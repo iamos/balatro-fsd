@@ -166,6 +166,48 @@ jobs:
           print(f"SHA256SUMS.txt: {digest}  _native.pyd")
           print(f"size_bytes={pyd.stat().st_size}")
 
+      - name: Import smoke test built _native.pyd on Windows runner
+        shell: pwsh
+        env:
+          PYTHONPATH: ${{ github.workspace }}\src
+          CUDA_VISIBLE_DEVICES: ""
+        run: |
+          $ErrorActionPreference = "Stop"
+          $python = "${{ steps.setup-python.outputs.python-path }}"
+          if (-not (Test-Path -LiteralPath $python)) {
+            throw "Setup Python interpreter not found: $python"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "src\balatro_fsd\_native.pyd"))) {
+            throw "Staged src\balatro_fsd\_native.pyd is missing before import smoke"
+          }
+          & $python -m pip install --disable-pip-version-check "numpy==2.5.4"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to install pinned numpy==2.5.4 for Windows import smoke"
+          }
+          $smokeScript = @'
+          import numpy as np
+          from balatro_fsd import _native
+
+          assert isinstance(np.__version__, str)
+          obs_dim = int(_native.hybrid_obs_dim())
+          macro_actions = int(_native.num_macro_actions())
+          physics_version = int(_native.physics_summary_version())
+          assert obs_dim > 0, obs_dim
+          assert macro_actions > 0, macro_actions
+          assert physics_version >= 1, physics_version
+          for attr in ("NativeEvalArena", "NativeHybridVecEnv", "physics_summary_json"):
+              assert hasattr(_native, attr), attr
+          print(
+              "Windows _native import smoke OK: "
+              f"obs_dim={obs_dim} macro_actions={macro_actions} "
+              f"physics_summary_version={physics_version}"
+          )
+          '@
+          & $python -c $smokeScript
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows _native.pyd import smoke failed on the Windows runner"
+          }
+
       - name: Upload Windows native artifact
         uses: actions/upload-artifact@v4
         with:
@@ -226,12 +268,21 @@ jobs:
           import sys
 
           root = pathlib.Path(".")
-          lines = (root / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
-          if len(lines) != 1:
-              sys.exit(f"expected exactly 1 line in SHA256SUMS.txt, got {len(lines)}")
-          match = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", lines[0])
+          raw = (root / "SHA256SUMS.txt").read_text(encoding="utf-8")
+          if raw.endswith("\r\n"):
+              line = raw[:-2]
+          elif raw.endswith("\n"):
+              line = raw[:-1]
+          else:
+              line = raw
+          if not line or "\r" in line or "\n" in line:
+              sys.exit(
+                  "SHA256SUMS.txt must contain exactly one non-empty line with at most "
+                  "one LF/CRLF terminator"
+              )
+          match = re.fullmatch(r"([0-9a-f]{64})  _native\.pyd", line)
           if match is None:
-              sys.exit(f"bad SHA256SUMS.txt format: {lines[0]!r}")
+              sys.exit(f"bad SHA256SUMS.txt format: {line!r}")
           data = (root / "_native.pyd").read_bytes()
           actual = hashlib.sha256(data).hexdigest()
           if actual != match.group(1):

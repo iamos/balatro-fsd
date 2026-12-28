@@ -1,0 +1,13 @@
+{
+  "id": "balatro_fsd_exporter",
+  "name": "Balatro FSD Companion Exporter",
+  "author": ["balatro-fsd"],
+  "description": "Lightweight public jackdaw.player_view/1 exporter (loopback TCP NDJSON + atomic JSON fallback); BalatroBot v1.5.2 stays unmodified.",
+  "prefix": "fsdexp",
+  "main_file": "BalatroFSD_Exporter.lua",
+  "priority": 150,
+  "badge_colour": "4C51BF",
+  "badge_text_colour": "FFFFFF",
+  "version": "0.1.0",
+  "dependencies": ["Steamodded (>=1.0.0)"]
+}

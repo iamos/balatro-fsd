@@ -1,0 +1,918 @@
+{
+  "blind": null,
+  "blinds": {
+    "Big": {
+      "chips": 450,
+      "key": "bl_big",
+      "orbital_hand": null,
+      "state": "Upcoming",
+      "tag": "tag_economy"
+    },
+    "Boss": {
+      "chips": 600,
+      "key": "bl_goad",
+      "orbital_hand": null,
+      "state": "Upcoming",
+      "tag": null
+    },
+    "Small": {
+      "chips": 300,
+      "key": "bl_small",
+      "orbital_hand": null,
+      "state": "Upcoming",
+      "tag": "tag_juggle"
+    }
+  },
+  "consumable_usage": {},
+  "consumables": [],
+  "current_round": {
+    "cash_out": 0,
+    "discards_left": 4,
+    "discards_used": 0,
+    "free_rerolls": 0,
+    "hands_left": 4,
+    "hands_played": 0,
+    "reroll_cost": 5
+  },
+  "deck": [
+    {
+      "edition": null,
+      "front": "S_A",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Ace",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_K",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "King",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_Q",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Queen",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_J",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Jack",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_T",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "10",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_9",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "9",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_8",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "8",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_7",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "7",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_6",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "6",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_5",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "5",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_4",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "4",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_3",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "3",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "S_2",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "2",
+      "remaining": true,
+      "seal": null,
+      "suit": "Spades"
+    },
+    {
+      "edition": null,
+      "front": "H_A",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Ace",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_K",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "King",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_Q",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Queen",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_J",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Jack",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_T",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "10",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_9",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "9",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_8",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "8",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_7",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "7",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_6",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "6",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_5",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "5",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_4",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "4",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_3",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "3",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "H_2",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "2",
+      "remaining": true,
+      "seal": null,
+      "suit": "Hearts"
+    },
+    {
+      "edition": null,
+      "front": "C_A",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Ace",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_K",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "King",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_Q",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Queen",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_J",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Jack",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_T",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "10",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_9",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "9",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_8",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "8",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_7",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "7",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_6",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "6",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_5",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "5",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_4",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "4",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_3",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "3",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "C_2",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "2",
+      "remaining": true,
+      "seal": null,
+      "suit": "Clubs"
+    },
+    {
+      "edition": null,
+      "front": "D_A",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Ace",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_K",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "King",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_Q",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Queen",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_J",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "Jack",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_T",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "10",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_9",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "9",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_8",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "8",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_7",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "7",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_6",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "6",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_5",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "5",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_4",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "4",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_3",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "3",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    },
+    {
+      "edition": null,
+      "front": "D_2",
+      "key": "c_base",
+      "perma_bonus": 0,
+      "rank": "2",
+      "remaining": true,
+      "seal": null,
+      "suit": "Diamonds"
+    }
+  ],
+  "deck_size": 52,
+  "discard_size": 0,
+  "format": "jackdaw.player_view/1",
+  "game": {
+    "ante": 1,
+    "bankrupt_at": 0,
+    "blind_on_deck": "Small",
+    "boss_rerolled": false,
+    "chips": 0,
+    "consumable_slots": 2,
+    "discount_percent": 0,
+    "dollars": 9,
+    "hand_size": 8,
+    "hands_played": 2,
+    "inflation": 0,
+    "interest_amount": 1,
+    "interest_cap": 25,
+    "joker_slots": 5,
+    "last_hand_played": "Straight",
+    "last_tarot_planet": null,
+    "most_played_hand": "High Card",
+    "probabilities_normal": 1,
+    "rental_rate": 3,
+    "round": 1,
+    "skips": 0,
+    "unused_discards": 2
+  },
+  "hand": [],
+  "hands": {
+    "Five of a Kind": {
+      "chips": 120,
+      "level": 1,
+      "mult": 12,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Flush": {
+      "chips": 35,
+      "level": 1,
+      "mult": 4,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Flush Five": {
+      "chips": 160,
+      "level": 1,
+      "mult": 16,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Flush House": {
+      "chips": 140,
+      "level": 1,
+      "mult": 14,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Four of a Kind": {
+      "chips": 60,
+      "level": 1,
+      "mult": 7,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Full House": {
+      "chips": 40,
+      "level": 1,
+      "mult": 4,
+      "played": 1,
+      "played_this_round": 1,
+      "visible": true
+    },
+    "High Card": {
+      "chips": 5,
+      "level": 1,
+      "mult": 1,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Pair": {
+      "chips": 10,
+      "level": 1,
+      "mult": 2,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Straight": {
+      "chips": 30,
+      "level": 1,
+      "mult": 4,
+      "played": 1,
+      "played_this_round": 1,
+      "visible": true
+    },
+    "Straight Flush": {
+      "chips": 100,
+      "level": 1,
+      "mult": 8,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Three of a Kind": {
+      "chips": 30,
+      "level": 1,
+      "mult": 3,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    },
+    "Two Pair": {
+      "chips": 20,
+      "level": 1,
+      "mult": 2,
+      "played": 0,
+      "played_this_round": 0,
+      "visible": true
+    }
+  },
+  "jokers": [],
+  "last_play": null,
+  "last_score": null,
+  "pack": null,
+  "phase": "shop",
+  "play": [],
+  "run": {
+    "back": "b_red",
+    "challenge": null,
+    "stake": 1,
+    "win_ante": 8,
+    "won": false
+  },
+  "shop": {
+    "boosters": [
+      {
+        "ability": {
+          "bonus": 0,
+          "d_size": 0,
+          "extra": null,
+          "extra_value": 0,
+          "forced_selection": null,
+          "h_dollars": 0,
+          "h_mult": 0,
+          "h_size": 0,
+          "h_x_mult": 0,
+          "hands_played_at_create": 0,
+          "mult": 0,
+          "p_dollars": 0,
+          "perma_bonus": 0,
+          "t_chips": 0,
+          "t_mult": 0,
+          "x_mult": 0
+        },
+        "cost": 4,
+        "debuff": false,
+        "edition": null,
+        "face_down": false,
+        "forced": false,
+        "front": null,
+        "id": 270632004,
+        "key": "p_buffoon_normal_1",
+        "rank": null,
+        "seal": null,
+        "sell_cost": 2,
+        "sellable": false,
+        "shaking": false,
+        "shape": null,
+        "stickers": {
+          "eternal": false,
+          "perish_tally": null,
+          "perishable": false,
+          "pinned": false,
+          "rental": false
+        },
+        "suit": null
+      },
+      {
+        "ability": {
+          "bonus": 0,
+          "d_size": 0,
+          "extra": null,
+          "extra_value": 0,
+          "forced_selection": null,
+          "h_dollars": 0,
+          "h_mult": 0,
+          "h_size": 0,
+          "h_x_mult": 0,
+          "hands_played_at_create": 0,
+          "mult": 0,
+          "p_dollars": 0,
+          "perma_bonus": 0,
+          "t_chips": 0,
+          "t_mult": 0,
+          "x_mult": 0
+        },
+        "cost": 6,
+        "debuff": false,
+        "edition": null,
+        "face_down": false,
+        "forced": false,
+        "front": null,
+        "id": 270632005,
+        "key": "p_standard_jumbo_1",
+        "rank": null,
+        "seal": null,
+        "sell_cost": 3,
+        "sellable": false,
+        "shaking": false,
+        "shape": null,
+        "stickers": {
+          "eternal": false,
+          "perish_tally": null,
+          "perishable": false,
+          "pinned": false,
+          "rental": false
+        },
+        "suit": null
+      }
+    ],
+    "jokers": [
+      {
+        "ability": {
+          "bonus": 0,
+          "d_size": 0,
+          "extra": null,
+          "extra_value": 0,
+          "forced_selection": null,
+          "h_dollars": 0,
+          "h_mult": 0,
+          "h_size": 0,
+          "h_x_mult": 0,
+          "hands_played_at_create": 0,
+          "mult": 0,
+          "p_dollars": 0,
+          "perma_bonus": 0,
+          "t_chips": 0,
+          "t_mult": 0,
+          "x_mult": 0
+        },
+        "cost": 3,
+        "debuff": false,
+        "edition": null,
+        "face_down": false,
+        "forced": false,
+        "front": null,
+        "id": 270632001,
+        "key": "c_fool",
+        "rank": null,
+        "seal": null,
+        "sell_cost": 1,
+        "sellable": false,
+        "shaking": false,
+        "shape": null,
+        "stickers": {
+          "eternal": false,
+          "perish_tally": null,
+          "perishable": false,
+          "pinned": false,
+          "rental": false
+        },
+        "suit": null
+      },
+      {
+        "ability": {
+          "bonus": 0,
+          "d_size": 0,
+          "extra": null,
+          "extra_value": 0,
+          "forced_selection": null,
+          "h_dollars": 0,
+          "h_mult": 0,
+          "h_size": 0,
+          "h_x_mult": 0,
+          "hands_played_at_create": 0,
+          "mult": 0,
+          "p_dollars": 0,
+          "perma_bonus": 0,
+          "t_chips": 0,
+          "t_mult": 0,
+          "x_mult": 0
+        },
+        "cost": 4,
+        "debuff": false,
+        "edition": null,
+        "face_down": false,
+        "forced": false,
+        "front": null,
+        "id": 270632002,
+        "key": "j_swashbuckler",
+        "rank": null,
+        "seal": null,
+        "sell_cost": 2,
+        "sellable": false,
+        "shaking": false,
+        "shape": null,
+        "stickers": {
+          "eternal": false,
+          "perish_tally": null,
+          "perishable": false,
+          "pinned": false,
+          "rental": false
+        },
+        "suit": null
+      }
+    ],
+    "vouchers": [
+      {
+        "ability": {
+          "bonus": 0,
+          "d_size": 0,
+          "extra": null,
+          "extra_value": 0,
+          "forced_selection": null,
+          "h_dollars": 0,
+          "h_mult": 0,
+          "h_size": 0,
+          "h_x_mult": 0,
+          "hands_played_at_create": 0,
+          "mult": 0,
+          "p_dollars": 0,
+          "perma_bonus": 0,
+          "t_chips": 0,
+          "t_mult": 0,
+          "x_mult": 0
+        },
+        "cost": 10,
+        "debuff": false,
+        "edition": null,
+        "face_down": false,
+        "forced": false,
+        "front": null,
+        "id": 270632003,
+        "key": "v_crystal_ball",
+        "rank": null,
+        "seal": null,
+        "sell_cost": 5,
+        "sellable": false,
+        "shaking": false,
+        "shape": null,
+        "stickers": {
+          "eternal": false,
+          "perish_tally": null,
+          "perishable": false,
+          "pinned": false,
+          "rental": false
+        },
+        "suit": null
+      }
+    ]
+  },
+  "tags": [],
+  "vouchers": []
+}
