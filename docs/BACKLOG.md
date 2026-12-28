@@ -14,9 +14,9 @@
 
 ## 차기 실행 큐 (우선순위 순)
 
-1. **Wave 2 마무리**: `chore/remove-legacy-plr-pingpong`, `compare_checkpoints` 공식 500판 승격 기준 정비
-2. **Wave 3.5**: `chore/vendor-jackdaw-balatro` (로컬 검증 완료, main 머지 대기), LuaJIT 오라클 CI 편입, `verify_sim2sim_diff.py`
-3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999`
+1. **Wave 2 마무리**: `chore/remove-legacy-plr-pingpong` (merged: 2e12695), `compare_checkpoints` 공식 500판 승격 기준 정비
+2. **Wave 3.5**: `chore/vendor-jackdaw-balatro` (merged: a2f5610), LuaJIT 오라클 CI 워크플로우 배선(`scripts/verify_luajit_oracles.py` 준비 완료), `verify_sim2sim_diff.py`
+3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999` (v39b는 Unseen-500 REJECT로 Release 미배포)
 4. **Wave 4**: Tier 2 라이브 PIMC, 15 Decks x 8 Stakes
 
 ## Wave 1 — v39a 안정화 (Python-only)
@@ -31,10 +31,11 @@
 
 - [x] [Python-only | train-review] Zero-Trust artifact loader 경계 fail-fast 검증 (B3-01~B3-15) (commit: 321ba04; merge: bab7868)
 - [x] [Python-only | train-review] 안전 Dead Code #1~#5 (~850줄) 삭제 + Python 핫패스 P1/P2/P3/P7/P9 안전 최적화 (bit-identical 검증) (commit: 3d897f5; merge: d4f2dc7)
-- [ ] [Python-only | train-review] `chore/remove-legacy-plr-pingpong` 레거시 PLR(#6)·pingpong(#7) 대청소 (별도 워크트리, 테스트 동반 정리) — 차기 실행 큐 1순위
+- [x] [Python-only | train-review] `chore/remove-legacy-plr-pingpong` 레거시 PLR(#6)·pingpong(#7) 대청소 (별도 워크트리, 테스트 동반 정리) (commit: 3a5c695; merge: 2e12695)
 - [x] [Python-only | test] Public-State 1:1 커버리지 + Perturbation/Parity 자동 테스트 구축 (R1 스펙 기반, L1/L2/P/N/H; Wave3 대상 xfail 문서화) (commit: 41082de; merge: 39651d7)
 - [x] [Python-only | live] 동적 스케일링 조커 산술 재정렬 + 일시적 UI 오류 재시도 (commit: 81a0d27; merge: 23b11f4)
 - [x] [Python-only | live] 라이브 보스 임팩트 stake 스케일링 수정 (fix/live-boss-impact-stake-scaling; commit: bb66401; merge: 8c6a7cf)
+- [x] [Python-only | live] 라이브 전 단계 blind view 복원 및 physics parity 수정 (fix/live-blind-view-and-physics-parity; commit: fb9b6ce; merge: 332b750)
 - [x] [Python-only | review] ExIt action-agnostic 게이트 + 승리 런 Ante 2~5 상점 피벗 positive mining (R2 스펙 구현 완료; paired-CRN/split-half 16/16 action-agnostic gate default ON, `--positive-mining` Gen1 default OFF — v39c Phase 2에서 ON) (commit: 128cee9; merge: 7beb384)
 - [ ] [Python-only | train-review] `compare_checkpoints` 공식 500판 승격 기준 정비 — 차기 실행 큐 1순위
 - [ ] [Python-only | test] Windows Steam Balatro 리플레이 로그 vs Rust 엔진 점수 Differential 테스트
@@ -56,17 +57,21 @@
 
 ## Wave 3.5 — 엔진 자립 & 진실 검증 (Phase 3, after: v39b)
 
-- [~] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관(`vendor/jackdaw-balatro` 고정 커밋 스냅샷, upstream 바이트 불변) + 외부 sibling 경로 의존 0 + path dependency/governance 전환 — 로컬 검증 완료 (vendor import commit: `718dba5`; path/governance/scripts/tests commit: branch `chore/vendor-jackdaw-balatro` HEAD); main 머지 대기 — 차기 실행 큐 2순위
-- [ ] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) CI 편입 — 차기 실행 큐 2순위
+- [x] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관(`vendor/jackdaw-balatro` 고정 커밋 스냅샷, upstream 바이트 불변) + 외부 sibling 경로 의존 0 + path dependency/governance 전환 (vendor import commit: `718dba5`; path/governance/scripts/tests commit: `d2e9ef8`; merge: a2f5610)
+- [x] [Rust-rebuild | core-infer] PublicView `from_player_view` 공통 reseed/hydration API + FDR hidden-state 누수 봉합 + opt-in `RecentAnteRing = PublicSnapshotRing<3>` 프리미티브 (WT-E1; commits: `90b15c9`, `d21f507`, `42cfbf2`; merge: 2035d51; FDR restore 실패 fail-safe 폴백 포함)
+- [~] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` 구현·검증 완료 (commit: `d21f507`; merge: 2035d51; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s); `.github/workflows/ci.yml` 워크플로우 배선은 후속
+- [x] [Rust-rebuild | core-infer] Step 2-1 5-way 통합(cleanup/vendor/WT-E1/WT-A/WT-D) + 단일 PGO 빌드·전수 게이트: merges `2e12695`, `a2f5610`, `2035d51`, `4872044`, `332b750`; native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes); bit-exact 20/20, solver signoff PASS, R1/R2 PASS, H3/parity 83 tests OK, Python full suite 677 OK (skipped=1)
 - [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` — 차기 실행 큐 2순위
 
 ## Wave 3.8 — v39c Teacher Signal Phase 2 (Python-only, after: v39b)
 
+- [x] [Python-only | review] v39b Seg1..9 학습 완료: Seg9 `converged_stop`, BEST `entity_token_v39b_seg5.pt` (Gold-500 39.8%, mean Ante 5.610, White-100 94.0%); Unseen-500 `186/500 = 37.2%` vs `v39a_seg4` 38.0% (Δ-0.80pp), promotion-gate REJECT (dignity FAIL 3 / growth·aux WARN); GitHub Release v39b 미배포
+- [x] [Python-only | review] v39c exit review window hardening + `RerollBoss` 포함 (feat/v39c-exit-hardening-reroll-boss; commit: `bc84723`; merge: 4872044)
 - [ ] [Python-only | review] v39c `--positive-mining ON` (승리 런 Ante 2~5 xMult/스케일링 피벗) + 2세대 연속 상승 검증 (`EXIT_TRAIN_18000..19999`) — 차기 실행 큐 3순위
 
 ## Wave 4 — 중장기 확장 (after: v39b)
 
-- [ ] [Python-only | live] Tier 2 라이브 PIMC 탐색 (4배속 애니메이션 이내 150~400ms 선택적 롤아웃, 상태 복원 정합성 검증 선행) — 차기 실행 큐 4순위
+- [ ] [Python-only | live] Tier 2 라이브 PIMC 탐색 (4배속 애니메이션 이내 150~400ms 선택적 롤아웃, 상태 복원 정합성 검증 선행 — PublicView reseed + `RecentAnteRing<3>` 프리미티브 완료: 2035d51) — 차기 실행 큐 4순위
 - [x] [Python-only | review] 승리 런 Ante 2~5 상점 피벗 positive mining (Stage 2B 구현 완료: 128cee9; merge: 7beb384; 공식 ON 및 2세대 검증은 Wave 3.8 v39c)
 - [ ] [Full-stack] 15 Decks x 8 Stakes 사전 격차 감사: Plasma/Painted/Black/Checkered 특수 규칙 및 b_red 하드코딩 점검 (after: v39a Red Deck Gold 40%+ 방향성 확인 후 감사만 착수, 구현은 방법론 고정 후)
 - [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장 — 차기 실행 큐 4순위

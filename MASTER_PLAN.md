@@ -241,3 +241,10 @@
 1. 공식 승격·릴리즈 판정은 100판 대신 완전 미사용 Unseen 500판(SE ±2.2%)과 시드 창 완전 격리를 기준으로 삼는다.
 2. 모델 아키텍처(4L x d=256)는 Red Deck Gold 단일 구간에서 고정하며, 확장은 (a) v39c에서 Teacher Gap 잔존 상태의 학생 포화 실측 또는 (b) Phase 5 15x8 동시 학습 용량 병목 실측 시에만 검토한다.
 3. 컴퓨트 우선순위: 관측 정밀도 -> 교사 신호 순도 -> 추론 시 탐색(PIMC) 순서를 따른다.
+
+### 진행 현황 (2026-12-28 Step 2-1 기준)
+- **Phase 1 (v39b)**: Seg1..9 학습 완료 (Seg9 `converged_stop`, BEST `seg5` Gold-500 39.8% / mean Ante 5.610 / White-100 94.0%); Unseen-500 37.2% vs `v39a_seg4` 38.0% (Δ-0.80pp), promotion-gate REJECT — Exit Gate 미달, GitHub Release v39b 미배포.
+- **Phase 2 (v39c)**: exit review window hardening + `RerollBoss` 반영 완료 (merge: 4872044); `--positive-mining ON` 학습은 후속.
+- **Phase 3 (엔진 자립 & 진실 검증)**: `vendor/jackdaw-balatro` 고정 커밋 스냅샷 이관 완료(upstream 바이트 불변; merge: a2f5610); 동결 LuaJIT 오라클 fast/full 게이트 추가 (`scripts/verify_luajit_oracles.py`; pinned SHA-256 manifest 15종; merge: 2035d51), CI 워크플로우 배선은 후속; `verify_sim2sim_diff.py` 대기.
+- **Phase 4 선행**: PublicView `from_player_view` reseed + FDR hidden-state 누수 봉합 + `PublicSnapshotRing<3>` 프리미티브 완료 (merge: 2035d51); Tier 2 라이브 PIMC 본 구현 대기.
+- **Main 통합 (Step 2-1)**: 5-way 로컬 머지 완료 (main HEAD `332b750`, push 전 사용자 확인 대기), 단일 PGO native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes), bit-exact 20/20 / solver signoff / R1–R2 / H3 parity / Python 677 OK (skipped=1).
