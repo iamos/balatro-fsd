@@ -918,6 +918,125 @@ def _best_proxy_score(
     return best
 
 
+_BLIND_AMOUNT_BITS: tuple[tuple[int, ...], ...] = (
+    (
+        0x4059000000000000, 0x4059000000000000, 0x4072c00000000000, 0x4089000000000000,
+        0x409f400000000000, 0x40b3880000000000, 0x40c57c0000000000, 0x40d3880000000000,
+        0x40e1170000000000, 0x40e86a0000000000, 0x40fadb0000000000, 0x4121170000000000,
+        0x415b774000000000, 0x41b1e1a300000000, 0x4225e2d62c000000, 0x42ba6016b2d00000,
+        0x437118f178fb4800, 0x44474f72e1c329f8, 0x45415eec47f6cf7e, 0x465d07b368abd53f,
+        0x479baf6c14fe7f6b, 0x48fed9da488dd782, 0x4a84bd9b82a94060, 0x4c2fdca16e04b86d,
+        0x4e0135f184e48bb8, 0x4ff61bcca7119916, 0x52134da7c0d0e81c, 0x54563ceb1f5cd524,
+        0x56c1e2288e362b3c, 0x59535ceaeb2d28c1, 0x5c0db7bd6d5c451f, 0x5ef06c5fdf397456,
+        0x61fb81b320be3616, 0x6530a849252d9a4e, 0x688e232b3d968ca8, 0x6c14e9794e475495,
+        0x6fc715c79e65b322, 0x73a3aa61f30e9a19, 0x77aa2acf06cc36e6, 0x7bdd8d7b7390feef,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000,
+    ),
+    (
+        0x4059000000000000, 0x4059000000000000, 0x4072c00000000000, 0x408c200000000000,
+        0x40a4500000000000, 0x40bf400000000000, 0x40d3880000000000, 0x40e1940000000000,
+        0x40ed4c0000000000, 0x40f86a0000000000, 0x410c138000000000, 0x4130c8e000000000,
+        0x416ab3f000000000, 0x41c1e1a300000000, 0x4235e2d62c000000, 0x42ca6016b2d00000,
+        0x4380a741a4627800, 0x44570a0f5040e504, 0x45515eec47f6cf7e, 0x466c662460d49e87,
+        0x47ab1559096844ff, 0x490ed9da488dd782, 0x4a9450218a861777, 0x4c40ba3b268f4739,
+        0x4e10520cc039d3f1, 0x5006ccab0c4a25df, 0x5223b49b3f7fecf1, 0x5466d2bb6a4b10a5,
+        0x56d108269fd210cb, 0x59635ceaeb2d28c1, 0x5c1e449fbffa6c54, 0x5f00d07a891c58a1,
+        0x620a652fc4ea3e3e, 0x6540a849252d9a4e, 0x689e7ad75e49b6fb, 0x6c25264f0c4252a2,
+        0x6fd715c79e65b322, 0x73b3aa61f30e9a19, 0x77baa6dc578424f4, 0x7bed8d7b7390feef,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000,
+    ),
+    (
+        0x4059000000000000, 0x4059000000000000, 0x4072c00000000000, 0x408f400000000000,
+        0x40a9000000000000, 0x40c1940000000000, 0x40d86a0000000000, 0x40ed4c0000000000,
+        0x40fadb0000000000, 0x41086a0000000000, 0x411c138000000000, 0x4140c8e000000000,
+        0x417ba81400000000, 0x41d1e1a300000000, 0x4244f46b04000000, 0x42d902d7bb380000,
+        0x4390a741a4627800, 0x44670a0f5040e504, 0x45608b2a2c280291, 0x467d30172aa1a2ef,
+        0x47bbd5f0d7e40e06, 0x491e7e04657a5501, 0x4aa450218a861777, 0x4c50ba3b268f4739,
+        0x4e210ff60ec817c2, 0x5016ccab0c4a25df, 0x5233b49b3f7fecf1, 0x5476d2bb6a4b10a5,
+        0x56e19067d4d0a151, 0x59739ae10e1db944, 0x5c2e449fbffa6c54, 0x5f10d07a891c58a1,
+        0x621b1701de4eb925, 0x654ed8d34e547314, 0x68ad1c26db7d0dae, 0x6c3432f814565a6d,
+        0x6fe6ac3f7b919914, 0x73c3aa61f30e9a19, 0x77caa6dc578424f4, 0x7bfd8d7b7390feef,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000, 0xfff8000000000000,
+        0xfff8000000000000, 0xfff8000000000000,
+    ),
+)
+
+
+def _f64_from_bits(bits: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", int(bits)))[0]
+
+
+def _blind_amount(scaling: int, ante: int) -> float:
+    """Port of `jackdaw_data::blind_amount(scaling, ante)` (LuaJIT `get_blind_amount`)."""
+    row = _BLIND_AMOUNT_BITS[min(3, max(1, int(scaling))) - 1]
+    index = min(len(row) - 1, max(0, int(ante) + 1))
+    return _f64_from_bits(row[index])
+
+
+def _stake_scaling_level(stake: int) -> int:
+    """F1 stake scaling level: 1 White/Red, 2 Green/Blue, 3 Purple/Gold."""
+    stake_i = int(stake)
+    if stake_i >= 6:
+        return 3
+    if stake_i >= 3:
+        return 2
+    return 1
+
+
+def _boss_chip_mult(key: str | None) -> float:
+    if key == "bl_wall":
+        return 4.0
+    if key == "bl_final_vessel":
+        return 6.0
+    if key == "bl_needle":
+        return 1.0
+    return 2.0
+
+
+def _upcoming_boss_target_chips(
+    snapshot: dict[str, Any], ante: int, key: str | None
+) -> float:
+    """F1 public-state boss target chips matching `balatro_core::rules::boss_target_chips`."""
+    scaling = _stake_scaling_level(int(snapshot.get("stake", 1) or 1))
+    base = _blind_amount(scaling, max(1, int(ante)))
+    if not math.isfinite(base):
+        return 0.0
+    ante_scaling_raw = snapshot.get("ante_scaling", 1.0)
+    ante_scaling = 1.0 if ante_scaling_raw is None else float(ante_scaling_raw)
+    if not math.isfinite(ante_scaling):
+        return 0.0
+    return base * _boss_chip_mult(key) * ante_scaling
+
+
 def estimate_boss_impact_py(
     snapshot: dict[str, Any],
 ) -> tuple[dict[str, float], dict[str, float]]:
@@ -1003,21 +1122,8 @@ def estimate_boss_impact_py(
         if chips_target <= 0.0:
             chips_target = float(snapshot.get("blind_chips", 0.0))
     else:
-        # Ante 1..8 base blind curve (White Stake; scaled by ante_scaling & stake_scaling).
-        _base_by_ante = {
-            1: 300.0,
-            2: 800.0,
-            3: 2000.0,
-            4: 5000.0,
-            5: 11000.0,
-            6: 20000.0,
-            7: 35000.0,
-            8: 50000.0,
-        }
         ante = max(1, int(snapshot.get("ante", 1)))
-        base = _base_by_ante.get(ante, 50000.0)
-        mult_boss = 4.0 if key == "bl_wall" else (6.0 if key == "bl_final_vessel" else 2.0)
-        chips_target = base * mult_boss * float(snapshot.get("ante_scaling", 1.0) or 1.0)
+        chips_target = _upcoming_boss_target_chips(snapshot, ante, key)
 
     if active:
         available_hands = float(max(1, int(snapshot.get("hands_left", 1))))
