@@ -41,8 +41,12 @@ from balatro_fsd._native import NativeEvalArena  # noqa: E402
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM  # noqa: E402
 from balatro_fsd.training.token_encoder import (  # noqa: E402
     ENTITY_SLOTS,
+    GROUP_DIMS,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_DIM_V10,
+    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
@@ -50,6 +54,7 @@ from balatro_fsd.training.token_encoder import (  # noqa: E402
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
+    group_flat_dim_for_version,
     normalize_obs_version,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
@@ -72,7 +77,10 @@ NUM_MACRO_ACTIONS = 36
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 DEFAULT_CHECKPOINT = agl.DEFAULT_CHECKPOINT
 DEFAULT_OUT = "artifacts/resolver_ceiling_audit_pointer.json"
-GROUP_FLAT_DIM = GROUP_FLAT_DIM_V8
+GROUP_FLAT_OFFSETS_V7 = tuple(
+    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
+    for i in range(len(TOKEN_GROUPS) + 1)
+)
 GROUP_FLAT_OFFSETS_V8 = tuple(
     sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS_V8[n] for n in TOKEN_GROUPS[:i])
     for i in range(len(TOKEN_GROUPS) + 1)
@@ -148,13 +156,20 @@ def _quantiles(values: list[float]) -> dict[str, float | None]:
 
 
 def _group_slots_v8(group_row: np.ndarray, name: str) -> np.ndarray:
+    """Decode a group from v7 (666), v8/v9 (825), or v10_zero_drop (1497) flat rows."""
+    row = np.asarray(group_row, dtype=np.float32)
+    width = int(row.shape[-1])
+    if width == int(GROUP_FLAT_DIM_V10):
+        offsets, dims = GROUP_FLAT_OFFSETS_V10, GROUP_DIMS_V10
+    elif width == int(GROUP_FLAT_DIM_V8):
+        offsets, dims = GROUP_FLAT_OFFSETS_V8, GROUP_DIMS_V8
+    else:
+        offsets, dims = GROUP_FLAT_OFFSETS_V7, GROUP_DIMS
     idx = TOKEN_GROUPS.index(name)
-    start = GROUP_FLAT_OFFSETS_V8[idx]
+    start = offsets[idx]
     slots = int(GROUP_MAX_SLOTS[name])
-    dim = int(GROUP_DIMS_V8[name])
-    return np.asarray(group_row, dtype=np.float32)[
-        start : start + slots * dim
-    ].reshape(slots, dim)
+    dim = int(dims[name])
+    return row[start : start + slots * dim].reshape(slots, dim)
 
 
 def _decode_jokers(
@@ -433,7 +448,10 @@ class EpisodeAudit:
         self.masks = np.empty((max_slots, NUM_MACRO_ACTIONS), dtype=np.uint8)
         global_dim = global_token_dim_for_version(self.obs_version)
         self.g = np.empty((max_slots, global_dim), dtype=np.float32)
-        self.grp = np.empty((max_slots, GROUP_FLAT_DIM), dtype=np.float32)
+        self.grp = np.empty(
+            (max_slots, group_flat_dim_for_version(self.obs_version)),
+            dtype=np.float32,
+        )
         self.cat = np.empty((max_slots, CAT_STRIDE), dtype=np.int64)
         self.pad = np.empty((max_slots, TOKEN_SEQ_LEN), dtype=np.uint8)
         self.physics_summary = np.empty(
@@ -1505,7 +1523,7 @@ def main() -> None:
     parser.add_argument("--torch-threads", type=int, default=2)
     parser.add_argument(
         "--obs-version",
-        choices=["auto", "v7", "v8_physics", "v9_all_deck"],
+        choices=["auto", "v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
         default="auto",
         help="Checkpoint observation layout (default auto: detect from checkpoint).",
     )

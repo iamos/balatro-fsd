@@ -521,6 +521,37 @@ def _booster_buffoon(*, sort_id: int = 104, buy: int = 4) -> dict[str, Any]:
     )
 
 
+def _ability_defaults_expected() -> dict[str, Any]:
+    return {
+        "mult": 0.0,
+        "h_mult": 0.0,
+        "h_x_mult": 0.0,
+        "h_dollars": 0.0,
+        "p_dollars": 0.0,
+        "t_mult": 0.0,
+        "t_chips": 0.0,
+        "x_mult": 1.0,
+        "h_size": 0.0,
+        "d_size": 0.0,
+        "extra_value": 0.0,
+        "perma_bonus": 0.0,
+        "bonus": 0.0,
+        "hands_played_at_create": 0.0,
+        "extra": None,
+        "forced_selection": False,
+        "invis_rounds": None,
+        "caino_xmult": None,
+        "yorick_discards": None,
+        "burnt_hand": None,
+        "loyalty_remaining": None,
+        "to_do_poker_hand": None,
+        "couponed": False,
+        "played_this_ante": False,
+        "perma_debuff": False,
+        "queue_negative_removal": False,
+    }
+
+
 def _shop_item_expected(
     index: int,
     key: str,
@@ -552,6 +583,7 @@ def _shop_item_expected(
         "is_playing_card": False,
         "enhancement": None,
         "seal": None,
+        **_ability_defaults_expected(),
     }
 
 
@@ -612,6 +644,7 @@ def _shop_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
                     "is_scaling": False,
                     "scaling_counter": 0.0,
                     "perish_tally": 0.0,
+                    **_ability_defaults_expected(),
                 }
             ],
             "joker_limit": 5,
@@ -1455,6 +1488,167 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(j["scaling_counter"], 4.0)
         self.assertTrue(j["perishable"])
         self.assertEqual(j["perish_tally"], 2.0)
+
+    def test_joker_ability_translation_and_v10_native_encoding(self) -> None:
+        ability = {
+            "mult": 5.0,
+            "h_mult": 9.0,
+            "h_x_mult": 2.0,
+            "h_dollars": 3.0,
+            "p_dollars": 4.0,
+            "t_mult": 6.0,
+            "t_chips": 40.0,
+            "x_mult": 2.5,
+            "h_size": 2.0,
+            "d_size": 3.0,
+            "extra_value": 7.0,
+            "perma_bonus": 11.0,
+            "bonus": 15.0,
+            "hands_played_at_create": 8.0,
+            "extra": {"chips": 1.5, "mult": 2.5},
+            "forced_selection": True,
+            "invis_rounds": 1.0,
+            "caino_xmult": 2.0,
+            "yorick_discards": 5.0,
+            "burnt_hand": 1.5,
+            "loyalty_remaining": 2.0,
+            "to_do_poker_hand": "Flush",
+            "couponed": True,
+            "played_this_ante": True,
+            "perma_debuff": True,
+            "queue_negative_removal": True,
+        }
+        joker = _joker_blueprint()
+        joker["ability"] = dict(ability)
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=[],
+            jokers=[joker],
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        snap, _ = self.translator.translate(gs)
+        j = snap["jokers"][0]
+        self.assertEqual(j["mult"], 5.0)
+        self.assertEqual(j["h_mult"], 9.0)
+        self.assertEqual(j["h_x_mult"], 2.0)
+        self.assertEqual(j["h_dollars"], 3.0)
+        self.assertEqual(j["p_dollars"], 4.0)
+        self.assertEqual(j["t_mult"], 6.0)
+        self.assertEqual(j["t_chips"], 40.0)
+        self.assertEqual(j["x_mult"], 2.5)
+        self.assertEqual(j["extra_value"], 7.0)
+        self.assertEqual(j["hands_played_at_create"], 8.0)
+        self.assertEqual(j["extra"], {"chips": 1.5, "mult": 2.5})
+        self.assertTrue(j["forced_selection"])
+        self.assertEqual(j["invis_rounds"], 1.0)
+        self.assertEqual(j["caino_xmult"], 2.0)
+        self.assertEqual(j["yorick_discards"], 5.0)
+        self.assertEqual(j["burnt_hand"], 1.5)
+        self.assertEqual(j["loyalty_remaining"], 2.0)
+        self.assertEqual(j["to_do_poker_hand"], "Flush")
+        self.assertTrue(j["couponed"])
+        self.assertTrue(j["played_this_ante"])
+        self.assertTrue(j["perma_debuff"])
+        self.assertTrue(j["queue_negative_removal"])
+
+        # Absent ability payload keeps all schema keys at public defaults.
+        default_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=[],
+            jokers=[_joker_blueprint()],
+        )
+        default_snap, _ = self.translator.translate(default_gs)
+        default_j = default_snap["jokers"][0]
+        for key, value in _ability_defaults_expected().items():
+            self.assertEqual(default_j[key], value, key)
+        # Hidden joker exposes no ability values.
+        hidden_joker = _joker_blueprint()
+        hidden_joker["state"] = {"hidden": True}
+        hidden_joker["ability"] = dict(ability)
+        hidden_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=[],
+            jokers=[hidden_joker],
+        )
+        hidden_snap, _ = self.translator.translate(hidden_gs)
+        hidden_fields = hidden_snap["jokers"][0]
+        self.assertEqual(hidden_fields["mult"], 0.0)
+        self.assertEqual(hidden_fields["x_mult"], 0.0)
+        self.assertIsNone(hidden_fields["extra"])
+        self.assertFalse(hidden_fields["forced_selection"])
+
+        # ShopItemView uses the same public ability translation.
+        shop_card = _joker_blueprint(sort_id=210)
+        shop_card["ability"] = dict(ability)
+        shop_gs = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            jokers=[],
+            shop=[shop_card],
+            vouchers=[],
+            packs=[],
+        )
+        shop_snap, _ = self.translator.translate(shop_gs)
+        shop_item = shop_snap["shop_items"][0]
+        self.assertEqual(shop_item["mult"], 5.0)
+        self.assertEqual(shop_item["h_mult"], 9.0)
+        self.assertEqual(shop_item["x_mult"], 2.5)
+        self.assertEqual(shop_item["extra"], {"chips": 1.5, "mult": 2.5})
+        self.assertEqual(shop_item["to_do_poker_hand"], "Flush")
+
+        # Native Rust v10_zero_drop encoder consumes the translated public fields.
+        try:
+            from balatro_fsd import _native
+        except Exception:  # pragma: no cover - lightweight stdlib-only discovery
+            _native = None
+        if _native is None:
+            return
+        from balatro_fsd.training.token_encoder import (
+            GROUP_DIMS_V10,
+            GROUP_FLAT_OFFSETS_V10,
+        )
+
+        global_feats, group_feats, _, _, _ = _native.encode_entity_tokens_json(
+            json.dumps(snap), None, None, "v10_zero_drop", None
+        )
+        self.assertEqual(len(global_feats), 211)
+        joker_off = int(GROUP_FLAT_OFFSETS_V10[1])
+        joker_stride = int(GROUP_DIMS_V10["jokers"])
+        row = [float(v) for v in group_feats[joker_off : joker_off + joker_stride]]
+        appended = row[15:]
+        self.assertEqual(len(appended), 28)
+        self.assertAlmostEqual(appended[0], 5.0 / 30.0, places=5)
+        self.assertAlmostEqual(appended[1], 9.0 / 30.0, places=5)
+        self.assertAlmostEqual(appended[3], 3.0 / 10.0, places=5)
+        self.assertAlmostEqual(
+            appended[7], math.log1p(1.5) / 2.0, places=5
+        )
+        self.assertEqual(appended[14], 1.0)
+        self.assertAlmostEqual(appended[15], 1.0 / 5.0, places=5)
+        self.assertAlmostEqual(appended[17], 5.0 / 20.0, places=5)
+        self.assertEqual(appended[20], 1.0)
+        self.assertAlmostEqual(appended[21], 7.0 / 12.0, places=5)
+        self.assertEqual(appended[22], 1.0)
+        self.assertEqual(appended[23], 1.0)
+        self.assertEqual(appended[24], 1.0)
+        self.assertEqual(appended[25], 1.0)
+        self.assertAlmostEqual(appended[26], math.log1p(4.0) / 4.0, places=5)
+        self.assertEqual(appended[27], 1.0)
+
+        shop_global, shop_groups, _, _, _ = _native.encode_entity_tokens_json(
+            json.dumps(shop_snap), None, None, "v10_zero_drop", None
+        )
+        self.assertEqual(len(shop_global), 211)
+        shop_off = int(GROUP_FLAT_OFFSETS_V10[3])
+        shop_stride = int(GROUP_DIMS_V10["shop"])
+        shop_row = [
+            float(v) for v in shop_groups[shop_off : shop_off + shop_stride]
+        ]
+        self.assertAlmostEqual(shop_row[16], 5.0 / 30.0, places=5)
+        self.assertAlmostEqual(shop_row[17], 9.0 / 30.0, places=5)
+        self.assertAlmostEqual(shop_row[23], math.log1p(1.5) / 2.0, places=5)
+        self.assertEqual(shop_row[30], 1.0)
+        self.assertEqual(shop_row[36], 1.0)
 
     def test_public_state_only_seed_and_deck_order_ignored(self) -> None:
         gamestate, expected, _mask = _selecting_hand_case()

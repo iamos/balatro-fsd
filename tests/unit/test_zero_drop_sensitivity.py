@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import struct as _struct
 import unittest
 from collections.abc import Callable
 from pathlib import Path
@@ -72,7 +73,7 @@ PUBLIC_FIELD_MANIFEST = (
 POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
     "F24": {
         "severity": "P2",
-        "summary": "Rust/Python pointer mask mismatch on shop overflow and zero-entity pseudo slot",
+        "summary": "Rust/Python pointer mask mismatch on shop overflow (zero-entity masks aligned)",
     },
 }
 
@@ -901,6 +902,56 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         for resolved in ("F2", "F3", "F8"):
             self.assertNotIn(resolved, registry)
 
+    def test_v10_negative_zero_bitwise_parity(self) -> None:
+        base = _base_snapshot()
+        direct_negative_zero_fields = (
+            "mult",
+            "h_mult",
+            "h_dollars",
+            "p_dollars",
+            "t_mult",
+            "t_chips",
+            "h_size",
+            "d_size",
+            "extra_value",
+            "perma_bonus",
+            "bonus",
+            "hands_played_at_create",
+            "invis_rounds",
+            "yorick_discards",
+            "burnt_hand",
+            "loyalty_remaining",
+        )
+        mutated = _mutate(
+            base,
+            lambda s: s["jokers"][0].update(
+                {key: -0.0 for key in direct_negative_zero_fields}
+            ),
+        )
+        py = encode_entity_tokens(mutated, obs_version="v10_zero_drop")
+        native = _decode_native(mutated, "v10_zero_drop")
+        py_flat = [
+            float(value)
+            for name in TOKEN_GROUPS
+            for row in py["groups"][name]
+            for value in row
+        ]
+        native_flat = [float(value) for value in native["group_flat"]]
+        self.assertEqual(len(py_flat), len(native_flat))
+        py_bits = b"".join(_struct.pack("<f", value) for value in py_flat)
+        native_bits = b"".join(_struct.pack("<f", value) for value in native_flat)
+        self.assertEqual(
+            py_bits,
+            native_bits,
+            "v10 Rust/Python group token bits differ (including -0.0 sign bits)",
+        )
+        # Explicitly prove the negative-zero sign survived in a clamped slot.
+        joker_off = int(GROUP_FLAT_OFFSETS_V10[1])
+        self.assertEqual(
+            _struct.pack("<f", py_flat[joker_off + 15]),
+            _struct.pack("<f", -0.0),
+        )
+
     def test_reroll_boss_schema_and_pointer_slot_alignment(self) -> None:
         self.assertIn("can_reroll_boss", REQUIRED_MASK_KEYS)
         self.assertIn("sellable_consumable_indices", REQUIRED_MASK_KEYS)
@@ -944,7 +995,29 @@ class ZeroDropSensitivityTest(unittest.TestCase):
 
         at_mask, ent_mask = _pointer_legal_masks(base, list(amask), mask)
         self.assertTrue(at_mask[16])
-        self.assertEqual(ent_mask[16][0], True)
+        # Zero-entity action types match Rust pointer.rs: entity mask stays all-false.
+        self.assertFalse(any(ent_mask[16]))
+        for static_type in (0, 1, 16):
+            self.assertTrue(at_mask[static_type])
+            self.assertFalse(any(ent_mask[static_type]), f"static type {static_type}")
+        # All zero-entity static types stay entity-free even when every flag is legal.
+        all_static_mask = dict(mask)
+        all_static_mask.update(
+            {
+                "can_cash_out": True,
+                "can_play_hand": True,
+                "can_discard": True,
+                "can_reroll": True,
+                "can_next_round": True,
+                "can_skip_pack": True,
+            }
+        )
+        all_at, all_ent = _pointer_legal_masks(base, [False] * 36, all_static_mask)
+        for static_type in (0, 1, 2, 3, 4, 9, 10, 12, 16):
+            self.assertTrue(all_at[static_type])
+            self.assertFalse(
+                any(all_ent[static_type]), f"static type {static_type} must stay entity-free"
+            )
 
     @unittest.skipUnless(HAS_NATIVE_PHYSICS, "native physics_summary required")
     def test_physics_summary_public_field_perturbations_and_f1_gating(self) -> None:
@@ -1810,23 +1883,14 @@ class ZeroDropSensitivityTest(unittest.TestCase):
                 sum((1 << slot) for slot, ok in enumerate(row) if ok)
                 for row in py_ent
             ]
-            self.assertEqual(rust_ent_u64[5], py_ent_u64[5])
-            # F24 documented current mismatch: Python binds pseudo entity slot 0 for
-            # zero-entity action types while Rust keeps entity_mask == 0.
-            flagged = [
-                at
-                for at, ok in enumerate(py_at)
-                if ok and all(slot == 0 for slot in range(49) if py_ent[at][slot])
-            ]
-            for at in flagged:
-                self.assertEqual(rust_ent_u64[at], 0)
-                self.assertEqual(py_ent_u64[at], 1)
-            self.assertTrue(flagged, f"{label}: expected zero-entity pseudo-slot mismatch")
-            self._assert_pointer_known_gap(
-                "F24",
-                True,
-                f"{label}: Rust entity_mask=0 vs Python pseudo entity slot0 for {flagged}",
+            self.assertEqual(
+                py_ent_u64,
+                rust_ent_u64,
+                f"{label}: pointer entity mask parity (zero-entity static types included)",
             )
+            for static_type in (0, 1, 2, 3, 4, 9, 10, 12, 16):
+                if py_at[static_type]:
+                    self.assertEqual(py_ent_u64[static_type], 0)
 
         # Available states: BlindSelect then SelectingHand (real seed, CPU-only).
         check_state("blind_select", [])

@@ -53,13 +53,17 @@ from balatro_fsd.training.encoder import (  # noqa: E402
 from balatro_fsd.training.token_encoder import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM_V8,
-    GLOBAL_TOKEN_DIM_V9,
     GROUP_FLAT_DIM_V8,
+    GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     V9_DECK_KEYS,
     encode_entity_tokens,
+    global_token_dim_for_version,
+    group_dims_for_version,
+    group_flat_dim_for_version,
+    group_flat_offsets_for_version,
 )
 
 DECKS = [
@@ -505,7 +509,7 @@ def _compile_and_run_parity_helper(td: Path) -> list[dict[str, Any]]:
 
 
 def parity_sample() -> tuple[bool, dict[str, Any]]:
-    versions = ("v8_physics", "v9_all_deck")
+    versions = ("v8_physics", "v9_all_deck", "v10_zero_drop")
     stats: dict[str, dict[str, Any]] = {
         version: {
             "max_abs_diff": 0.0,
@@ -537,7 +541,8 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
             obs_arr = np.asarray(obs_vec, dtype=np.float32)
             native_by_version: dict[str, tuple[np.ndarray, np.ndarray]] = {}
             for version in versions:
-                g_dim = GLOBAL_TOKEN_DIM_V8 if version == "v8_physics" else GLOBAL_TOKEN_DIM_V9
+                g_dim = global_token_dim_for_version(version)
+                grp_dim = group_flat_dim_for_version(version)
                 rs_global, rs_group, rs_cat, rs_pad, rs_trunc = encode_entity_tokens_json(
                     snap_json,
                     None,
@@ -567,8 +572,8 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                 if (
                     rs_global_arr.shape != (g_dim,)
                     or py_global.shape != (g_dim,)
-                    or rs_group_arr.shape != (GROUP_FLAT_DIM_V8,)
-                    or py_group_flat.shape != (GROUP_FLAT_DIM_V8,)
+                    or rs_group_arr.shape != (grp_dim,)
+                    or py_group_flat.shape != (grp_dim,)
                 ):
                     errors.append(
                         f"{deck} step {rec['step']} {version}: shape mismatch "
@@ -595,7 +600,7 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                     np.asarray(rs_pad, dtype=bool),
                 ):
                     stats[version]["pad_mismatches"] += 1
-                if version == "v9_all_deck":
+                if version in ("v9_all_deck", "v10_zero_drop"):
                     expected_onehot = [
                         1.0 if key == deck else 0.0 for key in V9_DECK_KEYS
                     ]
@@ -635,6 +640,37 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                     )
                 ):
                     stats["v9_all_deck"]["group_mismatches"] += 1
+            if "v9_all_deck" in native_by_version and "v10_zero_drop" in native_by_version:
+                g9, grp9 = native_by_version["v9_all_deck"]
+                g10, grp10 = native_by_version["v10_zero_drop"]
+                if (
+                    g9.shape == (211,)
+                    and g10.shape == (211,)
+                    and not np.array_equal(g9.view(np.uint32), g10.view(np.uint32))
+                ):
+                    stats["v10_zero_drop"]["prefix_mismatches"] += 1
+                old_dims = group_dims_for_version("v9_all_deck")
+                old_offsets = group_flat_offsets_for_version("v9_all_deck")
+                new_dims = group_dims_for_version("v10_zero_drop")
+                new_offsets = group_flat_offsets_for_version("v10_zero_drop")
+                if grp9.shape == (825,) and grp10.shape == (1497,):
+                    for gi, name in enumerate(TOKEN_GROUPS):
+                        old_dim = int(old_dims[name])
+                        new_dim = int(new_dims[name])
+                        slots = int(GROUP_MAX_SLOTS[name])
+                        old_slots = grp9[
+                            old_offsets[gi] : old_offsets[gi]
+                            + slots * old_dim
+                        ]
+                        new_slots = grp10[
+                            new_offsets[gi] : new_offsets[gi]
+                            + slots * new_dim
+                        ].reshape(slots, new_dim)[:, :old_dim].reshape(-1)
+                        if not np.array_equal(
+                            old_slots.view(np.uint32), new_slots.view(np.uint32)
+                        ):
+                            stats["v10_zero_drop"]["group_mismatches"] += 1
+                            break
     deck_counts_ok = (
         set(per_deck) == set(DECKS) and all(per_deck[d] == 5 for d in DECKS)
     )
@@ -651,6 +687,9 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
         and stats["v9_all_deck"]["prefix_mismatches"] == 0
         and stats["v9_all_deck"]["group_mismatches"] == 0
         and stats["v9_all_deck"]["rules_mismatches"] == 0
+        and stats["v10_zero_drop"]["prefix_mismatches"] == 0
+        and stats["v10_zero_drop"]["group_mismatches"] == 0
+        and stats["v10_zero_drop"]["rules_mismatches"] == 0
     )
     return ok, {
         "records": len(records),
@@ -693,7 +732,7 @@ def main() -> int:
 
     print(
         "=== 15 decks x 5 real snapshots Rust-native vs Python token parity "
-        "(v8_physics & v9_all_deck) ==="
+        "(v8_physics, v9_all_deck & v10_zero_drop) ==="
     )
     ok_parity, pa = parity_sample()
     all_ok = all_ok and ok_parity
@@ -703,7 +742,7 @@ def main() -> int:
     )
     for version, st in (pa.get("stats") or {}).items():
         extra = ""
-        if version == "v9_all_deck":
+        if version in ("v9_all_deck", "v10_zero_drop"):
             extra = (
                 f" prefix_mismatches={st['prefix_mismatches']} "
                 f"group_mismatches={st['group_mismatches']} "

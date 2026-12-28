@@ -794,7 +794,13 @@ def _clamp_finite(value: float, low: float, high: float) -> float:
     v = float(value)
     if math.isnan(v):
         return float(low)
-    return min(float(high), max(float(low), v))
+    # Match Rust `f64::clamp` exactly, including preserving -0.0 when in range
+    # (min/max would return +0.0 and flip the sign bit).
+    if v < float(low):
+        return float(low)
+    if v > float(high):
+        return float(high)
+    return v
 
 
 def _log_scale(value: float, scale: float = 10.0) -> float:

@@ -52,8 +52,11 @@ from balatro_fsd.training.token_encoder import (
     ENTITY_SLOTS,
     GROUP_DIMS,
     GROUP_DIMS_V8,
+    GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_DIM_V10,
     GROUP_FLAT_OFFSETS_V8,
+    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
@@ -254,9 +257,13 @@ def _model_out(
 
 def _group_slots(group_row: np.ndarray, name: str) -> np.ndarray:
     row = np.asarray(group_row, dtype=np.float32)
-    v8_layout = int(row.shape[-1]) == int(GROUP_FLAT_DIM_V8)
-    offsets = GROUP_FLAT_OFFSETS_V8 if v8_layout else GROUP_FLAT_OFFSETS_V7
-    dims = GROUP_DIMS_V8 if v8_layout else GROUP_DIMS
+    width = int(row.shape[-1])
+    if width == int(GROUP_FLAT_DIM_V10):
+        offsets, dims = GROUP_FLAT_OFFSETS_V10, GROUP_DIMS_V10
+    elif width == int(GROUP_FLAT_DIM_V8):
+        offsets, dims = GROUP_FLAT_OFFSETS_V8, GROUP_DIMS_V8
+    else:
+        offsets, dims = GROUP_FLAT_OFFSETS_V7, GROUP_DIMS
     idx = TOKEN_GROUPS.index(name)
     start = offsets[idx]
     slots = int(GROUP_MAX_SLOTS[name])
@@ -1077,7 +1084,7 @@ def main() -> None:
     parser.add_argument("--n-traces", type=int, default=10)
     parser.add_argument(
         "--obs-version",
-        choices=["auto", "v7", "v8_physics", "v9_all_deck"],
+        choices=["auto", "v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
         default="auto",
         help="Checkpoint observation layout (default auto: detect from checkpoint).",
     )

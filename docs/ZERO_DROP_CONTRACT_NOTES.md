@@ -111,4 +111,21 @@ remain frozen bit-for-bit so legacy checkpoints and goldens are unaffected.
 - RerollBoss alignment: Rust `ActionMask.can_reroll_boss` / macro slot 33 / pointer type 16
   (zero entity mask) are covered by a contract test; Python `REQUIRED_MASK_KEYS` and the
   legacy Lua bridge now emit `can_reroll_boss` and `sellable_consumable_indices`, closing the
-  schema/obs slot mismatch.
+  schema/obs slot mismatch. Python `_pointer_legal_masks` now also keeps `entity_mask=0` for
+  every zero-entity static type (0,1,2,3,4,9,10,12,16), matching Rust pointer.rs; the F24
+  known-gap entry now covers only shop-overflow action-bit divergence.
+
+### Pipeline / eval / audit / live-adapter follow-up
+
+- `scripts/run_v38_pipeline.py`, `run_v32a_converge.py`, `run_v31c_converge.py`,
+  `train_token_ppo.py`, `eval_token_transformer.py`, `eval_closed_loop_search.py`,
+  `eval_shop_search.py`, `audit_gold_losses.py`, and `audit_resolver_ceiling_pointer.py`
+  accept `v10_zero_drop`; the pipeline propagates `--obs-version` to direct and segment
+  training and forwards `--allow-v9-to-v10-warmstart` when requested. Audit scripts decode
+  group flat rows by width (v7 666 / v8-v9 825 / v10 1497).
+- The live balatrobot adapter translates raw public `ability` payloads (including `Xmult`
+  aliases and JSON `extra`) into the 26 flat F2 schema keys for both `JokerView` (face-down
+  hidden cards zero the payload) and `ShopItemView`; a synthetic test feeds the translated
+  snapshot through native `encode_entity_tokens_json(..., "v10_zero_drop", ...)`.
+- `load_token_checkpoint` records `zero_padded_groups` metadata for v8->v10 warm-start;
+  `_clamp_finite` preserves IEEE `-0.0` exactly like Rust `f64::clamp` (bitwise parity test).

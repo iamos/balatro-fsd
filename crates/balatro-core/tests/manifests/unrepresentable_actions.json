@@ -63,8 +63,8 @@
     {
       "id": "shop_overflow_rust_action_bit_without_entity",
       "f_tag": "F24",
-      "summary": "Pointer extraction sets action_type bits even when the entity slot falls outside the 8 shop token slots; Rust and Python pointer mask builders diverge on shop overflow (Python omits action bits for dropped buy-and-use/voucher/booster slots; Python also binds pseudo entity slot 0 for non-entity action types while Rust keeps entity_mask=0).",
-      "expected": "Rust overflow (10 shop items incl. planet at index 9 + 1 voucher + 1 booster): action_type_mask=0x7e0 (bits 5,6,7,8,9,10), buy entity mask=0x7f80000000 (slots 31..38), buy-and-use/voucher/pack entity masks=0. Python _pointer_legal_masks current behavior: action_type mask bits 5,9,10 only (0x620). See tests/unit/test_zero_drop_sensitivity.py F24 contract."
+      "summary": "Pointer extraction sets action_type bits even when the entity slot falls outside the 8 shop token slots; Rust and Python pointer mask builders diverge on shop overflow (Python omits action bits for dropped buy-and-use/voucher/booster slots). Zero-entity action-type masks (including RerollBoss=16) are aligned: both keep entity_mask=0.",
+      "expected": "Rust overflow (10 shop items incl. planet at index 9 + 1 voucher + 1 booster): action_type_mask=0x7e0 (bits 5,6,7,8,9,10), buy entity mask=0x7f80000000 (slots 31..38), buy-and-use/voucher/pack entity masks=0. Python _pointer_legal_masks current behavior: action_type mask bits 5,9,10 only (0x620); zero-entity action types 0,1,2,3,4,9,10,12,16 have entity_mask=0 in both. See tests/unit/test_zero_drop_sensitivity.py F24 contract."
     },
     {
       "id": "card_target_mask_16bit_and_sorted_forced_rules",

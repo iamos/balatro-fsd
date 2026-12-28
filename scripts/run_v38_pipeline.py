@@ -49,6 +49,7 @@ from balatro_fsd.review.postgame_review import (  # noqa: E402
     CATEGORIES as REVIEW_CATEGORIES,
     DEFAULT_REVIEW_CATEGORIES,
 )
+from balatro_fsd.training.token_encoder import normalize_obs_version  # noqa: E402
 
 PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
 REVIEW_PRESETS: tuple[str, ...] = (
@@ -65,6 +66,7 @@ DEFAULT_CATEGORIES: tuple[str, ...] = tuple(DEFAULT_REVIEW_CATEGORIES)
 DEFAULT_CATEGORIES_STR = ",".join(DEFAULT_CATEGORIES)
 # Mirrors EXIT_TRAIN_MAX_INDEX in balatro_fsd.review.postgame_review.
 DEFAULT_EXIT_SEED_MAX_INDEX = int(STANDARD_DEFAULTS["exit_seed_max_index"])
+DEFAULT_OBS_VERSION = "v9_all_deck"
 DEFAULT_GRVC_VAL_SEEDS = 200
 GRVC_GATE_VAL_ECE_MAX = cli_presets.GRVC_GATE_VAL_ECE_MAX
 GRVC_GATE_TRAIN_VAL_GAP_MAX = cli_presets.GRVC_GATE_ABS_TRAIN_VAL_ECE_GAP_MAX
@@ -308,6 +310,8 @@ def build_pipeline_plan(
     amp_bf16: bool | None = None,
     positive_mining: bool | None = None,
     reset_exit_schedule: bool | None = None,
+    obs_version: str | None = None,
+    allow_v9_to_v10_warmstart: bool | None = None,
     torch_module: Any | None = None,
 ) -> dict[str, Any]:
     """Build the deterministic pipeline plan without touching disk.
@@ -343,6 +347,17 @@ def build_pipeline_plan(
     device = _device_for_preset(preset_name, torch_module)
     if device not in ("mps", "cuda", "cpu"):
         raise ValueError(f"resolved unsupported device: {device!r}")
+    try:
+        resolved_obs_version = normalize_obs_version(
+            DEFAULT_OBS_VERSION if obs_version is None else obs_version
+        )
+    except ValueError as exc:
+        raise ValueError(f"unsupported obs_version: {obs_version!r}") from exc
+    warm_v9_to_v10 = (
+        bool(allow_v9_to_v10_warmstart)
+        if allow_v9_to_v10_warmstart is not None
+        else False
+    )
 
     v39c_preset = is_v39c_preset(preset_name)
     v39c_requested = bool(
@@ -668,6 +683,16 @@ def build_pipeline_plan(
 
     if start_index <= 2:
         if end_seg is None:
+            direct_train_flags = [
+                *direct_train_flags,
+                "--obs-version",
+                resolved_obs_version,
+                *(
+                    ["--allow-v9-to-v10-warmstart"]
+                    if warm_v9_to_v10
+                    else []
+                ),
+            ]
             train_cmd = _stage_cmd(
                 "scripts/train_token_ppo.py",
                 "--stage",
@@ -699,6 +724,9 @@ def build_pipeline_plan(
                 if reset_exit_schedule_enabled
                 else []
             )
+            converge_warm_flags = (
+                ["--allow-v9-to-v10-warmstart"] if warm_v9_to_v10 else []
+            )
             train_cmd = _stage_cmd(
                 "scripts/run_v32a_converge.py",
                 "--start-segment",
@@ -718,7 +746,7 @@ def build_pipeline_plan(
                 "--preset",
                 preset_name,
                 "--obs-version",
-                "v9_all_deck",
+                resolved_obs_version,
                 "--deck",
                 "b_red",
                 "--seed-prefix",
@@ -726,6 +754,7 @@ def build_pipeline_plan(
                 "--device",
                 device,
                 *converge_reset_flags,
+                *converge_warm_flags,
                 *extra,
             )
             train_expected = [
@@ -801,6 +830,8 @@ def build_pipeline_plan(
         "amp_bf16": amp,
         "positive_mining": positive_mining_enabled,
         "reset_exit_schedule": reset_exit_schedule_enabled,
+        "obs_version": resolved_obs_version,
+        "allow_v9_to_v10_warmstart": warm_v9_to_v10,
         **fighting,
         "exit_dataset_train_arg": exit_dataset_arg,
         "train_override_flags": list(direct_train_flags),
@@ -834,6 +865,8 @@ def build_pipeline_plan(
         "audit_exit_dataset": audit_enabled,
         "positive_mining": positive_mining_enabled,
         "reset_exit_schedule": reset_exit_schedule_enabled,
+        "obs_version": resolved_obs_version,
+        "allow_v9_to_v10_warmstart": warm_v9_to_v10,
         "defaults": dict(STANDARD_DEFAULTS),
         "resolved": resolved,
         "resolved_config": resolved,
@@ -1064,6 +1097,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="grvc",
     )
     parser.add_argument(
+        "--obs-version",
+        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        default=DEFAULT_OBS_VERSION,
+        help="Entity-token observation layout propagated to training/converge stages.",
+    )
+    parser.add_argument(
+        "--allow-v9-to-v10-warmstart",
+        action="store_true",
+        help=(
+            "Allow v9_all_deck checkpoint warm-start into v10_zero_drop training "
+            "(zero-pads appended group projection columns)."
+        ),
+    )
+    parser.add_argument(
         "--seeds-start",
         type=int,
         default=DEFAULT_SEEDS_START,
@@ -1262,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
             amp_bf16=bool(args.amp_bf16),
             positive_mining=args.positive_mining,
             reset_exit_schedule=args.reset_exit_schedule,
+            obs_version=args.obs_version,
+            allow_v9_to_v10_warmstart=bool(args.allow_v9_to_v10_warmstart),
             loss_terminal_score_coef=args.loss_terminal_score_coef,
             value_v_min=args.value_v_min,
             critic_warmup_updates=args.critic_warmup_updates,

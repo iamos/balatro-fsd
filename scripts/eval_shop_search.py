@@ -1628,7 +1628,7 @@ def main() -> None:
     parser.add_argument("--device", default="mps")
     parser.add_argument(
         "--obs-version",
-        choices=("v7", "v8_physics", "v9_all_deck"),
+        choices=("v7", "v8_physics", "v9_all_deck", "v10_zero_drop"),
         default="v7",
         help="Entity-token version for arena/token buffers.",
     )

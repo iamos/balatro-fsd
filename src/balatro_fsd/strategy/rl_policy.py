@@ -221,6 +221,12 @@ def _pointer_legal_masks(
             at_mask[at] = True
             ent_mask[at][slot] = True
 
+    def bind_static(at: int) -> None:
+        # Rust pointer.rs canonical layout: zero-entity action types set only the
+        # action_type bit (entity_mask remains 0), including RerollBoss (type 16).
+        if 0 <= at < POINTER_NUM_ACTION_TYPES:
+            at_mask[at] = True
+
     def flag(mask_key: str, macro_id: int) -> bool:
         if isinstance(mask, dict) and mask_key in mask:
             return bool(mask.get(mask_key))
@@ -253,15 +259,15 @@ def _pointer_legal_masks(
         return out
 
     if flag("can_select_blind", 0):
-        bind_slot(0, 0)
+        bind_static(0)
     if flag("can_skip_blind", 1):
-        bind_slot(1, 0)
+        bind_static(1)
     if flag("can_cash_out", 2):
-        bind_slot(2, 0)
+        bind_static(2)
     if flag("can_play_hand", 3):
-        bind_slot(3, 0)
+        bind_static(3)
     if flag("can_discard", 4):
-        bind_slot(4, 0)
+        bind_static(4)
 
     shop_items = list(snapshot.get("shop_items") or [])
     vouchers = list(snapshot.get("shop_vouchers") or [])
@@ -309,9 +315,9 @@ def _pointer_legal_masks(
         if slot < 39 and 0 <= idx < len(boosters):
             bind_slot(8, slot)
     if flag("can_reroll", 18):
-        bind_slot(9, 0)
+        bind_static(9)
     if flag("can_next_round", 19):
-        bind_slot(10, 0)
+        bind_static(10)
 
     pack_cards = list(snapshot.get("pack_cards") or [])
     pickable = indices("pickable_pack_indices", "pickable_pack_choices")
@@ -325,7 +331,7 @@ def _pointer_legal_masks(
         if 0 <= idx < min(len(pack_cards), 5):
             bind_slot(11, 39 + idx)
     if flag("can_skip_pack", 25):
-        bind_slot(12, 0)
+        bind_static(12)
 
     jokers = list(snapshot.get("jokers") or [])
     sellable_jokers = indices("sellable_joker_indices")
@@ -393,7 +399,7 @@ def _pointer_legal_masks(
         if 0 <= idx < min(len(consumables), 4):
             bind_slot(15, 27 + idx)
     if flag("can_reroll_boss", 33):
-        bind_slot(16, 0)
+        bind_static(16)
     return at_mask, ent_mask
 
 

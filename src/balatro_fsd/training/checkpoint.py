@@ -1885,6 +1885,11 @@ def load_token_checkpoint(
             "zero_padded_global_columns": [int(GLOBAL_TOKEN_DIM_V8), int(GLOBAL_TOKEN_DIM_V9)],
             "group_dims_from": dict(legacy_group_dims),
             "group_dims_to": dict(GROUP_DIMS_V10),
+            "zero_padded_groups": {
+                name: [int(legacy_group_dims[name]), int(GROUP_DIMS_V10[name])]
+                for name in TOKEN_GROUPS
+                if int(GROUP_DIMS_V10[name]) > int(legacy_group_dims.get(name, 0))
+            },
             "optimizer_reset": True,
         }
     elif upgrade_v8_to_v9:
