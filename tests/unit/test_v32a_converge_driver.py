@@ -8,7 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -423,6 +423,51 @@ class TestV32AConvergeDriver(unittest.TestCase):
             self.assertIn("1.40e-05", txt)
             self.assertNotIn("/Users/", txt)
 
+    def test_dignity_guard_mode_cli_defaults_legacy_and_conflicts(self) -> None:
+        parser = self.mod.build_parser()
+        cases = [
+            ([], "warn", True),
+            (["--dignity-guard-mode", "warn"], "warn", True),
+            (["--dignity-guard-mode", "block"], "block", True),
+            (["--dignity-guard-mode", "off"], "off", False),
+            (["--dignity-guard"], "block", True),
+            (["--no-dignity-guard"], "off", False),
+            (["--dignity-guard", "--dignity-guard-mode", "block"], "block", True),
+            (["--no-dignity-guard", "--dignity-guard-mode", "off"], "off", False),
+        ]
+        for argv, want_mode, want_enabled in cases:
+            with self.subTest(argv=argv):
+                args = parser.parse_args(argv)
+                self.assertEqual(args.dignity_guard_mode, want_mode)
+                self.assertIs(args.dignity_guard, want_enabled)
+                cfg = self.mod._dignity_guard_config_from_args(args)
+                self.assertEqual(cfg["mode"], want_mode)
+                self.assertIs(cfg["enabled"], want_enabled)
+                conv = self.mod.initial_v32a_convergence_state(args)
+                self.assertEqual(conv["dignity_guard_mode"], want_mode)
+                self.assertIs(conv["dignity_guard_enabled"], want_enabled)
+
+        # parse_converge_args resolves the same effective mode (legacy preset path).
+        parsed = self.mod.parse_converge_args(["--preset", "legacy"])
+        self.assertEqual(parsed.dignity_guard_mode, "warn")
+        parsed_block = self.mod.parse_converge_args(
+            ["--preset", "legacy", "--dignity-guard"]
+        )
+        self.assertEqual(parsed_block.dignity_guard_mode, "block")
+
+        # Conflicting explicit combinations fail fast with a clear message.
+        for argv in (
+            ["--dignity-guard", "--dignity-guard-mode", "off"],
+            ["--dignity-guard", "--dignity-guard-mode", "warn"],
+            ["--no-dignity-guard", "--dignity-guard-mode", "block"],
+        ):
+            with self.subTest(conflict=argv):
+                err = io.StringIO()
+                with redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                    parser.parse_args(argv)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertIn("conflicting dignity guard flags", err.getvalue())
+
     def test_dry_run_cli_smoke(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
@@ -435,6 +480,7 @@ class TestV32AConvergeDriver(unittest.TestCase):
         self.assertIn("--critic-mode hl_gauss", out)
         self.assertIn("--play-score-prior-init 10.0", out)
         self.assertIn("--lr-min-frac 0.3", out)
+        self.assertIn("dignity_guard_mode=warn", out)
         self.assertNotIn("--reset-online-state", out)
 
     @unittest.skipUnless(HAS_TORCH, "requires torch")

@@ -214,6 +214,12 @@ class TestCompareCheckpoints(unittest.TestCase):
         self.assertEqual(args.device, "cpu")
         self.assertTrue(args.stop_on_win)
         self.assertFalse(args.promotion_gate)
+        self.assertFalse(args.pure_win_promotion)
+        self.assertFalse(args.two_stage_unseen)
+        self.assertEqual(args.stage2_num_seeds, 1000)
+        self.assertIsNone(args.stage2_seeds_start)
+        self.assertEqual(args.two_stage_borderline_min_pp, -1.0)
+        self.assertEqual(args.two_stage_borderline_max_pp, 4.0)
         self.assertIsNone(args.exit_audit_json)
         self.assertIsNone(args.steering_report)
 
@@ -291,6 +297,7 @@ class TestCompareCheckpoints(unittest.TestCase):
         action_entropy: float = 3.0,
         games: int = 500,
         seed_prefix: str = "TEST_CMP_",
+        seed_start: int = 0,
         wins: int | None = None,
     ) -> dict[str, object]:
         n_wins = (
@@ -300,7 +307,7 @@ class TestCompareCheckpoints(unittest.TestCase):
         )
         seed_outcomes = [
             {
-                "seed": f"{seed_prefix}{idx}",
+                "seed": f"{seed_prefix}{seed_start + idx}",
                 "won": idx < n_wins,
                 "ante": 8.0 if idx < n_wins else 2.0,
             }
@@ -440,6 +447,925 @@ class TestCompareCheckpoints(unittest.TestCase):
         )
         collapse = self.cmp.evaluate_promotion_gate(base, collapse_cand)
         self.assertEqual(collapse["verdict"], "REJECT", collapse)
+
+    def test_pure_win_promotion_downgrades_dignity_to_diagnostic(self) -> None:
+        base = self._gate_result(win_rate_pct=40.0)
+        v39b_like = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+            unique_jokers=10,
+            joker_entropy=2.6,
+            top5_share=0.48,
+        )
+        strict = self.cmp.evaluate_promotion_gate(base, v39b_like)
+        self.assertEqual(strict["verdict"], "REJECT", strict)
+        self.assertFalse(strict["pure_win_promotion"])
+        self.assertEqual(strict["diagnostic_checks"], 0)
+        strict_dignity = next(
+            a for a in strict["axes"] if a["axis"] == "dignity"
+        )
+        self.assertEqual(strict_dignity["status"], "FAIL")
+        self.assertFalse(strict_dignity["diagnostic_only"])
+        self.assertTrue(
+            any(c["status"] == "FAIL" for c in strict_dignity["checks"])
+        )
+
+        pure = self.cmp.evaluate_promotion_gate(
+            base, v39b_like, pure_win_promotion=True
+        )
+        self.assertEqual(pure["verdict"], "PROMOTE", pure)
+        self.assertTrue(pure["pure_win_promotion"])
+        self.assertGreater(pure["diagnostic_checks"], 0)
+        self.assertTrue(pure["diagnostic_reasons"])
+        dignity = next(a for a in pure["axes"] if a["axis"] == "dignity")
+        self.assertEqual(dignity["status"], "DIAGNOSTIC")
+        self.assertTrue(dignity["diagnostic_only"])
+        self.assertTrue(dignity["pure_win_promotion"])
+        non_pass = [
+            c for c in dignity["checks"] if c["status"] != "PASS"
+        ]
+        self.assertTrue(non_pass)
+        for check in non_pass:
+            self.assertEqual(check["status"], "DIAGNOSTIC")
+            self.assertEqual(check["raw_status"], "FAIL")
+            self.assertTrue(check["diagnostic_only"])
+            self.assertIn("[pure-win diagnostic-only]", check["reason"])
+        named = {c["name"]: c for c in dignity["checks"]}
+        for name in (
+            "final_hand_effort_retained",
+            "joker_count_drop",
+            "csell_run_ratio",
+        ):
+            self.assertEqual(named[name]["status"], "DIAGNOSTIC")
+        table = self.cmp.format_promotion_gate(pure)
+        self.assertIn("Pure-win promotion: **ON**", table)
+        self.assertIn("DIAGNOSTIC", table)
+        self.assertIn("diagnostic:", table)
+
+        # Missing effort metrics are also diagnostic-only under pure-win.
+        missing_effort = dict(v39b_like)
+        missing_effort["effort_metrics"] = {}
+        self.assertEqual(
+            self.cmp.evaluate_promotion_gate(base, missing_effort)["verdict"],
+            "REJECT",
+        )
+        pure_missing = self.cmp.evaluate_promotion_gate(
+            base, missing_effort, pure_win_promotion=True
+        )
+        self.assertEqual(pure_missing["verdict"], "PROMOTE", pure_missing)
+        pure_dignity_missing = next(
+            a for a in pure_missing["axes"] if a["axis"] == "dignity"
+        )
+        self.assertTrue(
+            all(
+                c["status"] == "DIAGNOSTIC"
+                for c in pure_dignity_missing["checks"]
+                if c["name"] != "csell_run_ratio"
+            )
+        )
+
+        # Safety remains a hard fail even with --pure-win-promotion.
+        bad_safe = dict(v39b_like)
+        safety = dict(v39b_like["safety"])
+        safety["softlocks"] = 1
+        safety["truncated_games"] = 1
+        bad_safe["safety"] = safety
+        bad_safe["softlocks"] = 1
+        bad_safe["truncated_games"] = 1
+        pure_safety_fail = self.cmp.evaluate_promotion_gate(
+            base, bad_safe, pure_win_promotion=True
+        )
+        self.assertEqual(pure_safety_fail["verdict"], "REJECT", pure_safety_fail)
+        safety_axis = next(
+            a for a in pure_safety_fail["axes"] if a["axis"] == "safety"
+        )
+        self.assertEqual(safety_axis["status"], "FAIL")
+
+        # Other axes (growth/diversity) still reject even with pure-win flag.
+        low_growth = self._gate_result(
+            win_rate_pct=30.0,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+        )
+        self.assertEqual(
+            self.cmp.evaluate_promotion_gate(
+                base, low_growth, pure_win_promotion=True
+            )["verdict"],
+            "REJECT",
+        )
+        low_diversity = self._gate_result(
+            win_rate_pct=45.0,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+            unique_jokers=4,
+            joker_entropy=1.0,
+            top5_share=0.9,
+        )
+        self.assertEqual(
+            self.cmp.evaluate_promotion_gate(
+                base, low_diversity, pure_win_promotion=True
+            )["verdict"],
+            "REJECT",
+        )
+
+        # CLI flag wiring: strict rejects (exit 3), pure-win promotes (exit 0).
+        argv = [
+            "--baseline-ckpt",
+            "base.pt",
+            "--candidate-ckpt",
+            "cand.pt",
+            "--seed-prefix",
+            "UNSEEN_",
+            "--seeds-start",
+            "20000",
+            "--num-seeds",
+            "500",
+            "--promotion-gate",
+            "--json",
+        ]
+        with mock.patch.object(
+            self.cmp, "evaluate_checkpoint", side_effect=[base, v39b_like]
+        ):
+            strict_buf = io.StringIO()
+            with contextlib.redirect_stdout(strict_buf):
+                rc_strict = self.cmp.main(argv)
+        self.assertEqual(rc_strict, 3)
+        strict_payload = json.loads(strict_buf.getvalue())
+        self.assertEqual(strict_payload["promotion_gate"]["verdict"], "REJECT")
+        self.assertFalse(strict_payload["promotion_gate"]["pure_win_promotion"])
+        with mock.patch.object(
+            self.cmp, "evaluate_checkpoint", side_effect=[base, v39b_like]
+        ):
+            pure_buf = io.StringIO()
+            with contextlib.redirect_stdout(pure_buf):
+                rc_pure = self.cmp.main([*argv, "--pure-win-promotion"])
+        self.assertEqual(rc_pure, 0)
+        pure_payload = json.loads(pure_buf.getvalue())
+        self.assertEqual(pure_payload["promotion_gate"]["verdict"], "PROMOTE")
+        self.assertTrue(pure_payload["promotion_gate"]["pure_win_promotion"])
+        self.assertEqual(
+            pure_payload["promotion_gate"]["diagnostic_checks"],
+            pure["diagnostic_checks"],
+        )
+
+    def test_two_stage_stage1_borderline_recommendation(self) -> None:
+        self.assertAlmostEqual(
+            self.cmp.TWO_STAGE_STAGE1_BORDERLINE_MIN_PP, -1.0
+        )
+        self.assertAlmostEqual(
+            self.cmp.TWO_STAGE_STAGE1_BORDERLINE_MAX_PP, 4.0
+        )
+        self.assertEqual(self.cmp.TWO_STAGE_DEFAULT_STAGE2_NUM_SEEDS, 1000)
+        base = self._gate_result(win_rate_pct=40.0, wins=200)
+        cases = [
+            (205, 41.0, True, "expand_stage2"),
+            (220, 44.0, True, "expand_stage2"),
+            (221, 44.2, False, "stage1_sufficient_positive"),
+            (195, 39.0, True, "expand_stage2"),
+            (194, 38.8, False, "stage1_sufficient_negative"),
+        ]
+        for wins, rate, want_borderline, want_rec in cases:
+            with self.subTest(wins=wins):
+                cand = self._gate_result(win_rate_pct=rate, wins=wins)
+                rec = self.cmp.evaluate_two_stage_recommendation(base, cand)
+                self.assertEqual(rec["borderline"], want_borderline)
+                self.assertEqual(rec["recommendation"], want_rec)
+                self.assertEqual(rec["delta_source"], "paired_mcnemar_delta_pp")
+                self.assertAlmostEqual(
+                    rec["delta_pp"], round(rate - 40.0, 4), places=2
+                )
+                self.assertIn("Stage 1 paired delta", rec["guidance"])
+                if want_borderline:
+                    self.assertIn("recommend Stage 2", rec["guidance"])
+                else:
+                    self.assertIn("not required", rec["guidance"])
+
+        # Bounds are configurable and inclusive.
+        cand_plus1 = self._gate_result(win_rate_pct=41.0, wins=205)
+        tight = self.cmp.evaluate_two_stage_recommendation(
+            base,
+            cand_plus1,
+            borderline_min_pp=-0.5,
+            borderline_max_pp=1.0,
+        )
+        self.assertTrue(tight["borderline"])
+        self.assertEqual(tight["borderline_min_pp"], -0.5)
+        self.assertEqual(tight["borderline_max_pp"], 1.0)
+        below = self.cmp.evaluate_two_stage_recommendation(
+            base,
+            self._gate_result(win_rate_pct=39.0, wins=195),
+            borderline_min_pp=-0.5,
+            borderline_max_pp=1.0,
+        )
+        self.assertFalse(below["borderline"])
+        self.assertEqual(below["recommendation"], "stage1_sufficient_negative")
+        with self.assertRaises(ValueError):
+            self.cmp.evaluate_two_stage_recommendation(
+                base, cand_plus1, borderline_min_pp=2.0, borderline_max_pp=1.0
+            )
+
+        # Fallback to win_rate_delta_pp when paired outcomes are unavailable.
+        rec_fallback = self.cmp.evaluate_two_stage_recommendation(
+            base,
+            cand_plus1,
+            statistics={
+                "paired_mcnemar": {"available": False},
+                "win_rate_delta_pp": 1.0,
+            },
+        )
+        self.assertTrue(rec_fallback["borderline"])
+        self.assertEqual(rec_fallback["delta_source"], "win_rate_delta_pp")
+        rec_none = self.cmp.evaluate_two_stage_recommendation(
+            {}, {}, statistics={"paired_mcnemar": {"available": False}}
+        )
+        self.assertFalse(rec_none["borderline"])
+        self.assertEqual(rec_none["recommendation"], "stage1_insufficient_data")
+
+    def test_stage2_adjacent_window_validation_and_registry_flow(self) -> None:
+        from balatro_fsd.review.seed_registry import (
+            SeedWindowRegistry,
+            load_registry_state,
+            lookup_seed_window,
+            record_unseen_window_used_in_state,
+            reserve_unseen_window,
+            reserve_unseen_window_in_state,
+        )
+
+        s1_kwargs = dict(
+            stage1_seeds_start=20000,
+            stage1_num_seeds=500,
+        )
+        # Adjacent unregistered window fails the strict registration contract.
+        reg = SeedWindowRegistry()
+        with self.assertRaises(ValueError):
+            self.cmp.validate_stage2_unseen_window(
+                **s1_kwargs,
+                stage2_seeds_start=20500,
+                stage2_num_seeds=1000,
+                registry=reg,
+                require_registered=True,
+            )
+        # Overlap/precedes Stage 1 is rejected.
+        for bad_start in (20400, 19900, 20000):
+            with self.subTest(bad_start=bad_start):
+                with self.assertRaises(ValueError) as cm:
+                    self.cmp.validate_stage2_unseen_window(
+                        **s1_kwargs,
+                        stage2_seeds_start=bad_start,
+                        stage2_num_seeds=1000,
+                        registry=reg,
+                        require_registered=False,
+                    )
+                self.assertIn("overlaps or precedes", str(cm.exception))
+        # Registered/reserved exact adjacent window passes.
+        reserve_unseen_window(
+            "stage2_reserved", 20500, 1000, registry=reg, reason="test"
+        )
+        self.assertEqual(
+            self.cmp.validate_stage2_unseen_window(
+                **s1_kwargs,
+                stage2_seeds_start=20500,
+                stage2_num_seeds=1000,
+                registry=reg,
+                require_registered=True,
+            ),
+            (20500, 1000),
+        )
+        # Overlap with a different reserved window is rejected.
+        reg_overlap = SeedWindowRegistry()
+        reserve_unseen_window(
+            "other_reserved", 20500, 500, registry=reg_overlap, reason="test"
+        )
+        with self.assertRaises(ValueError) as cm:
+            self.cmp.validate_stage2_unseen_window(
+                **s1_kwargs,
+                stage2_seeds_start=20500,
+                stage2_num_seeds=1000,
+                registry=reg_overlap,
+                require_registered=False,
+            )
+        self.assertIn("overlaps reserved window", str(cm.exception))
+        # Used window cannot be reused.
+        reg.mark_used("stage2_reserved")
+        with self.assertRaises(ValueError) as cm:
+            self.cmp.validate_stage2_unseen_window(
+                **s1_kwargs,
+                stage2_seeds_start=20500,
+                stage2_num_seeds=1000,
+                registry=reg,
+                require_registered=False,
+            )
+        self.assertIn("used window", str(cm.exception))
+
+        # Auto selection picks next non-overlapping adjacent window.
+        sel = self.cmp.select_stage2_unseen_window(
+            **s1_kwargs, stage2_num_seeds=1000, registry=SeedWindowRegistry()
+        )
+        self.assertEqual(sel["seeds_start"], 20500)
+        self.assertEqual(sel["num_seeds"], 1000)
+        self.assertEqual(sel["end"], 21499)
+        self.assertEqual(sel["window"], "UNSEEN_20500..UNSEEN_21499")
+        self.assertEqual(sel["selection"], "next_non_overlapping")
+        # Existing adjacent reserved window is preferred.
+        reg_adj = SeedWindowRegistry()
+        reserve_unseen_window(
+            "adj_reserved", 20500, 1000, registry=reg_adj, reason="test"
+        )
+        sel_adj = self.cmp.select_stage2_unseen_window(
+            **s1_kwargs, stage2_num_seeds=1000, registry=reg_adj
+        )
+        self.assertEqual(sel_adj["seeds_start"], 20500)
+        self.assertEqual(sel_adj["selection"], "existing_reserved_adjacent")
+        # A smaller adjacent reserved window forces the next free window.
+        reg_small = SeedWindowRegistry()
+        reserve_unseen_window(
+            "small_reserved", 20500, 500, registry=reg_small, reason="test"
+        )
+        sel_next = self.cmp.select_stage2_unseen_window(
+            **s1_kwargs, stage2_num_seeds=1000, registry=reg_small
+        )
+        self.assertEqual(sel_next["seeds_start"], 21000)
+        self.assertEqual(sel_next["end"], 21999)
+
+        # In-memory preparation reserves but never writes files.
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "unseen_state.json"
+            official = record_unseen_window_used_in_state(
+                state, seeds_start=20000, num_seeds=500
+            )
+            self.assertEqual(official["status"], "used")
+            before = state.read_text(encoding="utf-8")
+            prep = self.cmp.prepare_stage2_unseen_window(
+                **s1_kwargs,
+                stage2_num_seeds=1000,
+                state_path=state,
+            )
+            self.assertTrue(prep["window"]["newly_reserved"])
+            self.assertEqual(prep["window"]["registration"], "reserved_by_compare")
+            self.assertEqual(prep["window"]["name"], "two_stage_unseen_stage2_20500_21499")
+            self.assertEqual(state.read_text(encoding="utf-8"), before)
+            used = self.cmp.commit_stage2_unseen_window_used(prep)
+            self.assertEqual(used["status"], "used")
+            loaded = load_registry_state(state)
+            self.assertEqual(
+                loaded.lookup(official["name"])["status"], "used"
+            )
+            self.assertEqual(
+                loaded.lookup("two_stage_unseen_stage2_20500_21499")["status"],
+                "used",
+            )
+
+            # Pre-reserved Stage 2 window uses existing registration.
+            state2 = Path(td) / "unseen_state_reserved.json"
+            record_unseen_window_used_in_state(
+                state2, seeds_start=20000, num_seeds=500
+            )
+            reserve_unseen_window_in_state(
+                state2, "manual_stage2", 20500, 1000, reason="pre-reserved"
+            )
+            prep2 = self.cmp.prepare_stage2_unseen_window(
+                **s1_kwargs,
+                stage2_num_seeds=1000,
+                state_path=state2,
+            )
+            self.assertEqual(prep2["window"]["name"], "manual_stage2")
+            self.assertEqual(
+                prep2["window"]["registration"], "existing_registered"
+            )
+            self.assertFalse(prep2["window"]["newly_reserved"])
+            used2 = self.cmp.commit_stage2_unseen_window_used(prep2)
+            self.assertEqual(used2["status"], "used")
+            self.assertEqual(
+                lookup_seed_window(
+                    "official_unseen_500",
+                    registry=load_registry_state(state2),
+                )["status"],
+                "used",
+            )
+
+    def test_two_stage_combined_merge_mcnemar_and_wilson_math(self) -> None:
+        s1_base = self._gate_result(
+            win_rate_pct=40.0,
+            mean_ante=5.0,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=200,
+        )
+        s1_cand = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=210,
+        )
+        s2_base = self._gate_result(
+            win_rate_pct=40.0,
+            mean_ante=5.5,
+            games=1000,
+            seed_prefix="UNSEEN_",
+            seed_start=20500,
+            wins=400,
+        )
+        s2_cand = self._gate_result(
+            win_rate_pct=43.0,
+            mean_ante=5.6,
+            games=1000,
+            seed_prefix="UNSEEN_",
+            seed_start=20500,
+            wins=430,
+        )
+        combined_base, combined_cand = (
+            self.cmp.merge_two_stage_checkpoint_results(
+                s1_base, s1_cand, s2_base, s2_cand
+            )
+        )
+        self.assertEqual(combined_base["games"], 1500)
+        self.assertEqual(combined_base["wins"], 600)
+        self.assertEqual(combined_cand["wins"], 640)
+        self.assertEqual(len(combined_base["seed_outcomes"]), 1500)
+        self.assertEqual(len(combined_cand["seed_outcomes"]), 1500)
+        self.assertAlmostEqual(combined_base["win_rate_pct"], 40.0, places=2)
+        self.assertAlmostEqual(
+            combined_cand["win_rate_pct"], 42.67, places=2
+        )
+        self.assertAlmostEqual(
+            combined_base["mean_ante"],
+            round((5.0 * 500 + 5.5 * 1000) / 1500.0, 3),
+            places=6,
+        )
+        stats = self.cmp.compute_promotion_statistics(
+            combined_base, combined_cand
+        )
+        mcn = stats["paired_mcnemar"]
+        self.assertTrue(mcn["available"])
+        self.assertEqual(mcn["n11_both_win"], 600)
+        self.assertEqual(mcn["n01_baseline_loss_candidate_win"], 40)
+        self.assertEqual(mcn["n10_baseline_win_candidate_loss"], 0)
+        self.assertEqual(mcn["n00_both_lose"], 860)
+        self.assertEqual(mcn["discordant_pairs"], 40)
+        self.assertAlmostEqual(
+            mcn["exact_p_value"],
+            round(self.cmp.mcnemar_exact_p_value(40, 0), 12),
+            places=12,
+        )
+        self.assertAlmostEqual(mcn["delta_pp"], 2.6667, places=3)
+        wilson = stats["wilson_95"]
+        self.assertTrue(wilson["available"])
+        delta_ci = wilson["paired_delta"]
+        self.assertAlmostEqual(delta_ci["delta_pp"], 2.6667, places=3)
+        self.assertLess(delta_ci["low_pp"], delta_ci["delta_pp"])
+        self.assertGreater(delta_ci["high_pp"], delta_ci["delta_pp"])
+        gate = self.cmp.evaluate_promotion_gate(combined_base, combined_cand)
+        self.assertEqual(gate["verdict"], "PROMOTE", gate)
+        self.assertTrue(gate["statistics"]["sample_size_ok"])
+        self.assertEqual(gate["statistics"]["baseline_games"], 1500)
+        self.assertEqual(gate["statistics"]["candidate_games"], 1500)
+        self.assertEqual(gate["paired_mcnemar"]["discordant_pairs"], 40)
+
+        # Overlapping stage2 seeds / mismatched counts are rejected.
+        overlap = self._gate_result(
+            win_rate_pct=41.0,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+        )
+        with self.assertRaises(ValueError):
+            self.cmp.merge_two_stage_checkpoint_results(
+                s1_base, s1_cand, overlap, overlap
+            )
+        no_outcomes = dict(s2_base)
+        no_outcomes.pop("seed_outcomes", None)
+        with self.assertRaises(ValueError):
+            self.cmp.merge_two_stage_checkpoint_results(
+                s1_base, s1_cand, no_outcomes, s2_cand
+            )
+
+    def test_two_stage_pure_win_vs_strict_combined_gate(self) -> None:
+        s1_base = self._gate_result(
+            win_rate_pct=40.0,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=200,
+        )
+        s1_cand = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=210,
+        )
+        s2_base = self._gate_result(
+            win_rate_pct=40.0,
+            games=1000,
+            seed_prefix="UNSEEN_",
+            seed_start=20500,
+            wins=400,
+        )
+        s2_cand = self._gate_result(
+            win_rate_pct=43.0,
+            mean_ante=5.1,
+            effort_retained=0.30,
+            joker_drop=1.041,
+            csell_ratio=0.518,
+            games=1000,
+            seed_prefix="UNSEEN_",
+            seed_start=20500,
+            wins=430,
+        )
+        combined_base, combined_cand = (
+            self.cmp.merge_two_stage_checkpoint_results(
+                s1_base, s1_cand, s2_base, s2_cand
+            )
+        )
+        strict = self.cmp.evaluate_promotion_gate(combined_base, combined_cand)
+        self.assertEqual(strict["verdict"], "REJECT", strict)
+        pure = self.cmp.evaluate_promotion_gate(
+            combined_base, combined_cand, pure_win_promotion=True
+        )
+        self.assertEqual(pure["verdict"], "PROMOTE", pure)
+        self.assertGreater(pure["diagnostic_checks"], 0)
+        self.assertEqual(pure["statistics"]["baseline_games"], 1500)
+
+    def test_two_stage_cli_borderline_expansion_combined_stats_and_state(self) -> None:
+        from balatro_fsd.review.seed_registry import load_registry_state
+
+        s1_base = self._gate_result(
+            win_rate_pct=40.0,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=200,
+        )
+        s1_cand = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=210,
+        )
+        s2_base = self._gate_result(
+            win_rate_pct=40.0,
+            games=1000,
+            seed_prefix="UNSEEN_",
+            seed_start=20500,
+            wins=400,
+        )
+        s2_cand = self._gate_result(
+            win_rate_pct=43.0,
+            mean_ante=5.1,
+            games=1000,
+            seed_prefix="UNSEEN_",
+            seed_start=20500,
+            wins=430,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "unseen_registry_state.json"
+            calls: list[tuple[str, int, int]] = []
+
+            def fake_eval(*, checkpoint, **kwargs):
+                calls.append(
+                    (
+                        str(checkpoint),
+                        int(kwargs["seeds_start"]),
+                        int(kwargs["num_seeds"]),
+                    )
+                )
+                return [s1_base, s1_cand, s2_base, s2_cand][len(calls) - 1]
+
+            argv = [
+                "--baseline-ckpt",
+                "base.pt",
+                "--candidate-ckpt",
+                "cand.pt",
+                "--seed-prefix",
+                "UNSEEN_",
+                "--seeds-start",
+                "20000",
+                "--num-seeds",
+                "500",
+                "--promotion-gate",
+                "--two-stage-unseen",
+                "--unseen-registry-state",
+                str(state),
+                "--json",
+            ]
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=fake_eval
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = self.cmp.main(argv)
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(
+                calls,
+                [
+                    ("base.pt", 20000, 500),
+                    ("cand.pt", 20000, 500),
+                    ("base.pt", 20500, 1000),
+                    ("cand.pt", 20500, 1000),
+                ],
+            )
+            two = payload["promotion_gate"]["two_stage_unseen"]
+            self.assertEqual(two["final_scope"], "combined_stage1_plus_stage2")
+            self.assertTrue(two["stage1"]["borderline"])
+            self.assertEqual(two["stage1"]["recommendation"], "expand_stage2")
+            self.assertAlmostEqual(two["stage1"]["delta_pp"], 2.0, places=2)
+            self.assertEqual(
+                two["stage1"]["statistics"]["baseline_games"], 500
+            )
+            s2 = two["stage2"]
+            self.assertTrue(s2["executed"])
+            self.assertEqual(s2["window"], "UNSEEN_20500..UNSEEN_21499")
+            self.assertEqual(s2["seeds_start"], 20500)
+            self.assertEqual(s2["num_seeds"], 1000)
+            self.assertEqual(
+                s2["window_name"], "two_stage_unseen_stage2_20500_21499"
+            )
+            self.assertEqual(s2["registration"], "reserved_by_compare")
+            self.assertTrue(s2["newly_reserved"])
+            self.assertEqual(s2["registry_status"], "used")
+            self.assertAlmostEqual(s2["delta_pp"], 3.0, places=2)
+            self.assertEqual(s2["statistics"]["baseline_games"], 1000)
+            combined = two["combined"]
+            self.assertEqual(combined["games"], 1500)
+            self.assertEqual(combined["baseline_wins"], 600)
+            self.assertEqual(combined["candidate_wins"], 640)
+            self.assertEqual(combined["verdict"], "PROMOTE")
+            self.assertAlmostEqual(combined["delta_pp"], 2.6667, places=3)
+            gate = payload["promotion_gate"]
+            self.assertEqual(gate["verdict"], "PROMOTE")
+            self.assertEqual(gate["statistics"]["baseline_games"], 1500)
+            self.assertEqual(gate["statistics"]["candidate_games"], 1500)
+            self.assertEqual(
+                gate["statistics"]["paired_mcnemar"]["discordant_pairs"], 40
+            )
+            self.assertTrue(gate["statistics"]["wilson_95"]["available"])
+            self.assertEqual(
+                gate["registry_state"]["window"],
+                "two_stage_unseen_stage2_20500_21499",
+            )
+            self.assertEqual(gate["registry_state"]["status"], "used")
+            self.assertEqual(payload["two_stage_unseen"], two)
+            self.assertEqual(payload["combined"]["baseline"]["games"], 1500)
+            self.assertEqual(payload["combined"]["candidate"]["games"], 1500)
+            loaded = load_registry_state(state)
+            self.assertEqual(
+                loaded.lookup("official_unseen_500")["status"], "used"
+            )
+            self.assertEqual(
+                loaded.lookup("two_stage_unseen_stage2_20500_21499")["status"],
+                "used",
+            )
+
+            # Explicit adjacent start works with same state only if fresh;
+            # auto-selection with no state file mutates no files.
+            calls2: list[tuple[str, int, int]] = []
+
+            def fake_eval2(*, checkpoint, **kwargs):
+                calls2.append(
+                    (
+                        str(checkpoint),
+                        int(kwargs["seeds_start"]),
+                        int(kwargs["num_seeds"]),
+                    )
+                )
+                return [s1_base, s1_cand, s2_base, s2_cand][len(calls2) - 1]
+
+            argv_nostate = [
+                "--baseline-ckpt",
+                "base.pt",
+                "--candidate-ckpt",
+                "cand.pt",
+                "--seed-prefix",
+                "UNSEEN_",
+                "--seeds-start",
+                "20000",
+                "--num-seeds",
+                "500",
+                "--promotion-gate",
+                "--two-stage-unseen",
+                "--stage2-seeds-start",
+                "20500",
+                "--json",
+            ]
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=fake_eval2
+            ):
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    rc2 = self.cmp.main(argv_nostate)
+            self.assertEqual(rc2, 0)
+            payload2 = json.loads(buf2.getvalue())
+            s2_2 = payload2["two_stage_unseen"]["stage2"]
+            self.assertTrue(s2_2["executed"])
+            self.assertEqual(s2_2["seeds_start"], 20500)
+            self.assertEqual(s2_2["selection"], "explicit")
+            self.assertEqual(s2_2["registration"], "reserved_by_compare")
+            self.assertNotIn("registry_state", payload2["promotion_gate"])
+            self.assertEqual(len(calls2), 4)
+
+    def test_two_stage_cli_non_borderline_guidance_and_stage1_only_default(self) -> None:
+        s1_base = self._gate_result(
+            win_rate_pct=40.0,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=200,
+        )
+        s1_cand = self._gate_result(
+            win_rate_pct=50.0,
+            mean_ante=5.2,
+            games=500,
+            seed_prefix="UNSEEN_",
+            seed_start=20000,
+            wins=250,
+        )
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            base_argv = [
+                "--baseline-ckpt",
+                "base.pt",
+                "--candidate-ckpt",
+                "cand.pt",
+                "--seed-prefix",
+                "UNSEEN_",
+                "--seeds-start",
+                "20000",
+                "--num-seeds",
+                "500",
+                "--promotion-gate",
+            ]
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=[s1_base, s1_cand]
+            ) as eval_mock:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = self.cmp.main(
+                        [
+                            *base_argv,
+                            "--two-stage-unseen",
+                            "--unseen-registry-state",
+                            str(state),
+                        ]
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(eval_mock.call_count, 2)
+            text = buf.getvalue()
+            self.assertIn("Two-Stage Unseen Evaluation", text)
+            self.assertIn("Stage 1 paired delta +10.00pp", text)
+            self.assertIn("stage1_sufficient_positive", text)
+            self.assertIn("not required", text)
+            self.assertIn("Stage 2: not executed", text)
+            self.assertIn("Final scope: stage1", text)
+            state_payload = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(
+                {
+                    w["name"]
+                    for w in state_payload["windows"]
+                    if w["status"] == "used"
+                },
+                {"official_unseen_500"},
+            )
+
+            # JSON non-borderline payload guidance metadata.
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=[s1_base, s1_cand]
+            ) as eval_mock:
+                buf_json = io.StringIO()
+                with contextlib.redirect_stdout(buf_json):
+                    rc_json = self.cmp.main(
+                        [*base_argv, "--two-stage-unseen", "--json"]
+                    )
+            self.assertEqual(rc_json, 0)
+            self.assertEqual(eval_mock.call_count, 2)
+            payload = json.loads(buf_json.getvalue())
+            self.assertFalse(payload["two_stage_unseen"]["stage2"]["executed"])
+            self.assertEqual(
+                payload["two_stage_unseen"]["stage1"]["recommendation"],
+                "stage1_sufficient_positive",
+            )
+            self.assertEqual(payload["two_stage_unseen"]["final_scope"], "stage1")
+
+            # Stage1-only default (flag off) is completely unchanged.
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=[s1_base, s1_cand]
+            ) as eval_mock:
+                buf_default = io.StringIO()
+                with contextlib.redirect_stdout(buf_default):
+                    rc_default = self.cmp.main([*base_argv, "--json"])
+            self.assertEqual(rc_default, 0)
+            self.assertEqual(eval_mock.call_count, 2)
+            default_payload = json.loads(buf_default.getvalue())
+            self.assertNotIn("two_stage_unseen", default_payload)
+            self.assertNotIn(
+                "two_stage_unseen", default_payload["promotion_gate"]
+            )
+
+    def test_two_stage_cli_validation_rejects_invalid_configs(self) -> None:
+        from balatro_fsd.review.seed_registry import reserve_unseen_window_in_state
+
+        # Requires --promotion-gate.
+        argv = [
+            "--baseline-ckpt",
+            "base.pt",
+            "--candidate-ckpt",
+            "cand.pt",
+            "--seed-prefix",
+            "UNSEEN_",
+            "--seeds-start",
+            "20000",
+            "--num-seeds",
+            "500",
+            "--two-stage-unseen",
+        ]
+        with mock.patch.object(self.cmp, "evaluate_checkpoint") as eval_mock:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = self.cmp.main(argv)
+        self.assertEqual(rc, 2)
+        eval_mock.assert_not_called()
+        self.assertIn("--promotion-gate", err.getvalue())
+
+        # Non-official Stage1 window is rejected even if registered.
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "alt_state.json"
+            reserve_unseen_window_in_state(
+                state, "alt_500", 20500, 500, reason="test"
+            )
+            with mock.patch.object(self.cmp, "evaluate_checkpoint") as eval_mock:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc_alt = self.cmp.main(
+                        [
+                            "--baseline-ckpt",
+                            "base.pt",
+                            "--candidate-ckpt",
+                            "cand.pt",
+                            "--seed-prefix",
+                            "UNSEEN_",
+                            "--seeds-start",
+                            "20500",
+                            "--num-seeds",
+                            "500",
+                            "--promotion-gate",
+                            "--two-stage-unseen",
+                            "--unseen-registry-state",
+                            str(state),
+                        ]
+                    )
+            self.assertEqual(rc_alt, 2)
+            eval_mock.assert_not_called()
+            self.assertIn("official Unseen-500", err.getvalue())
+
+        base_argv = [
+            "--baseline-ckpt",
+            "base.pt",
+            "--candidate-ckpt",
+            "cand.pt",
+            "--seed-prefix",
+            "UNSEEN_",
+            "--seeds-start",
+            "20000",
+            "--num-seeds",
+            "500",
+            "--promotion-gate",
+            "--two-stage-unseen",
+        ]
+        # Invalid stage2 num / bounds / overlapping explicit window rejected
+        # before any checkpoint evaluation.
+        for extra, needle in (
+            (["--stage2-num-seeds", "0"], "stage2-num-seeds"),
+            (
+                ["--two-stage-borderline-min-pp", "5.0",
+                 "--two-stage-borderline-max-pp", "1.0"],
+                "borderline",
+            ),
+            (["--stage2-seeds-start", "20400"], "overlaps or precedes"),
+        ):
+            with self.subTest(extra=extra):
+                with mock.patch.object(
+                    self.cmp, "evaluate_checkpoint"
+                ) as eval_mock:
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        rc_bad = self.cmp.main([*base_argv, *extra])
+                self.assertEqual(rc_bad, 2)
+                eval_mock.assert_not_called()
+                self.assertIn(needle, err.getvalue())
 
     def test_wilson_and_paired_mcnemar_numerical_correctness(self) -> None:
         ci = self.cmp.wilson_confidence_interval(40, 100)
