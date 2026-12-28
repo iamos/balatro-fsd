@@ -793,7 +793,12 @@ def finalize_rollout_gae_public(
         actions_arr is not None
         and (gae_lambda_combat is not None or gae_lambda_macro is not None)
     )
-    if not public_baseline and not transition_split and gae_lambda_combat is None and gae_lambda_macro is None:
+    if (
+        not public_baseline
+        and not transition_split
+        and gae_lambda_combat is None
+        and gae_lambda_macro is None
+    ):
         # Exact legacy path (collector finalizer) when no new behavior is requested.
         adv, ret, stats = finalize_rollout_gae(
             buffer,
