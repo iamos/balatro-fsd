@@ -463,6 +463,16 @@ class TestCompareCheckpoints(unittest.TestCase):
             self.cmp.mcnemar_exact_p_value(2, 0), 0.5, places=9
         )
         self.assertEqual(self.cmp.mcnemar_exact_p_value(5, 5), 1.0)
+        # Discordant totals >= 1024 must not overflow float(2**total).
+        self.assertEqual(self.cmp.mcnemar_exact_p_value(512, 512), 1.0)
+        self.assertEqual(self.cmp.mcnemar_exact_p_value(600, 600), 1.0)
+        self.assertEqual(self.cmp.mcnemar_exact_p_value(1000, 1000), 1.0)
+        for b, c in ((1200, 0), (100, 1100), (900, 300), (1024, 1)):
+            with self.subTest(b=b, c=c):
+                p = self.cmp.mcnemar_exact_p_value(b, c)
+                self.assertIsInstance(p, float)
+                self.assertGreaterEqual(p, 0.0)
+                self.assertLessEqual(p, 1.0)
 
         base = self._gate_result(win_rate_pct=40.0)
         cand = self._gate_result(win_rate_pct=42.0)
@@ -506,7 +516,9 @@ class TestCompareCheckpoints(unittest.TestCase):
                         "--candidate-ckpt",
                         "cand.pt",
                         "--seed-prefix",
-                        "TEST_CMP_",
+                        "UNSEEN_",
+                        "--seeds-start",
+                        "20000",
                         "--num-seeds",
                         "499",
                         "--promotion-gate",
@@ -596,6 +608,30 @@ class TestCompareCheckpoints(unittest.TestCase):
                     any(c["status"] == "FAIL" for c in safety_axis["checks"])
                 )
 
+        # Alias bypass forbidden: leaving one softlocks/truncated alias is not enough.
+        for missing_alias, kept_alias in (
+            ("softlocks", "truncated_games"),
+            ("truncated_games", "softlocks"),
+        ):
+            with self.subTest(missing_alias=missing_alias):
+                no_alias = dict(cand)
+                safety = dict(cand["safety"])
+                safety.pop(missing_alias, None)
+                no_alias["safety"] = safety
+                no_alias.pop(missing_alias, None)
+                self.assertIn(kept_alias, safety)
+                gate = self.cmp.evaluate_promotion_gate(base, no_alias)
+                self.assertEqual(gate["verdict"], "REJECT", gate)
+                check = next(
+                    c
+                    for a in gate["axes"]
+                    if a["axis"] == "safety"
+                    for c in a["checks"]
+                    if c["name"] == "softlocks_truncated"
+                )
+                self.assertEqual(check["status"], "FAIL")
+                self.assertIn("alias bypass", check["reason"])
+
         # Nonzero safety values -> hard REJECT.
         for field, value in (
             ("refused_actions", 1),
@@ -641,6 +677,43 @@ class TestCompareCheckpoints(unittest.TestCase):
                     if c["name"] == "sla"
                 )
                 self.assertEqual(sla_check["status"], "FAIL")
+
+        # Missing required latency SLA must hard FAIL, never SKIP/PROMOTE.
+        def _without_fields(result, *fields):
+            out = dict(result)
+            safety = dict(result["safety"])
+            for key in fields:
+                safety.pop(key, None)
+                out.pop(key, None)
+            out["safety"] = safety
+            return out
+
+        for fields in (
+            ("latency_p95_ms",),
+            ("latency_p95_ms", "sla", "sla_passed"),
+        ):
+            with self.subTest(missing_fields=fields):
+                no_sla = _without_fields(cand, *fields)
+                gate = self.cmp.evaluate_promotion_gate(base, no_sla)
+                self.assertEqual(gate["verdict"], "REJECT", gate)
+                sla_check = next(
+                    c
+                    for a in gate["axes"]
+                    if a["axis"] == "safety"
+                    for c in a["checks"]
+                    if c["name"] == "sla"
+                )
+                self.assertEqual(sla_check["status"], "FAIL")
+                self.assertNotEqual(sla_check["status"], "SKIP")
+                self.assertIn("missing", sla_check["reason"])
+
+        safe_gate = self.cmp.evaluate_promotion_gate(base, cand)
+        safety_axis = next(
+            a for a in safe_gate["axes"] if a["axis"] == "safety"
+        )
+        self.assertTrue(
+            all(c["status"] in ("PASS", "FAIL") for c in safety_axis["checks"])
+        )
 
     def test_promotion_gate_aux_files_and_main_output(self) -> None:
         base = self._gate_result(win_rate_pct=40.0)
@@ -723,7 +796,9 @@ class TestCompareCheckpoints(unittest.TestCase):
                             "--candidate-ckpt",
                             "cand.pt",
                             "--seed-prefix",
-                            "TEST_CMP_",
+                            "UNSEEN_",
+                            "--seeds-start",
+                            "20000",
                             "--num-seeds",
                             "500",
                             "--promotion-gate",
@@ -828,6 +903,226 @@ class TestCompareCheckpoints(unittest.TestCase):
         eval_mock.assert_not_called()
         self.assertIn("overlaps", err.getvalue())
 
+    def test_promotion_gate_strict_namespace_and_persistent_state(self) -> None:
+        from balatro_fsd.review.seed_registry import (
+            UNSEEN_OFFICIAL_WINDOW_NAME,
+            lookup_seed_window,
+            reserve_unseen_window_in_state,
+        )
+
+        base = self._gate_result(win_rate_pct=40.0)
+        promote_cand = self._gate_result(
+            win_rate_pct=42.0,
+            mean_ante=5.1,
+            effort_retained=0.52,
+            joker_drop=0.18,
+            csell_ratio=0.09,
+            unique_jokers=10,
+            joker_entropy=2.6,
+            top5_share=0.48,
+        )
+        base_argv = [
+            "--baseline-ckpt",
+            "base.pt",
+            "--candidate-ckpt",
+            "cand.pt",
+            "--num-seeds",
+            "500",
+            "--promotion-gate",
+        ]
+
+        # Gate-time strict namespace/window contract rejects legacy/arbitrary/
+        # unregistered/sub-window/reserved-overlap selections before eval.
+        for prefix, start, needle in (
+            ("", 20000, "dedicated UNSEEN_"),
+            ("TEST_CMP_", 20000, "dedicated UNSEEN_"),
+            ("GOLD_BENCH_", 0, "dedicated UNSEEN_"),
+            ("EXIT_TRAIN_", 6000, "dedicated UNSEEN_"),
+            ("UNSEEN_", 20500, "not registered"),
+            ("UNSEEN_", 18000, "overlaps"),
+            ("UNSEEN_", 0, "overlaps"),
+        ):
+            with mock.patch.object(self.cmp, "evaluate_checkpoint") as eval_mock:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = self.cmp.main(
+                        [
+                            *base_argv,
+                            "--seed-prefix",
+                            prefix,
+                            "--seeds-start",
+                            str(start),
+                        ]
+                    )
+            with self.subTest(prefix=prefix, start=start):
+                self.assertEqual(rc, 2)
+                eval_mock.assert_not_called()
+                self.assertIn(needle, err.getvalue())
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state = tmp / "unseen_registry_state.json"
+            argv = [
+                *base_argv,
+                "--seed-prefix",
+                "UNSEEN_",
+                "--seeds-start",
+                "20000",
+                "--unseen-registry-state",
+                str(state),
+            ]
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=[base, promote_cand]
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = self.cmp.main([*argv, "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["promotion_gate"]["verdict"], "PROMOTE")
+            self.assertEqual(
+                payload["promotion_gate"]["registry_state"]["window"],
+                UNSEEN_OFFICIAL_WINDOW_NAME,
+            )
+            self.assertTrue(state.exists())
+            state_payload = json.loads(state.read_text(encoding="utf-8"))
+            used_names = {
+                w["name"]
+                for w in state_payload["windows"]
+                if w["status"] == "used"
+            }
+            self.assertEqual(used_names, {UNSEEN_OFFICIAL_WINDOW_NAME})
+            # Default in-code registry is never mutated by CLI state runs.
+            self.assertEqual(
+                lookup_seed_window(UNSEEN_OFFICIAL_WINDOW_NAME)["status"],
+                "reserved",
+            )
+
+            # Reusing the used official window in same state file fails fast.
+            before = state.read_bytes()
+            with mock.patch.object(self.cmp, "evaluate_checkpoint") as eval_mock:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc_reuse = self.cmp.main([*argv, "--json"])
+            self.assertEqual(rc_reuse, 2)
+            eval_mock.assert_not_called()
+            self.assertIn("used", err.getvalue())
+            self.assertEqual(state.read_bytes(), before)
+
+            # Reserve next fresh UNSEEN window in persistent state; existing
+            # used official entry is preserved (no-clobber) and new window runs.
+            reserve_unseen_window_in_state(
+                state, "unseen_500_v2", 20500, 500, reason="v2"
+            )
+            argv_v2 = [
+                "--baseline-ckpt",
+                "base.pt",
+                "--candidate-ckpt",
+                "cand.pt",
+                "--seed-prefix",
+                "UNSEEN_",
+                "--seeds-start",
+                "20500",
+                "--num-seeds",
+                "500",
+                "--promotion-gate",
+                "--unseen-registry-state",
+                str(state),
+                "--json",
+            ]
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=[base, promote_cand]
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc_v2 = self.cmp.main(argv_v2)
+            self.assertEqual(rc_v2, 0)
+            state_payload2 = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(
+                {
+                    w["name"]
+                    for w in state_payload2["windows"]
+                    if w["status"] == "used"
+                },
+                {UNSEEN_OFFICIAL_WINDOW_NAME, "unseen_500_v2"},
+            )
+
+            # Failed evaluation does not create/mutate state file.
+            fresh_state = tmp / "failed_state.json"
+            with mock.patch.object(
+                self.cmp,
+                "evaluate_checkpoint",
+                side_effect=ValueError("simulated eval failure"),
+            ):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc_fail = self.cmp.main(
+                        [
+                            *base_argv,
+                            "--seed-prefix",
+                            "UNSEEN_",
+                            "--seeds-start",
+                            "20000",
+                            "--unseen-registry-state",
+                            str(fresh_state),
+                        ]
+                    )
+            self.assertEqual(rc_fail, 2)
+            self.assertFalse(fresh_state.exists())
+
+            # Invalid state file rejected and never overwritten.
+            bad_state = tmp / "bad_state.json"
+            bad_state.write_text("{bad-json", encoding="utf-8")
+            with mock.patch.object(self.cmp, "evaluate_checkpoint") as eval_mock:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc_bad = self.cmp.main(
+                        [
+                            *base_argv,
+                            "--seed-prefix",
+                            "UNSEEN_",
+                            "--seeds-start",
+                            "20000",
+                            "--unseen-registry-state",
+                            str(bad_state),
+                        ]
+                    )
+            self.assertEqual(rc_bad, 2)
+            eval_mock.assert_not_called()
+            self.assertEqual(bad_state.read_text(encoding="utf-8"), "{bad-json")
+
+        # Non-promotion legacy comparisons stay backward compatible.
+        for prefix, start in (
+            ("GOLD_BENCH_", 0),
+            ("TEST_CMP_", 0),
+            ("EXIT_TRAIN_", 16000),
+            ("UNSEEN_", 20000),
+        ):
+            with self.subTest(non_promotion_prefix=prefix):
+                with mock.patch.object(
+                    self.cmp,
+                    "evaluate_checkpoint",
+                    side_effect=[base, promote_cand],
+                ) as eval_mock:
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = self.cmp.main(
+                            [
+                                "--baseline-ckpt",
+                                "base.pt",
+                                "--candidate-ckpt",
+                                "cand.pt",
+                                "--seed-prefix",
+                                prefix,
+                                "--seeds-start",
+                                str(start),
+                                "--num-seeds",
+                                "50",
+                            ]
+                        )
+                self.assertEqual(rc, 0)
+                self.assertEqual(eval_mock.call_count, 2)
+
     def test_holdout_prefixes_are_blocked(self) -> None:
         for bad in (
             "SEALED_HOLDOUT2_",
@@ -895,6 +1190,33 @@ class TestCompareCheckpoints(unittest.TestCase):
         drop = result["effort_metrics"]["joker_count_drop"]
         self.assertAlmostEqual(drop["mean"], 0.5, places=6)
         self.assertAlmostEqual(drop["lt_0.5_ratio"], 0.5, places=6)
+        safety_result = self.cmp.summarize_checkpoint_result(
+            outcomes,
+            records,
+            safety={
+                "refused_actions": 0,
+                "softlocks": 0,
+                "truncated_games": 0,
+                "nan_count": 0,
+                "inf_count": 0,
+                "latency_p95_ms": 5.0,
+                "sla": {"passed": True},
+                "sla_passed": True,
+            },
+        )
+        for key in (
+            "refused_actions",
+            "softlocks",
+            "truncated_games",
+            "nan_count",
+            "inf_count",
+            "latency_p95_ms",
+            "sla",
+            "sla_passed",
+        ):
+            self.assertIn(key, safety_result)
+        self.assertIs(safety_result["sla_passed"], True)
+        self.assertEqual(safety_result["refused_actions"], 0)
         # Holdout seeds are rejected even if passed through synthetic records.
         with self.assertRaises(ValueError):
             self.cmp.summarize_checkpoint_result(

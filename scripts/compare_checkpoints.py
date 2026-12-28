@@ -22,6 +22,7 @@ import re
 import statistics
 import sys
 from collections.abc import Mapping
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,9 @@ from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
 from balatro_fsd.review.seed_registry import (  # noqa: E402
     UNSEEN_PREFIX,
     UNSEEN_PROMOTION_MIN_GAMES,
+    SeedWindowRegistry,
+    load_registry_state,
+    record_unseen_window_used_in_state,
     validate_eval_seed_window,
     validate_promotion_seed_window,
 )
@@ -142,13 +146,18 @@ def validate_compare_seed_window(
     num_seeds: int,
     *,
     promotion_gate: bool = False,
+    registry: SeedWindowRegistry | None = None,
 ) -> None:
     """Validate compare seed namespace/window; UNSEEN_ uses the registry."""
     prefix = validate_compare_seed_prefix(seed_prefix)
     if promotion_gate:
-        validate_promotion_seed_window(prefix, seeds_start, num_seeds)
+        validate_promotion_seed_window(
+            prefix, seeds_start, num_seeds, registry=registry
+        )
     elif prefix == UNSEEN_PREFIX:
-        validate_eval_seed_window(prefix, seeds_start, num_seeds)
+        validate_eval_seed_window(
+            prefix, seeds_start, num_seeds, registry=registry
+        )
 
 
 def _finite(value: Any) -> float | None:
@@ -228,7 +237,11 @@ def wilson_confidence_interval(
 
 
 def mcnemar_exact_p_value(discordant_b: int, discordant_c: int) -> float:
-    """Exact two-sided paired McNemar p-value from discordant pair counts."""
+    """Exact two-sided paired McNemar p-value from discordant pair counts.
+
+    Uses arbitrary-precision integer arithmetic + Fraction so discordant totals
+    >= 1024 (where ``float(2**total)`` would overflow) stay exact and safe.
+    """
     b = int(discordant_b)
     c = int(discordant_c)
     if b < 0 or c < 0:
@@ -237,7 +250,10 @@ def mcnemar_exact_p_value(discordant_b: int, discordant_c: int) -> float:
     if total == 0:
         return 1.0
     tail = sum(math.comb(total, k) for k in range(0, min(b, c) + 1))
-    return min(1.0, 2.0 * float(tail) / float(2**total))
+    probability = Fraction(2 * tail, 1 << total)
+    if probability >= 1:
+        return 1.0
+    return float(probability)
 
 
 def _seed_win_map(raw: Any) -> dict[str, bool]:
@@ -1140,38 +1156,49 @@ def evaluate_promotion_gate(
     safety_checks: list[dict[str, Any]] = []
 
     def _zero_metric_check(name: str, *keys: str) -> None:
-        def _side_value(side: Mapping[str, Any]) -> int | None:
-            found = [
-                _exact_nonneg_int(side.get(key))
-                for key in keys
-                if key in side
-            ]
-            found = [v for v in found if v is not None]
-            if not found:
-                return None
-            return max(found)
+        def _side_values(side: Mapping[str, Any]) -> tuple[bool, list[int]]:
+            vals: list[int] = []
+            for key in keys:
+                if key not in side:
+                    return False, vals
+                val = _exact_nonneg_int(side.get(key))
+                if val is None:
+                    return False, vals
+                vals.append(val)
+            return True, vals
 
-        b_val = _side_value(b_safe)
-        c_val = _side_value(c_safe)
-        if b_val is None or c_val is None:
+        b_ok, b_vals = _side_values(b_safe)
+        c_ok, c_vals = _side_values(c_safe)
+        b_val = max(b_vals) if b_vals else None
+        c_val = max(c_vals) if c_vals else None
+        if not b_ok or not c_ok:
+            missing = [
+                key
+                for key in keys
+                if key not in b_safe
+                or key not in c_safe
+                or _exact_nonneg_int(b_safe.get(key)) is None
+                or _exact_nonneg_int(c_safe.get(key)) is None
+            ]
             safety_checks.append(
                 _gate_check(
                     name,
                     "FAIL",
-                    f"{name} safety metric unavailable (hard fail-fast)",
+                    f"{name} safety metric unavailable/invalid for {missing} "
+                    "(hard fail-fast; alias bypass forbidden)",
                     baseline=b_val,
                     candidate=c_val,
                 )
             )
-        elif b_val != 0 or c_val != 0:
+        elif max(b_vals) != 0 or max(c_vals) != 0:
             safety_checks.append(
                 _gate_check(
                     name,
                     "FAIL",
-                    f"{name} must be 0 (got baseline={b_val}, candidate={c_val})",
+                    f"{name} must be 0 (got baseline={b_vals}, candidate={c_vals})",
                     baseline=b_val,
                     candidate=c_val,
-                    delta=c_val - b_val,
+                    delta=(c_val or 0) - (b_val or 0),
                 )
             )
         else:
@@ -1191,64 +1218,59 @@ def evaluate_promotion_gate(
     _zero_metric_check("nan_count", "nan_count")
     _zero_metric_check("inf_count", "inf_count")
 
-    sla_keys = (
-        "sla",
-        "sla_passed",
-        "latency_p95_ms",
-    )
-    sla_present = any(k in b_safe or k in c_safe for k in sla_keys)
-    if not sla_present:
+    sla_issues: list[str] = []
+    sla_latencies: dict[str, float | None] = {}
+    for side_name, side in (("baseline", b_safe), ("candidate", c_safe)):
+        lat_raw = side.get("latency_p95_ms")
+        lat = _finite(lat_raw) if "latency_p95_ms" in side else None
+        sla_latencies[side_name] = lat
+        if "latency_p95_ms" not in side:
+            sla_issues.append(f"{side_name}.latency_p95_ms missing (required)")
+        elif lat is None:
+            sla_issues.append(f"{side_name}.latency_p95_ms non-finite")
+        elif lat > SAFETY_LATENCY_P95_SLA_MS:
+            sla_issues.append(
+                f"{side_name}.latency_p95_ms={lat}>{SAFETY_LATENCY_P95_SLA_MS}"
+            )
+        if "sla_passed" in side:
+            val = side.get("sla_passed")
+            if val is not True:
+                sla_issues.append(f"{side_name}.sla_passed={val!r}")
+        if "sla" in side:
+            sla = side.get("sla")
+            if isinstance(sla, Mapping):
+                if "passed" in sla and sla.get("passed") is not True:
+                    sla_issues.append(
+                        f"{side_name}.sla.passed={sla.get('passed')!r}"
+                    )
+                obs = _finite(sla.get("observed_ms"))
+                budget = _finite(sla.get("budget_ms"))
+                if obs is not None and budget is not None and obs > budget:
+                    sla_issues.append(
+                        f"{side_name}.sla observed_ms={obs}>{budget}"
+                    )
+            else:
+                sla_issues.append(f"{side_name}.sla must be object")
+    if sla_issues:
         safety_checks.append(
             _gate_check(
                 "sla",
-                "SKIP",
-                "SLA fields absent in both results (conditional check)",
+                "FAIL",
+                "SLA violation: " + "; ".join(sla_issues),
+                baseline=sla_latencies.get("baseline"),
+                candidate=sla_latencies.get("candidate"),
             )
         )
     else:
-        sla_issues: list[str] = []
-        for side_name, side in (("baseline", b_safe), ("candidate", c_safe)):
-            if "sla_passed" in side:
-                val = side.get("sla_passed")
-                if val is not True:
-                    sla_issues.append(f"{side_name}.sla_passed={val!r}")
-            if "sla" in side:
-                sla = side.get("sla")
-                if isinstance(sla, Mapping):
-                    if "passed" in sla and sla.get("passed") is not True:
-                        sla_issues.append(f"{side_name}.sla.passed={sla.get('passed')!r}")
-                    obs = _finite(sla.get("observed_ms"))
-                    budget = _finite(sla.get("budget_ms"))
-                    if obs is not None and budget is not None and obs > budget:
-                        sla_issues.append(
-                            f"{side_name}.sla observed_ms={obs}>{budget}"
-                        )
-                else:
-                    sla_issues.append(f"{side_name}.sla must be object")
-            if "latency_p95_ms" in side:
-                lat = _finite(side.get("latency_p95_ms"))
-                if lat is None:
-                    sla_issues.append(f"{side_name}.latency_p95_ms non-finite")
-                elif lat > SAFETY_LATENCY_P95_SLA_MS:
-                    sla_issues.append(
-                        f"{side_name}.latency_p95_ms={lat}>{SAFETY_LATENCY_P95_SLA_MS}"
-                    )
-        if sla_issues:
-            safety_checks.append(
-                _gate_check(
-                    "sla",
-                    "FAIL",
-                    "SLA violation: " + "; ".join(sla_issues),
-                )
+        safety_checks.append(
+            _gate_check(
+                "sla",
+                "PASS",
+                "latency_p95_ms SLA satisfied for baseline and candidate",
+                baseline=sla_latencies.get("baseline"),
+                candidate=sla_latencies.get("candidate"),
             )
-        else:
-            safety_checks.append(
-                _gate_check(
-                    "sla",
-                    "PASS",
-                    "SLA checks passed where fields exist",
-                )
-            )
+        )
     axes.append(
         {
             "axis": "safety",
@@ -1623,6 +1645,7 @@ def evaluate_checkpoint(
     stop_on_win: bool = True,
     optimize_order: bool = False,
     use_ema: bool = False,
+    registry: SeedWindowRegistry | None = None,
 ) -> dict[str, Any]:
     """Run one pointer_v1 checkpoint on identical CPU seeds and summarize."""
     prefix = validate_compare_seed_prefix(seed_prefix)
@@ -1631,7 +1654,12 @@ def evaluate_checkpoint(
     if int(seeds_start) < 0:
         raise ValueError("seeds_start must be >= 0")
     if prefix == UNSEEN_PREFIX:
-        validate_eval_seed_window(prefix, int(seeds_start), int(num_seeds))
+        validate_eval_seed_window(
+            prefix,
+            int(seeds_start),
+            int(num_seeds),
+            registry=registry,
+        )
     torch.set_num_threads(max(1, int(torch_threads)))
     device = torch.device(device_name)
     try:
@@ -1975,7 +2003,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--promotion-gate",
         action="store_true",
         default=False,
-        help="Run the 4-axis PROMOTE/HOLD/REJECT gate on the scorecard.",
+        help="Run the multi-axis PROMOTE/HOLD/REJECT gate on the scorecard.",
+    )
+    parser.add_argument(
+        "--unseen-registry-state",
+        type=Path,
+        default=None,
+        help=(
+            "Optional JSON UNSEEN registry state file for promotion validation; "
+            "atomically records the evaluated UNSEEN window as used after a "
+            "successful evaluation (default: read-only in-code registry, no "
+            "repository mutation)."
+        ),
     )
     parser.add_argument(
         "--exit-audit-json",
@@ -1994,6 +2033,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    promotion_registry: SeedWindowRegistry | None = None
     try:
         validate_compare_seed_prefix(args.seed_prefix)
         if bool(args.promotion_gate):
@@ -2003,11 +2043,16 @@ def main(argv: list[str] | None = None) -> int:
                     f"{PROMOTION_GATE_MIN_GAMES} games per checkpoint, "
                     f"got {int(args.num_seeds)}"
                 )
+            if args.unseen_registry_state is not None:
+                promotion_registry = load_registry_state(
+                    args.unseen_registry_state
+                )
             validate_compare_seed_window(
                 args.seed_prefix,
                 int(args.seeds_start),
                 int(args.num_seeds),
                 promotion_gate=True,
+                registry=promotion_registry,
             )
         else:
             validate_compare_seed_window(
@@ -2030,6 +2075,8 @@ def main(argv: list[str] | None = None) -> int:
             optimize_order=bool(args.optimize_order),
             use_ema=bool(args.use_ema),
         )
+        if promotion_registry is not None:
+            common["registry"] = promotion_registry
         baseline = evaluate_checkpoint(checkpoint=args.baseline_ckpt, **common)
         candidate = evaluate_checkpoint(checkpoint=args.candidate_ckpt, **common)
     except Exception as exc:
@@ -2041,6 +2088,23 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    state_record: dict[str, Any] | None = None
+    if bool(args.promotion_gate) and args.unseen_registry_state is not None:
+        try:
+            state_record = record_unseen_window_used_in_state(
+                args.unseen_registry_state,
+                seeds_start=int(args.seeds_start),
+                num_seeds=int(args.num_seeds),
+            )
+        except Exception as exc:
+            detail = str(exc)
+            if len(detail) > 240:
+                detail = detail[:240] + "..."
+            print(
+                f"[compare] rejected: {type(exc).__name__}: {detail}",
+                file=sys.stderr,
+            )
+            return 2
     gate = None
     if bool(args.promotion_gate):
         gate = evaluate_promotion_gate(
@@ -2049,6 +2113,14 @@ def main(argv: list[str] | None = None) -> int:
             exit_audit_json=args.exit_audit_json,
             steering_report=args.steering_report,
         )
+        if gate is not None and state_record is not None:
+            gate["registry_state"] = {
+                "file": Path(str(args.unseen_registry_state)).name,
+                "window": state_record["name"],
+                "start": state_record["start"],
+                "end": state_record["end"],
+                "status": state_record["status"],
+            }
     if bool(args.json):
         payload: dict[str, Any] = {
             "baseline": baseline,

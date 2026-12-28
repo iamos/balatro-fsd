@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from balatro_fsd import cli_presets
 from balatro_fsd.review import seed_registry as sr
@@ -204,22 +207,175 @@ class TestUnseenWindowRegistry(unittest.TestCase):
         )
 
     def test_promotion_and_eval_validation_migration(self) -> None:
-        sr.validate_promotion_seed_window(
-            "UNSEEN_", sr.UNSEEN_OFFICIAL_START, sr.UNSEEN_OFFICIAL_NUM_SEEDS
+        self.assertEqual(
+            sr.validate_promotion_seed_window(
+                "UNSEEN_",
+                sr.UNSEEN_OFFICIAL_START,
+                sr.UNSEEN_OFFICIAL_NUM_SEEDS,
+            ),
+            (sr.UNSEEN_OFFICIAL_START, sr.UNSEEN_OFFICIAL_NUM_SEEDS),
         )
         sr.validate_eval_seed_window("UNSEEN_", sr.UNSEEN_OFFICIAL_START, 500)
 
         with self.assertRaises(ValueError):
             sr.validate_eval_seed_window("UNSEEN_", 0, 500)
-        with self.assertRaisesRegex(ValueError, "retired|Migrate"):
-            sr.validate_promotion_seed_window("EXIT_TRAIN_", 16000, 500)
-        with self.assertRaisesRegex(ValueError, "sealed holdout"):
-            sr.validate_promotion_seed_window("SEALED_HOLDOUT2_", 0, 500)
-        # Existing benchmark/EXIT_TRAIN behavior stays backward compatible.
-        sr.validate_promotion_seed_window("EXIT_TRAIN_", 6000, 500)
-        sr.validate_promotion_seed_window("GOLD_BENCH_", 0, 500)
+        # Strict official promotion: only exact registered UNSEEN_ window.
+        for prefix, start, count, needle in (
+            ("", 20000, 500, "dedicated UNSEEN_"),
+            ("TEST_CMP_", 20000, 500, "dedicated UNSEEN_"),
+            ("GOLD_BENCH_", 0, 500, "dedicated UNSEEN_"),
+            ("EXIT_TRAIN_", 6000, 500, "dedicated UNSEEN_"),
+            ("EXIT_TRAIN_", 16000, 500, "retired|Migrate"),
+            ("SEALED_HOLDOUT2_", 0, 500, "dedicated UNSEEN_"),
+            ("UNSEEN_", 20000, 100, "exactly match"),
+            ("UNSEEN_", 20500, 500, "not registered"),
+            ("UNSEEN_", 18000, 500, "overlaps"),
+            ("UNSEEN_", 0, 500, "overlaps"),
+        ):
+            with self.subTest(prefix=prefix, start=start, count=count):
+                with self.assertRaisesRegex(ValueError, needle):
+                    sr.validate_promotion_seed_window(prefix, start, count)
+        with self.assertRaisesRegex(ValueError, "exactly match|overlaps"):
+            sr.validate_promotion_seed_window("UNSEEN_", 20000, 501)
+        # Non-promotion eval paths stay backward compatible.
         sr.validate_eval_seed_window("GOLD_BENCH_", 0, 500)
         sr.validate_eval_seed_window("EXIT_TRAIN_", 16000, 500)
+        sr.validate_eval_seed_window("TEST_SMOKE_", 0, 10)
+
+    def test_persistent_registry_state_flow_and_no_clobber(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state = tmp / "unseen_registry_state.json"
+            reg = sr.load_registry_state(state)
+            self.assertEqual(
+                reg.lookup(sr.UNSEEN_OFFICIAL_WINDOW_NAME)["status"], "reserved"
+            )
+            self.assertFalse(state.exists())
+
+            reserved = sr.reserve_unseen_window_in_state(
+                state,
+                "unseen_500_v2",
+                20500,
+                500,
+                reason="next official window",
+            )
+            self.assertEqual(reserved["status"], "reserved")
+            self.assertTrue(state.exists())
+            payload = json.loads(state.read_text(encoding="utf-8"))
+            self.assertEqual(payload["schema"], sr.SEED_REGISTRY_STATE_SCHEMA)
+            self.assertEqual(
+                {w["name"] for w in payload["windows"]}, {"unseen_500_v2"}
+            )
+
+            reg = sr.load_registry_state(state)
+            self.assertEqual(
+                reg.lookup(sr.UNSEEN_OFFICIAL_WINDOW_NAME)["status"],
+                "reserved",
+            )
+            self.assertEqual(reg.lookup("unseen_500_v2")["start"], 20500)
+            sr.validate_promotion_seed_window(
+                "UNSEEN_", 20000, 500, registry=reg
+            )
+            sr.validate_promotion_seed_window(
+                "UNSEEN_", 20500, 500, registry=reg
+            )
+
+            updated = sr.record_unseen_window_used_in_state(
+                state, seeds_start=20000, num_seeds=500
+            )
+            self.assertEqual(updated["status"], "used")
+            reg2 = sr.load_registry_state(state)
+            self.assertEqual(
+                reg2.lookup(sr.UNSEEN_OFFICIAL_WINDOW_NAME)["status"], "used"
+            )
+            self.assertEqual(reg2.lookup("unseen_500_v2")["status"], "reserved")
+            saved_names = {
+                w["name"]
+                for w in json.loads(state.read_text(encoding="utf-8"))["windows"]
+            }
+            self.assertEqual(
+                saved_names,
+                {sr.UNSEEN_OFFICIAL_WINDOW_NAME, "unseen_500_v2"},
+            )
+            with self.assertRaisesRegex(ValueError, "overlaps/reuses used"):
+                sr.validate_promotion_seed_window(
+                    "UNSEEN_", 20000, 500, registry=reg2
+                )
+            sr.validate_promotion_seed_window(
+                "UNSEEN_", 20500, 500, registry=reg2
+            )
+            updated2 = sr.record_unseen_window_used_in_state(
+                state, seeds_start=20500, num_seeds=500
+            )
+            self.assertEqual(updated2["status"], "used")
+
+            before = state.read_bytes()
+            with self.assertRaisesRegex(ValueError, "status=used"):
+                sr.record_unseen_window_used_in_state(
+                    state, seeds_start=20500, num_seeds=500
+                )
+            self.assertEqual(state.read_bytes(), before)
+
+            # Defaults are never mutated by loading/recording persisted state.
+            self.assertEqual(
+                sr.lookup_seed_window(sr.UNSEEN_OFFICIAL_WINDOW_NAME)["status"],
+                "reserved",
+            )
+            self.assertIsNone(sr.lookup_seed_window("unseen_500_v2"))
+
+            # Invalid state files fail fast and are never overwritten.
+            invalid_cases = (
+                ("{bad", "invalid JSON"),
+                (
+                    json.dumps({"schema": "wrong", "windows": []}),
+                    "unsupported schema",
+                ),
+                (
+                    json.dumps(
+                        {
+                            "schema": sr.SEED_REGISTRY_STATE_SCHEMA,
+                            "windows": [
+                                {
+                                    "name": sr.UNSEEN_OFFICIAL_WINDOW_NAME,
+                                    "seed_prefix": "UNSEEN_",
+                                    "start": 20500,
+                                    "end": 20999,
+                                    "status": "reserved",
+                                }
+                            ],
+                        }
+                    ),
+                    "conflicts with registered range",
+                ),
+                (
+                    json.dumps(
+                        {
+                            "schema": sr.SEED_REGISTRY_STATE_SCHEMA,
+                            "windows": [
+                                {
+                                    "name": "overlap_official",
+                                    "seed_prefix": "UNSEEN_",
+                                    "start": 20000,
+                                    "end": 20499,
+                                    "status": "reserved",
+                                }
+                            ],
+                        }
+                    ),
+                    "overlaps registered window",
+                ),
+            )
+            for idx, (content, needle) in enumerate(invalid_cases):
+                bad = tmp / f"bad_state_{idx}.json"
+                bad.write_text(content, encoding="utf-8")
+                with self.subTest(idx=idx):
+                    with self.assertRaisesRegex(ValueError, needle):
+                        sr.load_registry_state(bad)
+                    with self.assertRaises(ValueError):
+                        sr.record_unseen_window_used_in_state(
+                            bad, seeds_start=20000, num_seeds=500
+                        )
+                    self.assertEqual(bad.read_text(encoding="utf-8"), content)
 
     def test_review_package_exports(self) -> None:
         import balatro_fsd.review as review
@@ -238,6 +394,11 @@ class TestUnseenWindowRegistry(unittest.TestCase):
             "lookup_seed_window",
             "find_window_for_seed",
             "list_seed_windows",
+            "load_registry_state",
+            "save_registry_state",
+            "reserve_unseen_window_in_state",
+            "record_unseen_window_used_in_state",
+            "SEED_REGISTRY_STATE_SCHEMA",
             "validate_eval_seed_window",
             "validate_promotion_seed_window",
         ):

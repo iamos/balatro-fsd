@@ -293,6 +293,17 @@ def preset_device_token(script_name: str, preset_name: str) -> str:
     return _normalize_device(token) if token != "auto" else AUTO_DEVICE
 
 
+def is_cuda_device_token(device: str | None) -> bool:
+    """True for exact CUDA device tokens: ``cuda``, ``cuda:0``, ``cuda:1``, ..."""
+    token = str(device or "").strip().lower()
+    if token == "cuda":
+        return True
+    if not token.startswith("cuda:"):
+        return False
+    suffix = token[len("cuda:") :]
+    return bool(suffix) and suffix.isascii() and suffix.isdigit()
+
+
 def should_force_cpu_only(
     script_name: str,
     argv: list[str] | tuple[str, ...] | None = None,
@@ -301,7 +312,7 @@ def should_force_cpu_only(
 
     Shared robust guard for thin CLI drivers (calibrate/review):
     - Explicit ``--device`` overrides preset values (last occurrence wins).
-    - ``cuda`` / ``auto`` presets and explicit devices keep CUDA visibility.
+    - ``cuda`` / ``cuda:N`` / ``auto`` devices keep CUDA visibility.
     - Legacy/no-preset, ``cpu``, and ``mps`` presets force CPU-only visibility.
     - Parsing is exact option-token based (no fragile whole-argv substring checks).
     """
@@ -312,17 +323,34 @@ def should_force_cpu_only(
     device = _extract_cli_option(tokens, "--device")
     if device is not None:
         token = str(device).strip().lower()
-        if token in ("cuda", AUTO_DEVICE):
-            return False
-        return True
+        return not (token == AUTO_DEVICE or is_cuda_device_token(token))
     preset = _extract_cli_option(tokens, "--preset")
     if preset is not None:
         try:
             token = preset_device_token(script, preset)
         except ValueError:
             return True
-        return token not in ("cuda", AUTO_DEVICE)
+        return not (token == AUTO_DEVICE or is_cuda_device_token(token))
     return True
+
+
+def configure_cuda_visibility_for_argv(
+    script_name: str,
+    argv: list[str] | tuple[str, ...] | None = None,
+    *,
+    environ: Any | None = None,
+) -> bool:
+    """Apply CPU-only CUDA visibility policy to ``environ`` (default os.environ).
+
+    Sets ``CUDA_VISIBLE_DEVICES=""`` iff :func:`should_force_cpu_only` is True;
+    CUDA/auto selections leave the environment untouched. Returns the policy bool.
+    Safe to call at module import (before torch/native imports) and from main(argv).
+    """
+    force_cpu = should_force_cpu_only(script_name, argv)
+    if force_cpu:
+        target = os.environ if environ is None else environ
+        target["CUDA_VISIBLE_DEVICES"] = ""
+    return force_cpu
 
 
 # Validated GRVC acceptance gate: val_ece < 0.08 and abs(train_ece - val_ece) <= 0.025.

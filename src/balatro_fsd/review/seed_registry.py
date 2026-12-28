@@ -18,7 +18,11 @@ Standard library only; no model, torch, or native imports.
 
 from __future__ import annotations
 
+import json
+import os
+import uuid
 from collections.abc import Iterable, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 UNSEEN_PREFIX = "UNSEEN_"
@@ -57,6 +61,7 @@ HISTORICAL_UNSEEN_START = 16000
 HISTORICAL_UNSEEN_END = 16499
 
 WINDOW_STATUSES: tuple[str, ...] = ("reserved", "used", "retired", "sealed")
+SEED_REGISTRY_STATE_SCHEMA = "unseen_seed_registry_state_v1"
 
 # Canonical registry snapshot (mirrors cli_presets.V39C_RESERVED_SEED_WINDOWS
 # and the benchmark/holdout namespaces without importing review/torch code).
@@ -490,12 +495,85 @@ class SeedWindowRegistry:
             reason=str(reason),
         )
 
-    def mark_used(self, name: str) -> dict[str, Any]:
+    def _set_status(
+        self, name: str, status: str, *, reason: str | None = None
+    ) -> dict[str, Any]:
         entry = self._entries.get(str(name))
         if entry is None:
             raise ValueError(f"unknown seed window name {name!r}")
-        entry["status"] = "used"
+        status_s = str(status).strip().lower()
+        if status_s not in WINDOW_STATUSES:
+            raise ValueError(
+                f"unknown seed window status {status!r}; expected {WINDOW_STATUSES}"
+            )
+        entry["status"] = status_s
+        if reason is not None:
+            entry["reason"] = str(reason)
         return dict(entry)
+
+    def mark_used(self, name: str) -> dict[str, Any]:
+        return self._set_status(name, "used")
+
+    def apply_state_entry(self, entry: Mapping[str, Any]) -> dict[str, Any]:
+        """Apply persisted state entry: override same-range window or add UNSEEN."""
+        if not isinstance(entry, Mapping):
+            raise ValueError("state window entry must be an object")
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            raise ValueError("state window name must be non-empty")
+        seed_prefix = str(entry.get("seed_prefix", "")).strip()
+        if not seed_prefix:
+            raise ValueError(f"state window {name!r} seed_prefix must be non-empty")
+        start = _exact_int(entry.get("start"), "state window start")
+        end = _exact_int(entry.get("end"), "state window end")
+        if start < 0 or end < start:
+            raise ValueError(
+                f"state window {name!r} has invalid range {start}..{end}"
+            )
+        status = str(entry.get("status", "reserved")).strip().lower()
+        if status not in WINDOW_STATUSES:
+            raise ValueError(
+                f"state window {name!r} has unknown status {status!r}; "
+                f"expected {WINDOW_STATUSES}"
+            )
+        reason = str(entry.get("reason", ""))
+        existing = self._entries.get(name)
+        if existing is not None:
+            existing_key = (
+                str(existing["seed_prefix"]),
+                int(existing["start"]),
+                int(existing["end"]),
+            )
+            if existing_key != (seed_prefix, start, end):
+                raise ValueError(
+                    f"state window {name!r} {seed_prefix}{start}..{end} conflicts "
+                    f"with registered range {existing['seed_prefix']}"
+                    f"{existing['start']}..{existing['end']}"
+                )
+            return self._set_status(
+                name, status, reason=reason if reason else str(existing["reason"])
+            )
+        if seed_prefix != UNSEEN_PREFIX:
+            raise ValueError(
+                f"state file may only add {UNSEEN_PREFIX} windows, got {seed_prefix!r}"
+            )
+        overlaps = self.overlapping_windows(start, end)
+        if overlaps:
+            first = overlaps[0]
+            raise ValueError(
+                f"state window {name!r} {seed_prefix}{start}..{end} overlaps "
+                f"registered window {first['name']} "
+                f"({first['seed_prefix']}{first['start']}..{first['end']}, "
+                f"status={first['status']})"
+            )
+        return self._add(
+            name=name,
+            seed_prefix=seed_prefix,
+            start=start,
+            end=end,
+            status=status,
+            reason=reason,
+        )
 
     def validate_unseen_window(
         self,
@@ -634,6 +712,180 @@ def mark_seed_window_used(
     return _resolve_registry(registry).mark_used(name)
 
 
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / (
+        f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with tmp.open("w", encoding="utf-8") as fh:
+            json.dump(
+                payload,
+                fh,
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+        try:
+            dir_fd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def registry_state_payload(
+    registry: SeedWindowRegistry | None = None,
+) -> dict[str, Any]:
+    """Serialize non-default registry changes to a JSON-safe state payload."""
+    reg = _resolve_registry(registry)
+    default_by_name = {str(e["name"]): e for e in DEFAULT_SEED_WINDOWS}
+    keys = ("name", "seed_prefix", "start", "end", "status", "reason")
+    changes: list[dict[str, Any]] = []
+    for entry in reg.list_windows():
+        base = default_by_name.get(str(entry["name"]))
+        if base is None or any(entry[k] != base.get(k) for k in keys):
+            changes.append({k: entry[k] for k in keys})
+    return {
+        "schema": SEED_REGISTRY_STATE_SCHEMA,
+        "windows": changes,
+    }
+
+
+def load_registry_state(
+    path: str | Path,
+    *,
+    include_defaults: bool = True,
+) -> SeedWindowRegistry:
+    """Load defaults + optional persisted JSON state (does not mutate defaults)."""
+    reg = SeedWindowRegistry(include_defaults=include_defaults)
+    p = Path(path)
+    if not p.exists():
+        return reg
+    try:
+        text = p.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(
+            f"failed to read seed registry state {p.name}: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    try:
+        raw = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise ValueError(
+            f"seed registry state {p.name}: invalid JSON: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"seed registry state {p.name}: root must be a JSON object "
+            f"(got {type(raw).__name__})"
+        )
+    schema = raw.get("schema")
+    if schema != SEED_REGISTRY_STATE_SCHEMA:
+        raise ValueError(
+            f"seed registry state {p.name}: unsupported schema {schema!r}; "
+            f"expected {SEED_REGISTRY_STATE_SCHEMA!r}"
+        )
+    windows = raw.get("windows")
+    if not isinstance(windows, list):
+        raise ValueError(
+            f"seed registry state {p.name}: windows must be a JSON list"
+        )
+    for idx, item in enumerate(windows):
+        try:
+            reg.apply_state_entry(item)
+        except ValueError as exc:
+            raise ValueError(
+                f"seed registry state {p.name} windows[{idx}]: {exc}"
+            ) from exc
+    return reg
+
+
+def save_registry_state(
+    path: str | Path,
+    registry: SeedWindowRegistry | None = None,
+) -> dict[str, Any]:
+    """Atomically write non-default registry changes to ``path``."""
+    payload = registry_state_payload(registry)
+    _atomic_write_json(Path(path), payload)
+    return payload
+
+
+def reserve_unseen_window_in_state(
+    path: str | Path,
+    name: str,
+    seeds_start: int,
+    num_seeds: int,
+    *,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Reserve a fresh UNSEEN window in ``path`` state and persist atomically."""
+    reg = load_registry_state(path)
+    entry = reg.reserve(
+        name,
+        seeds_start,
+        num_seeds,
+        seed_prefix=UNSEEN_PREFIX,
+        status="reserved",
+        reason=reason,
+    )
+    save_registry_state(path, reg)
+    return entry
+
+
+def record_unseen_window_used_in_state(
+    path: str | Path,
+    *,
+    seeds_start: int,
+    num_seeds: int,
+    name: str | None = None,
+) -> dict[str, Any]:
+    """Mark the exact registered UNSEEN window as used in persisted state.
+
+    Reloads the state file first so existing entries are preserved (no-clobber),
+    verifies the exact window is still ``reserved``, then atomically writes back.
+    """
+    start, count = _validate_range(seeds_start, num_seeds)
+    end = start + count - 1
+    reg = load_registry_state(path)
+    exact = [
+        entry
+        for entry in reg.overlapping_windows(start, end)
+        if str(entry["seed_prefix"]) == UNSEEN_PREFIX
+        and int(entry["start"]) == start
+        and int(entry["end"]) == end
+        and (name is None or str(entry["name"]) == str(name))
+    ]
+    if len(exact) != 1:
+        raise ValueError(
+            f"cannot record used window {UNSEEN_PREFIX}{start}..{end} in "
+            f"{Path(path).name}: no unique exact registered UNSEEN window"
+        )
+    entry = exact[0]
+    if str(entry["status"]) != "reserved":
+        raise ValueError(
+            f"cannot record used window {entry['name']!r} in {Path(path).name}: "
+            f"status={entry['status']} (must be reserved)"
+        )
+    updated = reg._set_status(str(entry["name"]), "used")
+    save_registry_state(path, reg)
+    return updated
+
+
 def next_unseen_window(
     num_seeds: int = UNSEEN_OFFICIAL_NUM_SEEDS,
     *,
@@ -743,47 +995,59 @@ def validate_promotion_seed_window(
     num_seeds: int,
     *,
     registry: SeedWindowRegistry | None = None,
-) -> None:
-    """Validate seed namespace/window for official promotion comparisons.
+) -> tuple[int, int]:
+    """Validate exact official promotion window contract.
 
-    - ``UNSEEN_`` windows are validated against the registry.
-    - The retired historical ``EXIT_TRAIN_16000..16499`` unseen window is
-      rejected with an actionable migration error.
-    - Existing benchmark/diagnostic/test namespaces remain accepted unless they
-      use sealed-holdout markers.
+    Official promotion requires the dedicated ``UNSEEN_`` namespace and an
+    exact, registered, non-used/non-retired ``UNSEEN_`` window (default
+    ``official_unseen_500`` = ``UNSEEN_20000..20499``). Legacy prefixes,
+    unregistered windows, subsets, retired history, and reserved overlaps are
+    rejected. Non-promotion legacy comparisons/evals are unaffected.
     """
     prefix = str(seed_prefix)
-    upper = prefix.upper()
-    for marker in ("SEALED_HOLDOUT", "GOLD_HOLDOUT"):
-        if marker in upper:
-            raise ValueError(
-                f"Refusing sealed holdout seed prefix {prefix!r}: marker {marker!r}"
+    if prefix != UNSEEN_PREFIX:
+        extra = ""
+        if prefix == HISTORICAL_UNSEEN_PREFIX:
+            extra = (
+                " The historical EXIT_TRAIN_16000..16499 unseen window is "
+                "retired; migrate to --seed-prefix UNSEEN_ --seeds-start "
+                f"{UNSEEN_OFFICIAL_START} (official window "
+                f"{UNSEEN_PREFIX}{UNSEEN_OFFICIAL_START}..{UNSEEN_OFFICIAL_END})."
             )
-    if prefix == UNSEEN_PREFIX:
-        validate_unseen_window(seeds_start, num_seeds, registry=registry)
-        return
-    start, count = _exact_int(seeds_start, "seeds_start"), _exact_int(
-        num_seeds, "num_seeds"
-    )
-    if start < 0 or count <= 0:
         raise ValueError(
-            f"invalid promotion seed window start={start} num_seeds={count}"
+            f"official promotion requires the dedicated {UNSEEN_PREFIX} "
+            f"namespace (official window {UNSEEN_PREFIX}"
+            f"{UNSEEN_OFFICIAL_START}..{UNSEEN_OFFICIAL_END}); got seed prefix "
+            f"{prefix!r}.{extra} See docs/UNSEEN_SEED_REGISTRY.md"
         )
+    start, count = _validate_range(seeds_start, num_seeds)
     end = start + count - 1
     reg = _resolve_registry(registry)
-    if prefix == HISTORICAL_UNSEEN_PREFIX:
-        for entry in reg.list_windows(seed_prefix=HISTORICAL_UNSEEN_PREFIX):
-            if (
-                str(entry["status"]) == "retired"
-                and start <= int(entry["end"])
-                and int(entry["start"]) <= end
-            ):
-                raise ValueError(
-                    f"promotion seed window {prefix}{start}..{end} overlaps retired "
-                    f"historical unseen window {entry['name']} "
-                    f"({prefix}{entry['start']}..{entry['end']}). Migrate to "
-                    f"--seed-prefix {UNSEEN_PREFIX} --seeds-start "
-                    f"{UNSEEN_OFFICIAL_START} (official window "
-                    f"{UNSEEN_PREFIX}{UNSEEN_OFFICIAL_START}..{UNSEEN_OFFICIAL_END}); "
-                    "see docs/UNSEEN_SEED_REGISTRY.md"
-                )
+    reg.validate_unseen_window(
+        start,
+        count,
+        allow_used=False,
+        require_registered=True,
+    )
+    exact = [
+        entry
+        for entry in reg.overlapping_windows(start, end)
+        if str(entry["seed_prefix"]) == UNSEEN_PREFIX
+        and int(entry["start"]) == start
+        and int(entry["end"]) == end
+    ]
+    if not exact:
+        raise ValueError(
+            f"official promotion window {UNSEEN_PREFIX}{start}..{end} must "
+            f"exactly match a registered {UNSEEN_PREFIX} window (official "
+            f"window {UNSEEN_PREFIX}{UNSEEN_OFFICIAL_START}.."
+            f"{UNSEEN_OFFICIAL_END}); reserve a fresh window first"
+        )
+    entry = exact[0]
+    if str(entry["status"]) != "reserved":
+        raise ValueError(
+            f"official promotion window {entry['name']!r} "
+            f"({UNSEEN_PREFIX}{start}..{end}) is not available: "
+            f"status={entry['status']}"
+        )
+    return start, count

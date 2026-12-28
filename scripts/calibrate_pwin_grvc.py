@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -25,18 +24,17 @@ from balatro_fsd.cli_presets import (  # noqa: E402
     CALIBRATE_SCRIPT,
     V39C_NUM_SEEDS,
     V39C_SEED_START,
+    configure_cuda_visibility_for_argv,
     effective_config_json,
     is_v39c_preset,
     parse_args_with_preset,
-    should_force_cpu_only,
     validate_v39c_seed_ids,
     validate_v39c_seed_window,
 )
 
-# Hide CUDA before importing torch/native modules unless an explicit device or
-# preset (v38c-auto / v39c-auto / v39c-cuda) requires GPU visibility.
-if should_force_cpu_only(CALIBRATE_SCRIPT, sys.argv[1:]):
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+# Import-time CUDA visibility guard: exact argv/preset/device policy before
+# torch/native imports (cuda/cuda:N/auto keep visibility; cpu/mps/legacy hide it).
+configure_cuda_visibility_for_argv(CALIBRATE_SCRIPT, sys.argv[1:])
 
 from balatro_fsd.review.grvc_calibration import (  # noqa: E402
     calibrate_pwin_head,
@@ -137,6 +135,8 @@ def validate_v39c_cli_args(args: argparse.Namespace) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+    configure_cuda_visibility_for_argv(CALIBRATE_SCRIPT, effective_argv)
     try:
         args = parse_args_with_preset(parser, CALIBRATE_SCRIPT, argv)
     except ValueError as exc:

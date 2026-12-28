@@ -778,6 +778,9 @@ def _run_student_pointer_native(
     save_postmortem = getattr(args, "save_postmortem", None)
     effort_metrics_enabled = bool(getattr(args, "effort_metrics", True))
     capture_effort = effort_metrics_enabled or bool(save_postmortem)
+    # Effort capture reuses the loss-only postmortem snapshot hook with compact
+    # per-episode records drained incrementally each batch (no action/trajectory
+    # buffering unless --save-postmortem is set), keeping 500-game overhead bounded.
     effort_records: list[dict[str, Any]] = []
     pm_fh = None
     pm_stack = contextlib.ExitStack()
