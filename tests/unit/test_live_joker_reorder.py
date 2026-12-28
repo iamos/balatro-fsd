@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from balatro_fsd.bridge.balatrobot_adapter import StateTranslator
+from balatro_fsd.bridge.balatrobot_adapter import (
+    JOKER_ARITHMETIC_CATEGORY_CHIPS,
+    JOKER_ARITHMETIC_CATEGORY_MULT,
+    JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
+    JOKER_ARITHMETIC_CATEGORY_XMULT,
+    StateTranslator,
+    evaluate_joker_arithmetic,
+)
 from balatro_fsd.schema import ActionDecision, OperationMode
 from balatro_fsd.strategy.joker_reorder import (
     compute_joker_reorder,
@@ -162,6 +169,172 @@ class TestLiveJokerReorderPlan(unittest.TestCase):
         self.assertTrue(enabled.auto_joker_reorder)
 
 
+class TestJokerArithmeticClassification(unittest.TestCase):
+    def test_dynamic_scaling_public_fields_and_edition_classification(self) -> None:
+        # Adapter translation path: raw public ability fields, canonical fsd
+        # aliases, and edition-only cards are classified without name heuristics.
+        jokers = [
+            _joker("Runner", "j_runner", 100),
+            _joker("Supernova", "j_supernova", 101),
+            _joker("Constellation", "j_constellation", 102),
+            _joker("Blueprint", "j_blueprint", 103),
+            _joker("Blueprint", "j_blueprint", 104),
+            _joker("Blueprint", "j_blueprint", 105),
+            _joker("Blueprint", "j_blueprint", 106),
+        ]
+        jokers[0]["fsd"] = {
+            "chips_val": 105.0,
+            "mult_val": 0.0,
+            "x_mult_val": 1.0,
+            "is_scaling": True,
+            "scaling_counter": 105.0,
+        }
+        jokers[1]["ability"] = {"mult": 12.0, "t_mult": 3.0}
+        jokers[2]["ability"] = {"x_mult": 2.5, "extra": 0.1}
+        jokers[3]["modifier"] = {"edition": "FOIL"}
+        jokers[4]["modifier"] = {"edition": "HOLO"}
+        jokers[5]["modifier"] = {"edition": "POLYCHROME"}
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            jokers=jokers,
+        )
+        snapshot, _mask = StateTranslator().translate(gs)
+        translated = snapshot["jokers"]
+        # Raw ability translation mirrors canonical public arithmetic values.
+        self.assertEqual(translated[1]["mult_val"], 15.0)
+        self.assertEqual(translated[1]["is_scaling"], False)
+        self.assertEqual(translated[2]["x_mult_val"], 2.5)
+        self.assertEqual(translated[2]["scaling_counter"], 2.5)
+        # Adapter defaults remain intact for cards without ability data.
+        self.assertEqual(translated[3]["chips_val"], 0.0)
+        self.assertEqual(translated[5]["x_mult_val"], 1.0)
+
+        categories = [evaluate_joker_arithmetic(j)["category"] for j in translated]
+        self.assertEqual(
+            categories,
+            [
+                JOKER_ARITHMETIC_CATEGORY_CHIPS,
+                JOKER_ARITHMETIC_CATEGORY_MULT,
+                JOKER_ARITHMETIC_CATEGORY_XMULT,
+                JOKER_ARITHMETIC_CATEGORY_CHIPS,
+                JOKER_ARITHMETIC_CATEGORY_MULT,
+                JOKER_ARITHMETIC_CATEGORY_XMULT,
+                JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
+            ],
+        )
+        self.assertEqual(evaluate_joker_arithmetic(translated[0])["chips"], 105.0)
+        self.assertEqual(evaluate_joker_arithmetic(translated[1])["mult"], 15.0)
+        self.assertEqual(evaluate_joker_arithmetic(translated[2])["x_mult"], 2.5)
+        self.assertEqual(evaluate_joker_arithmetic(translated[3])["chips"], 50.0)
+        self.assertEqual(evaluate_joker_arithmetic(translated[4])["mult"], 10.0)
+        self.assertEqual(evaluate_joker_arithmetic(translated[5])["x_mult"], 1.5)
+
+    def test_public_arithmetic_order_is_canonical_and_tie_deterministic(self) -> None:
+        cli = _load_cli_module()
+        snapshot = _snapshot_for_jokers(
+            [
+                ("j_joker", "MultA"),
+                ("j_cavendish", "XmultA"),
+                ("j_runner", "ChipsA"),
+                ("j_joker", "MultB"),
+            ]
+        )
+        # Explicit public values: two +Mult ties (indices 0, 3), +Chips at 2,
+        # xMult at 1. Expected canonical order: +Chips -> +Mult(stable) -> xMult.
+        snapshot["jokers"][0].update({"mult_val": 5.0})
+        snapshot["jokers"][1].update({"x_mult_val": 3.0})
+        snapshot["jokers"][2].update(
+            {"chips_val": 80.0, "is_scaling": True, "scaling_counter": 80.0}
+        )
+        snapshot["jokers"][3].update({"mult_val": 5.0})
+        plan = cli.compute_arithmetic_joker_reorder(snapshot)
+        self.assertTrue(plan["available"], plan)
+        self.assertTrue(plan["should_rearrange"], plan)
+        self.assertEqual(plan["target_order"], [2, 0, 3, 1])
+        self.assertEqual(
+            plan["joker_categories"], ["mult", "xmult", "chips", "mult"]
+        )
+        # Stable tie order between the two equivalent +Mult jokers and deterministic
+        # repeated computation.
+        self.assertEqual(cli.compute_arithmetic_joker_reorder(snapshot), plan)
+        self.assertGreater(plan["after_score"], plan["before_score"])
+        self.assertEqual(plan["reason"], "reordered")
+        # Apply adjacent swaps replay to target order.
+        replay = list(range(4))
+        for idx in plan["swaps"]:
+            replay[idx], replay[idx + 1] = replay[idx + 1], replay[idx]
+        self.assertEqual(replay, plan["target_order"])
+        # Already canonical order is a deterministic no-op.
+        canonical = copy.deepcopy(snapshot)
+        canonical["jokers"] = [snapshot["jokers"][i] for i in [2, 0, 3, 1]]
+        noop = cli.compute_arithmetic_joker_reorder(canonical)
+        self.assertTrue(noop["available"], noop)
+        self.assertFalse(noop["should_rearrange"], noop)
+        self.assertEqual(noop["target_order"], [0, 1, 2, 3])
+        self.assertEqual(noop["reason"], "noop_optimal")
+
+    def test_scaling_mult_before_xmult_score_proxy_improves(self) -> None:
+        cli = _load_cli_module()
+        snapshot = _snapshot_for_jokers(
+            [("j_cavendish", "Xmult"), ("j_supernova", "Supernova")]
+        )
+        snapshot["jokers"][0].update({"x_mult_val": 3.0})
+        snapshot["jokers"][1].update(
+            {
+                "mult_val": 15.0,
+                "is_scaling": True,
+                "scaling_counter": 15.0,
+            }
+        )
+        plan = cli.compute_arithmetic_joker_reorder(snapshot)
+        self.assertEqual(plan["target_order"], [1, 0])
+        self.assertEqual(plan["joker_categories"], ["xmult", "mult"])
+        self.assertTrue(plan["score_improved"], plan)
+        self.assertGreater(plan["after_score"], plan["before_score"])
+        self.assertFalse(plan["tie_break"])
+
+    def test_standard_center_metadata_classifies_dynamic_and_static_jokers(self) -> None:
+        # Even when a live gamestate omits numeric ability fields, public center
+        # arithmetic metadata classifies Supernova (+Mult) and Constellation
+        # (xMult), and public poker_hands/deck state feeds dynamic values.
+        cli = _load_cli_module()
+        snapshot = _snapshot_for_jokers(
+            [
+                ("j_constellation", "Constellation"),
+                ("j_supernova", "Supernova"),
+                ("j_blue_joker", "Blue Joker"),
+            ]
+        )
+        plan = cli.compute_arithmetic_joker_reorder(snapshot)
+        self.assertTrue(plan["available"], plan)
+        self.assertEqual(
+            plan["joker_categories"], ["xmult", "mult", "chips"]
+        )
+        self.assertEqual(plan["target_order"], [2, 1, 0])
+        self.assertTrue(plan["should_rearrange"], plan)
+        # Supernova uses public poker_hands played count (+1 current hand) and
+        # Blue Joker uses public deck_remaining count (2 Chips per card).
+        self.assertEqual(plan["joker_arithmetic"][1]["mult"], 1.0)
+        self.assertEqual(plan["joker_arithmetic"][2]["chips"], 104.0)
+        # Scaling counter supplies dynamic value for dynamic scaling channels.
+        scaling_snapshot = _snapshot_for_jokers(
+            [("j_constellation", "Constellation"), ("j_supernova", "Supernova")]
+        )
+        scaling_snapshot["jokers"][0].update(
+            {"is_scaling": True, "scaling_counter": 2.5}
+        )
+        scaling_snapshot["jokers"][1].update(
+            {"is_scaling": True, "scaling_counter": 12.0}
+        )
+        scaling_plan = cli.compute_arithmetic_joker_reorder(scaling_snapshot)
+        self.assertEqual(scaling_plan["target_order"], [1, 0])
+        self.assertEqual(scaling_plan["joker_categories"], ["xmult", "mult"])
+        self.assertEqual(scaling_plan["joker_arithmetic"][0]["x_mult"], 2.5)
+        self.assertEqual(scaling_plan["joker_arithmetic"][1]["mult"], 12.0)
+        self.assertTrue(scaling_plan["score_improved"], scaling_plan)
+
+
 class _FakePolicy:
     def __init__(self, *_args: Any, **_kwargs: Any) -> None:
         self.obs_version = "v9_all_deck"
@@ -188,14 +361,17 @@ class TestLiveJokerReorderMockRPC(unittest.TestCase):
         fail_rearrange: bool = False,
         delay_rearrange_s: float = 0.0,
         fail_play_once: bool = False,
+        joker_patches: dict[int, dict[str, Any]] | None = None,
     ) -> tuple[int, list[str], list[dict[str, Any]], list[dict[str, Any]], str, str, Path]:
         cli = _load_cli_module()
+        jokers = [_joker(name, key, 100 + i) for i, (key, name) in enumerate(specs)]
+        for idx, patch in (joker_patches or {}).items():
+            if 0 <= idx < len(jokers):
+                jokers[idx].update(copy.deepcopy(patch))
         gamestate = _base_gamestate(
             state="SELECTING_HAND",
             hand=_hand_cards_from_fixture(),
-            jokers=[
-                _joker(name, key, 100 + i) for i, (key, name) in enumerate(specs)
-            ],
+            jokers=jokers,
         )
         rearrange_calls: list[dict[str, Any]] = []
         play_calls: list[dict[str, Any]] = []
@@ -361,3 +537,58 @@ class TestLiveJokerReorderMockRPC(unittest.TestCase):
         self.assertGreaterEqual(len(plays), 1)
         self.assertIn('"joker_reorders_attempted":1', out)
         self.assertIn('"joker_reorders_succeeded":1', out)
+
+    def test_dynamic_scaling_and_edition_jokers_reorder_via_public_arithmetic(self) -> None:
+        # Runner (+Chips dynamic), Supernova (+Mult dynamic), and edge cases:
+        # native solver treats snapshot chips_val as ignored for Runner, while the
+        # public-arithmetic planner emits canonical +Chips -> +Mult -> xMult order.
+        code, methods, rearranges, plays, out, err, log_path = self._run_agent(
+            [
+                ("j_cavendish", "Cavendish"),
+                ("j_runner", "Runner"),
+                ("j_supernova", "Supernova"),
+            ],
+            joker_patches={
+                1: {
+                    "fsd": {
+                        "chips_val": 120.0,
+                        "is_scaling": True,
+                        "scaling_counter": 120.0,
+                    }
+                },
+                2: {
+                    "fsd": {
+                        "mult_val": 15.0,
+                        "is_scaling": True,
+                        "scaling_counter": 15.0,
+                    }
+                },
+            },
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(methods, ["health", "gamestate", "rearrange", "play"])
+        self.assertEqual(rearranges, [{"jokers": [1, 2, 0]}])
+        self.assertEqual(plays, [{"cards": [0, 1]}])
+        self.assertIn(
+            "[JOKER_REORDER] before=[Cavendish, Runner, Supernova] -> "
+            "after=[Runner, Supernova, Cavendish]",
+            out,
+        )
+        self.assertIn('"joker_reorders_succeeded":1', out)
+        line = json.loads(log_path.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(line["joker_reorder"]["planner"], "public_arithmetic")
+        self.assertEqual(line["joker_reorder"]["target_order"], [1, 2, 0])
+
+        # Edition-only public arithmetic signal (Foil = +50 Chips) also classifies
+        # without any ability/extension numbers.
+        code2, methods2, rearranges2, plays2, _out2, err2, log2 = self._run_agent(
+            [("j_cavendish", "Cavendish"), ("j_runner", "Runner")],
+            joker_patches={1: {"modifier": {"edition": "FOIL"}}},
+        )
+        self.assertEqual(code2, 0, err2)
+        self.assertEqual(methods2, ["health", "gamestate", "rearrange", "play"])
+        self.assertEqual(rearranges2, [{"jokers": [1, 0]}])
+        self.assertEqual(plays2, [{"cards": [0, 1]}])
+        line2 = json.loads(log2.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(line2["joker_reorder"]["planner"], "public_arithmetic")
+        self.assertEqual(line2["joker_reorder"]["joker_categories"], ["xmult", "chips"])
