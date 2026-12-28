@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -433,6 +435,9 @@ class TestObsVersionsSSOT(unittest.TestCase):
         self.assertEqual(found, expected_files)
 
     def test_active_scripts_have_no_duplicated_obs_layout_or_choices(self) -> None:
+        # `scripts/build_native_pgo.sh` is a standalone Stage-3 PGO warmup shell
+        # script with an embedded self-contained snippet; it is intentionally not
+        # a Python obs SSOT consumer and is excluded from this scan.
         files = sorted((REPO / "scripts").glob("*.py"))
         files.extend(
             path
@@ -504,6 +509,74 @@ class TestObsVersionsSSOT(unittest.TestCase):
                 )
                 self.assertEqual(tuple(action.choices or ()), choices)
                 self.assertEqual(action.default, default)
+
+    def test_all_obs_versions_imports_resolve_to_declared_symbols(self) -> None:
+        declared = set(ov.__all__)
+        for name in sorted(declared):
+            self.assertTrue(hasattr(ov, name), f"obs_versions.__all__ has missing {name}")
+        checked_files = 0
+        checked_imports = 0
+        paths = sorted((REPO / "scripts").rglob("*.py"))
+        paths.extend(sorted((REPO / "src" / "balatro_fsd").rglob("*.py")))
+        for path in paths:
+            if "__pycache__" in path.parts or path.name == "obs_versions.py":
+                continue
+            rel = path.relative_to(REPO).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            file_checked = False
+            for node in ast.walk(tree):
+                if (
+                    not isinstance(node, ast.ImportFrom)
+                    or node.module != "balatro_fsd.training.obs_versions"
+                ):
+                    continue
+                file_checked = True
+                for alias in node.names:
+                    if alias.name == "*":
+                        self.assertTrue(declared)
+                        continue
+                    checked_imports += 1
+                    self.assertIn(
+                        alias.name,
+                        declared,
+                        f"{rel}:{node.lineno}: {alias.name} missing from obs_versions.__all__",
+                    )
+                    self.assertTrue(
+                        hasattr(ov, alias.name),
+                        f"{rel}:{node.lineno}: missing obs_versions attr {alias.name}",
+                    )
+            if file_checked:
+                checked_files += 1
+        self.assertGreater(checked_files, 0)
+        self.assertGreater(checked_imports, 0)
+
+    def test_verify_bit_exact_script_help_import_smoke(self) -> None:
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy required for verify_bit_exact help smoke")
+        env = os.environ.copy()
+        src = str(REPO / "src")
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = f"{src}{os.pathsep}{existing}" if existing else src
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts" / "verify_bit_exact_256x128.py"),
+                "--help",
+            ],
+            cwd=str(REPO),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("usage:", proc.stdout)
+        self.assertNotIn("ImportError", proc.stderr)
+        self.assertNotIn("ModuleNotFoundError", proc.stderr)
 
 
 if __name__ == "__main__":

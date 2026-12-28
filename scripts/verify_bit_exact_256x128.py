@@ -24,10 +24,10 @@ from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM_V9,
     GROUP_FLAT_DIM_V8,
-    NUM_CAT_FIELDS,
     OBS_VERSION_V9,
     TOKEN_SEQ_LEN,
 )
+from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS  # noqa: E402
 
 N_ENVS = 256
 STEPS = 128
