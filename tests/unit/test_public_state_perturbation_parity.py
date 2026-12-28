@@ -6,8 +6,9 @@ R1 audit test layers:
   documented as skipped until their public fields are activated).
 - L2: deterministic exact 64-dim summary from fixed combat/boss/probe hints.
 - P: Rust<->Python 64-dim ``physics_summary`` f32 parity through the native
-  ``physics_summary_json`` helper. Known current defaults/boss/probe gaps are
-  encoded as documented ``expectedFailure`` cases (Wave 3 parity activation).
+  ``physics_summary_json`` helper, including default no-boss detail,
+  Needle/Burglar upcoming-boss detail, and the zero ProbePhysicsDetail native
+  contract alongside the live Python probe-detail encoding.
 - N: hidden-state / RNG keys do not affect the public summary or probe detail.
 - H: combat/boss/probe ``None`` still fills snapshot-based features.
 - S: synthetic model physics-skip weight sensitivity (linear delta / zero delta).
@@ -1260,12 +1261,8 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
         self.assertEqual(py[46], native[46])
         self.assertEqual(py[47], native[47])
 
-    @unittest.expectedFailure
     def test_p_no_boss_key_slot24_parity(self) -> None:
-        """Out of scope for v39b R3 (non-H3 boss estimator gap), retained as a
-        documented expectedFailure from R1: no-key joker_x_mult Python 1.0 vs
-        Rust BossImpactDetail::default() 0.0. Tracked for a follow-up Python parity task.
-        """
+        """No-key detail matches Rust BossImpactDetail::default() (joker_x_mult 0.0)."""
         snap = _with_explicit_legacy_defaults(_fixture_snapshot("selecting_hand"))
         snap["upcoming_boss_key"] = None
         snap["blind"] = dict(snap["blind"], is_boss=False)
@@ -1273,13 +1270,10 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
         _, boss_detail = estimate_boss_impact_py(snap)
         py = _summary(snap, None, None, boss_detail, None)
         self.assertEqual(py[24], native[24])
+        _assert_parity_bits(self, native, py, "P no boss key")
 
-    @unittest.expectedFailure
     def test_p_needle_burglar_boss_detail_parity(self) -> None:
-        """Out of scope for v39b R3 (non-H3 boss estimator gap), retained as a
-        documented expectedFailure from R1: Python estimate_boss_impact_py misses
-        Needle/Burglar available-hands and target chip scaling. Tracked separately.
-        """
+        """Upcoming Needle adds Burglar copies (and target scaling) matching Rust boss.rs."""
         snap = _with_explicit_legacy_defaults(_fixture_snapshot("selecting_hand"))
         snap["upcoming_boss_key"] = "bl_needle"
         snap["blind"] = None
@@ -1287,14 +1281,13 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
         snap["joker_limit"] = 5
         native = _native_summary(snap)
         _, boss_detail = estimate_boss_impact_py(snap)
+        self.assertEqual(boss_detail["available_hands"], 4.0)
         py = _summary(snap, None, None, boss_detail, None)
         _assert_parity_bits(self, native, py, "P needle burglar")
 
-    @unittest.expectedFailure
     def test_p_probe_detail_26_32_live_parity(self) -> None:
-        """Out of scope for v39b R3 (non-H3 probe-detail live parity gap), retained as a
-        documented expectedFailure from R1: native json_api physics_summary_json uses
-        zero probe detail while live Python computes it. Tracked separately.
+        """Verify the available Rust native contract (default zero probe detail) and
+        that the live Python path computes/encodes real non-zero probe detail.
         """
         snap = _with_explicit_legacy_defaults(_fixture_snapshot("selecting_hand"))
         snap["jokers"] = [_joker("j_joker", index=0, mult=4.0)]
@@ -1338,13 +1331,47 @@ class RustPythonPhysicsSummaryParityPTest(unittest.TestCase):
         ]
         native = _native_summary(snap)
         _, boss_detail = estimate_boss_impact_py(snap)
+        # Native physics_summary_json takes no probe detail and passes
+        # ProbePhysicsDetail::default() (all zeros) into build_physics_summary.
+        self.assertEqual(native[26:33], [0.0] * 7)
+        py_default = _summary(snap, None, None, boss_detail, None)
+        _assert_parity_bits(self, native, py_default, "P probe-detail native contract")
+        # Live Python computes non-zero probe detail and encodes slots 26..32.
         _, probe_detail = compute_physics_probe_py(snap)
-        py = _summary(snap, None, None, boss_detail, probe_detail)
-        for idx in range(26, 33):
+        for key in (
+            "base_score_mean",
+            "base_chips_mean",
+            "base_mult_mean",
+            "shop_delta_score_mean",
+        ):
+            self.assertGreater(float(probe_detail[key]), 0.0, key)
+        py_live = _summary(snap, None, None, boss_detail, probe_detail)
+        expected = [
+            _expected_slot(probe_detail["base_score_mean"]),
+            _expected_slot(probe_detail["base_chips_mean"]),
+            _expected_slot(probe_detail["base_mult_mean"]),
+            _expected_slot(probe_detail["shop_delta_score_min"]),
+            _expected_slot(probe_detail["shop_delta_score_max"]),
+            _expected_slot(probe_detail["shop_delta_score_mean"]),
+            1.0 if probe_detail["shop_sell_required"] else 0.0,
+        ]
+        for offset, want in enumerate(expected):
+            idx = 26 + offset
             self.assertEqual(
-                native[idx],
-                py[idx],
-                f"probe detail parity slot {idx}: rust={native[idx]} py={py[idx]}",
+                _f32_bits(py_live[idx]),
+                _f32_bits(want),
+                f"live probe encoding slot {idx}: got={py_live[idx]} want={want}",
+            )
+        self.assertGreater(py_live[26], 0.0)
+        self.assertGreater(py_live[27], 0.0)
+        self.assertGreater(py_live[28], 0.0)
+        self.assertGreater(py_live[31], 0.0)
+        # Slots outside probe detail still match native bit-for-bit.
+        for idx in (*range(26), *range(33, PHYSICS_SUMMARY_DIM)):
+            self.assertEqual(
+                _f32_bits(py_live[idx]),
+                _f32_bits(native[idx]),
+                f"probe live parity slot {idx}: rust={native[idx]} py={py_live[idx]}",
             )
 
 

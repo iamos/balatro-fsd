@@ -863,21 +863,63 @@ def _joker_aggregate(
     x_mult = 1.0
     count = 0
     for j in snapshot.get("jokers") or ():
+        if not isinstance(j, dict):
+            continue
         if not include_debuffed and j.get("debuffed"):
             continue
-        if j.get("perishable") and float(j.get("perish_tally", 1.0)) <= 0.0:
+        if j.get("perishable") and float(j.get("perish_tally", 0.0) or 0.0) <= 0.0:
             continue
         if rounds_until is not None and j.get("perishable"):
-            if float(j.get("perish_tally", 0.0)) <= float(rounds_until):
+            if float(j.get("perish_tally", 0.0) or 0.0) <= float(rounds_until):
                 continue
-        chips += max(0.0, float(j.get("chips_val", 0.0)))
-        mult += max(0.0, float(j.get("mult_val", 0.0)))
-        x = float(j.get("x_mult_val", 1.0))
-        if x <= 0.0:
+        chips += max(0.0, float(j.get("chips_val", 0.0) or 0.0))
+        mult += max(0.0, float(j.get("mult_val", 0.0) or 0.0))
+        x = float(j.get("x_mult_val", 1.0) or 0.0)
+        # Mirror Rust `if joker.x_mult_val > 0.0 { ... } else { 1.0 }`
+        # (also maps NaN to 1.0 because NaN > 0.0 is false).
+        if not (x > 0.0):
             x = 1.0
         x_mult = min(x_mult * x, 1.0e6)
         count += 1
     return chips, mult, x_mult, count
+
+
+# jackdaw_data::centers::J_BURGLAR config.extra (mirrors `boss.rs::expected_burglar_bonus`).
+_BURGLAR_EXTRA_HANDS = 3.0
+
+
+def _expected_burglar_bonus(snapshot: dict[str, Any]) -> float:
+    """Mirror `balatro_solver::boss::expected_burglar_bonus` (Burglar + copies)."""
+    extra = _BURGLAR_EXTRA_HANDS
+    if extra <= 0.0:
+        return 0.0
+    jokers = [j for j in (snapshot.get("jokers") or ()) if isinstance(j, dict)]
+    if not jokers:
+        return 0.0
+    n = len(jokers)
+
+    def copies_key(idx: int, target: str, depth: int = 0) -> bool:
+        if depth > n:
+            return False
+        if idx < 0 or idx >= n:
+            return False
+        joker = jokers[idx]
+        if joker.get("debuffed"):
+            return False
+        key = str(joker.get("key") or "")
+        if key == target:
+            return True
+        if key == "j_blueprint":
+            return copies_key(idx + 1, target, depth + 1)
+        if key == "j_brainstorm" and n > 0:
+            return copies_key(0, target, depth + 1)
+        return False
+
+    bonus = 0.0
+    for idx in range(n):
+        if copies_key(idx, "j_burglar", 0):
+            bonus += extra
+    return bonus
 
 
 def _hand_score_proxy(
@@ -1064,7 +1106,8 @@ def estimate_boss_impact_py(
                 "rounds_until_boss": 0.0,
                 "joker_chips": 0.0,
                 "joker_mult": 0.0,
-                "joker_x_mult": 1.0,
+                # Rust `BossImpactDetail::default()` leaves joker_x_mult at 0.0.
+                "joker_x_mult": 0.0,
                 "joker_count": 0.0,
             },
         )
@@ -1117,20 +1160,31 @@ def estimate_boss_impact_py(
 
     score_ratio = 1.0 if disabled or unrestricted <= 0.0 else _clamp(under_boss / unrestricted, 0.0, 2.0)
 
+    ante = max(1, int(snapshot.get("ante", 1) or 1))
     if active and active_blind is not None:
-        chips_target = float(active_blind.get("chips_required", 0.0))
-        if chips_target <= 0.0:
-            chips_target = float(snapshot.get("blind_chips", 0.0))
+        chips_target = float(active_blind.get("chips_required", 0.0) or 0.0)
+        if not math.isfinite(chips_target) or chips_target <= 0.0:
+            chips_target = float(snapshot.get("blind_chips", 0.0) or 0.0)
+        if not math.isfinite(chips_target) or chips_target <= 0.0:
+            chips_target = _upcoming_boss_target_chips(snapshot, ante, key)
     else:
-        ante = max(1, int(snapshot.get("ante", 1)))
         chips_target = _upcoming_boss_target_chips(snapshot, ante, key)
+    if not math.isfinite(chips_target):
+        chips_target = 0.0
 
+    hands_left_raw = snapshot.get("hands_left", 0)
+    try:
+        hands_left_i = int(hands_left_raw or 0)
+    except (TypeError, ValueError, OverflowError):
+        hands_left_i = 0
     if active:
-        available_hands = float(max(1, int(snapshot.get("hands_left", 1))))
+        # Snapshot already reflects The Needle, Burglar, Blueprint/Brainstorm, Black Deck, etc.
+        available_hands = float(max(1, hands_left_i))
     elif key == "bl_needle":
-        available_hands = 1.0
+        # Upcoming The Needle sets hands to 1 after resolution; add Burglar copies held now.
+        available_hands = 1.0 + _expected_burglar_bonus(snapshot)
     else:
-        available_hands = float(max(1, int(snapshot.get("hands_left", 4))))
+        available_hands = float(max(1, hands_left_i))
 
     if under_boss <= 0.0:
         expected_hands_ratio = 4.0
