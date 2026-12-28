@@ -22,7 +22,11 @@ from typing import Any
 
 # Hide CUDA unless explicitly requested or auto preset may select it.
 _ARGV_LOWER = " ".join(sys.argv).lower()
-if "cuda" not in _ARGV_LOWER and "v38c-auto" not in _ARGV_LOWER:
+if (
+    "cuda" not in _ARGV_LOWER
+    and "v38c-auto" not in _ARGV_LOWER
+    and "v39c-auto" not in _ARGV_LOWER
+):
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -36,12 +40,16 @@ from balatro_fsd.cli_presets import (  # noqa: E402
     REVIEW_SCRIPT,
     STANDARD_DEFAULTS,
     effective_config_json,
+    is_v39c_preset,
     parse_args_with_preset,
+    validate_v39c_seed_ids,
+    validate_v39c_seed_window,
 )
 from balatro_fsd.review.postgame_review import (  # noqa: E402
     DEFAULT_REVIEW_CATEGORIES,
     EXIT_TRAIN_MAX_INDEX,
     ReviewConfig,
+    exit_train_seeds,
     run_postgame_review,
     validate_exit_train_seed_range,
 )
@@ -455,6 +463,16 @@ def args_to_config(args: argparse.Namespace) -> ReviewConfig:
     validate_exit_train_seed_range(
         seeds_start, num_seeds, max_index=exit_seed_max_index
     )
+    preset_name = getattr(args, "preset", None)
+    if is_v39c_preset(preset_name):
+        validate_v39c_seed_window(
+            seeds_start, num_seeds, exit_seed_max_index
+        )
+        validate_v39c_seed_ids(
+            exit_train_seeds(
+                seeds_start, num_seeds, max_index=exit_seed_max_index
+            )
+        )
     return ReviewConfig(
         seeds_start=seeds_start,
         num_seeds=num_seeds,
@@ -633,7 +651,10 @@ def main(argv: list[str] | None = None) -> int:
             ),
         },
         "report": _display_path(args.out_report),
-        "seed_namespace": f"EXIT_TRAIN_0..{config.exit_seed_max_index}",
+        "seed_namespace": (
+            f"EXIT_TRAIN_{int(config.seeds_start)}.."
+            f"{int(config.seeds_start) + int(config.num_seeds) - 1}"
+        ),
         "max_aborted_frac": config.max_aborted_frac,
         "device": str(config.device).strip().lower(),
         "pool_metrics": dict(pool_metrics),
