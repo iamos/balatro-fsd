@@ -7,8 +7,10 @@ import importlib.util
 import io
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 try:
@@ -94,6 +96,211 @@ class TestPolicyLagMathAndGuard(unittest.TestCase):
                 cycle=1,
             )
 
+    def test_async_prefetch_mode_validation_fail_fast(self) -> None:
+        from balatro_fsd.training.ppo_trainer import validate_async_prefetch_args
+
+        # Default/lag0 accepts zero max lag (exact freshness) and doesn't require
+        # async ring active to parse/validate the option.
+        self.assertEqual(
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag0",
+                    async_ring_buffer=False,
+                    async_max_policy_lag_cycles=0,
+                )
+            ),
+            "lag0",
+        )
+        # Legacy namespaces without async_prefetch_mode default to lag0.
+        self.assertEqual(
+            validate_async_prefetch_args(
+                SimpleNamespace(async_max_policy_lag_cycles=2)
+            ),
+            "lag0",
+        )
+        # lag1 requires async ring + max lag >= 1.
+        self.assertEqual(
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag1",
+                    async_ring_buffer=True,
+                    async_max_policy_lag_cycles=1,
+                )
+            ),
+            "lag1",
+        )
+        self.assertEqual(
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag1",
+                    async_ring_buffer=True,
+                    async_max_policy_lag_cycles=2,
+                )
+            ),
+            "lag1",
+        )
+        with self.assertRaises(ValueError) as ctx:
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag1",
+                    async_ring_buffer=True,
+                    async_max_policy_lag_cycles=0,
+                )
+            )
+        msg = str(ctx.exception)
+        self.assertIn("--async-prefetch-mode lag1", msg)
+        self.assertIn("--async-max-policy-lag-cycles >= 1", msg)
+        with self.assertRaises(ValueError) as ctx_ring:
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag1",
+                    async_ring_buffer=False,
+                    async_max_policy_lag_cycles=2,
+                )
+            )
+        self.assertIn("--async-ring-buffer", str(ctx_ring.exception))
+        with self.assertRaises(ValueError) as ctx_neg:
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag0",
+                    async_ring_buffer=True,
+                    async_max_policy_lag_cycles=-1,
+                )
+            )
+        self.assertIn("--async-max-policy-lag-cycles must be >= 0", str(ctx_neg.exception))
+        with self.assertRaises(ValueError) as ctx_mode:
+            validate_async_prefetch_args(
+                SimpleNamespace(
+                    async_prefetch_mode="lag2",
+                    async_ring_buffer=True,
+                    async_max_policy_lag_cycles=2,
+                )
+            )
+        self.assertIn("--async-prefetch-mode", str(ctx_mode.exception))
+
+    def test_lag1_overlap_formula_is_bounded_and_truthful(self) -> None:
+        from balatro_fsd.training.ppo_trainer import (
+            compute_async_lag1_overlap_saved_s,
+        )
+
+        # Collection starts at send (10.0) with 0.15s duration, update/publish
+        # runs [10.10, 10.30]: intersection is [10.10, 10.15] = 0.05s.
+        overlap = compute_async_lag1_overlap_saved_s(
+            prefetch_send_t=10.0,
+            update_start_t=10.10,
+            update_end_t=10.30,
+            collect_elapsed_s=0.15,
+            receive_t=12.0,
+        )
+        self.assertAlmostEqual(overlap, 0.05, places=9)
+        # Overlap can never exceed the update/publish duration.
+        capped_update = compute_async_lag1_overlap_saved_s(
+            prefetch_send_t=0.0,
+            update_start_t=0.10,
+            update_end_t=0.20,
+            collect_elapsed_s=0.50,
+            receive_t=1.0,
+        )
+        self.assertAlmostEqual(capped_update, 0.10, places=9)
+        # Collection finishing before the learner update starts = zero overlap.
+        early = compute_async_lag1_overlap_saved_s(
+            prefetch_send_t=0.0,
+            update_start_t=0.30,
+            update_end_t=0.40,
+            collect_elapsed_s=0.10,
+            receive_t=1.0,
+        )
+        self.assertEqual(early, 0.0)
+        # Receive timestamp caps impossible producer-reported durations.
+        recv_capped = compute_async_lag1_overlap_saved_s(
+            prefetch_send_t=0.0,
+            update_start_t=0.05,
+            update_end_t=0.15,
+            collect_elapsed_s=5.0,
+            receive_t=1.0,
+        )
+        self.assertAlmostEqual(recv_capped, 0.10, places=9)
+        self.assertEqual(
+            compute_async_lag1_overlap_saved_s(
+                prefetch_send_t=0.0,
+                update_start_t=0.1,
+                update_end_t=0.2,
+                collect_elapsed_s=0.0,
+            ),
+            0.0,
+        )
+
+
+@unittest.skipUnless(HAS_TORCH, "torch+numpy required")
+class TestAsyncPrefetchCli(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.train = _load_train_module()
+        cls.parser = cls.train.build_parser()
+
+    def test_default_lag0_cli_and_effective_config_unchanged(self) -> None:
+        args = self.parser.parse_args(["--stage", "ppo"])
+        self.assertEqual(args.async_prefetch_mode, "lag0")
+        self.assertEqual(args.async_max_policy_lag_cycles, 2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = self.train.main(["--stage", "ppo", "--print-effective-config"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["async_prefetch_mode"], "lag0")
+
+        parsed = self.parser.parse_args(
+            [
+                "--stage",
+                "ppo",
+                "--async-prefetch-mode",
+                "lag1",
+                "--async-ring-buffer",
+            ]
+        )
+        self.assertEqual(parsed.async_prefetch_mode, "lag1")
+        buf_lag1 = io.StringIO()
+        with contextlib.redirect_stdout(buf_lag1):
+            rc_lag1 = self.train.main(
+                [
+                    "--stage",
+                    "ppo",
+                    "--async-prefetch-mode",
+                    "lag1",
+                    "--async-ring-buffer",
+                    "--print-effective-config",
+                ]
+            )
+        self.assertEqual(rc_lag1, 0)
+        self.assertEqual(
+            json.loads(buf_lag1.getvalue())["async_prefetch_mode"], "lag1"
+        )
+
+    def test_invalid_mode_and_lag1_without_ring_or_max_lag_fail_fast(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                self.parser.parse_args(
+                    ["--stage", "ppo", "--async-prefetch-mode", "lag2"]
+                )
+        self.assertEqual(ctx.exception.code, 2)
+        for extra in (
+            ["--async-prefetch-mode", "lag1"],
+            [
+                "--async-prefetch-mode",
+                "lag1",
+                "--async-ring-buffer",
+                "--async-max-policy-lag-cycles",
+                "0",
+            ],
+        ):
+            with self.subTest(extra=extra):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as exc:
+                        self.train.main(["--stage", "ppo", *extra])
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("[train] rejected:", err.getvalue())
+
 
 @unittest.skipUnless(HAS_TORCH, "torch+numpy required")
 class TestAsyncRingFreshnessIntegration(unittest.TestCase):
@@ -104,7 +311,9 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
 
         cls.ppo = ppo
 
-    def _make_checkpoint(self, path: Path) -> None:
+    def _make_checkpoint(
+        self, path: Path, *, use_p_win_head: bool = False
+    ) -> None:
         from balatro_fsd.training.checkpoint import save_token_checkpoint
         from balatro_fsd.training.token_model import (
             BalatroEntityTokenTransformer,
@@ -121,6 +330,7 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             obs_version="v7",
             policy_head_mode="phase_multi",
             play_score_prior_init=0.0,
+            use_p_win_head=use_p_win_head,
         )
         kwargs = model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
         torch.manual_seed(0)
@@ -135,55 +345,70 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
         follow_sent_generations: bool = False,
         max_lag: int = 2,
         capture_error: bool = False,
+        prefetch_mode: str = "lag0",
+        update_sleep_s: float = 0.0,
+        collect_elapsed_s: float = 0.01,
+        update_error: bool = False,
+        use_p_win_head: bool = False,
     ) -> dict:
         ppo = self.ppo
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             ckpt = tmp / "init.pt"
-            self._make_checkpoint(ckpt)
-            args = self.train.build_parser().parse_args(
-                [
-                    "--stage",
-                    "ppo",
-                    "--checkpoint",
-                    str(ckpt),
-                    "--out",
-                    str(tmp / "out.pt"),
-                    "--summary-out",
-                    str(tmp / "summary.json"),
-                    "--steering-log",
-                    str(tmp / "steering.jsonl"),
-                    "--cycles",
-                    str(cycles),
-                    "--n-envs",
-                    "1",
-                    "--rollout-steps",
-                    "2",
-                    "--minibatch-size",
-                    "2",
-                    "--device",
-                    "cpu",
-                    "--n-threads",
-                    "1",
-                    "--torch-threads",
-                    "1",
-                    "--obs-version",
-                    "v7",
-                    "--policy-head-mode",
-                    "phase_multi",
-                    "--kl-beta0",
-                    "0.0",
-                    "--no-amp-bf16",
-                    "--no-pwin-tie-score-ratio",
-                    "--max-steps",
-                    "4",
-                    "--seed-prefix",
-                    "ASYNC_FRESH_TEST_",
-                    "--async-ring-buffer",
-                    "--async-max-policy-lag-cycles",
-                    str(max_lag),
-                ]
-            )
+            self._make_checkpoint(ckpt, use_p_win_head=use_p_win_head)
+            argv = [
+                "--stage",
+                "ppo",
+                "--checkpoint",
+                str(ckpt),
+                "--out",
+                str(tmp / "out.pt"),
+                "--summary-out",
+                str(tmp / "summary.json"),
+                "--steering-log",
+                str(tmp / "steering.jsonl"),
+                "--cycles",
+                str(cycles),
+                "--n-envs",
+                "1",
+                "--rollout-steps",
+                "2",
+                "--minibatch-size",
+                "2",
+                "--device",
+                "cpu",
+                "--n-threads",
+                "1",
+                "--torch-threads",
+                "1",
+                "--obs-version",
+                "v7",
+                "--policy-head-mode",
+                "phase_multi",
+                "--kl-beta0",
+                "0.0",
+                "--no-amp-bf16",
+                "--no-pwin-tie-score-ratio",
+                "--max-steps",
+                "4",
+                "--seed-prefix",
+                "ASYNC_FRESH_TEST_",
+                "--async-ring-buffer",
+                "--async-max-policy-lag-cycles",
+                str(max_lag),
+                "--async-prefetch-mode",
+                str(prefetch_mode),
+            ]
+            if use_p_win_head:
+                argv.extend(
+                    [
+                        "--use-p-win-head",
+                        "--p-win-coef",
+                        "0.1",
+                        "--stop-on-win",
+                    ]
+                )
+            args = self.train.build_parser().parse_args(argv)
             runtime_cfg = {
                 "device": "cpu",
                 "free_vram_gb": 0.0,
@@ -199,6 +424,7 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             }
             events: list[tuple] = []
             sent_by_cycle: dict[int, tuple] = {}
+            last_sent_generation = [1]
             sessions: list[object] = []
             collected_cycle = [0]
             steering = {
@@ -231,6 +457,7 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
                     events.append(("send", tuple(msg)))
                     if msg[0] == "collect":
                         sent_by_cycle[int(msg[1])] = tuple(msg)
+                        last_sent_generation[0] = int(msg[3])
 
             class FakeSession:
                 def __init__(self, **kwargs):
@@ -272,6 +499,8 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
             def fake_recv(session, expected_type="collected", timeout_s=600.0):
                 if expected_type == "ready":
                     return ("ready", 12345)
+                if expected_type == "weights_applied":
+                    return ("weights_applied", int(last_sent_generation[0]))
                 idx = collected_cycle[0]
                 collected_cycle[0] += 1
                 if follow_sent_generations:
@@ -287,7 +516,7 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
                     gen = int(behavior_generations[idx])
                 info = {
                     "_bootstrap_values": np.zeros(1, dtype=np.float32),
-                    "collect_elapsed_s": 0.01,
+                    "collect_elapsed_s": float(collect_elapsed_s),
                     "outcomes": [],
                     "episodes_completed": 0,
                     "fdr_episodes_completed": 0,
@@ -305,6 +534,10 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
 
             def fake_update(**kwargs):
                 events.append(("update",))
+                if update_error:
+                    raise RuntimeError("injected lag1 update failure")
+                if update_sleep_s > 0.0:
+                    time.sleep(float(update_sleep_s))
                 with torch.no_grad():
                     first_param = next(kwargs["model"].parameters())
                     first_param.add_(0.001)
@@ -440,14 +673,270 @@ class TestAsyncRingFreshnessIntegration(unittest.TestCase):
         ring = summary["async_ring_buffer"]
         self.assertEqual(ring["policy_lag_cycles_by_cycle"], [0, 0])
         self.assertEqual(ring["policy_lag_cycles"], 0)
+        self.assertEqual(ring["prefetch_mode"], "lag0")
+        self.assertEqual(ring["prefetch_mode_requested"], "lag0")
+        self.assertEqual(ring["overlap_saved_s_by_cycle"], [0.0, 0.0])
+        self.assertEqual(ring["overlap_saved_s_sum"], 0.0)
+        self.assertEqual(ring["overlap_saved_s_mean"], 0.0)
+        self.assertEqual(
+            summary["runtime_config"]["async_prefetch_mode"], "lag0"
+        )
+        self.assertEqual(
+            summary["runtime_config"]["async_prefetch_mode_requested"], "lag0"
+        )
         for rec in summary["cycles"]:
             ar = rec["async_ring"]
             self.assertEqual(ar["policy_lag_cycles"], 0)
+            self.assertEqual(ar["prefetch_mode"], "lag0")
+            self.assertEqual(ar["overlap_saved_s"], 0.0)
             self.assertEqual(
                 ar["behavior_weight_generation"], ar["post_update_weight_generation"] - 1
             )
         for line in result["steering_lines"]:
             self.assertEqual(line["async_ring"]["policy_lag_cycles"], 0)
+            self.assertEqual(line["async_ring"]["prefetch_mode"], "lag0")
+            self.assertEqual(line["async_ring"]["overlap_saved_s"], 0.0)
+        self.assertTrue(result["sessions"][0].stopped)
+        self.assertTrue(result["sessions"][0]._cleaned)
+
+    def test_lag0_overlap_zero_even_with_slow_update_and_collection(self) -> None:
+        result = self._run_ppo_async(
+            cycles=2,
+            follow_sent_generations=True,
+            max_lag=2,
+            prefetch_mode="lag0",
+            update_sleep_s=0.05,
+            collect_elapsed_s=0.05,
+        )
+        summary = result["summary"]
+        self.assertIsNotNone(summary)
+        ring = summary["async_ring_buffer"]
+        self.assertEqual(ring["prefetch_mode"], "lag0")
+        self.assertEqual(ring["policy_lag_cycles_by_cycle"], [0, 0])
+        self.assertEqual(ring["overlap_saved_s_by_cycle"], [0.0, 0.0])
+        self.assertEqual(ring["overlap_saved_s_sum"], 0.0)
+        self.assertEqual(ring["overlap_saved_s_mean"], 0.0)
+        self.assertEqual(ring["overlap_saved_s_max"], 0.0)
+        # lag0 keeps serial order: update before publish before prefetch send.
+        events = result["events"]
+        update0 = events.index(("update",))
+        publish2 = events.index(("publish", 2))
+        prefetch1 = next(
+            i
+            for i, ev in enumerate(events)
+            if ev[0] == "send" and ev[1][0] == "collect" and ev[1][1] == 1
+        )
+        self.assertLess(update0, publish2)
+        self.assertLess(publish2, prefetch1)
+
+    def test_lag1_prefetch_before_update_true_lag_one_and_never_two(self) -> None:
+        result = self._run_ppo_async(
+            cycles=3,
+            follow_sent_generations=True,
+            max_lag=2,
+            prefetch_mode="lag1",
+        )
+        events = result["events"]
+        seed0 = result["args"].seed + 10_000
+        seed1 = seed0 + 1
+        seed2 = seed0 + 2
+        self.assertEqual(
+            events,
+            [
+                ("publish", 1),
+                ("send", ("collect", 0, 0, 1, seed0)),
+                ("send", ("collect", 1, 1, 1, seed1)),
+                ("update",),
+                ("publish", 2),
+                ("send", ("collect", 2, 0, 2, seed2)),
+                ("update",),
+                ("publish", 3),
+                ("update",),
+                ("publish", 4),
+            ],
+        )
+        # Prefetch for cycle 2 launches with currently published gen 1 BEFORE
+        # cycle 1's PPO update/publish of gen 2; same for cycle 3 with gen 2.
+        update0 = events.index(("update",))
+        publish2 = events.index(("publish", 2))
+        prefetch1 = next(
+            i
+            for i, ev in enumerate(events)
+            if ev[0] == "send" and ev[1][0] == "collect" and ev[1][1] == 1
+        )
+        self.assertLess(prefetch1, update0)
+        self.assertLess(update0, publish2)
+        prefetch_msg = events[prefetch1][1]
+        self.assertEqual(prefetch_msg[2], 1)
+        self.assertEqual(prefetch_msg[3], 1)
+        prefetch2 = next(
+            i
+            for i, ev in enumerate(events)
+            if ev[0] == "send" and ev[1][0] == "collect" and ev[1][1] == 2
+        )
+        self.assertGreater(prefetch2, publish2)
+        self.assertEqual(events[prefetch2][1][2], 0)
+        self.assertEqual(events[prefetch2][1][3], 2)
+        summary = result["summary"]
+        self.assertIsNotNone(summary)
+        ring = summary["async_ring_buffer"]
+        self.assertEqual(ring["prefetch_mode"], "lag1")
+        self.assertEqual(ring["prefetch_mode_requested"], "lag1")
+        self.assertEqual(ring["policy_lag_cycles_by_cycle"], [0, 1, 1])
+        self.assertEqual(ring["policy_lag_cycles"], 1)
+        self.assertEqual(ring["policy_lag_cycles_max"], 1)
+        self.assertAlmostEqual(ring["policy_lag_cycles_mean"], 2.0 / 3.0, places=5)
+        self.assertEqual(ring["max_allowed_policy_lag_cycles"], 2)
+        self.assertEqual(summary["runtime_config"]["async_prefetch_mode"], "lag1")
+        self.assertEqual(summary["runtime_config"]["async_policy_lag_cycles"], 1)
+        cycles = summary["cycles"]
+        self.assertEqual(
+            [r["async_ring"]["behavior_weight_generation"] for r in cycles],
+            [1, 1, 2],
+        )
+        self.assertEqual(
+            [r["async_ring"]["latest_published_generation"] for r in cycles],
+            [1, 2, 3],
+        )
+        self.assertEqual(
+            [r["async_ring"]["post_update_weight_generation"] for r in cycles],
+            [2, 3, 4],
+        )
+        self.assertEqual(
+            [r["async_ring"]["prefetch_weight_generation"] for r in cycles],
+            [1, 2, None],
+        )
+        self.assertEqual(
+            [r["async_ring"]["prefetch_slot"] for r in cycles],
+            ["B", "A", None],
+        )
+        self.assertEqual(
+            [r["async_ring"]["overlap_saved_s"] for r in cycles][0], 0.0
+        )
+        for rec in cycles:
+            self.assertEqual(rec["async_ring"]["prefetch_mode"], "lag1")
+            self.assertLessEqual(rec["async_ring"]["policy_lag_cycles"], 1)
+        for line in result["steering_lines"]:
+            self.assertEqual(line["async_ring"]["prefetch_mode"], "lag1")
+            self.assertIn(
+                line["async_ring"]["policy_lag_cycles"],
+                (0, 1),
+            )
+        self.assertTrue(result["sessions"][0].stopped)
+        self.assertTrue(result["sessions"][0]._cleaned)
+
+    def test_lag1_overlap_saved_s_positive_with_update_and_collection_time(
+        self,
+    ) -> None:
+        result = self._run_ppo_async(
+            cycles=3,
+            follow_sent_generations=True,
+            max_lag=2,
+            prefetch_mode="lag1",
+            update_sleep_s=0.08,
+            collect_elapsed_s=0.05,
+        )
+        summary = result["summary"]
+        self.assertIsNotNone(summary)
+        ring = summary["async_ring_buffer"]
+        self.assertEqual(ring["prefetch_mode"], "lag1")
+        self.assertEqual(ring["policy_lag_cycles_by_cycle"], [0, 1, 1])
+        overlaps = ring["overlap_saved_s_by_cycle"]
+        self.assertEqual(len(overlaps), 3)
+        self.assertEqual(overlaps[0], 0.0)
+        self.assertGreater(overlaps[1], 0.0)
+        self.assertGreater(overlaps[2], 0.0)
+        self.assertGreater(ring["overlap_saved_s_sum"], 0.0)
+        self.assertGreater(ring["overlap_saved_s_mean"], 0.0)
+        self.assertGreater(ring["overlap_saved_s_max"], 0.0)
+        for rec in summary["cycles"][1:]:
+            self.assertGreater(
+                float(rec["async_ring"]["overlap_saved_s"]), 0.0
+            )
+        for line in result["steering_lines"][1:]:
+            self.assertGreater(
+                float(line["async_ring"]["overlap_saved_s"]), 0.0
+            )
+        self.assertTrue(result["sessions"][0].stopped)
+        self.assertTrue(result["sessions"][0]._cleaned)
+
+    def test_lag1_rejects_max_policy_lag_zero_fail_fast(self) -> None:
+        result = self._run_ppo_async(
+            cycles=2,
+            prefetch_mode="lag1",
+            max_lag=0,
+            capture_error=True,
+        )
+        err = result["caught_error"]
+        self.assertIsInstance(err, ValueError)
+        msg = str(err)
+        self.assertIn("--async-prefetch-mode lag1", msg)
+        self.assertIn("--async-max-policy-lag-cycles >= 1", msg)
+        self.assertIsNone(result["summary"])
+        # Rejected during startup validation before any producer session.
+        self.assertEqual(result["sessions"], [])
+
+    def test_lag1_staleness_guard_triggers_above_bound_and_cleans_up(self) -> None:
+        result = self._run_ppo_async(
+            cycles=3,
+            behavior_generations=[1, 1, 1],
+            max_lag=1,
+            prefetch_mode="lag1",
+            capture_error=True,
+        )
+        err = result["caught_error"]
+        self.assertIsInstance(err, RuntimeError)
+        msg = str(err)
+        self.assertIn("async ring policy staleness guard triggered", msg)
+        self.assertIn("policy_lag_cycles=2", msg)
+        self.assertIn("max_policy_lag_cycles=1", msg)
+        self.assertIsNone(result["summary"])
+        self.assertEqual(
+            sum(1 for ev in result["events"] if ev[0] == "update"), 2
+        )
+        session = result["sessions"][0]
+        self.assertTrue(session.closed)
+        self.assertTrue(session._cleaned)
+
+    def test_lag1_update_error_cleans_up_producer(self) -> None:
+        result = self._run_ppo_async(
+            cycles=2,
+            follow_sent_generations=True,
+            max_lag=2,
+            prefetch_mode="lag1",
+            update_error=True,
+            capture_error=True,
+        )
+        err = result["caught_error"]
+        self.assertIsInstance(err, RuntimeError)
+        self.assertIn("injected lag1 update failure", str(err))
+        self.assertIsNone(result["summary"])
+        session = result["sessions"][0]
+        self.assertTrue(session.closed)
+        self.assertTrue(session._cleaned)
+
+    def test_lag1_pwin_replay_path_runs_and_cleans_up(self) -> None:
+        result = self._run_ppo_async(
+            cycles=2,
+            follow_sent_generations=True,
+            max_lag=2,
+            prefetch_mode="lag1",
+            update_sleep_s=0.02,
+            collect_elapsed_s=0.02,
+            use_p_win_head=True,
+        )
+        self.assertIsNone(result["caught_error"])
+        summary = result["summary"]
+        self.assertIsNotNone(summary)
+        self.assertEqual(
+            summary["async_ring_buffer"]["policy_lag_cycles_by_cycle"], [0, 1]
+        )
+        for rec in summary["cycles"]:
+            rollout = rec["rollout"]
+            self.assertIn("pwin_full_episode", rollout)
+            self.assertIn(
+                "cache_pending_rows", rollout["pwin_full_episode"]
+            )
         self.assertTrue(result["sessions"][0].stopped)
         self.assertTrue(result["sessions"][0]._cleaned)
 
