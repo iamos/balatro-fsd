@@ -1251,13 +1251,16 @@ class TestV38gDefaultOffGolden(unittest.TestCase):
                 report_sha,
                 "a92f67e042356e24d97f2539eef8f038e9e0aa7aed9b64d970058e4ce5e182db",
             )
+            # v39b H3: physics_summary slots 50..63 are now populated by native
+            # (public_obs/physics_summary payloads in exit records/aux arrays change
+            # intentionally; report config/decisions remain identical).
             self.assertEqual(
                 records_sha,
-                "7721fef8b44e60941307ee3ae983be5da5631e6215e581a41a43caa07ade531d",
+                "f4fce1cc679307a7f70ff669f593e7e7c4fd2e3ec6215f7d43c748bba00f34a4",
             )
             self.assertEqual(
                 arrays_sha,
-                "5b11e1b3c5736edf254bb612f47567698512a08324699f282af9dd3edc478eeb",
+                "d22a7b034cbeb7dd5ea77739a54a72bfce917430cca3be71b812c0fdb52c3403",
             )
             self.assertNotIn("balanced_extraction", report)
             self.assertNotIn("pwin_tie_score_ratio", report["config"])

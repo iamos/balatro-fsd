@@ -24,6 +24,9 @@ from balatro_fsd.training.token_encoder import (
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_H3_START,
+    PHYSICS_SUMMARY_VERSION_H3,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     normalize_obs_version,
@@ -77,6 +80,39 @@ def pad_first_dim(
         return t
     pad = t.new_full((target - n, *t.shape[1:]), value)
     return torch.cat([t, pad], dim=0)
+
+
+def ensure_native_physics_summary_support(version: int) -> None:
+    """Reject v2 checkpoints/models running against a pre-v39b native extension."""
+    if int(version) < PHYSICS_SUMMARY_VERSION_H3:
+        return
+    try:
+        from balatro_fsd import _native
+    except Exception:
+        warnings.warn(
+            "physics_summary_version=2 requires v39b+ native extension; "
+            "native is unavailable, skipping capability probe",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+        return
+    probe = getattr(_native, "physics_summary_version", None)
+    if not callable(probe):
+        raise RuntimeError(
+            "physics_summary_version=2 requires v39b+ native extension "
+            "(missing _native.physics_summary_version); rebuild _native.abi3.so"
+        )
+    try:
+        native_version = int(probe())
+    except Exception as exc:
+        raise RuntimeError(
+            "physics_summary_version=2: _native.physics_summary_version probe failed"
+        ) from exc
+    if native_version < PHYSICS_SUMMARY_VERSION_H3:
+        raise RuntimeError(
+            "physics_summary_version=2 requires native physics_summary version >= "
+            f"{PHYSICS_SUMMARY_VERSION_H3}, got {native_version}"
+        )
 
 
 class PrivilegedCriticMLP(nn.Module):
@@ -430,6 +466,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         readout_fuse_mode: str = "add",
         use_physics_skip: bool = False,
         physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
+        physics_summary_version: int = PHYSICS_SUMMARY_VERSION_LEGACY,
         separate_physics_skip_heads: bool = False,
         use_nonlinear_physics_skip: bool = False,
         use_context_conditioned_physics_skip: bool = False,
@@ -643,6 +680,21 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.readout_proj = None
         self.use_split_phase_heads = bool(use_split_phase_heads)
         self.use_physics_skip = bool(use_physics_skip)
+        if isinstance(physics_summary_version, bool) or not isinstance(
+            physics_summary_version, int
+        ):
+            raise ValueError(
+                f"physics_summary_version must be int 1|2, got {physics_summary_version!r}"
+            )
+        if int(physics_summary_version) not in (
+            PHYSICS_SUMMARY_VERSION_LEGACY,
+            PHYSICS_SUMMARY_VERSION_H3,
+        ):
+            raise ValueError(
+                f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}"
+            )
+        self.physics_summary_version = int(physics_summary_version)
+        ensure_native_physics_summary_support(self.physics_summary_version)
         skip_dim = int(physics_skip_dim) if self.use_physics_skip else 0
         if self.use_physics_skip:
             if policy_head_mode != "pointer_v1" or not self.use_split_phase_heads:
@@ -2251,6 +2303,20 @@ class BalatroEntityTokenTransformer(nn.Module):
                 posinf=10.0,
                 neginf=-10.0,
             ).clamp(-10.0, 10.0).to(dtype=head_in.dtype)
+            if (
+                self.physics_summary_version == PHYSICS_SUMMARY_VERSION_LEGACY
+                and self.physics_skip_dim > PHYSICS_SUMMARY_H3_START
+            ):
+                # v1 runtime compatibility: H3 columns 50..63 are masked to exact 0.0
+                # before every skip/head read (new native fills them, old checkpoints
+                # must remain bit-identical).
+                ps = torch.cat(
+                    [
+                        ps[:, :PHYSICS_SUMMARY_H3_START],
+                        torch.zeros_like(ps[:, PHYSICS_SUMMARY_H3_START:]),
+                    ],
+                    dim=-1,
+                )
             pol_head_in = torch.cat([pol_base, ps], dim=-1)
             val_head_in = torch.cat([val_base, ps], dim=-1)
             head_in = val_head_in
@@ -2674,6 +2740,12 @@ def model_kwargs_from_config(
         "readout_fuse_mode": str(cfg.get("readout_fuse_mode", "add")),
         "use_physics_skip": bool(cfg.get("use_physics_skip", False)),
         "physics_skip_dim": int(cfg.get("physics_skip_dim", PHYSICS_SUMMARY_DIM)),
+        "physics_summary_version": int(
+            cfg.get(
+                "physics_summary_version",
+                PHYSICS_SUMMARY_VERSION_LEGACY,
+            )
+        ),
         "separate_physics_skip_heads": bool(
             cfg.get("separate_physics_skip_heads", False)
         ),

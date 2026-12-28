@@ -36,6 +36,9 @@ from balatro_fsd.training.token_encoder import (
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_H3_START,
+    PHYSICS_SUMMARY_VERSION_H3,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     encode_entity_tokens,
@@ -271,6 +274,168 @@ def ensure_policy_head_mode_match(
             f"policy-head mode is {requested!r}"
         )
     return requested
+
+def checkpoint_physics_summary_version(
+    ckpt: Mapping[str, Any],
+    *,
+    source: str = "checkpoint",
+) -> int:
+    """Resolve/validate ``physics_summary_version`` (missing legacy => 1)."""
+    raw_cfg = ckpt.get("config")
+    if raw_cfg is not None and not isinstance(raw_cfg, Mapping):
+        raise CheckpointFormatError(
+            f"checkpoint {source}: config must be a mapping, got {type(raw_cfg).__name__}"
+        )
+    cfg = raw_cfg if isinstance(raw_cfg, Mapping) else {}
+    cfg_ver = cfg.get("physics_summary_version")
+    top_ver = ckpt.get("physics_summary_version")
+    for label, value in (
+        ("config.physics_summary_version", cfg_ver),
+        ("top-level physics_summary_version", top_ver),
+    ):
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or int(value) not in (1, 2):
+            raise CheckpointFormatError(
+                f"checkpoint {source}: {label} must be 1 or 2, got {value!r}"
+            )
+    if cfg_ver is not None and top_ver is not None and int(cfg_ver) != int(top_ver):
+        raise CheckpointFormatError(
+            f"checkpoint {source}: config.physics_summary_version={cfg_ver!r} "
+            f"does not match top-level physics_summary_version={top_ver!r}"
+        )
+    if top_ver is not None:
+        return int(top_ver)
+    if cfg_ver is not None:
+        return int(cfg_ver)
+    return int(PHYSICS_SUMMARY_VERSION_LEGACY)
+
+
+def zero_physics_h3_skip_columns(
+    state_dict: dict[str, torch.Tensor],
+    *,
+    base_head_in_dim: int,
+    physics_skip_dim: int,
+    separate_physics_skip_heads: bool = False,
+    use_dual_privileged_critic: bool = False,
+    use_nonlinear_physics_skip: bool = False,
+    use_p_win_head: bool = False,
+) -> dict[str, torch.Tensor]:
+    """Zero H3 skip columns 50..63 for explicit v1->v2 warm-start preservation.
+
+    Applies to separate/fused/dual linear skip heads and nonlinear residual MLP fc1
+    weights (plus p_win_calib_head's first linear layer when present). All other
+    tensors are copied untouched.
+    """
+    out = dict(state_dict)
+    skip_dim = int(physics_skip_dim)
+    base_dim = int(base_head_in_dim)
+    h3_start = int(PHYSICS_SUMMARY_H3_START)
+    h3_end = min(skip_dim, int(PHYSICS_SUMMARY_DIM))
+    if skip_dim <= h3_start or h3_end <= h3_start:
+        return out
+
+    def _zero_cols(key: str, start: int, end: int) -> None:
+        weight = out.get(key)
+        if weight is None or not isinstance(weight, torch.Tensor) or weight.ndim != 2:
+            return
+        width = int(weight.shape[1])
+        if width < end or start < 0:
+            raise ValueError(
+                f"zero_physics_h3_skip_columns: {key} shape {tuple(weight.shape)} "
+                f"cannot zero columns {start}..{end}"
+            )
+        cloned = weight.clone()
+        cloned[:, start:end] = 0.0
+        out[key] = cloned
+
+    # Separate physics-skip linear weights: shape [out, physics_skip_dim].
+    for key in (
+        "pointer_type_skip_combat.weight",
+        "pointer_type_skip_shop.weight",
+        "value_skip_combat.weight",
+        "value_skip_shop.weight",
+        "value_priv_skip_combat.weight",
+        "value_priv_skip_shop.weight",
+    ):
+        weight = out.get(key)
+        if (
+            weight is not None
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and int(weight.shape[1]) == skip_dim
+        ):
+            _zero_cols(key, h3_start, h3_end)
+
+    # Residual MLP fc1 weights: shape [hidden, physics_skip_dim].
+    for prefix in (
+        "pointer_type_skip_mlp_combat.",
+        "pointer_type_skip_mlp_shop.",
+        "value_skip_mlp_combat.",
+        "value_skip_mlp_shop.",
+        "value_priv_skip_mlp_combat.",
+        "value_priv_skip_mlp_shop.",
+    ):
+        key = f"{prefix}fc1.weight"
+        weight = out.get(key)
+        if (
+            weight is not None
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and int(weight.shape[1]) == skip_dim
+        ):
+            _zero_cols(key, h3_start, h3_end)
+
+    # Fused split phase heads: shape [out, base_head_in_dim + physics_skip_dim].
+    for key in (
+        "pointer_type_head_combat.weight",
+        "pointer_type_head_shop.weight",
+        "value_head_combat.weight",
+        "value_head_shop.weight",
+    ):
+        weight = out.get(key)
+        if (
+            weight is not None
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and int(weight.shape[1]) == base_dim + skip_dim
+        ):
+            _zero_cols(key, base_dim + h3_start, base_dim + h3_end)
+
+    # Fused dual privileged critic heads: [out, base + skip + priv].
+    for key in (
+        "value_head_priv_combat.weight",
+        "value_head_priv_shop.weight",
+    ):
+        weight = out.get(key)
+        if (
+            weight is not None
+            and isinstance(weight, torch.Tensor)
+            and weight.ndim == 2
+            and int(weight.shape[1]) >= base_dim + skip_dim
+        ):
+            _zero_cols(key, base_dim + h3_start, base_dim + h3_end)
+
+    # p_win_calib_head first linear layer receives head_in (base + skip).
+    key = "p_win_calib_head.1.weight"
+    weight = out.get(key)
+    if (
+        weight is not None
+        and isinstance(weight, torch.Tensor)
+        and weight.ndim == 2
+        and int(weight.shape[1]) == base_dim + skip_dim
+    ):
+        _zero_cols(key, base_dim + h3_start, base_dim + h3_end)
+
+    # Keep helper flags part of the explicit contract even when keys are absent.
+    _ = (
+        separate_physics_skip_heads,
+        use_dual_privileged_critic,
+        use_nonlinear_physics_skip,
+        use_p_win_head,
+    )
+    return out
+
 
 def adapt_state_dict_for_v33a_warmstart(
     state_dict: dict[str, torch.Tensor],
@@ -627,6 +792,19 @@ def _move_batch_to_device(
             )
         else:
             phys_t = torch.as_tensor(phys_raw, dtype=torch.float32, device=device)
+        if (
+            int(getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY))
+            == PHYSICS_SUMMARY_VERSION_LEGACY
+            and phys_t.ndim == 2
+            and int(phys_t.shape[-1]) > int(PHYSICS_SUMMARY_H3_START)
+        ):
+            phys_t = torch.cat(
+                [
+                    phys_t[:, : int(PHYSICS_SUMMARY_H3_START)],
+                    torch.zeros_like(phys_t[:, int(PHYSICS_SUMMARY_H3_START) :]),
+                ],
+                dim=-1,
+            )
     else:
         phys_t = None
     return {
@@ -936,6 +1114,19 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
                 value,
             )
 
+    if "physics_summary_version" in cfg:
+        value = cfg["physics_summary_version"]
+        if not _is_strict_int(value) or int(value) not in (
+            PHYSICS_SUMMARY_VERSION_LEGACY,
+            PHYSICS_SUMMARY_VERSION_H3,
+        ):
+            raise _checkpoint_field_error(
+                source,
+                "config.physics_summary_version",
+                "1 or 2",
+                value,
+            )
+
     for key in _STRICT_FLOAT_CONFIG_KEYS:
         if key in cfg:
             value = _require_finite_number(cfg[key], source=source, key=f"config.{key}")
@@ -1142,6 +1333,8 @@ def load_token_checkpoint(
     readout_fuse_mode: str | None = None,
     use_physics_skip: bool | None = None,
     physics_skip_dim: int | None = None,
+    physics_summary_version: int | None = None,
+    allow_physics_summary_v1_to_v2_warmstart: bool = False,
     separate_physics_skip_heads: bool | None = None,
     use_nonlinear_physics_skip: bool | None = None,
     use_context_conditioned_physics_skip: bool | None = None,
@@ -1195,7 +1388,47 @@ def load_token_checkpoint(
             _require_finite_number(
                 ckpt[key], source=source, key=f"top-level {key}"
             )
+    source_ps_version = checkpoint_physics_summary_version(
+        ckpt, source=source
+    )
+    if physics_summary_version is None:
+        target_ps_version = source_ps_version
+    else:
+        if (
+            isinstance(physics_summary_version, bool)
+            or not isinstance(physics_summary_version, int)
+            or int(physics_summary_version) not in (
+                PHYSICS_SUMMARY_VERSION_LEGACY,
+                PHYSICS_SUMMARY_VERSION_H3,
+            )
+        ):
+            raise ValueError(
+                "physics_summary_version must be 1 or 2, got "
+                f"{physics_summary_version!r}"
+            )
+        target_ps_version = int(physics_summary_version)
+    if (
+        source_ps_version == PHYSICS_SUMMARY_VERSION_H3
+        and target_ps_version == PHYSICS_SUMMARY_VERSION_LEGACY
+    ):
+        raise ValueError(
+            f"physics_summary_version downgrade v2->v1 is not supported: "
+            f"checkpoint {path} is v2 but requested v1"
+        )
+    upgrade_ps_v1_to_v2 = (
+        source_ps_version == PHYSICS_SUMMARY_VERSION_LEGACY
+        and target_ps_version == PHYSICS_SUMMARY_VERSION_H3
+    )
+    if upgrade_ps_v1_to_v2 and not bool(
+        allow_physics_summary_v1_to_v2_warmstart
+    ):
+        raise ValueError(
+            "physics_summary_version v1->v2 warm-start requires explicit "
+            "allow_physics_summary_v1_to_v2_warmstart=True (zeroes skip columns 50..63 "
+            "for function preservation)"
+        )
     cfg = dict(raw_cfg)
+    cfg["physics_summary_version"] = target_ps_version
     stats, value_mean, value_std, online_state = _validate_checkpoint_stats_and_online(
         ckpt, source=source
     )
@@ -1301,6 +1534,8 @@ def load_token_checkpoint(
     if physics_skip_dim is not None:
         kwargs["physics_skip_dim"] = int(physics_skip_dim)
         cfg["physics_skip_dim"] = int(physics_skip_dim)
+    kwargs["physics_summary_version"] = target_ps_version
+    cfg["physics_summary_version"] = target_ps_version
     if separate_physics_skip_heads is not None:
         kwargs["separate_physics_skip_heads"] = bool(separate_physics_skip_heads)
         cfg["separate_physics_skip_heads"] = bool(separate_physics_skip_heads)
@@ -1355,6 +1590,22 @@ def load_token_checkpoint(
                 kwargs.get("use_dual_privileged_critic", False)
             ),
             priv_dim=int(kwargs.get("priv_dim", 32)),
+        )
+    if upgrade_ps_v1_to_v2:
+        state_dict = zero_physics_h3_skip_columns(
+            state_dict,
+            base_head_in_dim=int(model.base_head_in_dim),
+            physics_skip_dim=int(model.physics_skip_dim),
+            separate_physics_skip_heads=bool(
+                model.separate_physics_skip_heads
+            ),
+            use_dual_privileged_critic=bool(
+                model.use_dual_privileged_critic
+            ),
+            use_nonlinear_physics_skip=bool(
+                model.use_nonlinear_physics_skip
+            ),
+            use_p_win_head=bool(getattr(model, "use_p_win_head", False)),
         )
     try:
         model.load_state_dict(state_dict)
@@ -1505,6 +1756,25 @@ def load_token_checkpoint(
             "zero_padded_global_columns": [int(GLOBAL_TOKEN_DIM_V8), int(GLOBAL_TOKEN_DIM_V9)],
             "optimizer_reset": True,
         }
+    if upgrade_ps_v1_to_v2:
+        ps_meta = {
+            "from": int(PHYSICS_SUMMARY_VERSION_LEGACY),
+            "to": int(PHYSICS_SUMMARY_VERSION_H3),
+            "zeroed_columns": [
+                int(PHYSICS_SUMMARY_H3_START),
+                int(PHYSICS_SUMMARY_DIM),
+            ],
+            "optimizer_reset": True,
+        }
+        online_state = dict(online_state)
+        online_state["physics_summary_warm_start"] = dict(ps_meta)
+        ws = online_state.get("warm_start")
+        if isinstance(ws, Mapping):
+            merged = dict(ws)
+            merged["physics_summary_from"] = ps_meta["from"]
+            merged["physics_summary_to"] = ps_meta["to"]
+            merged["zeroed_physics_columns"] = ps_meta["zeroed_columns"]
+            online_state["warm_start"] = merged
     if support_changed:
         online_state = dict(online_state)
         online_state["value_support_transition"] = {
@@ -1799,8 +2069,18 @@ class AsyncCheckpointSaver:
             }
         else:
             sd_cpu = _snapshot_to_cpu(model.state_dict())
+        psv = int(
+            getattr(
+                model,
+                "physics_summary_version",
+                cfg.get("physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY),
+            )
+        )
+        cfg_save = copy.deepcopy(dict(cfg))
+        cfg_save["physics_summary_version"] = psv
         payload: dict[str, Any] = {
-            "config": copy.deepcopy(dict(cfg)),
+            "config": cfg_save,
+            "physics_summary_version": psv,
             "state_dict": sd_cpu,
             "stats": copy.deepcopy(dict(stats)),
             "online_state": copy.deepcopy(dict(online_state)),
@@ -1916,15 +2196,31 @@ def save_token_checkpoint(
     value_v_max = float(
         getattr(model, "critic_vmax", cfg.get("value_v_max", cfg.get("critic_vmax", 1.0)))
     )
+    physics_summary_version = int(
+        getattr(
+            model,
+            "physics_summary_version",
+            cfg.get("physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY),
+        )
+    )
+    if physics_summary_version not in (
+        PHYSICS_SUMMARY_VERSION_LEGACY,
+        PHYSICS_SUMMARY_VERSION_H3,
+    ):
+        raise ValueError(
+            f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}"
+        )
     cfg_to_save = dict(cfg)
     cfg_to_save["value_v_min"] = value_v_min
     cfg_to_save["value_v_max"] = value_v_max
     cfg_to_save["critic_vmin"] = value_v_min
     cfg_to_save["critic_vmax"] = value_v_max
+    cfg_to_save["physics_summary_version"] = physics_summary_version
     payload: dict[str, Any] = {
         "config": cfg_to_save,
         "value_v_min": value_v_min,
         "value_v_max": value_v_max,
+        "physics_summary_version": physics_summary_version,
         "state_dict": model.state_dict(),
         "stats": dict(stats),
         "online_state": dict(online_state),

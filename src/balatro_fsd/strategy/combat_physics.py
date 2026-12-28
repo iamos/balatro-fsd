@@ -1491,6 +1491,30 @@ def _ps_set(out: list[float], idx: int, value: float) -> None:
         out[idx] = _f32(_clamp(value, -10.0, 10.0)) if math.isfinite(value) else 0.0
 
 
+def _ps_snapshot_int(snapshot: dict[str, Any], key: str, default: int) -> int:
+    raw = snapshot.get(key)
+    return default if raw is None else int(raw)
+
+
+def _ps_snapshot_bool(snapshot: dict[str, Any], key: str, default: bool) -> bool:
+    raw = snapshot.get(key)
+    return default if raw is None else bool(raw)
+
+
+def _ps_interest_for_dollars(snapshot: dict[str, Any], dollars: int) -> float:
+    if _ps_snapshot_bool(snapshot, "no_interest", False):
+        return 0.0
+    interest_cap = _ps_snapshot_int(snapshot, "interest_cap", 25)
+    if interest_cap <= 0:
+        return 0.0
+    interest_amount = _ps_snapshot_int(snapshot, "interest_amount", 1)
+    ticks = min(
+        math.floor(max(0, int(dollars)) / 5.0),
+        float(interest_cap) / 5.0,
+    )
+    return float(interest_amount) * float(ticks)
+
+
 def build_physics_summary_py(
     snapshot: dict[str, Any],
     combat: dict[str, Any] | None,
@@ -1598,9 +1622,57 @@ def build_physics_summary_py(
         eye_hands = blind.get("eye_hands") or ()
         _ps_set(out, 45, min(len(eye_hands), 12) / 12.0)
 
-    _ps_set(out, 46, max(0, int(snapshot.get("interest_amount", 0))) / 25.0)
-    _ps_set(out, 47, max(0, int(snapshot.get("rental_rate", 0))) / 10.0)
-    _ps_set(out, 48, int(snapshot.get("dollars", 0)) / 100.0)
-    free_slots = max(0.0, float(snapshot.get("joker_limit", 5)) - len(snapshot.get("jokers") or ()))
+    interest_amount = _ps_snapshot_int(snapshot, "interest_amount", 1)
+    rental_rate_raw = _ps_snapshot_int(snapshot, "rental_rate", 3)
+    dollars = _ps_snapshot_int(snapshot, "dollars", 0)
+    _ps_set(out, 46, max(0, interest_amount) / 25.0)
+    _ps_set(out, 47, max(0, rental_rate_raw) / 10.0)
+    _ps_set(out, 48, dollars / 100.0)
+    jokers_raw = snapshot.get("jokers") or ()
+    jokers = [j for j in jokers_raw if isinstance(j, dict)]
+    free_slots = max(0.0, float(_ps_snapshot_int(snapshot, "joker_limit", 5)) - len(jokers))
     _ps_set(out, 49, free_slots / 8.0)
+
+    # H3 public-state economy / shop / pack / hand / consumable features (50..63).
+    rentals = [j for j in jokers if bool(j.get("rental"))]
+    perishables = [j for j in jokers if bool(j.get("perishable"))]
+    tallies: list[float] = []
+    for j in perishables:
+        raw_tally = j.get("perish_tally", 0.0)
+        tally = 0.0 if raw_tally is None else float(raw_tally)
+        if math.isfinite(tally):
+            tallies.append(tally)
+    rental_rate = max(0, rental_rate_raw)
+    _ps_set(out, 50, _clamp(len(rentals) * rental_rate, 0.0, 30.0) / 10.0)
+    _ps_set(
+        out,
+        51,
+        1.0 if any(0.0 < tally <= 1.0 for tally in tallies) else 0.0,
+    )
+    _ps_set(out, 52, _clamp(float(len(rentals)), 0.0, 10.0) / 5.0)
+    _ps_set(out, 53, _clamp(float(len(perishables)), 0.0, 10.0) / 5.0)
+    _ps_set(
+        out,
+        54,
+        0.0 if not tallies else _clamp(min(tallies), 0.0, 5.0) / 5.0,
+    )
+    no_interest = _ps_snapshot_bool(snapshot, "no_interest", False)
+    interest_cap = _ps_snapshot_int(snapshot, "interest_cap", 25)
+    held = _ps_interest_for_dollars(snapshot, dollars)
+    _ps_set(out, 55, _clamp(held, 0.0, 20.0) / 10.0)
+    _ps_set(out, 56, 1.0 if no_interest else 0.0)
+    _ps_set(out, 57, _clamp(float(interest_cap), 0.0, 200.0) / 100.0)
+    free_rerolls = _ps_snapshot_int(snapshot, "free_rerolls", 0)
+    _ps_set(out, 58, _clamp(float(free_rerolls), 0.0, 3.0) / 3.0)
+    reroll_cost = _ps_snapshot_int(snapshot, "reroll_cost", 5)
+    _ps_set(out, 59, _clamp(float(reroll_cost), 0.0, 30.0) / 15.0)
+    _ps_set(out, 60, 1.0 if _ps_snapshot_bool(snapshot, "shop_free", False) else 0.0)
+    pack_choices_left = _ps_snapshot_int(snapshot, "pack_choices_left", 0)
+    _ps_set(out, 61, _clamp(float(pack_choices_left), 0.0, 4.0) / 2.0)
+    hand_size = _ps_snapshot_int(snapshot, "hand_size", 8)
+    _ps_set(out, 62, _clamp(float(hand_size), 0.0, 24.0) / 12.0)
+    consumable_limit = _ps_snapshot_int(snapshot, "consumable_limit", 2)
+    consumables_raw = snapshot.get("consumables") or ()
+    free_consumables = max(float(consumable_limit) - len(consumables_raw), 0.0)
+    _ps_set(out, 63, _clamp(free_consumables, 0.0, 8.0) / 4.0)
     return out

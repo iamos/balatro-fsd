@@ -47,6 +47,8 @@ from balatro_fsd.training.token_encoder import (
     GROUP_MAX_SLOTS,
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
+    PHYSICS_SUMMARY_VERSION_H3,
+    PHYSICS_SUMMARY_VERSION_LEGACY,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     encode_entity_tokens,
@@ -84,8 +86,13 @@ CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 def load_token_model(
     path: Path, device: torch.device, *, use_ema: bool = False
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any]]:
+    from balatro_fsd.training.checkpoint import checkpoint_physics_summary_version
+
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    cfg = ckpt.get("config") or {}
+    cfg = dict(ckpt.get("config") or {})
+    cfg["physics_summary_version"] = checkpoint_physics_summary_version(
+        ckpt, source=str(path)
+    )
     model = BalatroEntityTokenTransformer(
         **model_kwargs_from_config(cfg, dropout=0.0, use_bf16_autocast=False)
     )
@@ -1428,6 +1435,23 @@ def main() -> None:
         help="Optional physics_summary width override on load.",
     )
     parser.add_argument(
+        "--physics-summary-version",
+        type=int,
+        choices=[PHYSICS_SUMMARY_VERSION_LEGACY, PHYSICS_SUMMARY_VERSION_H3],
+        default=None,
+        help=(
+            "Optional physics_summary version override on load (default None preserves "
+            "the checkpoint metadata; v1 legacy checkpoints mask slots 50..63)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-physics-summary-v1-to-v2-warmstart",
+        action="store_true",
+        help=(
+            "Explicitly allow a v1->v2 physics_summary warm-start on eval load."
+        ),
+    )
+    parser.add_argument(
         "--save-postmortem",
         type=Path,
         default=None,
@@ -1472,6 +1496,10 @@ def main() -> None:
     want_readout_fuse = getattr(args, "readout_fuse_mode", None)
     want_physics_skip = bool(getattr(args, "use_physics_skip", False))
     want_physics_skip_dim = getattr(args, "physics_skip_dim", None)
+    want_ps_version = getattr(args, "physics_summary_version", None)
+    allow_ps_upgrade = bool(
+        getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
+    )
     if want_physics_skip:
         want_split_heads = True
     want_ema = bool(getattr(args, "use_ema_eval", False))
@@ -1497,6 +1525,8 @@ def main() -> None:
             physics_skip_dim=(
                 int(want_physics_skip_dim) if want_physics_skip_dim is not None else None
             ),
+            physics_summary_version=want_ps_version,
+            allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
@@ -1518,13 +1548,25 @@ def main() -> None:
             physics_skip_dim=(
                 int(want_physics_skip_dim) if want_physics_skip_dim is not None else None
             ),
+            physics_summary_version=want_ps_version,
+            allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
         model.use_bf16_autocast = False
         model.eval()
     else:
-        model, cfg = load_token_model(args.checkpoint, device, use_ema=want_ema)
+        if want_ps_version is not None or allow_ps_upgrade:
+            model, cfg, _stats, _vm, _vs, _online = load_token_checkpoint(
+                args.checkpoint,
+                device=device,
+                dropout=0.0,
+                physics_summary_version=want_ps_version,
+                allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
+                use_ema=want_ema,
+            )
+        else:
+            model, cfg = load_token_model(args.checkpoint, device, use_ema=want_ema)
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
     model_head_mode = str(getattr(model, "policy_head_mode", "phase_multi"))
     if effective_head_mode == "pointer_v1":
