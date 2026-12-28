@@ -8,11 +8,13 @@ import json
 import os
 import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
@@ -1093,6 +1095,78 @@ class LuaCompanionExporterTest(unittest.TestCase):
         # Clean up temp directory.
         shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_configure_rejects_non_loopback_host_and_blocks_connect(self) -> None:
+        lua, exporter = _load_exporter(with_mock_socket=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="fsd_lua_host_"))
+        fallback = temp_dir / "player_view.json"
+        try:
+            _configure(
+                lua,
+                exporter,
+                {
+                    "host": "127.0.0.1",
+                    "port": 47830,
+                    "fallback_path": str(fallback),
+                    "reconnect_backoff_s": 0.0,
+                },
+            )
+            for bad_host in ("0.0.0.0", "192.168.1.10", "example.com", "127.0.0.2", "::1", " "):
+                _configure(lua, exporter, {"host": bad_host})
+                self.assertEqual(exporter.config.host, "127.0.0.1", bad_host)
+                self.assertIn("rejected", str(exporter.last_error))
+            _configure(lua, exporter, {"host": "localhost"})
+            self.assertEqual(exporter.config.host, "localhost")
+            _configure(lua, exporter, {"host": "127.0.0.1"})
+            self.assertEqual(exporter.config.host, "127.0.0.1")
+
+            # Even if config is mutated directly, ensure_socket blocks non-loopback.
+            exporter.config.host = "0.0.0.0"
+            exporter.reset_transport()
+            exporter.config.host = "0.0.0.0"
+            lua.globals().G = _lua_table(lua, _make_g("shop", deck=[]))
+            ok, _payload = exporter.push_once(None, 0.0)
+            self.assertTrue(ok)  # atomic fallback still works
+            self.assertFalse(any(c[0] == "connect" for c in _socket_calls(lua)))
+            self.assertIn("blocked", str(exporter.last_error))
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_tick_retries_after_total_delivery_failure(self) -> None:
+        lua, exporter = _load_exporter(with_mock_socket=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="fsd_lua_retry_"))
+        missing_dir = temp_dir / "not_yet_created"
+        fallback = missing_dir / "player_view.json"
+        try:
+            lua.execute("MOCK_SOCKET_CALLS = {}; MOCK_SOCKET_FAIL_CONNECT = true")
+            _configure(
+                lua,
+                exporter,
+                {
+                    "host": "127.0.0.1",
+                    "port": 47830,
+                    "fallback_path": str(fallback),
+                    "min_push_interval_s": 0.0,
+                    "reconnect_backoff_s": 0.0,
+                },
+            )
+            lua.globals().G = _lua_table(lua, _make_g("shop", deck=[]))
+            self.assertFalse(exporter.tick(None, 1.0))
+            connects_first = sum(1 for c in _socket_calls(lua) if c[0] == "connect")
+            self.assertEqual(connects_first, 1)
+            # Same unchanged state must retry because total delivery failed.
+            self.assertFalse(exporter.tick(None, 2.0))
+            connects_second = sum(1 for c in _socket_calls(lua) if c[0] == "connect")
+            self.assertEqual(connects_second, 2)
+            # Once fallback path becomes writable, same payload succeeds and is then suppressed.
+            missing_dir.mkdir()
+            self.assertTrue(exporter.tick(None, 3.0))
+            self.assertTrue(fallback.exists())
+            self.assertFalse(exporter.tick(None, 4.0))
+            connects_third = sum(1 for c in _socket_calls(lua) if c[0] == "connect")
+            self.assertEqual(connects_third, 3)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
     def test_install_hooks_chains_love_update(self) -> None:
         lua, exporter = _load_exporter()
         lua.execute(
@@ -1478,6 +1552,62 @@ class CompanionStreamReceiverTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.6)
         self.assertGreaterEqual(dead.stats["connect_errors"], 1)
         dead.close()
+
+    def test_receiver_cli_rejects_invalid_host_port_timeout_without_traceback(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "run_companion_receiver_validation",
+            REPO / "scripts" / "run_companion_receiver.py",
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        invalid_cases = [
+            ["--host", "0.0.0.0", "--once"],
+            ["--host", "example.com", "--once"],
+            ["--port", "-1", "--once"],
+            ["--port", "70000", "--once"],
+            ["--timeout-s", "nan", "--once"],
+            ["--timeout-s", "inf", "--once"],
+            ["--timeout-s=-inf", "--once"],
+            ["--timeout-s=-1", "--once"],
+            ["--poll-timeout-s", "nan", "--once"],
+            ["--poll-timeout-s", "0", "--once"],
+        ]
+        for argv in invalid_cases:
+            err = io.StringIO()
+            with redirect_stderr(err):
+                try:
+                    rc = module.main(argv)
+                except SystemExit as exc:
+                    rc = exc.code
+            self.assertEqual(rc, 2, f"argv={argv} stderr={err.getvalue()}")
+            self.assertTrue(err.getvalue().strip(), f"argv={argv} missing error message")
+            self.assertNotIn("Traceback", err.getvalue())
+        # Subprocess path returns exit 2 with no Python traceback.
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO / "src")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO / "scripts" / "run_companion_receiver.py"),
+                "--host",
+                "0.0.0.0",
+                "--once",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertIn("[FAIL]", proc.stderr)
 
     def test_receiver_cli_fallback_once(self) -> None:
         import importlib.util

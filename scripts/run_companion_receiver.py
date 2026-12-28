@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import signal
 import sys
 import time
@@ -36,19 +37,68 @@ from balatro_fsd.bridge.player_view_adapter import (  # noqa: E402
 )
 
 
+def _port_arg(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer in 0..65535") from exc
+    if value < 0 or value > 65535:
+        raise argparse.ArgumentTypeError("port must be in 0..65535")
+    return value
+
+
+def _finite_float_arg(text: str, name: str) -> float:
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{name} must be a finite number") from exc
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError(f"{name} must be a finite number")
+    return value
+
+
+def _timeout_arg(text: str) -> float:
+    value = _finite_float_arg(text, "--timeout-s")
+    if value < 0:
+        raise argparse.ArgumentTypeError("--timeout-s must be >= 0")
+    return value
+
+
+def _poll_timeout_arg(text: str) -> float:
+    value = _finite_float_arg(text, "--poll-timeout-s")
+    if value <= 0:
+        raise argparse.ArgumentTypeError("--poll-timeout-s must be > 0")
+    return value
+
+
+def _max_views_arg(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--max-views must be an integer >= 0") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError("--max-views must be >= 0")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--port", type=_port_arg, default=DEFAULT_PORT)
     parser.add_argument("--fallback", default=None, help="Atomic JSON fallback path")
     parser.add_argument(
         "--timeout-s",
-        type=float,
+        type=_timeout_arg,
         default=0.0,
         help="Stop after this many seconds (0 = run until Ctrl+C/once/max-views)",
     )
     parser.add_argument("--once", action="store_true", help="Stop after the first view")
-    parser.add_argument("--max-views", type=int, default=0, help="Stop after N views (0=unlimited)")
+    parser.add_argument(
+        "--max-views",
+        type=_max_views_arg,
+        default=0,
+        help="Stop after N views (0=unlimited)",
+    )
     parser.add_argument("--print-json", action="store_true", help="Print full raw PlayerView JSON")
     parser.add_argument(
         "--print-snapshot",
@@ -56,20 +106,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the translated canonical StateSnapshot + ActionMask JSON",
     )
     parser.add_argument("--save-latest", default=None, help="Atomically save latest raw PlayerView")
-    parser.add_argument("--poll-timeout-s", type=float, default=0.25)
+    parser.add_argument("--poll-timeout-s", type=_poll_timeout_arg, default=0.25)
     return parser
 
 
+def _validate_cli_args(args: argparse.Namespace) -> str | None:
+    if args.max_views < 0:
+        return "--max-views must be >= 0"
+    if not math.isfinite(args.timeout_s) or args.timeout_s < 0:
+        return "--timeout-s must be a finite number >= 0"
+    if not math.isfinite(args.poll_timeout_s) or args.poll_timeout_s <= 0:
+        return "--poll-timeout-s must be a finite number > 0"
+    if args.port < 0 or args.port > 65535:
+        return "--port must be in 0..65535"
+    if not isinstance(args.host, str) or not args.host.strip():
+        return "--host must be a non-empty loopback host (127.0.0.1 or localhost)"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.max_views < 0 or args.timeout_s < 0 or args.poll_timeout_s <= 0:
-        print("[FAIL] invalid non-negative timeout/count argument", file=sys.stderr)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    validation_error = _validate_cli_args(args)
+    if validation_error is not None:
+        print(f"[FAIL] invalid CLI argument: {validation_error}", file=sys.stderr)
         return 2
-    config = CompanionStreamConfig(
-        host=args.host,
-        port=args.port,
-        fallback_path=Path(args.fallback) if args.fallback else None,
-    )
+    try:
+        config = CompanionStreamConfig(
+            host=args.host,
+            port=args.port,
+            fallback_path=Path(args.fallback) if args.fallback else None,
+        )
+    except (TypeError, ValueError) as exc:
+        print(f"[FAIL] invalid CLI argument: {exc}", file=sys.stderr)
+        return 2
     adapter = PlayerViewAdapter()
     stop_requested = False
 

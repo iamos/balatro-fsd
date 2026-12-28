@@ -28,6 +28,20 @@ E.DEFAULT_MIN_PUSH_INTERVAL_S = 0.10
 E.DEFAULT_TCP_TIMEOUT_S = 0.05
 E.DEFAULT_RECONNECT_BACKOFF_S = 0.50
 E.MAX_PAYLOAD_BYTES = 1048576
+E.ALLOWED_LOOPBACK_HOSTS = {
+    ["127.0.0.1"] = true,
+    ["localhost"] = true,
+}
+
+local function is_loopback_host(host)
+    if type(host) ~= "string" then
+        return false
+    end
+    local normalized = host:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    return E.ALLOWED_LOOPBACK_HOSTS[normalized] == true
+end
+
+E.is_loopback_host = is_loopback_host
 
 E.config = E.config or {
     enabled = true,
@@ -1734,8 +1748,16 @@ function E.configure(opts)
     if opts.enabled ~= nil then
         E.config.enabled = opts.enabled == true
     end
-    if type(opts.host) == "string" and opts.host ~= "" then
-        E.config.host = opts.host
+    if opts.host ~= nil then
+        if type(opts.host) == "string" and opts.host ~= "" then
+            if is_loopback_host(opts.host) then
+                E.config.host = opts.host:gsub("^%s+", ""):gsub("%s+$", "")
+            else
+                E.last_error = "non-loopback host rejected: " .. tostring(opts.host)
+            end
+        else
+            E.last_error = "invalid host rejected"
+        end
     end
     if opts.port ~= nil then
         local port = int_or(opts.port, E.config.port)
@@ -1877,6 +1899,11 @@ local function ensure_socket(now)
     if now < (E._next_connect_at or 0) then
         return nil
     end
+    if not is_loopback_host(E.config.host) then
+        E._next_connect_at = now + E.config.reconnect_backoff_s
+        E.last_error = "non-loopback host blocked: " .. tostring(E.config.host)
+        return nil
+    end
     local socket_mod = get_socket_module()
     if socket_mod == nil then
         E._next_connect_at = now + E.config.reconnect_backoff_s
@@ -1995,8 +2022,10 @@ function E.push_once(g, now)
         E.last_error = "payload: " .. tostring(payload)
         return false, nil
     end
-    E._last_payload = payload
     local ok = E.deliver(payload, now or 0)
+    if ok then
+        E._last_payload = payload
+    end
     return ok, payload
 end
 
@@ -2036,8 +2065,11 @@ function E.tick(g, now)
     if payload == E._last_payload then
         return false
     end
-    E._last_payload = payload
-    return E.deliver(payload, now)
+    local ok = E.deliver(payload, now)
+    if ok then
+        E._last_payload = payload
+    end
+    return ok
 end
 
 function E.install_hooks()

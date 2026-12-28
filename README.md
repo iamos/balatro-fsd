@@ -193,19 +193,21 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 - 옵션: `-Repo <git-url>`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`, `-SkipMods`, `-RebuildNative`.
 - 체크아웃 밖에서 실행할 때는 `-Repo https://github.com/<owner>/balatro-fsd.git`를 함께 전달하세요(기본 클론 경로 `C:\dev\balatro-fsd`).
 - 모든 설치 레이어는 이미 유효한 설치가 존재하면 건너뛰며, `git pull --ff-only`는 작업 트리가 깨끗할 때만 수행합니다.
+- 시작 순서: pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 → BalatroBot v1.5.2 → Lua Exporter/HUD) → Balatro 실행 → `scripts\win11\start_balatrobot_server.ps1`로 pinned `balatrobot==1.5.2` 서버 시작 및 JSON-RPC `health` 확인 → FSD 에이전트/HUD 실행.
 
 | 확인/설치 항목 | 동작 |
 |---|---|
 | CLI 도구 | `git`, `uv`, `cargo`/`rustc`, `gh` 누락 시 `winget install` 실행 (`-DryRun`에서는 정확한 명령만 출력) |
 | 저장소 | `balatro-fsd` 체크아웃 내부면 clean 시 `git pull --ff-only`, 아니면 `-Repo`를 `-InstallDir`로 clone |
 | Balatro 경로 감지 | `HKCU:\Software\Valve\Steam` + `libraryfolders.vdf` 스캔, fallback `C:\Program Files (x86)\Steam\steamapps\common\Balatro` |
-| Lovely Injector | Balatro 폴더에 `winmm.dll`이 없을 때만 `ethangreen-dev/lovely-injector` 최신 Windows 릴리스 zip에서 추출 |
-| Steamodded | `%APPDATA%\Balatro\Mods\smods`가 없을 때만 `Steamodded/smods` clone |
-| BalatroBot | `%APPDATA%\Balatro\Mods\balatrobot\balatrobot.lua`가 없을 때만 `coder/balatrobot` clone |
-| Python / PyTorch | `scripts/win11/bootstrap_win11.py`가 `uv venv --python 3.14` + `uv pip install` 수행, `nvidia-smi` 감지 시 CUDA PyTorch / 아니면 CPU PyTorch |
-| `_native.pyd` | 누락 시 또는 `-RebuildNative` 지정 시에만 `PYO3_PYTHON=<venv_python> cargo build --release -p balatro-py` 후 `target/release/*.dll` 복사 |
-| Release SHA-256 | 최신(또는 `-ReleaseTag`) 릴리스를 `gh release view --json tagName,body,assets`(API fallback)로 조회해 본문/`.sha256` 자산의 해시를 `artifacts/<asset>`과 비교, 일치 시 다운로드 생략, 불일치/누락 시 다운로드 후 재검증(불일치 시 즉시 실패) |
+| Lovely Injector | `ethangreen-dev/lovely-injector` **v0.10.0** 고정 asset과 `winmm.dll` SHA-256 검증 후 원자적 설치(기존 hash 불일치 시 pinned 재설치) |
+| Steamodded | `Steamodded/smods` **26.1223.0** (commit `980e526…`) clone 후 commit/version 검증해 설치 |
+| BalatroBot | `coder/balatrobot` **v1.5.2** (commit `9052d76…`) clone 후 commit 검증해 설치, 서버는 pinned `balatrobot==1.5.2` + healthcheck |
+| BalatroFSD 모드 | `mods/BalatroFSD_Exporter` + `mods/BalatroFSD_HUD`를 `%APPDATA%\Balatro\Mods\`에 설치하고 manifest id/version 검증 |
+| Python / PyTorch | `scripts/win11/bootstrap_win11.py`가 `uv venv --python 3.14` + pinned `torch==2.16.0`(CUDA `cu132`/CPU) + `numpy==2.5.4` 설치 후 버전 재검증 |
+| `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt` 우선 다운로드/ SHA-256·PE 검증/ 원자적 설치. 로컬 `cargo build`는 명시적 선택 또는 검증 실패 로그 시에만 fallback |
+| Release `.pt` + `.sha256` | 최신(또는 `-ReleaseTag`) 릴리스를 조회해 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 검증·원자적 설치, 누락/불일치 즉시 실패(launcher는 오프라인 시 최신 로컬 `.pt` 로그 fallback) |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 (`BalatroFSD_HUD` + 자동 실행 설정) |
-| 자동 동기화/런처 | HUD 로드 시 `scripts/win11/sync_and_launch_live.ps1`를 숨김 백그라운드 실행(기본 ON, `auto_sync_launch: false`로 opt-out): clean 시 `git pull --ff-only`, 최신 Release `.pt` 동기화(오프라인 시 최신 로컬 `.pt` fallback), `artifacts\.native_crates_tree` 스탬프 대비 `HEAD:crates` + `HEAD:vendor/jackdaw-balatro/crates` 결합 SHA-256 트리 해시 변경 시에만 `_native.pyd` 재빌드, `artifacts\live_autolaunch.log` 기록. `-DryRun`으로 계획만 확인 가능 |
+| 자동 동기화/런처 | HUD 로드 시 `scripts/win11/sync_and_launch_live.ps1`를 숨김 백그라운드 실행(기본 ON, `auto_sync_launch: false`로 opt-out): clean 시 `git pull --ff-only`, Release prebuilt `_native.pyd`+`SHA256SUMS.txt` 우선 검증·원자적 설치, 최신 Release `.pt`+`.sha256` 동기화(오프라인/검증 실패 로그 시 최신 로컬 `.pt` fallback), pinned `balatrobot==1.5.2` 서버 healthcheck 후 에이전트 실행, release prebuilt 검증 실패 시에만 `HEAD:crates` + `HEAD:vendor/jackdaw-balatro/crates` 결합 해시와 `artifacts\.native_crates_tree` 스탬프를 비교해 조건부 로컬 재빌드, `artifacts\live_autolaunch.log` 기록. `-DryRun`으로 계획만 확인 가능 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개, `F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를 마우스로 드래그해 위치 이동.

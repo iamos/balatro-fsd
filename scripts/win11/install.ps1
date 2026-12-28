@@ -37,6 +37,21 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $script:DryRun = [bool]$DryRun
+# Pinned Windows 11 live-stack versions (keep in sync with docs and tests).
+$script:PinnedLovelyTag = "v0.10.0"
+$script:PinnedLovelyAssetName = "lovely-x86_64-pc-windows-msvc.zip"
+$script:PinnedLovelyZipSha256 = "7f481f984ab8ee633c90ce18220c88a2da8f93ca86b6c3e3ff70a725c05807ab"
+$script:PinnedLovelyDllSha256 = "6f707d32ff022f155584340bfb19cd93205cb47234e8bec80ccfc747222dfea2"
+$script:PinnedSteamoddedRepo = "https://github.com/Steamodded/smods.git"
+$script:PinnedSteamoddedTag = "26.1223.0"
+$script:PinnedSteamoddedCommit = "980e5264ca22200bc219856d082e51656c1230be"
+$script:PinnedBalatroBotRepo = "https://github.com/coder/balatrobot.git"
+$script:PinnedBalatroBotTag = "v1.5.2"
+$script:PinnedBalatroBotCommit = "9052d76f14723293f6c6b2cecaa791a5c4ae68f3"
+$script:PinnedBalatroBotPackage = "balatrobot==1.5.2"
+$script:PinnedTorchVersion = "2.16.0"
+$script:PinnedNumpyVersion = "2.5.4"
+$script:BalatroBotUrl = "http://127.0.0.1:12346"
 
 function Write-Step {
     param([string]$Message)
@@ -302,40 +317,42 @@ function Install-LovelyInjector {
         $lovelyTarget = Join-Path $BalatroDir "winmm.dll"
     }
     if ($lovelyTarget -and (Test-Path -LiteralPath $lovelyTarget)) {
-        Write-Step "Lovely Injector already present (skip): $lovelyTarget"
-        return
+        $existingLovelyHash = ""
+        try {
+            $existingLovelyHash = (Get-FileHash -LiteralPath $lovelyTarget -Algorithm SHA256).Hash.ToLowerInvariant()
+        } catch {
+            $existingLovelyHash = ""
+        }
+        if ($existingLovelyHash -eq $script:PinnedLovelyDllSha256) {
+            Write-Step "Lovely Injector already present (verified pinned $($script:PinnedLovelyTag)): $lovelyTarget"
+            return
+        }
+        Write-Warning "Existing Lovely Injector winmm.dll SHA-256 does not match pinned $($script:PinnedLovelyTag); reinstalling pinned copy."
     }
     if (-not $BalatroDir) {
         if ($script:DryRun) {
-            Write-DryRun "Balatro install directory not detected; would fetch latest Windows release zip from https://github.com/ethangreen-dev/lovely-injector/releases and place winmm.dll in the Balatro folder when detected"
+            Write-DryRun "Balatro install directory not detected; would fetch pinned Lovely Injector $($script:PinnedLovelyTag) asset $($script:PinnedLovelyAssetName) from https://github.com/ethangreen-dev/lovely-injector/releases, verify SHA-256 $($script:PinnedLovelyZipSha256), and place winmm.dll in the Balatro folder when detected"
             return
         }
         Write-Warning "Balatro install directory not found; cannot install Lovely Injector (winmm.dll)."
         return
     }
     if ($script:DryRun) {
-        Write-DryRun "would fetch latest Windows release zip from https://github.com/ethangreen-dev/lovely-injector/releases and extract winmm.dll to $lovelyTarget"
+        Write-DryRun "would fetch pinned Lovely Injector $($script:PinnedLovelyTag) asset $($script:PinnedLovelyAssetName) from https://github.com/ethangreen-dev/lovely-injector/releases, verify zip SHA-256 $($script:PinnedLovelyZipSha256) + winmm.dll SHA-256 $($script:PinnedLovelyDllSha256), and atomically install to $lovelyTarget"
         return
     }
     $stagingDir = $null
     try {
         $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+        $zipUrl = "https://github.com/ethangreen-dev/lovely-injector/releases/download/$($script:PinnedLovelyTag)/$($script:PinnedLovelyAssetName)"
+        $zipPath = Join-Path $stagingDir $script:PinnedLovelyAssetName
         $headers = @{ "User-Agent" = "balatro-fsd-win11-installer" }
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ethangreen-dev/lovely-injector/releases/latest" -Headers $headers
-        $asset = $null
-        foreach ($candidate in @($release.assets)) {
-            $name = [string]$candidate.name
-            if (($name -match '(?i)lovely.*windows.*\.zip$') -or ($name -match '(?i)^lovely.*\.zip$')) {
-                $asset = $candidate
-                break
-            }
+        Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -Headers $headers
+        $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($zipHash -ne $script:PinnedLovelyZipSha256) {
+            throw "Lovely Injector zip SHA-256 mismatch for pinned $($script:PinnedLovelyTag): expected $($script:PinnedLovelyZipSha256), got $zipHash"
         }
-        if ($null -eq $asset) {
-            throw "No Windows release zip asset found at https://github.com/ethangreen-dev/lovely-injector/releases"
-        }
-        $zipPath = Join-Path $stagingDir ([string]$asset.name)
-        Invoke-WebRequest -Uri ([string]$asset.browser_download_url) -OutFile $zipPath -Headers $headers
         $extractDir = Join-Path $stagingDir "extract"
         New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
         Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
@@ -343,8 +360,20 @@ function Install-LovelyInjector {
         if (($null -eq $dll) -or ($dll.Length -le 0)) {
             throw "winmm.dll not found or empty inside Lovely Injector release zip."
         }
-        Copy-Item -LiteralPath $dll.FullName -Destination $lovelyTarget -Force
-        Write-Step "Installed Lovely Injector: $lovelyTarget"
+        $dllHash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($dllHash -ne $script:PinnedLovelyDllSha256) {
+            throw "Lovely Injector winmm.dll SHA-256 mismatch for pinned $($script:PinnedLovelyTag): expected $($script:PinnedLovelyDllSha256), got $dllHash"
+        }
+        $tmpLovely = $lovelyTarget + ".tmp." + $PID
+        if (Test-Path -LiteralPath $tmpLovely) {
+            Remove-Item -LiteralPath $tmpLovely -Force -ErrorAction SilentlyContinue
+        }
+        Copy-Item -LiteralPath $dll.FullName -Destination $tmpLovely -Force
+        if (-not (Test-Path -LiteralPath $tmpLovely) -or ((Get-Item -LiteralPath $tmpLovely).Length -le 0)) {
+            throw "Staged Lovely Injector winmm.dll is missing or empty."
+        }
+        Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force
+        Write-Step "Installed pinned Lovely Injector $($script:PinnedLovelyTag): $lovelyTarget"
     } finally {
         if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -381,10 +410,29 @@ function Find-ExistingSteamodded {
     return $null
 }
 
+function Test-SteamoddedPinnedVersion {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    foreach ($relative in @("manifest.json", "version.lua")) {
+        $candidate = Join-Path $Path $relative
+        if (Test-Path -LiteralPath $candidate) {
+            try {
+                $text = Get-Content -LiteralPath $candidate -Raw -ErrorAction Stop
+                if ($text -and ($text -match [regex]::Escape($script:PinnedSteamoddedTag))) {
+                    return $true
+                }
+            } catch {
+                # try next manifest candidate
+            }
+        }
+    }
+    return $false
+}
+
 function Install-Steamodded {
     if (-not $env:APPDATA) {
         if ($script:DryRun) {
-            Write-DryRun "APPDATA is not set; would clone https://github.com/Steamodded/smods into %APPDATA%\Balatro\Mods\smods"
+            Write-DryRun "APPDATA is not set; would clone pinned Steamodded/smods $($script:PinnedSteamoddedTag) ($($script:PinnedSteamoddedCommit)) into %APPDATA%\Balatro\Mods\smods"
             return
         }
         throw "APPDATA is not set; cannot locate Balatro Mods directory."
@@ -393,11 +441,14 @@ function Install-Steamodded {
     $smodsDir = Join-Path $modsDir "smods"
     $existingSmods = Find-ExistingSteamodded -ModsDir $modsDir
     if ($existingSmods) {
-        Write-Step "Steamodded already present (skip): $existingSmods"
-        return
+        if (Test-SteamoddedPinnedVersion -Path $existingSmods) {
+            Write-Step "Steamodded already present (skip): $existingSmods"
+            return
+        }
+        Write-Warning "Existing Steamodded does not match pinned $($script:PinnedSteamoddedTag); reinstalling pinned checkout."
     }
     if ($script:DryRun) {
-        Write-DryRun "would clone https://github.com/Steamodded/smods into $smodsDir"
+        Write-DryRun "would clone pinned Steamodded/smods $($script:PinnedSteamoddedTag) commit $($script:PinnedSteamoddedCommit) into $smodsDir and verify HEAD"
         return
     }
     if (-not (Test-ToolAvailable "git")) {
@@ -409,7 +460,14 @@ function Install-Steamodded {
         $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
         $stagedSmods = Join-Path $stagingDir "smods"
-        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/Steamodded/smods.git", $stagedSmods) | Out-Null
+        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "--branch", $script:PinnedSteamoddedTag, "--single-branch", $script:PinnedSteamoddedRepo, $stagedSmods) | Out-Null
+        $stagedSmodsCommit = ((& git -C $stagedSmods rev-parse HEAD) | Out-String).Trim().ToLowerInvariant()
+        if ($LASTEXITCODE -ne 0 -or ($stagedSmodsCommit -ne $script:PinnedSteamoddedCommit)) {
+            throw "Steamodded pinned commit mismatch: expected $($script:PinnedSteamoddedCommit), got $stagedSmodsCommit"
+        }
+        if (-not (Test-SteamoddedPinnedVersion -Path $stagedSmods)) {
+            throw "Steamodded staged checkout does not declare pinned version $($script:PinnedSteamoddedTag)"
+        }
         $stagedItems = @(Get-ChildItem -LiteralPath $stagedSmods -Force -ErrorAction SilentlyContinue)
         if ($stagedItems.Count -eq 0) {
             throw "Steamodded clone produced no files: $stagedSmods"
@@ -418,7 +476,7 @@ function Install-Steamodded {
             New-Item -ItemType Directory -Path $smodsDir -Force | Out-Null
         }
         Copy-Item -Path (Join-Path $stagedSmods "*") -Destination $smodsDir -Recurse -Force
-        Write-Step "Installed Steamodded (smods): $smodsDir"
+        Write-Step "Installed pinned Steamodded $($script:PinnedSteamoddedTag) (smods): $smodsDir"
     } finally {
         if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -426,10 +484,25 @@ function Install-Steamodded {
     }
 }
 
+function Test-BalatroBotPinnedVersion {
+    param([string]$Dir)
+    if (-not $Dir) { return $false }
+    $luaPath = Join-Path $Dir "balatrobot.lua"
+    if (-not (Test-Path -LiteralPath $luaPath)) { return $false }
+    $markerPath = Join-Path $Dir "fsd_pinned_commit.txt"
+    if (-not (Test-Path -LiteralPath $markerPath)) { return $false }
+    try {
+        $marker = (Get-Content -LiteralPath $markerPath -Raw -ErrorAction Stop).Trim().ToLowerInvariant()
+        return ($marker -eq $script:PinnedBalatroBotCommit)
+    } catch {
+        return $false
+    }
+}
+
 function Install-BalatroBot {
     if (-not $env:APPDATA) {
         if ($script:DryRun) {
-            Write-DryRun "APPDATA is not set; would install https://github.com/coder/balatrobot into %APPDATA%\Balatro\Mods\balatrobot"
+            Write-DryRun "APPDATA is not set; would install pinned coder/balatrobot $($script:PinnedBalatroBotTag) ($($script:PinnedBalatroBotCommit)) into %APPDATA%\Balatro\Mods\balatrobot"
             return
         }
         throw "APPDATA is not set; cannot locate Balatro Mods directory."
@@ -438,11 +511,14 @@ function Install-BalatroBot {
     $balatrobotDir = Join-Path $modsDir "balatrobot"
     $balatrobotLua = Join-Path $balatrobotDir "balatrobot.lua"
     if (Test-Path -LiteralPath $balatrobotLua) {
-        Write-Step "BalatroBot already present (skip): $balatrobotLua"
-        return
+        if (Test-BalatroBotPinnedVersion -Dir $balatrobotDir) {
+            Write-Step "BalatroBot already present (verified pinned $($script:PinnedBalatroBotTag)): $balatrobotLua"
+            return
+        }
+        Write-Warning "Existing BalatroBot is missing pinned version marker $($script:PinnedBalatroBotTag) ($($script:PinnedBalatroBotCommit)); reinstalling pinned checkout."
     }
     if ($script:DryRun) {
-        Write-DryRun "would clone https://github.com/coder/balatrobot into $balatrobotDir"
+        Write-DryRun "would clone pinned coder/balatrobot $($script:PinnedBalatroBotTag) commit $($script:PinnedBalatroBotCommit) into $balatrobotDir and verify HEAD"
         return
     }
     if (-not (Test-ToolAvailable "git")) {
@@ -454,7 +530,11 @@ function Install-BalatroBot {
         $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
         New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
         $stagedBot = Join-Path $stagingDir "balatrobot"
-        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "https://github.com/coder/balatrobot.git", $stagedBot) | Out-Null
+        Invoke-External -FilePath "git" -Arguments @("clone", "--depth", "1", "--branch", $script:PinnedBalatroBotTag, "--single-branch", $script:PinnedBalatroBotRepo, $stagedBot) | Out-Null
+        $stagedBotCommit = ((& git -C $stagedBot rev-parse HEAD) | Out-String).Trim().ToLowerInvariant()
+        if ($LASTEXITCODE -ne 0 -or ($stagedBotCommit -ne $script:PinnedBalatroBotCommit)) {
+            throw "BalatroBot pinned commit mismatch: expected $($script:PinnedBalatroBotCommit), got $stagedBotCommit"
+        }
         $stagedLua = Join-Path $stagedBot "balatrobot.lua"
         if (-not (Test-Path -LiteralPath $stagedLua)) {
             throw "BalatroBot checkout completed but balatrobot.lua is missing in staging: $stagedLua"
@@ -466,7 +546,12 @@ function Install-BalatroBot {
         if (-not (Test-Path -LiteralPath $balatrobotLua)) {
             throw "BalatroBot copy completed but balatrobot.lua is missing: $balatrobotLua"
         }
-        Write-Step "Installed BalatroBot: $balatrobotDir"
+        [System.IO.File]::WriteAllText(
+            (Join-Path $balatrobotDir "fsd_pinned_commit.txt"),
+            $script:PinnedBalatroBotCommit + "`r`n",
+            [System.Text.Encoding]::ASCII
+        )
+        Write-Step "Installed pinned BalatroBot $($script:PinnedBalatroBotTag) ($($script:PinnedBalatroBotCommit)): $balatrobotDir"
     } finally {
         if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
             Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -484,6 +569,99 @@ function Install-ExternalMods {
     Install-LovelyInjector -BalatroDir $balatroDir
     Install-Steamodded
     Install-BalatroBot
+    Install-BalatroFsdMods
+}
+
+function Read-ModManifest {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "Mod manifest not found: $Path"
+    }
+    $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+    $manifest = $raw | ConvertFrom-Json
+    if ($null -eq $manifest -or -not $manifest.id -or -not $manifest.version) {
+        throw "Mod manifest is missing id/version: $Path"
+    }
+    return $manifest
+}
+
+function Install-FsdModDirectory {
+    param(
+        [string]$RepoRoot,
+        [string]$ModsDir,
+        [string]$ModFolder,
+        [string]$ManifestName
+    )
+    $sourceDir = Join-Path (Join-Path $RepoRoot "mods") $ModFolder
+    if (-not (Test-Path -LiteralPath $sourceDir)) {
+        throw "Repository mod directory not found: $sourceDir"
+    }
+    $sourceManifest = Read-ModManifest -Path (Join-Path $sourceDir $ManifestName)
+    $targetDir = Join-Path $ModsDir $ModFolder
+    $targetManifestPath = Join-Path $targetDir $ManifestName
+    $needsCopy = $true
+    if (Test-Path -LiteralPath $targetManifestPath) {
+        try {
+            $targetManifest = Read-ModManifest -Path $targetManifestPath
+            if (([string]$targetManifest.id -eq [string]$sourceManifest.id) -and
+                ([string]$targetManifest.version -eq [string]$sourceManifest.version) -and
+                (Test-Path -LiteralPath (Join-Path $targetDir ($sourceManifest.main_file)))) {
+                $needsCopy = $false
+            }
+        } catch {
+            $needsCopy = $true
+        }
+    }
+    if (-not $needsCopy) {
+        Write-Step "$ModFolder already installed (verified version $($sourceManifest.version), id $($sourceManifest.id)): $targetDir"
+        return
+    }
+    if ($script:DryRun) {
+        Write-DryRun "would install $ModFolder $($sourceManifest.version) from $sourceDir into $targetDir and verify manifest id/version"
+        return
+    }
+    $stagingDir = $null
+    try {
+        $stagingDir = Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"
+        $stagedMod = Join-Path $stagingDir $ModFolder
+        New-Item -ItemType Directory -Path $stagedMod -Force | Out-Null
+        Copy-Item -Path (Join-Path $sourceDir "*") -Destination $stagedMod -Recurse -Force
+        $stagedManifest = Read-ModManifest -Path (Join-Path $stagedMod $ManifestName)
+        if (([string]$stagedManifest.id -ne [string]$sourceManifest.id) -or
+            ([string]$stagedManifest.version -ne [string]$sourceManifest.version)) {
+            throw "Staged $ModFolder manifest mismatch: $sourceDir"
+        }
+        if (-not (Test-Path -LiteralPath $ModsDir)) {
+            New-Item -ItemType Directory -Path $ModsDir -Force | Out-Null
+        }
+        if (Test-Path -LiteralPath $targetDir) {
+            Remove-Item -LiteralPath $targetDir -Recurse -Force
+        }
+        Copy-Item -LiteralPath $stagedMod -Destination $targetDir -Recurse -Force
+        $installedManifest = Read-ModManifest -Path $targetManifestPath
+        if (([string]$installedManifest.id -ne [string]$sourceManifest.id) -or
+            ([string]$installedManifest.version -ne [string]$sourceManifest.version)) {
+            throw "Installed $ModFolder manifest verification failed: $targetDir"
+        }
+        Write-Step "Installed $ModFolder $($installedManifest.version) (verified id/version): $targetDir"
+    } finally {
+        if ($stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
+            Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Install-BalatroFsdMods {
+    if (-not $env:APPDATA) {
+        if ($script:DryRun) {
+            Write-DryRun "APPDATA is not set; would install mods/BalatroFSD_Exporter and mods/BalatroFSD_HUD into %APPDATA%\Balatro\Mods\ and verify manifest versions"
+            return
+        }
+        throw "APPDATA is not set; cannot locate Balatro Mods directory."
+    }
+    $modsDir = Join-Path $env:APPDATA "Balatro\Mods"
+    Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_Exporter" -ManifestName "BalatroFSD_Exporter.json"
+    Install-FsdModDirectory -RepoRoot $RepoRoot -ModsDir $modsDir -ModFolder "BalatroFSD_HUD" -ManifestName "BalatroFSD_HUD.json"
 }
 
 function Test-WindowsAppsPython {

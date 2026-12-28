@@ -442,12 +442,23 @@ class Win11BootstrapTest(unittest.TestCase):
             lovely_body,
         )
         self.assertIn(
-            "Copy-Item -LiteralPath $dll.FullName -Destination $lovelyTarget -Force",
+            "Copy-Item -LiteralPath $dll.FullName -Destination $tmpLovely -Force",
             lovely_body,
         )
+        self.assertIn(
+            "Move-Item -LiteralPath $tmpLovely -Destination $lovelyTarget -Force",
+            lovely_body,
+        )
+        self.assertIn("$zipHash -ne $script:PinnedLovelyZipSha256", lovely_body)
+        self.assertIn("$dllHash -ne $script:PinnedLovelyDllSha256", lovely_body)
+        self.assertIn("$lovelyTarget + \".tmp.\" + $PID", lovely_body)
         self.assertLess(
             lovely_body.index("$dll.Length -le 0"),
             lovely_body.index("Copy-Item -LiteralPath $dll.FullName"),
+        )
+        self.assertLess(
+            lovely_body.index("Copy-Item -LiteralPath $dll.FullName"),
+            lovely_body.index("Move-Item -LiteralPath $tmpLovely"),
         )
 
         steamodded_body = bodies["Install-Steamodded"]

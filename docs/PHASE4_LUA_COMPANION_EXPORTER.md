@@ -77,6 +77,14 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   Each public-state change sends one compact JSON line terminated by `\n`
   (NDJSON). Identical consecutive payloads are suppressed; `min_push_interval_s`
   throttles polling of `G`.
+- **Loopback-only host policy**: `E.configure({host=...})` accepts only
+  `127.0.0.1` and `localhost` (case-insensitive). Any other host (for example
+  `0.0.0.0`, LAN IPs, hostnames, or `::1`) is rejected with `E.last_error` and
+  leaves the previous loopback host unchanged; the socket layer also blocks
+  connecting to a non-loopback `E.config.host` if mutated directly.
+- **Delivery retry**: `_last_payload` is recorded only after delivery succeeds.
+  If both TCP and the atomic JSON fallback fail, the unchanged payload is
+  retried on the next `tick()` once the throttle interval allows.
 - **Fallback transport**: when LuaSocket is unavailable, connect fails, or send
   fails, the exporter writes `fsd_player_view.json` (or configured
   `fallback_path`) via a temp file `<path>.tmp` + `os.rename` (with a
