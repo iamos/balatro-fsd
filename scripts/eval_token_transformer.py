@@ -711,6 +711,25 @@ def _run_student_pointer_native(
         if "boss" in TOKEN_GROUPS
         else -1
     )
+    # Public jokers-group layout for sold-joker sticker telemetry (native token
+    # buffer layout follows the requested observation version).
+    from balatro_fsd.training.token_encoder import (
+        group_dims_for_version,
+        group_flat_offsets_for_version,
+    )
+
+    csell_group_offsets = group_flat_offsets_for_version(requested_version)
+    csell_group_dims = group_dims_for_version(requested_version)
+    jokers_group_offset = (
+        int(csell_group_offsets[TOKEN_GROUPS.index("jokers")])
+        if "jokers" in TOKEN_GROUPS
+        else -1
+    )
+    jokers_group_dim = (
+        int(csell_group_dims.get("jokers", 0))
+        if "jokers" in TOKEN_GROUPS
+        else 0
+    )
     verdant_leaf_feat_idx = (
         BOSS_BLIND_KEYS.index("bl_final_leaf")
         if "bl_final_leaf" in BOSS_BLIND_KEYS
@@ -1029,12 +1048,17 @@ def _run_student_pointer_native(
             phases_k = global_f[:k, :6].argmax(axis=1)
             hands_left_k = np.rint(global_f[:k, 10] * 6.0).astype(np.int64)
             # Default-on public-state cSell metadata: global g[6]=ante/8,
-            # g[9]=dollars/25, boss token[56]=blind.is_boss.
+            # g[9]=dollars/25, boss token[56]=blind.is_boss, and jokers group
+            # sticker flags at the selected SellJoker pointer entity slot.
             csell_meta = extract_csell_public_metadata(
                 global_f,
                 group_f,
                 k,
                 boss_group_offset=boss_group_offset,
+                jokers_group_offset=jokers_group_offset,
+                jokers_group_dim=jokers_group_dim,
+                entity_slots_np=entity_slots_np,
+                token_pad_np=pad_f,
             )
             chosen_play_slot_by_row: dict[int, int] = {}
             play_rows = np.nonzero(selecting & (actions_np == 3))[0]
@@ -1105,6 +1129,11 @@ def _run_student_pointer_native(
                 ante_np=csell_meta["ante_np"],
                 dollars_np=csell_meta["dollars_np"],
                 is_boss_blind=csell_meta["is_boss_blind_np"],
+                sold_joker_valid_np=csell_meta["sold_joker_valid_np"],
+                sold_joker_flags_np=csell_meta["sold_joker_flags_np"],
+                sold_joker_perish_tally_np=csell_meta[
+                    "sold_joker_perish_tally_np"
+                ],
             )
             val_cal_tracker.record_batch(
                 active_seeds_k,

@@ -43,6 +43,54 @@ GLOBAL_DOLLARS_MAX_DECODABLE = 50.0
 # Boss context token feature indices (src/balatro_fsd/training/token_encoder.py
 # `_encode_boss_context`): feats[56] = blind.is_boss, feats[57] = blind.disabled.
 BOSS_TOKEN_IS_BOSS_FEAT_INDEX = 56
+# Public jokers token group sticker features (src/balatro_fsd/training/token_encoder.py
+# `_encode_joker` and crates/balatro-core/src/token_encoder.rs `encode_joker`):
+#   feats[7] = eternal, feats[8] = perishable, feats[9] = rental,
+#   feats[10] = clamp(perish_tally / 5.0, 0, 1)
+# Pointer entity tokens use absolute token indices (crates/balatro-core/src/pointer.rs):
+# jokers tokens 17..=26 map 1:1 to jokers group slots 0..=9 (token 0 is GLOBAL and
+# hand tokens occupy 1..=16). Public state only; no privileged fields are read.
+JOKER_POINTER_TOKEN_START = 17
+JOKER_POINTER_MAX_SLOTS = 10
+JOKER_ETERNAL_FEAT_INDEX = 7
+JOKER_PERISHABLE_FEAT_INDEX = 8
+JOKER_RENTAL_FEAT_INDEX = 9
+JOKER_PERISH_TALLY_FEAT_INDEX = 10
+JOKER_STICKER_FLAG_THRESHOLD = 0.5
+JOKER_PERISH_TALLY_SCALE = 5.0
+JOKER_PERISH_TALLY_MAX_DECODABLE = 5
+# Per-row sold-joker flag column order returned by extract_csell_public_metadata.
+SOLD_JOKER_FLAG_ORDER: tuple[str, ...] = ("eternal", "perishable", "rental")
+# Mutually exclusive primary class schema for a sold joker:
+#   normal / rental / perishable / eternal = exactly 0 or 1 public sticker flag
+#   multiple = 2+ sticker flags on the same sold joker (overlap kept explicit)
+#   unknown = metadata unavailable / invalid / padded slot (never assumed normal)
+SOLD_JOKER_CLASS_NAMES: tuple[str, ...] = (
+    "normal",
+    "rental",
+    "perishable",
+    "eternal",
+    "multiple",
+    "unknown",
+)
+# Independent per-flag event totals (each flag true counts independently; a joker
+# with multiple flags contributes to each matching flag, so totals may overlap).
+SOLD_JOKER_FLAG_COUNT_NAMES: tuple[str, ...] = (
+    "eternal",
+    "perishable",
+    "rental",
+    "no_sticker",
+    "unknown",
+)
+SOLD_JOKER_PERISH_TALLY_BUCKETS: tuple[str, ...] = (
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "unknown",
+)
 
 _ANTE_BUCKETS: tuple[str, ...] = ("1-3", "4-5", "6-7", "8+", "unknown")
 _BLIND_BUCKETS: tuple[str, ...] = ("normal", "boss", "unknown")
@@ -86,6 +134,119 @@ def _optional_row_bool(arr: Any, row: int) -> bool | None:
         return bool(arr[row])
     except (TypeError, ValueError, IndexError):
         return None
+
+
+def _sold_joker_row_metadata(
+    valid_arr: Any,
+    flags_arr: Any,
+    tally_arr: Any,
+    row: int,
+) -> dict[str, Any]:
+    """Extract per-row public sticker metadata for a sold joker event.
+
+    Missing/malformed metadata is never assumed ``normal``: it is recorded as
+    invalid so the breakdown classifies the event as ``unknown``.
+    """
+    out = {
+        "sold_joker_valid": False,
+        "sold_joker_eternal": False,
+        "sold_joker_perishable": False,
+        "sold_joker_rental": False,
+        "sold_joker_perish_tally": None,
+    }
+    if flags_arr is None:
+        return out
+    valid: bool | None = True
+    if valid_arr is not None:
+        valid = _optional_row_bool(valid_arr, row)
+    if valid is not True:
+        return out
+    try:
+        if row < 0 or row >= len(flags_arr):
+            return out
+        row_flags = flags_arr[row]
+        vals = [float(row_flags[i]) for i in range(len(SOLD_JOKER_FLAG_ORDER))]
+    except (TypeError, ValueError, IndexError):
+        return out
+    if not all(math.isfinite(v) for v in vals):
+        return out
+    tally = _optional_row_int(tally_arr, row)
+    out["sold_joker_valid"] = True
+    out["sold_joker_eternal"] = vals[0] >= JOKER_STICKER_FLAG_THRESHOLD
+    out["sold_joker_perishable"] = vals[1] >= JOKER_STICKER_FLAG_THRESHOLD
+    out["sold_joker_rental"] = vals[2] >= JOKER_STICKER_FLAG_THRESHOLD
+    out["sold_joker_perish_tally"] = tally if tally is not None and tally >= 0 else None
+    return out
+
+
+def _sold_joker_primary_class(ev: dict[str, Any]) -> str:
+    """Mutually exclusive public-sticker class for one sold-joker event."""
+    if not bool(ev.get("sold_joker_valid", False)):
+        return "unknown"
+    et = bool(ev.get("sold_joker_eternal", False))
+    pe = bool(ev.get("sold_joker_perishable", False))
+    re = bool(ev.get("sold_joker_rental", False))
+    n = int(et) + int(pe) + int(re)
+    if n == 0:
+        return "normal"
+    if n == 1:
+        if et:
+            return "eternal"
+        if pe:
+            return "perishable"
+        return "rental"
+    return "multiple"
+
+
+def _event_run_metrics(
+    events: int, runs: int, total_events: int
+) -> dict[str, Any]:
+    share = round(float(events) / float(total_events), 4) if total_events > 0 else 0.0
+    share_pct = (
+        round(100.0 * float(events) / float(total_events), 2)
+        if total_events > 0
+        else 0.0
+    )
+    return {
+        "events": int(events),
+        "runs": int(runs),
+        "share": share,
+        "share_pct": share_pct,
+    }
+
+
+def _dollar_summary_from_values(
+    values: list[float],
+    total_events: int,
+    buckets: dict[str, int],
+) -> dict[str, Any]:
+    sorted_dollars = sorted(values)
+    n_dollars = len(sorted_dollars)
+    return {
+        "count": int(n_dollars),
+        "missing_count": int(int(total_events) - n_dollars),
+        "sum": round(sum(sorted_dollars), 6) if n_dollars else 0.0,
+        "mean": round(sum(sorted_dollars) / n_dollars, 6) if n_dollars else None,
+        "median": (
+            round(
+                sorted_dollars[n_dollars // 2]
+                if n_dollars % 2
+                else 0.5
+                * (
+                    sorted_dollars[n_dollars // 2 - 1]
+                    + sorted_dollars[n_dollars // 2]
+                ),
+                6,
+            )
+            if n_dollars
+            else None
+        ),
+        "p10": round(_percentile(sorted_dollars, 0.10), 6) if n_dollars else None,
+        "p90": round(_percentile(sorted_dollars, 0.90), 6) if n_dollars else None,
+        "min": round(sorted_dollars[0], 6) if n_dollars else None,
+        "max": round(sorted_dollars[-1], 6) if n_dollars else None,
+        "buckets": {k: int(v) for k, v in buckets.items()},
+    }
 
 
 def _ante_bucket(ante: int | None) -> str:
@@ -134,18 +295,116 @@ def _percentile(sorted_vals: list[float], q: float) -> float | None:
     return float(sorted_vals[lo]) + (float(sorted_vals[hi]) - float(sorted_vals[lo])) * frac
 
 
+def _extract_sold_joker_sticker_metadata(
+    group_feats_np: Any,
+    k: int,
+    *,
+    jokers_group_offset: int,
+    jokers_group_dim: int,
+    entity_slots_np: Any,
+    token_pad_np: Any,
+) -> tuple[Any, Any, Any]:
+    """Decode public jokers-group sticker metadata for the sold joker slot.
+
+    Returns ``(valid_np, flags_np, perish_tally_np)`` or ``(None, None, None)``
+    when the public jokers layout/entity slots are unavailable or malformed.
+    ``flags_np`` columns follow ``SOLD_JOKER_FLAG_ORDER`` (eternal, perishable,
+    rental). ``perish_tally_np`` is ``-1`` when unavailable/invalid.
+    """
+    if (
+        k <= 0
+        or entity_slots_np is None
+        or group_feats_np is None
+        or getattr(group_feats_np, "ndim", 0) != 2
+        or int(jokers_group_offset) < 0
+        or int(jokers_group_dim) <= JOKER_PERISH_TALLY_FEAT_INDEX
+    ):
+        return None, None, None
+    jg_off = int(jokers_group_offset)
+    jg_dim = int(jokers_group_dim)
+    needed_cols = jg_off + JOKER_POINTER_MAX_SLOTS * jg_dim
+    if int(group_feats_np.shape[1]) < needed_cols:
+        return None, None, None
+    try:
+        import numpy as np
+
+        slots_raw = np.asarray(entity_slots_np, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError):
+        return None, None, None
+    if slots_raw.shape[0] < k:
+        return None, None, None
+    raw_slots = slots_raw[:k]
+    finite = np.isfinite(raw_slots)
+    slots_i = np.where(finite, np.rint(raw_slots), -1.0).astype(np.int64)
+    in_range = (
+        finite
+        & (slots_i >= JOKER_POINTER_TOKEN_START)
+        & (slots_i < JOKER_POINTER_TOKEN_START + JOKER_POINTER_MAX_SLOTS)
+        & (np.abs(raw_slots - slots_i.astype(np.float64)) < 1e-6)
+    )
+    valid = in_range.copy()
+    if token_pad_np is not None:
+        try:
+            pad_arr = np.asarray(token_pad_np)
+        except (TypeError, ValueError):
+            pad_arr = None
+        if (
+            pad_arr is not None
+            and pad_arr.ndim == 2
+            and int(pad_arr.shape[0]) >= k
+            and int(pad_arr.shape[1]) >= JOKER_POINTER_TOKEN_START + JOKER_POINTER_MAX_SLOTS
+        ):
+            row_idx = np.arange(k)
+            safe_tok = np.where(in_range, slots_i, 0)
+            valid &= ~pad_arr[row_idx, safe_tok].astype(bool)
+    safe_slots = np.where(in_range, slots_i, JOKER_POINTER_TOKEN_START)
+    joker_slot = safe_slots - JOKER_POINTER_TOKEN_START
+    base = jg_off + joker_slot * jg_dim
+    row_idx = np.arange(k)
+    g2 = group_feats_np[:k]
+    f_eternal = g2[row_idx, base + JOKER_ETERNAL_FEAT_INDEX].astype(np.float64)
+    f_perishable = g2[row_idx, base + JOKER_PERISHABLE_FEAT_INDEX].astype(np.float64)
+    f_rental = g2[row_idx, base + JOKER_RENTAL_FEAT_INDEX].astype(np.float64)
+    f_tally = g2[row_idx, base + JOKER_PERISH_TALLY_FEAT_INDEX].astype(np.float64)
+    valid &= np.isfinite(f_eternal) & np.isfinite(f_perishable) & np.isfinite(f_rental)
+    thresh = float(JOKER_STICKER_FLAG_THRESHOLD)
+    flags = np.zeros((k, len(SOLD_JOKER_FLAG_ORDER)), dtype=bool)
+    flags[:, 0] = valid & (f_eternal >= thresh)
+    flags[:, 1] = valid & (f_perishable >= thresh)
+    flags[:, 2] = valid & (f_rental >= thresh)
+    tally_vals = np.rint(
+        np.clip(f_tally, 0.0, 1.0) * float(JOKER_PERISH_TALLY_SCALE)
+    ).astype(np.int64)
+    tally_vals = np.clip(
+        tally_vals, 0, int(JOKER_PERISH_TALLY_MAX_DECODABLE)
+    ).astype(np.int64)
+    tally = np.where(
+        valid & np.isfinite(f_tally),
+        tally_vals,
+        np.full((k,), -1, dtype=np.int64),
+    )
+    return valid, flags, tally
+
+
 def extract_csell_public_metadata(
     global_feats_np: Any,
     group_feats_np: Any,
     n_rows: int,
     *,
     boss_group_offset: int,
+    jokers_group_offset: int = -1,
+    jokers_group_dim: int = 0,
+    entity_slots_np: Any = None,
+    token_pad_np: Any = None,
 ) -> dict[str, Any]:
-    """Decode public ante/dollars/boss flags from token buffers for cSell telemetry.
+    """Decode public ante/dollars/boss/sticker flags from token buffers for cSell telemetry.
 
     Returns numpy arrays (or ``None`` when a feature group is unavailable) suitable
     for ``MissedOneshotTracker.record_batch`` optional keyword arguments. Only public
-    token features are decoded (see module-level feature index constants).
+    token features are decoded (see module-level feature index constants). Sold-joker
+    sticker metadata is decoded from the public ``jokers`` token group at the pointer
+    entity slot chosen for the SellJoker action; no joker names or privileged state
+    are inspected.
     """
     import numpy as np
 
@@ -173,10 +432,25 @@ def extract_csell_public_metadata(
         boss_off = int(boss_group_offset) + BOSS_TOKEN_IS_BOSS_FEAT_INDEX
         if 0 <= boss_off < int(group_feats_np.shape[1]):
             is_boss_blind_np = group_feats_np[:k, boss_off] >= 0.5
+    (
+        sold_joker_valid_np,
+        sold_joker_flags_np,
+        sold_joker_perish_tally_np,
+    ) = _extract_sold_joker_sticker_metadata(
+        group_feats_np,
+        k,
+        jokers_group_offset=int(jokers_group_offset),
+        jokers_group_dim=int(jokers_group_dim),
+        entity_slots_np=entity_slots_np,
+        token_pad_np=token_pad_np,
+    )
     return {
         "ante_np": ante_np,
         "dollars_np": dollars_np,
         "is_boss_blind_np": is_boss_blind_np,
+        "sold_joker_valid_np": sold_joker_valid_np,
+        "sold_joker_flags_np": sold_joker_flags_np,
+        "sold_joker_perish_tally_np": sold_joker_perish_tally_np,
     }
 
 
@@ -785,6 +1059,9 @@ class MissedOneshotTracker:
         ante_np: Any = None,
         dollars_np: Any = None,
         is_boss_blind: Any = None,
+        sold_joker_valid_np: Any = None,
+        sold_joker_flags_np: Any = None,
+        sold_joker_perish_tally_np: Any = None,
         play_action_id: int = _PTR_PLAY,
         discard_action_id: int = _PTR_DISCARD,
         sell_joker_action_id: int = _PTR_SELL_JOKER,
@@ -813,16 +1090,23 @@ class MissedOneshotTracker:
                         seed_key = str(seeds[row])
                         self._combat_sell_joker_seeds.add(seed_key)
                         hl1_val = _optional_row_int(hands_left_np, row)
-                        self._combat_sell_events.append(
-                            {
-                                "seed": seed_key,
-                                "ante": _optional_row_int(ante_np, row),
-                                "boss": _optional_row_bool(is_boss_blind, row),
-                                "hl1": bool(hl1_val is not None and hl1_val <= 1),
-                                "hands_left_missing": hl1_val is None,
-                                "dollars": _optional_row_int(dollars_np, row),
-                            }
+                        event = {
+                            "seed": seed_key,
+                            "ante": _optional_row_int(ante_np, row),
+                            "boss": _optional_row_bool(is_boss_blind, row),
+                            "hl1": bool(hl1_val is not None and hl1_val <= 1),
+                            "hands_left_missing": hl1_val is None,
+                            "dollars": _optional_row_int(dollars_np, row),
+                        }
+                        event.update(
+                            _sold_joker_row_metadata(
+                                sold_joker_valid_np,
+                                sold_joker_flags_np,
+                                sold_joker_perish_tally_np,
+                                row,
+                            )
                         )
+                        self._combat_sell_events.append(event)
             if phase != 1:
                 continue
             pc = int(play_counts_np[row])
@@ -863,6 +1147,33 @@ class MissedOneshotTracker:
         dollar_buckets = {b: 0 for b in _DOLLAR_BUCKETS}
         dollar_values: list[float] = []
         all_combat_seeds: set[str] = set()
+        # Public sold-joker sticker/type breakdown state.
+        class_events = {c: 0 for c in SOLD_JOKER_CLASS_NAMES}
+        class_seeds: dict[str, set[str]] = {
+            c: set() for c in SOLD_JOKER_CLASS_NAMES
+        }
+        class_ante_events = {
+            c: {b: 0 for b in _ANTE_BUCKETS} for c in SOLD_JOKER_CLASS_NAMES
+        }
+        class_ante_seeds: dict[str, dict[str, set[str]]] = {
+            c: {b: set() for b in _ANTE_BUCKETS}
+            for c in SOLD_JOKER_CLASS_NAMES
+        }
+        class_dollar_buckets = {
+            c: {b: 0 for b in _DOLLAR_BUCKETS} for c in SOLD_JOKER_CLASS_NAMES
+        }
+        class_dollar_values: dict[str, list[float]] = {
+            c: [] for c in SOLD_JOKER_CLASS_NAMES
+        }
+        flag_events = {f: 0 for f in SOLD_JOKER_FLAG_COUNT_NAMES}
+        flag_seeds: dict[str, set[str]] = {
+            f: set() for f in SOLD_JOKER_FLAG_COUNT_NAMES
+        }
+        perishable_flag_events = 0
+        perishable_tally_values: list[int] = []
+        perishable_tally_buckets = {
+            b: 0 for b in SOLD_JOKER_PERISH_TALLY_BUCKETS
+        }
 
         for ev in self._combat_sell_events:
             seed = str(ev["seed"])
@@ -898,6 +1209,49 @@ class MissedOneshotTracker:
             if dollars is not None:
                 dollar_values.append(float(dollars))
 
+            # Sold-joker public sticker classification + co-occurrence flag counts.
+            cls = _sold_joker_primary_class(ev)
+            class_events[cls] += 1
+            class_seeds[cls].add(seed)
+            class_ante_events[cls][ab] += 1
+            class_ante_seeds[cls][ab].add(seed)
+            db = _dollar_bucket(dollars)
+            class_dollar_buckets[cls][db] += 1
+            if dollars is not None:
+                class_dollar_values[cls].append(float(dollars))
+            joker_valid = bool(ev.get("sold_joker_valid", False))
+            if not joker_valid:
+                flag_events["unknown"] += 1
+                flag_seeds["unknown"].add(seed)
+            else:
+                f_eternal = bool(ev.get("sold_joker_eternal", False))
+                f_perishable = bool(ev.get("sold_joker_perishable", False))
+                f_rental = bool(ev.get("sold_joker_rental", False))
+                if f_eternal:
+                    flag_events["eternal"] += 1
+                    flag_seeds["eternal"].add(seed)
+                if f_perishable:
+                    flag_events["perishable"] += 1
+                    flag_seeds["perishable"].add(seed)
+                if f_rental:
+                    flag_events["rental"] += 1
+                    flag_seeds["rental"].add(seed)
+                if not (f_eternal or f_perishable or f_rental):
+                    flag_events["no_sticker"] += 1
+                    flag_seeds["no_sticker"].add(seed)
+            if joker_valid and bool(ev.get("sold_joker_perishable", False)):
+                perishable_flag_events += 1
+                tally = ev.get("sold_joker_perish_tally")
+                if tally is None:
+                    perishable_tally_buckets["unknown"] += 1
+                else:
+                    tally_i = min(
+                        int(JOKER_PERISH_TALLY_MAX_DECODABLE),
+                        max(0, int(tally)),
+                    )
+                    perishable_tally_values.append(tally_i)
+                    perishable_tally_buckets[str(tally_i)] += 1
+
         sorted_dollars = sorted(dollar_values)
         n_dollars = len(sorted_dollars)
         dollar_stats: dict[str, Any] = {
@@ -932,6 +1286,94 @@ class MissedOneshotTracker:
             "scale": float(GLOBAL_DOLLARS_SCALE),
             "max_decodable": float(GLOBAL_DOLLARS_MAX_DECODABLE),
         }
+        total_events = int(len(self._combat_sell_events))
+        sold_joker_class_counts = {
+            c: _event_run_metrics(
+                class_events[c], len(class_seeds[c]), total_events
+            )
+            for c in SOLD_JOKER_CLASS_NAMES
+        }
+        by_sold_joker_class_ante = {
+            c: {
+                b: {
+                    "events": int(class_ante_events[c][b]),
+                    "runs": int(len(class_ante_seeds[c][b])),
+                }
+                for b in _ANTE_BUCKETS
+            }
+            for c in SOLD_JOKER_CLASS_NAMES
+        }
+        by_sold_joker_class_dollars = {
+            c: _dollar_summary_from_values(
+                class_dollar_values[c],
+                class_events[c],
+                class_dollar_buckets[c],
+            )
+            for c in SOLD_JOKER_CLASS_NAMES
+        }
+        by_sold_joker_class = {
+            c: {
+                **sold_joker_class_counts[c],
+                "by_ante": by_sold_joker_class_ante[c],
+                "dollars_at_sell": by_sold_joker_class_dollars[c],
+            }
+            for c in SOLD_JOKER_CLASS_NAMES
+        }
+        sold_joker_flag_counts = {
+            f: _event_run_metrics(
+                flag_events[f], len(flag_seeds[f]), total_events
+            )
+            for f in SOLD_JOKER_FLAG_COUNT_NAMES
+        }
+        tally_count = len(perishable_tally_values)
+        perishable_tally = {
+            "events_with_perishable_flag": int(perishable_flag_events),
+            "known_count": int(tally_count),
+            "missing_count": int(perishable_flag_events - tally_count),
+            "sum": int(sum(perishable_tally_values)) if tally_count else 0,
+            "mean": (
+                round(sum(perishable_tally_values) / float(tally_count), 6)
+                if tally_count
+                else None
+            ),
+            "min": int(min(perishable_tally_values)) if tally_count else None,
+            "max": int(max(perishable_tally_values)) if tally_count else None,
+            "buckets": {
+                b: int(v) for b, v in perishable_tally_buckets.items()
+            },
+            "feature_index": int(JOKER_PERISH_TALLY_FEAT_INDEX),
+            "scale": float(JOKER_PERISH_TALLY_SCALE),
+            "max_decodable": int(JOKER_PERISH_TALLY_MAX_DECODABLE),
+        }
+        sold_joker_classification = {
+            "source": (
+                "public jokers token group sticker flags "
+                "(eternal, perishable, rental, perish_tally) at pointer entity slot"
+            ),
+            "classes": list(SOLD_JOKER_CLASS_NAMES),
+            "flag_count_names": list(SOLD_JOKER_FLAG_COUNT_NAMES),
+            "overlap_policy": (
+                "Primary class is mutually exclusive: normal (0 flags), "
+                "rental/perishable/eternal (exactly 1 flag), multiple (2+ flags), "
+                "unknown (missing/invalid metadata or padded slot). "
+                "sold_joker_flag_counts counts each flag independently across all "
+                "events, so per-flag totals and shares may overlap and sum >100%."
+            ),
+            "flag_threshold": float(JOKER_STICKER_FLAG_THRESHOLD),
+            "flag_order": list(SOLD_JOKER_FLAG_ORDER),
+            "feature_indices": {
+                "eternal": int(JOKER_ETERNAL_FEAT_INDEX),
+                "perishable": int(JOKER_PERISHABLE_FEAT_INDEX),
+                "rental": int(JOKER_RENTAL_FEAT_INDEX),
+                "perish_tally": int(JOKER_PERISH_TALLY_FEAT_INDEX),
+            },
+            "perish_tally_scale": float(JOKER_PERISH_TALLY_SCALE),
+            "perish_tally_max_decodable": int(
+                JOKER_PERISH_TALLY_MAX_DECODABLE
+            ),
+            "pointer_joker_token_start": int(JOKER_POINTER_TOKEN_START),
+            "pointer_joker_max_slots": int(JOKER_POINTER_MAX_SLOTS),
+        }
         return {
             "total_events": int(len(self._combat_sell_events)),
             "total_runs": int(len(all_combat_seeds)),
@@ -959,6 +1401,14 @@ class MissedOneshotTracker:
             "ante_feature_index": int(GLOBAL_ANTE_FEAT_INDEX),
             "ante_scale": float(GLOBAL_ANTE_SCALE),
             "blind_feature_index": int(BOSS_TOKEN_IS_BOSS_FEAT_INDEX),
+            # Additive public sold-joker sticker/type breakdown (backward-compatible).
+            "sold_joker_class_counts": sold_joker_class_counts,
+            "sold_joker_flag_counts": sold_joker_flag_counts,
+            "by_sold_joker_class": by_sold_joker_class,
+            "by_sold_joker_class_ante": by_sold_joker_class_ante,
+            "by_sold_joker_class_dollars": by_sold_joker_class_dollars,
+            "sold_joker_perish_tally": perishable_tally,
+            "sold_joker_classification": sold_joker_classification,
         }
 
     def _build_sell_joker_by_phase(self) -> dict[str, Any]:
