@@ -10,28 +10,27 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from balatro_fsd.training.encoder import GLOBAL_DIM, NUM_MACRO_ACTIONS
-from balatro_fsd.training.token_encoder import (
-    CAT_FIELDS,
-    CAT_VOCAB,
+from balatro_fsd.training.obs_versions import (
     CONTEXT_GROUPS,
-    GLOBAL_TOKEN_DIM,
-    GLOBAL_TOKEN_DIM_V8,
-    GLOBAL_TOKEN_DIM_V9,
-    GROUP_DIMS,
-    GROUP_DIMS_V8,
-    GROUP_DIMS_V10,
+    DEFAULT_OBS_VERSION,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
+    OBS_VERSION_V7,
     OBS_VERSION_V8,
     OBS_VERSION_V9,
     OBS_VERSION_V10,
+    TOKEN_GROUPS,
+    TOKEN_SEQ_LEN,
+    normalize_obs_version,
+    obs_layout_for_version,
+)
+from balatro_fsd.training.token_encoder import (
+    CAT_FIELDS,
+    CAT_VOCAB,
+    NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_H3_START,
     PHYSICS_SUMMARY_VERSION_H3,
     PHYSICS_SUMMARY_VERSION_LEGACY,
-    TOKEN_GROUPS,
-    TOKEN_SEQ_LEN,
-    normalize_obs_version,
 )
 
 warnings.filterwarnings(
@@ -454,7 +453,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         priv_dim: int = PRIV_DIM,
         critic_hidden_dim: int = 256,
         enable_subset_scorer: bool = False,
-        obs_version: str = "v7",
+        obs_version: str = DEFAULT_OBS_VERSION,
         context_key_visible: bool | None = None,
         play_score_prior_init: float = 0.0,
         critic_mode: str = "scalar",
@@ -480,10 +479,9 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
-        normalized_version = normalize_obs_version(obs_version)
-        is_v10 = normalized_version == OBS_VERSION_V10
-        is_v9 = normalized_version in (OBS_VERSION_V9, OBS_VERSION_V10)
-        is_v8 = normalized_version == OBS_VERSION_V8 or is_v9
+        layout = obs_layout_for_version(obs_version)
+        normalized_version = layout.version
+        is_v8 = normalized_version != OBS_VERSION_V7
         if d_model % nhead != 0:
             raise ValueError(f"d_model={d_model} must be divisible by nhead={nhead}")
         head_dim = d_model // nhead
@@ -494,10 +492,9 @@ class BalatroEntityTokenTransformer(nn.Module):
 
         if group_max_slots is None and token_groups is None:
             normalized_slots = {str(k): int(v) for k, v in GROUP_MAX_SLOTS.items()}
-            default_dims = (
-                GROUP_DIMS_V10 if is_v10 else (GROUP_DIMS_V8 if is_v8 else GROUP_DIMS)
-            )
-            normalized_dims = {str(k): int(v) for k, v in default_dims.items()}
+            normalized_dims = {
+                str(k): int(v) for k, v in layout.group_dims.items()
+            }
             normalized_groups = tuple(TOKEN_GROUPS)
         else:
             if group_max_slots is None or group_dims is None:
@@ -562,12 +559,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             bool(is_v8) if context_key_visible is None else bool(context_key_visible)
         )
         if global_token_dim is None:
-            if is_v9:
-                global_token_dim = GLOBAL_TOKEN_DIM_V9
-            elif is_v8:
-                global_token_dim = GLOBAL_TOKEN_DIM_V8
-            else:
-                global_token_dim = GLOBAL_TOKEN_DIM
+            global_token_dim = layout.global_token_dim
         self.global_token_dim = int(global_token_dim)
         if self.global_token_dim <= 0:
             raise ValueError(f"global_token_dim must be positive, got {self.global_token_dim}")
@@ -2696,21 +2688,19 @@ def model_kwargs_from_config(
     use_bf16_autocast: bool | None = None,
 ) -> dict:
     """Build constructor kwargs for a checkpoint config (legacy 44/47-token or 49-token)."""
-    obs_version = normalize_obs_version(cfg.get("obs_version", "v7"))
-    is_v9 = obs_version in (OBS_VERSION_V9, OBS_VERSION_V10)
-    is_v8 = obs_version == OBS_VERSION_V8 or is_v9
+    obs_version = normalize_obs_version(cfg.get("obs_version", DEFAULT_OBS_VERSION))
+    layout = obs_layout_for_version(obs_version)
+    is_v8 = obs_version != OBS_VERSION_V7
     if "global_token_dim" in cfg:
         global_token_dim = int(cfg["global_token_dim"])
-    elif is_v9:
-        global_token_dim = GLOBAL_TOKEN_DIM_V9
-    elif is_v8:
-        global_token_dim = GLOBAL_TOKEN_DIM_V8
+    elif obs_version in (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10):
+        global_token_dim = layout.global_token_dim
     elif "group_dims" in cfg or "token_groups" in cfg:
         # v1-v6 checkpoints had no `global_token_dim`; they all used the legacy
         # `GLOBAL_DIM + 4` (177 + 4 = 181) global token width.
         global_token_dim = GLOBAL_DIM + 4
     else:
-        global_token_dim = GLOBAL_TOKEN_DIM
+        global_token_dim = layout.global_token_dim
     kwargs: dict = {
         "d_model": int(cfg.get("d_model", 256)),
         "nhead": int(cfg.get("nhead", 4)),

@@ -47,23 +47,28 @@ from balatro_fsd.training.encoder import ENTITY_DIM as ENCODER_ENTITY_DIM
 from balatro_fsd.training.encoder import GLOBAL_DIM as ENCODER_GLOBAL_DIM
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM as ENCODER_HYBRID_OBS_DIM
 from balatro_fsd.training.encoder import MAX_ENTITIES as ENCODER_MAX_ENTITIES
-from balatro_fsd.training.policy_math import group_flat_dim_for_version
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.obs_versions import (
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
     GROUP_DIMS,
     GROUP_DIMS_V8,
     GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
     GROUP_FLAT_DIM_V10,
+    GROUP_FLAT_OFFSETS,
     GROUP_FLAT_OFFSETS_V8,
     GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    PHYSICS_SUMMARY_DIM,
+    OBS_VERSION_AUTO_CHOICES,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
+    group_flat_dim_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (
     POINTER_ENTITY_SEQ_LEN,
@@ -92,10 +97,6 @@ assert ENCODER_GLOBAL_DIM == GLOBAL_DIM
 assert ENCODER_HYBRID_OBS_DIM == HYBRID_OBS_DIM
 SOLVER_OFFSET = GLOBAL_DIM + ENCODER_MAX_ENTITIES * ENCODER_ENTITY_DIM
 assert SOLVER_OFFSET + 4 + ENCODER_MAX_ENTITIES == HYBRID_OBS_DIM
-GROUP_FLAT_OFFSETS_V7 = tuple(
-    sum(GROUP_MAX_SLOTS[name] * GROUP_DIMS[name] for name in TOKEN_GROUPS[:i])
-    for i in range(len(TOKEN_GROUPS) + 1)
-)
 PACK_SUBTYPE_PLAYING_CARD = 7
 PLAYING_RANKS = ("", "", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K", "A")
 PLAYING_SUITS = ("", "Hearts", "Diamonds", "Clubs", "Spades")
@@ -225,7 +226,9 @@ def load_token_model(
     )
     requested = "" if obs_version is None else str(obs_version).strip().lower()
     if not requested or requested == "auto":
-        resolved_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+        resolved_version = normalize_obs_version(
+            cfg.get("obs_version", DEFAULT_OBS_VERSION)
+        )
     else:
         resolved_version = ensure_obs_version_match(
             cfg, requested, source=str(path)
@@ -263,7 +266,7 @@ def _group_slots(group_row: np.ndarray, name: str) -> np.ndarray:
     elif width == int(GROUP_FLAT_DIM_V8):
         offsets, dims = GROUP_FLAT_OFFSETS_V8, GROUP_DIMS_V8
     else:
-        offsets, dims = GROUP_FLAT_OFFSETS_V7, GROUP_DIMS
+        offsets, dims = GROUP_FLAT_OFFSETS, GROUP_DIMS
     idx = TOKEN_GROUPS.index(name)
     start = offsets[idx]
     slots = int(GROUP_MAX_SLOTS[name])
@@ -768,7 +771,7 @@ class EpisodeAudit:
         seed_prefix: str,
         stake: int,
         max_steps: int,
-        obs_version: str = "v7",
+        obs_version: str = DEFAULT_OBS_VERSION,
         use_pointer: bool = False,
         use_subset: bool = False,
         use_physics_skip: bool = False,
@@ -1084,7 +1087,7 @@ def main() -> None:
     parser.add_argument("--n-traces", type=int, default=10)
     parser.add_argument(
         "--obs-version",
-        choices=["auto", "v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        choices=OBS_VERSION_AUTO_CHOICES,
         default="auto",
         help="Checkpoint observation layout (default auto: detect from checkpoint).",
     )

@@ -49,7 +49,11 @@ from balatro_fsd.review.postgame_review import (  # noqa: E402
     CATEGORIES as REVIEW_CATEGORIES,
     DEFAULT_REVIEW_CATEGORIES,
 )
-from balatro_fsd.training.token_encoder import normalize_obs_version  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    OBS_VERSION_CHOICES,
+    OBS_VERSION_V9,
+    normalize_obs_version,
+)
 
 PIPELINE_STEPS: tuple[str, ...] = ("grvc", "reanalyze", "train")
 REVIEW_PRESETS: tuple[str, ...] = (
@@ -66,7 +70,7 @@ DEFAULT_CATEGORIES: tuple[str, ...] = tuple(DEFAULT_REVIEW_CATEGORIES)
 DEFAULT_CATEGORIES_STR = ",".join(DEFAULT_CATEGORIES)
 # Mirrors EXIT_TRAIN_MAX_INDEX in balatro_fsd.review.postgame_review.
 DEFAULT_EXIT_SEED_MAX_INDEX = int(STANDARD_DEFAULTS["exit_seed_max_index"])
-DEFAULT_OBS_VERSION = "v9_all_deck"
+DEFAULT_OBS_VERSION = OBS_VERSION_V9
 DEFAULT_GRVC_VAL_SEEDS = 200
 GRVC_GATE_VAL_ECE_MAX = cli_presets.GRVC_GATE_VAL_ECE_MAX
 GRVC_GATE_TRAIN_VAL_GAP_MAX = cli_presets.GRVC_GATE_ABS_TRAIN_VAL_ECE_GAP_MAX
@@ -1098,7 +1102,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        choices=OBS_VERSION_CHOICES,
         default=DEFAULT_OBS_VERSION,
         help="Entity-token observation layout propagated to training/converge stages.",
     )

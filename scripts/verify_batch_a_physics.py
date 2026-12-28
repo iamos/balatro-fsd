@@ -44,30 +44,30 @@ from balatro_fsd._native import (  # noqa: E402
     encode_entity_tokens_json,
     estimate_boss_impact_json,
 )
+
 from balatro_fsd.env.hybrid_env import BalatroHybridEnv  # noqa: E402
 from balatro_fsd.training.encoder import (  # noqa: E402
+    ENTITY_DIM,
     GLOBAL_DIM,
     MAX_ENTITIES,
-    ENTITY_DIM,
     encode_hybrid_obs_and_mask,
 )
-from balatro_fsd.training.token_encoder import (  # noqa: E402
-    CAT_FIELDS,
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM_V8,
     GROUP_DIMS_V8,
     GROUP_FLAT_DIM_V8,
     GROUP_FLAT_OFFSETS_V8,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    POKER_HAND_NAMES,
-    SUBTYPE_JOKER,
-    SUBTYPE_NONE,
-    SUBTYPE_PLAYING_CARD,
-    SUBTYPE_SPECTRAL,
-    SUBTYPE_TAROT,
+    OBS_VERSION_V8,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    NUM_CAT_FIELDS,
+    POKER_HAND_NAMES,
+    SUBTYPE_PLAYING_CARD,
+    SUBTYPE_SPECTRAL,
     _blind_amount,
     _boss_target_chips,
     _interest_held,
@@ -301,7 +301,7 @@ def native_encode(
         json.dumps(snap),
         json.dumps(combat) if combat is not None else None,
         json.dumps(boss_impact) if boss_impact is not None else None,
-        "v8_physics",
+        OBS_VERSION_V8,
         json.dumps(physics) if physics is not None else None,
     )
     return {
@@ -329,7 +329,7 @@ def python_encode(
         solver_feats=obs_arr[SOLVER_START : SOLVER_START + 4],
         combat=combat,
         boss_impact=boss_impact,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         physics=physics,
     )
     payload["group_flat"] = np.concatenate(
@@ -572,7 +572,7 @@ def check_item_3() -> tuple[bool, str]:
         max_steps=1500,
         reward_mode="v2",
         num_macro_actions=36,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
     )
     bufs = _fresh_rollout_buffers()
     rng = np.random.default_rng(1000)
@@ -1165,7 +1165,7 @@ def check_item_8() -> tuple[bool, str]:
             max_steps=1500,
             reward_mode="v2",
             num_macro_actions=36,
-            obs_version="v8_physics",
+            obs_version=OBS_VERSION_V8,
         )
         bufs = _fresh_rollout_buffers()
         rng = np.random.default_rng(20261222 + len(label))
@@ -1277,7 +1277,8 @@ def check_item_8() -> tuple[bool, str]:
             raise AssertionError(f"{label} only ran {steps_done} steps")
         per_deck.append(
             f"{label}:steps={steps_done},max_diff={deck_max_diff:.2e},"
-            f"dims=190/{GROUP_FLAT_DIM_V8}/J15/S16/P15"
+            f"dims={GLOBAL_TOKEN_DIM_V8}/{GROUP_FLAT_DIM_V8}/"
+            f"J{GROUP_DIMS_V8['jokers']}/S{GROUP_DIMS_V8['shop']}/P{GROUP_DIMS_V8['pack']}"
         )
 
     if max_diff_all >= 1e-6:

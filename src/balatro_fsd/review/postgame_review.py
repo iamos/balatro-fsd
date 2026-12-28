@@ -69,27 +69,22 @@ from balatro_fsd.review.adaptive_rollout import (
     is_unsolvable_blind,
 )
 from balatro_fsd.review.exit_dataset_audit import ExitDatasetAuditThresholds
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.obs_versions import (
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
-    GLOBAL_TOKEN_DIM,
-    GLOBAL_TOKEN_DIM_V8,
-    GLOBAL_TOKEN_DIM_V9,
-    GROUP_DIMS,
-    GROUP_DIMS_V8,
-    GROUP_DIMS_V10,
-    GROUP_FLAT_DIM_V8,
-    GROUP_FLAT_DIM_V10,
-    GROUP_FLAT_OFFSETS_V8,
-    GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    OBS_VERSION_V8,
     OBS_VERSION_V9,
-    OBS_VERSION_V10,
-    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_dims_for_version,
+    group_flat_dim_for_version,
+    group_flat_offsets_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
 
@@ -402,41 +397,11 @@ def exit_train_seeds(
 # ---------------------------------------------------------------------------
 # Observation version helpers & public observation container
 # ---------------------------------------------------------------------------
-def _group_flat_offsets(version: str) -> tuple[int, ...]:
-    normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V10:
-        return GROUP_FLAT_OFFSETS_V10
-    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
-        return GROUP_FLAT_OFFSETS_V8
-    offsets = [0]
-    for name in TOKEN_GROUPS:
-        offsets.append(offsets[-1] + GROUP_MAX_SLOTS[name] * GROUP_DIMS[name])
-    return tuple(offsets)
-
-
-def _group_dims(version: str) -> dict[str, int]:
-    normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V10:
-        return GROUP_DIMS_V10
-    return GROUP_DIMS_V8 if normalized in (OBS_VERSION_V8, OBS_VERSION_V9) else GROUP_DIMS
-
-
-def _group_flat_dim(version: str) -> int:
-    normalized = normalize_obs_version(version)
-    if normalized == OBS_VERSION_V10:
-        return GROUP_FLAT_DIM_V10
-    if normalized in (OBS_VERSION_V8, OBS_VERSION_V9):
-        return GROUP_FLAT_DIM_V8
-    return _group_flat_offsets(version)[-1]
-
-
-def _global_token_dim(version: str) -> int:
-    normalized = normalize_obs_version(version)
-    if normalized in (OBS_VERSION_V9, OBS_VERSION_V10):
-        return GLOBAL_TOKEN_DIM_V9
-    if normalized == OBS_VERSION_V8:
-        return GLOBAL_TOKEN_DIM_V8
-    return GLOBAL_TOKEN_DIM
+# Backward-compatible private aliases; layouts live in training.obs_versions.
+_group_flat_offsets = group_flat_offsets_for_version
+_group_dims = group_dims_for_version
+_group_flat_dim = group_flat_dim_for_version
+_global_token_dim = global_token_dim_for_version
 
 
 @dataclass
@@ -503,8 +468,8 @@ def make_public_obs(
     if np is None:
         raise RuntimeError("numpy is required to build PublicObs")
     version = normalize_obs_version(obs_version)
-    g_dim = _global_token_dim(version)
-    grp_dim = _group_flat_dim(version)
+    g_dim = global_token_dim_for_version(version)
+    grp_dim = group_flat_dim_for_version(version)
     cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
     n_card = POINTER_NUM_CARD_ENTITIES
     n_at = NUM_POINTER_ACTION_TYPES
@@ -615,8 +580,8 @@ def _group_slots(
     if np is None:
         raise RuntimeError("numpy is required for token group decoding")
     row = np.asarray(group_obs, dtype=np.float32)
-    offsets = _group_flat_offsets(obs_version)
-    dims = _group_dims(obs_version)
+    offsets = group_flat_offsets_for_version(obs_version)
+    dims = group_dims_for_version(obs_version)
     idx = TOKEN_GROUPS.index(name)
     start = offsets[idx]
     slots = int(GROUP_MAX_SLOTS[name])
@@ -4352,8 +4317,8 @@ def _card_target_candidates_for_row(
 
 def _rollout_obs_buffers(n_worlds: int, obs_version: str) -> dict[str, Any]:
     version = normalize_obs_version(obs_version)
-    g_dim = _global_token_dim(version)
-    grp_dim = _group_flat_dim(version)
+    g_dim = global_token_dim_for_version(version)
+    grp_dim = group_flat_dim_for_version(version)
     cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
     n_card = POINTER_NUM_CARD_ENTITIES
     return {
@@ -4413,8 +4378,8 @@ def _run_obs_buffers(
     max_slots: int, obs_version: str
 ) -> dict[str, Any]:
     version = normalize_obs_version(obs_version)
-    g_dim = _global_token_dim(version)
-    grp_dim = _group_flat_dim(version)
+    g_dim = global_token_dim_for_version(version)
+    grp_dim = group_flat_dim_for_version(version)
     cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
     n_card = POINTER_NUM_CARD_ENTITIES
     return {
@@ -6872,8 +6837,8 @@ def _allocate_pool_obs_buffers(
     capacity: int, obs_version: str, *, pin_memory: bool = False
 ) -> dict[str, Any]:
     version = normalize_obs_version(obs_version)
-    g_dim = _global_token_dim(version)
-    grp_dim = _group_flat_dim(version)
+    g_dim = global_token_dim_for_version(version)
+    grp_dim = group_flat_dim_for_version(version)
     cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
     n_card = POINTER_NUM_CARD_ENTITIES
     n_at = NUM_POINTER_ACTION_TYPES
@@ -6975,8 +6940,8 @@ def _pool_build_device_inputs(
         grp_t = torch.from_numpy(buffers["group"]).to(
             device, non_blocking=non_blocking_h2d
         )
-        offsets = _group_flat_offsets(version)
-        dims = _group_dims(version)
+        offsets = group_flat_offsets_for_version(version)
+        dims = group_dims_for_version(version)
         split_sizes = [
             offsets[i + 1] - offsets[i] for i in range(len(TOKEN_GROUPS))
         ]
@@ -9121,7 +9086,7 @@ def load_review_model(
             "v38 post-game review requires a calibrated p_win_calib_head "
             "(use_p_win_head=True)"
         )
-    obs_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+    obs_version = normalize_obs_version(cfg.get("obs_version", DEFAULT_OBS_VERSION))
     physics_skip = bool(getattr(model, "use_physics_skip", False))
     physics_skip_dim = (
         int(getattr(model, "physics_skip_dim", PHYSICS_SUMMARY_DIM))

@@ -23,11 +23,8 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from balatro_fsd.training.token_encoder import (
-    GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    TOKEN_GROUPS,
-)
+from balatro_fsd.training.obs_versions import GROUP_MAX_SLOTS, TOKEN_GROUPS
+from balatro_fsd.training.token_encoder import NUM_CAT_FIELDS
 from balatro_fsd.training.vocab import ITEM_KEY_TO_ID
 
 ACTION_TYPE_COUNT = 17

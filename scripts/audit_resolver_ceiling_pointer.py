@@ -39,23 +39,30 @@ import audit_gold_losses as agl  # noqa: E402
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
 
 from balatro_fsd.training.encoder import HYBRID_OBS_DIM  # noqa: E402
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
     GROUP_DIMS,
     GROUP_DIMS_V8,
     GROUP_DIMS_V10,
     GROUP_FLAT_DIM_V8,
     GROUP_FLAT_DIM_V10,
+    GROUP_FLAT_OFFSETS,
+    GROUP_FLAT_OFFSETS_V8,
     GROUP_FLAT_OFFSETS_V10,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    PHYSICS_SUMMARY_DIM,
-    POKER_HAND_NAMES,
+    OBS_VERSION_AUTO_CHOICES,
+    OBS_VERSION_V8,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     global_token_dim_for_version,
     group_flat_dim_for_version,
     normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
+    POKER_HAND_NAMES,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
     POINTER_ENTITY_SEQ_LEN,
@@ -77,14 +84,6 @@ NUM_MACRO_ACTIONS = 36
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 DEFAULT_CHECKPOINT = agl.DEFAULT_CHECKPOINT
 DEFAULT_OUT = "artifacts/resolver_ceiling_audit_pointer.json"
-GROUP_FLAT_OFFSETS_V7 = tuple(
-    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS[n] for n in TOKEN_GROUPS[:i])
-    for i in range(len(TOKEN_GROUPS) + 1)
-)
-GROUP_FLAT_OFFSETS_V8 = tuple(
-    sum(GROUP_MAX_SLOTS[n] * GROUP_DIMS_V8[n] for n in TOKEN_GROUPS[:i])
-    for i in range(len(TOKEN_GROUPS) + 1)
-)
 
 PLAY_HAND_ACTION = 3  # pointer_v1 play_subset
 DISCARD_ACTION = 4  # pointer_v1 discard_subset
@@ -164,7 +163,7 @@ def _group_slots_v8(group_row: np.ndarray, name: str) -> np.ndarray:
     elif width == int(GROUP_FLAT_DIM_V8):
         offsets, dims = GROUP_FLAT_OFFSETS_V8, GROUP_DIMS_V8
     else:
-        offsets, dims = GROUP_FLAT_OFFSETS_V7, GROUP_DIMS
+        offsets, dims = GROUP_FLAT_OFFSETS, GROUP_DIMS
     idx = TOKEN_GROUPS.index(name)
     start = offsets[idx]
     slots = int(GROUP_MAX_SLOTS[name])
@@ -419,7 +418,7 @@ class EpisodeAudit:
         stake: int,
         max_steps: int,
         optimize_order: bool = False,
-        obs_version: str = "v8_physics",
+        obs_version: str = OBS_VERSION_V8,
         deck: str = "b_red",
         back: str | None = None,
     ) -> None:
@@ -1309,7 +1308,7 @@ class AuditCollector:
                 "checkpoint": ckpt_display,
                 "policy_head_mode": "pointer_v1",
                 "obs_version": normalize_obs_version(
-                    getattr(args, "obs_version", "v8_physics")
+                    getattr(args, "obs_version", OBS_VERSION_V8)
                 ),
                 "pointer_action_mode": "argmax",
                 "seed_prefix": args.seed_prefix,
@@ -1523,7 +1522,7 @@ def main() -> None:
     parser.add_argument("--torch-threads", type=int, default=2)
     parser.add_argument(
         "--obs-version",
-        choices=["auto", "v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        choices=OBS_VERSION_AUTO_CHOICES,
         default="auto",
         help="Checkpoint observation layout (default auto: detect from checkpoint).",
     )
@@ -1562,7 +1561,9 @@ def main() -> None:
         enable_subset_scorer=True,
     )
     if str(args.obs_version).strip().lower() == "auto":
-        requested_version = normalize_obs_version(cfg.get("obs_version", "v7"))
+        requested_version = normalize_obs_version(
+            cfg.get("obs_version", DEFAULT_OBS_VERSION)
+        )
     else:
         requested_version = ensure_obs_version_match(
             cfg, args.obs_version, source=str(args.checkpoint)

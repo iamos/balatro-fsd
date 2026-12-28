@@ -39,6 +39,10 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from balatro_fsd import cli_presets  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    OBS_VERSION_CHOICES,
+    OBS_VERSION_V9,
+)
 from balatro_fsd.training.segment_runner import (  # noqa: E402
     CommandTimeoutError,
     SegmentSpec,
@@ -59,7 +63,7 @@ DEFAULT_SEGMENTS_DIR = "artifacts"
 DEFAULT_PROGRESS_OUT = "artifacts/v32a_converge_progress.json"
 DEFAULT_STEERING_REPORT_OUT = "artifacts/v32a_steering_report.txt"
 
-DEFAULT_OBS_VERSION = "v9_all_deck"
+DEFAULT_OBS_VERSION = OBS_VERSION_V9
 DEFAULT_DECK = "b_red"
 DEFAULT_POLICY_HEAD_MODE = "pointer_v1"
 DEFAULT_REWARD_MODE = "pure_win"
@@ -2479,7 +2483,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
+        choices=OBS_VERSION_CHOICES,
         default=DEFAULT_OBS_VERSION,
     )
     p.add_argument("--deck", default=DEFAULT_DECK)

@@ -18,22 +18,25 @@ from balatro_fsd.review.postgame_review import (
     POINTER_ENTITY_ACTION_TYPES,
     validate_exit_train_seed,
 )
-from balatro_fsd.training.policy_math import (
-    masked_distribution,
-    pointer_entity_log_prob_and_entropy,
-)
-from balatro_fsd.training.token_encoder import (
+from balatro_fsd.training.obs_versions import (
     GLOBAL_TOKEN_DIM,
     GLOBAL_TOKEN_DIM_V8,
     GLOBAL_TOKEN_DIM_V9,
     GLOBAL_TOKEN_DIM_V10,
     GROUP_DIMS_V8,
-    GROUP_DIMS_V10,
+    GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_DIM_V10,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
-    PHYSICS_SUMMARY_DIM,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
+)
+from balatro_fsd.training.policy_math import (
+    masked_distribution,
+    pointer_entity_log_prob_and_entropy,
+)
+from balatro_fsd.training.token_encoder import (
+    NUM_CAT_FIELDS,
+    PHYSICS_SUMMARY_DIM,
 )
 from balatro_fsd.training.token_model import (
     POINTER_ENTITY_SEQ_LEN,
@@ -267,15 +270,7 @@ def _parse_dataset_weights(weights: Any) -> list[float] | None:
 
 
 _EXPECTED_GROUP_FLAT_DIMS: tuple[int, ...] = tuple(
-    sorted(
-        {
-            sum(
-                int(GROUP_MAX_SLOTS[name]) * int(dims[name])
-                for name in TOKEN_GROUPS
-            )
-            for dims in (GROUP_DIMS_V8, GROUP_DIMS_V10)
-        }
-    )
+    sorted({GROUP_FLAT_DIM_V8, GROUP_FLAT_DIM_V10})
 )
 _FLOAT_DTYPE_KINDS = frozenset("f")
 _INT_DTYPE_KINDS = frozenset("iu")

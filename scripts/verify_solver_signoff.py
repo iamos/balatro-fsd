@@ -50,20 +50,27 @@ from balatro_fsd.training.encoder import (  # noqa: E402
     MAX_ENTITIES,
     encode_hybrid_obs_and_mask,
 )
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
     ENTITY_SLOTS,
     GLOBAL_TOKEN_DIM_V8,
+    GLOBAL_TOKEN_DIM_V9,
     GROUP_FLAT_DIM_V8,
+    GROUP_FLAT_DIM_V10,
     GROUP_MAX_SLOTS,
-    NUM_CAT_FIELDS,
+    OBS_VERSION_V8,
+    OBS_VERSION_V9,
+    OBS_VERSION_V10,
     TOKEN_GROUPS,
     TOKEN_SEQ_LEN,
     V9_DECK_KEYS,
-    encode_entity_tokens,
     global_token_dim_for_version,
     group_dims_for_version,
     group_flat_dim_for_version,
     group_flat_offsets_for_version,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
+    NUM_CAT_FIELDS,
+    encode_entity_tokens,
 )
 
 DECKS = [
@@ -272,7 +279,7 @@ def _fuzz_one(deck: str, stake: int, index: int) -> dict[str, Any]:
         num_macro_actions=36,
         stop_on_win=False,
         optimize_order=False,
-        obs_version="v8_physics",
+        obs_version=OBS_VERSION_V8,
         deck=deck,
     )
     obs = np.empty((1, HYBRID_OBS_DIM), dtype=np.float32)
@@ -297,7 +304,7 @@ def _fuzz_one(deck: str, stake: int, index: int) -> dict[str, Any]:
             if k <= 0:
                 break
             kt = int(arena.write_token_batch_into(g, grp, cat, pad))
-            if kt != k or g.shape != (1, 190):
+            if kt != k or g.shape != (1, GLOBAL_TOKEN_DIM_V8):
                 stats["shape_errors"] += 1
             if not np.isfinite(obs[:k]).all():
                 stats["nan"] += int(np.isnan(obs[:k]).sum())
@@ -509,7 +516,7 @@ def _compile_and_run_parity_helper(td: Path) -> list[dict[str, Any]]:
 
 
 def parity_sample() -> tuple[bool, dict[str, Any]]:
-    versions = ("v8_physics", "v9_all_deck", "v10_zero_drop")
+    versions = (OBS_VERSION_V8, OBS_VERSION_V9, OBS_VERSION_V10)
     stats: dict[str, dict[str, Any]] = {
         version: {
             "max_abs_diff": 0.0,
@@ -600,11 +607,13 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                     np.asarray(rs_pad, dtype=bool),
                 ):
                     stats[version]["pad_mismatches"] += 1
-                if version in ("v9_all_deck", "v10_zero_drop"):
+                if version in (OBS_VERSION_V9, OBS_VERSION_V10):
                     expected_onehot = [
                         1.0 if key == deck else 0.0 for key in V9_DECK_KEYS
                     ]
-                    if py_global[190:205].tolist() != expected_onehot:
+                    deck_start = GLOBAL_TOKEN_DIM_V8
+                    rules_start = deck_start + len(V9_DECK_KEYS)
+                    if py_global[deck_start:rules_start].tolist() != expected_onehot:
                         stats[version]["prefix_mismatches"] += 1
                     expected_rules = [
                         1.0 if bool(snap.get("no_interest")) else 0.0,
@@ -620,40 +629,52 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                         ),
                     ]
                     expected_arr = np.asarray(expected_rules, dtype=np.float32)
-                    if np.max(np.abs(py_global[205:211] - expected_arr)) != 0.0:
+                    rules_end = rules_start + len(expected_rules)
+                    if (
+                        np.max(
+                            np.abs(py_global[rules_start:rules_end] - expected_arr)
+                        )
+                        != 0.0
+                    ):
                         stats[version]["rules_mismatches"] += 1
                 _ = rs_trunc
-            if "v8_physics" in native_by_version and "v9_all_deck" in native_by_version:
-                g8, grp8 = native_by_version["v8_physics"]
-                g9, grp9 = native_by_version["v9_all_deck"]
+            if OBS_VERSION_V8 in native_by_version and OBS_VERSION_V9 in native_by_version:
+                g8, grp8 = native_by_version[OBS_VERSION_V8]
+                g9, grp9 = native_by_version[OBS_VERSION_V9]
                 if (
-                    g8.shape == (190,)
-                    and g9.shape == (211,)
-                    and float(np.max(np.abs(g8 - g9[:190]))) != 0.0
+                    g8.shape == (GLOBAL_TOKEN_DIM_V8,)
+                    and g9.shape == (GLOBAL_TOKEN_DIM_V9,)
+                    and float(
+                        np.max(np.abs(g8 - g9[:GLOBAL_TOKEN_DIM_V8]))
+                    )
+                    != 0.0
                 ):
-                    stats["v9_all_deck"]["prefix_mismatches"] += 1
+                    stats[OBS_VERSION_V9]["prefix_mismatches"] += 1
                 if (
-                    grp8.shape == (825,)
-                    and grp9.shape == (825,)
+                    grp8.shape == (GROUP_FLAT_DIM_V8,)
+                    and grp9.shape == (GROUP_FLAT_DIM_V8,)
                     and not np.array_equal(
                         grp8.view(np.uint32), grp9.view(np.uint32)
                     )
                 ):
-                    stats["v9_all_deck"]["group_mismatches"] += 1
-            if "v9_all_deck" in native_by_version and "v10_zero_drop" in native_by_version:
-                g9, grp9 = native_by_version["v9_all_deck"]
-                g10, grp10 = native_by_version["v10_zero_drop"]
+                    stats[OBS_VERSION_V9]["group_mismatches"] += 1
+            if OBS_VERSION_V9 in native_by_version and OBS_VERSION_V10 in native_by_version:
+                g9, grp9 = native_by_version[OBS_VERSION_V9]
+                g10, grp10 = native_by_version[OBS_VERSION_V10]
                 if (
-                    g9.shape == (211,)
-                    and g10.shape == (211,)
+                    g9.shape == (GLOBAL_TOKEN_DIM_V9,)
+                    and g10.shape == (GLOBAL_TOKEN_DIM_V9,)
                     and not np.array_equal(g9.view(np.uint32), g10.view(np.uint32))
                 ):
-                    stats["v10_zero_drop"]["prefix_mismatches"] += 1
-                old_dims = group_dims_for_version("v9_all_deck")
-                old_offsets = group_flat_offsets_for_version("v9_all_deck")
-                new_dims = group_dims_for_version("v10_zero_drop")
-                new_offsets = group_flat_offsets_for_version("v10_zero_drop")
-                if grp9.shape == (825,) and grp10.shape == (1497,):
+                    stats[OBS_VERSION_V10]["prefix_mismatches"] += 1
+                old_dims = group_dims_for_version(OBS_VERSION_V9)
+                old_offsets = group_flat_offsets_for_version(OBS_VERSION_V9)
+                new_dims = group_dims_for_version(OBS_VERSION_V10)
+                new_offsets = group_flat_offsets_for_version(OBS_VERSION_V10)
+                if (
+                    grp9.shape == (GROUP_FLAT_DIM_V8,)
+                    and grp10.shape == (GROUP_FLAT_DIM_V10,)
+                ):
                     for gi, name in enumerate(TOKEN_GROUPS):
                         old_dim = int(old_dims[name])
                         new_dim = int(new_dims[name])
@@ -669,7 +690,7 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
                         if not np.array_equal(
                             old_slots.view(np.uint32), new_slots.view(np.uint32)
                         ):
-                            stats["v10_zero_drop"]["group_mismatches"] += 1
+                            stats[OBS_VERSION_V10]["group_mismatches"] += 1
                             break
     deck_counts_ok = (
         set(per_deck) == set(DECKS) and all(per_deck[d] == 5 for d in DECKS)
@@ -684,12 +705,12 @@ def parity_sample() -> tuple[bool, dict[str, Any]]:
             and s["max_abs_diff"] == 0.0
             for s in stats.values()
         )
-        and stats["v9_all_deck"]["prefix_mismatches"] == 0
-        and stats["v9_all_deck"]["group_mismatches"] == 0
-        and stats["v9_all_deck"]["rules_mismatches"] == 0
-        and stats["v10_zero_drop"]["prefix_mismatches"] == 0
-        and stats["v10_zero_drop"]["group_mismatches"] == 0
-        and stats["v10_zero_drop"]["rules_mismatches"] == 0
+        and stats[OBS_VERSION_V9]["prefix_mismatches"] == 0
+        and stats[OBS_VERSION_V9]["group_mismatches"] == 0
+        and stats[OBS_VERSION_V9]["rules_mismatches"] == 0
+        and stats[OBS_VERSION_V10]["prefix_mismatches"] == 0
+        and stats[OBS_VERSION_V10]["group_mismatches"] == 0
+        and stats[OBS_VERSION_V10]["rules_mismatches"] == 0
     )
     return ok, {
         "records": len(records),
@@ -742,7 +763,7 @@ def main() -> int:
     )
     for version, st in (pa.get("stats") or {}).items():
         extra = ""
-        if version in ("v9_all_deck", "v10_zero_drop"):
+        if version in (OBS_VERSION_V9, OBS_VERSION_V10):
             extra = (
                 f" prefix_mismatches={st['prefix_mismatches']} "
                 f"group_mismatches={st['group_mismatches']} "

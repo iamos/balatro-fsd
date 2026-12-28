@@ -38,6 +38,7 @@ from balatro_fsd.strategy.combat_physics import (
     compute_physics_probe_py,
     estimate_boss_impact_py,
 )
+from balatro_fsd.strategy.joker_reorder import compute_joker_reorder
 from balatro_fsd.training.checkpoint import checkpoint_obs_version, load_token_checkpoint
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
@@ -46,6 +47,10 @@ from balatro_fsd.training.encoder import (
     encode_hybrid_obs_and_mask,
     macro_id_to_action,
 )
+from balatro_fsd.training.obs_versions import (
+    TOKEN_GROUPS,
+    global_token_dim_for_version,
+)
 from balatro_fsd.training.policy_math import (
     POINTER_ENTITY_ACTION_TYPES,
     sample_pointer_policy,
@@ -53,10 +58,8 @@ from balatro_fsd.training.policy_math import (
 from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_H3_START,
     PHYSICS_SUMMARY_VERSION_LEGACY,
-    TOKEN_GROUPS,
     encode_entity_tokens,
 )
-from balatro_fsd.strategy.joker_reorder import compute_joker_reorder
 from balatro_fsd.training.token_model import (
     POINTER_ENTITY_SEQ_LEN,
     POINTER_NUM_ACTION_TYPES,
@@ -507,7 +510,13 @@ class TokenTransformerPolicy:
         self.used_ema = used_ema
         self.use_ema_requested = bool(use_ema)
         self.obs_version = checkpoint_obs_version(cfg)
-        self.global_token_dim = int(getattr(model, "global_token_dim", 186))
+        self.global_token_dim = int(
+            getattr(
+                model,
+                "global_token_dim",
+                global_token_dim_for_version(self.obs_version),
+            )
+        )
         self.policy_head_mode = str(getattr(model, "policy_head_mode", "phase_multi"))
         self.enable_subset_scorer = bool(getattr(model, "enable_subset_scorer", False))
         self.critic_mode = str(getattr(model, "critic_mode", ""))

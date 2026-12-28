@@ -16,14 +16,24 @@ from pathlib import Path
 
 import numpy as np
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(_REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "src"))
+
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    ENTITY_SLOTS,
+    GLOBAL_TOKEN_DIM_V9,
+    GROUP_FLAT_DIM_V8,
+    NUM_CAT_FIELDS,
+    OBS_VERSION_V9,
+    TOKEN_SEQ_LEN,
+)
+
 N_ENVS = 256
 STEPS = 128
 HYBRID_OBS_DIM = 769
 NUM_MACRO_ACTIONS = 36
-GLOBAL_DIM = 211
-GROUP_FLAT_DIM = 825
-CAT_STRIDE = 48 * 7
-TOKEN_SEQ_LEN = 49
+CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 PRIV_DIM = 32
 POINTER_NUM_ACTION_TYPES = 17
 POINTER_NUM_CARD_ENTITIES = 9
@@ -58,14 +68,14 @@ def run(so_path: Path, n_envs: int, steps: int) -> dict:
         reward_config_json=None,
         num_macro_actions=NUM_MACRO_ACTIONS,
         stop_on_win=True,
-        obs_version="v9_all_deck",
+        obs_version=OBS_VERSION_V9,
         deck="b_red",
     )
     n = n_envs
     obs = np.empty((n, HYBRID_OBS_DIM), dtype=np.float32)
     masks = np.empty((n, NUM_MACRO_ACTIONS), dtype=np.uint8)
-    global_f = np.empty((n, GLOBAL_DIM), dtype=np.float32)
-    group_f = np.empty((n, GROUP_FLAT_DIM), dtype=np.float32)
+    global_f = np.empty((n, GLOBAL_TOKEN_DIM_V9), dtype=np.float32)
+    group_f = np.empty((n, GROUP_FLAT_DIM_V8), dtype=np.float32)
     cat = np.empty((n, CAT_STRIDE), dtype=np.int64)
     pad = np.empty((n, TOKEN_SEQ_LEN), dtype=np.uint8)
     rewards = np.empty((n,), dtype=np.float32)

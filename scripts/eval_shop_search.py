@@ -48,12 +48,18 @@ from eval_token_transformer import (  # noqa: E402
 )
 
 from balatro_fsd._native import NativeEvalArena  # noqa: E402
-from balatro_fsd.training.token_encoder import (  # noqa: E402
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
+    OBS_VERSION_CHOICES,
+    TOKEN_SEQ_LEN,
+    global_token_dim_for_version,
+    group_flat_dim_for_version,
+    normalize_obs_version,
+)
+from balatro_fsd.training.token_encoder import (  # noqa: E402
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
-    TOKEN_SEQ_LEN,
-    normalize_obs_version,
 )
 from balatro_fsd.training.token_model import (  # noqa: E402
     POINTER_ENTITY_SEQ_LEN,
@@ -64,8 +70,6 @@ from balatro_fsd.training.token_model import (  # noqa: E402
 )
 from balatro_fsd.training.token_online import (  # noqa: E402
     POINTER_ENTITY_ACTION_TYPES,
-    global_token_dim_for_version,
-    group_flat_dim_for_version,
     load_token_checkpoint,
     native_token_tensors,
     sample_pointer_policy,
@@ -761,7 +765,9 @@ def _run_eval(
     if combat_la and not (subset_mode and is_pointer):
         raise RuntimeError("--combat-lookahead currently requires pointer_v1 + --subset-select-mode")
 
-    obs_version = normalize_obs_version(getattr(args, "obs_version", None) or "v7")
+    obs_version = normalize_obs_version(
+        getattr(args, "obs_version", None) or DEFAULT_OBS_VERSION
+    )
     global_token_dim = global_token_dim_for_version(obs_version)
     group_flat_dim = group_flat_dim_for_version(obs_version)
     n_slots = max(1, min(int(args.n_slots), int(args.games)))
@@ -1628,8 +1634,8 @@ def main() -> None:
     parser.add_argument("--device", default="mps")
     parser.add_argument(
         "--obs-version",
-        choices=("v7", "v8_physics", "v9_all_deck", "v10_zero_drop"),
-        default="v7",
+        choices=OBS_VERSION_CHOICES,
+        default=DEFAULT_OBS_VERSION,
         help="Entity-token version for arena/token buffers.",
     )
     parser.add_argument("--max-steps", type=int, default=2000)

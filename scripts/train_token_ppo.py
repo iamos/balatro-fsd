@@ -36,6 +36,10 @@ from balatro_fsd.training.native_collector import (
     _stake_cycle_telemetry,
 )
 from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
+from balatro_fsd.training.obs_versions import (  # noqa: E402
+    DEFAULT_OBS_VERSION,
+    OBS_VERSION_CHOICES,
+)
 from balatro_fsd.training.token_encoder import (
     PHYSICS_SUMMARY_DIM,
     PHYSICS_SUMMARY_VERSION_H3,
@@ -63,8 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stage", choices=["ppo"], default="ppo")
     parser.add_argument(
         "--obs-version",
-        choices=["v7", "v8_physics", "v9_all_deck", "v10_zero_drop"],
-        default="v7",
+        choices=OBS_VERSION_CHOICES,
+        default=DEFAULT_OBS_VERSION,
         help=(
             "Entity-token observation layout version (default v7; v8_physics adds physics "
             "features; v9_all_deck appends 15-deck identity/rules; v10_zero_drop appends "
