@@ -748,6 +748,7 @@ def _run_student_pointer_native(
         ReprHealthCollector,
         ValueCalibrationTracker,
         compute_eval_diagnostic_flags,
+        extract_csell_public_metadata,
     )
 
     oneshot_tracker = MissedOneshotTracker()
@@ -1024,6 +1025,14 @@ def _run_student_pointer_native(
             selecting = global_f[:k, :6].argmax(axis=1) == 1
             phases_k = global_f[:k, :6].argmax(axis=1)
             hands_left_k = np.rint(global_f[:k, 10] * 6.0).astype(np.int64)
+            # Default-on public-state cSell metadata: global g[6]=ante/8,
+            # g[9]=dollars/25, boss token[56]=blind.is_boss.
+            csell_meta = extract_csell_public_metadata(
+                global_f,
+                group_f,
+                k,
+                boss_group_offset=boss_group_offset,
+            )
             chosen_play_slot_by_row: dict[int, int] = {}
             play_rows = np.nonzero(selecting & (actions_np == 3))[0]
             disc_rows = np.nonzero(selecting & (actions_np == 4))[0]
@@ -1090,6 +1099,9 @@ def _run_student_pointer_native(
                 chosen_play_slot_by_row,
                 hands_left_k,
                 is_verdant_leaf=is_verdant_leaf_k,
+                ante_np=csell_meta["ante_np"],
+                dollars_np=csell_meta["dollars_np"],
+                is_boss_blind=csell_meta["is_boss_blind_np"],
             )
             val_cal_tracker.record_batch(
                 active_seeds_k,

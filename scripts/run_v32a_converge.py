@@ -97,6 +97,39 @@ DEFAULT_STOP_PATIENCE = 4
 DEFAULT_WARMUP_SEGMENTS = 2
 DEFAULT_WHITE_GUARD_PCT = 82.0
 
+# Dignity-aware BEST-selection guard. Relative thresholds align with
+# scripts/compare_checkpoints.py dignity axis; absolute caps are fail-closed
+# safety lines for legacy eval JSON that lacks effort metrics (e.g. v39b-era).
+DEFAULT_DIGNITY_GUARD = True
+DEFAULT_DIGNITY_EFFORT_WARN_DROP = 0.02
+DEFAULT_DIGNITY_EFFORT_FAIL_DROP = 0.05
+DEFAULT_DIGNITY_JOKER_DROP_WARN_DELTA = 0.05
+DEFAULT_DIGNITY_JOKER_DROP_FAIL_DELTA = 0.15
+DEFAULT_DIGNITY_CSELL_WARN_DELTA = 0.02
+DEFAULT_DIGNITY_CSELL_FAIL_DELTA = 0.05
+DEFAULT_DIGNITY_CSELL_RUN_RATIO_CAP = 0.45
+DEFAULT_DIGNITY_CSELL_EVENTS_PER_GAME_CAP = 1.5
+DEFAULT_DIGNITY_JOKER_DROP_CAP = 0.80
+DIGNITY_EFFORT_METRICS: tuple[str, ...] = (
+    "final_blind_score_ratio",
+    "final_hand_effort_current",
+    "final_hand_effort_retained",
+)
+DIGNITY_EFFORT_METRICS_WITH_JOKER: tuple[str, ...] = DIGNITY_EFFORT_METRICS + (
+    "joker_count_drop",
+)
+_DIGNITY_THRESHOLD_KEYS: tuple[str, ...] = (
+    "effort_warn_drop",
+    "effort_fail_drop",
+    "joker_drop_warn_delta",
+    "joker_drop_fail_delta",
+    "csell_warn_delta",
+    "csell_fail_delta",
+    "csell_run_ratio_cap",
+    "csell_events_per_game_cap",
+    "joker_drop_cap",
+)
+
 _PPO_LINE_RE = re.compile(
     r"\[ppo\]\s+cycle=(\d+)\s+beta=([-\deE.+]+)\s+pre_ev=([-\deE.+]+)"
     r".*?val_mean=([-\deE.+]+)\s+approx_kl=([-\deE.+]+)"
@@ -163,6 +196,640 @@ def compute_segment_lr_params(
     return float(seg_lr), float(seg_min_frac)
 
 
+def _finite_guard(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _finite_int_guard(value: Any) -> int | None:
+    num = _finite_guard(value)
+    if num is None:
+        return None
+    return int(num)
+
+
+def _round_guard(value: Any) -> float | None:
+    num = _finite_guard(value)
+    if num is None:
+        return None
+    return round(float(num), 6)
+
+
+def default_dignity_guard_config() -> dict[str, Any]:
+    """Return default dignity BEST-selection guard config (JSON-safe)."""
+    return {
+        "enabled": bool(DEFAULT_DIGNITY_GUARD),
+        "effort_warn_drop": float(DEFAULT_DIGNITY_EFFORT_WARN_DROP),
+        "effort_fail_drop": float(DEFAULT_DIGNITY_EFFORT_FAIL_DROP),
+        "joker_drop_warn_delta": float(DEFAULT_DIGNITY_JOKER_DROP_WARN_DELTA),
+        "joker_drop_fail_delta": float(DEFAULT_DIGNITY_JOKER_DROP_FAIL_DELTA),
+        "csell_warn_delta": float(DEFAULT_DIGNITY_CSELL_WARN_DELTA),
+        "csell_fail_delta": float(DEFAULT_DIGNITY_CSELL_FAIL_DELTA),
+        "csell_run_ratio_cap": float(DEFAULT_DIGNITY_CSELL_RUN_RATIO_CAP),
+        "csell_events_per_game_cap": float(DEFAULT_DIGNITY_CSELL_EVENTS_PER_GAME_CAP),
+        "joker_drop_cap": float(DEFAULT_DIGNITY_JOKER_DROP_CAP),
+    }
+
+
+def dignity_thresholds_from_args(args: argparse.Namespace) -> dict[str, float]:
+    return {
+        "effort_warn_drop": float(
+            getattr(args, "dignity_effort_warn_drop", DEFAULT_DIGNITY_EFFORT_WARN_DROP)
+        ),
+        "effort_fail_drop": float(
+            getattr(args, "dignity_effort_fail_drop", DEFAULT_DIGNITY_EFFORT_FAIL_DROP)
+        ),
+        "joker_drop_warn_delta": float(
+            getattr(
+                args,
+                "dignity_joker_drop_warn_delta",
+                DEFAULT_DIGNITY_JOKER_DROP_WARN_DELTA,
+            )
+        ),
+        "joker_drop_fail_delta": float(
+            getattr(
+                args,
+                "dignity_joker_drop_fail_delta",
+                DEFAULT_DIGNITY_JOKER_DROP_FAIL_DELTA,
+            )
+        ),
+        "csell_warn_delta": float(
+            getattr(args, "dignity_csell_warn_delta", DEFAULT_DIGNITY_CSELL_WARN_DELTA)
+        ),
+        "csell_fail_delta": float(
+            getattr(args, "dignity_csell_fail_delta", DEFAULT_DIGNITY_CSELL_FAIL_DELTA)
+        ),
+        "csell_run_ratio_cap": float(
+            getattr(
+                args,
+                "dignity_csell_run_ratio_cap",
+                DEFAULT_DIGNITY_CSELL_RUN_RATIO_CAP,
+            )
+        ),
+        "csell_events_per_game_cap": float(
+            getattr(
+                args,
+                "dignity_csell_events_per_game_cap",
+                DEFAULT_DIGNITY_CSELL_EVENTS_PER_GAME_CAP,
+            )
+        ),
+        "joker_drop_cap": float(
+            getattr(args, "dignity_joker_drop_cap", DEFAULT_DIGNITY_JOKER_DROP_CAP)
+        ),
+    }
+
+
+def _dignity_guard_config_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "enabled": bool(getattr(args, "dignity_guard", DEFAULT_DIGNITY_GUARD)),
+        **dignity_thresholds_from_args(args),
+    }
+
+
+def resolve_dignity_guard_config(
+    conv: dict[str, Any] | None = None,
+    override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    cfg = default_dignity_guard_config()
+    if isinstance(conv, dict):
+        if "dignity_guard_enabled" in conv:
+            cfg["enabled"] = bool(conv["dignity_guard_enabled"])
+        stored = conv.get("dignity_thresholds")
+        if isinstance(stored, dict):
+            for key in _DIGNITY_THRESHOLD_KEYS:
+                val = _finite_guard(stored.get(key))
+                if val is not None:
+                    cfg[key] = max(0.0, val)
+    if isinstance(override, dict):
+        if "enabled" in override:
+            cfg["enabled"] = bool(override["enabled"])
+        nested = override.get("thresholds")
+        for key in _DIGNITY_THRESHOLD_KEYS:
+            raw_val = override.get(key)
+            if raw_val is None and isinstance(nested, dict):
+                raw_val = nested.get(key)
+            val = _finite_guard(raw_val)
+            if val is not None:
+                cfg[key] = max(0.0, val)
+    return cfg
+
+
+def _empty_guard_values() -> dict[str, Any]:
+    return {
+        "games": None,
+        "csell_events": None,
+        "csell_runs": None,
+        "csell_run_ratio": None,
+        "csell_events_per_game": None,
+        "effort_means": {m: None for m in DIGNITY_EFFORT_METRICS_WITH_JOKER},
+        "missing_metrics": [],
+        "available": False,
+    }
+
+
+def _extract_guard_values(raw: Any) -> dict[str, Any]:
+    """Normalize candidate/baseline dignity metrics for guard checks."""
+    if not isinstance(raw, dict):
+        return _empty_guard_values()
+    summary = raw.get("effort_summary") if isinstance(raw.get("effort_summary"), dict) else {}
+    moa = (
+        raw.get("missed_oneshot_audit")
+        if isinstance(raw.get("missed_oneshot_audit"), dict)
+        else {}
+    )
+    games = _finite_int_guard(raw.get("games"))
+    events = _finite_int_guard(raw.get("csell_events"))
+    if events is None:
+        events = _finite_int_guard(summary.get("csell_events"))
+    if events is None:
+        events = _finite_int_guard(moa.get("combat_sell_joker_count"))
+    runs = _finite_int_guard(raw.get("csell_runs"))
+    if runs is None:
+        runs = _finite_int_guard(summary.get("csell_runs"))
+    if runs is None:
+        runs = _finite_int_guard(moa.get("combat_sell_joker_runs"))
+    ratio = _finite_guard(raw.get("csell_run_ratio"))
+    if ratio is None and runs is not None and games is not None and games > 0:
+        ratio = float(runs) / float(games)
+    if ratio is None:
+        ratio = _finite_guard(summary.get("csell_run_ratio"))
+    epg = _finite_guard(raw.get("csell_events_per_game"))
+    if epg is None and events is not None and games is not None and games > 0:
+        epg = float(events) / float(games)
+
+    effort_means: dict[str, float | None] = {}
+    direct_means = raw.get("effort_means") if isinstance(raw.get("effort_means"), dict) else {}
+    emo = raw.get("effort_metrics") if isinstance(raw.get("effort_metrics"), dict) else {}
+    for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER:
+        val = _finite_guard(direct_means.get(metric))
+        if val is None:
+            entry = emo.get(metric)
+            if isinstance(entry, dict):
+                val = _finite_guard(entry.get("mean"))
+            else:
+                val = _finite_guard(entry)
+        effort_means[metric] = _round_guard(val)
+    missing: list[str] = []
+    if ratio is None:
+        missing.append("csell_run_ratio")
+    if epg is None:
+        missing.append("csell_events_per_game")
+    for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER:
+        if effort_means.get(metric) is None:
+            missing.append(metric)
+    available = ratio is not None or any(
+        effort_means.get(metric) is not None
+        for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER
+    )
+    return {
+        "games": games,
+        "csell_events": events,
+        "csell_runs": runs,
+        "csell_run_ratio": _round_guard(ratio),
+        "csell_events_per_game": _round_guard(epg),
+        "effort_means": effort_means,
+        "missing_metrics": missing,
+        "available": bool(available),
+    }
+
+
+def extract_dignity_metrics(
+    eval_gold_json: Path | str | None,
+    *,
+    gold_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract cSell + physical-effort dignity metrics from Gold-500 eval JSON.
+
+    Uses WT-B ``effort_metrics`` / ``effort_summary`` when present and falls back
+    to ``missed_oneshot_audit.combat_sell_joker_count/runs`` for legacy eval JSON
+    (v39a/v39b era). Missing fields are ``None`` and listed in ``missing_metrics``.
+    """
+    student: dict[str, Any] = {}
+    if eval_gold_json is not None:
+        p = Path(eval_gold_json)
+        if p.exists():
+            try:
+                payload = json.loads(p.read_text(encoding="utf-8"))
+                raw_student = (payload.get("results") or {}).get("student")
+                if isinstance(raw_student, dict):
+                    student = raw_student
+            except Exception:
+                student = {}
+    summary = gold_summary if isinstance(gold_summary, dict) else {}
+    moa = (
+        student.get("missed_oneshot_audit")
+        if isinstance(student.get("missed_oneshot_audit"), dict)
+        else {}
+    )
+    es_raw = student.get("effort_summary")
+    if not isinstance(es_raw, dict):
+        es_raw = summary.get("effort_summary")
+    es = es_raw if isinstance(es_raw, dict) else {}
+    em_raw = student.get("effort_metrics")
+    if not isinstance(em_raw, dict):
+        em_raw = summary.get("effort_metrics")
+    em = em_raw if isinstance(em_raw, dict) else {}
+
+    games = _finite_int_guard(student.get("games"))
+    if games is None:
+        games = _finite_int_guard(summary.get("games"))
+    events = _finite_int_guard(moa.get("combat_sell_joker_count"))
+    if events is None:
+        events = _finite_int_guard(es.get("csell_events"))
+    runs = _finite_int_guard(moa.get("combat_sell_joker_runs"))
+    if runs is None:
+        runs = _finite_int_guard(es.get("csell_runs"))
+    ratio = None
+    if runs is not None and games is not None and games > 0:
+        ratio = float(runs) / float(games)
+    if ratio is None:
+        ratio = _finite_guard(es.get("csell_run_ratio"))
+    epg = None
+    if events is not None and games is not None and games > 0:
+        epg = float(events) / float(games)
+
+    effort_metrics: dict[str, dict[str, Any]] = {}
+    for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER:
+        entry = em.get(metric)
+        if isinstance(entry, dict):
+            effort_metrics[metric] = {
+                "count": int(_finite_int_guard(entry.get("count")) or 0),
+                "mean": _round_guard(_finite_guard(entry.get("mean"))),
+                "median": _round_guard(_finite_guard(entry.get("median"))),
+                "lt_0.5_ratio": _round_guard(_finite_guard(entry.get("lt_0.5_ratio"))),
+            }
+        else:
+            val = _finite_guard(entry)
+            effort_metrics[metric] = {
+                "count": int(val is not None),
+                "mean": _round_guard(val),
+                "median": _round_guard(val),
+                "lt_0.5_ratio": None,
+            }
+
+    missing: list[str] = []
+    if ratio is None:
+        missing.append("csell_run_ratio")
+    if epg is None:
+        missing.append("csell_events_per_game")
+    for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER:
+        if effort_metrics[metric]["mean"] is None:
+            missing.append(metric)
+    available = ratio is not None or any(
+        effort_metrics[metric]["mean"] is not None
+        for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER
+    )
+    return {
+        "games": games,
+        "csell_events": events,
+        "csell_runs": runs,
+        "csell_run_ratio": _round_guard(ratio),
+        "csell_events_per_game": _round_guard(epg),
+        "effort_metrics": effort_metrics,
+        "effort_summary": (
+            {
+                "enabled": es.get("enabled"),
+                "available": es.get("available"),
+                "lost_records": _finite_int_guard(es.get("lost_records")),
+            }
+            if es
+            else None
+        ),
+        "missing_metrics": missing,
+        "available": bool(available),
+    }
+
+
+def evaluate_dignity_guard(
+    candidate: dict[str, Any] | None,
+    baseline: dict[str, Any] | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate the dignity safety line for one candidate vs current-BEST baseline.
+
+    Conservative missing-metric policy (guard enabled):
+      * missing ``csell_run_ratio`` -> FAIL (fail-closed, aligned with
+        compare_checkpoints hard fail-fast);
+      * missing effort metrics on a legacy eval with cSell telemetry -> non-blocking
+        ``MISSING_EFFORT_METRICS`` warning, absolute cSell caps still apply;
+      * all dignity metrics missing -> status ``missing`` and blocked.
+    """
+    cfg = resolve_dignity_guard_config(None, config)
+    cv = _extract_guard_values(candidate)
+    bv = _extract_guard_values(baseline) if baseline is not None else _empty_guard_values()
+    thresholds = {key: cfg[key] for key in _DIGNITY_THRESHOLD_KEYS}
+    if not cfg["enabled"]:
+        return {
+            "status": "disabled",
+            "blocked": False,
+            "enabled": False,
+            "reasons": [],
+            "warnings": [],
+            "checks": [],
+            "metrics": cv,
+            "baseline_metrics": bv if baseline is not None else None,
+            "missing_metrics": list(cv["missing_metrics"]),
+            "thresholds": thresholds,
+        }
+
+    checks: list[dict[str, Any]] = []
+    reasons: list[str] = []
+    warnings: list[str] = []
+
+    def add_check(
+        name: str,
+        status: str,
+        *,
+        candidate_val: Any = None,
+        baseline_val: Any = None,
+        delta: Any = None,
+        warn_threshold: Any = None,
+        fail_threshold: Any = None,
+        reason: str = "",
+        missing: bool = False,
+    ) -> None:
+        checks.append(
+            {
+                "name": name,
+                "status": status,
+                "candidate": _round_guard(candidate_val),
+                "baseline": _round_guard(baseline_val),
+                "delta": _round_guard(delta),
+                "warn_threshold": _round_guard(warn_threshold),
+                "fail_threshold": _round_guard(fail_threshold),
+                "reason": reason,
+                "missing": bool(missing),
+            }
+        )
+
+    c_ratio = _finite_guard(cv.get("csell_run_ratio"))
+    if c_ratio is None:
+        msg = "csell_run_ratio unavailable (fail-closed)"
+        add_check("csell_run_ratio", "FAIL", reason=msg, missing=True)
+        reasons.append(msg)
+    else:
+        ratio_cap = float(cfg["csell_run_ratio_cap"])
+        if c_ratio >= ratio_cap:
+            msg = f"csell_run_ratio_abs {c_ratio:.4f} >= cap {ratio_cap:.4f}"
+            add_check(
+                "csell_run_ratio_abs",
+                "FAIL",
+                candidate_val=c_ratio,
+                fail_threshold=ratio_cap,
+                reason=msg,
+            )
+            reasons.append(msg)
+        else:
+            add_check(
+                "csell_run_ratio_abs",
+                "PASS",
+                candidate_val=c_ratio,
+                fail_threshold=ratio_cap,
+                reason=f"csell_run_ratio {c_ratio:.4f} < cap {ratio_cap:.4f}",
+            )
+        epg = _finite_guard(cv.get("csell_events_per_game"))
+        epg_cap = float(cfg["csell_events_per_game_cap"])
+        if epg is None:
+            msg = "csell_events_per_game unavailable"
+            add_check(
+                "csell_events_per_game_abs", "MISSING", reason=msg, missing=True
+            )
+            warnings.append(msg)
+        elif epg >= epg_cap:
+            msg = f"csell_events_per_game_abs {epg:.4f} >= cap {epg_cap:.4f}"
+            add_check(
+                "csell_events_per_game_abs",
+                "FAIL",
+                candidate_val=epg,
+                fail_threshold=epg_cap,
+                reason=msg,
+            )
+            reasons.append(msg)
+        else:
+            add_check(
+                "csell_events_per_game_abs",
+                "PASS",
+                candidate_val=epg,
+                fail_threshold=epg_cap,
+                reason=f"csell_events_per_game {epg:.4f} < cap {epg_cap:.4f}",
+            )
+        b_ratio = _finite_guard(bv.get("csell_run_ratio"))
+        if b_ratio is None:
+            add_check(
+                "csell_run_ratio_delta",
+                "SKIP",
+                candidate_val=c_ratio,
+                reason="baseline csell_run_ratio unavailable",
+            )
+        else:
+            delta = c_ratio - b_ratio
+            warn_delta = float(cfg["csell_warn_delta"])
+            fail_delta = float(cfg["csell_fail_delta"])
+            if delta >= fail_delta:
+                msg = f"csell_run_ratio_delta +{delta:.4f} >= fail delta {fail_delta:.4f}"
+                add_check(
+                    "csell_run_ratio_delta",
+                    "FAIL",
+                    candidate_val=c_ratio,
+                    baseline_val=b_ratio,
+                    delta=delta,
+                    warn_threshold=warn_delta,
+                    fail_threshold=fail_delta,
+                    reason=msg,
+                )
+                reasons.append(msg)
+            elif delta >= warn_delta:
+                msg = f"csell_run_ratio_delta +{delta:.4f} >= warn delta {warn_delta:.4f}"
+                add_check(
+                    "csell_run_ratio_delta",
+                    "WARN",
+                    candidate_val=c_ratio,
+                    baseline_val=b_ratio,
+                    delta=delta,
+                    warn_threshold=warn_delta,
+                    fail_threshold=fail_delta,
+                    reason=msg,
+                )
+                warnings.append(msg)
+            else:
+                add_check(
+                    "csell_run_ratio_delta",
+                    "PASS",
+                    candidate_val=c_ratio,
+                    baseline_val=b_ratio,
+                    delta=delta,
+                    warn_threshold=warn_delta,
+                    fail_threshold=fail_delta,
+                    reason=f"csell_run_ratio delta {delta:+.4f}",
+                )
+
+    missing_effort: list[str] = []
+    for metric in DIGNITY_EFFORT_METRICS_WITH_JOKER:
+        c_val = _finite_guard(cv["effort_means"].get(metric))
+        b_val = _finite_guard(bv["effort_means"].get(metric))
+        if c_val is None:
+            missing_effort.append(metric)
+            add_check(
+                metric,
+                "MISSING",
+                baseline_val=b_val,
+                reason=f"{metric} mean unavailable",
+                missing=True,
+            )
+            continue
+        if metric == "joker_count_drop":
+            cap = float(cfg["joker_drop_cap"])
+            if c_val >= cap:
+                msg = f"joker_count_drop_abs {c_val:.4f} >= cap {cap:.4f}"
+                add_check(
+                    "joker_count_drop_abs",
+                    "FAIL",
+                    candidate_val=c_val,
+                    fail_threshold=cap,
+                    reason=msg,
+                )
+                reasons.append(msg)
+            else:
+                add_check(
+                    "joker_count_drop_abs",
+                    "PASS",
+                    candidate_val=c_val,
+                    fail_threshold=cap,
+                    reason=f"joker_count_drop {c_val:.4f} < cap {cap:.4f}",
+                )
+            if b_val is None:
+                add_check(
+                    "joker_count_drop_delta",
+                    "SKIP",
+                    candidate_val=c_val,
+                    reason="baseline joker_count_drop unavailable",
+                )
+            else:
+                delta = c_val - b_val
+                warn_delta = float(cfg["joker_drop_warn_delta"])
+                fail_delta = float(cfg["joker_drop_fail_delta"])
+                if delta >= fail_delta:
+                    msg = (
+                        f"joker_count_drop_delta +{delta:.4f} >= fail delta "
+                        f"{fail_delta:.4f}"
+                    )
+                    add_check(
+                        "joker_count_drop_delta",
+                        "FAIL",
+                        candidate_val=c_val,
+                        baseline_val=b_val,
+                        delta=delta,
+                        warn_threshold=warn_delta,
+                        fail_threshold=fail_delta,
+                        reason=msg,
+                    )
+                    reasons.append(msg)
+                elif delta >= warn_delta:
+                    msg = (
+                        f"joker_count_drop_delta +{delta:.4f} >= warn delta "
+                        f"{warn_delta:.4f}"
+                    )
+                    add_check(
+                        "joker_count_drop_delta",
+                        "WARN",
+                        candidate_val=c_val,
+                        baseline_val=b_val,
+                        delta=delta,
+                        warn_threshold=warn_delta,
+                        fail_threshold=fail_delta,
+                        reason=msg,
+                    )
+                    warnings.append(msg)
+                else:
+                    add_check(
+                        "joker_count_drop_delta",
+                        "PASS",
+                        candidate_val=c_val,
+                        baseline_val=b_val,
+                        delta=delta,
+                        warn_threshold=warn_delta,
+                        fail_threshold=fail_delta,
+                        reason=f"joker_count_drop delta {delta:+.4f}",
+                    )
+        else:
+            if b_val is None:
+                add_check(
+                    metric,
+                    "SKIP",
+                    candidate_val=c_val,
+                    reason=f"baseline {metric} unavailable",
+                )
+                continue
+            delta = c_val - b_val
+            warn_drop = float(cfg["effort_warn_drop"])
+            fail_drop = float(cfg["effort_fail_drop"])
+            if delta <= -fail_drop:
+                msg = f"{metric} drop {-delta:.4f} >= fail drop {fail_drop:.4f}"
+                add_check(
+                    metric,
+                    "FAIL",
+                    candidate_val=c_val,
+                    baseline_val=b_val,
+                    delta=delta,
+                    warn_threshold=-warn_drop,
+                    fail_threshold=-fail_drop,
+                    reason=msg,
+                )
+                reasons.append(msg)
+            elif delta <= -warn_drop:
+                msg = f"{metric} drop {-delta:.4f} >= warn drop {warn_drop:.4f}"
+                add_check(
+                    metric,
+                    "WARN",
+                    candidate_val=c_val,
+                    baseline_val=b_val,
+                    delta=delta,
+                    warn_threshold=-warn_drop,
+                    fail_threshold=-fail_drop,
+                    reason=msg,
+                )
+                warnings.append(msg)
+            else:
+                add_check(
+                    metric,
+                    "PASS",
+                    candidate_val=c_val,
+                    baseline_val=b_val,
+                    delta=delta,
+                    warn_threshold=-warn_drop,
+                    fail_threshold=-fail_drop,
+                    reason=f"{metric} delta {delta:+.4f}",
+                )
+    if missing_effort:
+        warnings.append("MISSING_EFFORT_METRICS: " + ",".join(missing_effort))
+
+    blocked = any(ch["status"] == "FAIL" for ch in checks)
+    if blocked:
+        status = "fail" if cv["available"] else "missing"
+    elif warnings:
+        status = "warn"
+    else:
+        status = "pass"
+    return {
+        "status": status,
+        "blocked": bool(blocked),
+        "enabled": True,
+        "reasons": reasons,
+        "warnings": warnings,
+        "checks": checks,
+        "metrics": cv,
+        "baseline_metrics": bv if baseline is not None else None,
+        "missing_metrics": list(cv["missing_metrics"]),
+        "thresholds": thresholds,
+    }
+
+
 def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
     seg_lr, seg_min_frac = compute_segment_lr_params(
         args.base_lr, args.lr_min_frac, args.lr_floor, 0
@@ -178,10 +845,16 @@ def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
         "stop_patience": int(args.stop_patience),
         "warmup_segments": int(args.warmup_segments),
         "white_guard_pct": float(args.white_guard_pct),
+        "dignity_guard_enabled": bool(
+            getattr(args, "dignity_guard", DEFAULT_DIGNITY_GUARD)
+        ),
+        "dignity_thresholds": dignity_thresholds_from_args(args),
         "best_gold_win_pct": None,
         "best_gold_mean_ante": None,
         "best_segment": None,
         "best_checkpoint": None,
+        "best_dignity_metrics": None,
+        "dignity_blocked_candidates": [],
         "no_improve_streak": 0,
         "status": "running",
         "segments_evaluated": 0,
@@ -199,8 +872,15 @@ def advance_v32a_convergence(
     gold_mean_ante: float,
     white_win_pct: float,
     improvement_eps: float = 0.0,
+    dignity_metrics: dict[str, Any] | None = None,
+    dignity_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Update v32a convergence state for one finished segment."""
+    """Update v32a convergence state for one finished segment.
+
+    Dignity guard (default ON): a win-rate-improving segment is promoted to BEST
+    only when ``evaluate_dignity_guard`` does not block it. Missing dignity
+    metrics fail closed (cSell ratio missing blocks; all-missing -> ``missing``).
+    """
     warmup = int(conv.get("warmup_segments", DEFAULT_WARMUP_SEGMENTS))
     white_guard = float(conv.get("white_guard_pct", DEFAULT_WHITE_GUARD_PCT))
     decay_patience = int(conv.get("lr_decay_patience", DEFAULT_LR_DECAY_PATIENCE))
@@ -208,6 +888,7 @@ def advance_v32a_convergence(
     base_lr = float(conv.get("base_lr", DEFAULT_BASE_LR))
     lr_min_frac = float(conv.get("lr_min_frac", DEFAULT_LR_MIN_FRAC))
     lr_floor = float(conv.get("lr_floor", DEFAULT_LR_FLOOR))
+    guard_cfg = resolve_dignity_guard_config(conv, dignity_config)
 
     conv["segments_evaluated"] = int(conv.get("segments_evaluated", 0)) + 1
     events = conv.setdefault("events", [])
@@ -222,21 +903,37 @@ def advance_v32a_convergence(
                 "white_win_pct": float(white_win_pct),
             }
         )
+        warmup_metrics = _extract_guard_values(dignity_metrics)
         return {
             "warmup_deferred": True,
             "promoted_to_best": False,
             "white_blocked": False,
             "lr_decayed": False,
             "converged_stop": False,
+            "dignity_blocked": False,
+            "dignity_guard": {
+                "status": "warmup_deferred",
+                "blocked": False,
+                "enabled": bool(guard_cfg["enabled"]),
+                "reasons": [],
+                "warnings": [],
+                "checks": [],
+                "metrics": warmup_metrics,
+                "baseline_metrics": None,
+                "missing_metrics": list(warmup_metrics.get("missing_metrics") or []),
+                "thresholds": {
+                    key: guard_cfg[key] for key in _DIGNITY_THRESHOLD_KEYS
+                },
+            },
         }
 
     white_blocked = float(white_win_pct) < white_guard
     best_win = conv.get("best_gold_win_pct")
     best_ante = conv.get("best_gold_mean_ante")
-    improved = False
+    win_improved = False
     if not white_blocked:
         if best_win is None or best_ante is None:
-            improved = True
+            win_improved = True
         else:
             win_f = float(gold_win_pct)
             ante_f = float(gold_mean_ante)
@@ -244,7 +941,14 @@ def advance_v32a_convergence(
                 abs(win_f - float(best_win)) <= improvement_eps
                 and ante_f > float(best_ante) + improvement_eps
             ):
-                improved = True
+                win_improved = True
+
+    baseline_metrics = conv.get("best_dignity_metrics")
+    guard = evaluate_dignity_guard(
+        dignity_metrics, baseline_metrics, config=guard_cfg
+    )
+    dignity_blocked = bool(win_improved and guard.get("blocked"))
+    improved = bool(win_improved and not dignity_blocked)
 
     lr_decayed = False
     converged_stop = False
@@ -253,7 +957,13 @@ def advance_v32a_convergence(
         conv["best_gold_mean_ante"] = float(gold_mean_ante)
         conv["best_segment"] = int(seg_num)
         conv["best_checkpoint"] = str(checkpoint_rel)
+        conv["best_dignity_metrics"] = guard.get("metrics")
         conv["no_improve_streak"] = 0
+        if guard.get("warnings"):
+            warnings.append(
+                f"seg{seg_num}: DIGNITY_GUARD_{str(guard.get('status')).upper()} "
+                f"({'; '.join(guard['warnings'])})"
+            )
         events.append(
             {
                 "segment": int(seg_num),
@@ -261,9 +971,36 @@ def advance_v32a_convergence(
                 "gold_win_pct": float(gold_win_pct),
                 "gold_mean_ante": float(gold_mean_ante),
                 "white_win_pct": float(white_win_pct),
+                "dignity_guard_status": guard.get("status"),
             }
         )
     else:
+        if dignity_blocked:
+            reasons_txt = "; ".join(guard.get("reasons") or []) or "unspecified"
+            warnings.append(
+                f"seg{seg_num}: DIGNITY_BLOCKED ({reasons_txt})"
+            )
+            conv.setdefault("dignity_blocked_candidates", []).append(
+                {
+                    "segment": int(seg_num),
+                    "status": guard.get("status"),
+                    "reasons": list(guard.get("reasons") or []),
+                    "warnings": list(guard.get("warnings") or []),
+                    "metrics": guard.get("metrics"),
+                    "baseline_metrics": guard.get("baseline_metrics"),
+                }
+            )
+            events.append(
+                {
+                    "segment": int(seg_num),
+                    "action": "dignity_blocked",
+                    "gold_win_pct": float(gold_win_pct),
+                    "gold_mean_ante": float(gold_mean_ante),
+                    "white_win_pct": float(white_win_pct),
+                    "reasons": list(guard.get("reasons") or []),
+                    "guard_status": guard.get("status"),
+                }
+            )
         streak = int(conv.get("no_improve_streak", 0)) + 1
         conv["no_improve_streak"] = streak
         if white_blocked:
@@ -311,6 +1048,8 @@ def advance_v32a_convergence(
         "white_blocked": bool(white_blocked),
         "lr_decayed": bool(lr_decayed),
         "converged_stop": bool(converged_stop),
+        "dignity_blocked": bool(dignity_blocked),
+        "dignity_guard": guard,
     }
 
 
@@ -660,6 +1399,8 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "missed_oneshot_hl1_fatal": None,
         "combat_sell_joker_count": None,
         "combat_sell_joker_runs": None,
+        "combat_sell_joker_breakdown": None,
+        "sell_joker_by_phase": None,
         "macro_miss_share": None,
         "hl1_fatal_rate": None,
         "final_cls_e90": None,
@@ -699,6 +1440,8 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
             "missed_oneshot_hl1_fatal",
             "combat_sell_joker_count",
             "combat_sell_joker_runs",
+            "combat_sell_joker_breakdown",
+            "sell_joker_by_phase",
             "macro_miss_share",
             "hl1_fatal_rate",
         ):
@@ -838,9 +1581,10 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         (
             "Seg | BEST | White% (Ante) | Gold%  (Ante) | D1-3% D4-5% D6-7% A7->W% "
             "| mEnt  sEnt  pEnt  shM  shopEnt packEnt | m1sM%  hl1F cSell clsE90 polE90 valE90 clsR  bsCos "
-            "| dorm%  evB   evS   valECE valECEp | fdrEp fdrW% | beta    lr      kl1   preEV  vf     valM  | s/cyc  col_s | Flags"
+            "| dorm%  evB   evS   valECE valECEp | fdrEp fdrW% | beta    lr      kl1   "
+            "preEV  vf     valM  | s/cyc  col_s | Flags | Dignity"
         ),
-        "-" * 258,
+        "-" * 268,
     ]
     segs = progress.get("segments") or {}
     for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
@@ -850,6 +1594,12 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
         h = s.get("health") or {}
         sp = s.get("speed") or {}
         flags = ",".join(s.get("steering_flags") or []) or "OK"
+        dg = s.get("dignity_guard") or {}
+        dg_status = str(dg.get("status") or "-")
+        if dg.get("blocked") or s.get("dignity_blocked"):
+            dg_status += "!"
+        elif dg.get("reasons"):
+            dg_status += "!"
         m1s_pct = (
             100.0 * float(h["macro_miss_share"])
             if h.get("macro_miss_share") is not None
@@ -899,8 +1649,38 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"{_fmt_num(h.get('val_mean'), '5.3f')} "
             f"| {_fmt_num(sp.get('s_per_cycle'), '6.2f')} "
             f"{_fmt_num(sp.get('collect_elapsed_s'), '5.2f')} "
-            f"| {flags}"
+            f"| {flags} | {dg_status}"
         )
+    lines.append("")
+    lines.append("=== Dignity Guard (BEST selection safety) ===")
+    for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
+        s = segs[seg_key]
+        dg = s.get("dignity_guard") or {}
+        if not dg:
+            continue
+        gm = dg.get("metrics") or {}
+        em = gm.get("effort_means") or {}
+        reasons_txt = "; ".join(dg.get("reasons") or []) or "-"
+        warn_txt = "; ".join(dg.get("warnings") or []) or "-"
+        lines.append(
+            f"  seg{int(s.get('segment', 0)):>2d}: "
+            f"status={dg.get('status', '-')} blocked={bool(dg.get('blocked'))} "
+            f"cSellRatio={_fmt_num(gm.get('csell_run_ratio'), '5.4f')} "
+            f"cSellEv/g={_fmt_num(gm.get('csell_events_per_game'), '5.3f')} "
+            f"jokerDrop={_fmt_num(em.get('joker_count_drop'), '5.3f')} "
+            f"retained={_fmt_num(em.get('final_hand_effort_retained'), '5.3f')} "
+            f"reasons=[{reasons_txt}] warnings=[{warn_txt}]"
+        )
+    blocked_cands = (conv.get("dignity_blocked_candidates") or [])
+    if blocked_cands:
+        items = []
+        for item in blocked_cands:
+            if not isinstance(item, dict):
+                continue
+            seg_i = item.get("segment", "?")
+            rs = "; ".join(item.get("reasons") or []) or "unspecified"
+            items.append(f"seg{seg_i}: {rs}")
+        lines.append("  Blocked candidates: " + " | ".join(items))
     lines.append("")
     lines.append("=== Layer E90 & Module Update Ratios ===")
     for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
@@ -1465,6 +2245,9 @@ def run_driver(
             warmup_segments=int(args.warmup_segments),
             white_guard_pct=float(args.white_guard_pct),
         )
+        dignity_metrics = extract_dignity_metrics(
+            seg_spec.eval_gold_out, gold_summary=gold_summary
+        )
         decision = advance_v32a_convergence(
             conv,
             seg_num=seg_num,
@@ -1472,6 +2255,8 @@ def run_driver(
             gold_win_pct=gold_pct,
             gold_mean_ante=gold_ante,
             white_win_pct=white_pct,
+            dignity_metrics=dignity_metrics,
+            dignity_config=_dignity_guard_config_from_args(args),
         )
 
         progress.setdefault("segments", {})[f"seg{seg_num}"] = {
@@ -1487,6 +2272,9 @@ def run_driver(
             "promoted_to_best": bool(decision["promoted_to_best"]),
             "warmup_deferred": bool(decision["warmup_deferred"]),
             "white_blocked": bool(decision["white_blocked"]),
+            "dignity_blocked": bool(decision.get("dignity_blocked", False)),
+            "dignity_metrics": dignity_metrics,
+            "dignity_guard": decision.get("dignity_guard"),
             **diag,
             "complete": True,
         }
@@ -1498,6 +2286,7 @@ def run_driver(
             f"seg{seg_num} done: White={white_pct:.1f}% ({white_ante:.2f}) "
             f"Gold={gold_pct:.1f}% ({gold_ante:.2f}) "
             f"best={decision['promoted_to_best']} "
+            f"dignity={(decision.get('dignity_guard') or {}).get('status', '-')} "
             f"flags={diag['steering_flags'] or ['OK']}"
         )
 
@@ -1553,6 +2342,61 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--stop-patience", type=int, default=DEFAULT_STOP_PATIENCE)
     p.add_argument("--warmup-segments", type=int, default=DEFAULT_WARMUP_SEGMENTS)
     p.add_argument("--white-guard-pct", type=float, default=DEFAULT_WHITE_GUARD_PCT)
+    p.add_argument(
+        "--dignity-guard",
+        action=argparse.BooleanOptionalAction,
+        default=DEFAULT_DIGNITY_GUARD,
+        help=(
+            "Dignity safety line for BEST selection (default ON; blocks promotion "
+            "when cSell/effort/joker-drop metrics breach safety thresholds). "
+            "Use --no-dignity-guard for legacy/experimental opt-out."
+        ),
+    )
+    p.add_argument(
+        "--dignity-effort-warn-drop",
+        type=float,
+        default=DEFAULT_DIGNITY_EFFORT_WARN_DROP,
+    )
+    p.add_argument(
+        "--dignity-effort-fail-drop",
+        type=float,
+        default=DEFAULT_DIGNITY_EFFORT_FAIL_DROP,
+    )
+    p.add_argument(
+        "--dignity-joker-drop-warn-delta",
+        type=float,
+        default=DEFAULT_DIGNITY_JOKER_DROP_WARN_DELTA,
+    )
+    p.add_argument(
+        "--dignity-joker-drop-fail-delta",
+        type=float,
+        default=DEFAULT_DIGNITY_JOKER_DROP_FAIL_DELTA,
+    )
+    p.add_argument(
+        "--dignity-csell-warn-delta",
+        type=float,
+        default=DEFAULT_DIGNITY_CSELL_WARN_DELTA,
+    )
+    p.add_argument(
+        "--dignity-csell-fail-delta",
+        type=float,
+        default=DEFAULT_DIGNITY_CSELL_FAIL_DELTA,
+    )
+    p.add_argument(
+        "--dignity-csell-run-ratio-cap",
+        type=float,
+        default=DEFAULT_DIGNITY_CSELL_RUN_RATIO_CAP,
+    )
+    p.add_argument(
+        "--dignity-csell-events-per-game-cap",
+        type=float,
+        default=DEFAULT_DIGNITY_CSELL_EVENTS_PER_GAME_CAP,
+    )
+    p.add_argument(
+        "--dignity-joker-drop-cap",
+        type=float,
+        default=DEFAULT_DIGNITY_JOKER_DROP_CAP,
+    )
 
     p.add_argument("--device", default=None)
     p.add_argument("--torch-threads", type=int, default=None)
@@ -1593,11 +2437,21 @@ def _print_dry_run(args: argparse.Namespace, segments_dir: Path) -> None:
           f"cycles/seg={args.cycles_per_segment} ppo_total_cycles={args.ppo_total_cycles}")
     print(f"[dry-run] start_checkpoint={rel_path(ckpt_in, ROOT)} exists={ckpt_in.exists()}")
     print(f"[dry-run] online_state_preview={json.dumps(online, sort_keys=True)}")
+    d_cfg = _dignity_guard_config_from_args(args)
     print(
         f"[dry-run] lr_policy: base={args.base_lr:.2e} min_frac={args.lr_min_frac} "
         f"floor={args.lr_floor:.2e} decay_patience={args.lr_decay_patience} "
         f"stop_patience={args.stop_patience} warmup_segments={args.warmup_segments} "
         f"white_guard={args.white_guard_pct}%"
+    )
+    print(
+        f"[dry-run] dignity_guard={bool(d_cfg['enabled'])} "
+        f"csell_run_ratio_cap={d_cfg['csell_run_ratio_cap']:.3f} "
+        f"csell_events_per_game_cap={d_cfg['csell_events_per_game_cap']:.3f} "
+        f"joker_drop_cap={d_cfg['joker_drop_cap']:.3f} "
+        f"effort_fail_drop={d_cfg['effort_fail_drop']:.3f} "
+        f"joker_drop_fail_delta={d_cfg['joker_drop_fail_delta']:.3f} "
+        f"csell_fail_delta={d_cfg['csell_fail_delta']:.3f}"
     )
     for seg_num in range(
         int(args.start_segment),
