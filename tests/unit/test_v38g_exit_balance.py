@@ -105,7 +105,7 @@ def _event(
 
 
 class TestV38gConfigAndCli(unittest.TestCase):
-    def test_defaults_are_opt_in_off(self) -> None:
+    def test_defaults_are_r2_action_agnostic(self) -> None:
         cfg = ReviewConfig()
         self.assertFalse(cfg.balanced_extraction)
         self.assertTrue(cfg.ante_stratified_noncombat)
@@ -114,7 +114,8 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertEqual(cfg.cps_max_per_blind, 2)
         self.assertEqual(cfg.cps_reserved_slots, 0)
         self.assertAlmostEqual(cfg.balanced_combat_frac, 0.5)
-        self.assertFalse(cfg.pwin_tie_score_ratio)
+        # R2: action-agnostic tie-break default ON with explicit opt-out.
+        self.assertTrue(cfg.pwin_tie_score_ratio)
         self.assertAlmostEqual(cfg.pwin_tie_eps, 1.0e-4)
         self.assertAlmostEqual(cfg.pwin_tie_se_mult, 1.0)
         self.assertEqual(cfg.pwin_tie_metric, "score_ratio")
@@ -123,6 +124,20 @@ class TestV38gConfigAndCli(unittest.TestCase):
         self.assertFalse(cfg.cps_single_blind_aux)
         self.assertAlmostEqual(cfg.cps_clear_rate_min_delta, 0.0625)
         self.assertAlmostEqual(cfg.cps_clear_rate_z, 1.645)
+        # R2 paired CRN gate defaults.
+        self.assertEqual(cfg.rollouts_k, 32)
+        self.assertEqual(cfg.paired_gate_mode, "split_half")
+        self.assertEqual(cfg.paired_min_pairs_fold, 8)
+        self.assertEqual(cfg.paired_min_pairs_total, 16)
+        self.assertEqual(cfg.paired_min_nonzero_pairs, 4)
+        self.assertAlmostEqual(cfg.paired_delta_tie, 0.02)
+        self.assertAlmostEqual(cfg.paired_max_invalid_pair_frac, 0.05)
+        self.assertAlmostEqual(cfg.max_aborted_frac, 0.25)
+        self.assertTrue(cfg.eb_shrinkage)
+        self.assertEqual(cfg.eb_folds, 5)
+        self.assertEqual(cfg.eb_min_rows_mom, 200)
+        self.assertAlmostEqual(cfg.eb_tau0, 0.05)
+        self.assertFalse(cfg.positive_mining)
 
     def test_validation_and_cli_wiring(self) -> None:
         with self.assertRaises(ValueError):
@@ -274,9 +289,10 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             combat_frac=0.5,
             cps_max_per_blind=2,
         )
-        self.assertEqual(stats["cps_dedup_skipped"], 1)
+        self.assertEqual(stats["cps_dedup_skipped"], 0)
         cats = [e["category"] for e in selected]
-        self.assertEqual(cats.count("combat_panic_sell"), 2)
+        # R2: no CPS priority/quota; combat categories round-robin uniformly.
+        self.assertEqual(cats.count("combat_panic_sell"), 1)
         self.assertNotIn(
             "combat_panic_sell",
             [
@@ -286,6 +302,7 @@ class TestV38gBalancedExtraction(unittest.TestCase):
             ],
         )
         self.assertIn("boss_blunder", cats)
+        self.assertIn("combat_critical", cats)
         self.assertIn("shop_decision", cats)
         self.assertEqual(len(selected), 6)
         # Noncombat slots are balanced across categories too.
@@ -404,7 +421,8 @@ class TestV38gBalancedExtraction(unittest.TestCase):
         self.assertEqual(stats["selected_rows"], 20)
         self.assertEqual(stats["seeds_with_selected"], 10)
         self.assertAlmostEqual(stats["covered_seed_pct"], 100.0)
-        self.assertEqual(stats["cps_reserved_selected"], 10)
+        # R2: CPS-specific reserved quota neutralized; generic seed RR still covers all.
+        self.assertEqual(stats["cps_reserved_selected"], 0)
         counts = {}
         for e in selected:
             counts[int(e["seed_index"])] = counts.get(int(e["seed_index"]), 0) + 1
@@ -421,57 +439,61 @@ class TestV38gBalancedExtraction(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
 class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
+    K = 32
+
     def _sim_results(
         self,
         *,
-        n_rollouts: int,
-        orig_pwin: float,
-        best_pwin: float,
-        orig_ratio: float,
-        best_ratio: float,
-        orig_clear: int,
-        best_clear: int,
+        n_rollouts: int | None = None,
+        orig_pwin: float | np.ndarray = 0.0,
+        best_pwin: float | np.ndarray = 0.0,
+        orig_ratio: float | np.ndarray = 0.50,
+        best_ratio: float | np.ndarray = 0.70,
+        orig_clear: int | np.ndarray = 0,
+        best_clear: int | np.ndarray = 0,
     ):
         view = _cps_view()
+        k = int(n_rollouts or self.K)
+
+        def _arr(val, default=0.0):
+            if isinstance(val, np.ndarray):
+                return val.astype(np.float64)
+            return np.full((k,), float(val), dtype=np.float64)
+
+        def _clear(val):
+            if isinstance(val, np.ndarray):
+                return val.astype(np.uint8)
+            out = np.zeros((k,), dtype=np.uint8)
+            out[: min(k, int(val))] = 1
+            return out
 
         class FakeBackend:
             def simulate(self, view, candidates, rollout_seed_ids, **kwargs):
                 return [
                     CandidateRolloutResult(
                         action=candidates[0].action,
-                        scores=np.full((n_rollouts,), orig_pwin, dtype=np.float64),
-                        statuses=np.zeros((n_rollouts,), dtype=np.uint8),
+                        scores=_arr(orig_pwin),
+                        statuses=np.ones((k,), dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[0]),
-                        final_score_ratios=np.full(
-                            (n_rollouts,), orig_ratio, dtype=np.float64
-                        ),
-                        single_blind_cleared=np.asarray(
-                            [1] * orig_clear + [0] * (n_rollouts - orig_clear),
-                            dtype=np.uint8,
-                        ),
+                        final_score_ratios=_arr(orig_ratio, 0.5),
+                        single_blind_cleared=_clear(orig_clear),
                     ),
                     CandidateRolloutResult(
                         action=candidates[1].action,
-                        scores=np.full((n_rollouts,), best_pwin, dtype=np.float64),
-                        statuses=np.zeros((n_rollouts,), dtype=np.uint8),
+                        scores=_arr(best_pwin),
+                        statuses=np.ones((k,), dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[1]),
-                        final_score_ratios=np.full(
-                            (n_rollouts,), best_ratio, dtype=np.float64
-                        ),
-                        single_blind_cleared=np.asarray(
-                            [1] * best_clear + [0] * (n_rollouts - best_clear),
-                            dtype=np.uint8,
-                        ),
+                        final_score_ratios=_arr(best_ratio, 0.7),
+                        single_blind_cleared=_clear(best_clear),
                     ),
                 ]
 
         return view, FakeBackend()
 
-    def test_p0_2_review_ranking_tie_break_and_noncombat_boundary(self) -> None:
+    def test_p0_2_review_ranking_tie_break_action_agnostic(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator
 
         view, backend = self._sim_results(
-            n_rollouts=4,
             orig_pwin=0.0,
             best_pwin=0.0,
             orig_ratio=0.50,
@@ -485,7 +507,7 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         ]
         cfg = ReviewConfig(
             candidates_m=2,
-            rollouts_k=4,
+            rollouts_k=self.K,
             pwin_tie_score_ratio=True,
             pwin_tie_eps=1.0e-4,
             score_ratio_min_delta=0.02,
@@ -494,51 +516,55 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         self.assertTrue(review.tie_break_applied)
         self.assertEqual(review.best_action.action_type, 3)
         self.assertFalse(review.accepted)
-        self.assertEqual(review.reject_reason, "non_positive_delta")
+        self.assertEqual(review.reject_reason, "tie_break_applied")
         self.assertAlmostEqual(
             float(review.candidates[1].final_score_ratio), 0.70, places=6
         )
 
-        # Default OFF keeps original tie ordering.
-        cfg_off = ReviewConfig(candidates_m=2, rollouts_k=4)
+        # Explicit opt-out keeps original p_win ordering (no tie-break).
+        cfg_off = ReviewConfig(
+            candidates_m=2,
+            rollouts_k=self.K,
+            pwin_tie_score_ratio=False,
+        )
         review_off = CounterfactualSimulator(backend, cfg_off).evaluate(view, cands)
         self.assertFalse(review_off.tie_break_applied)
         self.assertEqual(review_off.best_action.action_type, 13)
 
-        # Non-combat category never applies score-ratio tie-breaker.
+        # R2 action-agnostic: non-combat shop category also gets equivalence tie-break.
         cls_shop = InflectionClassification(
             triggers=("shop_decision",),
             category="shop_decision",
             delta_step_pwin=None,
         )
         schedule = build_rollout_seed_schedule(
-            public_obs_digest(view.public_obs), 2, 4
+            public_obs_digest(view.public_obs), 2, self.K
         )
         results = [
             CandidateRolloutResult(
                 action=cands[0].action,
-                scores=np.zeros((4,), dtype=np.float64),
-                statuses=np.zeros((4,), dtype=np.uint8),
+                scores=np.zeros((self.K,), dtype=np.float64),
+                statuses=np.ones((self.K,), dtype=np.uint8),
                 rollout_seed_ids=tuple(schedule[0]),
-                final_score_ratios=np.full((4,), 0.50, dtype=np.float64),
-                single_blind_cleared=np.zeros((4,), dtype=np.uint8),
+                final_score_ratios=np.full((self.K,), 0.50, dtype=np.float64),
+                single_blind_cleared=np.zeros((self.K,), dtype=np.uint8),
             ),
             CandidateRolloutResult(
                 action=cands[1].action,
-                scores=np.zeros((4,), dtype=np.float64),
-                statuses=np.zeros((4,), dtype=np.uint8),
+                scores=np.zeros((self.K,), dtype=np.float64),
+                statuses=np.ones((self.K,), dtype=np.uint8),
                 rollout_seed_ids=tuple(schedule[1]),
-                final_score_ratios=np.full((4,), 0.70, dtype=np.float64),
-                single_blind_cleared=np.zeros((4,), dtype=np.uint8),
+                final_score_ratios=np.full((self.K,), 0.70, dtype=np.float64),
+                single_blind_cleared=np.zeros((self.K,), dtype=np.uint8),
             ),
         ]
         shop_review = CounterfactualSimulator(backend, cfg).finalize_results(
             view, cands, schedule, results, classification=cls_shop
         )
-        self.assertFalse(shop_review.tie_break_applied)
-        self.assertEqual(shop_review.best_action.action_type, 13)
+        self.assertTrue(shop_review.tie_break_applied)
+        self.assertEqual(shop_review.best_action.action_type, 3)
 
-    def test_p0_2_se_aware_tie_break_and_clear_rate_metric(self) -> None:
+    def test_p0_2_se_aware_tie_break_clear_rate_and_anti_hack(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator
 
         view = _cps_view()
@@ -546,12 +572,12 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
             CandidateSpec(action=view.orig_action, is_original=True),
             CandidateSpec(action=PointerAction(3, 0, 5, 0)),
         ]
-        # orig mean 0.5625 > play mean 0.50, spread 0.0625; SE ~0.125 each
-        # -> combined SE ~0.177, so SE-aware tie-break treats them as tied.
-        orig_scores = np.asarray([1.0] * 9 + [0.0] * 7, dtype=np.float64)
-        play_scores = np.asarray([1.0] * 8 + [0.0] * 8, dtype=np.float64)
-        orig_clear = np.zeros((16,), dtype=np.uint8)
-        play_clear = np.asarray([1] * 8 + [0] * 8, dtype=np.uint8)
+        k = self.K
+        # Paired-equivalent primary (identical survival) + secondary gain.
+        orig_scores = np.asarray([1.0] * 16 + [0.0] * 16, dtype=np.float64)
+        play_scores = orig_scores.copy()
+        orig_clear = np.zeros((k,), dtype=np.uint8)
+        play_clear = np.ones((k,), dtype=np.uint8)
 
         class FakeBackend:
             def simulate(self, view, candidates, rollout_seed_ids, **kwargs):
@@ -559,24 +585,24 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
                     CandidateRolloutResult(
                         action=candidates[0].action,
                         scores=orig_scores,
-                        statuses=np.zeros((16,), dtype=np.uint8),
+                        statuses=np.ones((k,), dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[0]),
-                        final_score_ratios=np.full((16,), 0.50, dtype=np.float64),
+                        final_score_ratios=np.full((k,), 0.50, dtype=np.float64),
                         single_blind_cleared=orig_clear,
                     ),
                     CandidateRolloutResult(
                         action=candidates[1].action,
                         scores=play_scores,
-                        statuses=np.zeros((16,), dtype=np.uint8),
+                        statuses=np.ones((k,), dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[1]),
-                        final_score_ratios=np.full((16,), 0.70, dtype=np.float64),
+                        final_score_ratios=np.full((k,), 0.70, dtype=np.float64),
                         single_blind_cleared=play_clear,
                     ),
                 ]
 
         cfg_se = ReviewConfig(
             candidates_m=2,
-            rollouts_k=16,
+            rollouts_k=k,
             pwin_tie_score_ratio=True,
             pwin_tie_eps=1.0e-4,
             pwin_tie_se_mult=1.0,
@@ -586,25 +612,10 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         self.assertTrue(review_se.tie_break_applied)
         self.assertEqual(review_se.best_action.action_type, 3)
 
-        # Legacy eps-only mode (se_mult=0) keeps the p_win argmax ordering.
-        cfg_legacy = ReviewConfig(
-            candidates_m=2,
-            rollouts_k=16,
-            pwin_tie_score_ratio=True,
-            pwin_tie_eps=1.0e-4,
-            pwin_tie_se_mult=0.0,
-            score_ratio_min_delta=0.02,
-        )
-        review_legacy = CounterfactualSimulator(FakeBackend(), cfg_legacy).evaluate(
-            view, cands
-        )
-        self.assertFalse(review_legacy.tie_break_applied)
-        self.assertEqual(review_legacy.best_action.action_type, 13)
-
-        # clear_rate metric option uses single-blind clear rate on tied rows.
+        # clear_rate metric option uses fixed-denominator binary clear rate.
         cfg_clear = ReviewConfig(
             candidates_m=2,
-            rollouts_k=16,
+            rollouts_k=k,
             pwin_tie_score_ratio=True,
             pwin_tie_eps=1.0e-4,
             pwin_tie_se_mult=1.0,
@@ -617,11 +628,24 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         self.assertTrue(review_clear.tie_break_applied)
         self.assertEqual(review_clear.best_action.action_type, 3)
 
-    def test_p1_1_aux_clear_rate_rescue_and_c_neutral_no_penalty(self) -> None:
+        # Anti-hack: dollars/score-ratio ↑ but survival ↓ beyond delta_tie is rejected.
+        view_hack, hack_backend = self._sim_results(
+            orig_pwin=0.80,
+            best_pwin=0.50,
+            orig_ratio=0.40,
+            best_ratio=0.95,
+        )
+        review_hack = CounterfactualSimulator(hack_backend, cfg_se).evaluate(
+            view_hack, cands
+        )
+        self.assertFalse(review_hack.tie_break_applied)
+        self.assertFalse(review_hack.accepted)
+        self.assertEqual(review_hack.best_action.action_type, 13)
+
+    def test_p1_1_aux_rescue_neutralized_action_agnostic(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator
 
         view, backend = self._sim_results(
-            n_rollouts=32,
             orig_pwin=0.0,
             best_pwin=0.0,
             orig_ratio=0.60,
@@ -635,48 +659,30 @@ class TestV38gSimulatorTieBreakAndAux(unittest.TestCase):
         ]
         cfg = ReviewConfig(
             candidates_m=2,
-            rollouts_k=32,
+            rollouts_k=self.K,
             cps_single_blind_aux=True,
             cps_clear_rate_min_delta=0.0625,
             cps_clear_rate_z=1.645,
         )
         review = CounterfactualSimulator(backend, cfg).evaluate(view, cands)
-        self.assertTrue(review.aux_accepted)
-        self.assertTrue(review.accepted)
-        self.assertEqual(review.reject_reason, "aux_clear_rate_accepted")
+        # B1 aux clear-rate rescue removed; only action-agnostic tie-break may act.
+        self.assertFalse(review.aux_accepted)
+        self.assertFalse(review.accepted)
+        self.assertTrue(review.tie_break_applied)
         self.assertEqual(review.best_action.action_type, 3)
-        self.assertAlmostEqual(float(review.aux_clear_rate_delta or 0.0), 0.25, places=6)
-        self.assertGreater(float(review.aux_clear_rate_z or 0.0), 1.645)
-        self.assertAlmostEqual(float(review.candidates[1].clear_rate or 0.0), 0.25)
 
-        # C-neutral: both sell and non-sell clear 100% -> non-inferior sell,
-        # aux must not accept or penalize.
         view2, backend2 = self._sim_results(
-            n_rollouts=32,
             orig_pwin=0.0,
             best_pwin=0.0,
             orig_ratio=0.60,
-            best_ratio=0.70,
+            best_ratio=0.61,
             orig_clear=32,
             best_clear=32,
         )
         review2 = CounterfactualSimulator(backend2, cfg).evaluate(view2, cands)
         self.assertFalse(review2.aux_accepted)
         self.assertFalse(review2.accepted)
-
-        # Type C special sell benefit: sell clears more -> non-sell delta <=0.
-        view3, backend3 = self._sim_results(
-            n_rollouts=32,
-            orig_pwin=0.0,
-            best_pwin=0.0,
-            orig_ratio=0.60,
-            best_ratio=0.70,
-            orig_clear=32,
-            best_clear=0,
-        )
-        review3 = CounterfactualSimulator(backend3, cfg).evaluate(view3, cands)
-        self.assertFalse(review3.aux_accepted)
-        self.assertFalse(review3.accepted)
+        self.assertFalse(review2.tie_break_applied)
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
@@ -729,7 +735,7 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
         self.assertAlmostEqual(float(q_on[0, 0]), 0.50, places=5)
         self.assertAlmostEqual(float(q_on[0, 1]), 0.70, places=5)
 
-        # Non-combat categories are strictly excluded.
+        # R2 action-agnostic: non-combat shop rows also get equivalence tie-break.
         shop_batch = self._gise_batch(
             category="shop_decision", ratios=[0.50, 0.90], pwin=[0.0, 0.0]
         )
@@ -740,8 +746,9 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
             pwin_tie_eps=1.0e-4,
             score_ratio_min_delta=0.02,
         )
-        self.assertAlmostEqual(float(q_shop[0, 0]), 0.0, places=6)
-        self.assertAlmostEqual(float(pi_shop[0, 0]), 0.5, places=5)
+        self.assertAlmostEqual(float(q_shop[0, 0]), 0.50, places=5)
+        self.assertAlmostEqual(float(q_shop[0, 1]), 0.90, places=5)
+        self.assertGreater(float(pi_shop[0, 1]), float(pi_shop[0, 0]))
 
         # Non-tie p_win keeps legacy p_win ranking exactly.
         non_tie = self._gise_batch(
@@ -1186,8 +1193,8 @@ class TestV38gGiseTieBreakAndDataset(unittest.TestCase):
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
-class TestV38gDefaultOffGolden(unittest.TestCase):
-    def test_default_off_matches_pre_v38g_baseline_exact(self) -> None:
+class TestV38gLegacyOptOutDeterministic(unittest.TestCase):
+    def test_explicit_legacy_opt_out_is_deterministic(self) -> None:
         from tests.unit.test_closed_loop_pool import _make_checkpoint
 
         def _canon(obj) -> str:
@@ -1218,6 +1225,8 @@ class TestV38gDefaultOffGolden(unittest.TestCase):
                 pool_slots=8,
                 rayon_threads=2,
                 save_all_candidates=True,
+                pwin_tie_score_ratio=False,
+                eb_shrinkage=False,
             )
             from balatro_fsd.review.postgame_review import run_postgame_review
 
@@ -1247,24 +1256,27 @@ class TestV38gDefaultOffGolden(unittest.TestCase):
             arrays_sha = hashlib.sha256(
                 _canon(arr_hashes).encode()
             ).hexdigest()
+            # v39b H3: physics_summary slots 50..63 are populated by native;
+            # golden hashes below are regenerated on merged R2+H3 code with
+            # explicit legacy opt-out so report/decision behavior stays fixed.
             self.assertEqual(
                 report_sha,
-                "a92f67e042356e24d97f2539eef8f038e9e0aa7aed9b64d970058e4ce5e182db",
+                "4ceefb186d27fea79140b0ad43cf920900c596718958fd10c24b6c73cf872d0a",
             )
-            # v39b H3: physics_summary slots 50..63 are now populated by native
-            # (public_obs/physics_summary payloads in exit records/aux arrays change
-            # intentionally; report config/decisions remain identical).
             self.assertEqual(
                 records_sha,
-                "f4fce1cc679307a7f70ff669f593e7e7c4fd2e3ec6215f7d43c748bba00f34a4",
+                "922d54594a95c6211422543d85f89ec219170dbb08573d970e31f0e9e9a5bc10",
             )
             self.assertEqual(
                 arrays_sha,
-                "d22a7b034cbeb7dd5ea77739a54a72bfce917430cca3be71b812c0fdb52c3403",
+                "3211ed9b996efe3701eeb6dab274241a5c5dc183d12004fc8928109262341a85",
             )
+            self.assertFalse(report["config"]["pwin_tie_score_ratio"])
             self.assertNotIn("balanced_extraction", report)
-            self.assertNotIn("pwin_tie_score_ratio", report["config"])
             self.assertNotIn("candidate_final_score_ratio", ds["arrays"])
+            self.assertIn("paired_gate", report)
+            self.assertEqual(report["paired_gate"]["gate_mode"], "split_half")
+            self.assertEqual(report["config"]["rollouts_k"], 4)
 
 
 if __name__ == "__main__":

@@ -120,6 +120,13 @@ class ExitDatasetAuditThresholds:
     # Reviews with at least this many seeds/lost seeds are treated as large-scale;
     # smaller smoke/unit reviews remain compatible with the production defaults.
     balanced_scale_min_seeds: int = 500
+    # R2 paired-gate / positive-mining audit thresholds.
+    max_r2_guard_override_rate: float = 0.05
+    max_positive_row_share: float = 0.25
+    max_positive_weight_share: float = 0.25
+    positive_min_cluster_visit: int = 3
+    positive_min_distinct_seed_support: int = 3
+    positive_min_confirmed_seed_support: int = 2
 
 
 def _action_name(action_type: int) -> str:
@@ -816,6 +823,712 @@ def _evaluate_guard_overrides(
     return guard_summary
 
 
+def _audit_r2_gate_npz(
+    arrays: Mapping[str, Any],
+    *,
+    n: int,
+    thresholds: ExitDatasetAuditThresholds,
+    failures: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """R2 paired-gate / guard / multiplicity / EB / positive integrity checks."""
+    out: dict[str, Any] = {"available": False}
+    r2_markers = (
+        "row_weight",
+        "candidate_paired_delta_pwin",
+        "positive_row",
+        "eb_lambda",
+        "paired_base_k",
+    )
+    present = any(k in arrays for k in r2_markers)
+    if not present:
+        return out
+    out["available"] = True
+    accepted_bool = np.zeros((n,), dtype=bool)
+    if "is_accepted" in arrays and np.asarray(arrays["is_accepted"]).size == n:
+        accepted_bool = np.asarray(arrays["is_accepted"], dtype=np.int64).reshape(-1) != 0
+    elif "accepted" in arrays and np.asarray(arrays["accepted"]).size == n:
+        accepted_bool = np.asarray(arrays["accepted"], dtype=np.int64).reshape(-1) != 0
+    # --- guard override integrity ---
+    guard_info: dict[str, Any] = {}
+    if "accepted_init_guard_override" in arrays:
+        aio = np.asarray(arrays["accepted_init_guard_override"], dtype=np.int64).reshape(-1)
+        bad = int(np.sum(accepted_bool & (aio != 0)))
+        guard_info["accepted_init_guard_override_nonzero"] = bad
+        if bad:
+            failures.append(
+                _issue(
+                    "accepted_candidate_init_guard_override",
+                    f"{bad} accepted row(s) have nonzero accepted init_guard_override",
+                    {"count": bad},
+                )
+            )
+    if "best_init_guard_override" in arrays:
+        bio = np.asarray(arrays["best_init_guard_override"], dtype=np.int64).reshape(-1)
+        bad = int(np.sum(accepted_bool & (bio != 0)))
+        guard_info["accepted_best_guard_override_nonzero"] = bad
+        if bad:
+            failures.append(
+                _issue(
+                    "accepted_best_init_guard_override",
+                    f"{bad} accepted row(s) have nonzero best init_guard_override",
+                    {"count": bad},
+                )
+            )
+    if "orig_init_guard_override" in arrays:
+        oio = np.asarray(arrays["orig_init_guard_override"], dtype=np.int64).reshape(-1)
+        bad = int(np.sum(accepted_bool & (oio != 0)))
+        guard_info["accepted_orig_guard_override_nonzero"] = bad
+        if bad:
+            failures.append(
+                _issue(
+                    "orig_guard_override_accepted",
+                    f"{bad} accepted row(s) have original init_guard_override={1}",
+                    {"count": bad},
+                )
+            )
+    if "guard_override_total" in arrays and "guard_override_evaluated_worlds" in arrays:
+        ov = np.asarray(arrays["guard_override_total"], dtype=np.float64).reshape(-1)
+        ew = np.asarray(arrays["guard_override_evaluated_worlds"], dtype=np.float64).reshape(-1)
+        total_ov = int(np.nansum(np.maximum(0.0, ov)))
+        total_w = float(np.nansum(np.maximum(0.0, ew)))
+        rate = float(total_ov) / total_w if total_w > 0.0 else 0.0
+        guard_info.update(
+            {
+                "total_guard_overrides": total_ov,
+                "evaluated_worlds": total_w,
+                "rate": round(rate, 8),
+            }
+        )
+        max_rate = float(thresholds.max_r2_guard_override_rate)
+        if total_w > 0.0 and rate > max_rate + 1e-12:
+            failures.append(
+                _issue(
+                    "r2_guard_override_rate_exceeded",
+                    f"R2 per-world guard override rate {rate:.6f} > {max_rate} "
+                    f"({total_ov}/{total_w:.0f})",
+                    {
+                        "total_guard_overrides": total_ov,
+                        "evaluated_worlds": total_w,
+                        "rate": round(rate, 8),
+                        "max_rate": max_rate,
+                    },
+                )
+            )
+        elif total_w <= 0.0 and total_ov > 0:
+            failures.append(
+                _issue(
+                    "r2_guard_override_denominator_missing",
+                    "R2 guard_override_total > 0 with no evaluated-world denominator",
+                    {"total_guard_overrides": total_ov},
+                )
+            )
+    out["guard_overrides"] = guard_info
+    # --- weights formula / EB telemetry ---
+    if "row_weight" in arrays:
+        rw = np.asarray(arrays["row_weight"], dtype=np.float64).reshape(-1)
+        if rw.size != n:
+            failures.append(
+                _issue(
+                    "row_weight_row_mismatch",
+                    f"row_weight has {rw.size} rows, expected {n}",
+                )
+            )
+        else:
+            bad_rw = int(np.sum((~np.isfinite(rw)) | (rw < 0.0)))
+            if bad_rw:
+                failures.append(
+                    _issue(
+                        "row_weight_invalid",
+                        f"{bad_rw} row_weight value(s) non-finite or negative",
+                        {"count": bad_rw},
+                    )
+                )
+            comp_keys = ("w_kind", "w_gate", "w_eb", "w_seed", "w_source")
+            if all(k in arrays for k in comp_keys):
+                comp = [np.asarray(arrays[k], dtype=np.float64).reshape(-1) for k in comp_keys]
+                expected = np.ones((n,), dtype=np.float64)
+                for arr in comp:
+                    expected = expected * arr
+                if "w_positive_cap" in arrays:
+                    expected = expected * np.asarray(
+                        arrays["w_positive_cap"], dtype=np.float64
+                    ).reshape(-1)
+                mismatch = np.abs(rw - expected) > (1.0e-4 + 1.0e-4 * np.abs(expected))
+                cnt = int(np.sum(mismatch))
+                if cnt:
+                    failures.append(
+                        _issue(
+                            "row_weight_formula_mismatch",
+                            f"{cnt} row_weight value(s) disagree with "
+                            "w_kind*w_gate*w_eb*w_seed*w_source*w_positive_cap",
+                            {"count": cnt},
+                        )
+                    )
+            out["row_weight"] = _float_summary(rw)
+    for key in ("eb_lambda", "eb_tau2", "eb_fold", "eb_tilde_delta"):
+        if key not in arrays:
+            failures.append(
+                _issue(
+                    "r2_eb_telemetry_missing",
+                    f"R2 dataset missing required EB array {key!r}",
+                    {"missing": key},
+                )
+            )
+    eb_lambda = None
+    if "eb_lambda" in arrays:
+        eb_lambda = np.asarray(arrays["eb_lambda"], dtype=np.float64).reshape(-1)
+        bad_lam = int(
+            np.sum((~np.isfinite(eb_lambda)) | (eb_lambda < 0.0) | (eb_lambda > 1.0))
+        )
+        if bad_lam:
+            failures.append(
+                _issue(
+                    "eb_lambda_invalid",
+                    f"{bad_lam} eb_lambda value(s) outside [0,1] or non-finite",
+                    {"count": bad_lam},
+                )
+            )
+    if "eb_tau2" in arrays:
+        eb_tau2 = np.asarray(arrays["eb_tau2"], dtype=np.float64).reshape(-1)
+        bad_tau = int(np.sum((~np.isfinite(eb_tau2)) | (eb_tau2 < 0.0)))
+        if bad_tau:
+            failures.append(
+                _issue(
+                    "eb_tau2_invalid",
+                    f"{bad_tau} eb_tau2 value(s) negative or non-finite",
+                    {"count": bad_tau},
+                )
+            )
+    if eb_lambda is not None and "row_weight" in arrays:
+        rw = np.asarray(arrays["row_weight"], dtype=np.float64).reshape(-1)
+        if rw.size == eb_lambda.size == n:
+            zero_lam = eb_lambda <= 0.0
+            nonzero_w = rw > 0.0
+            bad = int(np.sum(zero_lam & nonzero_w))
+            n_zero = int(np.sum(zero_lam))
+            out["eb_tau_zero_rows"] = n_zero
+            if n_zero:
+                warnings.append(
+                    _issue(
+                        "eb_tau_zero_rows",
+                        f"{n_zero} R2 row(s) have EB tau=0 (lambda=0)",
+                        {"count": n_zero},
+                    )
+                )
+            if bad:
+                failures.append(
+                    _issue(
+                        "eb_tau_zero_nonzero_weight",
+                        f"{bad} row(s) with EB tau=0/lambda=0 have nonzero weight",
+                        {"count": bad},
+                    )
+                )
+    # --- multiplicity telemetry ---
+    cand_count = arrays.get("candidate_count")
+    has_candidates = "candidate_paired_delta_pwin" in arrays
+    mult_info: dict[str, Any] = {"has_candidate_arrays": bool(has_candidates)}
+    if has_candidates:
+        missing = [
+            k
+            for k in (
+                "candidate_paired_delta_pwin",
+                "candidate_paired_se_pwin",
+                "candidate_tilde_delta_pwin",
+                "candidate_eb_lambda",
+                "candidate_init_guard_override",
+                "candidate_fold_a_delta",
+                "candidate_fold_b_delta",
+                "candidate_lcb_fold_b",
+                "candidate_confirmed",
+                "candidate_p_holm",
+            )
+            if k not in arrays
+        ]
+        if missing:
+            failures.append(
+                _issue(
+                    "r2_multiplicity_telemetry_missing",
+                    "R2 candidate paired arrays present but telemetry keys missing: "
+                    + ", ".join(missing),
+                    {"missing": missing},
+                )
+            )
+        if "candidate_p_holm" in arrays:
+            ph = np.asarray(arrays["candidate_p_holm"], dtype=np.float64)
+            cc = (
+                np.asarray(cand_count, dtype=np.int64).reshape(-1)
+                if cand_count is not None
+                else None
+            )
+            if ph.ndim == 2 and (cc is None or cc.size == n):
+                if cc is not None:
+                    cols = np.arange(ph.shape[1])[None, :]
+                    active = cols < np.maximum(0, cc)[:, None]
+                    vals = ph[active]
+                else:
+                    vals = ph.reshape(-1)
+                bad_ph = int(
+                    np.sum((~np.isfinite(vals)) | (vals < 0.0) | (vals > 1.0))
+                )
+                mult_info["p_holm_count"] = int(vals.size)
+                if bad_ph:
+                    failures.append(
+                        _issue(
+                            "r2_multiplicity_values_invalid",
+                            f"{bad_ph} active candidate p_holm value(s) invalid",
+                            {"count": bad_ph},
+                        )
+                    )
+        if "candidate_init_guard_override" in arrays:
+            cig = np.asarray(arrays["candidate_init_guard_override"], dtype=np.int64)
+            cc = (
+                np.asarray(cand_count, dtype=np.int64).reshape(-1)
+                if cand_count is not None
+                else None
+            )
+            if cig.ndim == 2 and cc is not None and cc.size == n:
+                cols = np.arange(cig.shape[1])[None, :]
+                active = cols < np.maximum(0, cc)[:, None]
+                mult_info["candidate_guard_override_active"] = int(
+                    np.sum(cig[active] != 0)
+                )
+    else:
+        if "gate_best_p_holm" not in arrays:
+            failures.append(
+                _issue(
+                    "r2_multiplicity_telemetry_missing",
+                    "R2 NPZ missing multiplicity telemetry (gate_best_p_holm)",
+                )
+            )
+        else:
+            p_holm_row = np.asarray(arrays["gate_best_p_holm"], dtype=np.float64).reshape(-1)
+            bad = int(
+                np.sum((~np.isfinite(p_holm_row)) | (p_holm_row < 0.0) | (p_holm_row > 1.0))
+            )
+            mult_info["row_p_holm_count"] = int(p_holm_row.size)
+            if bad:
+                failures.append(
+                    _issue(
+                        "r2_multiplicity_values_invalid",
+                        f"{bad} row-level p_holm value(s) invalid",
+                        {"count": bad},
+                    )
+                )
+    out["multiplicity"] = mult_info
+    # --- positive pool caps / support / seed provenance ---
+    pos_info: dict[str, Any] = {"available": False}
+    if "positive_row" in arrays:
+        pos = np.asarray(arrays["positive_row"], dtype=np.int64).reshape(-1) != 0
+        pos_info["available"] = True
+        n_pos = int(pos.sum())
+        pos_info["positive_rows"] = n_pos
+        if n_pos:
+            row_share = float(n_pos) / float(n) if n > 0 else 0.0
+            pos_info["row_share"] = round(row_share, 8)
+            if row_share > float(thresholds.max_positive_row_share) + 1e-12:
+                failures.append(
+                    _issue(
+                        "positive_row_share_cap_exceeded",
+                        f"positive row share {row_share:.6f} > "
+                        f"{thresholds.max_positive_row_share}",
+                        {"positive_rows": n_pos, "n_rows": int(n), "share": round(row_share, 8)},
+                    )
+                )
+            if "row_weight" in arrays:
+                rw = np.asarray(arrays["row_weight"], dtype=np.float64).reshape(-1)
+                if rw.size == n:
+                    total_w = float(np.sum(np.maximum(0.0, rw)))
+                    pos_w = float(np.sum(np.maximum(0.0, rw[pos])))
+                    wshare = pos_w / total_w if total_w > 0 else 0.0
+                    pos_info["weight_share"] = round(wshare, 8)
+                    if wshare > float(thresholds.max_positive_weight_share) + 1e-12:
+                        failures.append(
+                            _issue(
+                                "positive_weight_share_cap_exceeded",
+                                f"positive weight share {wshare:.6f} > "
+                                f"{thresholds.max_positive_weight_share}",
+                                {"share": round(wshare, 8), "positive_weight": pos_w, "total_weight": total_w},
+                            )
+                        )
+            if "seed_ids" in arrays and np.asarray(arrays["seed_ids"]).size == n:
+                seeds_arr = np.asarray(arrays["seed_ids"]).reshape(-1).astype(str)
+                bad_pos_seeds = [
+                    str(s) for s in seeds_arr[pos]
+                    if (not _EXIT_SEED_RE.match(str(s)))
+                    or any(m in str(s) for m in FORBIDDEN_SEED_MARKERS)
+                ]
+                pos_info["bad_seed_count"] = len(bad_pos_seeds)
+                if bad_pos_seeds:
+                    failures.append(
+                        _issue(
+                            "positive_seed_provenance_violation",
+                            f"{len(bad_pos_seeds)} positive row seed id(s) are not valid EXIT_TRAIN",
+                            {"bad_examples": bad_pos_seeds[:5]},
+                        )
+                    )
+                strata_arr = (
+                    np.asarray(arrays["pivot_stratum"]).reshape(-1).astype(str)
+                    if "pivot_stratum" in arrays and np.asarray(arrays["pivot_stratum"]).size == n
+                    else np.full((n,), "other", dtype=object)
+                )
+                at_arr = (
+                    np.asarray(arrays["orig_action_type"], dtype=np.int64).reshape(-1)
+                    if "orig_action_type" in arrays and np.asarray(arrays["orig_action_type"]).size == n
+                    else np.zeros((n,), dtype=np.int64)
+                )
+                kind_arr = (
+                    np.asarray(arrays["positive_kind"]).reshape(-1).astype(str)
+                    if "positive_kind" in arrays and np.asarray(arrays["positive_kind"]).size == n
+                    else np.full((n,), "", dtype=object)
+                )
+                clusters: dict[tuple[str, int], dict[str, Any]] = {}
+                for i in np.flatnonzero(pos).tolist():
+                    ck = (str(strata_arr[i]), int(at_arr[i]))
+                    info = clusters.setdefault(
+                        ck, {"visits": 0, "seeds": set(), "confirmed_seeds": set()}
+                    )
+                    info["visits"] += 1
+                    info["seeds"].add(str(seeds_arr[i]))
+                    if accepted_bool[i] and str(kind_arr[i]) != "discarded":
+                        info["confirmed_seeds"].add(str(seeds_arr[i]))
+                support_rows = []
+                for ck, info in sorted(clusters.items()):
+                    visits = int(info["visits"])
+                    n_seeds = len(info["seeds"])
+                    n_conf = len(info["confirmed_seeds"])
+                    support_rows.append(
+                        {
+                            "cluster": f"{ck[0]}|action_{ck[1]}",
+                            "visit_count": visits,
+                            "distinct_seed_support": n_seeds,
+                            "confirmed_seed_support": n_conf,
+                        }
+                    )
+                    if visits < int(thresholds.positive_min_cluster_visit):
+                        failures.append(
+                            _issue(
+                                "positive_cluster_visit_insufficient",
+                                f"positive cluster {ck} visit_count={visits} < "
+                                f"{thresholds.positive_min_cluster_visit}",
+                                {"cluster": f"{ck[0]}|action_{ck[1]}", "visit_count": visits},
+                            )
+                        )
+                    if n_seeds < int(thresholds.positive_min_distinct_seed_support):
+                        failures.append(
+                            _issue(
+                                "positive_seed_support_insufficient",
+                                f"positive cluster {ck} distinct_seed_support={n_seeds} < "
+                                f"{thresholds.positive_min_distinct_seed_support}",
+                                {"cluster": f"{ck[0]}|action_{ck[1]}", "distinct_seed_support": n_seeds},
+                            )
+                        )
+                    if n_conf < int(thresholds.positive_min_confirmed_seed_support):
+                        failures.append(
+                            _issue(
+                                "positive_confirmed_support_insufficient",
+                                f"positive cluster {ck} confirmed_seed_support={n_conf} < "
+                                f"{thresholds.positive_min_confirmed_seed_support}",
+                                {"cluster": f"{ck[0]}|action_{ck[1]}", "confirmed_seed_support": n_conf},
+                            )
+                        )
+                pos_info["clusters"] = support_rows
+    out["positive"] = pos_info
+    # --- action-agnostic concentration telemetry (diagnostic, no action gate) ---
+    if "best_action_type" in arrays and np.asarray(arrays["best_action_type"]).size == n:
+        best_at = np.asarray(arrays["best_action_type"], dtype=np.int64).reshape(-1)
+        counts: dict[int, int] = {}
+        for a in best_at.tolist():
+            counts[int(a)] = counts.get(int(a), 0) + 1
+        top = max(counts, key=lambda k: (counts[k], k)) if counts else None
+        out["action_agnostic"] = {
+            "top_best_action": top,
+            "top_best_action_name": _action_name(int(top)) if top is not None else None,
+            "top_best_action_share": (
+                round(float(counts[top]) / float(n), 6) if top is not None and n else 0.0
+            ),
+            "by_action_counts": {str(k): v for k, v in sorted(counts.items())},
+            "no_category_gate": True,
+        }
+    return out
+
+
+def _audit_r2_gate_jsonl(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    n: int,
+    thresholds: ExitDatasetAuditThresholds,
+    failures: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"available": False}
+    present = any(
+        isinstance(r, Mapping)
+        and any(
+            k in r
+            for k in (
+                "row_weight",
+                "paired_gate",
+                "eb",
+                "positive",
+                "guard_overrides",
+            )
+        )
+        for r in rows
+    )
+    if not present:
+        return out
+    out["available"] = True
+    r2_rows = [
+        r
+        for r in rows
+        if isinstance(r, Mapping)
+        and any(k in r for k in ("paired_gate", "eb", "row_weight", "positive"))
+    ]
+    out["r2_rows"] = int(len(r2_rows))
+    accepted_flags = [
+        bool(r.get("is_accepted", r.get("accepted", False)))
+        for r in r2_rows
+    ]
+    # guard override integrity
+    guard_bad_accepted = 0
+    guard_bad_orig = 0
+    total_ov = 0.0
+    total_worlds = 0.0
+    missing_guard = 0
+    weights: list[float] = []
+    weight_formula_bad = 0
+    eb_bad = 0
+    eb_zero_nonzero_w = 0
+    positive_rows = 0
+    pos_weight = 0.0
+    total_weight = 0.0
+    cluster_map: dict[tuple[str, int], dict[str, Any]] = {}
+    bad_pos_seeds = 0
+    multiplicity_missing = 0
+    for r, acc in zip(r2_rows, accepted_flags, strict=True):
+        g = r.get("guard_overrides")
+        if isinstance(g, Mapping):
+            if acc and (
+                int(g.get("accepted_guard_override", 0) or 0) != 0
+                or int(g.get("accepted_init_guard_override", 0) or 0) != 0
+                or int(g.get("init_guard_override", 0) or 0) != 0
+            ):
+                guard_bad_accepted += 1
+            if acc and int(g.get("orig_guard_override", 0) or 0) != 0:
+                guard_bad_orig += 1
+            total_ov += float(g.get("total_guard_overrides", 0) or 0)
+            total_worlds += float(g.get("evaluated_worlds", 0) or 0)
+        else:
+            missing_guard += 1
+        eb = r.get("eb")
+        lam = None
+        if isinstance(eb, Mapping):
+            try:
+                lam = float(eb.get("lambda"))
+                tau2 = float(eb.get("tau2"))
+                if not (math.isfinite(lam) and 0.0 <= lam <= 1.0 and math.isfinite(tau2) and tau2 >= 0.0):
+                    eb_bad += 1
+            except (TypeError, ValueError):
+                eb_bad += 1
+        else:
+            eb_bad += 1
+        rw_raw = r.get("row_weight")
+        rw = float(rw_raw) if isinstance(rw_raw, (int, float)) and not isinstance(rw_raw, bool) and math.isfinite(float(rw_raw)) else 0.0
+        weights.append(rw)
+        total_weight += max(0.0, rw)
+        wc = r.get("weight_components")
+        if isinstance(wc, Mapping):
+            expected = 1.0
+            for k in ("w_kind", "w_gate", "w_eb", "w_seed", "w_source", "w_positive_cap"):
+                try:
+                    expected *= float(wc.get(k, 1.0))
+                except (TypeError, ValueError):
+                    expected = float("nan")
+            if not (math.isfinite(expected) and abs(expected - rw) <= 1e-4 + 1e-4 * abs(expected)):
+                weight_formula_bad += 1
+        if lam is not None and lam <= 0.0 and rw > 0.0:
+            eb_zero_nonzero_w += 1
+        pg = r.get("paired_gate")
+        if isinstance(pg, Mapping):
+            mult = pg.get("multiplicity")
+            if not isinstance(mult, Mapping) or "method" not in mult:
+                multiplicity_missing += 1
+        elif isinstance(r.get("gate_mode"), str):
+            multiplicity_missing += 1
+        else:
+            # R2 row without paired_gate metadata (e.g. positive confirmed?) still
+            # requires multiplicity telemetry.
+            if "eb" in r or "row_weight" in r:
+                multiplicity_missing += 1
+        if bool(r.get("positive", False)):
+            positive_rows += 1
+            pos_weight += max(0.0, rw)
+            seed = str(r.get("seed_id", ""))
+            if (not _EXIT_SEED_RE.match(seed)) or any(m in seed for m in FORBIDDEN_SEED_MARKERS):
+                bad_pos_seeds += 1
+            prov = r.get("positive_provenance") or {}
+            prov = prov if isinstance(prov, Mapping) else {}
+            stratum = str(prov.get("stratum", r.get("pivot_stratum", "other")))
+            orig = r.get("orig_action") or {}
+            at = int(orig.get("action_type", 0)) if isinstance(orig, Mapping) else 0
+            ck = (stratum, at)
+            info = cluster_map.setdefault(
+                ck, {"visits": 0, "seeds": set(), "confirmed_seeds": set()}
+            )
+            info["visits"] += 1
+            info["seeds"].add(seed)
+            if acc:
+                info["confirmed_seeds"].add(seed)
+    if guard_bad_accepted:
+        failures.append(
+            _issue(
+                "accepted_candidate_init_guard_override",
+                f"{guard_bad_accepted} accepted JSONL row(s) have nonzero accepted init_guard_override",
+                {"count": guard_bad_accepted},
+            )
+        )
+    if guard_bad_orig:
+        failures.append(
+            _issue(
+                "orig_guard_override_accepted",
+                f"{guard_bad_orig} accepted JSONL row(s) have original guard override",
+                {"count": guard_bad_orig},
+            )
+        )
+    if missing_guard:
+        warnings.append(
+            _issue(
+                "r2_guard_telemetry_missing",
+                f"{missing_guard} R2 JSONL row(s) lack guard_overrides metadata",
+                {"count": missing_guard},
+            )
+        )
+    if weight_formula_bad:
+        failures.append(
+            _issue(
+                "row_weight_formula_mismatch",
+                f"{weight_formula_bad} JSONL row_weight value(s) disagree with components",
+                {"count": weight_formula_bad},
+            )
+        )
+    if eb_bad:
+        failures.append(
+            _issue(
+                "r2_eb_telemetry_missing",
+                f"{eb_bad} R2 JSONL row(s) have missing/invalid EB telemetry",
+                {"count": eb_bad},
+            )
+        )
+    if eb_zero_nonzero_w:
+        failures.append(
+            _issue(
+                "eb_tau_zero_nonzero_weight",
+                f"{eb_zero_nonzero_w} JSONL row(s) with EB tau=0 have nonzero weight",
+                {"count": eb_zero_nonzero_w},
+            )
+        )
+    if multiplicity_missing:
+        failures.append(
+            _issue(
+                "r2_multiplicity_telemetry_missing",
+                f"{multiplicity_missing} R2 JSONL row(s) lack multiplicity telemetry",
+                {"count": multiplicity_missing},
+            )
+        )
+    rate = total_ov / total_worlds if total_worlds > 0 else 0.0
+    if total_worlds > 0 and rate > float(thresholds.max_r2_guard_override_rate) + 1e-12:
+        failures.append(
+            _issue(
+                "r2_guard_override_rate_exceeded",
+                f"R2 JSONL guard override rate {rate:.6f} > {thresholds.max_r2_guard_override_rate}",
+                {"total_guard_overrides": total_ov, "evaluated_worlds": total_worlds, "rate": round(rate, 8)},
+            )
+        )
+    out["guard_overrides"] = {
+        "total_guard_overrides": total_ov,
+        "evaluated_worlds": total_worlds,
+        "rate": round(rate, 8),
+    }
+    out["row_weight"] = _float_summary(weights)
+    pos_info: dict[str, Any] = {"available": bool(positive_rows)}
+    if positive_rows:
+        row_share = float(positive_rows) / float(len(r2_rows)) if r2_rows else 0.0
+        wshare = pos_weight / total_weight if total_weight > 0 else 0.0
+        pos_info.update(
+            {
+                "positive_rows": positive_rows,
+                "row_share": round(row_share, 8),
+                "weight_share": round(wshare, 8),
+                "bad_seed_count": bad_pos_seeds,
+            }
+        )
+        if row_share > float(thresholds.max_positive_row_share) + 1e-12:
+            failures.append(
+                _issue(
+                    "positive_row_share_cap_exceeded",
+                    f"positive row share {row_share:.6f} > {thresholds.max_positive_row_share}",
+                    {"positive_rows": positive_rows, "rows": len(r2_rows), "share": round(row_share, 8)},
+                )
+            )
+        if wshare > float(thresholds.max_positive_weight_share) + 1e-12:
+            failures.append(
+                _issue(
+                    "positive_weight_share_cap_exceeded",
+                    f"positive weight share {wshare:.6f} > {thresholds.max_positive_weight_share}",
+                    {"share": round(wshare, 8)},
+                )
+            )
+        if bad_pos_seeds:
+            failures.append(
+                _issue(
+                    "positive_seed_provenance_violation",
+                    f"{bad_pos_seeds} positive JSONL row(s) use invalid seed provenance",
+                    {"count": bad_pos_seeds},
+                )
+            )
+        support_rows = []
+        for ck, info in sorted(cluster_map.items()):
+            visits = int(info["visits"])
+            n_seeds = len(info["seeds"])
+            n_conf = len(info["confirmed_seeds"])
+            support_rows.append(
+                {
+                    "cluster": f"{ck[0]}|action_{ck[1]}",
+                    "visit_count": visits,
+                    "distinct_seed_support": n_seeds,
+                    "confirmed_seed_support": n_conf,
+                }
+            )
+            if visits < int(thresholds.positive_min_cluster_visit):
+                failures.append(
+                    _issue(
+                        "positive_cluster_visit_insufficient",
+                        f"positive cluster {ck} visit_count={visits} < {thresholds.positive_min_cluster_visit}",
+                        {"cluster": f"{ck[0]}|action_{ck[1]}", "visit_count": visits},
+                    )
+                )
+            if n_seeds < int(thresholds.positive_min_distinct_seed_support):
+                failures.append(
+                    _issue(
+                        "positive_seed_support_insufficient",
+                        f"positive cluster {ck} distinct_seed_support={n_seeds} < {thresholds.positive_min_distinct_seed_support}",
+                        {"cluster": f"{ck[0]}|action_{ck[1]}", "distinct_seed_support": n_seeds},
+                    )
+                )
+            if n_conf < int(thresholds.positive_min_confirmed_seed_support):
+                failures.append(
+                    _issue(
+                        "positive_confirmed_support_insufficient",
+                        f"positive cluster {ck} confirmed_seed_support={n_conf} < {thresholds.positive_min_confirmed_seed_support}",
+                        {"cluster": f"{ck[0]}|action_{ck[1]}", "confirmed_seed_support": n_conf},
+                    )
+                )
+        pos_info["clusters"] = support_rows
+    out["positive"] = pos_info
+    return out
+
+
 def _summarize_noncombat_ante(
     categories: Sequence[str] | Any,
     ante_values: Sequence[int] | Any | None,
@@ -970,7 +1683,9 @@ def _teacher_gap_template() -> dict[str, Any]:
         "non_top1_override_rate": None,
         "override_samples": 0,
         "combat_accepted_samples": 0,
+        "accepted_clear_rate_samples": 0,
         "clear_rate_lift": None,
+        "clear_rate_scope": "all_phases_actions",
         "tie_score_ratio_samples": 0,
         "tie_score_ratio_lift": None,
         "thresholds": None,
@@ -1216,25 +1931,26 @@ def _compute_teacher_student_gap_npz(
     )
     combat = np.isin(categories, np.asarray(sorted(COMBAT_CATEGORIES), dtype=str))
 
-    # 3) clear_rate_lift on combat accepted rows.
+    # 3) clear_rate_lift on all accepted rows (R2: remove combat-only limit).
     if "candidate_clear_rate" in arrays and np.asarray(arrays["candidate_clear_rate"]).shape == mean_pwin.shape:
         clear_rate = np.asarray(arrays["candidate_clear_rate"], dtype=np.float64)
         clear_best = clear_rate[row_idx, best_idx]
         clear_orig = clear_rate[row_idx, orig_idx]
         clear_mask = (
             accepted_mask
-            & combat
             & has_best
             & np.isfinite(clear_best)
             & np.isfinite(clear_orig)
         )
         clear_lifts = (clear_best - clear_orig)[clear_mask]
+        out["accepted_clear_rate_samples"] = int(clear_lifts.size)
+        # Deprecated legacy key kept for schema compatibility (now all-phase).
         out["combat_accepted_samples"] = int(clear_lifts.size)
         out["clear_rate_lift"] = (
             round(float(clear_lifts.mean()), 6) if clear_lifts.size else None
         )
 
-    # 4) tie_score_ratio_lift on combat p_win=0 tie rows.
+    # 4) tie_score_ratio_lift on all-phase p_win=0 tie rows.
     if (
         "candidate_final_score_ratio" in arrays
         and np.asarray(arrays["candidate_final_score_ratio"]).shape == mean_pwin.shape
@@ -1245,8 +1961,7 @@ def _compute_teacher_student_gap_npz(
         max_p = np.where(valid & np.isfinite(mean_pwin), mean_pwin, -np.inf).max(axis=1)
         min_p = np.where(valid & np.isfinite(mean_pwin), mean_pwin, np.inf).min(axis=1)
         tie_zero = (
-            combat
-            & has_best
+            has_best
             & has_valid_row
             & (max_p <= 1.0e-9)
             & ((max_p - min_p) < float(thresholds.teacher_gap_tie_pwin_eps))
@@ -1405,12 +2120,12 @@ def _compute_teacher_student_gap_jsonl(
                 override_samples += 1
                 if candidates[best_idx]["action"] != candidates[top1_idx]["action"]:
                     overrides += 1
-            if combat and best_idx is not None:
+            if best_idx is not None:
                 cb = candidates[best_idx]["clear_rate"]
                 co = candidates[orig_idx]["clear_rate"]
                 if cb is not None and co is not None:
                     clear_lifts.append(float(cb) - float(co))
-        if combat and best_idx is not None and valid_indices:
+        if best_idx is not None and valid_indices:
             pvals = [
                 float(candidates[i]["mean_pwin"])
                 for i in valid_indices
@@ -1437,6 +2152,7 @@ def _compute_teacher_student_gap_jsonl(
         if override_samples
         else None
     )
+    out["accepted_clear_rate_samples"] = len(clear_lifts)
     out["combat_accepted_samples"] = len(clear_lifts)
     out["clear_rate_lift"] = (
         round(float(sum(clear_lifts) / len(clear_lifts)), 6) if clear_lifts else None
@@ -2004,10 +2720,11 @@ def _audit_rows_npz(
             nc_induced >= int(thresholds.noncombat_sell_fail_count)
             or nc_share >= float(thresholds.noncombat_sell_fail_share)
         ):
-            failures.append(
+            # R2 action-agnostic audit: diagnostic telemetry only; no fail gate.
+            warnings.append(
                 _issue(
-                    "noncombat_sell_joker_surge",
-                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    "noncombat_sell_joker_surge_warning",
+                    f"[{scope_name}] diagnostic non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
                     f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
                     {
                         "scope": scope_name,
@@ -2016,6 +2733,7 @@ def _audit_rows_npz(
                         "noncombat_rows": nc_rows,
                         "noncombat_non_sell_rows": nc_non_sell,
                         "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                        "diagnostic_only": True,
                     },
                 )
             )
@@ -2215,6 +2933,11 @@ def _audit_rows_npz(
     noncombat_ante, ante_warnings = _noncombat_ante_npz(arrays, categories, n)
     checks["noncombat_ante"] = noncombat_ante
     warnings.extend(ante_warnings)
+
+    # --- R2 paired-gate / positive / guard / EB integrity ---
+    checks["r2_gate"] = _audit_r2_gate_npz(
+        arrays, n=int(n), thresholds=thresholds, failures=failures, warnings=warnings
+    )
 
     # --- Teacher-Student Gap (positive-feedback search engine health) ---
     gap_summary, gap_warnings = _compute_teacher_student_gap_npz(arrays, thresholds)
@@ -2538,10 +3261,11 @@ def _audit_rows_jsonl(
             nc_induced >= int(thresholds.noncombat_sell_fail_count)
             or nc_share >= float(thresholds.noncombat_sell_fail_share)
         ):
-            failures.append(
+            # R2 action-agnostic audit: diagnostic telemetry only; no fail gate.
+            warnings.append(
                 _issue(
-                    "noncombat_sell_joker_surge",
-                    f"[{scope_name}] non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
+                    "noncombat_sell_joker_surge_warning",
+                    f"[{scope_name}] diagnostic non-combat orig!=SellJoker -> best SellJoker={nc_induced} "
                     f"({nc_share:.1%} of {nc_non_sell} non-combat non-sell rows)",
                     {
                         "scope": scope_name,
@@ -2550,6 +3274,7 @@ def _audit_rows_jsonl(
                         "noncombat_rows": nc_rows,
                         "noncombat_non_sell_rows": nc_non_sell,
                         "best_sell_joker_count": int(scope_data["best_sell_joker_count"]),
+                        "diagnostic_only": True,
                     },
                 )
             )
@@ -2679,6 +3404,9 @@ def _audit_rows_jsonl(
         n_records=int(n),
         failures=failures,
         warnings=warnings,
+    )
+    checks["r2_gate"] = _audit_r2_gate_jsonl(
+        rows, n=int(n), thresholds=thresholds, failures=failures, warnings=warnings
     )
     noncombat_ante, ante_warnings = _noncombat_ante_jsonl(rows, categories)
     checks["noncombat_ante"] = noncombat_ante

@@ -248,7 +248,7 @@ class TestExitDatasetAudit(unittest.TestCase):
             self.assertFalse(
                 any(f["code"] == "noncombat_sell_joker_surge" for f in warn["failures"])
             )
-            # 6/100 noncombat SellJoker = 6% -> fail share gate.
+            # 6/100 noncombat SellJoker = 6% -> R2 diagnostic warning only (no fail gate).
             n2 = 100
             fail_path = _write_dataset(
                 tmp / "sell_fail.npz",
@@ -259,9 +259,15 @@ class TestExitDatasetAudit(unittest.TestCase):
                 categories=["pack_opening"] * n2,
             )
             fail = audit_exit_dataset(fail_path)
-            self.assertEqual(fail["status"], "FAIL")
-            self.assertTrue(
+            self.assertEqual(fail["status"], "WARN", fail)
+            self.assertFalse(
                 any(f["code"] == "noncombat_sell_joker_surge" for f in fail["failures"])
+            )
+            self.assertTrue(
+                any(
+                    w["code"] == "noncombat_sell_joker_surge_warning"
+                    for w in fail["warnings"]
+                )
             )
             # Combat SellJoker is normal and must not trigger non-combat check.
             combat_path = _write_dataset(
@@ -298,8 +304,12 @@ class TestExitDatasetAudit(unittest.TestCase):
                 categories=["shop_decision"] * n,
             )
             _write_guard_report(path, 0)
-            report = audit_exit_dataset(path)
-            self.assertEqual(report["status"], "FAIL", report)
+            report = audit_exit_dataset(
+                path,
+                thresholds=ExitDatasetAuditThresholds(balanced_scale_min_seeds=1000),
+            )
+            self.assertEqual(report["status"], "WARN", report)
+            self.assertEqual(report["failures"], [])
             nc = report["checks"]["noncombat_sell_joker"]
             self.assertEqual(nc["scope_default"], "all_rows")
             self.assertEqual(nc["all_rows"]["orig_non_sell_to_best_sell"], 12)
@@ -311,12 +321,14 @@ class TestExitDatasetAudit(unittest.TestCase):
             self.assertEqual(scopes["all_rows"]["n_rows"], 500)
             self.assertEqual(scopes["accepted_rows"]["n_rows"], 12)
             self.assertEqual(scopes["accepted_rows"]["category_counts"]["shop_decision"], 12)
-            failures = [
-                f for f in report["failures"] if f["code"] == "noncombat_sell_joker_surge"
+            warnings = [
+                w
+                for w in report["warnings"]
+                if w["code"] == "noncombat_sell_joker_surge_warning"
             ]
-            self.assertTrue(failures)
+            self.assertTrue(warnings)
             self.assertTrue(
-                any(f["details"].get("scope") == "accepted_rows" for f in failures)
+                any(w["details"].get("scope") == "accepted_rows" for w in warnings)
             )
             # Human summary renders both scopes explicitly.
             text = format_human_summary(report)
@@ -447,17 +459,32 @@ class TestExitDatasetAudit(unittest.TestCase):
             )
             batch = audit_exit_datasets([clean, bad])
             self.assertEqual(batch["schema"], "v38_exit_dataset_audit_batch_v1")
-            self.assertEqual(batch["status"], "FAIL")
+            self.assertEqual(batch["status"], "WARN")
             self.assertEqual(batch["n_datasets"], 2)
-            self.assertTrue(
+            self.assertFalse(
                 any(
                     f["code"] == "noncombat_sell_joker_surge"
                     for f in batch["failures"]
                 )
             )
+            self.assertTrue(
+                any(
+                    w["code"] == "noncombat_sell_joker_surge_warning"
+                    for w in batch["warnings"]
+                )
+            )
+            # A genuinely invalid dataset still fails the batch gate.
+            invalid_mask = _write_dataset(
+                tmp / "bad_mask_multi.npz",
+                n=20,
+                action_types=np.tile(np.asarray([15, 4], dtype=np.uint8), (20, 1)),
+                valid_mask=np.tile(np.asarray([0, 1], dtype=np.uint8), (20, 1)),
+            )
+            bad_batch = audit_exit_datasets([clean, invalid_mask])
+            self.assertEqual(bad_batch["status"], "FAIL")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = script.main([str(clean), str(bad), "--json-only"])
+                rc = script.main([str(clean), str(invalid_mask), "--json-only"])
             self.assertEqual(rc, 1)
             self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
 
@@ -573,8 +600,10 @@ class TestExitDatasetAudit(unittest.TestCase):
             self.assertAlmostEqual(gap["median_pwin_gain"], 0.05, places=6)
             self.assertEqual(gap["override_samples"], 20)
             self.assertAlmostEqual(gap["non_top1_override_rate"], 1.0, places=6)
-            self.assertEqual(gap["combat_accepted_samples"], 10)
-            self.assertAlmostEqual(gap["clear_rate_lift"], 0.2, places=6)
+            # R2 teacher gap: clear-rate lift covers all phases/actions, not combat only.
+            self.assertEqual(gap["accepted_clear_rate_samples"], 20)
+            self.assertEqual(gap["combat_accepted_samples"], 20)
+            self.assertAlmostEqual(gap["clear_rate_lift"], 0.1, places=6)
             self.assertEqual(gap["tie_score_ratio_samples"], 10)
             self.assertAlmostEqual(gap["tie_score_ratio_lift"], 0.3, places=6)
             self.assertNotIn(

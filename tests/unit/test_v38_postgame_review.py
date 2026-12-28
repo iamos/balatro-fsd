@@ -220,14 +220,14 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
                 return [
                     CandidateRolloutResult(
                         action=candidates[0].action,
-                        scores=np.asarray([0.2, 0.2, 0.2, 0.2]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
+                        scores=np.asarray([0.2] * 32, dtype=np.float64),
+                        statuses=np.asarray([1] * 32, dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[0]),
                     ),
                     CandidateRolloutResult(
                         action=candidates[1].action,
-                        scores=np.asarray([0.9, 0.8, 0.9, 0.8]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
+                        scores=np.asarray([0.9, 0.8] * 16, dtype=np.float64),
+                        statuses=np.asarray([1] * 32, dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[1]),
                     ),
                 ]
@@ -239,7 +239,7 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
         ]
         cfg = ReviewConfig(
             candidates_m=2,
-            rollouts_k=4,
+            rollouts_k=32,
             min_delta_pwin=0.05,
             z_thresh=1.645,
             horizon_play_actions=6,
@@ -252,10 +252,11 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
         self.assertAlmostEqual(review.delta_pwin, 0.65, places=9)
         self.assertEqual(review.best_action.action_type, 3)
         self.assertEqual(received["horizon"], (6, 40, 1234.0))
-        flat = [s for grp in received["seeds"] for s in grp]
-        self.assertEqual(len(flat), 8)
-        self.assertEqual(len(set(flat)), 8)
-        self.assertNotIn("EXIT_TRAIN_0", flat)
+        self.assertEqual(received["seeds"][0], received["seeds"][1])
+        world_seeds = received["seeds"][0]
+        self.assertEqual(len(world_seeds), 32)
+        self.assertEqual(len(set(world_seeds)), 32)
+        self.assertNotIn("EXIT_TRAIN_0", world_seeds)
 
     def test_simulator_is_pure_significance_with_no_sell_heuristic(self) -> None:
         from balatro_fsd.review.postgame_review import CounterfactualSimulator, DecisionView
@@ -278,14 +279,14 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
                 return [
                     CandidateRolloutResult(
                         action=candidates[0].action,
-                        scores=np.asarray([0.20, 0.21, 0.19, 0.20]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
+                        scores=np.asarray([0.20, 0.21] * 16, dtype=np.float64),
+                        statuses=np.asarray([1] * 32, dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[0]),
                     ),
                     CandidateRolloutResult(
                         action=candidates[1].action,
-                        scores=np.asarray([0.44, 0.46, 0.45, 0.45]),
-                        statuses=np.asarray([1, 1, 1, 1], dtype=np.uint8),
+                        scores=np.asarray([0.45, 0.46] * 16, dtype=np.float64),
+                        statuses=np.asarray([1] * 32, dtype=np.uint8),
                         rollout_seed_ids=tuple(rollout_seed_ids[1]),
                     ),
                 ]
@@ -296,7 +297,7 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
         ]
         cfg = ReviewConfig(
             candidates_m=2,
-            rollouts_k=4,
+            rollouts_k=32,
             min_delta_pwin=0.05,
             z_thresh=1.645,
             sell_multi_round_blinds=2,
@@ -308,7 +309,7 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
         self.assertEqual(review.reject_reason, "accepted")
         self.assertEqual(review.best_action.action_type, 13)
 
-    def test_native_backend_uses_combat_multi_only_for_sell_joker_candidates(self) -> None:
+    def test_native_backend_uses_uniform_combat_multi_and_paired_tasks(self) -> None:
         from balatro_fsd.review.postgame_review import DecisionView, NativeClosedLoopBackend
 
         obs = self._public_obs()
@@ -324,7 +325,7 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
             public_obs=obs,
         )
 
-        calls: list[tuple[str, int]] = []
+        calls: list[tuple[str, int, int, int]] = []
 
         class FakeRollout:
             def __init__(self, world_count: int) -> None:
@@ -351,11 +352,21 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
                 horizon_play_actions,
                 horizon_steps,
                 budget_ms,
+                **kwargs,
             ):
-                calls.append((str(mode), int(horizon_steps)))
+                calls.append(
+                    (
+                        str(mode),
+                        int(horizon_steps),
+                        int(n_candidates),
+                        int(k_rollouts),
+                    )
+                )
                 return FakeRollout(int(n_candidates) * int(k_rollouts))
 
-        def _run(cands: list[CandidateSpec], blinds: int, horizon_steps: int = 32) -> tuple[str, int]:
+        def _run(
+            cands: list[CandidateSpec], blinds: int, horizon_steps: int = 32
+        ) -> list[tuple[str, int, int, int]]:
             calls.clear()
             backend = NativeClosedLoopBackend(
                 arena=FakeArena(),
@@ -376,8 +387,10 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
                 horizon_steps=horizon_steps,
                 budget_ms=1000.0,
             )
-            self.assertEqual(len(calls), 1)
-            return calls[0]
+            # One 1-candidate task per candidate (paired CRN k=rollout_k).
+            self.assertEqual(len(calls), len(cands))
+            self.assertTrue(all(c[2] == 1 for c in calls))
+            return list(calls)
 
         cands_with_sell = [
             CandidateSpec(action=PointerAction(3, 0, 3, 0), is_original=True),
@@ -388,21 +401,19 @@ class TestV38FreshRngAndSimulator(unittest.TestCase):
             CandidateSpec(action=PointerAction(4, 0, 5, 0)),
         ]
 
-        mode, steps = _run(cands_with_sell, blinds=2, horizon_steps=32)
-        self.assertEqual(mode, "combat_multi:2")
-        self.assertGreaterEqual(steps, 96)
-
-        mode, steps = _run(cands_with_sell, blinds=3, horizon_steps=32)
-        self.assertEqual(mode, "combat_multi:3")
-        self.assertGreaterEqual(steps, 144)
-
-        mode, steps = _run(cands_no_sell, blinds=2, horizon_steps=32)
-        self.assertEqual(mode, "combat")
-        self.assertEqual(steps, 32)
-
-        mode, steps = _run(cands_with_sell, blinds=1, horizon_steps=32)
-        self.assertEqual(mode, "combat")
-        self.assertEqual(steps, 32)
+        calls = _run(cands_with_sell, blinds=2, horizon_steps=32)
+        self.assertTrue(all(c[0] == "combat_multi:2" for c in calls))
+        self.assertTrue(all(c[1] >= 96 for c in calls))
+        calls = _run(cands_with_sell, blinds=3, horizon_steps=32)
+        self.assertTrue(all(c[0] == "combat_multi:3" for c in calls))
+        self.assertTrue(all(c[1] >= 144 for c in calls))
+        # No SellJoker branch: non-sell candidates use identical uniform protocol.
+        calls = _run(cands_no_sell, blinds=2, horizon_steps=32)
+        self.assertTrue(all(c[0] == "combat_multi:2" for c in calls))
+        self.assertTrue(all(c[1] >= 96 for c in calls))
+        calls = _run(cands_with_sell, blinds=1, horizon_steps=32)
+        self.assertTrue(all(c[0] == "combat_multi:1" for c in calls))
+        self.assertTrue(all(c[1] == 48 for c in calls))
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
@@ -498,27 +509,44 @@ class TestV38InflectionAndCandidates(unittest.TestCase):
         )
         self.assertIsNone(classify_inflection(v_no_drop))
 
-        # Combat panic sell (non-Verdant-Leaf).
-        v_sell = self._view(
+        # R2 action-agnostic extraction: SellJoker action alone is NOT a trigger.
+        v_sell_calm = self._view(
             global_obs=self._global(1, hands_left=4, is_boss=False, boss_key="bl_club"),
             orig_action=PointerAction(13, 0, 0, 0),
         )
-        cls = classify_inflection(v_sell)
-        self.assertIsNotNone(cls)
-        self.assertIn("combat_sell_joker", cls.triggers)
-        self.assertEqual(cls.category, "combat_panic_sell")
+        self.assertIsNone(classify_inflection(v_sell_calm))
 
-        # Verdant Leaf SellJoker must not be labeled combat_panic_sell.
+        # Critical combat triggers on public state, independent of orig action.
+        v_sell_crit = self._view(
+            global_obs=self._global(1, hands_left=1, is_boss=False, boss_key="bl_club"),
+            orig_action=PointerAction(13, 0, 0, 0),
+        )
+        v_play_crit = self._view(
+            global_obs=self._global(1, hands_left=1, is_boss=False, boss_key="bl_club"),
+            orig_action=PointerAction(3, 0, 3, 0),
+        )
+        cls_sell = classify_inflection(v_sell_crit)
+        cls_play = classify_inflection(v_play_crit)
+        self.assertIsNotNone(cls_sell)
+        self.assertIsNotNone(cls_play)
+        assert cls_sell is not None and cls_play is not None
+        self.assertEqual(cls_sell.triggers, cls_play.triggers)
+        self.assertEqual(cls_sell.category, cls_play.category)
+        self.assertEqual(cls_sell.category, "combat_critical")
+        self.assertNotIn("combat_sell_joker", cls_sell.triggers)
+
+        # Verdant Leaf boss row is labeled by public state (boss_blunder), not action.
         v_verdant = self._view(
             global_obs=self._global(
-                1, hands_left=4, is_boss=True, boss_key="bl_final_leaf"
+                1, hands_left=1, is_boss=True, boss_key="bl_final_leaf"
             ),
             orig_action=PointerAction(13, 0, 0, 0),
         )
         cls = classify_inflection(v_verdant)
         self.assertIsNotNone(cls)
+        assert cls is not None
         self.assertNotIn("combat_sell_joker", cls.triggers)
-        self.assertNotEqual(cls.category, "combat_panic_sell")
+        self.assertEqual(cls.category, "boss_blunder")
 
         # Critical combat + lethal PlayHand available -> missed_lethal_discard.
         v_disc = self._view(
@@ -737,7 +765,7 @@ class TestV38InflectionAndCandidates(unittest.TestCase):
         self.assertEqual(pick_slots, {0, 1, 2})
         self.assertIn(12, {c.action.action_type for c in pack_injected})
 
-    def test_candidate_builder_forces_playhand_for_sell_and_discard(self) -> None:
+    def test_candidate_builder_is_action_agnostic_no_forcing(self) -> None:
         at_mask = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 13)
         ent = np.zeros((17,), dtype=np.uint64)
         ent[5] = 1 << 0  # BuyShop slot 0
@@ -775,26 +803,10 @@ class TestV38InflectionAndCandidates(unittest.TestCase):
         self.assertEqual(len(cands), 2)
         self.assertTrue(cands[0].is_original)
         self.assertEqual(cands[0].action, orig)
-        self.assertIn(3, [c.action.action_type for c in cands])
-        # With M=4, the PlayHand candidate should still be present and top-ranked.
-        cands4 = build_policy_candidates(
-            orig_action=orig,
-            lp_type=lp_type,
-            lp_ent=lp_ent,
-            play_logits=play_logits,
-            play_masks=play_masks,
-            play_count=3,
-            disc_logits=disc_logits,
-            disc_masks=disc_masks,
-            disc_count=0,
-            action_type_mask=at_mask,
-            entity_mask=ent,
-            candidates_m=4,
-        )
-        self.assertEqual(len(cands4), 4)
-        self.assertTrue(cands4[0].is_original)
-        self.assertIn(3, [c.action.action_type for c in cands4])
-        # Discard original with no lethal flag still forces a legal PlayHand.
+        # R2: no SellJoker-specific PlayHand forcing; pure top-M policy candidate.
+        self.assertEqual(cands[1].action.action_type, 13)
+        self.assertEqual(cands[1].action.entity_slot, 1)
+        # Original Discard with high policy probability: no forced PlayHand either.
         orig_disc = PointerAction(4, 0, 1, 0)
         lp_type[4] = 5.0
         cands_disc = build_policy_candidates(
@@ -812,7 +824,9 @@ class TestV38InflectionAndCandidates(unittest.TestCase):
             candidates_m=2,
         )
         self.assertEqual(len(cands_disc), 2)
-        self.assertIn(3, [c.action.action_type for c in cands_disc])
+        self.assertTrue(cands_disc[0].is_original)
+        self.assertEqual(cands_disc[0].action, orig_disc)
+        self.assertEqual(cands_disc[1].action.action_type, 13)
 
 
 @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch+numpy required")
@@ -1282,7 +1296,8 @@ class TestV38SmokeCLI(unittest.TestCase):
             with self.subTest(ok=ok):
                 ReviewConfig(sell_multi_round_blinds=ok).validate()
 
-        self.assertTrue(
+        # R2 action-agnostic extraction: panic-sell exemption neutralized.
+        self.assertFalse(
             _passes_min_orig_pwin(
                 0.005,
                 0.01,
@@ -1291,13 +1306,13 @@ class TestV38SmokeCLI(unittest.TestCase):
                 exempt_panic_sell_min_pwin=True,
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             _passes_min_orig_pwin(
                 0.005,
-                0.01,
+                0.04,
                 "combat_panic_sell",
                 min_orig_pwin=0.03,
-                exempt_panic_sell_min_pwin=False,
+                exempt_panic_sell_min_pwin=True,
             )
         )
         self.assertFalse(
