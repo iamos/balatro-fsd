@@ -161,6 +161,10 @@ VERDANT_LEAF_BOSS_KEY = "bl_final_leaf"
 PWIN_DROP_THRESHOLD = -0.15
 SHOP_HIGH_LEVERAGE_DOLLARS = 6
 CRITICAL_COMBAT_HANDS_LEFT = 2
+# Action-agnostic public combat low-win trigger / fair low-win gate scaling.
+LOW_WIN_COMBAT_PWIN_MAX = 0.10
+LOW_WIN_RELATIVE_MIN_DELTA = 0.25
+LOW_WIN_MIN_DELTA_FLOOR = 0.01
 
 CL_RUNNING = 0
 CL_CLEARED = 1
@@ -658,6 +662,17 @@ def _has_legal_entity_buy(public_obs: PublicObs) -> bool:
     return False
 
 
+def has_legal_sell_joker(public_obs: PublicObs) -> bool:
+    """True if the public legal mask exposes any SellJoker entity target."""
+    if np is None:
+        return False
+    action_type = int(POINTER_SELL_JOKER)
+    if not (int(public_obs.action_type_mask) & (1 << action_type)):
+        return False
+    em = np.asarray(public_obs.entity_mask, dtype=np.uint64).reshape(-1)
+    return bool(action_type < em.size and int(em[action_type]) != 0)
+
+
 def has_buyable_joker_pack_voucher(public_obs: PublicObs, dollars: int) -> bool:
     """True if a legal joker/pack/voucher offer is affordable in the public shop."""
     if np is None:
@@ -782,14 +797,17 @@ def classify_inflection(
     is_boss = bool(meta["is_boss"])
     hands_left = int(meta["hands_left"])
     dollars = int(meta["dollars"])
-    active_boss_key = meta.get("active_boss_key")
     orig_type = int(view.orig_action.action_type)
     if phase_idx == 1:  # selecting_hand
-        # R2 action-agnostic gate: trigger only on public combat state, never on
-        # a specific original action type (SellJoker trigger neutralized; the
-        # legacy category label remains available as diagnostic telemetry).
+        # Action-agnostic public-state triggers: never depend on the original
+        # action type. Low-win combat states (including combat SellJoker panic
+        # situations) and critical/boss states remain reachable as inflections.
         if hands_left <= CRITICAL_COMBAT_HANDS_LEFT or is_boss:
             triggers.append("critical_combat")
+        if math.isfinite(float(view.p_win_prob)) and float(
+            view.p_win_prob
+        ) <= LOW_WIN_COMBAT_PWIN_MAX:
+            triggers.append("low_win_combat")
     buyable_shop = False
     if phase_idx == 3:  # shop
         buyable_shop = has_buyable_joker_pack_voucher(obs, dollars)
@@ -805,10 +823,18 @@ def classify_inflection(
         return None
     lethal_play = has_lethal_play_candidate(obs)
     if phase_idx == 1:
+        # Category assignment is action-agnostic too: it depends only on the
+        # public boss state, lethal discard availability, low-win/pwin-drop
+        # state, and public legal SellJoker availability. Verdant Leaf boss
+        # rows remain boss_blunder and are never excluded from judgment.
         if orig_type == POINTER_DISCARD and lethal_play:
             category = CATEGORY_MISSED_LETHAL_DISCARD
         elif is_boss:
             category = CATEGORY_BOSS_BLUNDER
+        elif has_legal_sell_joker(obs) and (
+            "low_win_combat" in triggers or "pwin_drop" in triggers
+        ):
+            category = CATEGORY_COMBAT_PANIC_SELL
         else:
             category = CATEGORY_COMBAT_CRITICAL
     elif phase_idx == 3:
@@ -2244,6 +2270,9 @@ def paired_rollout_gate(
     gate_mode: str = PAIRED_GATE_SPLIT_HALF,
     fallback_full_k_holm: bool = False,
     enable_tie_break: bool = True,
+    low_win_pwin_max: float = LOW_WIN_COMBAT_PWIN_MAX,
+    low_win_relative_min_delta: float = LOW_WIN_RELATIVE_MIN_DELTA,
+    low_win_min_delta_floor: float = LOW_WIN_MIN_DELTA_FLOOR,
     candidate_guard_override: Sequence[bool] | None = None,
 ) -> dict[str, Any]:
     """Full R2 action-agnostic paired CRN gate (split-half + Holm fallback + tie)."""
@@ -2275,6 +2304,21 @@ def paired_rollout_gate(
     if len(guard_flags) != m:
         raise ValueError("candidate_guard_override length must equal M")
     fold_a, fold_b = split_world_folds(public_digest, k)
+    orig_valid = base_valid[oi]
+    orig_pwin_mean = (
+        float(np.mean(arr[oi][orig_valid])) if bool(np.any(orig_valid)) else 0.0
+    )
+    low_win_active = bool(
+        math.isfinite(orig_pwin_mean)
+        and orig_pwin_mean <= max(0.0, float(low_win_pwin_max))
+    )
+    eff_min_delta = float(min_delta_pwin)
+    if low_win_active:
+        rel = max(0.0, float(low_win_relative_min_delta)) * max(
+            0.0, orig_pwin_mean
+        )
+        low_floor = max(0.0, float(low_win_min_delta_floor))
+        eff_min_delta = min(eff_min_delta, max(low_floor, rel))
     cand_rows: list[dict[str, Any]] = []
     for cand in range(m):
         at = None
@@ -2396,7 +2440,7 @@ def paired_rollout_gate(
             return False, "insufficient_pairs"
         if st_b.n_pairs < int(min_pairs_fold):
             return False, "insufficient_pairs"
-        if st_b.mean < float(min_delta_pwin):
+        if st_b.mean < float(eff_min_delta):
             return False, "below_min_delta"
         lcb_ok = bool(
             (st_b.zero_variance and st_b.zero_variance_accept)
@@ -2411,7 +2455,7 @@ def paired_rollout_gate(
             i for i in alt_indices
             if bool(cand_rows[i]["eligible"])
             and math.isfinite(float(cand_rows[i]["delta_full"]))
-            and float(cand_rows[i]["delta_full"]) >= float(min_delta_pwin)
+            and float(cand_rows[i]["delta_full"]) >= float(eff_min_delta)
         ]
         if not candidates:
             return False, None, "insufficient_pairs"
@@ -2491,14 +2535,17 @@ def paired_rollout_gate(
     # Action-agnostic tie-break only when primary was not accepted.
     if bool(enable_tie_break) and not bool(out["accepted_primary"]):
         metric = str(secondary_metric or "score_ratio").strip().lower()
-        if metric == "clear_rate":
-            sec_mat = clear_scores
-            sec_min = float(clear_rate_min_delta)
-        else:
-            sec_mat = secondary_scores
-            sec_min = float(secondary_min_delta)
-        if sec_mat is not None:
-            tie = paired_tie_break_decision(
+
+        def _eval_tie(metric_name: str) -> dict[str, Any] | None:
+            if metric_name == "clear_rate":
+                sec_mat = clear_scores
+                sec_min = float(clear_rate_min_delta)
+            else:
+                sec_mat = secondary_scores
+                sec_min = float(secondary_min_delta)
+            if sec_mat is None:
+                return None
+            tie_local = paired_tie_break_decision(
                 arr,
                 orig_index=oi,
                 public_digest=public_digest,
@@ -2510,19 +2557,38 @@ def paired_rollout_gate(
                 min_pairs_fold=min_pairs_fold,
                 min_nonzero_pairs=min_nonzero_pairs,
             )
-            tie["metric"] = metric
+            tie_local["metric"] = metric_name
             # Guard-overridden candidate cannot win a tie-break.
-            ci = tie.get("candidate_index")
-            if tie.get("applied") and ci is not None and guard_flags[int(ci)]:
-                tie["applied"] = False
-                tie["reason"] = "candidate_guard_override"
-            out["tie_break"] = tie
-        else:
-            out["tie_break"] = {
+            ci = tie_local.get("candidate_index")
+            if (
+                tie_local.get("applied")
+                and ci is not None
+                and guard_flags[int(ci)]
+            ):
+                tie_local["applied"] = False
+                tie_local["reason"] = "candidate_guard_override"
+            return tie_local
+
+        tie = _eval_tie(metric)
+        # Low-win fairness: when the configured metric has no confirmed signal,
+        # evaluate the alternative bounded fixed-denominator metric on the same
+        # split-half/equivalence gate. No action/category condition is used.
+        if low_win_active and (tie is None or not bool(tie.get("applied"))):
+            alt_metric = "clear_rate" if metric != "clear_rate" else "score_ratio"
+            alt_tie = _eval_tie(alt_metric)
+            if alt_tie is not None and bool(alt_tie.get("applied")):
+                alt_tie["fallback_from_metric"] = metric
+                alt_tie["low_win_fair_fallback"] = True
+                tie = alt_tie
+            elif tie is None and alt_tie is not None:
+                tie = alt_tie
+        if tie is None:
+            tie = {
                 "applied": False,
                 "reason": "no_secondary_metric",
                 "metric": metric,
             }
+        out["tie_break"] = tie
     elif bool(enable_tie_break):
         out["tie_break"] = {
             "applied": False,
@@ -2693,6 +2759,10 @@ class ReviewConfig:
     pwin_tie_metric: str = "score_ratio"
     pwin_tie_clear_rate_min_delta: float = 0.0625
     score_ratio_min_delta: float = 0.02
+    # Low-win public-state fairness (action-agnostic: derived from scores only).
+    low_win_pwin_max: float = LOW_WIN_COMBAT_PWIN_MAX
+    low_win_relative_min_delta: float = LOW_WIN_RELATIVE_MIN_DELTA
+    low_win_min_delta_floor: float = LOW_WIN_MIN_DELTA_FLOOR
     # Legacy B1 flags retained for CLI/schema compatibility; CPS aux rescue and
     # CPS quota branches are neutralized by the R2 action-agnostic gate.
     cps_single_blind_aux: bool = False
@@ -2902,6 +2972,31 @@ class ReviewConfig:
             raise ValueError(
                 "score_ratio_min_delta must be finite and >= 0, got "
                 f"{self.score_ratio_min_delta}"
+            )
+        if (
+            not math.isfinite(float(self.low_win_pwin_max))
+            or float(self.low_win_pwin_max) < 0.0
+            or float(self.low_win_pwin_max) > 1.0
+        ):
+            raise ValueError(
+                "low_win_pwin_max must be finite and in [0, 1], got "
+                f"{self.low_win_pwin_max}"
+            )
+        if (
+            not math.isfinite(float(self.low_win_relative_min_delta))
+            or float(self.low_win_relative_min_delta) < 0.0
+        ):
+            raise ValueError(
+                "low_win_relative_min_delta must be finite and >= 0, got "
+                f"{self.low_win_relative_min_delta}"
+            )
+        if (
+            not math.isfinite(float(self.low_win_min_delta_floor))
+            or float(self.low_win_min_delta_floor) < 0.0
+        ):
+            raise ValueError(
+                "low_win_min_delta_floor must be finite and >= 0, got "
+                f"{self.low_win_min_delta_floor}"
             )
         if (
             not math.isfinite(float(self.cps_clear_rate_min_delta))
@@ -3557,6 +3652,9 @@ class CounterfactualSimulator:
             gate_mode=str(cfg.paired_gate_mode),
             fallback_full_k_holm=bool(cfg.paired_fallback_full_k_holm),
             enable_tie_break=bool(cfg.pwin_tie_score_ratio),
+            low_win_pwin_max=float(cfg.low_win_pwin_max),
+            low_win_relative_min_delta=float(cfg.low_win_relative_min_delta),
+            low_win_min_delta_floor=float(cfg.low_win_min_delta_floor),
             candidate_guard_override=candidates_guard_flags,
         )
         gate = paired_rollout_gate(base_matrix, **gate_kwargs)
@@ -3829,11 +3927,18 @@ class CounterfactualSimulator:
                     accepted = False
                     best_idx = orig_idx
                     reject_reason = "best_is_original"
-                else:
+                elif candidates_guard_flags[tie_idx]:
                     accepted = False
+                    best_idx = orig_idx
+                    reject_reason = "candidate_guard_override"
+                else:
+                    # Confirmed split-half tie-break: primary p_win equivalence
+                    # (both folds) + secondary bounded metric gain confirmed on
+                    # fold B with LCB > 0. Emit the action-agnostic correction.
+                    accepted = True
                     best_idx = tie_idx
                     tie_break_applied = True
-                    reject_reason = "tie_break_applied"
+                    reject_reason = "tie_break_accepted"
             else:
                 accepted = False
                 # Keep legacy diagnostic top-pwin best_action for rejected rows.
@@ -5860,27 +5965,31 @@ def assign_review_eb_and_row_weights(
                 )
             else:
                 w_gate = 0.25
-        elif rev.accepted:
-            w_kind = 1.0
-            lcb_b = None
-            selected = prov.get("selected_index")
-            if selected is not None:
-                for r in prov.get("candidates", []) or []:
-                    if int(r.get("candidate_index", -1)) == int(selected):
-                        sb = r.get("stats_b") or {}
-                        lcb_b = sb.get("lcb")
-                        break
-            if lcb_b is None:
-                lcb_b = prov.get("lcb_best", 0.0)
-            w_gate = _clip_linear(float(lcb_b or 0.0) / 0.10, 0.25, 1.0)
         elif rev.tie_break_applied:
             w_kind = 1.0
-            tie = prov.get("tie_break") or {}
-            w_gate = _clip_linear(float(tie.get("secondary_lcb_b") or 0.0) / 0.10, 0.25, 1.0)
+            # Tie-break was confirmed on both split halves (primary equivalence
+            # + secondary LCB > 0); it is a full confirmed anchor weight.
+            w_gate = 1.0
+        elif rev.accepted:
+            w_kind = 1.0
+            # Gate-confirmed split-half correction: full anchor weight. The
+            # gate already enforces fold-B LCB > 0 and effect-size thresholds.
+            w_gate = 1.0
         else:
             w_kind = 1.0
             w_gate = 0.25
         w_eb = float(lam) if enable_eb else 1.0
+        if (
+            (bool(rev.accepted) or bool(rev.tie_break_applied))
+            and float(w_eb) > 0.0
+        ):
+            # EB lambda shrinks candidate effect magnitude (used in GISE
+            # targets), not anchor-row confidence. Using lambda as row weight
+            # collapsed v39b accepted rows to 0.37% weight share because
+            # rejected se=0 rows dominated the MoM tau^2 estimate. Keep a
+            # zero-lambda (degenerate tau=0) row at zero weight for audit
+            # invariant safety.
+            w_eb = 1.0
         w_source = 1.0
         rev.weight_components = {
             "w_kind": float(w_kind),
