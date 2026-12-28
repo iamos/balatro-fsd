@@ -16,8 +16,8 @@
 
 1. **Wave 2 마무리**: `chore/remove-legacy-plr-pingpong` (merged: 2e12695), `compare_checkpoints` 공식 500판 승격 기준 정비
 2. **Wave 3.5**: `chore/vendor-jackdaw-balatro` (merged: a2f5610), LuaJIT 오라클 CI 워크플로우 배선(`scripts/verify_luajit_oracles.py` 준비 완료), `verify_sim2sim_diff.py`
-3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999` (v39b는 Unseen-500 REJECT로 Release 미배포)
-4. **Wave 4**: Tier 2 라이브 PIMC, 15 Decks x 8 Stakes
+3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999` (v39b는 Unseen-500 REJECT로 Release 미배포; v39d positive_mining 확장은 별도 실험)
+4. **Wave 3.9 / Wave 4**: Engine↔Model Zero-Drop 감사(P1 4건·P2 F4~F26), Phase 4 Lua Companion Exporter·TCP NDJSON 데이터 경로, 원클릭 배포·패키징, Tier 2 라이브 PIMC, 15 Decks x 8 Stakes
 
 ## Wave 1 — v39a 안정화 (Python-only)
 
@@ -61,20 +61,28 @@
 - [x] [Rust-rebuild | core-infer] PublicView `from_player_view` 공통 reseed/hydration API + FDR hidden-state 누수 봉합 + opt-in `RecentAnteRing = PublicSnapshotRing<3>` 프리미티브 (WT-E1; commits: `90b15c9`, `d21f507`, `42cfbf2`; merge: 2035d51; FDR restore 실패 fail-safe 폴백 포함)
 - [~] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` 구현·검증 완료 (commit: `d21f507`; merge: 2035d51; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s); `.github/workflows/ci.yml` 워크플로우 배선은 후속
 - [x] [Rust-rebuild | core-infer] Step 2-1 5-way 통합(cleanup/vendor/WT-E1/WT-A/WT-D) + 단일 PGO 빌드·전수 게이트: merges `2e12695`, `a2f5610`, `2035d51`, `4872044`, `332b750`; native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes); bit-exact 20/20, solver signoff PASS, R1/R2 PASS, H3/parity 83 tests OK, Python full suite 677 OK (skipped=1)
-- [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` — 차기 실행 큐 2순위
+- [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` (Phase 4 확정: full PlayerView snapshot 기반 자동 차분 검증) — 차기 실행 큐 2순위
 
 ## Wave 3.8 — v39c Teacher Signal Phase 2 (Python-only, after: v39b)
 
 - [x] [Python-only | review] v39b Seg1..9 학습 완료: Seg9 `converged_stop`, BEST `entity_token_v39b_seg5.pt` (Gold-500 39.8%, mean Ante 5.610, White-100 94.0%); Unseen-500 `186/500 = 37.2%` vs `v39a_seg4` 38.0% (Δ-0.80pp), promotion-gate REJECT (dignity FAIL 3 / growth·aux WARN); GitHub Release v39b 미배포
 - [x] [Python-only | review] v39c exit review window hardening + `RerollBoss` 포함 (feat/v39c-exit-hardening-reroll-boss; commit: `bc84723`; merge: 4872044)
-- [x] [Full-stack | core-infer] v39c 사전 게이트 차단 P1 수정: GRVC sub-window validator 정합화 + positive_mining final cluster pruning (commit: `f0f1a1c`; merge: d6ab669)
+- [x] [Full-stack | core-infer] v39c 사전 게이트 차단 P1 수정: GRVC sub-window validator 정합화 + positive_mining final cluster pruning (commit: `f0f1a1c`; merge: d6ab669; origin/main: 9a1813e)
 - [x] [Python-only | review] v39c 사전 게이트 재검증 PASS: GRVC 1600/400 gap 0.019684, audit PASS (accepted 383/11,800, combat_panic_sell 30, noncombat induced 0.0%, guard override 0.0%); positive_mining 최종 0행(미달 4클러스터 8행 prune) — 현 audit PASS dataset으로 v39c 본 학습 진행
-- [~] [Python-only | review] v39c Seg1..12 학습 (베이스라인 v39a_seg4, `EXIT_TRAIN_18000..19999`, 재사용 GRVC 1600/400 + audit PASS exit dataset, default pwin replay pending 512, dignity-aware BEST guard ON) + 완료 후 Unseen-500 비교 (Release 자동 업로드 금지)
-- [ ] [Python-only | review] v39d: positive_mining 선정량/클러스터 커버리지 확장 (audit min visit 3 / seed support 3 유지, v39c positive final 0행 해결 별도 실험)
+- [~] [Python-only | review] v39c Seg1..12 학습 detached 실행 중 (베이스라인 v39a_seg4, `EXIT_TRAIN_18000..19999`, 재사용 GRVC 1600/400 + audit PASS exit dataset, default pwin replay pending 512, dignity-aware BEST guard ON) + 완료 후 Unseen-500 비교 (Release 자동 업로드 금지; WT-Z 계약 테스트 스위트는 워크트리 QA PASS·v39c 종료 후 머지 대기)
+- [ ] [Python-only | review] v39d: positive_mining 선정량/클러스터 커버리지 확장 (audit min visit 3 / seed support 3 유지; v39c는 clean audit PASS dataset·positive 0행으로 본 학습 진행, v39d는 별도 실험)
+
+## Wave 3.9 — Engine↔Model Zero-Drop 감사 (Full-stack, after: v39c 종료 후 머지 / P2는 v39d 또는 Phase 3/4)
+
+- [ ] [Full-stack | core-infer] Zero-Drop P1 4건(프로덕션 수정 미적용): F1 Idol/Mail-In/Ancient/Castle H3 slots 33..42 hidden RNG leak (WT-Z 메모 확인: `player_view.rs` face-up gate vs `extract.rs:628-635`; 수정 대기), F2 joker public internal counters/targets, F3 pack joker functional stats, F8 Orbital Tag `orbital_hand`
+- [ ] [Full-stack | core-infer] Zero-Drop P2 F4~F26 그룹: 감사 ID별로 추적하며 v39d 또는 Phase 3/4에서 obs version bump + contract tests와 함께 순차 처리 예정 (프로덕션 수정 미적용)
+- [~] [Full-stack | test] WT-Z 계약 테스트 스위트 (commit `2a189e77`, `docs/ZERO_DROP_CONTRACT_NOTES.md`): 워크트리 QA PASS, main 미머지 — v39c 종료 후 머지 대기
 
 ## Wave 4 — 중장기 확장 (after: v39b)
 
 - [ ] [Python-only | live] Tier 2 라이브 PIMC 탐색 (4배속 애니메이션 이내 150~400ms 선택적 롤아웃, 상태 복원 정합성 검증 선행 — PublicView reseed + `RecentAnteRing<3>` 프리미티브 완료: 2035d51) — 차기 실행 큐 4순위
+- [ ] [Full-stack | live] Phase 4 라이브 데이터 경로·통신 아키텍처(확정): BalatroBot v1.5.2 fork 금지·버전 pinned 유지(RPC/기본 UI 제어 위임); 공개 상태(PlayerView) 100%를 자체 초경량 Lua Companion Exporter로 Lua `G` 테이블에서 직접 export(Phase 4 설계 기준선); HTTP polling → persistent localhost TCP NDJSON(event-driven push; fallback: atomic JSON file)을 Phase 4 기본 후보로 채택; full PlayerView snapshot 기반 `verify_sim2sim_diff.py` 자동화
+- [ ] [Python-only | live] 외부 사용자 원클릭 배포·패키징(확정): 전체 repo를 `%AppData%/Balatro/Mods/`에 clone 금지 — 임의 경로 clone + 원클릭 런처가 `mods/BalatroFSD*`만 자동 설치·버전 체크; GitHub Release에 `.pt` + prebuilt Windows `_native.pyd`(PyO3 abi3, `target-cpu=native` 금지, baseline x86-64) + `SHA256SUMS.txt` 동봉; release tag 기반 GitHub Actions(`windows-latest`) 자동 빌드; BalatroBot v1.5.2 호환을 위해 현재 pinned Steamodded(smods)+Lovely 버전 유지
 - [x] [Python-only | review] 승리 런 Ante 2~5 상점 피벗 positive mining (Stage 2B 구현 완료: 128cee9; merge: 7beb384; 공식 ON 및 2세대 검증은 Wave 3.8 v39c)
 - [ ] [Full-stack] 15 Decks x 8 Stakes 사전 격차 감사: Plasma/Painted/Black/Checkered 특수 규칙 및 b_red 하드코딩 점검 (after: v39a Red Deck Gold 40%+ 방향성 확인 후 감사만 착수, 구현은 방법론 고정 후)
 - [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장 — 차기 실행 큐 4순위
