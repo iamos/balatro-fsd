@@ -1749,6 +1749,7 @@ def ppo_update(
         )
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
+    ran_any_minibatch = False
     p_win_replay_batch_device: dict[str, Any] | None = None
 
     for _epoch in range(args.n_epochs):
@@ -1759,6 +1760,7 @@ def ppo_update(
         epoch_stat_rows: list[torch.Tensor] = []
         epoch_grad_norms: list[torch.Tensor] = []
         epoch_finite_flags: list[torch.Tensor] = []
+        epoch_exit_betas: list[float | None] = []
         for start in range(0, n, minibatch_size):
             end = min(n, start + minibatch_size)
             mb_idx = perm[start:end]
@@ -2356,6 +2358,10 @@ def ppo_update(
                 logp_parts.append(logp_act.detach())
                 old_lp_parts.append(old_lp.detach())
 
+            exit_row_ce = zero_s
+            exit_row_acc = zero_s
+            exit_row_present = zero_s
+            exit_row_beta: float | None = None
             if (
                 exit_active
                 and critic_warmup_remaining <= 0
@@ -2401,20 +2407,20 @@ def ppo_update(
                     ),
                 )
                 mb_finite = mb_finite & torch.isfinite(exit_ce_t.detach())
-                exit_acc_val = float(exit_acc_t.detach().item())
                 eff_exit_beta = float(exit_beta)
+                exit_row_ce = exit_ce_t.detach().float()
+                exit_row_acc = exit_acc_t.detach().float()
+                exit_row_present = torch.ones(
+                    (), dtype=torch.float32, device=device
+                )
+                exit_row_beta = eff_exit_beta
                 (eff_exit_beta * exit_ce_t).backward()
-                exit_ce_losses.append(float(exit_ce_t.detach().item()))
-                exit_accs.append(exit_acc_val)
-                exit_eff_betas.append(eff_exit_beta)
 
             grad_norm_t = _fast_clip_grad_norm_(
                 model.parameters(), args.max_grad_norm, device=device
             ).detach()
-            if end >= n:
-                with torch.no_grad():
-                    last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
             optimizer.step()
+            ran_any_minibatch = True
             if warmup_active:
                 critic_warmup_remaining -= 1
                 if critic_warmup_remaining <= 0:
@@ -2469,13 +2475,17 @@ def ppo_update(
                     stat_sums.get("val_calib", zero_s).float(),
                     stat_sums.get("aux_surv", zero_s).float(),
                     stat_sums.get("p_win", zero_s).float(),
+                    exit_row_ce.float(),
+                    exit_row_acc.float(),
+                    exit_row_present.float(),
                 ]
             )
             epoch_stat_rows.append(row_t)
             epoch_grad_norms.append(grad_norm_t.float())
             epoch_finite_flags.append(mb_finite)
+            epoch_exit_betas.append(exit_row_beta)
 
-        # Single device->host sync per epoch (stats + grad norms + finite flag together).
+        # Single device->host sync per epoch (stats + exit scalars + grad norms + finite flag).
         if epoch_stat_rows:
             epoch_stats_t = torch.stack(epoch_stat_rows, dim=0)
             epoch_gnorms_t = torch.stack(epoch_grad_norms, dim=0).unsqueeze(1)
@@ -2485,13 +2495,16 @@ def ppo_update(
                 .cpu()
                 .numpy()
             )
-            stats_np = packed_np[:, :-2]
+            stats_np = packed_np[:, :19]
+            exit_ce_np = packed_np[:, 19]
+            exit_acc_np = packed_np[:, 20]
+            exit_present_np = packed_np[:, 21]
             gnorms_np = packed_np[:, -2]
             finite_ok = bool((packed_np[:, -1] > 0.5).all())
             if not finite_ok:
                 raise RuntimeError("Non-finite PPO loss detected in epoch")
             last_grad_norm = float(gnorms_np[-1])
-            for r in stats_np:
+            for row_i, r in enumerate(stats_np):
                 policy_losses.append(float(r[0]))
                 value_losses.append(float(r[1]))
                 entropy_losses.append(float(r[2]))
@@ -2515,6 +2528,13 @@ def ppo_update(
                 val_calib_losses.append(float(r[16]))
                 aux_surv_losses.append(float(r[17]))
                 p_win_losses.append(float(r[18]))
+                if exit_present_np[row_i] > 0.5:
+                    exit_ce_losses.append(float(exit_ce_np[row_i]))
+                    exit_accs.append(float(exit_acc_np[row_i]))
+                    row_beta = epoch_exit_betas[row_i]
+                    exit_eff_betas.append(
+                        float(row_beta) if row_beta is not None else 0.0
+                    )
             epoch_approx = [float(r[10]) for r in stats_np]
         else:
             epoch_approx = []
@@ -2525,6 +2545,12 @@ def ppo_update(
             epoch_approx_kls.append(epoch_approx_mean)
             if args.target_kl is not None and epoch_approx_mean > 1.5 * args.target_kl:
                 break
+
+    # Only the last executed epoch's pre-step gradients are reported; compute once
+    # after the loop (including target_kl early breaks) instead of every epoch.
+    if ran_any_minibatch:
+        with torch.no_grad():
+            last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
 
     def _mean(xs: list[float]) -> float:
         return round(float(np.mean(xs)), 6) if xs else 0.0
