@@ -287,6 +287,40 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--use-v41-cls-readout",
+        action="store_true",
+        help=(
+            "Enable v41-1 multi-level CLS+mean_pool readout residual head "
+            "(default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--v41-cls-readout-init-std",
+        type=float,
+        default=None,
+        help=(
+            "Initialization std for v41_cls_readout_proj weight (default None uses "
+            "model default; 0.0 provides 0-shock warm-start from legacy checkpoints)."
+        ),
+    )
+    parser.add_argument(
+        "--use-v41-new-feature-adapter",
+        action="store_true",
+        help=(
+            "Enable v41-1 direct residual adapters for v10/v11 appended feature "
+            "columns (default OFF)."
+        ),
+    )
+    parser.add_argument(
+        "--v41-new-feature-init-std",
+        type=float,
+        default=None,
+        help=(
+            "Initialization std for v41 direct new-feature adapter weights "
+            "(default None uses model default; 0.0 provides 0-shock warm-start)."
+        ),
+    )
+    parser.add_argument(
         "--use-mc-pwin-advantage",
         action="store_true",
         help=(

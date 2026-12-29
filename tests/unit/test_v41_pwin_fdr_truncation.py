@@ -357,6 +357,73 @@ class TestPwinFdrReplayMasking(unittest.TestCase):
         # Only the unweighted row 0 (target 1) contributes: grad = -0.5.
         self.assertAlmostEqual(float(bias_grad.item()), -0.5, places=5)
 
+    def test_replay_weights_subsample_truncation_and_duplicate_envs(self) -> None:
+        from balatro_fsd.training.policy_math import PwinReplayCache
+        from balatro_fsd.training.ppo_trainer import (
+            _prepare_pwin_replay_batch_cpu,
+            pwin_replay_emitted_weights,
+        )
+
+        model = self._make_model()
+        def _mk_block(n_rows: int) -> dict[str, np.ndarray]:
+            blk = {
+                "global": np.zeros((n_rows, model.global_token_dim), dtype=np.float32),
+                "cat_ids": np.zeros(
+                    (n_rows, model.token_seq_len - 1, len(model.cat_fields)),
+                    dtype=np.int32,
+                ),
+                "pad_mask": np.zeros((n_rows, model.token_seq_len), dtype=bool),
+            }
+            for name in model.token_groups:
+                blk[f"group.{name}"] = np.zeros(
+                    (n_rows, model.group_max_slots[name], model.group_dims[name]),
+                    dtype=np.float32,
+                )
+            return blk
+
+        # total=10 > max_replay_rows=4, with duplicate env ID 0 in settled_envs.
+        cache = PwinReplayCache(2, max_pending_per_env=16, max_replay_rows=4)
+        cache.append_env(0, _mk_block(6))
+        cache.append_env(1, _mk_block(4))
+        settled_envs = np.asarray([0, 0, 1], dtype=np.int64)
+        settled_targets = np.asarray([1.0, 0.0, 0.0], dtype=np.float32)
+        weights = pwin_replay_emitted_weights(
+            cache,
+            settled_envs,
+            {0: False, 1: True},
+            fdr_mix_ratio=0.25,
+        )
+        replay_np = cache.consume_chunk(
+            settled_envs=settled_envs,
+            settled_targets=settled_targets,
+            discarded_envs=np.asarray([], dtype=np.int64),
+        )
+        self.assertIsNotNone(weights)
+        self.assertIsNotNone(replay_np)
+        assert weights is not None and replay_np is not None
+        self.assertEqual(len(weights), len(replay_np["targets"]))
+        self.assertEqual(len(weights), 4)
+        batch = _prepare_pwin_replay_batch_cpu(
+            replay_np, model, row_weights=weights
+        )
+        self.assertEqual(int(batch["weights"].shape[0]), 4)
+
+    def test_classify_param_module_v41_readout_and_adapters(self) -> None:
+        from balatro_fsd.training.ppo_trainer import _classify_param_module
+
+        self.assertEqual(
+            _classify_param_module("v41_cls_readout_ln.weight"), "readout"
+        )
+        self.assertEqual(
+            _classify_param_module("v41_cls_readout_proj.weight"), "readout"
+        )
+        self.assertEqual(
+            _classify_param_module("new_feat_group_projs.jokers.weight"), "encoder"
+        )
+        self.assertEqual(
+            _classify_param_module("new_feat_global_proj.weight"), "encoder"
+        )
+
     def test_cli_flag_wiring_default_off(self) -> None:
         from balatro_fsd.cli_presets import effective_config_json
         from balatro_fsd.training.ppo_trainer import validate_wth_cli_args
