@@ -60,7 +60,15 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     SHOP_REROLL_CAP,
     apply_shop_reroll_guard,
 )
+from balatro_fsd.bridge.connection_state_machine import (
+    DEFAULT_RPC_DEAD_TIMEOUT_S,
+    BridgeHealthMachine,
+    BridgeHealthSnapshot,
+    BridgeHealthState,
+    HealthAction,
+)
 from balatro_fsd.bridge.live_state_source import (
+    STATE_SOURCE_BALATROBOT,
     STATE_SOURCE_EXPORTER,
     LiveStateSource,
     LiveStateUnavailableError,
@@ -70,6 +78,13 @@ from balatro_fsd.bridge.player_view_adapter import (
     PlayerViewAdapter,
     extract_fsd_meta,
     sanitize_public_player_view,
+)
+from balatro_fsd.bridge.phase_state_machine import (
+    InFlightStatus,
+    InFlightTransition,
+    SessionPhase,
+    normalize_session_phase,
+    validate_phase_transition,
 )
 from balatro_fsd.bridge.protocol import parse_json_strict, reject_json_constant
 from balatro_fsd.live.agent_fsm import (
@@ -131,6 +146,7 @@ GAME_CLOSED_WATCHDOG_S = 10.0
 GAME_CLOSED_PROBE_INTERVAL_S = 0.5
 GAME_CLOSED_PROBE_TIMEOUT_S = 0.25
 RPC_ONLY_DISCONNECT_GRACE_S = 5.0
+RPC_DEAD_TIMEOUT_S = DEFAULT_RPC_DEAD_TIMEOUT_S
 RESTART_START_ERROR_MAX_RETRIES = 3
 WAITING_FOR_RUN_STATE = "WAITING_FOR_RUN"
 _ACTIVE_SNAPSHOT_PHASES = frozenset(
@@ -178,6 +194,18 @@ def _record_active_live_logger_unhandled(exc_info: Any) -> None:
 
 class _GameClosedExit(Exception):
     """Internal clean-exit signal when both game endpoints stay unreachable."""
+
+
+class _RpcDeadExit(Exception):
+    """Internal clean-exit signal when RPC stays dead but game exporter is alive."""
+
+    def __init__(self, snapshot: BridgeHealthSnapshot) -> None:
+        super().__init__("RPC unreachable while game exporter alive")
+        self.snapshot = snapshot
+        self.elapsed_s = snapshot.rpc_down_elapsed_s
+        self.rpc_ok = snapshot.rpc_ok
+        self.exporter_ok = snapshot.exporter_ok
+        self.both_unreachable = snapshot.both_unreachable
 
 
 def _is_start_viewed_back_error(exc: BaseException) -> bool:
@@ -337,7 +365,12 @@ def _round_eval_cash_block_reason(
 
 
 class GameClosedWatchdog:
-    """Detect a closed Balatro game when both RPC and exporter stay unreachable."""
+    """Compatibility wrapper around :class:`BridgeHealthMachine` (game-closed).
+
+    Retains the legacy ``probe`` tuple API and reachability anchor semantics
+    while delegating state, timers, and transition logic to the shared health
+    state machine.
+    """
 
     def __init__(
         self,
@@ -347,60 +380,75 @@ class GameClosedWatchdog:
         threshold_s: float = GAME_CLOSED_WATCHDOG_S,
         probe_interval_s: float = GAME_CLOSED_PROBE_INTERVAL_S,
     ) -> None:
-        self._probe_fn = probe_fn
         self._clock = clock_fn or (lambda: time.monotonic())
-        self.threshold_s = max(0.0, float(threshold_s))
-        self.probe_interval_s = max(0.0, float(probe_interval_s))
+        self._machine = BridgeHealthMachine(
+            probe_fn=probe_fn,
+            clock_fn=self._clock,
+            game_closed_timeout_s=threshold_s,
+            probe_interval_s=probe_interval_s,
+            exit_on_disconnect=False,
+            legacy_reachable_anchor=True,
+        )
+        self.threshold_s = self._machine.game_closed_timeout_s
+        self.probe_interval_s = self._machine.probe_interval_s
         self.last_reachable_at = float(self._clock())
         self.last_probe_at: float | None = None
         self.last_rpc_reachable: bool | None = None
         self.last_exporter_reachable: bool | None = None
-        self.closed = False
+        self._closed_latched = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed_latched
 
     def mark_reachable(self, now: float | None = None) -> None:
-        current = float(self._clock()) if now is None else float(now)
-        self.last_reachable_at = current
+        self._machine.mark_reachable(now=now)
+        self.last_reachable_at = float(self._clock()) if now is None else float(now)
 
     def probe(
         self, *, now: float | None = None, force: bool = False
     ) -> tuple[bool, bool, bool, bool]:
-        current = float(self._clock()) if now is None else float(now)
-        if (
-            not force
-            and self.last_probe_at is not None
-            and current >= self.last_probe_at
-            and (current - self.last_probe_at) < self.probe_interval_s
-        ):
-            both = (
-                self.last_rpc_reachable is False
-                and self.last_exporter_reachable is False
-            )
-            return False, bool(self.last_rpc_reachable), bool(self.last_exporter_reachable), both
-        try:
-            result = self._probe_fn()
-            rpc_ok = bool(result[0])
-            exporter_ok = bool(result[1])
-        except Exception:  # noqa: BLE001
-            rpc_ok = False
-            exporter_ok = False
-        current = float(self._clock()) if now is None else float(now)
-        self.last_probe_at = current
-        self.last_rpc_reachable = rpc_ok
-        self.last_exporter_reachable = exporter_ok
-        if rpc_ok or exporter_ok:
+        snapshot = self._machine.probe(now=now, force=force)
+        self.last_probe_at = self._machine.last_probe_at
+        self.last_rpc_reachable = snapshot.rpc_ok
+        self.last_exporter_reachable = snapshot.exporter_ok
+        if snapshot.checked and (snapshot.rpc_ok or snapshot.exporter_ok):
+            current = float(self._clock()) if now is None else float(now)
             self.last_reachable_at = current
-        both_unreachable = not rpc_ok and not exporter_ok
-        if both_unreachable and (current - self.last_reachable_at) >= self.threshold_s:
-            self.closed = True
-        return True, rpc_ok, exporter_ok, both_unreachable
+        if snapshot.action is HealthAction.EXIT_GAME_CLOSED:
+            self._closed_latched = True
+        return (
+            snapshot.checked,
+            snapshot.rpc_ok,
+            snapshot.exporter_ok,
+            snapshot.both_unreachable,
+        )
 
     def is_closed(self, *, now: float | None = None, force: bool = False) -> bool:
-        _checked, _rpc_ok, _exporter_ok, both = self.probe(now=now, force=force)
-        if both and not self.closed:
-            current = float(self._clock()) if now is None else float(now)
-            if (current - self.last_reachable_at) >= self.threshold_s:
-                self.closed = True
-        return self.closed
+        self.probe(now=now, force=force)
+        return self._closed_latched
+
+
+def _resolve_rpc_dead_timeout_s(args: Any) -> float:
+    """Resolve ``T_rpc_dead`` while preserving legacy watchdog flag coupling.
+
+    ``--rpc-dead-timeout-s`` always wins. Otherwise the default is 15.0 s; a
+    legacy ``--game-closed-watchdog-s`` override below/above the default keeps
+    the old 0.5-5.0 s RPC-only grace mapping used by existing launch wrappers.
+    """
+    explicit = getattr(args, "rpc_dead_timeout_s", None)
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    threshold_s = float(
+        getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
+    )
+    if threshold_s != GAME_CLOSED_WATCHDOG_S:
+        # Legacy wrappers overrode --game-closed-watchdog-s and expected the old
+        # 0.5..5.0s RPC-only grace coupling; keep that bounded compatibility.
+        if threshold_s > 0.0:
+            return max(0.5, min(RPC_ONLY_DISCONNECT_GRACE_S, threshold_s))
+        return RPC_ONLY_DISCONNECT_GRACE_S
+    return RPC_DEAD_TIMEOUT_S
 
 
 _ACTIVE_PHASE_TO_RAW_STATE = {
@@ -569,7 +617,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=GAME_CLOSED_WATCHDOG_S,
         help=(
             "Exit cleanly when both BalatroBot RPC and exporter endpoints are "
-            "continuously unreachable for this many seconds (default: 10.0)."
+            "continuously unreachable for this many seconds (default: 10.0). "
+            "Legacy non-default overrides also cap the RPC-only recovery grace "
+            "used when --rpc-dead-timeout-s is not given."
+        ),
+    )
+    parser.add_argument(
+        "--rpc-dead-timeout-s",
+        type=float,
+        default=None,
+        help=(
+            "With --exit-on-disconnect, exit cleanly after RPC stays unreachable "
+            "while the game exporter remains alive for this many seconds "
+            f"(default: {RPC_DEAD_TIMEOUT_S:.1f}). Explicit values override the "
+            "legacy --game-closed-watchdog-s RPC-grace coupling."
         ),
     )
     parser.add_argument(
@@ -664,13 +725,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exit-on-disconnect",
         action="store_true",
-        help="Exit cleanly (code 0) after --disconnect-threshold consecutive RPC failures.",
+        help=(
+            "Exit cleanly (code 0) after bounded health-state timers: "
+            "--rpc-dead-timeout-s when RPC stays unreachable while the exporter "
+            "is alive, or --game-closed-watchdog-s when both endpoints stay "
+            "unreachable."
+        ),
     )
     parser.add_argument(
         "--disconnect-threshold",
         type=int,
         default=5,
-        help="Consecutive RPC failures before exiting when --exit-on-disconnect is set (default: 5).",
+        help=(
+            "Deprecated compatibility flag (accepted and validated as >= 1; "
+            "default: 5). Runtime exit timing is governed by the time-bounded "
+            "--rpc-dead-timeout-s and --game-closed-watchdog-s health-state timers."
+        ),
     )
     parser.add_argument(
         "--single-instance-lock",
@@ -1960,8 +2030,9 @@ def _restart_run(
     min_poll_interval_s: float = 0.0,
     transition_state: TransitionState | None = None,
     abort_check: Callable[[], str | None] | None = None,
+    from_phase: SessionPhase | str | None = None,
 ) -> bool:
-    """Safely restart via ``menu()`` -> stable MENU polls + cooldown -> ``start()``.
+    """Safely restart via ``GAME_OVER -> MENU(settle) -> BLIND_SELECT``.
 
     coder/balatrobot v1.5.2 ``endpoints/start.lua`` unconditionally calls
     ``G.GAME.viewed_back:change_to()`` after ``setup_run()``. Current Steamodded
@@ -1971,8 +2042,10 @@ def _restart_run(
     require consecutive ``MENU`` gamestate polls + menu cooldown before calling
     start so GAME_OVER/menu transitions cannot overlap start(); callers still
     recover from a transient viewed_back failure via bounded menu re-settle
-    retries. Returns ``False`` when blocked by an in-progress or post-start
-    cooldown transition (no RPC sent).
+    retries. The canonical SM-1 phase table validates the two-step
+    ``GAME_OVER -> MENU -> BLIND_SELECT`` chain (direct ``GAME_OVER ->
+    BLIND_SELECT`` restart is forbidden). Returns ``False`` when blocked by an
+    in-progress or post-start cooldown transition (no RPC sent).
     """
     deck_norm = normalize_deck_for_start(deck)
     stake_norm = normalize_stake_for_start(stake)
@@ -1980,6 +2053,15 @@ def _restart_run(
         raise ValueError(
             f"invalid deck/stake for restart start RPC: deck={deck!r} stake={stake!r}"
         )
+    source_phase: SessionPhase | None = None
+    if from_phase is not None:
+        source_phase = normalize_session_phase(from_phase)
+        if source_phase is None:
+            raise ValueError(f"unsupported restart from_phase: {from_phase!r}")
+        if source_phase is SessionPhase.GAME_OVER and not validate_phase_transition(
+            source_phase, SessionPhase.MENU
+        ):
+            raise ValueError("SM-1 requires GAME_OVER -> MENU restart transition")
     state = transition_state
 
     def _cancelled(reason: str) -> bool:
@@ -1995,6 +2077,18 @@ def _restart_run(
             if reason:
                 return _cancelled(reason)
         t_menu = time.monotonic()
+        required_stable = max(1, int(menu_stable_polls))
+        min_cooldown = max(0.0, float(menu_cooldown_s))
+        deadline = t_menu + max(float(menu_timeout_s), min_cooldown + 0.001)
+        menu_transition = InFlightTransition()
+        if source_phase is SessionPhase.GAME_OVER:
+            menu_transition.begin(
+                "menu",
+                source_phase,
+                (SessionPhase.MENU,),
+                ttl_s=max(0.001, deadline - t_menu),
+                now=t_menu,
+            )
         try:
             client.menu()
         except BalatroBotRPCError as exc:
@@ -2002,11 +2096,10 @@ def _restart_run(
             if "INVALID_STATE" not in err_name and exc.code != -32002:
                 raise
 
-        required_stable = max(1, int(menu_stable_polls))
-        min_cooldown = max(0.0, float(menu_cooldown_s))
-        deadline = t_menu + max(float(menu_timeout_s), min_cooldown + 0.001)
         stable_count = 0
         in_menu = False
+        menu_transition_matched = source_phase is not SessionPhase.GAME_OVER
+        menu_transition_timed_out = False
         while True:
             if state is not None and not state.transition_in_progress:
                 return False
@@ -2016,14 +2109,71 @@ def _restart_run(
                     return _cancelled(reason)
             gs = client.gamestate()
             cur_state = raw_gamestate_state(gs)
+            now = time.monotonic()
+            observed_phase = normalize_session_phase(cur_state)
+            if source_phase is None and observed_phase is not None:
+                if observed_phase is not SessionPhase.MENU:
+                    source_phase = observed_phase
+                    if source_phase is SessionPhase.GAME_OVER:
+                        if not validate_phase_transition(
+                            source_phase, SessionPhase.MENU
+                        ):
+                            raise ValueError(
+                                "SM-1 requires GAME_OVER -> MENU restart transition"
+                            )
+                        menu_transition.begin(
+                            "menu",
+                            source_phase,
+                            (SessionPhase.MENU,),
+                            ttl_s=max(0.001, deadline - now),
+                            now=now,
+                        )
+                        menu_transition_matched = False
+            if (
+                source_phase is SessionPhase.GAME_OVER
+                and observed_phase is not None
+                and observed_phase is not SessionPhase.MENU
+                and observed_phase is not SessionPhase.GAME_OVER
+                and not validate_phase_transition(source_phase, observed_phase)
+            ):
+                if is_active_run_raw_state(cur_state):
+                    # Preserve existing manual-run cancellation telemetry while
+                    # enforcing the SM-1 GAME_OVER -> MENU-only edge.
+                    return _cancelled("manual_run_detected")
+                return _cancelled(
+                    "invalid_phase_transition:"
+                    f"{source_phase.value}->{observed_phase.value}"
+                )
             if is_active_run_raw_state(cur_state):
                 return _cancelled("manual_run_detected")
+            if menu_transition.active and observed_phase is not None:
+                status = menu_transition.observe(observed_phase, gs, now=now)
+                if status is InFlightStatus.MATCHED:
+                    if (
+                        source_phase is SessionPhase.GAME_OVER
+                        and not validate_phase_transition(
+                            SessionPhase.GAME_OVER, SessionPhase.MENU
+                        )
+                    ):
+                        raise ValueError(
+                            "SM-1 requires GAME_OVER -> MENU restart transition"
+                        )
+                    menu_transition_matched = True
+                elif status is InFlightStatus.TIMED_OUT:
+                    menu_transition_timed_out = True
+                    break
             if cur_state == "MENU":
                 stable_count += 1
             else:
                 stable_count = 0
-            now = time.monotonic()
-            if stable_count >= required_stable and (now - t_menu) >= min_cooldown:
+            if (
+                stable_count >= required_stable
+                and (now - t_menu) >= min_cooldown
+                and (
+                    source_phase is not SessionPhase.GAME_OVER
+                    or menu_transition_matched
+                )
+            ):
                 in_menu = True
                 break
             if now >= deadline:
@@ -2036,16 +2186,32 @@ def _restart_run(
                 time.sleep(min(0.01, remaining))
 
         if not in_menu:
+            if menu_transition_timed_out:
+                raise BalatroBotTransportError(
+                    "SM-1 GAME_OVER -> MENU transition timed out before start()"
+                )
             raise BalatroBotTransportError(
                 f"timed out waiting for {required_stable} stable MENU poll(s) + "
                 f"{min_cooldown:.2f}s cooldown after {menu_timeout_s:.1f}s before start()"
             )
+        if source_phase is SessionPhase.GAME_OVER:
+            if not menu_transition_matched:
+                raise BalatroBotTransportError(
+                    "SM-1 GAME_OVER -> MENU transition was not matched before start()"
+                )
+            if not validate_phase_transition(
+                SessionPhase.GAME_OVER, SessionPhase.MENU
+            ):
+                raise ValueError("SM-1 requires settled MENU after GAME_OVER")
+        menu_transition.clear()
         if abort_check is not None:
             reason = abort_check()
             if reason:
                 return _cancelled(reason)
         if state is not None and state.in_post_start_cooldown():
             return False
+        if not validate_phase_transition(SessionPhase.MENU, SessionPhase.BLIND_SELECT):
+            raise ValueError("SM-1 requires MENU -> BLIND_SELECT start transition")
         client.start(deck=deck_norm, stake=stake_norm, seed=seed)
         if state is not None:
             state.mark_started()
@@ -2844,6 +3010,10 @@ def run_agent(argv: list[str] | None = None) -> int:
         _validate_float_arg(
             "--game-closed-watchdog-s", args.game_closed_watchdog_s, positive=False
         )
+        if args.rpc_dead_timeout_s is not None:
+            _validate_float_arg(
+                "--rpc-dead-timeout-s", args.rpc_dead_timeout_s, positive=False
+            )
         _validate_float_arg(
             "--restart-retry-base-s", args.restart_retry_base_s, positive=True
         )
@@ -3054,8 +3224,6 @@ def _run_agent_locked(
     losses = 0
     auto_restart = bool(args.auto_restart)
     paused = bool(args.start_paused)
-    consecutive_disconnects = 0
-    disconnect_threshold = int(args.disconnect_threshold)
     exit_on_disconnect = bool(args.exit_on_disconnect)
     last_state_fp: str | None = None
     rejected_actions: set[str] = set()
@@ -3114,7 +3282,6 @@ def _run_agent_locked(
     log_prev_is_start: bool | None = None
     log_last_phase: str | None = None
     consecutive_action_recovery_failures = 0
-    rpc_only_down_since: float | None = None
     disconnect_wait_log_key: str | None = None
     startup_transition_attempted = False
     repeat_last_run = bool(getattr(args, "repeat_last_run", False))
@@ -3637,6 +3804,7 @@ def _run_agent_locked(
                 return "cancelled_control"
             try:
                 gs = client.gamestate()
+                _note_rpc_success()
             except (
                 BalatroBotRPCError,
                 BalatroBotTransportError,
@@ -3707,6 +3875,7 @@ def _run_agent_locked(
                 ),
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
+                from_phase=raw_state,
             )
         except (
             BalatroBotRPCError,
@@ -3874,6 +4043,7 @@ def _run_agent_locked(
         last_state_fp = None
         rejected_actions.clear()
         denied_consumable_actions.clear()
+        _note_rpc_success()
         print(
             f"[balatrobot] auto-restarted run deck={deck} stake={stake} "
             f"(W={wins}/L={losses}).",
@@ -3979,7 +4149,9 @@ def _run_agent_locked(
             f"fallback_to_balatrobot={live_state_source.fallback_to_balatrobot}"
         )
 
-    def _watchdog_probe_fn() -> tuple[bool, bool]:
+    rpc_call_failure_latched = False
+
+    def _raw_watchdog_probe() -> tuple[bool, bool]:
         return _probe_game_reachability(
             url=str(getattr(args, "url", "")),
             exporter_host=str(getattr(args, "exporter_host", "127.0.0.1")),
@@ -3989,107 +4161,86 @@ def _run_agent_locked(
             connect_probe=_tcp_probe_host_port,
         )
 
-    watchdog = GameClosedWatchdog(
+    def _watchdog_probe_fn() -> tuple[bool, bool]:
+        rpc_ok, exporter_ok = _raw_watchdog_probe()
+        if rpc_call_failure_latched:
+            rpc_ok = False
+        return rpc_ok, exporter_ok
+
+    rpc_dead_timeout_s = _resolve_rpc_dead_timeout_s(args)
+    game_closed_timeout_s = float(
+        getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
+    )
+    health_machine = BridgeHealthMachine(
         probe_fn=_watchdog_probe_fn,
         clock_fn=lambda: time.monotonic(),
-        threshold_s=float(
-            getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
-        ),
+        rpc_dead_timeout_s=rpc_dead_timeout_s,
+        game_closed_timeout_s=game_closed_timeout_s,
+        exit_on_disconnect=exit_on_disconnect,
         probe_interval_s=GAME_CLOSED_PROBE_INTERVAL_S,
     )
 
-    def _watchdog_tick(*, force: bool = False) -> tuple[bool, bool, bool]:
-        _checked, rpc_ok, exporter_ok, both_unreachable = watchdog.probe(force=force)
-        if watchdog.closed:
-            raise _GameClosedExit(
-                "BalatroBot RPC and exporter endpoints unreachable for "
-                f">={watchdog.threshold_s:.1f}s"
-            )
-        return rpc_ok, exporter_ok, both_unreachable
-
-    def _watchdog_mark_reachable() -> None:
-        watchdog.mark_reachable()
-
-    def _rpc_only_disconnect_grace_s() -> float:
-        threshold_s = float(
-            getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
-        )
-        if threshold_s > 0.0:
-            return max(0.5, min(RPC_ONLY_DISCONNECT_GRACE_S, threshold_s))
-        return RPC_ONLY_DISCONNECT_GRACE_S
-
-    def _track_rpc_only_disconnect(
-        *, rpc_ok: bool, exporter_ok: bool, both_unreachable: bool
-    ) -> tuple[bool, float]:
-        nonlocal rpc_only_down_since
-        if not rpc_ok and exporter_ok and not both_unreachable:
-            now_mono = time.monotonic()
-            if rpc_only_down_since is None:
-                rpc_only_down_since = now_mono
-            elapsed = max(0.0, now_mono - rpc_only_down_since)
-            if (
-                exit_on_disconnect
-                and consecutive_disconnects >= disconnect_threshold
-                and elapsed >= _rpc_only_disconnect_grace_s()
-            ):
-                return True, elapsed
-            return False, elapsed
-        rpc_only_down_since = None
-        return False, 0.0
-
-    def _log_disconnect_wait_once(key: str, message: str) -> None:
+    def _log_health_once(snapshot: BridgeHealthSnapshot) -> None:
         nonlocal disconnect_wait_log_key
+        key = snapshot.state.value
         if disconnect_wait_log_key == key:
             return
         disconnect_wait_log_key = key
-        print(message, flush=True)
+        print(health_machine.diagnostic_message(now=None), flush=True)
 
-    def _log_disconnect_wait_state(
-        *, rpc_ok: bool, exporter_ok: bool, both_unreachable: bool
-    ) -> None:
-        if both_unreachable:
-            key = "both_unreachable"
-            message = (
-                "[balatrobot] disconnected "
-                f"{consecutive_disconnects} consecutive times; waiting for game "
-                "watchdog recovery "
-                f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
-                f"both_unreachable={both_unreachable})."
-            )
-        elif not rpc_ok and exporter_ok:
-            key = "rpc_only"
-            message = (
-                "[balatrobot] disconnected "
-                f"{consecutive_disconnects} consecutive times; RPC unreachable "
-                "while exporter reachable "
-                f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
-                f"both_unreachable={both_unreachable}); waiting up to "
-                f"{_rpc_only_disconnect_grace_s():.1f}s for RPC recovery."
-            )
+    def _handle_health_snapshot(snapshot: BridgeHealthSnapshot) -> None:
+        nonlocal disconnect_wait_log_key
+        if snapshot.state is BridgeHealthState.CONNECTED:
+            disconnect_wait_log_key = None
+        elif snapshot.state is BridgeHealthState.EXPORTER_DEGRADED:
+            _log_health_once(snapshot)
         else:
-            key = f"probe:{rpc_ok}:{exporter_ok}:{both_unreachable}"
-            message = (
-                "[balatrobot] disconnected "
-                f"{consecutive_disconnects} consecutive times "
-                f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
-                f"both_unreachable={both_unreachable})."
+            _log_health_once(snapshot)
+            _emit_hud("DISCONNECTED")
+        if snapshot.action is HealthAction.EXIT_RPC_DEAD:
+            raise _RpcDeadExit(snapshot)
+        if snapshot.action is HealthAction.EXIT_GAME_CLOSED:
+            raise _GameClosedExit(
+                "BalatroBot RPC and exporter endpoints unreachable for "
+                f">={health_machine.game_closed_timeout_s:.1f}s"
             )
-        _log_disconnect_wait_once(key, message)
 
-    def _exit_on_rpc_recovery_timeout(
+    def _watchdog_tick(
+        *, force: bool = False, now: float | None = None
+    ) -> BridgeHealthSnapshot:
+        snapshot = health_machine.probe(now=now, force=force)
+        _handle_health_snapshot(snapshot)
+        return snapshot
+
+    def _note_rpc_success() -> None:
+        nonlocal rpc_call_failure_latched
+        rpc_call_failure_latched = False
+
+    def _observe_health(
         *,
         rpc_ok: bool,
         exporter_ok: bool,
-        both_unreachable: bool,
-        elapsed_s: float,
-    ) -> None:
-        print(
-            f"[balatrobot] RPC recovery timeout after {elapsed_s:.2f}s "
-            f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
-            f"both_unreachable={both_unreachable}); exiting cleanly "
-            "(exit code 0).",
-            flush=True,
-        )
+        now: float | None = None,
+    ) -> BridgeHealthSnapshot:
+        if rpc_ok:
+            _note_rpc_success()
+        snapshot = health_machine.observe(rpc_ok, exporter_ok, now=now)
+        _handle_health_snapshot(snapshot)
+        return snapshot
+
+    def _observe_rpc_call_failure() -> BridgeHealthSnapshot:
+        # The RPC call itself failed, so latch RPC down until an actual RPC call
+        # succeeds; a TCP-open port probe must not reset the down timers.
+        nonlocal rpc_call_failure_latched
+        rpc_call_failure_latched = True
+        try:
+            raw = _raw_watchdog_probe()
+            exporter_ok = bool(raw[1])
+        except Exception:  # noqa: BLE001 - probe errors mean unreachable
+            exporter_ok = False
+        snapshot = health_machine.observe(False, exporter_ok)
+        _handle_health_snapshot(snapshot)
+        return snapshot
 
     fake_game_over_rejected_logged = False
     live_log: Any = None
@@ -4352,13 +4503,23 @@ def _run_agent_locked(
                 gamestate = state_sample.gamestate
                 pre_snapshot = state_sample.snapshot
                 pre_mask = state_sample.mask
-                consecutive_disconnects = 0
-                rpc_only_down_since = None
-                disconnect_wait_log_key = None
                 if not bool(getattr(state_sample, "cached_replay", False)):
-                    _watchdog_mark_reachable()
+                    sample_source = str(
+                        getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
+                    )
+                    if sample_source == STATE_SOURCE_BALATROBOT:
+                        rpc_call_failure_latched = False
+                        _observe_health(
+                            rpc_ok=True, exporter_ok=health_machine.exporter_ok
+                        )
+                    else:
+                        _observe_health(
+                            rpc_ok=health_machine.rpc_ok, exporter_ok=True
+                        )
                 elif _exporter_receiver_has_live_client(live_state_source):
-                    _watchdog_mark_reachable()
+                    _observe_health(
+                        rpc_ok=health_machine.rpc_ok, exporter_ok=True
+                    )
                 _anomaly_call("observe_rpc_success")
             except LiveStateUnavailableError as exc:
                 print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)
@@ -4370,7 +4531,7 @@ def _run_agent_locked(
                         "error": f"state_source: {exc}",
                     },
                 )
-                rpc_ok, exporter_ok, both_unreachable = _watchdog_tick(force=True)
+                obs = _watchdog_tick(force=True)
                 has_exporter_feed = (
                     (
                         getattr(live_state_source, "receiver", None)
@@ -4381,35 +4542,18 @@ def _run_agent_locked(
                     or getattr(live_state_source, "_latest_player_view", None)
                     is not None
                 )
-                if has_exporter_feed and (
-                    both_unreachable or (rpc_ok is False and exporter_ok)
-                ):
-                    consecutive_disconnects += 1
-                    _emit_hud("DISCONNECTED")
-                    timed_out, rpc_only_elapsed = _track_rpc_only_disconnect(
-                        rpc_ok=rpc_ok,
-                        exporter_ok=exporter_ok,
-                        both_unreachable=both_unreachable,
+                if obs.state is BridgeHealthState.EXPORTER_DEGRADED:
+                    time.sleep(
+                        max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
                     )
-                    if exit_on_disconnect and timed_out:
-                        _exit_on_rpc_recovery_timeout(
-                            rpc_ok=rpc_ok,
-                            exporter_ok=exporter_ok,
-                            both_unreachable=both_unreachable,
-                            elapsed_s=rpc_only_elapsed,
-                        )
-                        exit_code = 0
-                        break
-                    if (
-                        exit_on_disconnect
-                        and consecutive_disconnects >= disconnect_threshold
-                    ):
-                        _log_disconnect_wait_state(
-                            rpc_ok=rpc_ok,
-                            exporter_ok=exporter_ok,
-                            both_unreachable=both_unreachable,
-                        )
-                    time.sleep(min(max(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.05), 0.5))
+                    continue
+                if has_exporter_feed and obs.state in (
+                    BridgeHealthState.RPC_DEAD_GAME_ALIVE,
+                    BridgeHealthState.GAME_CLOSED,
+                ):
+                    time.sleep(
+                        max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
+                    )
                     continue
                 exit_code = 1
                 break
@@ -4429,59 +4573,11 @@ def _run_agent_locked(
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
-                rpc_ok, exporter_ok, both_unreachable = _watchdog_tick(force=True)
-                if not rpc_ok:
-                    # Actual RPC connectivity is down: keep probing/waiting.
-                    # The watchdog exits cleanly only after both endpoints stay
-                    # unreachable for >= threshold. If the exporter remains
-                    # reachable, exit-on-disconnect exits after a bounded RPC
-                    # recovery grace instead of holding the lock forever.
-                    consecutive_disconnects += 1
-                    _emit_hud("DISCONNECTED")
-                    timed_out, rpc_only_elapsed = _track_rpc_only_disconnect(
-                        rpc_ok=rpc_ok,
-                        exporter_ok=exporter_ok,
-                        both_unreachable=both_unreachable,
-                    )
-                    if exit_on_disconnect and timed_out:
-                        _exit_on_rpc_recovery_timeout(
-                            rpc_ok=rpc_ok,
-                            exporter_ok=exporter_ok,
-                            both_unreachable=both_unreachable,
-                            elapsed_s=rpc_only_elapsed,
-                        )
-                        exit_code = 0
-                        break
-                    if (
-                        exit_on_disconnect
-                        and consecutive_disconnects >= disconnect_threshold
-                    ):
-                        _log_disconnect_wait_state(
-                            rpc_ok=rpc_ok,
-                            exporter_ok=exporter_ok,
-                            both_unreachable=both_unreachable,
-                        )
-                    retry_s = max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
-                    if retry_s > 0:
-                        time.sleep(retry_s)
-                    continue
-                if exit_on_disconnect:
-                    consecutive_disconnects += 1
-                    _emit_hud("DISCONNECTED")
-                    if consecutive_disconnects >= disconnect_threshold:
-                        print(
-                            f"[balatrobot] disconnected {consecutive_disconnects} consecutive times; "
-                            "exiting cleanly.",
-                            flush=True,
-                        )
-                        exit_code = 0
-                        break
-                    retry_s = _retry_delay_s()
-                    if retry_s > 0:
-                        time.sleep(retry_s)
-                    continue
-                exit_code = 1
-                break
+                _observe_rpc_call_failure()
+                retry_s = max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
+                if retry_s > 0:
+                    time.sleep(retry_s)
+                continue
             fallback_phase_for_fake = (
                 last_phase if last_phase in _ACTIVE_SNAPSHOT_PHASES else "selecting_hand"
             )
@@ -4860,6 +4956,20 @@ def _run_agent_locked(
                         gamestate = pack_sample.gamestate
                         pack_pre_snapshot = pack_sample.snapshot
                         pack_pre_mask = pack_sample.mask
+                        if (
+                            str(
+                                getattr(
+                                    pack_sample,
+                                    "source",
+                                    STATE_SOURCE_BALATROBOT,
+                                )
+                            )
+                            == STATE_SOURCE_BALATROBOT
+                            and not bool(
+                                getattr(pack_sample, "cached_replay", False)
+                            )
+                        ):
+                            _note_rpc_success()
                         _anomaly_call("observe_rpc_success")
                     except LiveStateUnavailableError as exc:
                         pack_wait_error = f"state_source: {exc}"
@@ -6487,6 +6597,7 @@ def _run_agent_locked(
                                     _heartbeat_tick()
                                     try:
                                         probe_gs = client.gamestate()
+                                        _note_rpc_success()
                                         _anomaly_call("observe_rpc_success")
                                         probe_snapshot, _probe_mask = (
                                             state_translator.translate(probe_gs)
@@ -6566,6 +6677,7 @@ def _run_agent_locked(
                             )
                             break
                         else:
+                            _note_rpc_success()
                             _anomaly_call("observe_rpc_success")
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_succeeded"] += 1
@@ -6821,6 +6933,7 @@ def _run_agent_locked(
                     transport_failed = True
                     break
 
+                _note_rpc_success()
                 _anomaly_call("observe_action_success", chosen_action)
                 if (
                     isinstance(chosen_action, (list, tuple))
@@ -6886,6 +6999,7 @@ def _run_agent_locked(
                         _heartbeat_tick()
                         try:
                             recovery_gs = client.gamestate()
+                            _note_rpc_success()
                             _anomaly_call("observe_rpc_success")
                         except (
                             BalatroBotRPCError,
@@ -6969,7 +7083,9 @@ def _run_agent_locked(
                         )
                     if recovered:
                         consecutive_action_recovery_failures = 0
-                        consecutive_disconnects = 0
+                        _observe_health(
+                            rpc_ok=True, exporter_ok=health_machine.exporter_ok
+                        )
                         last_state_fp = None
                         rejected_actions.clear()
                         denied_consumable_actions.clear()
@@ -6997,16 +7113,7 @@ def _run_agent_locked(
                         exit_code = 1
                         break
                 if exit_on_disconnect:
-                    consecutive_disconnects += 1
-                    _emit_hud("DISCONNECTED")
-                    if consecutive_disconnects >= disconnect_threshold:
-                        print(
-                            f"[balatrobot] action transport failed {consecutive_disconnects} "
-                            "consecutive times; exiting cleanly.",
-                            flush=True,
-                        )
-                        exit_code = 0
-                        break
+                    _observe_rpc_call_failure()
                     retry_s = _retry_delay_s()
                     if retry_s > 0:
                         time.sleep(retry_s)
@@ -7023,6 +7130,15 @@ def _run_agent_locked(
                 will_poll_again = args.max_steps == 0 or step < args.max_steps
                 if will_poll_again or args.delay_ms > 0:
                     _sleep_auto_poll(args.delay_ms / 1000.0)
+    except _RpcDeadExit as exc:
+        print(
+            f"[balatrobot] RPC recovery timeout after {exc.elapsed_s:.2f}s "
+            f"(rpc_ok={exc.rpc_ok} exporter_ok={exc.exporter_ok} "
+            f"both_unreachable={exc.both_unreachable}); exiting cleanly "
+            "(exit code 0).",
+            flush=True,
+        )
+        exit_code = 0
     except _GameClosedExit as exc:
         print(
             f"[balatrobot] game closed detected: {exc}; exiting cleanly.",

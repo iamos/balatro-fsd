@@ -424,7 +424,7 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                 # Heartbeats are intentionally ~1Hz; observe for >1s before exit.
                 if (
                     calls["gamestate"] >= 5
-                    and (time.monotonic() - started_at) >= 1.3
+                    and (time.monotonic() - started_at) >= 2.0
                 ):
                     raise _MockRPCError(-32000, "gone", "INTERNAL_ERROR")
                 return {"state": "MENU"}
@@ -447,6 +447,8 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                     "--exit-on-disconnect",
                     "--disconnect-threshold",
                     "1",
+                    "--game-closed-watchdog-s",
+                    "0.0",
                     "--hud-dir",
                     str(hud_dir),
                     "--single-instance-lock",
@@ -457,6 +459,8 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                 max_steps=0,
             )
             self.assertEqual(code, 0, f"out={out}\nerr={err}")
+            self.assertIn("game closed detected", out)
+            self.assertNotIn("RPC recovery timeout", out)
             self.assertFalse(lock_path.exists(), "lock must be released on clean exit")
             self.assertTrue(any(observed_statuses), observed_statuses)
             self.assertNotIn("DISCONNECTED", observed_statuses)
