@@ -17,7 +17,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from balatro_fsd.bridge.companion_stream import write_atomic_json
+from balatro_fsd.bridge.companion_stream import (
+    PlayerViewStreamReceiver,
+    write_atomic_json,
+)
 from balatro_fsd.bridge.live_state_source import (
     STATE_SOURCE_BALATROBOT,
     STATE_SOURCE_EXPORTER,
@@ -879,6 +882,98 @@ class LiveStateSourceTest(unittest.TestCase):
         self.assertEqual(client.calls, [("gamestate", None)])
         self.assertEqual(source.fallback_count, 1)
         self.assertTrue(any("stale" in entry for entry in logs), logs)
+
+    def test_unchanged_exporter_heartbeat_keeps_replay_without_fallback_loop(self) -> None:
+        class _Clock:
+            def __init__(self) -> None:
+                self.now = 100.0
+
+            def __call__(self) -> float:
+                return self.now
+
+        clock = _Clock()
+        view = _make_blind_select_view(ante=1, round_num=1)
+        view["game"]["blind_on_deck"] = None
+        view["fsd_meta"] = {
+            "phase_ready": False,
+            "anim_idle": False,
+            "blind_on_deck": None,
+            "blind_select_ready": False,
+            "state_fingerprint": "fp-unprepared",
+            "frame_id": 1,
+            "terminal_state": False,
+            "inactive_phase": None,
+            "hand_cards_n": 0,
+        }
+        # Receiver queued one initial frame; subsequent polls return no new
+        # frame (identical heartbeat payloads are deduped by the receiver) but
+        # report a fresh heartbeat frame age while the TCP peer stays alive.
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(view), None, None, None], alive=True, frame_age_s=0.2
+        )
+        client = _FakeClient({"state": "BLIND_SELECT", "ante_num": 1, "round_num": 1})
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+            clock=clock,
+        )
+        self.addCleanup(source.close)
+        first = source.fetch()
+        self.assertEqual(first.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(first.cached_replay)
+        self.assertFalse(first.fallback_used)
+
+        # Past EXPORTER_IDLE_REPLAY_MAX_AGE_S: fresh receiver heartbeat keeps
+        # unchanged cached replay alive (no RPC fallback / EXPORTER_FALLBACK).
+        clock.now = 100.0 + 6.0
+        for _ in range(3):
+            replay = source.fetch()
+            self.assertEqual(replay.source, STATE_SOURCE_EXPORTER)
+            self.assertTrue(replay.cached_replay)
+            self.assertFalse(replay.fallback_used)
+            self.assertEqual(replay.snapshot["phase"], "blind_select")
+            self.assertIsNone(replay.snapshot["blind_on_deck"])
+            assert replay.fsd_meta is not None
+            self.assertFalse(replay.fsd_meta["blind_select_ready"])
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+        self.assertEqual(source.fallback_count, 0)
+
+        # If the heartbeat stops (receiver frame age grows stale), expired
+        # cached replay falls back to RPC instead of replaying forever.
+        receiver.frame_age_s = 60.0
+        stale = source.fetch()
+        self.assertEqual(stale.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(stale.fallback_used)
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertEqual(source.fallback_count, 1)
+
+    def test_real_receiver_dedupes_unchanged_heartbeat_but_refreshes_frame_age(
+        self,
+    ) -> None:
+        receiver = PlayerViewStreamReceiver(port=0)
+        receiver.start()
+        self.addCleanup(receiver.close)
+        view = _make_blind_select_view(ante=1, round_num=1)
+        _wait_and_send_view(receiver.port, view)
+        first = receiver.receive(timeout=1.0)
+        self.assertIsNotNone(first)
+        age_before = receiver.last_frame_age_s()
+        self.assertIsNotNone(age_before)
+        # Exact duplicate payload (idle heartbeat) is deduped (no new frame),
+        # while receiver liveness frame age is refreshed.
+        _wait_and_send_view(receiver.port, view)
+        duplicate = receiver.receive(timeout=0.15)
+        self.assertIsNone(duplicate)
+        self.assertGreaterEqual(receiver.stats["frames_received"], 2)
+        age_after = receiver.last_frame_age_s()
+        self.assertIsNotNone(age_after)
+        self.assertLessEqual(float(age_after), 2.0)
 
     def test_shop_to_blind_select_same_round_progress_is_accepted(self) -> None:
         blind_view = _make_blind_select_view(ante=1, round_num=1)
