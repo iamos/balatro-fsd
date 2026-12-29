@@ -118,6 +118,44 @@ _ACTIVE_SNAPSHOT_PHASES = frozenset(
     {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
 )
 
+_active_live_logger: Any = None
+
+
+def _set_active_live_logger(logger: Any) -> None:
+    global _active_live_logger
+    _active_live_logger = logger
+
+
+def _clear_active_live_logger(logger: Any = None) -> None:
+    global _active_live_logger
+    if logger is None or _active_live_logger is logger:
+        _active_live_logger = None
+
+
+def _record_active_live_logger_unhandled(exc_info: Any) -> None:
+    logger = _active_live_logger
+    if logger is None:
+        return
+    try:
+        handler = getattr(logger, "handle_unhandled_exception", None)
+        if callable(handler):
+            try:
+                handler(*exc_info)
+            except Exception:
+                pass
+        try:
+            drain = getattr(logger, "drain", None)
+            if callable(drain):
+                drain(timeout=None)
+        except Exception:
+            pass
+        try:
+            logger.close()
+        except Exception:
+            pass
+    finally:
+        _clear_active_live_logger(logger)
+
 
 class _GameClosedExit(Exception):
     """Internal clean-exit signal when both game endpoints stay unreachable."""
@@ -2624,6 +2662,7 @@ def run_agent(argv: list[str] | None = None) -> int:
     except SystemExit:
         raise
     except Exception:
+        _record_active_live_logger_unhandled(sys.exc_info())
         if sys.stderr is not None:
             sys.stderr.write(traceback.format_exc())
             sys.stderr.flush()
@@ -3602,11 +3641,16 @@ def _run_agent_locked(
 
     fake_game_over_rejected_logged = False
     live_log: Any = None
+    live_anomaly: Any = None
+    live_unhandled_recorded = False
     if args.log_jsonl is None and bool(getattr(args, "auto_log_rotate", True)):
         try:
-            from balatro_fsd.bridge.live_log_rotator import LiveLogRotator
+            from balatro_fsd.live.anomaly_logger import (
+                AsyncRunLogger,
+                LiveAnomalyDetector,
+            )
 
-            live_log = LiveLogRotator(lazy=True)
+            live_log = AsyncRunLogger(lazy=True)
             checkpoint_name = Path(
                 str(getattr(args, "checkpoint", "") or "").replace("\\", "/")
             ).name
@@ -3621,7 +3665,18 @@ def _run_agent_locked(
                 stake=str(args.stake),
                 auto_restart=bool(args.auto_restart),
             )
+            live_anomaly = LiveAnomalyDetector(
+                live_log,
+                state_source=str(getattr(args, "state_source", "balatrobot")),
+            )
+            live_log.attach_detector(live_anomaly)
+            _set_active_live_logger(live_log)
         except Exception as exc:
+            if live_log is not None:
+                try:
+                    live_log.close()
+                except Exception:
+                    pass
             print(
                 f"[balatrobot] auto live log init failed (non-fatal): "
                 f"{type(exc).__name__}: {exc}",
@@ -3629,11 +3684,41 @@ def _run_agent_locked(
                 flush=True,
             )
             live_log = None
+            live_anomaly = None
+            _clear_active_live_logger()
 
-    def _end_live_log_run() -> None:
+    def _anomaly_call(method_name: str, *args: Any, **kwargs: Any) -> Any:
+        if live_anomaly is None:
+            return None
+        try:
+            method = getattr(live_anomaly, method_name, None)
+            if callable(method):
+                return method(*args, **kwargs)
+        except Exception as exc:
+            print(
+                f"[balatrobot] anomaly hook {method_name} failed (non-fatal): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return None
+
+    def _end_live_log_run(
+        *, clean_exit: bool = True, write_session_end: bool = True
+    ) -> None:
         nonlocal live_log_run_open, log_run_deck, log_run_stake
         nonlocal log_seen_progress, log_prev_is_start, log_last_phase
         if live_log is not None and live_log_run_open:
+            if write_session_end:
+                try:
+                    live_log.write_session_end(clean_exit=clean_exit)
+                except Exception as exc:
+                    print(
+                        f"[balatrobot] live log session_end failed (non-fatal): "
+                        f"{type(exc).__name__}: {exc}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             try:
                 live_log.end_run()
             except Exception as exc:
@@ -3719,9 +3804,7 @@ def _run_agent_locked(
             and log_seen_progress
         ) or phase_restart_into_start
         if (identity_changed and log_seen_progress) or new_run_start:
-            with contextlib.suppress(Exception):
-                live_log.end_run()
-            live_log_run_open = False
+            _end_live_log_run(clean_exit=True)
             _open_new()
             return
         if not is_run_start or phase_now not in ("", "blind_select"):
@@ -3819,6 +3902,7 @@ def _run_agent_locked(
                 pre_mask = state_sample.mask
                 consecutive_disconnects = 0
                 _watchdog_mark_reachable()
+                _anomaly_call("observe_rpc_success")
             except LiveStateUnavailableError as exc:
                 print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)
                 _append_jsonl(
@@ -3845,6 +3929,12 @@ def _run_agent_locked(
                 break
             except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
                 print(f"[balatrobot] gamestate failed: {exc}", file=sys.stderr)
+                _anomaly_call(
+                    "observe_transport_error",
+                    exc,
+                    error_class=classify_rpc_error(exc),
+                    step=step,
+                )
                 _append_jsonl(
                     args.log_jsonl,
                     {
@@ -4265,6 +4355,7 @@ def _run_agent_locked(
                         gamestate = pack_sample.gamestate
                         pack_pre_snapshot = pack_sample.snapshot
                         pack_pre_mask = pack_sample.mask
+                        _anomaly_call("observe_rpc_success")
                     except LiveStateUnavailableError as exc:
                         pack_wait_error = f"state_source: {exc}"
                         print(
@@ -4279,6 +4370,12 @@ def _run_agent_locked(
                         BalatroBotProtocolError,
                     ) as exc:
                         pack_wait_error = f"{type(exc).__name__}: {exc}"
+                        _anomaly_call(
+                            "observe_transport_error",
+                            exc,
+                            error_class=classify_rpc_error(exc),
+                            step=step,
+                        )
                         print(
                             f"[balatrobot] pack-wait gamestate failed: {pack_wait_error}",
                             file=sys.stderr,
@@ -4355,6 +4452,35 @@ def _run_agent_locked(
             last_phase = str(summary.get("phase") or "-")
             last_ante = int(summary.get("ante") or 1)
             last_round = int(summary.get("round") or 0)
+            _anomaly_call(
+                "observe_public_state",
+                snapshot=snapshot,
+                summary=summary,
+                step=step,
+                ante=last_ante,
+                round=last_round,
+            )
+            if state_sample is not None and bool(
+                getattr(state_sample, "fallback_used", False)
+            ):
+                _anomaly_call(
+                    "observe_exporter_fallback",
+                    getattr(state_sample, "fallback_reason", None),
+                    snapshot=snapshot,
+                    summary=summary,
+                    step=step,
+                    ante=last_ante,
+                    round=last_round,
+                    state_source=str(getattr(args, "state_source", "balatrobot")),
+                )
+            _anomaly_call(
+                "observe_followup_state",
+                snapshot=snapshot,
+                summary=summary,
+                step=step,
+                ante=last_ante,
+                round=last_round,
+            )
             phase_now = str(snapshot.get("phase") or "")
             snapshot_won = bool(snapshot.get("won"))
             if phase_now != "game_over":
@@ -4984,6 +5110,17 @@ def _run_agent_locked(
                                 file=sys.stderr,
                                 flush=True,
                             )
+                            _anomaly_call(
+                                "observe_pimc_fallback",
+                                overlap_error,
+                                kind="overlap_pimc",
+                                error=overlap_error,
+                                step=step,
+                                snapshot=snapshot,
+                                summary=summary,
+                                ante=last_ante,
+                                round=last_round,
+                            )
                             decision = baseline
                         else:
                             overlap_telemetry = _overlap_decision_telemetry(
@@ -5004,6 +5141,21 @@ def _run_agent_locked(
                                 overlap_telemetry.get("overlap_pimc_status") or "on"
                             )
                             last_overlap_extra = dict(overlap_telemetry)
+                            overlap_err = last_overlap_extra.get(
+                                "overlap_pimc_error"
+                            )
+                            if last_overlap_pimc_status == "error" or overlap_err:
+                                _anomaly_call(
+                                    "observe_pimc_fallback",
+                                    overlap_err or last_overlap_pimc_status,
+                                    kind="overlap_pimc",
+                                    error=overlap_err,
+                                    step=step,
+                                    snapshot=snapshot,
+                                    summary=summary,
+                                    ante=last_ante,
+                                    round=last_round,
+                                )
                             scheduler_status = str(
                                 getattr(scheduler_decision, "status", "")
                             )
@@ -5069,6 +5221,19 @@ def _run_agent_locked(
                     if isinstance(pimc_info, Mapping):
                         pimc_ms = _safe_nonneg_ms(pimc_info.get("pimc_ms", 0.0))
                         pimc_status = str(pimc_info.get("pimc_status", "-"))
+                        pimc_error_text = pimc_info.get("pimc_error")
+                        if str(pimc_status).startswith("error") or pimc_error_text:
+                            _anomaly_call(
+                                "observe_pimc_fallback",
+                                str(pimc_error_text or pimc_status),
+                                kind="live_pimc",
+                                error=str(pimc_error_text or pimc_status),
+                                step=step,
+                                snapshot=snapshot,
+                                summary=summary,
+                                ante=last_ante,
+                                round=last_round,
+                            )
                 else:
                     decision = policy.decide(
                         snapshot,
@@ -5097,6 +5262,36 @@ def _run_agent_locked(
                     if guarded_est_score != decision.expected_score:
                         decision.expected_score = guarded_est_score
                 inference_ms = (time.perf_counter() - t_inf0) * 1000.0
+                _anomaly_call(
+                    "observe_step",
+                    step=step,
+                    ante=last_ante,
+                    round=last_round,
+                    infer_ms=inference_ms,
+                    snapshot=snapshot,
+                    summary=summary,
+                    p_win=decision.p_win,
+                    action=decision.action,
+                    est_score=decision.expected_score,
+                )
+                _anomaly_call(
+                    "observe_fingerprint_mismatch",
+                    bool(
+                        last_overlap_extra.get("overlap_pimc_fingerprint_mismatch", False)
+                    )
+                    if isinstance(last_overlap_extra, Mapping)
+                    else False,
+                    step=step,
+                    ante=last_ante,
+                    round=last_round,
+                    snapshot=snapshot,
+                    summary=summary,
+                    fingerprint=(
+                        last_overlap_extra.get("overlap_pimc_fingerprint")
+                        if isinstance(last_overlap_extra, Mapping)
+                        else None
+                    ),
+                )
             except Exception as exc:
                 print(
                     f"[balatrobot] inference failed: {type(exc).__name__}: {exc}",
@@ -5222,6 +5417,16 @@ def _run_agent_locked(
                     print(
                         f"[balatrobot] no safe non-rejected action available (step={step}): {note}",
                         file=sys.stderr,
+                    )
+                    _anomaly_call(
+                        "observe_action_deadlock",
+                        note,
+                        step=step,
+                        ante=last_ante,
+                        round=last_round,
+                        model_action=decision.action,
+                        snapshot=snapshot,
+                        summary=summary,
                     )
                     no_action_ui_retry: dict[str, Any] | None = None
                     if pending_ui_retry is not None:
@@ -5604,6 +5809,16 @@ def _run_agent_locked(
                                     denied_consumable_actions, chosen_action
                                 )
                             refusal_error = f"{type(exc).__name__}: {exc}"
+                            _anomaly_call(
+                                "observe_refusal",
+                                chosen_action,
+                                refusal_error,
+                                step=step,
+                                ante=last_ante,
+                                round=last_round,
+                                snapshot=snapshot,
+                                summary=summary,
+                            )
                             print(
                                 f"[balatrobot] action refused (non-fatal): "
                                 f"{json.dumps(chosen_action)} -> {refusal_error}",
@@ -5629,6 +5844,16 @@ def _run_agent_locked(
                                 f"{type(exc).__name__}: {exc} "
                                 f"(error_class={transport_class})"
                             )
+                            _anomaly_call(
+                                "observe_transport_error",
+                                exc,
+                                error_class=transport_class,
+                                step=step,
+                                ante=last_ante,
+                                round=last_round,
+                                snapshot=snapshot,
+                                summary=summary,
+                            )
                             print(
                                 f"[balatrobot] action transport failed: {transport_error}",
                                 file=sys.stderr,
@@ -5636,6 +5861,7 @@ def _run_agent_locked(
                             )
                             break
                         else:
+                            _anomaly_call("observe_rpc_success")
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_succeeded"] += 1
                                 if (
@@ -5676,6 +5902,15 @@ def _run_agent_locked(
                             break
                 hud_busy_status = None
                 action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
+                _anomaly_call(
+                    "observe_step",
+                    step=step,
+                    ante=last_ante,
+                    round=last_round,
+                    action_rpc_ms=action_rpc_ms,
+                    snapshot=snapshot,
+                    summary=summary,
+                )
                 total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
                 ui_retry_telemetry: dict[str, Any] | None = None
                 if carried_ui_retry is not None or ui_retry_events:
@@ -5867,6 +6102,23 @@ def _run_agent_locked(
                     transport_failed = True
                     break
 
+                _anomaly_call("observe_action_success", chosen_action)
+                if (
+                    isinstance(chosen_action, (list, tuple))
+                    and chosen_action
+                    and str(chosen_action[0]) == "PlayHand"
+                ):
+                    _anomaly_call(
+                        "record_play_hand",
+                        est_score=decision.expected_score,
+                        chips_before=snapshot.get("chips"),
+                        action=chosen_action,
+                        snapshot=snapshot,
+                        summary=summary,
+                        step=step,
+                        ante=last_ante,
+                        round=last_round,
+                    )
                 amber_acorn_tracker.note_action(chosen_action, snapshot)
                 # Action succeeded: update diegetic HUD state.
                 hud_step += 1
@@ -5915,11 +6167,22 @@ def _run_agent_locked(
                         _heartbeat_tick()
                         try:
                             recovery_gs = client.gamestate()
+                            _anomaly_call("observe_rpc_success")
                         except (
                             BalatroBotRPCError,
                             BalatroBotTransportError,
                             BalatroBotProtocolError,
                         ) as recovery_exc:
+                            _anomaly_call(
+                                "observe_transport_error",
+                                recovery_exc,
+                                error_class=classify_rpc_error(recovery_exc),
+                                step=step,
+                                ante=last_ante,
+                                round=last_round,
+                                snapshot=snapshot,
+                                summary=summary,
+                            )
                             recovery_detail = (
                                 f"gamestate failed: {type(recovery_exc).__name__}: "
                                 f"{recovery_exc}"
@@ -6050,6 +6313,16 @@ def _run_agent_locked(
     except KeyboardInterrupt:
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130
+    except Exception as exc:
+        live_unhandled_recorded = True
+        if live_log is not None:
+            try:
+                live_log.handle_unhandled_exception(
+                    type(exc), exc, exc.__traceback__
+                )
+            except Exception:
+                pass
+        raise
     finally:
         hud_busy_status = None
         hud_stop_event.set()
@@ -6061,7 +6334,50 @@ def _run_agent_locked(
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
         if live_log is not None:
-            live_log.close()
+            try:
+                if live_log_run_open:
+                    clean_now = (
+                        bool(exit_code == 0) and not live_unhandled_recorded
+                    )
+                    if (
+                        not clean_now
+                        and live_anomaly is not None
+                        and not live_unhandled_recorded
+                    ):
+                        try:
+                            live_anomaly.record_unclean_exit(
+                                f"agent exited with code {exit_code}",
+                                exit_code=exit_code,
+                            )
+                        except Exception:
+                            pass
+                    try:
+                        live_log.write_session_end(clean_exit=clean_now)
+                    except Exception:
+                        pass
+                    try:
+                        live_log.end_run()
+                    except Exception:
+                        pass
+                    live_log_run_open = False
+                elif (
+                    exit_code != 0
+                    and live_anomaly is not None
+                    and not live_unhandled_recorded
+                ):
+                    try:
+                        live_anomaly.record_unclean_exit(
+                            f"agent exited with code {exit_code}",
+                            exit_code=exit_code,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    live_log.close()
+                except Exception:
+                    pass
+            finally:
+                _clear_active_live_logger(live_log)
         live_state_source.close()
         with hud_lock:
             already_disconnected = hud_last_written_status == "DISCONNECTED"
@@ -6081,6 +6397,7 @@ def main() -> None:
     except SystemExit:
         raise
     except Exception:
+        _record_active_live_logger_unhandled(sys.exc_info())
         if sys.stderr is not None:
             try:
                 sys.stderr.write(traceback.format_exc())

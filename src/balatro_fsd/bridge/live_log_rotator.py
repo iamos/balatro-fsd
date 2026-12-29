@@ -703,6 +703,26 @@ class LiveLogRotator:
             except OSError as exc:
                 self._warn(f"failed to flush live log: {type(exc).__name__}: {exc}")
 
+    def sync(self) -> bool:
+        """Flush and fsync the active file handle; failures are warning-only."""
+        with self._lock:
+            handle = self._handle
+            if handle is None:
+                return False
+            try:
+                handle.flush()
+                os.fsync(handle.fileno())
+                return True
+            except (OSError, ValueError, AttributeError) as exc:
+                self._warn(f"failed to sync live log: {type(exc).__name__}: {exc}")
+                return False
+
+    def write_record(self, record: Mapping[str, Any]) -> bool:
+        """Write an already-built JSONL record verbatim (additive/raw events)."""
+        if not isinstance(record, Mapping):
+            return False
+        return self._write_record(dict(record))
+
     def close(self) -> None:
         """Close the active file handle; safe to call more than once."""
         with self._lock:
