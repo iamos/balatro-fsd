@@ -488,18 +488,28 @@ class LiveStateSource:
     ) -> tuple[LiveStateSample | None, str | None, str | None]:
         if self._receiver is None:
             return None, self._receiver_error or "exporter receiver is not started", None
-        replay_cached_round_eval = False
+        replay_cached_view = False
         cached_view = self._latest_player_view
-        cached_round_eval = (
+        cached_phase = (
+            str(cached_view.get("phase") or "")
+            if isinstance(cached_view, Mapping)
+            else ""
+        )
+        can_replay_cached = (
             isinstance(cached_view, Mapping)
-            and str(cached_view.get("phase") or "") == "round_eval"
+            and cached_phase in _ACTIVE_EXPORTER_PHASES
+            and exporter_inactive_phase(cached_view) is None
         )
         try:
-            if cached_round_eval:
-                # Round-eval screen: avoid a blocking 1s receive timeout when the
-                # animation is playing. Poll briefly for fresh readiness edges and
-                # otherwise reuse the cached public round_eval view (cash_out is
-                # still gated by round_eval_ready / settle guards).
+            if can_replay_cached:
+                # Active phase (selecting_hand, round_eval, shop, etc.): the
+                # exporter is change-driven and intentionally suppresses
+                # duplicate frames when the board has not changed (animations,
+                # highlight-only updates, or consecutive polls). Fast-poll for
+                # a fresh frame and otherwise reuse the cached public view only
+                # while a live TCP client is still connected (preserving
+                # game-closed watchdog detection and stale-view rejection via
+                # _validate_exporter_sample).
                 view = self._receiver.receive(timeout=0.0)
                 if view is None:
                     grace = min(
@@ -523,7 +533,7 @@ class LiveStateSource:
                             client_alive = bool(getattr(self._receiver, "has_clients", False))
                     if client_alive:
                         view = copy.deepcopy(dict(cached_view))
-                        replay_cached_round_eval = True
+                        replay_cached_view = True
             else:
                 view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
         except Exception as exc:  # noqa: BLE001
@@ -531,7 +541,7 @@ class LiveStateSource:
         if view is None:
             return None, "no new PlayerView received before timeout", None
         source_kind = getattr(self._receiver, "last_source", None)
-        if replay_cached_round_eval:
+        if replay_cached_view:
             source_kind = "tcp"
         if source_kind not in ("tcp", "file"):
             source_kind = "unknown"
@@ -562,7 +572,7 @@ class LiveStateSource:
                 source=STATE_SOURCE_EXPORTER,
                 player_view=view_copy,
                 fsd_meta=fsd_meta,
-                cached_replay=replay_cached_round_eval,
+                cached_replay=replay_cached_view,
             ),
             None,
             source_kind,
