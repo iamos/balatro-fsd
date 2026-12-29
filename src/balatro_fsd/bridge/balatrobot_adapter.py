@@ -26,7 +26,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -914,6 +914,35 @@ CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
 # artificial 3-reroll cap is removed; only a high safety bound (64) guards runaway
 # Reroll loops into NextRound while existing max_steps/deadline guards remain.
 SHOP_REROLL_CAP: int = 64
+
+# BalatroBot v1.5.2 has no RerollBoss RPC endpoint (vendored `balatrobot.lua`,
+# `src/lua/utils/openrpc.json`, and `src/lua/endpoints/` expose no `reroll_boss`
+# method).  The live mask must therefore stay RPC-legal so a mask-selected action
+# never becomes an `UnsupportedActionError` drop.
+REROLL_BOSS_RPC_SUPPORTED: bool = False
+
+
+def can_reroll_boss_public(
+    *,
+    phase: str,
+    dollars: int,
+    bankrupt_at: int,
+    used_vouchers: Iterable[str],
+    boss_rerolled: bool,
+) -> bool:
+    """Mirror Rust `pointer.rs` / `legal.rs` canonical RerollBoss condition.
+
+    Vanilla legal only in BlindSelect, with $10 spendable and Retcon or a fresh
+    Director's Cut.  The live mask gates this through ``REROLL_BOSS_RPC_SUPPORTED``.
+    """
+    if str(phase) != "blind_select":
+        return False
+    if int(dollars) - int(bankrupt_at) - 10 < 0:
+        return False
+    vouchers = {str(v) for v in used_vouchers}
+    if "v_retcon" in vouchers:
+        return True
+    return "v_directors_cut" in vouchers and not bool(boss_rerolled)
 
 
 def apply_shop_reroll_guard(
@@ -2168,6 +2197,46 @@ def snapshot_pack_cards(snapshot: Mapping[str, Any] | None) -> list[Any]:
 def snapshot_has_pack_cards(snapshot: Mapping[str, Any] | None) -> bool:
     """Return True only when the snapshot contains at least one pack card."""
     return bool(snapshot_pack_cards(snapshot))
+
+
+def pack_skip_legal(
+    snapshot: Mapping[str, Any] | None,
+    *,
+    pack_kind: str = "",
+) -> bool:
+    """Mirror Rust `can_skip_booster` (`dealt_or_none`) and PlayerView pack-kind rules.
+
+    A pack with no materialized cards cannot be skipped.  Arcana/Spectral packs also
+    require a dealt hand (or a hand limit of zero); Celestial/Standard/Buffoon packs
+    can be skipped while the hand is empty.  When the raw BalatroBot view lacks a
+    pack kind, infer it from the pack card's public set (Tarot/Spectral need a hand).
+    """
+    if not isinstance(snapshot, Mapping):
+        return False
+    pack_cards = snapshot_pack_cards(snapshot)
+    if not pack_cards:
+        return False
+    hand = list(snapshot.get("hand") or [])
+    hand_limit = max(0, _to_int(snapshot.get("hand_size"), 8))
+    if str(pack_kind).strip():
+        normalized_kind = _normalize_key(pack_kind)
+        needs_dealt_hand = normalized_kind in {
+            "arcana",
+            "tarot",
+            "tarotpack",
+            "spectral",
+            "spectralpack",
+        }
+    else:
+        sets = {
+            _to_str(card.get("set"), "").strip().lower()
+            for card in pack_cards
+            if isinstance(card, Mapping)
+        }
+        needs_dealt_hand = bool(sets & {"tarot", "spectral"})
+    if not needs_dealt_hand:
+        return True
+    return bool(hand) or hand_limit <= 0
 
 
 class StateTranslator:
@@ -4044,12 +4113,13 @@ class StateTranslator:
                 return False
             return True
         if key == "c_aura":
-            if for_pack:
-                if phase != "pack_opening":
-                    return False
-            elif phase != "selecting_hand":
+            # balatrobot `use` never highlights a target for Aura (its config has no
+            # `max_highlighted`), so Aura is only selectable from packs.
+            if not for_pack:
                 return False
-            return has_valid_target_selection(snapshot, cons, for_pack=for_pack)
+            if phase != "pack_opening":
+                return False
+            return has_valid_target_selection(snapshot, cons, for_pack=True)
         if key in ("c_ectoplasm", "c_hex"):
             return _joker_editionless(jokers)
         if key in ("c_emperor", "c_high_priestess"):
@@ -4105,13 +4175,13 @@ class StateTranslator:
                 if int(item["cost"]) > spendable:
                     continue
                 item_set = item.get("set")
-                negative = _to_str(item.get("edition"), "").lower() == "negative"
-                extra = 1 if negative else 0
-                if item_set == "Joker" and len(jokers) >= joker_limit + extra:
+                # balatrobot buy.lua has no Negative full-slot exception (vanilla
+                # check_for_buy_space does).  Live masks follow the RPC endpoint.
+                if item_set == "Joker" and len(jokers) >= joker_limit:
                     continue
                 if (
                     item_set in ("Tarot", "Planet", "Spectral")
-                    and len(consumables) >= consumable_limit + extra
+                    and len(consumables) >= consumable_limit
                 ):
                     continue
                 buyable_shop_indices.append(idx)
@@ -4121,12 +4191,14 @@ class StateTranslator:
                         if pos < len(raw_shop_list)
                         else None
                     )
+                    # Composite [buy, use] must pass both endpoints: the bought card
+                    # needs a consumable slot and use.lua runs check_use (Ankh full).
                     if self._consumable_usable(
                         item,
                         snapshot,
                         "shop",
                         raw_card=raw_shop_c,
-                        check_use=False,
+                        check_use=True,
                         in_consumables=False,
                     ):
                         buy_and_use_choices.append({"index": idx, "targets": None})
@@ -4210,12 +4282,36 @@ class StateTranslator:
         can_select_blind = phase == "blind_select"
         can_skip_blind = phase == "blind_select" and snapshot.get("blind_on_deck") != "Boss"
         can_cash_out = phase == "round_eval"
-        can_reroll = phase == "shop" and int(snapshot["reroll_cost"]) <= spendable
+        can_reroll = phase == "shop" and (
+            int(snapshot["free_rerolls"]) > 0
+            or int(snapshot["reroll_cost"]) <= spendable
+        )
         can_next_round = phase == "shop"
-        # Steamodded booster cards are materialized by a delayed callback; while
-        # pack_opening has zero pack cards, skipping could nil global booster_obj and
-        # crash that callback on the game side. Keep SkipPack masked out until cards exist.
-        can_skip_pack = phase == "pack_opening" and has_pack_cards
+        # Rust `can_reroll_boss` condition (BlindSelect + Retcon/Director's Cut + $10)
+        # is mirrored above, but BalatroBot v1.5.2 has no RPC endpoint for RerollBoss,
+        # so the live mask intentionally keeps the RPC-legal False value.
+        raw_boss_rerolled = _nested_public_lookup(
+            gamestate,
+            "boss_rerolled",
+            containers=("round", "round_info", "current_round", "sim", "run"),
+        )
+        can_reroll_boss = can_reroll_boss_public(
+            phase=phase,
+            dollars=int(snapshot["dollars"]),
+            bankrupt_at=int(snapshot["bankrupt_at"]),
+            used_vouchers=snapshot["used_vouchers"],
+            boss_rerolled=_to_bool(raw_boss_rerolled, False),
+        ) and REROLL_BOSS_RPC_SUPPORTED
+        raw_pack_kind = ""
+        raw_pack_obj = _lookup(gamestate, "pack", default=None)
+        if isinstance(raw_pack_obj, Mapping):
+            raw_pack_kind = _to_str(raw_pack_obj.get("kind"), "")
+        # Rust `can_skip_booster` (`dealt_or_none`): empty/undelivered Arcana or
+        # Spectral packs (no hand yet) cannot be skipped.  Empty pack cards also stay
+        # masked out because Steamodded's delayed booster callback can nil-deref.
+        can_skip_pack = phase == "pack_opening" and pack_skip_legal(
+            snapshot, pack_kind=raw_pack_kind
+        )
 
         # Match balatro-core `extract_action_mask` legal count conventions where feasible
         # (includes SortHand/hand swaps/joker swaps; metadata only, not encoded in tensors).
@@ -4224,7 +4320,7 @@ class StateTranslator:
             legal_count += 1
         if can_skip_blind:
             legal_count += 1
-        if phase == "blind_select" and _to_bool(_lookup(gamestate, "can_reroll_boss"), False):
+        if can_reroll_boss:
             legal_count += 1
         if can_play_hand:
             legal_count += 1
@@ -4250,20 +4346,15 @@ class StateTranslator:
         legal_count += len(sellable_consumable_indices)
         legal_count += len(usable_consumable_choices)
         joker_swaps = 2 * max(0, len(jokers) - 1)
-        if phase in (
-            "blind_select",
-            "selecting_hand",
-            "round_eval",
-            "shop",
-            "pack_opening",
-        ):
+        # balatrobot `rearrange` (joker swaps) requires SELECTING_HAND/SHOP/BOOSTER.
+        if phase in ("selecting_hand", "shop", "pack_opening"):
             legal_count += joker_swaps
 
         return {
             "phase": phase,
             "can_select_blind": can_select_blind,
             "can_skip_blind": can_skip_blind,
-            "can_reroll_boss": _to_bool(_lookup(gamestate, "can_reroll_boss"), False),
+            "can_reroll_boss": can_reroll_boss,
             "can_play_hand": can_play_hand,
             "can_discard": can_discard,
             "hand_size": len(hand),
@@ -4796,7 +4887,9 @@ class ActionTranslator:
             if len(snapshot.get("jokers") or []) < 2:
                 raise IllegalActionError(f"{op} requires at least two jokers")
         elif op == "RerollBoss":
-            raise UnsupportedActionError("RerollBoss has no balatrobot JSON-RPC endpoint")
+            if not _to_bool(mask.get("can_reroll_boss")):
+                raise IllegalActionError("RerollBoss is not legal in the current ActionMask")
+            raise IllegalActionError("RerollBoss has no balatrobot JSON-RPC endpoint")
         else:
             raise UnsupportedActionError(f"unsupported canonical action: {op!r}")
 
@@ -4829,10 +4922,9 @@ class ActionTranslator:
         """
         canonical = self.normalize_action(action, snapshot=snapshot, mask=mask)
         op = canonical[0]
-        if op == "RerollBoss":
-            self._validate_macro_against_mask(canonical, snapshot=snapshot, mask=mask)
-            raise UnsupportedActionError("RerollBoss has no balatrobot JSON-RPC endpoint")
         self._validate_macro_against_mask(canonical, snapshot=snapshot, mask=mask)
+        if op == "RerollBoss":
+            raise IllegalActionError("RerollBoss has no balatrobot JSON-RPC endpoint")
         self._validate_phase(op, snapshot)
 
         if op == "SelectBlind":
@@ -4864,15 +4956,22 @@ class ActionTranslator:
                 raise IllegalActionError(f"BuyAndUse index {idx} out of range")
             item = _as_mapping(shop_items[idx])
             key = _to_str(item.get("key", ""))
-            if key in CONSUMABLE_TARGET_REQUIREMENTS or key == "c_aura":
-                raise UnsupportedActionError(
-                    f"balatrobot cannot target hand cards for BuyAndUse({key}) "
-                    "in the shop (use endpoint rejects targeted consumables in SHOP)"
-                )
             consumables = _as_list(snapshot.get("consumables"))
             consumable_limit = _to_int(snapshot.get("consumable_limit", 2), 2)
             if len(consumables) >= consumable_limit:
                 raise IllegalActionError("consumables are full; cannot BuyAndUse")
+            if key in CONSUMABLE_TARGET_REQUIREMENTS or key == "c_aura":
+                raise IllegalActionError(
+                    f"balatrobot cannot target hand cards for BuyAndUse({key}) "
+                    "in the shop (use endpoint rejects targeted consumables/Aura in SHOP)"
+                )
+            if key in CONSUMABLE_REQUIRES_JOKER:
+                jokers = _as_list(snapshot.get("jokers"))
+                joker_limit = _to_int(snapshot.get("joker_limit", 5), 5)
+                if not jokers or joker_limit <= 1 or len(jokers) >= joker_limit:
+                    raise IllegalActionError(
+                        f"BuyAndUse({key}) requires a free joker slot"
+                    )
             targets_raw = canonical[2] if len(canonical) > 2 else None
             targets: list[int] | None = None
             if targets_raw is not None:
@@ -4951,6 +5050,10 @@ class ActionTranslator:
                 raise IllegalActionError(
                     "SkipPack refused: pack_opening has no materialized pack cards"
                 )
+            if snapshot is not None and not pack_skip_legal(snapshot):
+                raise IllegalActionError(
+                    "SkipPack refused: Arcana/Spectral pack hand is not dealt"
+                )
             return [RPCCommand("pack", {"skip": True})]
         if op == "SellCard":
             area = _to_str(canonical[1] if len(canonical) > 1 else "")
@@ -4984,7 +5087,7 @@ class ActionTranslator:
                 else None
             )
             if snapshot is not None and key == "c_aura":
-                raise UnsupportedActionError(
+                raise IllegalActionError(
                     "balatrobot use endpoint cannot target cards for Aura "
                     "(no max_highlighted in config)"
                 )

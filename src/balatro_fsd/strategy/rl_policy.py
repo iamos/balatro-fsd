@@ -268,6 +268,8 @@ def _pointer_legal_masks(
                 return None
         out: list[int] = []
         for raw in mask.get(mask_key) or []:
+            if isinstance(raw, dict):
+                raw = raw.get("index")
             try:
                 idx = int(raw)
             except (TypeError, ValueError):
