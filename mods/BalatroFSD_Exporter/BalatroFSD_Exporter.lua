@@ -1870,7 +1870,9 @@ local function inspect_readiness(g, phase)
             local settled = true
             for i = 1, #q do
                 local ev = q[i]
-                if ev ~= nil and not (is_table(ev) and ev.complete == true) then
+                -- Non-blocking background/animation events (blocking == false)
+                -- must not keep phase_ready/anim_idle pinned false indefinitely.
+                if ev ~= nil and not (is_table(ev) and (ev.complete == true or ev.blocking == false)) then
                     out.queues_pending_n = out.queues_pending_n + 1
                     settled = false
                 end
