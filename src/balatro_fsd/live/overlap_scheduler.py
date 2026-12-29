@@ -43,6 +43,13 @@ from balatro_fsd.bridge.phase_state_machine import (
 
 PACING_MODES = ("normal", "turbo")
 TURBO_CRISIS_GRACE_CAP_MS = 80.0
+# Bounded worker/session coordination. A cancelled native search may take a
+# while to return; later background workers must never queue indefinitely on
+# the shared session lock, and close() must stay bounded regardless of how
+# many retired workers accumulated.
+SESSION_LOCK_ACQUIRE_TIMEOUT_S = 0.5
+CLOSE_JOIN_TOTAL_TIMEOUT_S = 0.5
+MAX_RETIRED_JOBS = 8
 
 # Normal-mode dwell windows in seconds.  ``min`` is the minimum visible phase
 # dwell used for early-completion padding; ``max`` is the hidden background
@@ -555,6 +562,7 @@ class OverlapSchedulerConfig:
     fallback_max_chunks: int = 2
     fallback_timeout_ms: float = 40.0
     cancel_join_timeout_s: float = 0.01
+    worker_acquire_timeout_s: float = SESSION_LOCK_ACQUIRE_TIMEOUT_S
     turbo_crisis_grace_ms: float = 60.0
     dwell_windows_s: Mapping[str, tuple[float, float]] | None = None
     crisis_hands_left: int = 2
@@ -582,6 +590,11 @@ class OverlapSchedulerConfig:
         if not math.isfinite(float(self.cancel_join_timeout_s)):
             raise ValueError("cancel_join_timeout_s must be finite")
         self.cancel_join_timeout_s = max(0.0, float(self.cancel_join_timeout_s))
+        if not math.isfinite(float(self.worker_acquire_timeout_s)):
+            raise ValueError("worker_acquire_timeout_s must be finite")
+        self.worker_acquire_timeout_s = max(
+            0.0, float(self.worker_acquire_timeout_s)
+        )
         grace = _as_float(self.turbo_crisis_grace_ms)
         if grace is None:
             raise ValueError("turbo_crisis_grace_ms must be finite")
@@ -1241,8 +1254,16 @@ class OverlapPimcScheduler:
             self._retired_jobs.clear()
             self._active_job = None
             session = self._session
+        join_deadline = time.monotonic() + max(
+            0.0, float(CLOSE_JOIN_TOTAL_TIMEOUT_S)
+        )
         for job in retired:
-            self._join_job(job, self.config.cancel_join_timeout_s)
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            self._join_job(
+                job, min(self.config.cancel_join_timeout_s, remaining)
+            )
         if session is not None:
             closer = getattr(session, "close", None)
             _safe_call(closer)
@@ -1327,6 +1348,7 @@ class OverlapPimcScheduler:
                     phase=phase,
                     fingerprint=fingerprint,
                 )
+            self._retire_finished_locked(force_join=False)
             active = self._active_job
             if active is not None and active.fingerprint == fingerprint:
                 # Never duplicate work for the same state fingerprint.
@@ -1381,7 +1403,16 @@ class OverlapPimcScheduler:
 
     def _background_worker(self, job: _BackgroundJob, session: Any) -> None:
         try:
-            with self._session_lock:
+            acquire_timeout = max(
+                0.0, float(self.config.worker_acquire_timeout_s)
+            )
+            if not self._session_lock.acquire(timeout=acquire_timeout):
+                job.error = TimeoutError(
+                    "session_busy: previous overlap PIMC worker still owns the "
+                    f"session after {acquire_timeout:.3f}s"
+                )
+                return
+            try:
                 result = session.start_or_run_chunks(
                     job.obs_payload,
                     job.legal_mask,
@@ -1390,7 +1421,9 @@ class OverlapPimcScheduler:
                     job.early_stop_margin,
                     job.cancel_handle,
                 )
-            job.result = result
+                job.result = result
+            finally:
+                self._session_lock.release()
         except BaseException as exc:  # noqa: BLE001 - worker must never crash game
             job.error = exc
         finally:
@@ -1432,19 +1465,29 @@ class OverlapPimcScheduler:
             return None
         self._cancel_job_handle(job)
         if job.thread is not None and job.thread.is_alive():
-            self._retired_jobs.append(job)
+            self._append_retired_locked(job)
         elif join:
             self._join_job(job, self.config.cancel_join_timeout_s)
         return job
 
+    def _append_retired_locked(self, job: _BackgroundJob) -> None:
+        if job not in self._retired_jobs:
+            self._retired_jobs.append(job)
+        if len(self._retired_jobs) > MAX_RETIRED_JOBS:
+            self._retired_jobs = self._retired_jobs[-MAX_RETIRED_JOBS:]
+
     def _retire_finished_locked(self, *, force_join: bool = False) -> None:
-        self._retired_jobs = [
+        if force_join:
+            self._retired_jobs = []
+            return
+        alive = [
             job
             for job in self._retired_jobs
-            if (not force_join)
-            and job.thread is not None
-            and job.thread.is_alive()
+            if job.thread is not None and job.thread.is_alive()
         ]
+        if len(alive) > MAX_RETIRED_JOBS:
+            alive = alive[-MAX_RETIRED_JOBS:]
+        self._retired_jobs = alive
 
     def _join_job(self, job: _BackgroundJob, timeout_s: float) -> bool:
         thread = job.thread
@@ -1765,7 +1808,7 @@ class OverlapPimcScheduler:
             if job in self._retired_jobs:
                 self._retired_jobs.remove(job)
             if job.thread is not None and job.thread.is_alive():
-                self._retired_jobs.append(job)
+                self._append_retired_locked(job)
         decision = self._policy_fallback_decision(
             reason="dwell_budget_exhausted" if not joined else "cancelled_no_action",
             fallback_action=policy_fallback,
@@ -1846,10 +1889,8 @@ class OverlapPimcScheduler:
                     decision.best_action = policy_fallback
                 return decision
             with self._lock:
-                if job not in self._retired_jobs and (
-                    job.thread is not None and job.thread.is_alive()
-                ):
-                    self._retired_jobs.append(job)
+                if job.thread is not None and job.thread.is_alive():
+                    self._append_retired_locked(job)
             return self._policy_fallback_decision(
                 reason="turbo_crisis_grace_exhausted",
                 fallback_action=policy_fallback,
@@ -1886,10 +1927,8 @@ class OverlapPimcScheduler:
                 decision.best_action = policy_fallback
             return decision
         with self._lock:
-            if job not in self._retired_jobs and (
-                job.thread is not None and job.thread.is_alive()
-            ):
-                self._retired_jobs.append(job)
+            if job.thread is not None and job.thread.is_alive():
+                self._append_retired_locked(job)
         return self._policy_fallback_decision(
             reason="turbo_zero_wait_cancelled",
             fallback_action=policy_fallback,
@@ -1920,8 +1959,7 @@ class OverlapPimcScheduler:
             stale_job.thread is not None and stale_job.thread.is_alive()
         ):
             with self._lock:
-                if stale_job not in self._retired_jobs:
-                    self._retired_jobs.append(stale_job)
+                self._append_retired_locked(stale_job)
             return self._policy_fallback_decision(
                 reason="stale_job_still_running",
                 fallback_action=policy_fallback,
@@ -2079,9 +2117,12 @@ class OverlapPimcScheduler:
 
 
 __all__ = [
+    "CLOSE_JOIN_TOTAL_TIMEOUT_S",
     "DEFAULT_DWELL_WINDOWS_S",
+    "MAX_RETIRED_JOBS",
     "NORMAL_DWELL_WINDOWS_S",
     "PACING_MODES",
+    "SESSION_LOCK_ACQUIRE_TIMEOUT_S",
     "TURBO_CRISIS_GRACE_CAP_MS",
     "ComputeEligibility",
     "LocalPimcCancelHandle",

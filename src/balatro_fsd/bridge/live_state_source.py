@@ -54,6 +54,9 @@ EXPORTER_ROUND_EVAL_FAST_POLL_S = 0.05
 # lightweight unchanged-payload heartbeat while connected). This keeps truly
 # stalled/disconnected exporters bounded instead of replaying forever.
 EXPORTER_IDLE_REPLAY_MAX_AGE_S = 5.0
+# Hard upper bound for any single receiver wait when requested via CLI/option.
+# Keeps misconfigured large receive timeouts from stalling the live main loop.
+EXPORTER_RECEIVE_TIMEOUT_CAP_S = 2.0
 # Bounded post-action/transition resync when an inconsistent frame is observed
 # (for example blind_select with already-drawn hand cards).
 EXPORTER_TRANSITION_RESYNC_MAX_S = 0.25
@@ -690,6 +693,7 @@ class LiveStateSource:
         self._last_rpc_at: float | None = None
         self._latest_player_view: dict[str, Any] | None = None
         self._latest_view_source: str | None = None
+        self._latest_view_accepted_at: float | None = None
         self._last_non_terminal_phase: str | None = None
         self.suppressed_nonterminal_game_over_count = 0
         self.fallback_count = 0
@@ -776,6 +780,19 @@ class LiveStateSource:
         """Cancel any pending in-flight transition; returns whether one was cleared."""
         return self._in_flight.clear()
 
+    def invalidate_cached_view(self) -> bool:
+        """Drop the cached exporter view after an action transition.
+
+        Idle replay is only valid for an unchanged public state. After issuing
+        an RPC action the next fetch must wait for a fresh frame (or RPC
+        fallback) instead of immediately replaying the pre-action phase.
+        """
+        had_view = self._latest_player_view is not None
+        self._latest_player_view = None
+        self._latest_view_source = None
+        self._latest_view_accepted_at = None
+        return had_view
+
     def _receiver_client_alive(self) -> bool:
         """Return True when the receiver reports an active TCP exporter peer."""
         receiver = self._receiver
@@ -843,6 +860,14 @@ class LiveStateSource:
             return False
         if exporter_view_transition_inconsistency(cached_view) is not None:
             return False
+        if self._latest_view_accepted_at is not None:
+            # Receiver heartbeat timestamps stay fresh on duplicate payloads;
+            # also bound how long the source may reuse one accepted view.
+            age_since_accept = float(self._clock()) - float(
+                self._latest_view_accepted_at
+            )
+            if age_since_accept > EXPORTER_IDLE_REPLAY_MAX_AGE_S:
+                return False
         return self._latest_view_source in (None, "tcp", "unknown")
 
     def _resync_inconsistent_transition(
@@ -906,10 +931,17 @@ class LiveStateSource:
             allow_cached_replay
             and self._cached_view_idle_replayable(cached_view)
         )
-        effective_receive_timeout = (
+        requested_receive_timeout = (
             self.exporter_receive_timeout_s
             if receive_timeout_s is None
             else max(0.0, min(self.exporter_receive_timeout_s, float(receive_timeout_s)))
+        )
+        effective_receive_timeout = max(
+            0.0,
+            min(
+                requested_receive_timeout,
+                EXPORTER_RECEIVE_TIMEOUT_CAP_S,
+            ),
         )
         idle_block_reason: str | None = None
         try:
@@ -972,6 +1004,7 @@ class LiveStateSource:
             # and resynchronize to the newest consistent frame or RPC state.
             self._latest_player_view = None
             self._latest_view_source = None
+            self._latest_view_accepted_at = None
             resynced, resync_source_kind, resync_reason = (
                 self._resync_inconsistent_transition(view, inconsistency)
             )
@@ -1175,6 +1208,8 @@ class LiveStateSource:
         self._invalidate_rpc_reference_after_exporter_accept(sample, source_kind)
         self._latest_player_view = sample.player_view
         self._latest_view_source = source_kind
+        if not sample.cached_replay:
+            self._latest_view_accepted_at = float(self._clock())
         self.exporter_count += 1
         return sample
 
@@ -1292,6 +1327,7 @@ class LiveStateSource:
         # pre-action frame, and force a fresh RPC reference.
         self._latest_player_view = None
         self._latest_view_source = None
+        self._latest_view_accepted_at = None
         self._last_rpc_gamestate = None
         self._last_rpc_at = None
         if self.state_source == STATE_SOURCE_EXPORTER and not self.fallback_to_balatrobot:
@@ -1363,7 +1399,9 @@ class LiveStateSource:
                 continue
             sample, _reason, source_kind = self._exporter_sample(
                 receive_timeout_s=min(
-                    self.exporter_receive_timeout_s, max(remaining, 0.0)
+                    self.exporter_receive_timeout_s,
+                    max(remaining, 0.0),
+                    IN_FLIGHT_HARD_RECEIVE_CAP_S,
                 ),
                 allow_cached_replay=False,
             )

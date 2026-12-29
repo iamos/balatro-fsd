@@ -114,6 +114,13 @@ HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 MAX_HUD_CONTROL_BYTES = 64 * 1024
 HUD_BACKGROUND_HEARTBEAT_S = 0.5
+HUD_PUSH_IO_TIMEOUT_S = 0.25
+HUD_FINAL_FLUSH_TIMEOUT_S = 2.0
+HUD_TCP_STALL_BACKOFF_S = 1.0
+HUD_TCP_STALL_BACKOFF_MAX_S = 5.0
+LIVE_OVERLAP_PENDING_MAX_WAIT_S = 1.5
+LIVE_OVERLAP_PENDING_MAX_POLLS = 12
+OVERLAP_ROLLOUT_BUDGET_MS = 500.0
 HUD_STATE_WRITE_MAX_ATTEMPTS = 3
 HUD_STATE_WRITE_RETRY_BACKOFF_S = 0.02
 _HUD_STATE_WRITE_LOCK = threading.Lock()
@@ -1114,7 +1121,20 @@ def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
             try:
                 if path.parent and not path.parent.exists():
                     path.parent.mkdir(parents=True, exist_ok=True)
-                data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                try:
+                    data = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    data = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        default=str,
+                    )
                 tmp_path.write_text(data, encoding="utf-8")
                 os.replace(tmp_path, path)
             except OSError as exc:
@@ -1438,6 +1458,9 @@ def _build_overlap_obs_payload(
         "worlds_per_candidate": int(getattr(args, "live_overlap_worlds_k", 16)),
         "max_play_actions": int(getattr(args, "live_pimc_max_play_actions", 4)),
         "max_steps": int(getattr(args, "live_pimc_max_steps", 48)),
+        # Bound each native rollout unit so a slow/stuck worker cannot retain
+        # the session lock indefinitely after cancel (Rust default is 60s).
+        "budget_ms": float(OVERLAP_ROLLOUT_BUDGET_MS),
         "seed_index": 0,
         "decision_index": int(decision_index),
     }
@@ -3324,7 +3347,16 @@ def _run_agent_locked(
     hud_latest_payload: dict[str, Any] | None = None
     hud_busy_status: str | None = None
     hud_lock = threading.RLock()
+    hud_state_cond = threading.Condition(hud_lock)
     hud_stop_event = threading.Event()
+    hud_wake_event = threading.Event()
+    hud_pending_seq = 0
+    hud_written_seq = 0
+    hud_tcp_stall_until = 0.0
+    hud_tcp_stall_backoff_s = HUD_TCP_STALL_BACKOFF_S
+    hud_push_attempt_thread: threading.Thread | None = None
+    hud_heartbeat_thread: threading.Thread | None = None
+    last_hud_stall_log_at = 0.0
     last_lock_refresh_at = 0.0
     last_heartbeat_tick_at = 0.0
     last_gamestate_poll_at = 0.0
@@ -3377,6 +3409,114 @@ def _run_agent_locked(
                     return
         write_hud_state(hud_state_path, wire_payload)
 
+    def _stamp_hud_wire_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+        wire_payload = dict(payload)
+        wire_payload["updated_at"] = time.time()
+        return wire_payload
+
+    def _write_hud_disk_only(payload: Mapping[str, Any]) -> None:
+        if hud_state_path is None:
+            return
+        try:
+            write_hud_state(hud_state_path, _stamp_hud_wire_payload(payload))
+        except Exception as exc:  # noqa: BLE001 - HUD I/O must never crash agent
+            print(
+                "[balatrobot] HUD disk push failed (non-fatal): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _bounded_hud_push(payload: Mapping[str, Any]) -> None:
+        """Push one HUD state with a hard timeout; never block the caller forever.
+
+        The socket/disk push runs on a helper thread. If the receiver stalls
+        (e.g. a backpressured/blocked TCP peer), fall back to the atomic disk
+        state after HUD_PUSH_IO_TIMEOUT_S and suspend the TCP path with bounded
+        backoff. At most one stalled helper thread is ever left behind.
+        """
+        nonlocal hud_tcp_stall_until, hud_tcp_stall_backoff_s
+        nonlocal hud_push_attempt_thread, last_hud_stall_log_at
+        rx = _get_duplex_receiver()
+        tcp_ready = bool(rx is not None and getattr(rx, "is_connected", False))
+        if not tcp_ready:
+            _write_hud_disk_only(payload)
+            return
+        now_mono = time.monotonic()
+        existing = hud_push_attempt_thread
+        if existing is not None and existing.is_alive():
+            _write_hud_disk_only(payload)
+            return
+        if now_mono < hud_tcp_stall_until:
+            _write_hud_disk_only(payload)
+            return
+        done_event = threading.Event()
+
+        def _attempt() -> None:
+            try:
+                _push_hud_state_or_disk(payload)
+            except Exception as exc:  # noqa: BLE001 - fallback to disk state
+                print(
+                    "[balatrobot] HUD TCP push failed (non-fatal): "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _write_hud_disk_only(payload)
+            finally:
+                done_event.set()
+
+        helper = threading.Thread(
+            target=_attempt,
+            name="fsd-hud-push",
+            daemon=True,
+        )
+        hud_push_attempt_thread = helper
+        try:
+            helper.start()
+        except Exception as exc:  # noqa: BLE001 - thread creation failure -> disk
+            print(
+                "[balatrobot] HUD push worker start failed (non-fatal): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            hud_push_attempt_thread = None
+            _write_hud_disk_only(payload)
+            return
+        if done_event.wait(timeout=HUD_PUSH_IO_TIMEOUT_S):
+            hud_tcp_stall_backoff_s = HUD_TCP_STALL_BACKOFF_S
+            return
+        hud_tcp_stall_until = time.monotonic() + hud_tcp_stall_backoff_s
+        hud_tcp_stall_backoff_s = min(
+            HUD_TCP_STALL_BACKOFF_MAX_S,
+            max(HUD_TCP_STALL_BACKOFF_S, hud_tcp_stall_backoff_s * 2.0),
+        )
+        if (
+            last_hud_stall_log_at <= 0.0
+            or (time.monotonic() - last_hud_stall_log_at) >= 1.0
+        ):
+            last_hud_stall_log_at = time.monotonic()
+            print(
+                "[balatrobot] HUD TCP push stalled > "
+                f"{HUD_PUSH_IO_TIMEOUT_S:.2f}s status={payload.get('status')!r}; "
+                "using atomic disk state fallback (non-fatal).",
+                file=sys.stderr,
+                flush=True,
+            )
+        _write_hud_disk_only(payload)
+
+    def _flush_hud_writer(timeout_s: float) -> bool:
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with hud_lock:
+            target = hud_pending_seq
+            while hud_written_seq < target:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                hud_state_cond.wait(timeout=remaining)
+            return True
+
     def _set_hud_busy_status(value: str | None) -> None:
         nonlocal hud_busy_status
         with hud_lock:
@@ -3385,6 +3525,7 @@ def _run_agent_locked(
     def _emit_hud(status: str, *, force: bool = False) -> None:
         nonlocal last_hud_compare_key, last_hud_write_at
         nonlocal hud_last_written_status, hud_latest_payload
+        nonlocal hud_pending_seq, hud_written_seq
         hud_payload = {
                 "status": status,
                 "step": hud_step,
@@ -3476,6 +3617,10 @@ def _run_agent_locked(
             compare_payload, sort_keys=True, separators=(",", ":"), default=str
         )
         now_mono = time.monotonic()
+        push_now: dict[str, Any] | None = None
+        writer_alive = bool(
+            hud_heartbeat_thread is not None and hud_heartbeat_thread.is_alive()
+        )
         with hud_lock:
             if not force and (
                 compare_key == last_hud_compare_key
@@ -3485,28 +3630,55 @@ def _run_agent_locked(
                 hud_latest_payload = dict(hud_payload)
                 return
             hud_payload["updated_at"] = time.time()
-            _push_hud_state_or_disk(hud_payload)
             last_hud_compare_key = compare_key
             last_hud_write_at = now_mono
-            hud_last_written_status = status
             hud_latest_payload = dict(hud_payload)
+            if force or not writer_alive:
+                push_now = dict(hud_payload)
+            else:
+                hud_pending_seq += 1
+                hud_wake_event.set()
+        if push_now is not None:
+            # Final/forced or no-writer paths are bounded by _bounded_hud_push.
+            _bounded_hud_push(push_now)
+            with hud_lock:
+                last_hud_write_at = time.monotonic()
+                hud_last_written_status = status
+                hud_latest_payload = dict(push_now)
+                if hud_pending_seq <= hud_written_seq:
+                    hud_pending_seq = hud_written_seq
+                else:
+                    hud_written_seq = hud_pending_seq
+                hud_state_cond.notify_all()
 
     def _hud_heartbeat_loop() -> None:
         nonlocal last_hud_write_at, hud_last_written_status, hud_latest_payload
-        while not hud_stop_event.wait(HUD_BACKGROUND_HEARTBEAT_S):
+        nonlocal hud_written_seq
+        while not hud_stop_event.is_set():
+            timeout_s = max(0.01, float(HUD_BACKGROUND_HEARTBEAT_S))
+            hud_wake_event.wait(timeout=timeout_s)
+            hud_wake_event.clear()
+            if hud_stop_event.is_set():
+                break
+            payload: dict[str, Any] | None = None
+            seq = 0
+            current_status = ""
             with hud_lock:
-                if hud_stop_event.is_set() or hud_latest_payload is None:
+                if hud_latest_payload is None:
                     continue
                 now_mono = time.monotonic()
                 busy = hud_busy_status
-                if (
-                    busy is None
-                    and last_hud_write_at > 0.0
-                    and (now_mono - last_hud_write_at)
-                    < (HUD_HEARTBEAT_INTERVAL_S - 0.05)
-                ):
-                    continue
+                pending = hud_pending_seq > hud_written_seq
+                if not pending:
+                    if (
+                        busy is None
+                        and last_hud_write_at > 0.0
+                        and (now_mono - last_hud_write_at)
+                        < (HUD_HEARTBEAT_INTERVAL_S - 0.05)
+                    ):
+                        continue
                 payload = dict(hud_latest_payload)
+                seq = hud_pending_seq
                 current_status = str(payload.get("status") or "")
                 if busy and current_status not in (
                     "PAUSED",
@@ -3515,13 +3687,17 @@ def _run_agent_locked(
                 ):
                     payload["status"] = busy
                 payload["updated_at"] = time.time()
-                try:
-                    _push_hud_state_or_disk(payload)
-                except Exception:  # noqa: BLE001 - keep heartbeat thread alive
-                    pass
+            try:
+                _bounded_hud_push(payload)
+            except Exception:  # noqa: BLE001 - keep heartbeat thread alive
+                pass
+            with hud_lock:
+                if seq > hud_written_seq:
+                    hud_written_seq = seq
                 last_hud_write_at = time.monotonic()
                 hud_last_written_status = str(payload.get("status") or current_status)
                 hud_latest_payload = dict(payload)
+                hud_state_cond.notify_all()
 
     def _apply_hud_control_payload(ctrl: Mapping[str, Any]) -> None:
         nonlocal paused, auto_restart, last_control_token, hud_pacing_override
@@ -4464,20 +4640,23 @@ def _run_agent_locked(
             "blind_chips": snap.get("blind_chips"),
         }
 
-    _emit_hud(
-        _wait_status()
-        if repeat_last_run
-        else ("PAUSED" if paused else "RUNNING")
-    )
-    hud_heartbeat_thread: threading.Thread | None = None
-    if hud_state_path is not None:
+    if hud_state_path is not None or _get_duplex_receiver() is not None:
         hud_heartbeat_thread = threading.Thread(
             target=_hud_heartbeat_loop,
             name="fsd-hud-heartbeat",
             daemon=True,
         )
         hud_heartbeat_thread.start()
+        hud_wake_event.set()
+    _emit_hud(
+        _wait_status()
+        if repeat_last_run
+        else ("PAUSED" if paused else "RUNNING")
+    )
     state_sample: Any = None
+    overlap_pending_key: str | None = None
+    overlap_pending_since = 0.0
+    overlap_pending_polls = 0
     try:
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
@@ -5691,6 +5870,9 @@ def _run_agent_locked(
                     and isinstance(state_fsd_meta, Mapping)
                     and isinstance(getattr(state_sample, "player_view", None), Mapping)
                 )
+                if not overlap_active_step:
+                    overlap_pending_key = None
+                    overlap_pending_polls = 0
                 overlap_cache_hit = False
                 if overlap_active_step:
                     player_view = state_sample.player_view
@@ -5842,6 +6024,12 @@ def _run_agent_locked(
                                 "overlap_pimc_error"
                             )
                             if last_overlap_pimc_status == "error" or overlap_err:
+                                print(
+                                    "[balatrobot] overlap PIMC fallback "
+                                    f"(non-fatal): {overlap_err or last_overlap_pimc_status}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
                                 _anomaly_call(
                                     "observe_pimc_fallback",
                                     overlap_err or last_overlap_pimc_status,
@@ -5857,9 +6045,90 @@ def _run_agent_locked(
                                 getattr(scheduler_decision, "status", "")
                             )
                             if scheduler_status in ("pending", "idle"):
-                                overlap_pending = True
-                                decision = baseline
+                                pending_now = time.monotonic()
+                                if overlap_pending_key != phase_now:
+                                    overlap_pending_key = phase_now
+                                    overlap_pending_since = pending_now
+                                    overlap_pending_polls = 0
+                                else:
+                                    overlap_pending_polls += 1
+                                pending_elapsed = max(
+                                    0.0, pending_now - overlap_pending_since
+                                )
+                                if (
+                                    pending_elapsed
+                                    >= LIVE_OVERLAP_PENDING_MAX_WAIT_S
+                                    or overlap_pending_polls
+                                    >= LIVE_OVERLAP_PENDING_MAX_POLLS
+                                ):
+                                    try:
+                                        live_overlap_scheduler.reset()
+                                    except Exception:  # noqa: BLE001
+                                        pass
+                                    decision = baseline
+                                    overlap_pending = False
+                                    last_overlap_pimc_status = (
+                                        "fallback_pending_timeout"
+                                    )
+                                    last_overlap_extra = {
+                                        **dict(last_overlap_extra),
+                                        "overlap_pimc_fallback_reason": (
+                                            "pending_timeout"
+                                        ),
+                                        "overlap_pimc_pending_polls": int(
+                                            overlap_pending_polls
+                                        ),
+                                        "overlap_pimc_pending_elapsed_ms": round(
+                                            pending_elapsed * 1000.0, 3
+                                        ),
+                                        "overlap_pimc_pending_status": (
+                                            scheduler_status
+                                        ),
+                                    }
+                                    message = (
+                                        "[balatrobot] overlap PIMC "
+                                        f"{scheduler_status} timed out after "
+                                        f"{pending_elapsed:.2f}s/"
+                                        f"{overlap_pending_polls + 1} poll(s) "
+                                        f"phase={phase_now}; falling back to "
+                                        "policy baseline (bounded, non-absorbing)."
+                                    )
+                                    print(message, file=sys.stderr, flush=True)
+                                    _append_jsonl(
+                                        args.log_jsonl,
+                                        {
+                                            "timestamp": _utc_now(),
+                                            "step": step,
+                                            "state": summary,
+                                            "action": None,
+                                            "wait": "overlap_pimc_pending_timeout",
+                                            "phase": phase_now,
+                                            "scheduler_status": scheduler_status,
+                                            "pending_polls": int(
+                                                overlap_pending_polls
+                                            ),
+                                            "pending_elapsed_ms": round(
+                                                pending_elapsed * 1000.0, 3
+                                            ),
+                                            "model_action": (
+                                                list(baseline.action)
+                                                if getattr(
+                                                    baseline, "action", None
+                                                )
+                                                is not None
+                                                else None
+                                            ),
+                                            **_overlap_record_fields(),
+                                        },
+                                    )
+                                    overlap_pending_key = None
+                                    overlap_pending_polls = 0
+                                else:
+                                    overlap_pending = True
+                                    decision = baseline
                             else:
+                                overlap_pending_key = None
+                                overlap_pending_polls = 0
                                 decision = _map_overlap_scheduler_decision(
                                     scheduler_decision,
                                     candidates=candidates,
@@ -6978,6 +7247,18 @@ def _run_agent_locked(
                 last_pimc_status = pimc_status
                 last_rpc_ms = total_rpc_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
+                # A successful action advances the run: never replay the
+                # pre-action cached exporter view on the next poll.
+                invalidate_cached = getattr(
+                    live_state_source, "invalidate_cached_view", None
+                )
+                if callable(invalidate_cached):
+                    try:
+                        invalidate_cached()
+                    except Exception:  # noqa: BLE001 - best-effort cache hygiene
+                        pass
+                overlap_pending_key = None
+                overlap_pending_polls = 0
                 _emit_hud("PAUSED" if paused else "RUNNING")
                 consecutive_action_recovery_failures = 0
                 action_succeeded = True
@@ -7089,6 +7370,16 @@ def _run_agent_locked(
                         last_state_fp = None
                         rejected_actions.clear()
                         denied_consumable_actions.clear()
+                        invalidate_cached = getattr(
+                            live_state_source, "invalidate_cached_view", None
+                        )
+                        if callable(invalidate_cached):
+                            try:
+                                invalidate_cached()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        overlap_pending_key = None
+                        overlap_pending_polls = 0
                         _emit_hud("PAUSED" if paused else "RUNNING")
                         continue
                     consecutive_action_recovery_failures += 1
@@ -7160,7 +7451,11 @@ def _run_agent_locked(
         raise
     finally:
         _set_hud_busy_status(None)
+        # Drain the latest queued HUD payload before stopping the heartbeat so
+        # an already-emitted DISCONNECTED status is not duplicated/raced.
+        _flush_hud_writer(HUD_FINAL_FLUSH_TIMEOUT_S)
         hud_stop_event.set()
+        hud_wake_event.set()
         if hud_heartbeat_thread is not None:
             hud_heartbeat_thread.join(timeout=2.0)
         if live_overlap_scheduler is not None:
