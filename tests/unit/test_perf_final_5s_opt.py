@@ -173,8 +173,17 @@ class Final5sOptParityTest(unittest.TestCase):
                 * scale
             )
             ref = torch.cat([hand_logits, stop_logit], dim=-1)
+            # `bmm` (optimized path) and `einsum` (reference) contract the same
+            # fp32 dot dimension but may lower to different BLAS/GEMM accumulation
+            # orders across CPU backends (observed 1-ULP drift on Linux
+            # torch 2.16.0+cpu, while macOS Accelerate matches bit-for-bit).
+            # Keep the tight 1e-6 max-abs gate and dtype-appropriate tolerance for
+            # benign rounding-order noise, plus verify repeated calls are bitwise
+            # deterministic (no hidden state / nondeterministic lowering).
             self.assertLessEqual(float((got - ref).abs().max().item()), 1e-6)
-            self.assertTrue(torch.equal(got, ref))
+            self.assertTrue(torch.allclose(got, ref, rtol=1e-5, atol=1e-6))
+            got_repeat = model._pointer_card_step_logits(q, prev_sum, hand_key, step_idx)
+            self.assertTrue(torch.equal(got_repeat, got))
 
     def test_sparse_pointer_sampling_need_entropy_and_packed_mask_exact(self) -> None:
         import numpy as np
