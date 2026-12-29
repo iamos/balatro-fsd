@@ -50,6 +50,7 @@ param(
     [string]$HudDir = "",
     [string]$LogFile = "",
     [string]$LockFile = "",
+    [switch]$AutoRestart,
     [switch]$NoAutoRestart,
     [switch]$NoRepeatLastRun,
     [ValidateSet("balatrobot", "exporter")]
@@ -61,6 +62,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $script:DryRun = [bool]$DryRun
+$script:AutoRestart = [bool]$AutoRestart
 $script:NoAutoRestart = [bool]$NoAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
@@ -1252,16 +1254,23 @@ function Build-AgentArguments {
         "--delay-ms", "400",
         "--wait-for-server",
         "--exit-on-disconnect",
-        "--state-source", $script:StateSource
+        "--state-source", $script:StateSource,
+        "--exporter-port", "$script:ExporterPort"
     )
-    if ($script:StateSource -eq "exporter") {
-        $agentArgs += @("--exporter-port", "$script:ExporterPort")
+    $autoRestartEnabled = $true
+    if ($script:AutoRestart) {
+        $autoRestartEnabled = $true
     }
-    if (-not $script:NoAutoRestart) {
+    if ($script:NoAutoRestart) {
+        $autoRestartEnabled = $false
+    }
+    if ($autoRestartEnabled) {
         $agentArgs += "--auto-restart"
-    }
-    if (-not $script:NoRepeatLastRun) {
-        $agentArgs += "--repeat-last-run"
+        if (-not $script:NoRepeatLastRun) {
+            $agentArgs += "--repeat-last-run"
+        }
+    } else {
+        $agentArgs += "--no-auto-restart"
     }
     if ($HudDirectory) {
         $agentArgs += @("--hud-dir", $HudDirectory)

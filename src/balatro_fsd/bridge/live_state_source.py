@@ -29,7 +29,7 @@ from balatro_fsd.bridge.companion_stream import (
     CompanionStreamConfig,
     PlayerViewStreamReceiver,
 )
-from balatro_fsd.bridge.player_view_adapter import PlayerViewAdapter
+from balatro_fsd.bridge.player_view_adapter import PlayerViewAdapter, extract_fsd_meta
 
 STATE_SOURCE_BALATROBOT = "balatrobot"
 STATE_SOURCE_EXPORTER = "exporter"
@@ -93,6 +93,7 @@ class LiveStateSample:
     fallback_used: bool = False
     fallback_reason: str | None = None
     player_view: dict[str, Any] | None = None
+    fsd_meta: dict[str, Any] | None = None
 
 
 def default_exporter_fallback_path(
@@ -401,6 +402,7 @@ class LiveStateSource:
             return None, f"PlayerView translation failed: {type(exc).__name__}: {exc}", source_kind
         gamestate = exporter_view_to_gamestate(view, snapshot)
         view_copy = dict(view) if isinstance(view, Mapping) else {}
+        fsd_meta = extract_fsd_meta(view_copy)
         return (
             LiveStateSample(
                 gamestate=gamestate,
@@ -408,6 +410,7 @@ class LiveStateSource:
                 mask=mask,
                 source=STATE_SOURCE_EXPORTER,
                 player_view=view_copy,
+                fsd_meta=fsd_meta,
             ),
             None,
             source_kind,

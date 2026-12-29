@@ -984,7 +984,19 @@ def _result_get(result: Any, name: str, *aliases: str, default: Any = None) -> A
 
 
 def _default_anytime_module() -> Any | None:
-    """Lazy import of Worker-1 anytime PIMC module (never at import time)."""
+    """Lazy import of Worker-1 anytime PIMC module (never at import time).
+
+    Prefers the compiled PyO3 extension ``balatro_fsd._native`` when it exposes
+    ``AnytimePimcSession`` (the real Worker-1 PyO3 binding), then falls back to
+    pure-Python shim modules.  Missing attributes/import errors return ``None``
+    so callers degrade gracefully to policy-only behavior.
+    """
+    try:
+        native = importlib.import_module("balatro_fsd._native")
+    except Exception:  # pragma: no cover - optional native extension
+        native = None
+    if native is not None and getattr(native, "AnytimePimcSession", None) is not None:
+        return native
     candidates = (
         "balatro_fsd.strategy.anytime_pimc",
         "balatro_fsd.live.anytime_pimc",
@@ -996,7 +1008,7 @@ def _default_anytime_module() -> Any | None:
             module = importlib.import_module(module_name)
         except ImportError:
             continue
-        if hasattr(module, "AnytimePimcSession"):
+        if getattr(module, "AnytimePimcSession", None) is not None:
             return module
     return None
 

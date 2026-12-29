@@ -529,7 +529,7 @@ class LiveStateSourceTest(unittest.TestCase):
         _assert_ps_delimiters_balanced(start_text)
         _assert_ps_delimiters_balanced(sync_text)
         self.assertIn('[ValidateSet("balatrobot", "exporter")]', start_text)
-        self.assertIn('[string]$StateSource = "balatrobot"', start_text)
+        self.assertIn('[string]$StateSource = "exporter"', start_text)
         self.assertIn('$AgentArgs += @("--state-source", $StateSource)', start_text)
         self.assertIn('$AgentArgs += @("--exporter-port", "$ExporterPort")', start_text)
         self.assertIn("--no-exporter-fallback-balatrobot", start_text)

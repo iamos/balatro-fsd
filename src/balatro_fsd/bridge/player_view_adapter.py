@@ -149,6 +149,65 @@ SHOP_KEYS = ("jokers", "vouchers", "boosters")
 PACK_KEYS = ("kind", "choices_remaining", "cards")
 LAST_SCORE_KEYS = ("hand_type", "chips", "mult", "total", "dollars", "debuffed")
 LAST_PLAY_KEYS = ("hand", "level", "played", "scoring", "events")
+# Public-only exporter readiness side-channel keys (fsd_meta).  Only these
+# documented readiness/pacing fields are propagated; hidden/unknown keys are
+# dropped.
+FSD_META_KEYS = (
+    "phase_ready",
+    "anim_idle",
+    "state_fingerprint",
+    "pacing_mode_override",
+    "state_complete",
+    "controller_locked",
+    "queues_base_len",
+    "queues_main_len",
+    "queues_other_len",
+    "queues_pending_n",
+    "pack_cards_n",
+    "shop_jokers_n",
+    "shop_vouchers_n",
+    "shop_booster_n",
+    "hand_cards_n",
+    "joker_cards_n",
+    "round_eval_ready",
+)
+
+
+def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
+    """Return a sanitized public-only ``fsd_meta`` mapping from a PlayerView.
+
+    Missing or malformed side-channels return ``None`` so balatrobot-only and
+    legacy exporter views remain backward compatible.  Only documented public
+    scalar fields are copied; nested/unknown keys are never propagated.
+    """
+    if not isinstance(view, Mapping):
+        return None
+    raw = view.get("fsd_meta")
+    if not isinstance(raw, Mapping):
+        return None
+    out: dict[str, Any] = {}
+    for key in FSD_META_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if value is None:
+            out[key] = None
+        elif isinstance(value, bool):
+            out[key] = value
+        elif isinstance(value, str):
+            out[key] = value
+        elif isinstance(value, (int, float)):
+            numeric = float(value)
+            if math.isfinite(numeric):
+                out[key] = value
+    return out
+
+
+def sanitize_public_player_view(view: Any) -> dict[str, Any]:
+    """Return only documented top-level public PlayerView keys (drop side-channels)."""
+    if not isinstance(view, Mapping):
+        raise ValueError("PlayerView must be an object")
+    return {key: view[key] for key in TOP_LEVEL_KEYS if key in view}
 
 ENHANCEMENT_ORDER = (
     "m_bonus",

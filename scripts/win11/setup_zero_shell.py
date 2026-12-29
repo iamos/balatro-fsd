@@ -117,6 +117,21 @@ def _vbs_escape(value: str) -> str:
     return str(value).replace('"', '""')
 
 
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    """Coerce JSON/PowerShell/CLI boolean-ish values without truthy-string bugs."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) != 0.0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    return bool(default)
+
+
 def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     """Generate a windowless VBScript launcher (``launch_agent.vbs``) for Windows 11.
 
@@ -139,9 +154,13 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     state_source = str(config.get("state_source", "exporter")).strip().lower()
     if state_source not in ("balatrobot", "exporter"):
         state_source = "exporter"
-    exporter_port = int(config.get("exporter_port", 47830))
+    try:
+        exporter_port = int(config.get("exporter_port", 47830))
+    except (TypeError, ValueError):
+        exporter_port = 47830
     if exporter_port < 1 or exporter_port > 65535:
         exporter_port = 47830
+    auto_restart = _coerce_bool(config.get("auto_restart"), False)
 
     args = [
         f'"{pythonw_win}"',
@@ -171,15 +190,17 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
         f'"{lock_win}"',
         "--state-source",
         state_source,
+        "--exporter-port",
+        str(exporter_port),
     ]
-    if state_source == "exporter":
-        args.extend(["--exporter-port", str(exporter_port)])
-    if config.get("auto_restart", True):
+    if auto_restart:
         args.append("--auto-restart")
         args.append("--repeat-last-run")
-    if config.get("start_paused", False):
+    else:
+        args.append("--no-auto-restart")
+    if _coerce_bool(config.get("start_paused"), False):
         args.append("--start-paused")
-    if config.get("auto_log_rotate", True):
+    if _coerce_bool(config.get("auto_log_rotate"), True):
         args.append("--auto-log-rotate")
     else:
         args.append("--no-auto-log-rotate")

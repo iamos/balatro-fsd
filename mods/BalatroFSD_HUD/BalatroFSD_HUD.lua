@@ -501,6 +501,7 @@ local function parse_json_flat(text)
     out.top_candidates = parse_candidates_array(text)
     return out
 end
+HUD._parse_json_flat = parse_json_flat
 
 local function file_signature(path, name)
     local mtime = nil
@@ -801,10 +802,32 @@ local function resolve_repo_root(cfg)
     return nil
 end
 
+local function normalize_bool_value(value)
+    if type(value) == "boolean" then
+        return value
+    end
+    if type(value) == "number" then
+        if value == value then
+            return value ~= 0
+        end
+        return nil
+    end
+    if type(value) == "string" then
+        local v = value:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+        if v == "true" or v == "1" or v == "yes" or v == "on" then
+            return true
+        end
+        if v == "false" or v == "0" or v == "no" or v == "off" then
+            return false
+        end
+    end
+    return nil
+end
+
 local function configured_state_source(cfg)
     local raw = "exporter"
     if type(cfg) == "table" and type(cfg.state_source) == "string" then
-        raw = cfg.state_source
+        raw = cfg.state_source:gsub("^%s+", ""):gsub("%s+$", "")
     end
     raw = raw:lower()
     if raw ~= "balatrobot" and raw ~= "exporter" then
@@ -820,6 +843,21 @@ local function configured_exporter_port(cfg)
     end
     return port
 end
+
+local function configured_auto_restart(cfg)
+    if type(cfg) == "table" then
+        local parsed = normalize_bool_value(cfg.auto_restart)
+        if parsed ~= nil then
+            return parsed == true
+        end
+    end
+    return false
+end
+
+HUD._normalize_bool_value = normalize_bool_value
+HUD._configured_state_source = configured_state_source
+HUD._configured_exporter_port = configured_exporter_port
+HUD._configured_auto_restart = configured_auto_restart
 
 local function maybe_launch_auto_sync()
     if HUD._auto_sync_launched then
@@ -870,6 +908,7 @@ local function maybe_launch_auto_sync()
         end
         local state_source = configured_state_source(cfg)
         local exporter_port = configured_exporter_port(cfg)
+        local auto_restart = configured_auto_restart(cfg)
         local cmd = string.format(
             'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
             win_quote(script_path),
@@ -879,8 +918,11 @@ local function maybe_launch_auto_sync()
             cmd = cmd .. " -HudDir " .. win_quote(mod_win)
         end
         cmd = cmd .. " -StateSource " .. win_quote(state_source)
-        if state_source == "exporter" then
-            cmd = cmd .. " -ExporterPort " .. tostring(exporter_port)
+        cmd = cmd .. string.format(" -ExporterPort %d", exporter_port)
+        if auto_restart then
+            cmd = cmd .. " -AutoRestart"
+        else
+            cmd = cmd .. " -NoAutoRestart"
         end
         append_launch_log("auto_sync launch: " .. cmd)
         if os.execute then
@@ -894,6 +936,98 @@ local function maybe_launch_auto_sync()
 end
 
 HUD.maybe_launch_auto_sync = maybe_launch_auto_sync
+
+local function write_launch_vbs_from_config(
+    vbs_path,
+    cfg,
+    mod_win,
+    repo_win,
+    pythonw,
+    ckpt,
+    state_source,
+    exporter_port,
+    auto_restart
+)
+    local script_path = repo_win .. "\\scripts\\run_balatrobot_agent.py"
+    local lock_path = mod_win .. "\\" .. HUD.LOCK_FILE
+    local log_path = mod_win .. "\\fsd_agent.log"
+    local url = tostring(cfg.url or "http://127.0.0.1:12346")
+    local device = tostring(cfg.device or "auto")
+    local delay_ms = math.floor(finite_number(cfg.delay_ms, 400, 0, 600000))
+    local deck = tostring(cfg.deck or "RED")
+    local stake = tostring(cfg.stake or "WHITE")
+    local args = {
+        '"' .. pythonw .. '"',
+        "-u",
+        '"' .. script_path .. '"',
+        "--checkpoint",
+        '"' .. ckpt .. '"',
+        "--url",
+        '"' .. url .. '"',
+        "--device",
+        '"' .. device .. '"',
+        "--mode",
+        "auto",
+        "--delay-ms",
+        string.format("%d", delay_ms),
+        "--deck",
+        '"' .. deck .. '"',
+        "--stake",
+        '"' .. stake .. '"',
+        "--hud-dir",
+        '"' .. mod_win .. '"',
+        "--log-file",
+        '"' .. log_path .. '"',
+        "--wait-for-server",
+        "--exit-on-disconnect",
+        "--single-instance-lock",
+        '"' .. lock_path .. '"',
+        "--state-source",
+        state_source,
+        "--exporter-port",
+        string.format("%d", exporter_port),
+    }
+    if auto_restart then
+        args[#args + 1] = "--auto-restart"
+        args[#args + 1] = "--repeat-last-run"
+    else
+        args[#args + 1] = "--no-auto-restart"
+    end
+    if cfg.start_paused == true then
+        args[#args + 1] = "--start-paused"
+    end
+    local auto_log_rotate = normalize_bool_value(cfg.auto_log_rotate)
+    if auto_log_rotate ~= nil then
+        args[#args + 1] = auto_log_rotate and "--auto-log-rotate" or "--no-auto-log-rotate"
+    end
+    local cmd_line = table.concat(args, " ")
+    local function vbs_escape(value)
+        return tostring(value or ""):gsub('"', '""')
+    end
+    local lines = {
+        "Option Explicit",
+        "Dim shell, env, cmd",
+        'Set shell = CreateObject("WScript.Shell")',
+        'shell.CurrentDirectory = "' .. vbs_escape(repo_win) .. '"',
+        'Set env = shell.Environment("PROCESS")',
+        'env("PYTHONPATH") = "' .. vbs_escape(repo_win .. "\\src") .. '"',
+        'env("PYTHONUTF8") = "1"',
+        'cmd = "' .. vbs_escape(cmd_line) .. '"',
+        "shell.Run cmd, 0, False",
+    }
+    local payload = table.concat(lines, "\r\n") .. "\r\n"
+    local fh = io.open(vbs_path, "wb")
+    if not fh then
+        return false
+    end
+    local ok_write = pcall(function()
+        fh:write(payload)
+    end)
+    pcall(function()
+        fh:close()
+    end)
+    return ok_write == true
+end
 
 local function launch_agent(manual)
     local ok, err = pcall(function()
@@ -924,7 +1058,11 @@ local function launch_agent(manual)
             append_launch_log("error: unsafe command characters in Mods directory path")
             return
         end
-        if file_exists(vbs_path) then
+        local repo_dir = cfg.repo_dir
+        local has_repo_dir = type(repo_dir) == "string" and #repo_dir > 0
+        if file_exists(vbs_path) and not has_repo_dir then
+            -- Backward-compatible path when launch_agent.vbs exists but config
+            -- has no repo_dir to rebuild it from.
             local cmd = "wscript.exe //B //Nologo " .. win_quote(vbs_path)
             append_launch_log(
                 string.format("launch(%s) via wscript: %s", manual and "manual" or "auto", cmd)
@@ -935,10 +1073,7 @@ local function launch_agent(manual)
             end
             return
         end
-
-        -- Safe fallback if launch_agent.vbs was not generated yet.
-        local repo_dir = cfg.repo_dir
-        if type(repo_dir) ~= "string" or #repo_dir == 0 then
+        if not has_repo_dir then
             append_launch_log("error: repo_dir missing and launch_agent.vbs not found")
             return
         end
@@ -983,12 +1118,44 @@ local function launch_agent(manual)
 
         local state_source = configured_state_source(cfg)
         local exporter_port = configured_exporter_port(cfg)
-        local extra = " --state-source " .. state_source
-        if state_source == "exporter" then
-            extra = extra .. " --exporter-port " .. tostring(exporter_port)
+        local auto_restart = configured_auto_restart(cfg)
+        if file_exists(vbs_path) then
+            local ok_write, wrote = pcall(
+                write_launch_vbs_from_config,
+                vbs_path,
+                cfg,
+                mod_win,
+                repo_win,
+                pythonw,
+                ckpt,
+                state_source,
+                exporter_port,
+                auto_restart
+            )
+            if ok_write and wrote == true then
+                local cmd = "wscript.exe //B //Nologo " .. win_quote(vbs_path)
+                append_launch_log(
+                    string.format(
+                        "launch(%s) via wscript: %s",
+                        manual and "manual" or "auto",
+                        cmd
+                    )
+                )
+                if os.execute then
+                    local rc = os.execute(cmd)
+                    append_launch_log("wscript return=" .. tostring(rc))
+                end
+                return
+            end
+            append_launch_log("warn: launch_agent.vbs refresh failed; using direct fallback")
         end
-        if cfg.auto_restart ~= false then
+
+        local extra = " --state-source " .. state_source
+            .. string.format(" --exporter-port %d", exporter_port)
+        if auto_restart then
             extra = extra .. " --auto-restart --repeat-last-run"
+        else
+            extra = extra .. " --no-auto-restart"
         end
         if cfg.start_paused == true then
             extra = extra .. " --start-paused"
