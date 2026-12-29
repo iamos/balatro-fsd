@@ -3354,6 +3354,7 @@ def _run_agent_locked(
     hud_written_seq = 0
     hud_tcp_stall_until = 0.0
     hud_tcp_stall_backoff_s = HUD_TCP_STALL_BACKOFF_S
+    hud_push_lock = threading.Lock()
     hud_push_attempt_thread: threading.Thread | None = None
     hud_heartbeat_thread: threading.Thread | None = None
     last_hud_stall_log_at = 0.0
@@ -3406,7 +3407,9 @@ def _run_agent_locked(
                 except Exception:  # noqa: BLE001 - fall back to atomic disk state
                     seq = None
                 if seq is not None and getattr(rx, "is_connected", False):
-                    return
+                    buffered = int(getattr(rx, "outbound_buffered_bytes", 0) or 0)
+                    if buffered <= 0:
+                        return
         write_hud_state(hud_state_path, wire_payload)
 
     def _stamp_hud_wire_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -3443,35 +3446,48 @@ def _run_agent_locked(
             _write_hud_disk_only(payload)
             return
         now_mono = time.monotonic()
-        existing = hud_push_attempt_thread
-        if existing is not None and existing.is_alive():
-            _write_hud_disk_only(payload)
-            return
-        if now_mono < hud_tcp_stall_until:
-            _write_hud_disk_only(payload)
-            return
-        done_event = threading.Event()
+        with hud_push_lock:
+            existing = hud_push_attempt_thread
+            if existing is not None and existing.is_alive():
+                use_disk_only = True
+            elif now_mono < hud_tcp_stall_until:
+                use_disk_only = True
+            else:
+                use_disk_only = False
+                done_event = threading.Event()
+                helper_holder: list[threading.Thread] = []
 
-        def _attempt() -> None:
-            try:
-                _push_hud_state_or_disk(payload)
-            except Exception as exc:  # noqa: BLE001 - fallback to disk state
-                print(
-                    "[balatrobot] HUD TCP push failed (non-fatal): "
-                    f"{type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                    flush=True,
+                def _attempt() -> None:
+                    nonlocal hud_push_attempt_thread
+                    try:
+                        _push_hud_state_or_disk(payload)
+                    except Exception as exc:  # noqa: BLE001 - fallback to disk state
+                        print(
+                            "[balatrobot] HUD TCP push failed (non-fatal): "
+                            f"{type(exc).__name__}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        _write_hud_disk_only(payload)
+                    finally:
+                        with hud_push_lock:
+                            if (
+                                helper_holder
+                                and hud_push_attempt_thread is helper_holder[0]
+                            ):
+                                hud_push_attempt_thread = None
+                        done_event.set()
+
+                helper = threading.Thread(
+                    target=_attempt,
+                    name="fsd-hud-push",
+                    daemon=True,
                 )
-                _write_hud_disk_only(payload)
-            finally:
-                done_event.set()
-
-        helper = threading.Thread(
-            target=_attempt,
-            name="fsd-hud-push",
-            daemon=True,
-        )
-        hud_push_attempt_thread = helper
+                helper_holder.append(helper)
+                hud_push_attempt_thread = helper
+        if use_disk_only:
+            _write_hud_disk_only(payload)
+            return
         try:
             helper.start()
         except Exception as exc:  # noqa: BLE001 - thread creation failure -> disk
@@ -3481,22 +3497,30 @@ def _run_agent_locked(
                 file=sys.stderr,
                 flush=True,
             )
-            hud_push_attempt_thread = None
+            with hud_push_lock:
+                if hud_push_attempt_thread is helper:
+                    hud_push_attempt_thread = None
             _write_hud_disk_only(payload)
             return
         if done_event.wait(timeout=HUD_PUSH_IO_TIMEOUT_S):
-            hud_tcp_stall_backoff_s = HUD_TCP_STALL_BACKOFF_S
+            with hud_push_lock:
+                hud_tcp_stall_backoff_s = HUD_TCP_STALL_BACKOFF_S
             return
-        hud_tcp_stall_until = time.monotonic() + hud_tcp_stall_backoff_s
-        hud_tcp_stall_backoff_s = min(
-            HUD_TCP_STALL_BACKOFF_MAX_S,
-            max(HUD_TCP_STALL_BACKOFF_S, hud_tcp_stall_backoff_s * 2.0),
-        )
-        if (
-            last_hud_stall_log_at <= 0.0
-            or (time.monotonic() - last_hud_stall_log_at) >= 1.0
-        ):
-            last_hud_stall_log_at = time.monotonic()
+        should_log_stall = False
+        with hud_push_lock:
+            now_after = time.monotonic()
+            hud_tcp_stall_until = now_after + hud_tcp_stall_backoff_s
+            hud_tcp_stall_backoff_s = min(
+                HUD_TCP_STALL_BACKOFF_MAX_S,
+                max(HUD_TCP_STALL_BACKOFF_S, hud_tcp_stall_backoff_s * 2.0),
+            )
+            if (
+                last_hud_stall_log_at <= 0.0
+                or (now_after - last_hud_stall_log_at) >= 1.0
+            ):
+                last_hud_stall_log_at = now_after
+                should_log_stall = True
+        if should_log_stall:
             print(
                 "[balatrobot] HUD TCP push stalled > "
                 f"{HUD_PUSH_IO_TIMEOUT_S:.2f}s status={payload.get('status')!r}; "
@@ -3618,6 +3642,7 @@ def _run_agent_locked(
         )
         now_mono = time.monotonic()
         push_now: dict[str, Any] | None = None
+        push_seq = 0
         writer_alive = bool(
             hud_heartbeat_thread is not None and hud_heartbeat_thread.is_alive()
         )
@@ -3633,22 +3658,20 @@ def _run_agent_locked(
             last_hud_compare_key = compare_key
             last_hud_write_at = now_mono
             hud_latest_payload = dict(hud_payload)
+            hud_pending_seq += 1
             if force or not writer_alive:
+                push_seq = hud_pending_seq
                 push_now = dict(hud_payload)
             else:
-                hud_pending_seq += 1
                 hud_wake_event.set()
         if push_now is not None:
             # Final/forced or no-writer paths are bounded by _bounded_hud_push.
             _bounded_hud_push(push_now)
             with hud_lock:
+                if push_seq > hud_written_seq:
+                    hud_written_seq = push_seq
                 last_hud_write_at = time.monotonic()
                 hud_last_written_status = status
-                hud_latest_payload = dict(push_now)
-                if hud_pending_seq <= hud_written_seq:
-                    hud_pending_seq = hud_written_seq
-                else:
-                    hud_written_seq = hud_pending_seq
                 hud_state_cond.notify_all()
 
     def _hud_heartbeat_loop() -> None:
@@ -3696,7 +3719,6 @@ def _run_agent_locked(
                     hud_written_seq = seq
                 last_hud_write_at = time.monotonic()
                 hud_last_written_status = str(payload.get("status") or current_status)
-                hud_latest_payload = dict(payload)
                 hud_state_cond.notify_all()
 
     def _apply_hud_control_payload(ctrl: Mapping[str, Any]) -> None:

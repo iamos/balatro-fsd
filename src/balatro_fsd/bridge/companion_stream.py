@@ -517,6 +517,12 @@ class PlayerViewStreamReceiver:
         with self._lock:
             return bool(self._clients)
 
+    @property
+    def outbound_buffered_bytes(self) -> int:
+        """Total unsent bytes still buffered across connected TCP clients."""
+        with self._lock:
+            return sum(len(buf) for buf in self._client_send_bufs.values())
+
     def prune_disconnected_clients(self) -> int:
         """Non-blocking poll to prune closed/EOF TCP clients and return remaining count."""
         with self._lock:

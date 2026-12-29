@@ -27,6 +27,7 @@ HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
 HUD.MAX_JSON_BYTES = 131072
 HUD.POLL_INTERVAL_S = 0.20
 HUD.STATE_RELOAD_INTERVAL_S = 1.0
+HUD.BUS_FALLBACK_POLL_AFTER_S = 2.0
 HUD.STALE_TIMEOUT_S = 10.0
 HUD.HEARTBEAT_FRESH_S = 16.0
 HUD.LOCK_FRESH_S = 30.0
@@ -330,6 +331,14 @@ end
 local function bus_is_connected()
     local bus = _G.BALATRO_FSD_BUS
     return type(bus) == "table" and bus.tcp_connected == true
+end
+
+local function bus_has_pending_inbound()
+    local bus = _G.BALATRO_FSD_BUS
+    if type(bus) ~= "table" or type(bus.exporter_to_hud) ~= "table" then
+        return false
+    end
+    return (tonumber(bus.exporter_to_hud.count) or 0) > 0
 end
 
 local function bus_copy_slot(dst, src)
@@ -2808,6 +2817,16 @@ local function poll_state_file()
         local status = tostring(parsed.status or "DISCONNECTED")
         local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
         local wall_now = os.time and os.time() or 0
+        if bus_is_connected()
+            and (HUD._last_bus_state_t or 0) > 0
+            and (tonumber(HUD.state.updated_at) or 0) > 0
+            and (wall_now <= 0 or (wall_now - (tonumber(HUD.state.updated_at) or 0)) <= HUD.STALE_TIMEOUT_S)
+            and updated_at < (tonumber(HUD.state.updated_at) or 0)
+        then
+            -- Never let a stale startup/fallback JSON file overwrite a fresher
+            -- live TCP bus state.
+            return
+        end
         if updated_at <= 0 or (wall_now > 0 and (wall_now - updated_at) > HUD.STALE_TIMEOUT_S) then
             status = "DISCONNECTED"
         end
@@ -4419,9 +4438,14 @@ local function install_hooks()
         local prev_update = love.update
         love.update = function(dt, ...)
             pcall(install_balatrobot_viewed_back_compat)
-            if bus_is_connected() then
+            local now_upd = get_time_s()
+            local bus_conn = bus_is_connected()
+            if bus_conn or bus_has_pending_inbound() then
                 poll_bus_inbound()
-            else
+            end
+            local bus_stale = (HUD._last_bus_state_t or 0) <= 0
+                or (now_upd - (HUD._last_bus_state_t or 0)) > HUD.BUS_FALLBACK_POLL_AFTER_S
+            if (not bus_conn) or bus_stale then
                 poll_state_file()
             end
             poll_update_status()
