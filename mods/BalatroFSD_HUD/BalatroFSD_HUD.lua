@@ -4158,6 +4158,99 @@ local function handle_mousereleased(mx, my, button)
 end
 HUD._handle_mousereleased = handle_mousereleased
 
+-- BalatroBot v1.5.2 start.lua compatibility shim.
+--
+-- On current Steamodded, G.FUNCS.setup_run() can reset G.GAME without creating
+-- G.GAME.viewed_back (upstream coder/balatrobot#244). BalatroBot's start.lua
+-- (v1.5.2 line 116) then unconditionally calls G.GAME.viewed_back:change_to(),
+-- failing even on a freshly launched game and on every auto-restart. Wrap
+-- setup_run so G.GAME.viewed_back is restored right after setup_run whenever it
+-- is missing; vanilla behavior is preserved when viewed_back already exists.
+local function ensure_balatrobot_viewed_back()
+    local g = rawget(_G, "G")
+    if type(g) ~= "table" or type(g.GAME) ~= "table" then
+        return false
+    end
+    local game = g.GAME
+    local viewed = game.viewed_back
+    if type(viewed) == "table" and type(viewed.change_to) == "function" then
+        return true
+    end
+    local selected = game.selected_back
+    if selected == nil then
+        return false
+    end
+    local created = nil
+    local center = nil
+    pcall(function()
+        if type(selected) == "table" and selected.effect and selected.effect.center then
+            center = selected.effect.center
+        end
+    end)
+    if center ~= nil then
+        local back_ctor = rawget(_G, "Back")
+        if back_ctor ~= nil then
+            local ok, obj = pcall(back_ctor, center)
+            if ok and type(obj) == "table" and type(obj.change_to) == "function" then
+                created = obj
+            end
+        end
+    end
+    if created == nil and type(selected) == "table"
+        and type(selected.change_to) == "function" then
+        -- Fallback when Back() is unavailable/overridden: share the selected
+        -- Back handle; start.lua calls change_to on both with the same deck.
+        created = selected
+    end
+    if created == nil then
+        return false
+    end
+    game.viewed_back = created
+    return true
+end
+HUD._ensure_balatrobot_viewed_back = ensure_balatrobot_viewed_back
+
+local _balatrobot_wrapped_setup_functions = setmetatable({}, { __mode = "k" })
+
+local function pack_results(...)
+    return { n = select("#", ...), ... }
+end
+
+local function unpack_results(results)
+    local n = results.n or #results
+    if n <= 0 then
+        return
+    end
+    local unpack_fn = table.unpack or unpack
+    if unpack_fn == nil then
+        return
+    end
+    return unpack_fn(results, 1, n)
+end
+
+local function install_balatrobot_viewed_back_compat()
+    local g = rawget(_G, "G")
+    if type(g) ~= "table" or type(g.FUNCS) ~= "table" then
+        return false
+    end
+    local orig = g.FUNCS.setup_run
+    if type(orig) ~= "function" then
+        return false
+    end
+    if _balatrobot_wrapped_setup_functions[orig] == true then
+        return true
+    end
+    local wrapper = function(...)
+        local results = pack_results(orig(...))
+        pcall(ensure_balatrobot_viewed_back)
+        return unpack_results(results)
+    end
+    _balatrobot_wrapped_setup_functions[wrapper] = true
+    g.FUNCS.setup_run = wrapper
+    return true
+end
+HUD.install_balatrobot_viewed_back_compat = install_balatrobot_viewed_back_compat
+
 -- Chain love callbacks safely without clobbering balatrobot or SMODS.
 local function install_hooks()
     if HUD._hooks_installed then
@@ -4170,6 +4263,7 @@ local function install_hooks()
         end
         local prev_update = love.update
         love.update = function(dt, ...)
+            pcall(install_balatrobot_viewed_back_compat)
             if bus_is_connected() then
                 poll_bus_inbound()
             else
@@ -4233,4 +4327,5 @@ end
 
 pcall(resolve_mod_dir)
 install_hooks()
+pcall(install_balatrobot_viewed_back_compat)
 pcall(maybe_launch_auto_sync)

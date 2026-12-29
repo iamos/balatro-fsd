@@ -901,13 +901,16 @@ class AutoRestartMenusAndWatchdogTest(unittest.TestCase):
                 self.assertNotIn("unsupported gamestate phase", combined)
             self.assertIn("WAITING_FOR_RUN", combined)
 
-    def test_auto_restart_true_viewed_back_failure_bounded_no_menu_loop(self) -> None:
+    def test_auto_restart_true_viewed_back_failure_bounded_retries_via_menu_then_suspends(
+        self,
+    ) -> None:
         from tests.unit.test_balatrobot_adapter import _MockRPCError
 
         cli = _load_cli_module()
         menu_calls = {"n": 0}
         start_calls = {"n": 0}
         started = {"menu": False}
+        timeline: list[tuple[str, str]] = []
 
         def handler(method: str, params: dict[str, Any]) -> Any:
             if method == "health":
@@ -915,13 +918,17 @@ class AutoRestartMenusAndWatchdogTest(unittest.TestCase):
             if method == "menu":
                 menu_calls["n"] += 1
                 started["menu"] = True
+                timeline.append(("menu", "MENU"))
                 return {"ok": True}
             if method == "gamestate":
                 if started["menu"]:
+                    timeline.append(("gamestate", "MENU"))
                     return {"state": "MENU"}
+                timeline.append(("gamestate", "GAME_OVER"))
                 return _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT"))
             if method == "start":
                 start_calls["n"] += 1
+                timeline.append(("start", str(start_calls["n"])))
                 raise _MockRPCError(
                     -32000,
                     "attempt to index a nil value (field 'viewed_back')",
@@ -934,41 +941,67 @@ class AutoRestartMenusAndWatchdogTest(unittest.TestCase):
                 mock.patch.object(mod.time, "sleep", side_effect=lambda *_a: None)
             )
 
-        code, combined, _ = _run_agent_with_cli(
-            cli,
-            handler=handler,
-            patch_cli=patch_cli,
-            max_steps=12,
-            extra_args=[
-                "--auto-restart",
-                "--restart-start-error-max-retries",
-                "2",
-                "--restart-retry-base-s",
-                "0.0001",
-                "--restart-retry-max-s",
-                "0.0002",
-                "--restart-delay-s",
-                "0",
-                "--menu-wait-s",
-                "0.2",
-                "--menu-poll-s",
-                "0",
-                "--menu-stable-polls",
-                "1",
-                "--menu-cooldown-s",
-                "0",
-                "--post-start-cooldown-s",
-                "0",
-                "--deck",
-                "RED",
-                "--stake",
-                "WHITE",
-            ],
-        )
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl_path = Path(tmp) / "viewed_back_bounded.jsonl"
+            code, combined, _ = _run_agent_with_cli(
+                cli,
+                handler=handler,
+                patch_cli=patch_cli,
+                max_steps=12,
+                extra_args=[
+                    "--auto-restart",
+                    "--restart-start-error-max-retries",
+                    "2",
+                    "--restart-retry-base-s",
+                    "0.0001",
+                    "--restart-retry-max-s",
+                    "0.0002",
+                    "--restart-delay-s",
+                    "0",
+                    "--menu-wait-s",
+                    "0.2",
+                    "--menu-poll-s",
+                    "0",
+                    "--menu-stable-polls",
+                    "1",
+                    "--menu-cooldown-s",
+                    "0",
+                    "--post-start-cooldown-s",
+                    "0",
+                    "--log-jsonl",
+                    str(jsonl_path),
+                    "--deck",
+                    "RED",
+                    "--stake",
+                    "WHITE",
+                ],
+            )
+            records = _read_jsonl(jsonl_path)
         self.assertEqual(code, 0, combined)
         self.assertEqual(start_calls["n"], 2, combined)
-        self.assertEqual(menu_calls["n"], 1, combined)
+        # Every bounded retry must return to MENU before calling start() again.
+        self.assertEqual(menu_calls["n"], 2, combined)
+        for idx, entry in enumerate(timeline):
+            if entry[0] != "start":
+                continue
+            prior = timeline[:idx]
+            menu_idx = max(i for i, item in enumerate(prior) if item[0] == "menu")
+            self.assertEqual(prior[menu_idx + 1], ("gamestate", "MENU"))
         self.assertIn("auto-restart suspended", combined)
+        self.assertNotIn("auto-restarted run", combined)
+        failed = [r for r in records if r.get("wait") == "restart_failed"]
+        self.assertEqual(len(failed), 2)
+        self.assertTrue(failed[0]["viewed_back_error"])
+        self.assertFalse(failed[0]["restart_suspended"])
+        self.assertEqual(failed[0]["viewed_back_recovery"], "retry_after_menu")
+        self.assertEqual(failed[0]["start_error_retries"], 1)
+        self.assertTrue(failed[1]["viewed_back_error"])
+        self.assertTrue(failed[1]["restart_suspended"])
+        self.assertEqual(failed[1]["viewed_back_recovery"], "suspended")
+        self.assertEqual(failed[1]["restart_suspended_reason"], "start_viewed_back_nil")
+        self.assertEqual(failed[1]["start_error_retries"], 2)
+        for rec in failed:
+            self.assertIn("viewed_back", rec["error"])
 
     def test_watchdog_class_10s_both_unreachable_brief_does_not_close(self) -> None:
         cli = _load_cli_module()
