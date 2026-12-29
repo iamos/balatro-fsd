@@ -831,6 +831,85 @@ BalatroFSD_HUD.state.updated_at = {WALL_NOW}
         finally:
             src.close()
 
+    def test_09_push_hud_state_or_disk_stamps_updated_at_and_keeps_hud_connected(self) -> None:
+        """_push_hud_state_or_disk adds fresh updated_at on a shallow copy so HUD stays live."""
+        import ast
+
+        agent_path = REPO / "scripts" / "run_balatrobot_agent.py"
+        tree = ast.parse(agent_path.read_text(encoding="utf-8"), filename=str(agent_path))
+        fn_node = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "_push_hud_state_or_disk"
+        )
+        sent: list[dict[str, Any]] = []
+
+        class _CapturingReceiver:
+            is_connected = True
+
+            def __init__(self, real_rx: PlayerViewStreamReceiver) -> None:
+                self._real_rx = real_rx
+
+            def send_hud_state(
+                self,
+                payload: dict[str, Any],
+                *,
+                frame_id: int = 0,
+                board_fingerprint: str = "",
+                ui_fingerprint: str = "",
+            ) -> int | None:
+                sent.append(dict(payload))
+                return self._real_rx.send_hud_state(
+                    payload,
+                    frame_id=frame_id,
+                    board_fingerprint=board_fingerprint,
+                    ui_fingerprint=ui_fingerprint,
+                )
+
+        self.assertTrue(self.node.push_view(100.0))
+        self.assertIsNotNone(_poll_receiver_until(self.rx))
+
+        ns: dict[str, Any] = {
+            "Mapping": dict,
+            "Any": Any,
+            "time": time,
+            "_get_duplex_receiver": lambda: _CapturingReceiver(self.rx),
+            "hud_state_path": self.fallback_path,
+            "write_hud_state": lambda path, payload: None,
+        }
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, str(agent_path), "exec"), ns)
+        push_fn = ns["_push_hud_state_or_disk"]
+
+        for expected_status, step in (("PLAYING", 10), ("DWELL", 11)):
+            caller_payload = _make_hud_state_payload(
+                board_fp="bfp_live",
+                ui_fp="ui_live",
+                frame_id=step,
+                step=step,
+                mode="fsd",
+            )
+            caller_payload["status"] = expected_status
+            caller_payload.pop("updated_at", None)
+
+            before = time.time()
+            push_fn(caller_payload)
+            after = time.time()
+
+            # Caller dict is not mutated, while wire payload has a fresh numeric updated_at.
+            self.assertNotIn("updated_at", caller_payload)
+            wire = sent[-1]
+            self.assertIsInstance(wire.get("updated_at"), (int, float))
+            self.assertGreaterEqual(float(wire["updated_at"]), before - 0.01)
+            self.assertLessEqual(float(wire["updated_at"]), after + 0.01)
+
+            # Sync Lua mock wall clock near the real timestamp used in wire payload.
+            self.node.lua.globals().MOCK_WALL_TIME = int(wire["updated_at"])
+            self.node.pump_inbound(100.0 + step * 0.01)
+            self.assertEqual(self.node.hud.state.status, expected_status)
+            self.assertEqual(int(self.node.hud.state.step), step)
+
 
 if __name__ == "__main__":
     unittest.main()

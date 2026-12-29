@@ -3172,11 +3172,13 @@ def _run_agent_locked(
         if rx is not None and getattr(rx, "is_connected", False):
             send_fn = getattr(rx, "send_hud_state", None)
             if callable(send_fn):
+                wire_payload = dict(payload)
+                wire_payload["updated_at"] = time.time()
                 seq = send_fn(
-                    payload,
-                    frame_id=int(payload.get("frame_id") or 0),
-                    board_fingerprint=str(payload.get("board_fingerprint") or ""),
-                    ui_fingerprint=str(payload.get("ui_fingerprint") or ""),
+                    wire_payload,
+                    frame_id=int(wire_payload.get("frame_id") or 0),
+                    board_fingerprint=str(wire_payload.get("board_fingerprint") or ""),
+                    ui_fingerprint=str(wire_payload.get("ui_fingerprint") or ""),
                 )
                 if seq is not None:
                     return
