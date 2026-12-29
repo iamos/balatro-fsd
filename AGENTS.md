@@ -163,3 +163,13 @@ Every performance analysis, profiling, or optimization task MUST execute these 7
 ## 10. Backlog Tracker & Parallel Worktree Operations
 - **Backlog Tracking**: 차기/장기 과제 및 발견된 백로그는 `MASTER_PLAN.md`를 비대화하지 말고 `docs/BACKLOG.md`에 상태·빌드 유형·파일 영역·선행 조건과 함께 기록하며, main 머지 완료 시 `[x]`와 커밋 해시로 갱신한다.
 - **Parallel Worktrees**: 병렬 서브에이전트+워크트리 실행 시 파일 영역이 겹치는 항목은 순차(또는 동일 워크트리 체이닝)로, 서로 다른 영역만 병렬로 실행한다. `Rust-rebuild` 항목은 단일 빌드·PGO·bit-exact 검증 사이클로 묶는다.
+
+## 11. Main Agent Orchestration & Subagent Delegation (Context Preservation)
+- **역할 분리 (Main Agent = Orchestrator / Subagent = Executor)**:
+  - **Main Agent**: 목표·설계 결정, 작업 분해 및 브리프 작성, Subagent 결과 검증(게이트·교차 충돌·리스크 판정), 추가 위임/재작업 지시, 최종 통합 및 사용자 보고에 집중한다.
+  - **Subagent**: 광범위한 코드 탐색, 세세한 구현·리팩터링, 단위 테스트 작성/수정, 반복 디버깅·로그 분석, 독립 Read-Only QA를 전담한다.
+- **Main Context 보존 원칙**:
+  - Main Agent는 다수 파일의 세부 편집, 대용량 파일 전문 열람, 장황한 빌드/테스트 원문 로그 적재로 컨텍스트를 소모하지 않는다(자명한 1~2줄 수정이나 핵심 상태 확인 같은 소작업만 직접 처리).
+  - Subagent 브리프에는 완료 시 **변경 요약, 브랜치/커밋 해시, 수정 파일 목록, 검증 명령 및 PASS/FAIL 결과, 잔여 리스크/차단 이슈**만 압축 반환하도록 명시한다.
+- **결과 검증 및 후속 위임 루프**:
+  - Subagent 완료 보고를 받으면 Main Agent는 핵심 게이트와 트랙 간 파일 겹침/충돌 여부를 검증한 뒤, (a) 수용 및 다음 단계 진행, (b) 기존 Subagent에게 후속 수정 재위임, (c) 독립 Read-Only QA Subagent 투입 중 하나를 결정한다.
