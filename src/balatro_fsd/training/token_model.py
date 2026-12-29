@@ -477,6 +477,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         p_win_trunk_grad_scale: float = 1.0,
         use_mean_pool_readout_skip: bool = False,
         use_l2_readout_skip: bool = False,
+        use_phase_readout_adapter: bool = False,
         use_dual_privileged_critic: bool = False,
     ) -> None:
         super().__init__()
@@ -734,6 +735,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         self.p_win_trunk_grad_scale = float(p_win_trunk_grad_scale)
         self.use_mean_pool_readout_skip = bool(use_mean_pool_readout_skip)
         self.use_l2_readout_skip = bool(use_l2_readout_skip)
+        self.use_phase_readout_adapter = bool(use_phase_readout_adapter)
         self.base_head_in_dim = (
             d_model * 2
             if (self.use_post_readout_queries and self.readout_fuse_mode == "concat")
@@ -1099,6 +1101,37 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.l2_pool_ln = None
             self.l2_pool_pol_skip = None
             self.l2_pool_val_skip = None
+
+        if self.use_phase_readout_adapter:
+            phase_in_dim = d_model * 2
+            self.phase_readout_mp_ln: nn.LayerNorm | None = nn.LayerNorm(d_model)
+            self.phase_readout_l2_ln: nn.LayerNorm | None = nn.LayerNorm(d_model)
+            self.phase_readout_pol_combat: nn.Linear | None = nn.Linear(
+                phase_in_dim, self.base_head_in_dim, bias=False
+            )
+            self.phase_readout_pol_shop: nn.Linear | None = nn.Linear(
+                phase_in_dim, self.base_head_in_dim, bias=False
+            )
+            self.phase_readout_val_combat: nn.Linear | None = nn.Linear(
+                phase_in_dim, self.base_head_in_dim, bias=False
+            )
+            self.phase_readout_val_shop: nn.Linear | None = nn.Linear(
+                phase_in_dim, self.base_head_in_dim, bias=False
+            )
+            for _pa in (
+                self.phase_readout_pol_combat,
+                self.phase_readout_pol_shop,
+                self.phase_readout_val_combat,
+                self.phase_readout_val_shop,
+            ):
+                nn.init.zeros_(_pa.weight)
+        else:
+            self.phase_readout_mp_ln = None
+            self.phase_readout_l2_ln = None
+            self.phase_readout_pol_combat = None
+            self.phase_readout_pol_shop = None
+            self.phase_readout_val_combat = None
+            self.phase_readout_val_shop = None
 
         if self.use_p_win_head:
             self.p_win_calib_head: nn.Sequential | None = nn.Sequential(
@@ -1482,7 +1515,7 @@ class BalatroEntityTokenTransformer(nn.Module):
         tap_l2_idx = min(2, len(self.encoder.layers) - 1)
         if use_bf16:
             with torch.autocast(device_type=seq.device.type, dtype=torch.bfloat16):
-                if self.use_l2_readout_skip:
+                if self.use_l2_readout_skip or self.use_phase_readout_adapter:
                     h = seq
                     for li, layer in enumerate(self.encoder.layers):
                         h = layer(
@@ -1499,7 +1532,7 @@ class BalatroEntityTokenTransformer(nn.Module):
             if l2_encoded is not None:
                 l2_encoded = l2_encoded.float()
         else:
-            if self.use_l2_readout_skip:
+            if self.use_l2_readout_skip or self.use_phase_readout_adapter:
                 h = seq
                 for li, layer in enumerate(self.encoder.layers):
                     h = layer(
@@ -2287,6 +2320,42 @@ class BalatroEntityTokenTransformer(nn.Module):
             l2_ln = self.l2_pool_ln(l2_pool_tok)
             pol_base = pol_base + self.l2_pool_pol_skip(l2_ln)
             val_base = val_base + self.l2_pool_val_skip(l2_ln)
+        if self.use_phase_readout_adapter:
+            assert (
+                self.phase_readout_mp_ln is not None
+                and self.phase_readout_l2_ln is not None
+                and self.phase_readout_pol_combat is not None
+                and self.phase_readout_pol_shop is not None
+                and self.phase_readout_val_combat is not None
+                and self.phase_readout_val_shop is not None
+            )
+            ent_tok_pa = encoded[:, 1:, :]
+            if valid_tok is None or valid_denom is None or valid_tok.dtype != ent_tok_pa.dtype:
+                valid_tok = (~full_pad_mask[:, 1:]).to(dtype=ent_tok_pa.dtype).unsqueeze(-1)
+                valid_denom = valid_tok.sum(dim=1).clamp(min=1.0)
+            pa_mp = (ent_tok_pa * valid_tok).sum(dim=1) / valid_denom
+            if l2_encoded is not None:
+                l2_ent_pa = l2_encoded[:, 1:, :]
+                pa_l2 = (l2_ent_pa * valid_tok).sum(dim=1) / valid_denom
+            else:
+                pa_l2 = pa_mp
+            pa_in = torch.cat(
+                [self.phase_readout_mp_ln(pa_mp), self.phase_readout_l2_ln(pa_l2)],
+                dim=-1,
+            )
+            is_combat_pa = (global_feats[:, 1] > 0.5).unsqueeze(-1)
+            pol_delta = torch.where(
+                is_combat_pa,
+                self.phase_readout_pol_combat(pa_in),
+                self.phase_readout_pol_shop(pa_in),
+            )
+            val_delta = torch.where(
+                is_combat_pa,
+                self.phase_readout_val_combat(pa_in),
+                self.phase_readout_val_shop(pa_in),
+            )
+            pol_base = pol_base + pol_delta
+            val_base = val_base + val_delta
         if self.use_physics_skip:
             if physics_summary is None:
                 raise ValueError("use_physics_skip=True requires physics_summary")
@@ -2765,6 +2834,9 @@ def model_kwargs_from_config(
             cfg.get("use_mean_pool_readout_skip", False)
         ),
         "use_l2_readout_skip": bool(cfg.get("use_l2_readout_skip", False)),
+        "use_phase_readout_adapter": bool(
+            cfg.get("use_phase_readout_adapter", False)
+        ),
         "use_dual_privileged_critic": bool(
             cfg.get("use_dual_privileged_critic", False)
         ),
@@ -2829,6 +2901,25 @@ def compute_l2_readout_skip_l2_ratios(model: object) -> dict[str, float]:
         for label, attr in (
             ("pol", "l2_pool_pol_skip"),
             ("val", "l2_pool_val_skip"),
+        ):
+            mod = getattr(model, attr, None)
+            if mod is None:
+                continue
+            out[label] = round(float(mod.weight.detach().float().norm().item()), 6)
+    return out
+
+
+def compute_phase_readout_adapter_l2_ratios(model: object) -> dict[str, float]:
+    """Return L2 norm of zero-init phase-separated readout adapter projections."""
+    if not bool(getattr(model, "use_phase_readout_adapter", False)):
+        return {}
+    out: dict[str, float] = {}
+    with torch.no_grad():
+        for label, attr in (
+            ("pol_combat", "phase_readout_pol_combat"),
+            ("pol_shop", "phase_readout_pol_shop"),
+            ("val_combat", "phase_readout_val_combat"),
+            ("val_shop", "phase_readout_val_shop"),
         ):
             mod = getattr(model, attr, None)
             if mod is None:

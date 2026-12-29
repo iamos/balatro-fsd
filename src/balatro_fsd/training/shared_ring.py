@@ -596,6 +596,10 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             )
         if "use_l2_readout_skip" in flags:
             kwargs["use_l2_readout_skip"] = bool(flags["use_l2_readout_skip"])
+        if "use_phase_readout_adapter" in flags:
+            kwargs["use_phase_readout_adapter"] = bool(
+                flags["use_phase_readout_adapter"]
+            )
         if "use_dual_privileged_critic" in flags:
             kwargs["use_dual_privileged_critic"] = bool(
                 flags["use_dual_privileged_critic"]

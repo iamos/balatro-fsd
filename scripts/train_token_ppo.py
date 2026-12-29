@@ -277,6 +277,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--use-phase-readout-adapter",
+        action="store_true",
+        help=(
+            "Enable opt-in zero-init phase-separated (combat vs shop) residual readout "
+            "adapter over [LN(mean_pool_L3), LN(mean_pool_L2)] into policy and value "
+            "head inputs (0-ULP warm-start compatible, default OFF)."
+        ),
+    )
+    parser.add_argument(
         "--use-mc-pwin-advantage",
         action="store_true",
         help=(
