@@ -1187,7 +1187,10 @@ class PlayerViewAdapterTest(unittest.TestCase):
         sim = _load_sim_state_fixture()
         self.assertEqual(validate_player_view(view), [])
         snapshot, mask = PlayerViewAdapter().translate(view)
-        self.assertEqual(normalize_snapshot_dict(snapshot), sim["snapshot"])
+        self.assertEqual(
+            normalize_snapshot_dict(snapshot),
+            normalize_snapshot_dict(sim["snapshot"]),
+        )
         self.assertEqual(normalize_mask_dict(mask), sim["mask"])
         validate_snapshot_dict(snapshot)
         validate_mask_dict(mask)

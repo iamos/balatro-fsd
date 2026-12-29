@@ -528,6 +528,14 @@ def _default_deck_summary() -> dict[str, Any]:
     }
 
 
+_JOKER_ABILITY_DEFAULTS: dict[str, Any] = {
+    **{field: 0.0 for field in _ABILITY_NUMERIC_FIELDS},
+    "extra": None,
+    **{key: False for key in _ABILITY_BOOL_FIELDS},
+    **{key: None for key in _ABILITY_OPTIONAL_NUMERIC_FIELDS},
+    "to_do_poker_hand": None,
+}
+
 SNAPSHOT_DEFAULTS: dict[str, Any] = {
     "dollars": 0,
     "interest_cap": 25,
@@ -538,12 +546,22 @@ SNAPSHOT_DEFAULTS: dict[str, Any] = {
     "deck_summary": None,
     "upcoming_boss_key": None,
     "blind_tags": [],
+    "orbital_hand_small": None,
+    "orbital_hand_big": None,
+    "orbital_hand_boss": None,
     "used_vouchers": [],
     "free_rerolls": 0,
     "held_tags": [],
     "blind_on_deck": None,
     "pack_choices_left": 0,
     "last_tarot_planet": None,
+    "round_hands_played": 0,
+    "round_discards_used": 0,
+    "round_cash_out": 0.0,
+    "usage_tarot": 0,
+    "usage_planet": 0,
+    "usage_spectral": 0,
+    "usage_all": 0,
     "round_played_hands": [],
     "most_played_hand": None,
     "round_idol_suit": None,
@@ -588,6 +606,7 @@ SHOP_ITEM_DEFAULTS: dict[str, Any] = {
     "is_playing_card": False,
     "enhancement": None,
     "seal": None,
+    **_JOKER_ABILITY_DEFAULTS,
 }
 JOKER_DEFAULTS: dict[str, Any] = {
     "chips_val": 0.0,
@@ -596,6 +615,7 @@ JOKER_DEFAULTS: dict[str, Any] = {
     "is_scaling": False,
     "scaling_counter": 0.0,
     "perish_tally": 0.0,
+    **_JOKER_ABILITY_DEFAULTS,
 }
 BLIND_DEFAULTS: dict[str, Any] = {
     "key": None,
@@ -872,13 +892,7 @@ def _joker_ability_fields(
     the same shape as the BalatroBot path; hidden cards keep zeroed defaults.
     """
     if hidden:
-        return {
-            **{field: 0.0 for field in _ABILITY_NUMERIC_FIELDS},
-            "extra": None,
-            **{key: False for key in _ABILITY_BOOL_FIELDS},
-            **{key: None for key in _ABILITY_OPTIONAL_NUMERIC_FIELDS},
-            "to_do_poker_hand": None,
-        }
+        return dict(_JOKER_ABILITY_DEFAULTS)
     ability = _as_mapping(card.get("ability"))
     fields: dict[str, Any] = {
         field: _to_float(ability.get(field), 0.0)
@@ -981,6 +995,31 @@ def _translate_consumable(card: Mapping[str, Any], index: int) -> dict[str, Any]
 
 
 def _translate_shop_item(card: Mapping[str, Any], index: int) -> dict[str, Any]:
+    if bool(card.get("face_down")):
+        return {
+            "index": index,
+            "key": "hidden",
+            "name": "Hidden Card",
+            "set": "",
+            "cost": _round_i64(card.get("cost"), 0),
+            "edition": None,
+            "chips_val": 0.0,
+            "mult_val": 0.0,
+            "x_mult_val": 0.0,
+            "is_scaling": False,
+            "scaling_counter": 0.0,
+            "eternal": False,
+            "perishable": False,
+            "rental": False,
+            "perish_tally": 0.0,
+            "rank": None,
+            "suit": None,
+            "base_chips": 0.0,
+            "is_playing_card": False,
+            "enhancement": None,
+            "seal": None,
+            **_joker_ability_fields(card, hidden=True),
+        }
     key = _to_str(card.get("key"), "")
     set_name = _set_for_key(key)
     is_playing = set_name in PLAYING_SETS
@@ -1025,6 +1064,7 @@ def _translate_shop_item(card: Mapping[str, Any], index: int) -> dict[str, Any]:
         "is_playing_card": is_playing,
         "enhancement": enhancement,
         "seal": card.get("seal") if isinstance(card.get("seal"), str) else None,
+        **_joker_ability_fields(card),
     }
 
 
@@ -1360,6 +1400,24 @@ class PlayerViewAdapter:
             small.get("tag") if isinstance(small.get("tag"), str) else None,
             big.get("tag") if isinstance(big.get("tag"), str) else None,
         ]
+
+        def _orbital_hand(slot_map: Mapping[str, Any], tag_key: str | None) -> str | None:
+            # Public-State-Only (F8): mirror PlayerView blinds()[slot].orbital_hand,
+            # exposed only while that slot's skip tag is tag_orbital (Boss has none).
+            if tag_key != "tag_orbital":
+                return None
+            raw = slot_map.get("orbital_hand")
+            if isinstance(raw, Mapping):
+                raw = raw.get("name") or raw.get("key")
+            text = _to_str(raw).strip() if raw is not None else ""
+            return text or None
+
+        orbital_hand_small = _orbital_hand(small, blind_tags[0])
+        orbital_hand_big = _orbital_hand(big, blind_tags[1])
+        usage_map = _as_mapping(view.get("consumable_usage"))
+        shop_free_raw = game.get("shop_free")
+        if shop_free_raw is None:
+            shop_free_raw = cr.get("shop_free")
         upcoming_boss_key = (
             str(boss.get("key")) if isinstance(boss.get("key"), str) else None
         )
@@ -1425,6 +1483,9 @@ class PlayerViewAdapter:
             "deck_summary": _deck_summary(deck),
             "upcoming_boss_key": upcoming_boss_key,
             "blind_tags": blind_tags,
+            "orbital_hand_small": orbital_hand_small,
+            "orbital_hand_big": orbital_hand_big,
+            "orbital_hand_boss": None,
             "used_vouchers": used_vouchers,
             "free_rerolls": max(0, _to_int(cr.get("free_rerolls"), 0)),
             "held_tags": held_tags,
@@ -1441,6 +1502,13 @@ class PlayerViewAdapter:
                 if isinstance(last_tarot_planet, str)
                 else None
             ),
+            "round_hands_played": max(0, _to_int(cr.get("hands_played"), 0)),
+            "round_discards_used": max(0, _to_int(cr.get("discards_used"), 0)),
+            "round_cash_out": _to_float(cr.get("cash_out"), 0.0),
+            "usage_tarot": max(0, _to_int(usage_map.get("tarot"), 0)),
+            "usage_planet": max(0, _to_int(usage_map.get("planet"), 0)),
+            "usage_spectral": max(0, _to_int(usage_map.get("spectral"), 0)),
+            "usage_all": max(0, _to_int(usage_map.get("all"), 0)),
             "round_played_hands": round_played_hands,
             "most_played_hand": (
                 str(most_played) if isinstance(most_played, str) else None
@@ -1455,7 +1523,7 @@ class PlayerViewAdapter:
             "unused_discards": max(0, _to_int(game.get("unused_discards"), 0)),
             "hand_size": hand_size,
             "bankrupt_at": _round_i64(game.get("bankrupt_at"), 0),
-            "shop_free": False,
+            "shop_free": _to_bool(shop_free_raw, False),
             "back": back,
             "no_blind_reward_small": stake >= 2,
             "stake_scaling": 3.0 if stake >= 6 else (2.0 if stake >= 3 else 0.0),

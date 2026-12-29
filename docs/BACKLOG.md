@@ -74,8 +74,9 @@
 
 ## Wave 3.9 — Engine↔Model Zero-Drop 감사 (Full-stack, after: v39c 종료 후 머지 / P2는 v39d 또는 Phase 3/4)
 
-- [ ] [Full-stack | core-infer] Zero-Drop P1 4건(프로덕션 수정 미적용): F1 Idol/Mail-In/Ancient/Castle H3 slots 33..42 hidden RNG leak (WT-Z 메모 확인: `player_view.rs` face-up gate vs `extract.rs:628-635`; 수정 대기), F2 joker public internal counters/targets, F3 pack joker functional stats, F8 Orbital Tag `orbital_hand`
-- [ ] [Full-stack | core-infer] Zero-Drop P2 F4~F26 그룹: 감사 ID별로 추적하며 v39d 또는 Phase 3/4에서 obs version bump + contract tests와 함께 순차 처리 예정 (프로덕션 수정 미적용)
+- [x] [Full-stack | core-infer] Zero-Drop 시뮬/인코더 항목(F1/F2/F3/F6/F8/F10) 완료 — `v10_zero_drop` / `v11_zero_drop_p2` 인코더 및 `extract.rs` / `BalatroFSD_Exporter.lua` 반영
+- [~] [Python-only | live] P1 라이브 `player_view_adapter.py` zero-drop parity 수정 (`feat/live-zero-drop-adapter`): F2 26개 flat ability 필드(shop/pack 포함, face-down strictly zeroed), F8 `orbital_hand_small`/`big` (`tag_orbital` gate), F6 7개 round/usage 카운터, `game.shop_free` (Lua `G.GAME.shop_free` export + optional adapter read), defaults 갱신 — QA/머지 대기
+- [ ] [Full-stack | core-infer] Zero-Drop P2 잔여 그룹(F4~F26 중 미처리 항목): 감사 ID별로 추적하며 obs version bump + contract tests와 함께 순차 처리 예정
 - [~] [Full-stack | test] WT-Z 계약 테스트 스위트 (commit `2a189e77`, `docs/ZERO_DROP_CONTRACT_NOTES.md`): 워크트리 QA PASS, main 미머지 — v39c 종료 후 머지 대기
 
 ## Wave 4 — 중장기 확장 (after: v39b)
