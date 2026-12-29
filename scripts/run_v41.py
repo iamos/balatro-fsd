@@ -51,6 +51,7 @@ V40_UNSEEN_REF: tuple[str, int, int] = ("UNSEEN_", 20000, 1500)
 DEFAULT_OUT_DIR = "artifacts/v41_run"
 DEFAULT_PRESET = "v39c-mps"
 DEFAULT_DECK = "b_red"
+DEFAULT_STAKE = 8
 DEFAULT_SEED_PREFIX = "TOKEN_TRAIN_V41_"
 DEFAULT_OBS_VERSION = "v11_zero_drop_p2"
 DEFAULT_PHYSICS_SUMMARY_VERSION = 2
@@ -230,8 +231,15 @@ def _common_v41_converge_flags(
     preset: str = DEFAULT_PRESET,
     deck: str = DEFAULT_DECK,
     seed_prefix: str = DEFAULT_SEED_PREFIX,
+    weight_decay: float | None = None,
 ) -> list[str]:
     """Assemble ``scripts/run_v32a_converge.py`` flags verified against its parser."""
+    if weight_decay is not None:
+        wd = float(weight_decay)
+        if not math.isfinite(wd) or wd < 0.0:
+            raise ValueError(
+                f"--weight-decay must be finite and >= 0, got {weight_decay!r}"
+            )
     extra_train_tokens = [
         "--clip-range",
         repr(float(DEFAULT_CLIP_RANGE)),
@@ -290,6 +298,11 @@ def _common_v41_converge_flags(
         str(seed_prefix),
         "--base-lr",
         repr(float(base_lr)),
+        *(
+            ["--weight-decay", repr(float(weight_decay))]
+            if weight_decay is not None
+            else []
+        ),
         "--lr-min-frac",
         "1.0",
         "--target-kl",
@@ -346,6 +359,8 @@ def build_pilot_cmd(
     kl_kickstart_steps: int | None = None,
     python_exe: str | None = None,
     preset: str = DEFAULT_PRESET,
+    deck: str = DEFAULT_DECK,
+    weight_decay: float | None = None,
 ) -> list[str]:
     """Build the 2-segment V41 pilot command (`--neural-gate-mode warn`)."""
     py = python_exe or resolve_python()
@@ -374,6 +389,8 @@ def build_pilot_cmd(
         kl_beta0=float(kl_beta0),
         kl_kickstart_steps=steps,
         preset=preset,
+        deck=deck,
+        weight_decay=weight_decay,
     )
     return [py, "-B", "-u", *flags]
 
@@ -388,6 +405,8 @@ def build_main_cmd(
     neural_gate_mode: str = "block",
     python_exe: str | None = None,
     preset: str = DEFAULT_PRESET,
+    deck: str = DEFAULT_DECK,
+    weight_decay: float | None = None,
 ) -> list[str]:
     """Build the V41 main command (default ``--neural-gate-mode block``, KL strictly OFF)."""
     if neural_gate_mode not in ("warn", "block", "off"):
@@ -413,6 +432,8 @@ def build_main_cmd(
         kl_beta0=0.0,
         kl_kickstart_steps=0,
         preset=preset,
+        deck=deck,
+        weight_decay=weight_decay,
     )
     return [py, "-B", "-u", *flags]
 
@@ -429,9 +450,16 @@ def build_eval_unseen_cmd(
     n_slots: int = 64,
     n_threads: int = 16,
     torch_threads: int = 2,
+    deck: str = DEFAULT_DECK,
+    stake: int = DEFAULT_STAKE,
 ) -> list[str]:
     """Build a pre-registered ``eval_token_transformer.py`` command."""
     validate_seed_window(prefix, seed_start, games)
+    deck_s = str(deck or "").strip()
+    if not deck_s:
+        raise ValueError("deck must be non-empty")
+    if int(stake) < 1:
+        raise ValueError(f"stake must be >= 1, got {stake!r}")
     py = python_exe or resolve_python()
     return [
         py,
@@ -445,14 +473,14 @@ def build_eval_unseen_cmd(
         "--physics-summary-version",
         str(DEFAULT_PHYSICS_SUMMARY_VERSION),
         "--deck",
-        DEFAULT_DECK,
+        deck_s,
         "--policy-head-mode",
         "pointer_v1",
         "--use-ema-eval",
         "--subset-select-mode",
         "--stop-on-win",
         "--stake",
-        "8",
+        str(int(stake)),
         "--seed-prefix",
         str(prefix),
         "--seed-start",
@@ -846,6 +874,8 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         games=UNSEEN_V41_STAGE1[2],
         out_json=_rel_or_str(s1_json),
         device=args.eval_device,
+        deck=str(args.deck),
+        stake=int(args.stake),
     )
     cmd2 = build_eval_unseen_cmd(
         checkpoint=ckpt,
@@ -854,6 +884,8 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         games=UNSEEN_V41_STAGE2[2],
         out_json=_rel_or_str(s2_json),
         device=args.eval_device,
+        deck=str(args.deck),
+        stake=int(args.stake),
     )
     rc1 = _run_subprocess(cmd1, log_path=unseen_dir / "stage1.log")
     if rc1 != 0:
@@ -938,6 +970,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cycles-per-segment", type=int, default=DEFAULT_CYCLES_PER_SEGMENT)
     p.add_argument("--preset", default=DEFAULT_PRESET)
     p.add_argument(
+        "--deck",
+        default=DEFAULT_DECK,
+        help="Deck/back key for pilot/main/eval commands (default b_red).",
+    )
+    p.add_argument(
+        "--stake",
+        type=int,
+        default=DEFAULT_STAKE,
+        help="Stake level for eval-unseen commands (default 8).",
+    )
+    p.add_argument(
+        "--weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in AdamW weight decay forwarded to train_token_ppo "
+            "(default None = legacy 0.0)."
+        ),
+    )
+    p.add_argument(
         "--neural-gate-mode",
         choices=["warn", "block", "off"],
         default=None,
@@ -975,6 +1027,8 @@ def main(argv: list[str] | None = None) -> int:
         max_segments=pilot_segs,
         cycles_per_segment=args.cycles_per_segment,
         preset=args.preset,
+        deck=str(args.deck),
+        weight_decay=args.weight_decay,
     )
     main_gate_mode = (
         str(args.neural_gate_mode) if args.neural_gate_mode is not None else "block"
@@ -987,6 +1041,8 @@ def main(argv: list[str] | None = None) -> int:
         pilot_segments=DEFAULT_PILOT_SEGMENTS,
         neural_gate_mode=main_gate_mode,
         preset=args.preset,
+        deck=str(args.deck),
+        weight_decay=args.weight_decay,
     )
 
     if args.mode == "dry-run":
@@ -1000,6 +1056,8 @@ def main(argv: list[str] | None = None) -> int:
             games=UNSEEN_V41_STAGE1[2],
             out_json=f"{args.out_dir.rstrip('/')}/eval_unseen/unseen_v41_stage1_500.json",
             device=args.eval_device,
+            deck=str(args.deck),
+            stake=int(args.stake),
         )
         eval_s2 = build_eval_unseen_cmd(
             checkpoint=eval_ckpt,
@@ -1008,6 +1066,8 @@ def main(argv: list[str] | None = None) -> int:
             games=UNSEEN_V41_STAGE2[2],
             out_json=f"{args.out_dir.rstrip('/')}/eval_unseen/unseen_v41_stage2_1000.json",
             device=args.eval_device,
+            deck=str(args.deck),
+            stake=int(args.stake),
         )
         payload = {
             "mode": "dry-run",

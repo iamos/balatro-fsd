@@ -99,10 +99,14 @@ def evaluate_checkpoint(
     stop_on_win: bool = True,
     optimize_order: bool = False,
     use_ema: bool = False,
+    deck: str = "b_red",
     registry: SeedWindowRegistry | None = None,
 ) -> dict[str, Any]:
     """Run one pointer_v1 checkpoint on identical CPU seeds and summarize."""
     prefix = validate_compare_seed_prefix(seed_prefix)
+    deck_key = str(deck or "").strip()
+    if not deck_key:
+        raise ValueError("deck must be a non-empty deck key")
     if int(num_seeds) < 1:
         raise ValueError("num_seeds must be >= 1")
     if int(seeds_start) < 0:
@@ -152,7 +156,7 @@ def evaluate_checkpoint(
         stop_on_win=bool(stop_on_win),
         optimize_order=bool(optimize_order),
         obs_version=requested_version,
-        deck="b_red",
+        deck=deck_key,
         back=None,
     )
     arena.enable_postmortem_capture()
@@ -437,6 +441,7 @@ def evaluate_checkpoint(
     result["seeds_start"] = int(seeds_start)
     result["num_seeds"] = int(num_seeds)
     result["stake"] = int(stake)
+    result["deck"] = deck_key
     result["device"] = str(device_name)
     return result
 

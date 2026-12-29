@@ -3092,6 +3092,13 @@ class StateTranslator:
             summary["face_cards"] = 12
             summary["aces"] = 4
             return summary
+        if back == "b_erratic":
+            # Erratic Deck randomizes rank/suit composition per run; without
+            # explicit full_deck_cards / deck_summary the standard-52 baseline
+            # would fabricate suit/rank counts that are wrong for this deck.
+            # Leave the full-deck baseline zeroed (remaining counts still come
+            # from the observed draw pile below).
+            return summary
         summary["suit_counts"] = [13, 13, 13, 13]
         summary["full_deck_rank_counts"] = [4] * 13
         summary["face_cards"] = 12

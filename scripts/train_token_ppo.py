@@ -59,6 +59,7 @@ from balatro_fsd.training.ppo_trainer import (
     _sparse_subset_log_prob_and_entropy,
     validate_async_prefetch_args,
     validate_public_baseline_source_args,
+    validate_weight_decay_arg,
     validate_wth_cli_args,
 )
 
@@ -732,6 +733,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.0,
+        help=(
+            "Opt-in AdamW weight decay for the main PPO optimizer "
+            "(default 0.0 = legacy bit-exact; must be finite and >= 0)."
+        ),
+    )
+    parser.add_argument(
         "--use-dual-privileged-critic",
         action="store_true",
         help=(
@@ -1275,6 +1285,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_async_prefetch_args(args)
         validate_public_baseline_source_args(args)
+        validate_weight_decay_arg(args)
         validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
     except ValueError as exc:
         print(f"[train] rejected: {exc}", file=sys.stderr)

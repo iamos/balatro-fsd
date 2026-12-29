@@ -2150,6 +2150,7 @@ _PRESET_HANDLED_KEYS: frozenset[str] = frozenset(
         "async_ring_buffer",
         "stop_on_win",
         "preset",
+        "weight_decay",
     }
 )
 
@@ -2182,6 +2183,7 @@ _PRESET_TO_CONVERGE_DEST: tuple[tuple[str, str], ...] = (
     ("n_threads", "n_threads"),
     ("async_prefetch_mode", "async_prefetch_mode"),
     ("public_baseline_source", "public_baseline_source"),
+    ("weight_decay", "weight_decay"),
 )
 
 _TRAIN_PARSER_CACHE: argparse.ArgumentParser | None = None
@@ -2303,6 +2305,17 @@ def resolve_converge_preset_args(
     return args
 
 
+def validate_weight_decay_arg(args: argparse.Namespace) -> float | None:
+    """Fail fast on invalid opt-in ``--weight-decay`` values."""
+    raw = getattr(args, "weight_decay", None)
+    if raw is None:
+        return None
+    wd = float(raw)
+    if not math.isfinite(wd) or wd < 0.0:
+        raise ValueError(f"--weight-decay must be finite and >= 0, got {raw!r}")
+    return wd
+
+
 def parse_converge_args(
     argv: list[str] | None = None,
     *,
@@ -2316,13 +2329,16 @@ def parse_converge_args(
     args = actual_parser.parse_args(argv_list)
     if getattr(args, "dignity_guard_mode", None) is None:
         finalize_dignity_guard_args(actual_parser, args)
-    return resolve_converge_preset_args(
+    validate_weight_decay_arg(args)
+    resolved = resolve_converge_preset_args(
         actual_parser,
         args,
         argv_list,
         torch_module=torch_module,
         physical_cores=physical_cores,
     )
+    validate_weight_decay_arg(resolved)
+    return resolved
 
 
 def _dedupe_cli_flags(tokens: list[str]) -> list[str]:
@@ -2385,6 +2401,9 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     public_baseline_source = getattr(args, "public_baseline_source", None)
     if public_baseline_source not in (None, ""):
         flags.extend(["--public-baseline-source", str(public_baseline_source)])
+    weight_decay = validate_weight_decay_arg(args)
+    if weight_decay is not None:
+        flags.extend(["--weight-decay", repr(float(weight_decay))])
     flags.extend(str(x) for x in (args.extra_train_flag or []))
     return _dedupe_cli_flags(flags)
 
@@ -2842,6 +2861,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ppo-total-cycles", type=int, default=DEFAULT_PPO_TOTAL_CYCLES)
 
     p.add_argument("--base-lr", type=float, default=DEFAULT_BASE_LR)
+    p.add_argument(
+        "--weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Opt-in AdamW weight decay forwarded to train_token_ppo "
+            "(default unset = legacy 0.0)."
+        ),
+    )
     p.add_argument("--lr-min-frac", type=float, default=DEFAULT_LR_MIN_FRAC)
     p.add_argument("--lr-floor", type=float, default=DEFAULT_LR_FLOOR)
     p.add_argument("--lr-decay-patience", type=int, default=DEFAULT_LR_DECAY_PATIENCE)

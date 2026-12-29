@@ -65,6 +65,11 @@ EXIT_TRAIN_V39D_START = 22000
 EXIT_TRAIN_V39D_END = 23999
 EXIT_TRAIN_V39D_WINDOW_NAME = "v39d_exit_train"
 
+# Multi-deck tier evaluations reserve fresh ``UNSEEN_`` windows at 24000+ so they
+# cannot collide with legacy EXIT_TRAIN_22000..23999 or the frozen Red windows.
+MULTIDECK_UNSEEN_MIN_START = 24000
+MULTIDECK_UNSEEN_DEFAULT_NUM_SEEDS = 500
+
 WINDOW_STATUSES: tuple[str, ...] = ("reserved", "used", "retired", "sealed")
 SEED_REGISTRY_STATE_SCHEMA = "unseen_seed_registry_state_v1"
 
@@ -369,6 +374,12 @@ class SeedWindowRegistry:
                 f"seed window {name!r} has unknown status {status!r}; "
                 f"expected one of {WINDOW_STATUSES}"
             )
+        metadata = entry.get("metadata")
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise ValueError(
+                f"seed window {name!r} metadata must be an object, "
+                f"got {type(metadata).__name__}"
+            )
         return self._add(
             name=name,
             seed_prefix=seed_prefix,
@@ -376,6 +387,7 @@ class SeedWindowRegistry:
             end=end,
             status=status,
             reason=str(entry.get("reason", "")),
+            metadata=metadata,
         )
 
     def _add(
@@ -387,6 +399,7 @@ class SeedWindowRegistry:
         end: int,
         status: str,
         reason: str,
+        metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if name in self._entries:
             raise ValueError(f"seed window name {name!r} is already registered")
@@ -398,6 +411,8 @@ class SeedWindowRegistry:
             "status": status,
             "reason": reason,
         }
+        if metadata is not None:
+            record["metadata"] = dict(metadata)
         self._entries[name] = record
         return dict(record)
 
@@ -472,6 +487,7 @@ class SeedWindowRegistry:
         seed_prefix: str = UNSEEN_PREFIX,
         status: str = "reserved",
         reason: str = "",
+        metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         name_s = str(name).strip()
         if not name_s:
@@ -499,6 +515,11 @@ class SeedWindowRegistry:
             raise ValueError(
                 f"unknown seed window status {status!r}; expected {WINDOW_STATUSES}"
             )
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise ValueError(
+                f"seed window {name_s!r} metadata must be an object, "
+                f"got {type(metadata).__name__}"
+            )
         return self._add(
             name=name_s,
             seed_prefix=prefix,
@@ -506,6 +527,7 @@ class SeedWindowRegistry:
             end=end,
             status=status_s,
             reason=str(reason),
+            metadata=metadata,
         )
 
     def _set_status(
@@ -550,6 +572,12 @@ class SeedWindowRegistry:
                 f"expected {WINDOW_STATUSES}"
             )
         reason = str(entry.get("reason", ""))
+        metadata = entry.get("metadata")
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise ValueError(
+                f"state window {name!r} metadata must be an object, "
+                f"got {type(metadata).__name__}"
+            )
         existing = self._entries.get(name)
         if existing is not None:
             existing_key = (
@@ -586,6 +614,7 @@ class SeedWindowRegistry:
             end=end,
             status=status,
             reason=reason,
+            metadata=metadata,
         )
 
     def validate_unseen_window(
@@ -704,6 +733,7 @@ def reserve_unseen_window(
     *,
     status: str = "reserved",
     reason: str = "",
+    metadata: Mapping[str, Any] | None = None,
     registry: SeedWindowRegistry | None = None,
 ) -> dict[str, Any]:
     """Reserve a fresh, non-overlapping ``UNSEEN_`` window in the registry."""
@@ -714,6 +744,7 @@ def reserve_unseen_window(
         seed_prefix=UNSEEN_PREFIX,
         status=status,
         reason=reason,
+        metadata=metadata,
     )
 
 
@@ -744,12 +775,12 @@ def registry_state_payload(
     """Serialize non-default registry changes to a JSON-safe state payload."""
     reg = _resolve_registry(registry)
     default_by_name = {str(e["name"]): e for e in DEFAULT_SEED_WINDOWS}
-    keys = ("name", "seed_prefix", "start", "end", "status", "reason")
+    keys = ("name", "seed_prefix", "start", "end", "status", "reason", "metadata")
     changes: list[dict[str, Any]] = []
     for entry in reg.list_windows():
         base = default_by_name.get(str(entry["name"]))
-        if base is None or any(entry[k] != base.get(k) for k in keys):
-            changes.append({k: entry[k] for k in keys})
+        if base is None or any(entry.get(k) != base.get(k) for k in keys):
+            changes.append({k: entry[k] for k in keys if k in entry})
     return {
         "schema": SEED_REGISTRY_STATE_SCHEMA,
         "windows": changes,
@@ -978,6 +1009,57 @@ def validate_eval_seed_window(
     prefix = str(seed_prefix)
     if prefix == UNSEEN_PREFIX:
         validate_unseen_window(seed_start, num_games, registry=registry)
+
+
+def validate_multideck_cell(deck: str, stake: int) -> tuple[str, int]:
+    """Validate a multi-deck evaluation cell ``(deck, stake)`` identifier."""
+    deck_s = str(deck or "").strip()
+    if not deck_s:
+        raise ValueError("multi-deck cell deck must be non-empty")
+    if isinstance(stake, bool) or not isinstance(stake, int):
+        raise ValueError(f"multi-deck cell stake must be an integer, got {stake!r}")
+    if not 1 <= int(stake) <= 8:
+        raise ValueError(f"multi-deck cell stake must be in 1..8, got {stake}")
+    return deck_s, int(stake)
+
+
+def multideck_cell_key(deck: str, stake: int, seed: str) -> str:
+    """Canonical ``(deck,stake,seed)`` pairing key for multi-deck eval outputs."""
+    deck_s, stake_i = validate_multideck_cell(deck, stake)
+    seed_s = str(seed or "").strip()
+    if not seed_s:
+        raise ValueError("multi-deck cell seed must be non-empty")
+    return f"{deck_s}|{stake_i}|{seed_s}"
+
+
+def validate_multideck_eval_seed_window(
+    seed_prefix: str,
+    seed_start: int,
+    num_games: int,
+    *,
+    deck: str,
+    stake: int,
+    registry: SeedWindowRegistry | None = None,
+) -> None:
+    """Validate a multi-deck cell window on the 24000+ ``UNSEEN_`` reserve.
+
+    Read-only: never reserves or consumes a window. Callers explicitly manage
+    reservation through ``reserve_unseen_window`` / registry state APIs.
+    """
+    prefix = str(seed_prefix)
+    if prefix != UNSEEN_PREFIX:
+        raise ValueError(
+            f"multi-deck evaluation requires the dedicated {UNSEEN_PREFIX} "
+            f"namespace, got {prefix!r}"
+        )
+    validate_multideck_cell(deck, stake)
+    start = _exact_int(seed_start, "seeds_start")
+    if start < MULTIDECK_UNSEEN_MIN_START:
+        raise ValueError(
+            f"multi-deck evaluation window start {start} must be >= "
+            f"{MULTIDECK_UNSEEN_MIN_START} (keeps legacy Red windows fixed)"
+        )
+    validate_eval_seed_window(prefix, start, num_games, registry=registry)
 
 
 def validate_promotion_seed_window(

@@ -125,6 +125,19 @@ def _norm_edition(card: dict[str, Any]) -> str:
     return str(ed).strip().lower() if ed else ""
 
 
+def _is_plasma_deck(snapshot: dict[str, Any]) -> bool:
+    """Mirror Rust ``balatro_solver::boss::is_plasma_deck`` (case/space tolerant).
+
+    Accepts the canonical key ``b_plasma`` and display name ``Plasma Deck``
+    without matching unrelated deck keys or names.
+    """
+    raw = snapshot.get("back")
+    if not isinstance(raw, str):
+        return False
+    text = " ".join(raw.strip().lower().split())
+    return text in ("b_plasma", "plasma deck")
+
+
 def _is_odd_rank_for_odd_todd(card: dict[str, Any]) -> bool:
     """True for ranks 3/5/7/9/Ace (jackdaw ``odd_todd`` public rank rule)."""
     rank = _RANK_NUM.get(str(card.get("rank") or ""))
@@ -491,7 +504,7 @@ def evaluate_hand_subset(
         if ed == "polychrome":
             mult *= 1.5
 
-    if str(snapshot.get("back") or "") == "b_plasma":
+    if _is_plasma_deck(snapshot):
         avg = math.floor((chips + mult) / 2.0)
         chips = avg
         mult = avg
@@ -965,7 +978,7 @@ def _hand_score_proxy(
     card_chips = 5.0 * avg * (1.0 - _clamp(card_loss, 0.0, 1.0))
     total_chips = max(0.0, chips + card_chips + j_chips)
     total_mult = max(0.0, mult + j_mult)
-    if str(snapshot.get("back") or "") == "b_plasma":
+    if _is_plasma_deck(snapshot):
         p_avg = math.floor((total_chips + total_mult * j_xmult) / 2.0)
         score = p_avg * p_avg
     else:

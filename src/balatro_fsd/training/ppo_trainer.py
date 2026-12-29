@@ -219,6 +219,26 @@ MODULE_DIAG_GROUPS: tuple[str, ...] = (
 )
 
 
+def _validate_base_weight_decay(value: Any) -> float:
+    """Validate opt-in AdamW base weight decay (default 0.0 legacy)."""
+    if isinstance(value, bool):
+        raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}")
+    try:
+        wd = float(0.0 if value is None else value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"--weight-decay must be finite and >= 0, got {value!r}"
+        ) from exc
+    if not math.isfinite(wd) or wd < 0.0:
+        raise ValueError(f"--weight-decay must be finite and >= 0, got {value!r}")
+    return wd
+
+
+def validate_weight_decay_arg(args: Any) -> float:
+    """Validate CLI ``--weight-decay`` (default 0.0 preserves legacy AdamW)."""
+    return _validate_base_weight_decay(getattr(args, "weight_decay", 0.0))
+
+
 def build_ppo_optimizer(
     model: torch.nn.Module,
     *,
@@ -231,6 +251,7 @@ def build_ppo_optimizer(
     base_weight_decay: float = 0.0,
 ) -> torch.optim.AdamW:
     """Create AdamW with optional physics-skip, p_win_calib_head, and V41 adapter LR/WD groups."""
+    base_weight_decay = _validate_base_weight_decay(base_weight_decay)
     split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
     split_v41_adapter = abs(float(v41_adapter_lr_mult) - 1.0) > 1e-12
     use_split = (
@@ -5194,6 +5215,7 @@ def run_ppo(
     ppo_cfg: dict[str, Any],
 ) -> None:
     requested_version = normalize_obs_version(getattr(args, "obs_version", DEFAULT_OBS_VERSION))
+    base_weight_decay = validate_weight_decay_arg(args)
     requested_head_mode = str(getattr(args, "policy_head_mode", "phase_multi"))
     if requested_head_mode not in ("phase_multi", "pointer_v1"):
         raise ValueError(
@@ -5684,7 +5706,7 @@ def run_ppo(
         skip_weight_decay=skip_weight_decay_arg,
         p_win_lr_mult=p_win_lr_mult,
         v41_adapter_lr_mult=v41_adapter_lr_mult,
-        base_weight_decay=0.0,
+        base_weight_decay=base_weight_decay,
     )
     if len(optimizer.param_groups) > 1:
         grp_desc = " ".join(
