@@ -1033,7 +1033,11 @@ def _deck_summary(deck: list[Any]) -> dict[str, Any]:
 
 def _joker_editionless(jokers: list[Mapping[str, Any]]) -> bool:
     return any(
-        isinstance(j, Mapping) and not isinstance(j.get("edition"), str)
+        isinstance(j, Mapping)
+        and (
+            not isinstance(j.get("edition"), str)
+            or not j.get("edition", "").strip()
+        )
         for j in jokers
     )
 
@@ -1061,6 +1065,9 @@ def _consumable_usable(
     joker_limit = max(0, _to_int(snapshot.get("joker_limit"), 5))
     consumable_limit = max(0, _to_int(snapshot.get("consumable_limit"), 2))
     consumable_room = len(consumables) < consumable_limit or in_consumables
+    pack = _as_mapping(view.get("pack"))
+    pack_kind = _to_str(pack.get("kind"), "")
+    pack_allows_hand_targets = pack_kind in ("Arcana", "Spectral", "Celestial")
     if for_pack:
         if phase != "pack_opening":
             return False
@@ -1077,7 +1084,15 @@ def _consumable_usable(
             return False
         return True
     if key == "c_aura":
-        if not (phase == "selecting_hand" or phase == "pack_opening"):
+        if phase == "selecting_hand":
+            pass
+        elif for_pack:
+            if phase != "pack_opening" or not pack_allows_hand_targets:
+                return False
+        elif phase == "pack_opening":
+            if not pack_allows_hand_targets:
+                return False
+        else:
             return False
         return has_valid_target_selection(snapshot, item, for_pack=for_pack)
     if key in ("c_ectoplasm", "c_hex"):
@@ -1089,9 +1104,6 @@ def _consumable_usable(
         return consumable_room and bool(last_tp) and last_tp != "c_fool"
     if key in ("c_judgement", "c_soul", "c_wraith"):
         return len(jokers) < joker_limit
-    pack = _as_mapping(view.get("pack"))
-    pack_kind = _to_str(pack.get("kind"), "")
-    pack_allows_hand_targets = pack_kind in ("Arcana", "Spectral", "Celestial")
 
     if card_target_requirement(item, for_pack=for_pack) is not None:
         if phase == "selecting_hand":

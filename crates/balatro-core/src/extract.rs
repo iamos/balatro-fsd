@@ -1357,6 +1357,286 @@ mod tests {
     }
 
     #[test]
+    fn consumable_legality_matches_slots_and_editions() {
+        use jackdaw_core::card::{CostContext, Edition, EditionKind};
+        use jackdaw_core::debug::{AddKey, AddSpec};
+        use jackdaw_core::game::LuaState;
+        use jackdaw_core::state::PackState;
+        use jackdaw_data::center_by_key;
+
+        use crate::pointer::{
+            POINTER_ACT_USE_CONSUMABLE, POINTER_CONSUMABLE_TOKEN_START, extract_pointer_mask,
+        };
+
+        fn selecting_hand(seed: &str) -> Game {
+            let mut game = test_run(seed);
+            game.step(&Action::SelectBlind).expect("select blind");
+            game
+        }
+
+        fn add_joker(game: &mut Game, key: &str, edition: Option<EditionKind>) -> u32 {
+            let mut spec = AddSpec::new(AddKey::Joker(center_by_key(key).expect(key)));
+            spec.edition = edition;
+            game.debug_add(&spec).expect("add joker")
+        }
+
+        fn add_consumable(game: &mut Game, key: &str) {
+            let spec = AddSpec::new(AddKey::Consumable(center_by_key(key).expect(key)));
+            game.debug_add(&spec).expect("add consumable");
+        }
+
+        // Full 5/5 joker slots: Judgement/The Soul/Wraith and Ankh (check_use) are illegal,
+        // while edition/editionless-only consumables and Aura remain legal.
+        let mut game = selecting_hand("CORE_CONSUMABLE_SLOTS_FULL");
+        for _ in 0..4 {
+            add_joker(&mut game, "j_joker", None);
+        }
+        add_joker(&mut game, "j_invisible", None);
+        let keys = [
+            "c_judgement",
+            "c_soul",
+            "c_wraith",
+            "c_ankh",
+            "c_ectoplasm",
+            "c_hex",
+            "c_wheel_of_fortune",
+            "c_pluto",
+            "c_familiar",
+            "c_aura",
+            "c_emperor",
+            "c_fool",
+        ];
+        for key in keys {
+            add_consumable(&mut game, key);
+        }
+        let snap = extract_snapshot(&game);
+        assert_eq!(snap.joker_limit, 5);
+        assert_eq!(snap.jokers.len(), 5);
+        let mask = extract_action_mask(&game);
+        for (idx, key) in keys.iter().enumerate().take(4) {
+            assert!(
+                !mask.usable_consumable_indices.contains(&idx),
+                "full joker slots must block consumable {idx} ({key})"
+            );
+        }
+        for (idx, key) in keys.iter().enumerate().skip(4).take(7) {
+            assert!(
+                mask.usable_consumable_indices.contains(&idx),
+                "consumable {idx} ({key}) should stay legal"
+            );
+        }
+        assert!(!mask.usable_consumable_indices.contains(&11)); // Fool needs last_tarot_planet
+        assert!(mask.sellable_joker_indices.contains(&4)); // Invisible Joker sell is unconditional
+
+        // Pointer mask mirrors action legality for the four consumable token slots.
+        let mut ptr_full = selecting_hand("CORE_POINTER_FULL_SLOTS");
+        for _ in 0..5 {
+            add_joker(&mut ptr_full, "j_joker", None);
+        }
+        for key in ["c_judgement", "c_soul", "c_wraith", "c_ankh"] {
+            add_consumable(&mut ptr_full, key);
+        }
+        let pmask_full = extract_pointer_mask(&ptr_full);
+        assert!(!pmask_full.allows_action_type(POINTER_ACT_USE_CONSUMABLE));
+        assert!(pmask_full.card_active.iter().all(|&active| active == 0));
+
+        let mut ptr_mixed = selecting_hand("CORE_POINTER_MIXED_SLOTS");
+        for _ in 0..5 {
+            add_joker(&mut ptr_mixed, "j_joker", None);
+        }
+        for key in ["c_judgement", "c_pluto", "c_aura", "c_strength"] {
+            add_consumable(&mut ptr_mixed, key);
+        }
+        let pmask = extract_pointer_mask(&ptr_mixed);
+        assert!(pmask.allows_action_type(POINTER_ACT_USE_CONSUMABLE));
+        assert!(!pmask.allows_entity(POINTER_ACT_USE_CONSUMABLE, POINTER_CONSUMABLE_TOKEN_START));
+        for idx in [1usize, 2, 3] {
+            assert!(pmask.allows_entity(
+                POINTER_ACT_USE_CONSUMABLE,
+                POINTER_CONSUMABLE_TOKEN_START + idx
+            ));
+        }
+        assert_eq!(pmask.card_active[0], 0); // Judgement forbidden -> no card target metadata
+        assert_eq!(pmask.card_active[1], 0); // Planet takes no hand target
+        assert_eq!(pmask.card_active[2], 1); // Aura
+        assert_eq!(pmask.card_active[3], 1); // Strength
+
+        // Negative edition expands joker slots from 5 to 6: at 6/6 full Judgement stays
+        // illegal; selling one joker leaves 5/6 free and makes all slot-bound consumables legal.
+        add_joker(&mut game, "j_joker", Some(EditionKind::Negative));
+        let snap = extract_snapshot(&game);
+        assert_eq!(snap.joker_limit, 6);
+        assert_eq!(snap.jokers.len(), 6);
+        let mask_full = extract_action_mask(&game);
+        for idx in 0..=3 {
+            assert!(
+                !mask_full.usable_consumable_indices.contains(&idx),
+                "6/6 full slots must block consumable {idx}"
+            );
+        }
+        game.step(&Action::SellCard {
+            area: AreaId::Jokers,
+            index: 0,
+        })
+        .expect("sell one joker");
+        let snap = extract_snapshot(&game);
+        assert_eq!(snap.joker_limit, 6);
+        assert_eq!(snap.jokers.len(), 5);
+        let mask_free = extract_action_mask(&game);
+        for idx in 0..=3 {
+            assert!(
+                mask_free.usable_consumable_indices.contains(&idx),
+                "5/6 slots should allow consumable {idx}"
+            );
+        }
+
+        // Four of five slots occupied: all slot-bound consumables are legal; 5/5 blocks them.
+        let mut boundary = selecting_hand("CORE_CONSUMABLE_SLOTS_BOUNDARY");
+        for _ in 0..4 {
+            add_joker(&mut boundary, "j_joker", None);
+        }
+        for key in ["c_judgement", "c_soul", "c_wraith", "c_ankh"] {
+            add_consumable(&mut boundary, key);
+        }
+        let mask = extract_action_mask(&boundary);
+        assert_eq!(mask.usable_consumable_indices, vec![0, 1, 2, 3]);
+        add_joker(&mut boundary, "j_joker", None);
+        let mask = extract_action_mask(&boundary);
+        assert!(mask.usable_consumable_indices.is_empty());
+
+        // Ankh exact vanilla rules: at least one Joker and joker_slots > 1; full slots are
+        // blocked by Card:check_use for UseConsumable/pack picks, while BuyAndUse only asks
+        // can_use_consumeable.
+        let mut ankh = selecting_hand("CORE_ANKH_RULES");
+        add_consumable(&mut ankh, "c_ankh");
+        assert!(
+            !extract_action_mask(&ankh)
+                .usable_consumable_indices
+                .contains(&0)
+        );
+        add_joker(&mut ankh, "j_joker", None);
+        assert!(
+            extract_action_mask(&ankh)
+                .usable_consumable_indices
+                .contains(&0)
+        );
+        ankh.gs.joker_slots = 1.0;
+        assert!(
+            !extract_action_mask(&ankh)
+                .usable_consumable_indices
+                .contains(&0)
+        );
+
+        // Ectoplasm/Hex/Wheel require an editionless Joker, but never a free slot.
+        let mut editioned = selecting_hand("CORE_EDITION_CONSUMABLES");
+        for _ in 0..5 {
+            add_joker(&mut editioned, "j_joker", Some(EditionKind::Foil));
+        }
+        for key in ["c_ectoplasm", "c_hex", "c_wheel_of_fortune"] {
+            add_consumable(&mut editioned, key);
+        }
+        assert!(
+            extract_action_mask(&editioned)
+                .usable_consumable_indices
+                .is_empty()
+        );
+        add_joker(&mut editioned, "j_joker", None);
+        assert_eq!(
+            extract_action_mask(&editioned).usable_consumable_indices,
+            vec![0, 1, 2]
+        );
+
+        // Aura requires exactly one editionless hand card; an all-editioned hand has no target.
+        let mut aura = selecting_hand("CORE_AURA_EDITION");
+        add_consumable(&mut aura, "c_aura");
+        assert_eq!(
+            extract_action_mask(&aura).usable_consumable_indices,
+            vec![0]
+        );
+        aura.gs
+            .areas
+            .get_mut(AreaId::Hand)
+            .for_each(|card| card.edition = Some(Edition::new(EditionKind::Foil)));
+        assert!(
+            extract_action_mask(&aura)
+                .usable_consumable_indices
+                .is_empty()
+        );
+        if let Some(card) = aura.gs.areas.get_mut(AreaId::Hand).get_mut(0) {
+            card.edition = None;
+        }
+        assert_eq!(
+            extract_action_mask(&aura).usable_consumable_indices,
+            vec![0]
+        );
+
+        // Shop BuyAndUse: full joker slots block Judgement (can_use) but not Ankh
+        // (check_use is not part of G.FUNCS.can_buy_and_use).
+        let mut shop = selecting_hand("CORE_SHOP_CONSUMABLE_SLOTS");
+        shop.gs.phase = Phase::Shop;
+        shop.rt.state = LuaState::Shop;
+        shop.rt.state_complete = true;
+        shop.gs.dollars = 100.0;
+        for _ in 0..5 {
+            add_joker(&mut shop, "j_joker", None);
+        }
+        let ctx = CostContext::default();
+        for key in ["c_ankh", "c_judgement", "c_pluto", "c_emperor"] {
+            let center = center_by_key(key).expect(key);
+            shop.gs.areas.push(
+                AreaId::ShopJokers,
+                Card::new(
+                    9000 + shop.gs.areas.shop_jokers().len() as u32,
+                    center,
+                    None,
+                    0.0,
+                    &ctx,
+                ),
+            );
+        }
+        let shop_mask = extract_action_mask(&shop);
+        let buy_use: Vec<usize> = shop_mask
+            .buy_and_use_choices
+            .iter()
+            .map(|c| c.index)
+            .collect();
+        assert!(!buy_use.contains(&1)); // Judgement at full joker slots
+        assert!(buy_use.contains(&0)); // Ankh allowed by can_use_consumeable alone
+        assert!(buy_use.contains(&2)); // Planet always usable
+        assert!(buy_use.contains(&3)); // The Emperor has consumable room
+
+        // Pack picks use check_use as well: Ankh and Judgement are masked out at full slots.
+        let mut pack = selecting_hand("CORE_PACK_CONSUMABLE_SLOTS");
+        for _ in 0..5 {
+            add_joker(&mut pack, "j_joker", None);
+        }
+        pack.gs.phase = Phase::PackOpening;
+        pack.rt.state = LuaState::SpectralPack;
+        pack.rt.state_complete = true;
+        pack.gs.pack = Some(PackState {
+            kind: "Spectral".to_string(),
+            choices_remaining: 1.0,
+            dealt: Vec::new(),
+            return_phase: Phase::Shop,
+        });
+        for key in ["c_ankh", "c_judgement", "c_pluto"] {
+            let center = center_by_key(key).expect(key);
+            pack.gs.areas.push(
+                AreaId::PackCards,
+                Card::new(
+                    9100 + pack.gs.areas.pack_cards().len() as u32,
+                    center,
+                    None,
+                    0.0,
+                    &ctx,
+                ),
+            );
+        }
+        let pack_mask = extract_action_mask(&pack);
+        assert_eq!(pack_mask.pickable_pack_indices, vec![2]);
+    }
+
+    #[test]
     fn is_true_win_rejects_ante8_boss_defeat_and_accepts_genuine_win() {
         let mut game = test_run("CORE_TRUE_WIN_TEST");
         game.gs.win_ante = 8.0;
