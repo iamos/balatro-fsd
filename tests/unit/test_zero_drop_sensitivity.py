@@ -1,11 +1,12 @@
-"""Zero-drop public-state sensitivity, dead-slot scan, and F24 pointer mask contract.
+"""Zero-drop public-state sensitivity, dead-slot scan, and pointer mask contract.
 
 CPU-only. Uses the native Rust entity-token encoder via ``balatro_fsd._native`` (and the Python
 mirror where useful) on canonical snapshots. F1 (hidden RNG round-card leak), F2/F3/F8 (P1
 fields), and F6/F10 (v11_zero_drop_p2 round/usage scalars + last_tarot_planet one-hot) are
 sealed/mapped. EXPLICIT_EXCLUDE tags F4/F9/F11/F13/F14/F15 are closed with
 mapped/intentional_omit statuses; F5/F7/F12/F16/F17 remain OPTIONAL_LOW known gaps pinned as
-explicit current-behavior contracts instead of xfail/skip.
+explicit current-behavior contracts instead of xfail/skip. F24 shop-overflow Rust/Python
+pointer mask parity is fixed and pinned with zero pointer known gaps.
 """
 
 from __future__ import annotations
@@ -84,12 +85,7 @@ PUBLIC_FIELD_MANIFEST = (
     / "public_field_allowlist.json"
 )
 
-POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
-    "F24": {
-        "severity": "P2",
-        "summary": "Rust/Python pointer mask mismatch on shop overflow (zero-entity masks aligned)",
-    },
-}
+POINTER_KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {}
 
 KNOWN_GAP_ALLOWLIST: dict[str, dict[str, str]] = {
     "F5": {"severity": "P2", "summary": "entity slot caps truncate excess public entities"},
@@ -653,15 +649,6 @@ class ZeroDropSensitivityTest(unittest.TestCase):
         self.assertIn(fid, KNOWN_GAP_ALLOWLIST)
         self.assertTrue(condition, f"{fid} known-gap contract failed: {detail}")
 
-    def _assert_pointer_known_gap(
-        self,
-        fid: str,
-        condition: bool,
-        detail: str,
-    ) -> None:
-        self.assertIn(fid, POINTER_KNOWN_GAP_ALLOWLIST)
-        self.assertTrue(condition, f"{fid} known-gap contract failed: {detail}")
-
     def _assert_f32_close(self, py_values: list[float], native_values: list[float]) -> None:
         self.assertEqual(len(py_values), len(native_values))
         for idx, (py_v, native_v) in enumerate(zip(py_values, native_values, strict=True)):
@@ -672,6 +659,24 @@ class ZeroDropSensitivityTest(unittest.TestCase):
     def test_known_gap_allowlist_covers_optional_low_and_explicit_exclude(self) -> None:
         expected = {"F5", "F7", "F12", "F16", "F17"}
         self.assertEqual(set(KNOWN_GAP_ALLOWLIST), expected)
+        self.assertEqual(POINTER_KNOWN_GAP_ALLOWLIST, {})
+        pointer_manifest = json.loads(
+            (
+                REPO
+                / "crates"
+                / "balatro-core"
+                / "tests"
+                / "manifests"
+                / "unrepresentable_actions.json"
+            ).read_text(encoding="utf-8")
+        )
+        self.assertTrue(
+            all(
+                entry["status"] == "intentional_omit"
+                for entry in pointer_manifest["resolution_exceptions"]
+            )
+        )
+        self.assertNotIn("known_gap_p2", pointer_manifest["classification_rules"])
         manifest = json.loads(PUBLIC_FIELD_MANIFEST.read_text(encoding="utf-8"))
         registry = {entry["id"]: entry for entry in manifest["known_gap_registry"]}
         self.assertEqual(set(registry), set(KNOWN_GAP_ALLOWLIST))
@@ -2092,7 +2097,7 @@ class ZeroDropSensitivityTest(unittest.TestCase):
     @unittest.skipUnless(
         HAS_NATIVE_ARENA and HAS_NUMPY, "native eval arena and numpy required"
     )
-    def test_f24_pointer_mask_native_parity_and_shop_overflow_gap(self) -> None:
+    def test_f24_pointer_mask_native_parity_and_shop_overflow_aligned(self) -> None:
         self.assertTrue(HAS_NUMPY, "numpy required for native pointer mask buffers")
         self.assertTrue(HAS_NATIVE_ARENA, "NativeEvalArena required")
         from balatro_fsd.card_targets import build_pointer_card_metadata
@@ -2267,30 +2272,40 @@ class ZeroDropSensitivityTest(unittest.TestCase):
             sum((1 << slot) for slot, ok in enumerate(row) if ok) for row in py_ent
         ]
         # Rust contract: pointer_action_contract.rs::f24_shop_overflow_rust_pointer_contract.
-        rust_at_bits = 0x7E0
-        rust_buy_ent = ((1 << 8) - 1) << 31
-        self.assertEqual(rust_at_bits, 0x7E0)
-        self.assertEqual(
-            rust_at_bits,
-            (1 << 5) | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10),
-        )
-        self.assertEqual(py_at_bits, 0x620)
-        self.assertEqual(
-            py_at_bits,
-            (1 << 5) | (1 << 9) | (1 << 10),
-        )
-        self.assertEqual(py_ent_u64[5], rust_buy_ent)
+        # F24 parity: overflow offer classes without a representable shop token slot are
+        # omitted from action_type_mask in both Rust and Python (no dangling action bit).
+        expected_at_bits = (1 << 5) | (1 << 9) | (1 << 10)
+        self.assertEqual(expected_at_bits, 0x620)
+        expected_buy_ent = ((1 << 8) - 1) << 31
+        self.assertEqual(py_at_bits, expected_at_bits)
+        self.assertEqual(py_ent_u64[5], expected_buy_ent)
         for at in (6, 7, 8):
+            self.assertFalse(py_at[at], f"overflow action type {at} must be omitted")
             self.assertEqual(py_ent_u64[at], 0)
-            self.assertEqual(rust_at_bits & (1 << at), 1 << at)
-            self.assertEqual(py_at_bits & (1 << at), 0)
-        self.assertNotEqual(py_at_bits, rust_at_bits)
-        self._assert_pointer_known_gap(
-            "F24",
-            True,
-            "shop overflow: Rust sets action bits 6/7/8 with zero entity slots; Python drops "
-            "those action bits (0x7e0 vs 0x620)",
+        for static_type in (0, 1, 2, 3, 4, 9, 10, 12, 16):
+            self.assertFalse(any(py_ent[static_type]))
+        self.assertNotIn("F24", POINTER_KNOWN_GAP_ALLOWLIST)
+        # Cross-check the canonical overflow mask expectation pinned in the Rust manifest.
+        pointer_manifest = json.loads(
+            (
+                REPO
+                / "crates"
+                / "balatro-core"
+                / "tests"
+                / "manifests"
+                / "unrepresentable_actions.json"
+            ).read_text(encoding="utf-8")
         )
+        f24_entries = [
+            entry
+            for entry in pointer_manifest["resolution_exceptions"]
+            if entry.get("f_tag") == "F24"
+        ]
+        self.assertEqual(len(f24_entries), 1)
+        self.assertEqual(f24_entries[0]["status"], "intentional_omit")
+        self.assertIn("0x620", f24_entries[0]["expected"])
+        self.assertIn("0x7f80000000", f24_entries[0]["expected"])
+        self.assertNotIn("known_gap_p2", pointer_manifest["classification_rules"])
 
 
 def _dead_slot_corpus() -> list[dict[str, Any]]:

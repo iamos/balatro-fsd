@@ -90,7 +90,9 @@ pub fn pointer_card_entity_index(token_slot: usize) -> Option<usize> {
 /// Derived pointer-head legality masks for the current decision point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PointerMask {
-    /// 17-bit mask of legal pointer action types ([`POINTER_ACT_*`]).
+    /// 17-bit mask of legal pointer action types ([`POINTER_ACT_*`]). Entity-bearing types
+    /// are set only when at least one representable entity token slot exists; actions whose
+    /// entity index exceeds the token-slot cap are omitted from pointer space (F5/F24).
     pub action_type_mask: u32,
     /// Per action type, legal entity bits indexed by absolute token index `0..=48`.
     /// Only pointer-bearing action types are populated.
@@ -252,8 +254,8 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
             Action::PlayHand(_) => set_action(&mut *mask, POINTER_ACT_PLAY_SUBSET),
             Action::Discard(_) => set_action(&mut *mask, POINTER_ACT_DISCARD_SUBSET),
             Action::BuyCard(index) => {
-                set_action(&mut *mask, POINTER_ACT_BUY_SHOP_ITEM);
                 if *index < POINTER_SHOP_MAX_SLOTS {
+                    set_action(&mut *mask, POINTER_ACT_BUY_SHOP_ITEM);
                     set_entity(
                         &mut *mask,
                         POINTER_ACT_BUY_SHOP_ITEM,
@@ -262,8 +264,8 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
                 }
             }
             Action::BuyAndUse { index, .. } => {
-                set_action(&mut *mask, POINTER_ACT_BUY_AND_USE_SHOP_ITEM);
                 if *index < POINTER_SHOP_MAX_SLOTS {
+                    set_action(&mut *mask, POINTER_ACT_BUY_AND_USE_SHOP_ITEM);
                     set_entity(
                         &mut *mask,
                         POINTER_ACT_BUY_AND_USE_SHOP_ITEM,
@@ -272,9 +274,9 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
                 }
             }
             Action::RedeemVoucher(index) => {
-                set_action(&mut *mask, POINTER_ACT_BUY_VOUCHER);
                 let slot = shop_items.saturating_add(*index);
                 if slot < POINTER_SHOP_MAX_SLOTS {
+                    set_action(&mut *mask, POINTER_ACT_BUY_VOUCHER);
                     set_entity(
                         &mut *mask,
                         POINTER_ACT_BUY_VOUCHER,
@@ -283,11 +285,11 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
                 }
             }
             Action::OpenBooster(index) => {
-                set_action(&mut *mask, POINTER_ACT_BUY_PACK);
                 let slot = shop_items
                     .saturating_add(shop_vouchers)
                     .saturating_add(*index);
                 if slot < POINTER_SHOP_MAX_SLOTS {
+                    set_action(&mut *mask, POINTER_ACT_BUY_PACK);
                     set_entity(
                         &mut *mask,
                         POINTER_ACT_BUY_PACK,
@@ -298,8 +300,8 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
             Action::Reroll => set_action(&mut *mask, POINTER_ACT_REROLL_SHOP),
             Action::NextRound => set_action(&mut *mask, POINTER_ACT_NEXT_ROUND),
             Action::PickPackCard { index, targets } => {
-                set_action(&mut *mask, POINTER_ACT_PICK_PACK_ITEM);
                 if *index < POINTER_PACK_MAX_SLOTS {
+                    set_action(&mut *mask, POINTER_ACT_PICK_PACK_ITEM);
                     set_entity(
                         &mut *mask,
                         POINTER_ACT_PICK_PACK_ITEM,
@@ -312,31 +314,27 @@ pub fn extract_pointer_mask_from_legal_into(game: &Game, legal: &[Action], mask:
             }
             Action::SkipPack => set_action(&mut *mask, POINTER_ACT_SKIP_PACK),
             Action::SellCard { area, index } => match area {
-                AreaId::Jokers => {
+                AreaId::Jokers if *index < POINTER_JOKER_MAX_SLOTS => {
                     set_action(&mut *mask, POINTER_ACT_SELL_JOKER);
-                    if *index < POINTER_JOKER_MAX_SLOTS {
-                        set_entity(
-                            &mut *mask,
-                            POINTER_ACT_SELL_JOKER,
-                            POINTER_JOKER_TOKEN_START + *index,
-                        );
-                    }
+                    set_entity(
+                        &mut *mask,
+                        POINTER_ACT_SELL_JOKER,
+                        POINTER_JOKER_TOKEN_START + *index,
+                    );
                 }
-                AreaId::Consumables => {
+                AreaId::Consumables if *index < POINTER_CONSUMABLE_MAX_SLOTS => {
                     set_action(&mut *mask, POINTER_ACT_SELL_CONSUMABLE);
-                    if *index < POINTER_CONSUMABLE_MAX_SLOTS {
-                        set_entity(
-                            &mut *mask,
-                            POINTER_ACT_SELL_CONSUMABLE,
-                            POINTER_CONSUMABLE_TOKEN_START + *index,
-                        );
-                    }
+                    set_entity(
+                        &mut *mask,
+                        POINTER_ACT_SELL_CONSUMABLE,
+                        POINTER_CONSUMABLE_TOKEN_START + *index,
+                    );
                 }
                 _ => {}
             },
             Action::UseConsumable { index, targets } => {
-                set_action(&mut *mask, POINTER_ACT_USE_CONSUMABLE);
                 if *index < POINTER_CONSUMABLE_MAX_SLOTS {
+                    set_action(&mut *mask, POINTER_ACT_USE_CONSUMABLE);
                     set_entity(
                         &mut *mask,
                         POINTER_ACT_USE_CONSUMABLE,
