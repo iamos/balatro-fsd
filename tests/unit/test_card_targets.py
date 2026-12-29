@@ -9,7 +9,6 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     ActionTranslator,
     IllegalActionError,
     StateTranslator,
-    UnsupportedActionError,
 )
 from balatro_fsd.card_targets import (
     CONSUMABLE_CARD_TARGET_REQUIREMENTS,
@@ -355,7 +354,8 @@ class AdapterCardTargetValidationTest(unittest.TestCase):
         with self.assertRaises(IllegalActionError):
             translator.translate(["UseConsumable", 0, []], snapshot=snap, mask=mask)
 
-        # Aura consumable remains unsupported by balatrobot's use endpoint.
+        # Aura consumable is masked out because balatrobot's use endpoint has no
+        # highlighted target path for it; forced translation is an illegal action.
         snap_aura_cons = _snapshot(
             hand=hand,
             consumables=[_card("c_aura", name="Aura", set_name="Spectral")],
@@ -365,7 +365,7 @@ class AdapterCardTargetValidationTest(unittest.TestCase):
         self.assertTrue(
             has_valid_target_selection(snap_aura_cons, {"key": "c_aura"})
         )
-        with self.assertRaises(UnsupportedActionError):
+        with self.assertRaises(IllegalActionError):
             translator.translate(
                 ["UseConsumable", 0, [2]],
                 snapshot=snap_aura_cons,
