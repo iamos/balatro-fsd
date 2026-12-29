@@ -19,7 +19,7 @@ from __future__ import annotations
 import copy
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,17 @@ from balatro_fsd.bridge.companion_stream import (
     DEFAULT_PORT,
     CompanionStreamConfig,
     PlayerViewStreamReceiver,
+)
+from balatro_fsd.bridge.phase_state_machine import (
+    ACTIVE_RUN_PHASES,
+    TERMINAL_RAW_STATES,
+    InFlightStatus,
+    InFlightTransition,
+    SessionPhase,
+    is_transient_phase_mismatch,
+    normalize_session_phase,
+    phase_transition_rejection_reason,
+    validate_snapshot_transition,
 )
 from balatro_fsd.bridge.player_view_adapter import PlayerViewAdapter, extract_fsd_meta
 
@@ -48,54 +59,31 @@ EXPORTER_IDLE_REPLAY_MAX_AGE_S = 5.0
 EXPORTER_TRANSITION_RESYNC_MAX_S = 0.25
 EXPORTER_TRANSITION_RESYNC_MAX_FRAMES = 4
 
-# Public PlayerView phase -> raw gamestate-like uppercase state used by the
-# agent loop (MENU/UNKNOWN handling, packaging, and terminal detection).
-_EXPORTER_RAW_STATES = {
-    "blind_select": "BLIND_SELECT",
-    "selecting_hand": "SELECTING_HAND",
-    "round_eval": "ROUND_EVAL",
-    "shop": "SHOP",
-    "pack_opening": "SMODS_BOOSTER_OPENED",
-    "game_over": "GAME_OVER",
+# Source-specific projection from the canonical SM-1 SessionPhase to the
+# legacy uppercase gamestate labels consumed by the agent loop/packaging
+# (pack_opening intentionally keeps the historical SMODS_BOOSTER_OPENED label).
+# All reverse/alias normalization goes through phase_state_machine.
+_GAMESTATE_STATE_BY_PHASE = {
+    SessionPhase.SPLASH: "SPLASH",
+    SessionPhase.MENU: "MENU",
+    SessionPhase.BLIND_SELECT: "BLIND_SELECT",
+    SessionPhase.SELECTING_HAND: "SELECTING_HAND",
+    SessionPhase.ROUND_EVAL: "ROUND_EVAL",
+    SessionPhase.SHOP: "SHOP",
+    SessionPhase.PACK_OPENING: "SMODS_BOOSTER_OPENED",
+    SessionPhase.GAME_OVER: "GAME_OVER",
 }
-_RAW_TO_EXPORTER_PHASE = {
-    raw: phase for phase, raw in _EXPORTER_RAW_STATES.items()
-}
-_RAW_TO_EXPORTER_PHASE.update(
-    {
-        "BOOSTER_OPENED": "pack_opening",
-        "PACK_OPENING": "pack_opening",
-        "TAROT_PACK": "pack_opening",
-        "PLANET_PACK": "pack_opening",
-        "SPECTRAL_PACK": "pack_opening",
-        "STANDARD_PACK": "pack_opening",
-        "BUFFOON_PACK": "pack_opening",
-        "GAME_WON": "game_over",
-    }
+_INACTIVE_SESSION_PHASES = frozenset({SessionPhase.MENU, SessionPhase.SPLASH})
+_RPC_RUN_PHASES = frozenset(
+    {normalize_session_phase(phase) for phase in ACTIVE_RUN_PHASES}
+    | {SessionPhase.GAME_OVER}
 )
-_ACTIVE_EXPORTER_PHASES = frozenset(
-    {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
-)
-# Explicit non-run states emitted in fsd_meta.inactive_phase by the exporter.
-_INACTIVE_EXPORTER_PHASE_TO_STATE = {
-    "menu": "MENU",
-    "splash": "SPLASH",
-}
-# Coarse public progression order inside one ante/round. pack_opening shares
-# rank with shop so a valid pack session is never rejected as regressing shop.
-# shop/pack_opening -> blind_select is a legitimate same-(ante,round) wrap
-# when NextRound is executed (Balatro increments round only at SelectBlind);
-# that wrap is handled explicitly in _stale_exporter_reason instead of a
-# simple rank comparison.
-_PHASE_PROGRESS = {
-    "blind_select": 0,
-    "selecting_hand": 1,
-    "round_eval": 2,
-    "shop": 3,
-    "pack_opening": 3,
-    "game_over": 4,
-}
-_SAME_ROUND_WRAP_TO_BLIND_SELECT = frozenset({"shop", "pack_opening"})
+# In-flight action recovery is strictly bounded: while waiting for the expected
+# phase, stale frames are skipped with a short retry pause; TTL expiry (plus a
+# wall-clock safety cap for frozen/misbehaving clocks) triggers one RPC resync.
+IN_FLIGHT_RETRY_SLEEP_S = 0.01
+IN_FLIGHT_HARD_BOUND_MARGIN_S = 0.10
+IN_FLIGHT_HARD_RECEIVE_CAP_S = 0.25
 
 
 class LiveStateError(RuntimeError):
@@ -217,15 +205,18 @@ def exporter_game_over_is_nonterminal(
     """
     if not isinstance(view, Mapping):
         if isinstance(snapshot, Mapping):
-            if str(snapshot.get("phase") or "") != "game_over":
+            if (
+                normalize_session_phase(snapshot.get("phase"))
+                is not SessionPhase.GAME_OVER
+            ):
                 return False
             hands = _optional_state_int(snapshot.get("hands_left"))
             return hands is not None and hands > 0
         return False
-    phase = str(view.get("phase") or "")
-    if not phase and isinstance(snapshot, Mapping):
-        phase = str(snapshot.get("phase") or "")
-    if phase != "game_over":
+    phase_raw = view.get("phase")
+    if not phase_raw and isinstance(snapshot, Mapping):
+        phase_raw = snapshot.get("phase")
+    if normalize_session_phase(phase_raw) is not SessionPhase.GAME_OVER:
         return False
     hands = _optional_state_hands_left(view, snapshot)
     if hands is not None and hands > 0:
@@ -234,9 +225,7 @@ def exporter_game_over_is_nonterminal(
     if isinstance(meta, Mapping) and meta.get("terminal_state") is False:
         return True
     raw_state = str(view.get("state") or view.get("raw_state") or "").strip().upper()
-    if raw_state and raw_state not in ("GAME_OVER", "GAME_WON"):
-        return True
-    return False
+    return bool(raw_state and raw_state not in TERMINAL_RAW_STATES)
 
 
 def exporter_view_transition_inconsistency(
@@ -244,61 +233,165 @@ def exporter_view_transition_inconsistency(
 ) -> str | None:
     """Return a reason when an exporter view mixes two adjacent phases.
 
-    During the SelectBlind transition Balatro can briefly expose
-    ``phase=blind_select`` after the next round's hand cards have already been
-    drawn. Acting on that stale phase would issue SelectBlind/SkipBlind while
-    the game is already in SELECTING_HAND. The view must be resynchronized
-    rather than trusted or cached.
+    Uses the canonical SM-1 transient mismatch predicate.  During the SelectBlind
+    transition Balatro can briefly expose ``phase=blind_select`` after the next
+    round's hand cards have already been drawn.  Acting on that stale phase
+    would issue SelectBlind/SkipBlind while the game is already in
+    SELECTING_HAND.  The view must be resynchronized rather than trusted or
+    cached.  Missing/empty hand fields in synthetic selecting_hand views are
+    tolerated for backwards compatibility.
     """
     if not isinstance(view, Mapping):
         return None
-    phase = str(view.get("phase") or "").strip()
-    if phase != "blind_select":
+    phase = normalize_session_phase(view.get("phase"))
+    if phase is None:
         return None
-    hand = view.get("hand")
-    if isinstance(hand, (list, tuple)) and len(hand) > 0:
-        return f"blind_select phase with {len(hand)} drawn hand card(s)"
-    meta = view.get("fsd_meta")
-    if isinstance(meta, Mapping):
-        hand_cards_n = _optional_state_int(meta.get("hand_cards_n"))
-        if hand_cards_n is not None and hand_cards_n > 0:
+    if phase is SessionPhase.BLIND_SELECT:
+        if is_transient_phase_mismatch(phase, view):
+            hand = view.get("hand")
+            count = len(hand) if isinstance(hand, (list, tuple)) else None
+            if count is not None:
+                return f"blind_select phase with {count} drawn hand card(s)"
+            hand_cards_n = _optional_state_int(
+                (view.get("fsd_meta") or {}).get("hand_cards_n")
+                if isinstance(view.get("fsd_meta"), Mapping)
+                else None
+            )
             return (
                 "blind_select phase with "
                 f"fsd_meta.hand_cards_n={hand_cards_n}"
             )
+        meta = view.get("fsd_meta")
+        if isinstance(meta, Mapping):
+            hand_cards_n = _optional_state_int(meta.get("hand_cards_n"))
+            if hand_cards_n is not None and hand_cards_n > 0:
+                return (
+                    "blind_select phase with "
+                    f"fsd_meta.hand_cards_n={hand_cards_n}"
+                )
+        return None
+    if phase is SessionPhase.SELECTING_HAND:
+        # Synthetic/partial fixtures omit drawn cards while hands_left > 0;
+        # only flag an explicitly exhausted hand budget as inconsistent.
+        hands_left = _optional_state_hands_left(view)
+        if hands_left is not None and hands_left <= 0:
+            return f"selecting_hand phase with hands_left={hands_left}"
+        return None
+    if phase is SessionPhase.GAME_OVER:
+        # Non-terminal game_over frames are repaired to the last active phase
+        # in _exporter_sample rather than discarded here.
+        return None
+    if is_transient_phase_mismatch(phase, view):
+        return f"transient phase mismatch: phase={phase.value}"
     return None
 
 
-def _exporter_state_freshness(
+@dataclass(frozen=True)
+class _RunPhaseContext:
+    """Canonical transition context derived from exporter or RPC state."""
+
+    phase: SessionPhase | None
+    ante: int | None
+    round: int | None
+    hand: Any = None
+    return_phase: Any = None
+    return_phase_present: bool = False
+
+    @property
+    def label(self) -> str:
+        return self.phase.value if self.phase is not None else "unknown"
+
+
+def _first_optional_int(*values: Any) -> int | None:
+    for value in values:
+        parsed = _optional_state_int(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _extract_return_phase(
+    view: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None,
+) -> tuple[Any, bool]:
+    candidates: list[Any] = [view, snapshot]
+    if isinstance(view, Mapping):
+        candidates.extend([view.get("fsd_meta"), view.get("pack")])
+    if isinstance(snapshot, Mapping):
+        candidates.extend([snapshot.get("fsd_meta"), snapshot.get("pack")])
+    for mapping in candidates:
+        if not isinstance(mapping, Mapping):
+            continue
+        for key in ("return_phase", "pack_return_phase"):
+            if key in mapping and mapping.get(key) is not None:
+                value = mapping.get(key)
+                # Keep invalid explicit values so SM-1 rejects them instead of
+                # silently guessing the origin phase.
+                return value, True
+    return None, False
+
+
+def _exporter_hand_for_context(
+    view: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+) -> Any:
+    hand = snapshot.get("hand") if isinstance(snapshot, Mapping) else None
+    if isinstance(hand, Mapping):
+        return hand if hand else None
+    if isinstance(hand, (list, tuple)):
+        if len(hand) > 0:
+            return hand
+    elif hand is not None:
+        return hand
+    raw_hand = view.get("hand")
+    if isinstance(raw_hand, (list, tuple)):
+        return raw_hand if len(raw_hand) > 0 else None
+    if isinstance(raw_hand, Mapping):
+        return raw_hand if raw_hand else None
+    return None
+
+
+def _exporter_state_context(
     view: Mapping[str, Any], snapshot: Mapping[str, Any]
-) -> tuple[int | None, int | None, int, str]:
-    phase = str(view.get("phase") or snapshot.get("phase") or "selecting_hand")
-    if phase == "game_over" and exporter_game_over_is_nonterminal(view, snapshot):
-        phase = "selecting_hand"
+) -> _RunPhaseContext:
+    raw_phase = view.get("phase") or snapshot.get("phase") or "selecting_hand"
+    phase = normalize_session_phase(raw_phase)
+    if phase is SessionPhase.GAME_OVER and exporter_game_over_is_nonterminal(
+        view, snapshot
+    ):
+        phase = SessionPhase.SELECTING_HAND
+    inactive_phase = exporter_inactive_phase(view)
+    if inactive_phase is not None and phase is not SessionPhase.GAME_OVER:
+        phase = SessionPhase(inactive_phase)
     game = view.get("game")
     game_map = game if isinstance(game, Mapping) else {}
-    ante = _optional_state_int(snapshot.get("ante", game_map.get("ante")))
-    round_num = _optional_state_int(snapshot.get("round", game_map.get("round")))
-    rank = _PHASE_PROGRESS.get(phase, 0)
-    return ante, round_num, rank, phase
+    ante = _first_optional_int(snapshot.get("ante"), game_map.get("ante"))
+    round_num = _first_optional_int(snapshot.get("round"), game_map.get("round"))
+    return_phase, return_present = _extract_return_phase(view, snapshot)
+    return _RunPhaseContext(
+        phase=phase,
+        ante=ante,
+        round=round_num,
+        hand=_exporter_hand_for_context(view, snapshot),
+        return_phase=return_phase,
+        return_phase_present=return_present,
+    )
 
 
-def _rpc_state_freshness(
-    gamestate: Mapping[str, Any],
-) -> tuple[int | None, int | None, int, str] | None:
+def _rpc_run_phase(gamestate: Mapping[str, Any]) -> SessionPhase | None:
     raw = str(gamestate.get("state") or gamestate.get("phase") or "").strip()
     if not raw:
         return None
-    upper = raw.upper()
-    if upper in ("MENU", "UNKNOWN"):
+    phase = normalize_session_phase(raw)
+    if phase is None or phase not in _RPC_RUN_PHASES:
         return None
-    phase = _RAW_TO_EXPORTER_PHASE.get(upper)
+    return phase
+
+
+def _rpc_state_context(gamestate: Mapping[str, Any]) -> _RunPhaseContext | None:
+    phase = _rpc_run_phase(gamestate)
     if phase is None:
-        low = raw.lower()
-        if low in _PHASE_PROGRESS:
-            phase = low
-        else:
-            return None
+        return None
     ante_raw = gamestate.get("ante_num")
     if ante_raw is None:
         ante_raw = gamestate.get("ante")
@@ -307,74 +400,167 @@ def _rpc_state_freshness(
         raw_round = gamestate.get("round")
         if not isinstance(raw_round, Mapping):
             round_raw = raw_round
-    ante = _optional_state_int(ante_raw)
-    round_num = _optional_state_int(round_raw)
-    rank = _PHASE_PROGRESS.get(phase, 0)
-    return ante, round_num, rank, phase
+    return_phase, return_present = _extract_return_phase(gamestate, None)
+    return _RunPhaseContext(
+        phase=phase,
+        ante=_optional_state_int(ante_raw),
+        round=_optional_state_int(round_raw),
+        return_phase=return_phase,
+        return_phase_present=return_present,
+    )
 
 
-def _stale_exporter_reason(
-    exporter_key: tuple[int | None, int | None, int, str],
-    rpc_key: tuple[int | None, int | None, int, str],
+def _same_context_position(prev: _RunPhaseContext, nxt: _RunPhaseContext) -> bool:
+    return not (
+        (prev.ante is not None and nxt.ante is not None and prev.ante != nxt.ante)
+        or (
+            prev.round is not None
+            and nxt.round is not None
+            and prev.round != nxt.round
+        )
+    )
+
+
+def _transition_kwargs(
+    prev: _RunPhaseContext, nxt: _RunPhaseContext
+) -> dict[str, Any]:
+    return_phase = nxt.return_phase if nxt.return_phase_present else None
+    if (
+        not nxt.return_phase_present
+        and nxt.phase is SessionPhase.PACK_OPENING
+        and prev.phase in (SessionPhase.SHOP, SessionPhase.BLIND_SELECT)
+    ):
+        # PlayerView does not carry an explicit pack origin; entering a pack
+        # from shop/blind_select fixes the return phase by construction.
+        return_phase = prev.phase
+    return {
+        "return_phase": return_phase,
+        "ante": nxt.ante,
+        "round": nxt.round,
+        "prev_ante": prev.ante,
+        "prev_round": prev.round,
+        "hand": nxt.hand,
+    }
+
+
+def _context_transition_rejection(
+    prev: _RunPhaseContext, nxt: _RunPhaseContext
 ) -> str | None:
-    ea, er, e_rank, e_phase = exporter_key
-    ra, rr, r_rank, r_phase = rpc_key
-    if ea is not None and ra is not None and ea != ra:
-        if ea > ra:
-            return None
-        return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
-        )
-    if er is not None and rr is not None and er != rr:
-        if er > rr:
-            return None
-        return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
-        )
+    if prev.phase is None or nxt.phase is None:
+        return "invalid_phase"
+    kwargs = _transition_kwargs(prev, nxt)
+    prev_snapshot = {
+        "phase": prev.phase.value if prev.phase is not None else None,
+        "ante": prev.ante,
+        "round": prev.round,
+    }
+    next_snapshot = {
+        "phase": nxt.phase.value if nxt.phase is not None else None,
+        "ante": nxt.ante,
+        "round": nxt.round,
+        "hand": nxt.hand,
+    }
+    if validate_snapshot_transition(
+        prev_snapshot,
+        next_snapshot,
+        return_phase=kwargs["return_phase"],
+    ):
+        return None
+    # Polling the same unchanged phase at the same position is not a
+    # transition/regression even for phases without a self edge in SM-1
+    # (round_eval/game_over); keep an unchanged frame acceptable.
+    if (
+        prev.phase is nxt.phase
+        and _same_context_position(prev, nxt)
+        and not nxt.return_phase_present
+    ):
+        return None
+    return phase_transition_rejection_reason(prev.phase, nxt.phase, **kwargs)
+
+
+def _stale_transition_reason(
+    prev: _RunPhaseContext, nxt: _RunPhaseContext
+) -> str | None:
+    if prev.phase is None or nxt.phase is None:
+        return None
     # A stale terminal snapshot must not mask an active BalatroBot state.
-    if e_phase == "game_over" and r_phase != "game_over":
+    if nxt.phase is SessionPhase.GAME_OVER and prev.phase is not SessionPhase.GAME_OVER:
         return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+            f"exporter state stale: phase={nxt.label} ante={nxt.ante} round={nxt.round} "
+            f"is older than balatrobot phase={prev.label} ante={prev.ante} "
+            f"round={prev.round}"
         )
-    if e_rank < r_rank:
-        # NextRound in shop/pack transitions to blind_select without yet
-        # incrementing (ante, round); this is forward progress, not regression.
-        # Genuine regressions (e.g. selecting_hand vs shop, or blind_select vs
-        # selecting_hand) still fall through to the stale reason below.
-        if e_phase == "blind_select" and r_phase in _SAME_ROUND_WRAP_TO_BLIND_SELECT:
-            return None
-        return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
-        )
-    return None
+    rejection = _context_transition_rejection(prev, nxt)
+    if rejection is None:
+        return None
+    return (
+        f"exporter state stale: phase={nxt.label} ante={nxt.ante} round={nxt.round} "
+        f"is older than balatrobot phase={prev.label} ante={prev.ante} "
+        f"round={prev.round} ({rejection})"
+    )
 
 
-def _mismatched_exporter_reason(
-    exporter_key: tuple[int | None, int | None, int, str],
-    rpc_key: tuple[int | None, int | None, int, str],
+def _strict_mismatch_reason(
+    prev: _RunPhaseContext, nxt: _RunPhaseContext
 ) -> str | None:
     """Strict mismatch check for untrusted fallback files vs a fresh RPC state."""
-    ea, er, _e_rank, e_phase = exporter_key
-    ra, rr, _r_rank, r_phase = rpc_key
-    if ea is not None and ra is not None and ea != ra:
-        return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} does not match "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+    mismatch = (
+        (prev.ante is not None and nxt.ante is not None and prev.ante != nxt.ante)
+        or (
+            prev.round is not None
+            and nxt.round is not None
+            and prev.round != nxt.round
         )
-    if er is not None and rr is not None and er != rr:
-        return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} does not match "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
-        )
-    if e_phase != r_phase:
-        return (
-            f"exporter state stale: phase={e_phase} ante={ea} round={er} does not match "
-            f"balatrobot phase={r_phase} ante={ra} round={rr}"
-        )
+        or prev.phase is not nxt.phase
+    )
+    if not mismatch:
+        return None
+    return (
+        f"exporter state stale: phase={nxt.label} ante={nxt.ante} round={nxt.round} "
+        f"does not match balatrobot phase={prev.label} ante={prev.ante} "
+        f"round={prev.round}"
+    )
+
+
+def _exporter_transient_mismatch_reason(
+    view: Mapping[str, Any],
+    snapshot: Mapping[str, Any],
+    phase: SessionPhase | None,
+) -> str | None:
+    if phase is None:
+        return None
+    if phase is SessionPhase.BLIND_SELECT:
+        if is_transient_phase_mismatch(phase, snapshot):
+            hand = snapshot.get("hand")
+            if isinstance(hand, (list, tuple)) and len(hand) > 0:
+                return f"blind_select phase with {len(hand)} drawn hand card(s)"
+            return "transient phase mismatch: phase=blind_select"
+        return None
+    if phase is SessionPhase.SELECTING_HAND:
+        hands_left = _optional_state_hands_left(view, snapshot)
+        if hands_left is not None and hands_left <= 0:
+            return f"selecting_hand phase with hands_left={hands_left}"
+        return None
+    if phase is SessionPhase.GAME_OVER:
+        if is_transient_phase_mismatch(phase, snapshot):
+            return "game_over phase with non-terminal hands_left"
+        return None
+    if phase is SessionPhase.PACK_OPENING:
+        raw_pack = view.get("pack")
+        if isinstance(raw_pack, Mapping) and "cards" in raw_pack:
+            cards = raw_pack.get("cards")
+            if isinstance(cards, (list, tuple)) and len(cards) == 0:
+                return "pack_opening phase with empty pack_cards"
+            return None
+        if "pack_cards" in view:
+            if is_transient_phase_mismatch(phase, snapshot):
+                return "transient phase mismatch: phase=pack_opening"
+            return None
+        # PlayerView fixtures with pack=null omit pack data; treat as unknown
+        # rather than an explicit empty pack mismatch.
+        return None
+    if is_transient_phase_mismatch(phase, snapshot):
+        return f"transient phase mismatch: phase={phase.value}"
     return None
 
 
@@ -390,8 +576,10 @@ def exporter_inactive_phase(view: Mapping[str, Any] | None) -> str | None:
         raw = view.get("inactive_phase")
     if not isinstance(raw, str):
         return None
-    normalized = raw.strip().lower()
-    return normalized if normalized in _INACTIVE_EXPORTER_PHASE_TO_STATE else None
+    normalized = normalize_session_phase(raw)
+    if normalized in _INACTIVE_SESSION_PHASES:
+        return normalized.value
+    return None
 
 
 def exporter_view_to_gamestate(
@@ -409,28 +597,38 @@ def exporter_view_to_gamestate(
     the current exporter) maps ``game_over`` to ``GAME_WON``; raw/legacy views
     without it are treated as ``GAME_OVER``.
     """
-    phase = str(view.get("phase") or snapshot.get("phase") or "selecting_hand")
-    if phase == "game_over" and exporter_game_over_is_nonterminal(view, snapshot):
-        phase = "selecting_hand"
+    raw_phase = view.get("phase") or snapshot.get("phase") or "selecting_hand"
+    phase = normalize_session_phase(raw_phase)
+    if phase is SessionPhase.GAME_OVER and exporter_game_over_is_nonterminal(
+        view, snapshot
+    ):
+        phase = SessionPhase.SELECTING_HAND
     run = view.get("run")
     raw_won = bool(snapshot.get("won"))
     if isinstance(run, Mapping) and "won" in run:
         raw_won = bool(run.get("won"))
-    if phase == "game_over":
+    if phase is SessionPhase.GAME_OVER:
         win_verified = view.get("win_verified")
         if win_verified is None:
             win_verified = view.get("won_verified")
         won = raw_won and win_verified is True
         state = "GAME_WON" if won else "GAME_OVER"
+        phase_name = SessionPhase.GAME_OVER.value
     else:
         won = raw_won
         inactive_phase = exporter_inactive_phase(view)
         if inactive_phase is not None:
-            phase = inactive_phase
-            state = _INACTIVE_EXPORTER_PHASE_TO_STATE[inactive_phase]
+            inactive_session = SessionPhase(inactive_phase)
+            phase_name = inactive_phase
+            state = _GAMESTATE_STATE_BY_PHASE[inactive_session]
+        elif phase is not None:
+            phase_name = phase.value
+            state = _GAMESTATE_STATE_BY_PHASE.get(phase, phase.value.upper())
         else:
-            state = _EXPORTER_RAW_STATES.get(phase, phase.upper())
-    return {"state": state, "phase": phase, "won": won}
+            # Backward-compatible fallback for unknown/custom phase labels.
+            phase_name = str(raw_phase)
+            state = phase_name.upper()
+    return {"state": state, "phase": phase_name, "won": won}
 
 
 class LiveStateSource:
@@ -451,6 +649,7 @@ class LiveStateSource:
         adapter: PlayerViewAdapter | None = None,
         receiver_factory: Callable[[CompanionStreamConfig], Any] | None = None,
         validate_exporter_freshness: bool = True,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         if state_source not in STATE_SOURCES:
             raise ValueError(f"unknown state_source {state_source!r}; expected {STATE_SOURCES}")
@@ -478,6 +677,11 @@ class LiveStateSource:
             lambda config: PlayerViewStreamReceiver(config)
         )
         self.validate_exporter_freshness = bool(validate_exporter_freshness)
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._in_flight = InFlightTransition(clock=self._clock)
+        self.in_flight_skipped_count = 0
+        self.in_flight_timeout_count = 0
+        self.in_flight_resync_count = 0
         self._receiver: Any | None = None
         self._receiver_error: str | None = None
         self._fallback_logged = False
@@ -533,6 +737,44 @@ class LiveStateSource:
     def latest_player_view(self) -> dict[str, Any] | None:
         """Latest accepted exporter PlayerView payload (no duplicate file read)."""
         return self._latest_player_view
+
+    @property
+    def in_flight(self) -> InFlightTransition:
+        """Shared SM-1 in-flight transition tracker for explicit action hooks."""
+        return self._in_flight
+
+    @property
+    def in_flight_active(self) -> bool:
+        return self._in_flight.active
+
+    def mark_in_flight(
+        self,
+        action_name: str,
+        from_phase: SessionPhase | str,
+        expected_phases: SessionPhase | str | Iterable[SessionPhase | str],
+        ttl_s: float = 5.0,
+    ) -> None:
+        """Arm an explicit post-action phase transition (agent execution hook).
+
+        Call this immediately after issuing an RPC action (for example
+        ``mark_in_flight("NextRound", "shop", ["blind_select"])``).  Subsequent
+        :meth:`fetch` calls observe frames through SM-1's
+        :class:`InFlightTransition`: stale frames outside the expected phase set
+        (or transient mismatches) are skipped while waiting, and TTL expiry
+        performs one bounded BalatroBot ``gamestate`` resync so the source can
+        never wait forever.  Raises ``ValueError`` for invalid arguments and
+        ``RuntimeError`` if an unexpired transition is already active.
+        """
+        self._in_flight.begin(
+            action_name,
+            from_phase,
+            expected_phases,
+            ttl_s=ttl_s,
+        )
+
+    def clear_in_flight(self) -> bool:
+        """Cancel any pending in-flight transition; returns whether one was cleared."""
+        return self._in_flight.clear()
 
     def _receiver_client_alive(self) -> bool:
         """Return True when the receiver reports an active TCP exporter peer."""
@@ -594,16 +836,14 @@ class LiveStateSource:
         """
         if not isinstance(cached_view, Mapping):
             return False
-        cached_phase = str(cached_view.get("phase") or "")
-        if cached_phase not in _ACTIVE_EXPORTER_PHASES:
+        cached_phase = normalize_session_phase(cached_view.get("phase"))
+        if cached_phase is None or cached_phase.value not in ACTIVE_RUN_PHASES:
             return False
         if exporter_inactive_phase(cached_view) is not None:
             return False
         if exporter_view_transition_inconsistency(cached_view) is not None:
             return False
-        if self._latest_view_source not in (None, "tcp", "unknown"):
-            return False
-        return True
+        return self._latest_view_source in (None, "tcp", "unknown")
 
     def _resync_inconsistent_transition(
         self, initial_view: Mapping[str, Any], reason: str
@@ -654,12 +894,23 @@ class LiveStateSource:
 
     def _exporter_sample(
         self,
+        *,
+        receive_timeout_s: float | None = None,
+        allow_cached_replay: bool = True,
     ) -> tuple[LiveStateSample | None, str | None, str | None]:
         if self._receiver is None:
             return None, self._receiver_error or "exporter receiver is not started", None
         replay_cached_view = False
         cached_view = self._latest_player_view
-        can_replay_cached = self._cached_view_idle_replayable(cached_view)
+        can_replay_cached = (
+            allow_cached_replay
+            and self._cached_view_idle_replayable(cached_view)
+        )
+        effective_receive_timeout = (
+            self.exporter_receive_timeout_s
+            if receive_timeout_s is None
+            else max(0.0, min(self.exporter_receive_timeout_s, float(receive_timeout_s)))
+        )
         idle_block_reason: str | None = None
         try:
             if can_replay_cached:
@@ -674,7 +925,7 @@ class LiveStateSource:
                 view = self._receiver.receive(timeout=0.0)
                 if view is None:
                     grace = min(
-                        max(0.0, self.exporter_receive_timeout_s),
+                        max(0.0, effective_receive_timeout),
                         EXPORTER_ROUND_EVAL_FAST_POLL_S,
                     )
                     if grace > 0.0:
@@ -700,7 +951,7 @@ class LiveStateSource:
                             view = copy.deepcopy(dict(cached_view))
                             replay_cached_view = True
             else:
-                view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
+                view = self._receiver.receive(timeout=effective_receive_timeout)
         except Exception as exc:  # noqa: BLE001
             return None, f"{type(exc).__name__}: {exc}", None
         if view is None:
@@ -745,7 +996,7 @@ class LiveStateSource:
         fsd_meta = extract_fsd_meta(view_copy)
         snapshot_phase = str(snapshot.get("phase") or "")
         if (
-            snapshot_phase in _ACTIVE_EXPORTER_PHASES
+            snapshot_phase in ACTIVE_RUN_PHASES
             and exporter_inactive_phase(view_copy) is None
         ):
             self._last_non_terminal_phase = snapshot_phase
@@ -837,22 +1088,30 @@ class LiveStateSource:
         fallback_ref = fetched if fetched is not None else (reference if used_cache else None)
         if reference is None:
             return None, fallback_ref, used_cache
-        snapshot = sample.snapshot or {}
-        exporter_key = _exporter_state_freshness(sample.player_view, snapshot)
-        rpc_key = _rpc_state_freshness(reference)
-        if rpc_key is None:
+        rpc_ctx = _rpc_state_context(reference)
+        if rpc_ctx is None:
             return None, fallback_ref, used_cache
-        if source_kind == "file" or fetched is not None:
-            return (
-                _mismatched_exporter_reason(exporter_key, rpc_key),
-                fallback_ref,
-                used_cache,
+        view = sample.player_view
+        snapshot = sample.snapshot or {}
+        exporter_ctx = _exporter_state_context(view, snapshot)
+        strict = source_kind == "file" or fetched is not None
+        if strict:
+            # Fallback files are untrusted across runs: require exact public
+            # phase/ante/round equality with the RPC reference.
+            reason = _strict_mismatch_reason(rpc_ctx, exporter_ctx)
+        else:
+            transient = _exporter_transient_mismatch_reason(
+                view, snapshot, exporter_ctx.phase
             )
-        return (
-            _stale_exporter_reason(exporter_key, rpc_key),
-            fallback_ref,
-            used_cache,
-        )
+            if transient is not None:
+                reason = (
+                    f"exporter state stale: phase={exporter_ctx.label} "
+                    f"ante={exporter_ctx.ante} round={exporter_ctx.round} "
+                    f"({transient})"
+                )
+            else:
+                reason = _stale_transition_reason(rpc_ctx, exporter_ctx)
+        return reason, fallback_ref, used_cache
 
     def _invalidate_rpc_reference_after_exporter_accept(
         self, sample: LiveStateSample, source_kind: str
@@ -860,65 +1119,78 @@ class LiveStateSource:
         """Drop a pre-transition RPC reference once a fresher TCP view is accepted.
 
         Otherwise a <=2s cached RPC state (e.g. shop) would keep rejecting a
-        legitimate later cached replay across a same-round wrap such as
+        legitimate later cached replay across a valid SM-1 transition such as
         shop -> blind_select -> selecting_hand.
         """
         if source_kind == "file" or sample.player_view is None:
             return
         if self._last_rpc_gamestate is None:
             return
-        rpc_key = _rpc_state_freshness(self._last_rpc_gamestate)
-        if rpc_key is None:
+        rpc_ctx = _rpc_state_context(self._last_rpc_gamestate)
+        if rpc_ctx is None:
             return
-        exporter_key = _exporter_state_freshness(
+        exporter_ctx = _exporter_state_context(
             sample.player_view, sample.snapshot or {}
         )
-        if exporter_key != rpc_key:
+        if (
+            exporter_ctx.phase,
+            exporter_ctx.ante,
+            exporter_ctx.round,
+        ) != (rpc_ctx.phase, rpc_ctx.ante, rpc_ctx.round):
             self._last_rpc_gamestate = None
             self._last_rpc_at = None
 
-    def fetch(self) -> LiveStateSample:
-        """Fetch the next public state sample.
+    def _handle_stale_exporter_sample(
+        self,
+        stale_reason: str,
+        fetched_rpc: Mapping[str, Any] | None,
+        from_cache: bool,
+    ) -> LiveStateSample:
+        if self.fallback_to_balatrobot:
+            if self._last_stale_reason != stale_reason and self.log is not None:
+                self.log(
+                    f"[live-state] {stale_reason}; "
+                    "using balatrobot RPC state source"
+                )
+            self._last_stale_reason = stale_reason
+            self._fallback_logged = True
+            self.fallback_count += 1
+            return self._rpc_sample(
+                fallback_used=True,
+                fallback_reason=stale_reason,
+                gamestate=fetched_rpc,
+                from_cache=from_cache,
+            )
+        raise LiveStateUnavailableError(
+            f"exporter state source stale: {stale_reason}"
+        )
 
-        BalatroBot RPC transport/protocol errors propagate unchanged so the
-        agent's existing disconnect/retry handling is preserved.
-        """
+    def _commit_exporter_sample(
+        self, sample: LiveStateSample, source_kind: str
+    ) -> LiveStateSample:
+        if self._fallback_logged and self.log is not None:
+            self.log("[live-state] exporter state source recovered")
+        self._fallback_logged = False
+        self._last_stale_reason = None
+        self._invalidate_rpc_reference_after_exporter_accept(sample, source_kind)
+        self._latest_player_view = sample.player_view
+        self._latest_view_source = source_kind
+        self.exporter_count += 1
+        return sample
+
+    def _fetch_once(self) -> LiveStateSample:
         if self.state_source == STATE_SOURCE_EXPORTER:
             sample, reason, source_kind = self._exporter_sample()
             if sample is not None:
+                kind = source_kind or "unknown"
                 stale_reason, fetched_rpc, from_cache = self._validate_exporter_sample(
-                    sample, source_kind or "unknown"
+                    sample, kind
                 )
                 if stale_reason is not None:
-                    if self.fallback_to_balatrobot:
-                        if self._last_stale_reason != stale_reason and self.log is not None:
-                            self.log(
-                                f"[live-state] {stale_reason}; "
-                                "using balatrobot RPC state source"
-                            )
-                        self._last_stale_reason = stale_reason
-                        self._fallback_logged = True
-                        self.fallback_count += 1
-                        return self._rpc_sample(
-                            fallback_used=True,
-                            fallback_reason=stale_reason,
-                            gamestate=fetched_rpc,
-                            from_cache=from_cache,
-                        )
-                    raise LiveStateUnavailableError(
-                        f"exporter state source stale: {stale_reason}"
+                    return self._handle_stale_exporter_sample(
+                        stale_reason, fetched_rpc, from_cache
                     )
-                if self._fallback_logged and self.log is not None:
-                    self.log("[live-state] exporter state source recovered")
-                self._fallback_logged = False
-                self._last_stale_reason = None
-                self._invalidate_rpc_reference_after_exporter_accept(
-                    sample, source_kind or "unknown"
-                )
-                self._latest_player_view = sample.player_view
-                self._latest_view_source = source_kind or "unknown"
-                self.exporter_count += 1
-                return sample
+                return self._commit_exporter_sample(sample, kind)
             reason = reason or "exporter unavailable"
             if self.fallback_to_balatrobot:
                 if not self._fallback_logged and self.log is not None:
@@ -931,6 +1203,209 @@ class LiveStateSource:
                 return self._rpc_sample(fallback_used=True, fallback_reason=reason)
             raise LiveStateUnavailableError(f"exporter state source unavailable: {reason}")
         return self._rpc_sample()
+
+    def _in_flight_remaining_s(self) -> float:
+        expires_at = self._in_flight.expires_at
+        if expires_at is None:
+            return 0.0
+        return max(0.0, expires_at - float(self._clock()))
+
+    def _capture_in_flight_details(
+        self,
+    ) -> tuple[str | None, str | None, tuple[str, ...]]:
+        from_phase = self._in_flight.from_phase
+        return (
+            self._in_flight.action_name,
+            from_phase.value if from_phase is not None else None,
+            tuple(sorted(phase.value for phase in self._in_flight.expected_phases)),
+        )
+
+    def _in_flight_observation(
+        self, sample: LiveStateSample
+    ) -> tuple[Any, dict[str, Any]]:
+        if sample.source == STATE_SOURCE_EXPORTER:
+            view = sample.player_view if isinstance(sample.player_view, Mapping) else {}
+            snapshot = (
+                dict(sample.snapshot) if isinstance(sample.snapshot, Mapping) else {}
+            )
+            raw_phase = (
+                snapshot.get("phase")
+                or view.get("phase")
+                or sample.gamestate.get("phase")
+            )
+            phase = normalize_session_phase(raw_phase)
+            inactive_phase = exporter_inactive_phase(view)
+            if inactive_phase is not None and phase is not SessionPhase.GAME_OVER:
+                phase = SessionPhase(inactive_phase)
+            if phase is SessionPhase.SELECTING_HAND:
+                hands_left = _optional_state_hands_left(view, snapshot)
+                hand = snapshot.get("hand")
+                if (
+                    isinstance(hand, (list, tuple))
+                    and len(hand) == 0
+                    and (hands_left is None or hands_left > 0)
+                ):
+                    # Synthetic/partial fixtures omit drawn cards while the
+                    # hand budget is still live; SM-1 otherwise treats an
+                    # explicit empty hand as a transient mismatch.
+                    snapshot.pop("hand", None)
+            if phase is not None:
+                snapshot["phase"] = phase.value
+            return (phase if phase is not None else raw_phase, snapshot)
+        gamestate = sample.gamestate if isinstance(sample.gamestate, Mapping) else {}
+        phase = _rpc_run_phase(gamestate)
+        raw_phase = gamestate.get("state") or gamestate.get("phase")
+        snapshot: dict[str, Any] = {}
+        if phase is not None:
+            snapshot["phase"] = phase.value
+        elif raw_phase is not None:
+            snapshot["phase"] = raw_phase
+        current_round = gamestate.get("current_round")
+        if isinstance(current_round, Mapping) and "hands_left" in current_round:
+            snapshot["hands_left"] = current_round.get("hands_left")
+        elif "hands_left" in gamestate:
+            snapshot["hands_left"] = gamestate.get("hands_left")
+        if isinstance(gamestate.get("hand"), (list, tuple)):
+            snapshot["hand"] = gamestate.get("hand")
+        return (phase if phase is not None else raw_phase, snapshot)
+
+    def _sleep_in_flight_retry(self) -> None:
+        remaining = self._in_flight_remaining_s()
+        if remaining <= 0.0:
+            return
+        time.sleep(min(remaining, IN_FLIGHT_RETRY_SLEEP_S))
+
+    def _recover_after_in_flight_timeout(
+        self,
+        details: tuple[str | None, str | None, tuple[str, ...]],
+        *,
+        cause: str,
+    ) -> LiveStateSample:
+        action_name, from_phase, expected = details
+        self.in_flight_timeout_count += 1
+        reason = (
+            "in-flight transition timed out: "
+            f"action={action_name or 'unknown'} from={from_phase or 'unknown'} "
+            f"expected={list(expected)} ({cause})"
+        )
+        # Drop cached stale exporter state so recovery cannot replay the old
+        # pre-action frame, and force a fresh RPC reference.
+        self._latest_player_view = None
+        self._latest_view_source = None
+        self._last_rpc_gamestate = None
+        self._last_rpc_at = None
+        if self.state_source == STATE_SOURCE_EXPORTER and not self.fallback_to_balatrobot:
+            raise LiveStateUnavailableError(
+                f"{reason}; balatrobot RPC fallback disabled"
+            )
+        if self.client is None:
+            raise LiveStateUnavailableError(
+                f"{reason}; balatrobot client unavailable"
+            )
+        if self.log is not None:
+            self.log(f"[live-state] {reason}; forcing balatrobot RPC resync")
+        is_exporter_fallback = self.state_source == STATE_SOURCE_EXPORTER
+        if is_exporter_fallback:
+            self._fallback_logged = True
+            self._last_stale_reason = reason
+            self.fallback_count += 1
+        sample = self._rpc_sample(
+            fallback_used=is_exporter_fallback,
+            fallback_reason=reason if is_exporter_fallback else None,
+        )
+        rpc_phase = _rpc_run_phase(sample.gamestate)
+        if rpc_phase is not None and rpc_phase.value in ACTIVE_RUN_PHASES:
+            self._last_non_terminal_phase = rpc_phase.value
+        self.in_flight_resync_count += 1
+        return sample
+
+    def _fetch_while_in_flight(self) -> LiveStateSample:
+        remaining_initial = self._in_flight_remaining_s()
+        receive_cap = min(
+            max(self.exporter_receive_timeout_s, 0.0),
+            max(remaining_initial, 0.0),
+            IN_FLIGHT_HARD_RECEIVE_CAP_S,
+        )
+        hard_deadline = (
+            time.monotonic()
+            + max(remaining_initial, 0.0)
+            + receive_cap
+            + IN_FLIGHT_HARD_BOUND_MARGIN_S
+        )
+        while self._in_flight.active:
+            remaining = self._in_flight_remaining_s()
+            if remaining <= 0.0:
+                details = self._capture_in_flight_details()
+                self._in_flight.observe(None, None)
+                return self._recover_after_in_flight_timeout(
+                    details, cause="ttl_expired"
+                )
+            if time.monotonic() >= hard_deadline:
+                details = self._capture_in_flight_details()
+                self._in_flight.clear()
+                return self._recover_after_in_flight_timeout(
+                    details, cause="safety_bound"
+                )
+            if self.state_source == STATE_SOURCE_BALATROBOT:
+                sample = self._rpc_sample()
+                details = self._capture_in_flight_details()
+                status = self._in_flight.observe(
+                    *self._in_flight_observation(sample)
+                )
+                if status is InFlightStatus.MATCHED:
+                    return sample
+                if status is InFlightStatus.TIMED_OUT:
+                    return self._recover_after_in_flight_timeout(
+                        details, cause="ttl_expired"
+                    )
+                self.in_flight_skipped_count += 1
+                self._sleep_in_flight_retry()
+                continue
+            sample, _reason, source_kind = self._exporter_sample(
+                receive_timeout_s=min(
+                    self.exporter_receive_timeout_s, max(remaining, 0.0)
+                ),
+                allow_cached_replay=False,
+            )
+            if sample is None:
+                # Wait for a fresh expected-phase frame rather than falling
+                # back to RPC mid-transition; TTL expiry performs the single
+                # bounded forced RPC resync.
+                self._sleep_in_flight_retry()
+                continue
+            details = self._capture_in_flight_details()
+            status = self._in_flight.observe(*self._in_flight_observation(sample))
+            if status is InFlightStatus.MATCHED:
+                kind = source_kind or "unknown"
+                stale_reason, fetched_rpc, from_cache = self._validate_exporter_sample(
+                    sample, kind
+                )
+                if stale_reason is not None:
+                    return self._handle_stale_exporter_sample(
+                        stale_reason, fetched_rpc, from_cache
+                    )
+                return self._commit_exporter_sample(sample, kind)
+            if status is InFlightStatus.TIMED_OUT:
+                return self._recover_after_in_flight_timeout(
+                    details, cause="ttl_expired"
+                )
+            # WAITING: stale pre-action frame skipped safely (not cached/counted).
+            self.in_flight_skipped_count += 1
+            self._sleep_in_flight_retry()
+        return self._fetch_once()
+
+    def fetch(self) -> LiveStateSample:
+        """Fetch the next public state sample.
+
+        BalatroBot RPC transport/protocol errors propagate unchanged so the
+        agent's existing disconnect/retry handling is preserved.  When an
+        explicit in-flight transition is armed via :meth:`mark_in_flight`,
+        fetch waits for the expected phase, skips stale frames, and performs a
+        single bounded RPC resync on TTL expiry.
+        """
+        if self._in_flight.active:
+            return self._fetch_while_in_flight()
+        return self._fetch_once()
 
     def close(self) -> None:
         if self._receiver is not None:
