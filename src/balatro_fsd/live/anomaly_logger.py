@@ -1728,6 +1728,52 @@ class LiveAnomalyDetector:
                 return True
         return False
 
+    @staticmethod
+    def _is_play_hand_action(action: Any) -> bool:
+        if isinstance(action, (list, tuple)) and action:
+            return str(action[0]) == "PlayHand"
+        return False
+
+    @staticmethod
+    def _play_state_key(snapshot: Mapping[str, Any] | None) -> str | None:
+        """Stable public-state key for PlayHand followup matching (no hidden data)."""
+        if not isinstance(snapshot, Mapping):
+            return None
+        hand = snapshot.get("hand")
+        hand_sig: list[Any] = []
+        if isinstance(hand, (list, tuple)):
+            for card in hand:
+                if isinstance(card, Mapping):
+                    hand_sig.append(
+                        [
+                            card.get("index"),
+                            card.get("sort_id"),
+                            card.get("key"),
+                            card.get("rank"),
+                            card.get("suit"),
+                            card.get("enhancement"),
+                        ]
+                    )
+        blind = snapshot.get("blind")
+        blind_key = blind.get("key") if isinstance(blind, Mapping) else None
+        payload = {
+            "phase": snapshot.get("phase"),
+            "ante": snapshot.get("ante"),
+            "round": snapshot.get("round"),
+            "chips": snapshot.get("chips"),
+            "hands_left": snapshot.get("hands_left"),
+            "discards_left": snapshot.get("discards_left"),
+            "blind_key": blind_key,
+            "blind_chips": snapshot.get("blind_chips"),
+            "hand": hand_sig,
+        }
+        try:
+            return json.dumps(
+                _json_safe(payload), ensure_ascii=False, sort_keys=True, default=str
+            )
+        except Exception:
+            return None
+
     def record_play_hand(
         self,
         *,
@@ -1747,6 +1793,9 @@ class LiveAnomalyDetector:
     ) -> bool:
         if snapshot is not None or summary is not None:
             self.observe_public_state(snapshot, summary, step=step, ante=ante, round=round)
+        if action is not None and not self._is_play_hand_action(action):
+            self._pending_play_hand = None
+            return False
         if est_score is None:
             est_score = extra.get("expected_score")
         if chips_before is None and isinstance(snapshot, Mapping):
@@ -1792,6 +1841,7 @@ class LiveAnomalyDetector:
             "ante": ante_val,
             "round": round_val,
             "action": _json_safe(action),
+            "state_key": self._play_state_key(snapshot),
             "hidden_joker": hidden,
             "special_boss": special,
             "boss_key": str(resolved_boss_key) if resolved_boss_key is not None else None,
@@ -1837,6 +1887,10 @@ class LiveAnomalyDetector:
             chips_before = snapshot.get("chips")
         if action is None and pending is not None:
             action = pending.get("action")
+        if action is not None and not self._is_play_hand_action(action):
+            if clear_pending:
+                self._pending_play_hand = None
+            return False
         if ante is None and pending is not None:
             ante = pending.get("ante")
         if round is None and pending is not None:
@@ -1933,6 +1987,19 @@ class LiveAnomalyDetector:
         pending = self._pending_play_hand
         if pending is None:
             return False
+        pending_action = pending.get("action")
+        if pending_action is not None and not self._is_play_hand_action(
+            pending_action
+        ):
+            self._pending_play_hand = None
+            return False
+        source_state_key = pending.get("state_key")
+        if source_state_key is not None and isinstance(snapshot, Mapping):
+            current_state_key = self._play_state_key(snapshot)
+            if current_state_key is not None and current_state_key == source_state_key:
+                # Unchanged/stale state repeat: no PlayHand score gain occurred.
+                self._pending_play_hand = None
+                return False
         cur_ante = _safe_int(ante) if ante is not None else self.current_ante
         cur_round = _safe_int(round) if round is not None else self.current_round
         if cur_ante is None and isinstance(snapshot, Mapping):
@@ -2044,6 +2111,8 @@ class LiveAnomalyDetector:
         """Reset consecutive refusal tracking after a successful action."""
         self._last_refused_action_key = None
         self._consecutive_refusals = 0
+        if action is not None and not self._is_play_hand_action(action):
+            self._pending_play_hand = None
 
     def observe_action_deadlock(
         self,

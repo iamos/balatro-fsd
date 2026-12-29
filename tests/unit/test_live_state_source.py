@@ -535,7 +535,8 @@ class LiveStateSourceTest(unittest.TestCase):
         self.assertIn("--no-exporter-fallback-balatrobot", start_text)
         args_fn = _extract_ps_function(sync_text, "Build-AgentArguments")
         self.assertIn('"--state-source", $script:StateSource', args_fn)
-        self.assertIn('[string]$StateSource = "balatrobot"', sync_text)
+        self.assertIn('[string]$StateSource = "exporter"', sync_text)
+        self.assertIn("[switch]$NoLiveOverlapPimc", sync_text)
 
     def test_agent_module_source_has_state_source_wiring(self) -> None:
         source = AGENT_PATH.read_text(encoding="utf-8")

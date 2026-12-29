@@ -54,9 +54,10 @@ param(
     [switch]$NoAutoRestart,
     [switch]$NoRepeatLastRun,
     [ValidateSet("balatrobot", "exporter")]
-    [string]$StateSource = "balatrobot",
+    [string]$StateSource = "exporter",
     [ValidateRange(1, 65535)]
-    [int]$ExporterPort = 47830
+    [int]$ExporterPort = 47830,
+    [switch]$NoLiveOverlapPimc
 )
 
 Set-StrictMode -Version Latest
@@ -67,6 +68,7 @@ $script:NoAutoRestart = [bool]$NoAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
 $script:ExporterPort = [int]$ExporterPort
+$script:NoLiveOverlapPimc = [bool]$NoLiveOverlapPimc
 # Pinned Windows 11 live stack (keep in sync with install.ps1/docs/tests).
 $script:PinnedBalatroBotPackage = "balatrobot==1.5.2"
 $script:PinnedBalatroBotTag = "v1.5.2"
@@ -1527,7 +1529,7 @@ function Build-AgentArguments {
         "--state-source", $script:StateSource,
         "--exporter-port", "$script:ExporterPort"
     )
-    if ($script:StateSource -eq "exporter") {
+    if (($script:StateSource -eq "exporter") -and (-not $script:NoLiveOverlapPimc)) {
         $agentArgs += "--live-overlap-pimc"
     }
     $autoRestartEnabled = $true
