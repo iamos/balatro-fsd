@@ -30,6 +30,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from balatro_fsd.bridge.phase_state_machine import (
+    ACTIVE_RUN_PHASES as ACTIVE_RUN_PHASES,
+)
+from balatro_fsd.bridge.phase_state_machine import (
+    NON_TERMINAL_RAW_STATES as NON_TERMINAL_RAW_STATES,
+)
+from balatro_fsd.bridge.phase_state_machine import (
+    PHASE_ALIASES as PHASE_ALIASES,
+)
+from balatro_fsd.bridge.phase_state_machine import (
+    TERMINAL_RAW_STATES as TERMINAL_RAW_STATES,
+)
+from balatro_fsd.bridge.phase_state_machine import (
+    SessionPhase,
+    normalize_session_phase,
+)
 from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_SET as CENTER_KEY_TO_SET
 from balatro_fsd.bridge.protocol import (
     SCHEMA_VERSION,
@@ -108,34 +124,6 @@ STAKE_NAME_TO_LEVEL: dict[str, int] = {
     "GOLD": 8,
 }
 
-PHASE_ALIASES: dict[str, str] = {
-    "BLIND_SELECT": "blind_select",
-    "SELECTING_HAND": "selecting_hand",
-    "ROUND_EVAL": "round_eval",
-    "SHOP": "shop",
-    "SMODS_BOOSTER_OPENED": "pack_opening",
-    "BOOSTER_OPENED": "pack_opening",
-    "PACK_OPENING": "pack_opening",
-    "TAROT_PACK": "pack_opening",
-    "PLANET_PACK": "pack_opening",
-    "SPECTRAL_PACK": "pack_opening",
-    "STANDARD_PACK": "pack_opening",
-    "BUFFOON_PACK": "pack_opening",
-    "GAME_OVER": "game_over",
-    "GAME_WON": "game_over",
-    "blind_select": "blind_select",
-    "selecting_hand": "selecting_hand",
-    "round_eval": "round_eval",
-    "shop": "shop",
-    "pack_opening": "pack_opening",
-    "game_over": "game_over",
-}
-
-TERMINAL_RAW_STATES: frozenset[str] = frozenset({"GAME_OVER", "GAME_WON"})
-NON_TERMINAL_RAW_STATES: frozenset[str] = frozenset({"MENU", "UNKNOWN"})
-ACTIVE_RUN_PHASES: frozenset[str] = frozenset(
-    {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
-)
 STAKE_LEVEL_TO_NAME: dict[int, str] = {
     level: name for name, level in STAKE_NAME_TO_LEVEL.items()
 }
@@ -208,10 +196,8 @@ def is_active_run_raw_state(raw_state: Any) -> bool:
     raw = str(raw_state or "").strip()
     if not raw:
         return False
-    mapped = PHASE_ALIASES.get(raw)
-    if mapped is None:
-        mapped = PHASE_ALIASES.get(raw.upper())
-    return mapped in ACTIVE_RUN_PHASES
+    mapped = normalize_session_phase(raw)
+    return mapped is not None and mapped.value in ACTIVE_RUN_PHASES
 
 
 def raw_gamestate_state(gamestate: Mapping[str, Any] | None) -> str:
@@ -2216,12 +2202,13 @@ class StateTranslator:
             return "game_over"
         if not isinstance(raw, str):
             raise StateTranslationError(f"gamestate.state must be a string, got {raw!r}")
-        mapped = PHASE_ALIASES.get(raw.strip())
-        if mapped is None:
-            mapped = PHASE_ALIASES.get(raw.strip().upper())
-        if mapped is None:
+        normalized = normalize_session_phase(raw.strip())
+        if normalized is None or normalized in (
+            SessionPhase.MENU,
+            SessionPhase.SPLASH,
+        ):
             raise StateTranslationError(f"unsupported balatrobot state: {raw!r}")
-        return mapped
+        return normalized.value
 
     @staticmethod
     def _deck_key(gamestate: Mapping[str, Any]) -> str:
