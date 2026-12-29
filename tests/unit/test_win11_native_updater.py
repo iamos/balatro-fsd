@@ -49,6 +49,29 @@ class _Completed:
         self.stderr = stderr
 
 
+class _FakeResponse:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self._offset = 0
+
+    def __enter__(self) -> _FakeResponse:
+        return self
+
+    def __exit__(self, *_exc: Any) -> bool:
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if self._offset >= len(self._data):
+            return b""
+        if size is None or size < 0:
+            chunk = self._data[self._offset :]
+            self._offset = len(self._data)
+            return chunk
+        chunk = self._data[self._offset : self._offset + size]
+        self._offset += len(chunk)
+        return chunk
+
+
 def _pe_bytes(
     *,
     symbols: tuple[bytes, ...] = DEFAULT_PE_SYMBOLS,
@@ -352,6 +375,137 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertTrue(local["valid"], local)
         self.assertEqual(local["sha256"], digest)
 
+    def test_release_missing_required_symbols_rejected_before_replace(self) -> None:
+        repo = self.tmp / "repo"
+        old_pe = _pe_bytes(extra=b"OLD")
+        native_path = _write_native(repo, old_pe)
+        old_sha = hashlib.sha256(old_pe).hexdigest()
+        artifacts = repo / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        old_sums_bytes = f"{old_sha}  _native.pyd\n".encode("ascii")
+        (artifacts / "SHA256SUMS.txt").write_bytes(old_sums_bytes)
+        old_state_bytes = json.dumps(
+            {
+                "schema": nu.NATIVE_STATE_SCHEMA,
+                "sha256": old_sha,
+                "version_marker": nu.NATIVE_VERSION_MARKER,
+                "source": "release",
+                "tag": "v-old",
+                "updated_at": 1,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8") + b"\n"
+        (artifacts / "native_update_state.json").write_bytes(old_state_bytes)
+
+        bad_pe = _pe_bytes(symbols=(b"PyInit__native",), extra=b"MISSING-SYMBOLS")
+        release, sums, _digest = _release(bad_pe)
+        fetch, download, calls = _callbacks(bad_pe, sums)
+        statuses, patcher = _record_statuses()
+        with patcher:
+            result = _run_native(repo, release, fetch, download)
+        self.assertEqual(result["phase"], "error")
+        self.assertTrue(result["native_ready"])
+        self.assertEqual(result["outcome"], "fallback_existing")
+        self.assertEqual(result["message"], "Native update failed; existing binary kept")
+        # Download + checksum can pass, but symbol policy must reject before replace.
+        self.assertEqual(calls["fetch"], ["SHA256SUMS.txt"])
+        self.assertEqual(len(calls["download"]), 1)
+        self.assertEqual(native_path.read_bytes(), old_pe)
+        self.assertEqual((artifacts / "SHA256SUMS.txt").read_bytes(), old_sums_bytes)
+        self.assertEqual(
+            (artifacts / "native_update_state.json").read_bytes(), old_state_bytes
+        )
+        self.assertFalse(list(native_path.parent.glob("*.tmp*")))
+        self.assertFalse(list(native_path.parent.glob("*.bak")))
+        phases = [item["phase"] for item in statuses]
+        self.assertIn("verifying", phases)
+        self.assertEqual(phases[-1], "error")
+
+    def test_release_post_check_failure_restores_old_binary_and_markers(self) -> None:
+        repo = self.tmp / "repo"
+        old_pe = _pe_bytes(extra=b"OLD")
+        native_path = _write_native(repo, old_pe)
+        old_sha = hashlib.sha256(old_pe).hexdigest()
+        artifacts = repo / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        old_sums = f"{old_sha}  _native.pyd\n".encode("ascii")
+        old_state = json.dumps(
+            {
+                "schema": nu.NATIVE_STATE_SCHEMA,
+                "sha256": old_sha,
+                "version_marker": nu.NATIVE_VERSION_MARKER,
+                "source": "release",
+                "tag": "v-old",
+                "updated_at": 1,
+            }
+        ).encode("utf-8")
+        (artifacts / "SHA256SUMS.txt").write_bytes(old_sums)
+        (artifacts / "native_update_state.json").write_bytes(old_state)
+
+        new_pe = _pe_bytes(extra=b"NEW")
+        release, sums, _digest = _release(new_pe)
+        fetch, download, _calls = _callbacks(new_pe, sums)
+        real_check = nu.check_local_native
+        calls = {"n": 0}
+
+        def flaky_check(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return {
+                    "valid": False,
+                    "sha256": "",
+                    "required_symbols_ok": True,
+                    "issues": ["simulated post-check failure"],
+                }
+            return real_check(*args, **kwargs)
+
+        with mock.patch.object(nu, "check_local_native", side_effect=flaky_check):
+            result = nu.sync_release_native(
+                repo,
+                release,
+                fetch_asset_text=fetch,
+                download_asset=download,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["updated"])
+        self.assertEqual(result["reason"], "post-check-failed")
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(native_path.read_bytes(), old_pe)
+        self.assertEqual((artifacts / "SHA256SUMS.txt").read_bytes(), old_sums)
+        self.assertEqual((artifacts / "native_update_state.json").read_bytes(), old_state)
+        self.assertFalse(list(native_path.parent.glob("*.tmp*")))
+        self.assertFalse(list(native_path.parent.glob("*.bak")))
+
+    def test_run_update_does_not_mask_invalid_local_check_after_update(self) -> None:
+        repo = self.tmp / "repo"
+        old_pe = _pe_bytes(extra=b"OLD")
+        _write_native(repo, old_pe)
+        new_pe = _pe_bytes(extra=b"NEW")
+        release, sums, _digest = _release(new_pe)
+        fetch, download, _calls = _callbacks(new_pe, sums)
+        real_check = nu.check_local_native
+        calls = {"n": 0}
+
+        def final_invalid_check(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            calls["n"] += 1
+            if calls["n"] == 4:
+                return {
+                    "valid": False,
+                    "sha256": "",
+                    "required_symbols_ok": False,
+                    "issues": ["simulated final local check failure"],
+                }
+            return real_check(*args, **kwargs)
+
+        with mock.patch.object(nu, "check_local_native", side_effect=final_invalid_check):
+            result = _run_native(repo, release, fetch, download)
+        self.assertEqual(result["phase"], "error")
+        self.assertFalse(result["native_ready"])
+        self.assertFalse(result["native_updated"])
+        self.assertNotEqual(calls["n"], 0)
+
     def test_corrupt_hash_preserves_existing_binary(self) -> None:
         repo = self.tmp / "repo"
         old_pe = _pe_bytes(extra=b"OLD")
@@ -574,6 +728,152 @@ class DevCargoFallbackTest(unittest.TestCase):
                 self.assertEqual(native_path.read_bytes(), old_pe)
                 self.assertFalse(list(native_path.parent.glob("*.bak")))
 
+    def test_dev_cargo_missing_required_symbols_rejected_preserves_old(self) -> None:
+        old_pe = _pe_bytes(extra=b"OLD")
+        release, _sums, _digest = _release(include_native=False, include_sums=False)
+        bad_builds = [
+            ("missing-symbols", _pe_bytes(symbols=(b"PyInit__native",), extra=b"DEV")),
+            ("forbidden-marker", _pe_bytes(extra=b"DEVheuristic-v3")),
+            ("bad-machine", _pe_bytes(extra=b"DEV", machine=0xAA64)),
+            ("not-pe", b"not-a-pe-binary" * 20),
+        ]
+        for name, built in bad_builds:
+            with self.subTest(name=name):
+                repo = self.tmp / f"repo-dev-bad-{name}"
+                native_path = _write_native(repo, old_pe)
+                artifacts = repo / "artifacts"
+                artifacts.mkdir(parents=True, exist_ok=True)
+                old_sums = f"{hashlib.sha256(old_pe).hexdigest()}  _native.pyd\n".encode(
+                    "ascii"
+                )
+                (artifacts / "SHA256SUMS.txt").write_bytes(old_sums)
+                cargo_runner, cargo_calls = self._cargo_runner(built)
+                result = _run_native(
+                    repo,
+                    release,
+                    lambda _name: "",
+                    lambda _asset, _dest: None,
+                    allow_dev_build=True,
+                    which=lambda tool: "/fake/cargo" if tool == "cargo" else None,
+                    git_runner=self._git_runner("1"),
+                    cargo_runner=cargo_runner,
+                )
+                self.assertEqual(len(cargo_calls), 1)
+                self.assertEqual(result["phase"], "error")
+                self.assertTrue(result["native_ready"])
+                self.assertEqual(
+                    result["message"], "Native build failed; existing binary kept"
+                )
+                self.assertEqual(native_path.read_bytes(), old_pe)
+                self.assertEqual((artifacts / "SHA256SUMS.txt").read_bytes(), old_sums)
+                self.assertFalse(list(native_path.parent.glob("*.tmp*")))
+                self.assertFalse(list(native_path.parent.glob("*.bak")))
+
+    def test_dev_cargo_build_sets_pyo3_python_env_explicit_and_venv(self) -> None:
+        built_pe = _pe_bytes(extra=b"DEV-ENV")
+
+        def make_runner(capture: dict[str, Any]) -> Any:
+            def runner(cmd: list[str], **kwargs: Any) -> _Completed:
+                capture["cmd"] = list(cmd)
+                capture["env"] = dict(kwargs.get("env") or {})
+                repo = Path(str(kwargs.get("cwd") or "."))
+                target = repo / "target" / "release" / "_native.dll"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(built_pe)
+                return _Completed(0, "", "")
+
+            return runner
+
+        repo = self.tmp / "repo-explicit-python"
+        _write_native(repo, _pe_bytes(extra=b"OLD"))
+        capture: dict[str, Any] = {}
+        with mock.patch.dict(os.environ, {"FSD_TEST_INHERITED": "1"}):
+            result = nu.sync_dev_cargo_native(
+                repo,
+                cargo_runner=make_runner(capture),
+                python_exe="C:/venv/Scripts/python.exe",
+                sleep_fn=lambda _s: None,
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(capture["cmd"], list(nu.DEV_CARGO_BUILD_COMMAND))
+        self.assertEqual(capture["env"]["PYO3_PYTHON"], "C:/venv/Scripts/python.exe")
+        self.assertEqual(capture["env"]["FSD_TEST_INHERITED"], "1")
+
+        repo2 = self.tmp / "repo-auto-venv"
+        _write_native(repo2, _pe_bytes(extra=b"OLD"))
+        venv_python = repo2 / ".venv" / "Scripts" / "python.exe"
+        venv_python.parent.mkdir(parents=True, exist_ok=True)
+        venv_python.write_bytes(b"")
+        capture2: dict[str, Any] = {}
+        result2 = nu.sync_dev_cargo_native(
+            repo2,
+            cargo_runner=make_runner(capture2),
+            sleep_fn=lambda _s: None,
+        )
+        self.assertTrue(result2["ok"], result2)
+        self.assertEqual(capture2["env"]["PYO3_PYTHON"], str(venv_python))
+
+        # run_update threads python_exe into the developer cargo build env.
+        repo3 = self.tmp / "repo-run-update-env"
+        _write_native(repo3, _pe_bytes(extra=b"OLD"))
+        release, _sums, _digest = _release(include_native=False, include_sums=False)
+        capture3: dict[str, Any] = {}
+
+        def capturing_runner(cmd: list[str], **kwargs: Any) -> _Completed:
+            capture3["cmd"] = list(cmd)
+            capture3["env"] = dict(kwargs.get("env") or {})
+            target = Path(str(kwargs.get("cwd"))) / "target" / "release" / "_native.dll"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(built_pe)
+            return _Completed(0, "", "")
+
+        result3 = _run_native(
+            repo3,
+            release,
+            lambda _name: "",
+            lambda _asset, _dest: None,
+            allow_dev_build=True,
+            which=lambda tool: "/fake/cargo" if tool == "cargo" else None,
+            git_runner=self._git_runner("1"),
+            cargo_runner=capturing_runner,
+            python_exe=r"D:\repo\.venv\Scripts\python.exe",
+        )
+        self.assertEqual(result3["phase"], "updated")
+        self.assertEqual(
+            capture3["env"]["PYO3_PYTHON"], r"D:\repo\.venv\Scripts\python.exe"
+        )
+
+    def test_dev_cargo_post_check_failure_restores_old_binary(self) -> None:
+        repo = self.tmp / "repo-dev-post-check"
+        old_pe = _pe_bytes(extra=b"OLD")
+        native_path = _write_native(repo, old_pe)
+        artifacts = repo / "artifacts"
+        artifacts.mkdir(parents=True, exist_ok=True)
+        old_sums = f"{hashlib.sha256(old_pe).hexdigest()}  _native.pyd\n".encode(
+            "ascii"
+        )
+        (artifacts / "SHA256SUMS.txt").write_bytes(old_sums)
+        cargo_runner, _calls = self._cargo_runner(_pe_bytes(extra=b"DEV-NEW"))
+        with mock.patch.object(
+            nu,
+            "check_local_native",
+            return_value={
+                "valid": False,
+                "sha256": "",
+                "required_symbols_ok": True,
+                "issues": ["simulated post-check failure"],
+            },
+        ):
+            result = nu.sync_dev_cargo_native(
+                repo, cargo_runner=cargo_runner, sleep_fn=lambda _s: None
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "build-post-check-failed")
+        self.assertEqual(native_path.read_bytes(), old_pe)
+        self.assertEqual((artifacts / "SHA256SUMS.txt").read_bytes(), old_sums)
+        self.assertFalse(list(native_path.parent.glob("*.tmp*")))
+        self.assertFalse(list(native_path.parent.glob("*.bak")))
+
     def test_dev_build_disabled_never_runs_cargo(self) -> None:
         repo = self.tmp / "repo"
         old_pe = _pe_bytes(extra=b"OLD")
@@ -593,6 +893,266 @@ class DevCargoFallbackTest(unittest.TestCase):
         self.assertEqual(cargo_calls, [])
         self.assertEqual(result["phase"], "error")
         self.assertEqual((repo / "src" / "balatro_fsd" / "_native.pyd").read_bytes(), old_pe)
+
+
+class GitHubUrlSafetyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir(parents=True, exist_ok=True)
+
+    def _git_runner(self, remote: str) -> Any:
+        def runner(cmd: list[str], **_kwargs: Any) -> _Completed:
+            joined = " ".join(str(part) for part in cmd)
+            if "remote" in joined and "get-url" in joined:
+                return _Completed(0, remote + "\n", "")
+            return _Completed(1, "", "")
+
+        return runner
+
+    def test_validate_github_url_rejects_bad_scheme_host_path_credentials(self) -> None:
+        good_urls = [
+            (
+                "https://api.github.com/repos/owner/repo/releases/latest",
+                "api_release",
+                None,
+            ),
+            (
+                "https://api.github.com/repos/owner/repo/releases/assets/42",
+                "api_asset",
+                None,
+            ),
+            (
+                "https://github.com/owner/repo/releases/download/v1/_native.pyd",
+                "download",
+                "_native.pyd",
+            ),
+        ]
+        for url, kind, asset in good_urls:
+            self.assertEqual(nu._validate_github_url(url, kind=kind, asset_name=asset), url)
+        bad = [
+            ("http://github.com/o/r/releases/download/v1/_native.pyd", "download"),
+            ("https://evil.example/o/r/releases/download/v1/_native.pyd", "download"),
+            ("https://github.com.evil.example/o/r/releases/download/v1/_native.pyd", "download"),
+            ("https://api.github.com.evil/repos/o/r/releases/latest", "api_release"),
+            ("https://api.github.com/repos/o/r/../../evil", "api_release"),
+            ("https://user:pass@github.com/o/r/releases/download/v1/_native.pyd", "download"),
+            ("https://github.com:8443/o/r/releases/download/v1/_native.pyd", "download"),
+            ("https://github.com/o/r/releases/download/v1/_native.pyd?x=1", "download"),
+            ("https://github.com/o/r/not-releases/_native.pyd", "download"),
+        ]
+        for url, kind in bad:
+            with self.subTest(url=url):
+                with self.assertRaises(nu.UpdateError):
+                    nu._validate_github_url(url, kind=kind, asset_name="_native.pyd")
+        with self.assertRaises(nu.UpdateError):
+            nu._validate_github_url(
+                "https://github.com/o/r/releases/download/v1/other.pyd",
+                kind="download",
+                asset_name="_native.pyd",
+            )
+        with self.assertRaises(nu.UpdateError):
+            nu._validate_github_url(
+                "https://github.com/o/r/releases/download/v1/_native.pyd",
+                kind="api_asset",
+            )
+
+    def test_download_release_asset_rejects_untrusted_urls_without_token_leak(self) -> None:
+        fake_open_calls: list[Any] = []
+
+        def fail_open(*args: Any, **kwargs: Any) -> Any:
+            fake_open_calls.append((args, kwargs))
+            raise AssertionError("untrusted URL must never reach urlopen")
+
+        def fail_runner(*_args: Any, **_kwargs: Any) -> _Completed:
+            raise AssertionError("gh must not be invoked when which() is None")
+
+        bad_assets = [
+            {
+                "name": "_native.pyd",
+                "browser_download_url": "http://github.com/o/r/releases/download/v1/_native.pyd",
+            },
+            {
+                "name": "_native.pyd",
+                "browser_download_url": "https://evil.example/o/r/releases/download/v1/_native.pyd",
+            },
+            {
+                "name": "_native.pyd",
+                "browser_download_url": "https://github.com.evil.example/o/r/releases/download/v1/_native.pyd",
+            },
+            {
+                "name": "_native.pyd",
+                "browser_download_url": "https://github.com/o/r/releases/download/v1/other.pyd",
+            },
+            {
+                "name": "_native.pyd",
+                "url": "https://evil.example/repos/o/r/releases/assets/1",
+            },
+            {
+                "name": "_native.pyd",
+                "url": "https://api.github.com/repos/o/r/releases/assets/1?x=1",
+            },
+            {
+                "name": "_native.pyd",
+                "browser_download_url": "https://user:pass@github.com/o/r/releases/download/v1/_native.pyd",
+            },
+            {
+                "name": "_native.pyd",
+                "browser_download_url": 123,
+            },
+        ]
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "super-secret-token", "GITHUB_TOKEN": ""}
+        ):
+            for index, asset in enumerate(bad_assets):
+                with self.subTest(asset=asset):
+                    dest = self.tmp / f"out-{index}.pyd"
+                    with self.assertRaises(nu.UpdateError):
+                        nu.download_release_asset(
+                            self.repo,
+                            "v1",
+                            asset,
+                            dest,
+                            runner=fail_runner,
+                            which=lambda _name: None,
+                            urlopen=fail_open,
+                        )
+                    self.assertFalse(dest.exists())
+        self.assertEqual(fake_open_calls, [])
+
+    def test_download_release_asset_allowed_hosts_and_token_scope(self) -> None:
+        captured: list[Any] = []
+
+        def fake_open(request: Any, timeout: float | None = None) -> _FakeResponse:
+            captured.append((request, timeout))
+            return _FakeResponse(b"native-payload")
+
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "secret-token", "GITHUB_TOKEN": ""}
+        ):
+            dest = self.tmp / "native.pyd"
+            nu.download_release_asset(
+                self.repo,
+                "v-test",
+                {"name": "_native.pyd"},
+                dest,
+                runner=self._git_runner("https://github.com/owner/repo.git"),
+                which=lambda _name: None,
+                urlopen=fake_open,
+            )
+            request, _timeout = captured[-1]
+            self.assertEqual(
+                request.full_url,
+                "https://github.com/owner/repo/releases/download/v-test/_native.pyd",
+            )
+            self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
+            self.assertEqual(dest.read_bytes(), b"native-payload")
+
+            dest2 = self.tmp / "native-api.pyd"
+            nu.download_release_asset(
+                self.repo,
+                "v-test",
+                {
+                    "name": "_native.pyd",
+                    "browser_download_url": (
+                        "https://github.com/owner/repo/releases/download/v-test/_native.pyd"
+                    ),
+                },
+                dest2,
+                runner=self._git_runner("https://github.com/owner/repo.git"),
+                which=lambda _name: None,
+                urlopen=fake_open,
+            )
+            request2, _timeout2 = captured[-1]
+            self.assertEqual(request2.get_header("Authorization"), "Bearer secret-token")
+            self.assertEqual(dest2.read_bytes(), b"native-payload")
+
+            dest3 = self.tmp / "native-api-asset.pyd"
+            nu.download_release_asset(
+                self.repo,
+                "v-test",
+                {
+                    "name": "_native.pyd",
+                    "url": "https://api.github.com/repos/owner/repo/releases/assets/42",
+                },
+                dest3,
+                runner=self._git_runner("https://github.com/owner/repo.git"),
+                which=lambda _name: None,
+                urlopen=fake_open,
+            )
+            request3, _timeout3 = captured[-1]
+            self.assertEqual(
+                request3.full_url,
+                "https://api.github.com/repos/owner/repo/releases/assets/42",
+            )
+            self.assertEqual(request3.get_header("Authorization"), "Bearer secret-token")
+            self.assertEqual(request3.get_header("Accept"), "application/octet-stream")
+            self.assertEqual(dest3.read_bytes(), b"native-payload")
+
+        # No Authorization header when no token exists.
+        captured.clear()
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}):
+            nu.download_release_asset(
+                self.repo,
+                "v-test",
+                {
+                    "name": "_native.pyd",
+                    "browser_download_url": (
+                        "https://github.com/owner/repo/releases/download/v-test/_native.pyd"
+                    ),
+                },
+                self.tmp / "no-token.pyd",
+                runner=self._git_runner("https://github.com/owner/repo.git"),
+                which=lambda _name: None,
+                urlopen=fake_open,
+            )
+        self.assertIsNone(captured[-1][0].get_header("Authorization"))
+
+    def test_fetch_latest_release_uses_restricted_api_host_and_token(self) -> None:
+        captured: list[Any] = []
+
+        def fake_open(request: Any, timeout: float | None = None) -> _FakeResponse:
+            captured.append(request)
+            return _FakeResponse(
+                json.dumps(
+                    {"tagName": "v9", "assets": [{"name": "_native.pyd"}]}
+                ).encode("utf-8")
+            )
+
+        with mock.patch.dict(
+            os.environ, {"GH_TOKEN": "api-secret", "GITHUB_TOKEN": ""}
+        ):
+            payload = nu.fetch_latest_release(
+                self.repo,
+                runner=self._git_runner("git@github.com:owner/repo.git"),
+                which=lambda _name: None,
+                urlopen=fake_open,
+            )
+        self.assertIsNotNone(payload)
+        assert payload is not None
+        self.assertEqual(payload["tagName"], "v9")
+        self.assertEqual(
+            captured[-1].full_url,
+            "https://api.github.com/repos/owner/repo/releases/latest",
+        )
+        self.assertEqual(captured[-1].get_header("Authorization"), "Bearer api-secret")
+
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "", "GITHUB_TOKEN": ""}):
+            payload2 = nu.fetch_latest_release(
+                self.repo,
+                "v9",
+                runner=self._git_runner("https://github.com/owner/repo.git"),
+                which=lambda _name: None,
+                urlopen=fake_open,
+            )
+        self.assertIsNotNone(payload2)
+        self.assertEqual(
+            captured[-1].full_url,
+            "https://api.github.com/repos/owner/repo/releases/tags/v9",
+        )
+        self.assertIsNone(captured[-1].get_header("Authorization"))
 
 
 class LocalNativeCheckTest(unittest.TestCase):
@@ -1132,6 +1692,7 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             "--hud-dir",
             "--status-file",
             "--release-tag",
+            "--python-exe",
             "fsd_update_status.json",
             "Test-SafeReleaseTag",
             "Resolve-VenvPython",
@@ -1143,7 +1704,31 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             updater_fn.index("if ($script:DryRun)"),
             updater_fn.index("& $python @updaterArgs"),
         )
+        bg_fn = _extract_ps_function(text, "Start-NativeModUpdaterBackground")
+        for needle in (
+            "native_updater.py",
+            "--python-exe",
+            "Quote-ProcessArgument",
+            "Start-Process @startParams",
+            'WindowStyle = "Hidden"',
+            "PassThru = $true",
+            "existing native binary remains usable",
+        ):
+            self.assertIn(needle, bg_fn, needle)
+        self.assertNotIn("WaitForExit", bg_fn)
+        self.assertLess(
+            bg_fn.index("if ($script:DryRun)"),
+            bg_fn.index("Start-Process @startParams"),
+        )
         main = _ps_main(text)
+        existing_block = _extract_ps_block(main, "if ($existingNativeUsable) {")
+        self.assertIn("Start-NativeModUpdaterBackground", existing_block)
+        self.assertNotIn("Invoke-NativeModUpdater", existing_block)
+        self.assertIn("launching with existing native binary", existing_block)
+        self.assertLess(
+            main.index("Start-NativeModUpdaterBackground -Repo"),
+            main.index("Start-Process @startParams"),
+        )
         self.assertIn('$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot', main)
         exec_part = main[main.index("$launcherLockAcquired = $false") :]
         self.assertLess(

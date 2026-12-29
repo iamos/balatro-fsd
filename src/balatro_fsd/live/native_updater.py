@@ -34,6 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -124,7 +125,7 @@ def _safe_filename(name: Any) -> str:
         or "\\" in name
         or ".." in name
         or name.startswith("-")
-        or any(ord(ch) < 32 for ch in name)
+        or any(ord(ch) < 32 or ch.isspace() for ch in name)
     ):
         raise ValueError(f"Unsafe release asset name: {name!r}")
     return name
@@ -141,6 +142,103 @@ def _safe_tag(tag: Any) -> str:
     ):
         raise ValueError(f"Unsafe release tag: {tag!r}")
     return tag
+
+
+_GITHUB_API_HOST = "api.github.com"
+_GITHUB_DOWNLOAD_HOST = "github.com"
+_GITHUB_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_GITHUB_API_RELEASE_PATH_RE = re.compile(
+    r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases"
+    r"(?:/(?:latest|tags/[^/]+))?$"
+)
+_GITHUB_API_ASSET_PATH_RE = re.compile(
+    r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/assets/[0-9]+$"
+)
+_GITHUB_DOWNLOAD_PATH_RE = re.compile(
+    r"^/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/download/([^/]+)/([^/]+)$"
+)
+
+
+def _validate_github_repo_slug(slug: Any) -> str:
+    if not isinstance(slug, str):
+        raise UpdateError("invalid GitHub repository slug")
+    parts = slug.split("/")
+    if len(parts) != 2:
+        raise UpdateError("invalid GitHub repository slug")
+    for part in parts:
+        if not _GITHUB_SEGMENT_RE.fullmatch(part) or part in (".", ".."):
+            raise UpdateError("invalid GitHub repository slug")
+    return slug
+
+
+def _validate_github_url(
+    url: str,
+    *,
+    kind: str,
+    asset_name: str | None = None,
+) -> str:
+    """Restrict release/API URLs to expected HTTPS GitHub hosts and paths."""
+    if not isinstance(url, str) or not url.strip():
+        raise UpdateError("empty GitHub URL")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme != "https":
+        raise UpdateError("GitHub URL must use https")
+    if parsed.username is not None or parsed.password is not None:
+        raise UpdateError("GitHub URL must not contain credentials")
+    if parsed.port not in (None, 443):
+        raise UpdateError("GitHub URL must not use a custom port")
+    if parsed.query or parsed.fragment:
+        raise UpdateError("GitHub URL must not contain query/fragment")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if (
+        not path.startswith("/")
+        or "//" in path
+        or "\\" in path
+        or ".." in path
+        or any(ord(ch) < 32 or ch.isspace() for ch in path)
+    ):
+        raise UpdateError("unsafe GitHub URL path")
+    if kind == "api_release":
+        if host != _GITHUB_API_HOST:
+            raise UpdateError("GitHub API URL host not allowed")
+        if _GITHUB_API_RELEASE_PATH_RE.fullmatch(path) is None:
+            raise UpdateError("unexpected GitHub API release path")
+    elif kind == "api_asset":
+        if host != _GITHUB_API_HOST:
+            raise UpdateError("GitHub API asset URL host not allowed")
+        if _GITHUB_API_ASSET_PATH_RE.fullmatch(path) is None:
+            raise UpdateError("unexpected GitHub API asset path")
+    elif kind == "download":
+        if host != _GITHUB_DOWNLOAD_HOST:
+            raise UpdateError("GitHub download URL host not allowed")
+        match = _GITHUB_DOWNLOAD_PATH_RE.fullmatch(path)
+        if match is None:
+            raise UpdateError("unexpected GitHub release download path")
+        if asset_name is not None and urllib.parse.unquote(match.group(4)) != asset_name:
+            raise UpdateError("GitHub download URL asset name mismatch")
+    else:
+        raise UpdateError(f"unknown GitHub URL kind: {kind}")
+    return parsed.geturl()
+
+
+def _github_request_headers(
+    url: str,
+    *,
+    kind: str,
+    accept: str = "",
+    asset_name: str | None = None,
+) -> dict[str, str]:
+    _validate_github_url(url, kind=kind, asset_name=asset_name)
+    headers = {"User-Agent": "balatro-fsd-win11-native-updater"}
+    if accept:
+        headers["Accept"] = accept
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+        if host in (_GITHUB_API_HOST, _GITHUB_DOWNLOAD_HOST):
+            headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -406,6 +504,89 @@ def persist_native_sums(
         return True
     except OSError:
         return False
+
+
+def _snapshot_optional_file(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError:
+        return None
+
+
+def _restore_optional_file(
+    path: Path,
+    data: bytes | None,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    try:
+        if data is None:
+            if path.exists():
+                path.unlink()
+            return True
+        _atomic_install_bytes(data, path, sleep_fn=sleep_fn)
+        return True
+    except OSError:
+        return False
+
+
+def _snapshot_native_outputs(repo: Path, native_path: Path) -> dict[str, bytes | None]:
+    return {
+        "native": _snapshot_optional_file(native_path),
+        "state": _snapshot_optional_file(_state_path_for(repo)),
+        "sums": _snapshot_optional_file(repo / NATIVE_SUMS_REL),
+    }
+
+
+def _restore_native_outputs(
+    repo: Path,
+    native_path: Path,
+    snapshot: Mapping[str, bytes | None],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    ok_native = _restore_optional_file(
+        native_path, snapshot.get("native"), sleep_fn=sleep_fn
+    )
+    ok_state = _restore_optional_file(
+        _state_path_for(repo), snapshot.get("state"), sleep_fn=sleep_fn
+    )
+    ok_sums = _restore_optional_file(
+        repo / NATIVE_SUMS_REL, snapshot.get("sums"), sleep_fn=sleep_fn
+    )
+    return ok_native and ok_state and ok_sums
+
+
+def resolve_pyo3_python(
+    repo_dir: Path | str,
+    python_exe: Path | str | None = None,
+) -> str:
+    """Resolve the Windows venv interpreter for PYO3_PYTHON consistently."""
+    if python_exe is not None:
+        text = str(python_exe).strip()
+        if text and text.lower() not in ("python", "python.exe", "pythonw", "pythonw.exe"):
+            return text
+    repo = Path(repo_dir)
+    for relative in (
+        Path(".venv") / "Scripts" / "python.exe",
+        Path(".venv") / "Scripts" / "pythonw.exe",
+        Path(".venv") / "bin" / "python",
+    ):
+        candidate = repo / relative
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
+def _cargo_build_env(
+    repo: Path,
+    python_exe: Path | str | None,
+) -> dict[str, str]:
+    env = os.environ.copy()
+    pyo3_python = resolve_pyo3_python(repo, python_exe)
+    if pyo3_python:
+        env["PYO3_PYTHON"] = pyo3_python
+    return env
 
 
 def _replace_file_with_backup(
@@ -813,36 +994,46 @@ def local_source_newer_than_release(
 
 
 def _github_slug_from_remote(
-    repo_dir: Path, *, runner: Callable[..., Any] = subprocess.run
+    repo_dir: Path, *, runner: Callable[..., Any] | None = None
 ) -> str | None:
-    code, out = _run_git(repo_dir, ["remote", "get-url", "origin"], runner)
+    git_runner = runner or subprocess.run
+    code, out = _run_git(repo_dir, ["remote", "get-url", "origin"], git_runner)
     if code != 0:
         return None
-    match = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", out.strip())
+    match = re.search(
+        r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
+        out.strip(),
+    )
     if not match:
         return None
-    return f"{match.group(1)}/{match.group(2)}"
+    try:
+        return _validate_github_repo_slug(f"{match.group(1)}/{match.group(2)}")
+    except UpdateError:
+        return None
 
 
 def fetch_latest_release(
     repo_dir: Path | str,
     tag: str | None = None,
     *,
-    runner: Callable[..., Any] = subprocess.run,
-    which: Callable[[str], str | None] = shutil.which,
-    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    runner: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    urlopen: Callable[..., Any] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve release metadata via ``gh release view`` then GitHub API."""
     repo = Path(repo_dir)
+    run = runner or subprocess.run
+    find_tool = which or shutil.which
+    opener = urlopen or urllib.request.urlopen
     if tag is not None:
         tag = _safe_tag(tag)
-    gh = which("gh")
+    gh = find_tool("gh")
     if gh:
         command = [gh, "release", "view", "--json", "tagName,publishedAt,assets"]
         if tag:
             command += ["--", tag]
         try:
-            completed = runner(
+            completed = run(
                 command, cwd=str(repo), capture_output=True, text=True, check=False
             )
         except (OSError, subprocess.SubprocessError):
@@ -853,23 +1044,22 @@ def fetch_latest_release(
                 if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
                     payload["tagName"] = payload["tag_name"]
                 return payload
-    slug = _github_slug_from_remote(repo, runner=runner)
+    slug = _github_slug_from_remote(repo, runner=run)
     if not slug:
         return None
     if tag:
         api_url = f"https://api.github.com/repos/{slug}/releases/tags/{tag}"
     else:
         api_url = f"https://api.github.com/repos/{slug}/releases/latest"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "balatro-fsd-win11-native-updater",
-    }
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     try:
+        api_url = _validate_github_url(api_url, kind="api_release")
+        headers = _github_request_headers(
+            api_url,
+            kind="api_release",
+            accept="application/vnd.github+json",
+        )
         request = urllib.request.Request(api_url, headers=headers)
-        with urlopen(request, timeout=15) as response:
+        with opener(request, timeout=15) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except Exception:  # noqa: BLE001 - offline/network errors are safe fallback
         return None
@@ -880,23 +1070,65 @@ def fetch_latest_release(
     return payload
 
 
+def _resolve_release_asset_url(
+    repo: Path,
+    tag: str,
+    asset: Mapping[str, Any],
+    name: str,
+    *,
+    runner: Callable[..., Any],
+) -> tuple[str, str]:
+    browser = asset.get("browser_download_url")
+    api_asset = asset.get("url")
+    if browser is not None and browser != "":
+        if not isinstance(browser, str):
+            raise UpdateError(f"Invalid download URL for release asset: {name}")
+        return (
+            _validate_github_url(browser, kind="download", asset_name=name),
+            "download",
+        )
+    if api_asset is not None and api_asset != "":
+        if not isinstance(api_asset, str):
+            raise UpdateError(f"Invalid API URL for release asset: {name}")
+        return _validate_github_url(api_asset, kind="api_asset"), "api_asset"
+    slug = _github_slug_from_remote(repo, runner=runner)
+    if not slug:
+        raise UpdateError(f"Cannot determine download URL for release asset: {name}")
+    try:
+        slug = _validate_github_repo_slug(slug)
+    except UpdateError as exc:
+        raise UpdateError(
+            f"Cannot determine download URL for release asset: {name}"
+        ) from exc
+    constructed = f"https://github.com/{slug}/releases/download/{tag}/{name}"
+    return (
+        _validate_github_url(constructed, kind="download", asset_name=name),
+        "download",
+    )
+
+
 def download_release_asset(
     repo_dir: Path | str,
     tag: str,
     asset: Mapping[str, Any],
     destination: Path | str,
     *,
-    runner: Callable[..., Any] = subprocess.run,
-    which: Callable[[str], str | None] = shutil.which,
-    urlopen: Callable[..., Any] = urllib.request.urlopen,
+    runner: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    urlopen: Callable[..., Any] | None = None,
 ) -> None:
-    """Download one release asset via ``gh release download`` or direct HTTPS."""
+    """Download one release asset via ``gh release download`` or safe HTTPS."""
     repo = Path(repo_dir)
     dest = Path(destination)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tag = _safe_tag(tag)
+    if not isinstance(asset, Mapping):
+        raise UpdateError("Release asset must be an object")
     name = _safe_filename(asset.get("name"))
-    gh = which("gh")
+    run = runner or subprocess.run
+    find_tool = which or shutil.which
+    opener = urlopen or urllib.request.urlopen
+    gh = find_tool("gh")
     if gh:
         with tempfile.TemporaryDirectory(prefix="balatro-fsd-gh-") as tmp_dir:
             command = [
@@ -912,7 +1144,7 @@ def download_release_asset(
                 tag,
             ]
             try:
-                completed = runner(
+                completed = run(
                     command, cwd=str(repo), capture_output=True, text=True, check=False
                 )
             except (OSError, subprocess.SubprocessError):
@@ -922,19 +1154,16 @@ def download_release_asset(
                 if downloaded.is_file():
                     shutil.copyfile(downloaded, dest)
                     return
-    url = asset.get("browser_download_url") or asset.get("url")
-    if not url:
-        slug = _github_slug_from_remote(repo, runner=runner)
-        if slug:
-            url = f"https://github.com/{slug}/releases/download/{tag}/{name}"
-    if not url:
-        raise UpdateError(f"Cannot determine download URL for release asset: {name}")
-    headers = {"User-Agent": "balatro-fsd-win11-native-updater"}
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(str(url), headers=headers)
-    with urlopen(request, timeout=60) as response:
+    url, kind = _resolve_release_asset_url(repo, tag, asset, name, runner=run)
+    accept = "application/octet-stream" if kind == "api_asset" else ""
+    headers = _github_request_headers(
+        url,
+        kind=kind,
+        accept=accept,
+        asset_name=name if kind == "download" else None,
+    )
+    request = urllib.request.Request(url, headers=headers)
+    with opener(request, timeout=60) as response:
         with dest.open("wb") as handle:
             shutil.copyfileobj(response, handle)
 
@@ -944,8 +1173,8 @@ def fetch_release_asset_text(
     tag: str,
     asset_name: str,
     *,
-    runner: Callable[..., Any] = subprocess.run,
-    which: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
 ) -> str:
     asset_name = _safe_filename(asset_name)
     with tempfile.TemporaryDirectory(prefix="balatro-fsd-sha-") as tmp_dir:
@@ -1076,15 +1305,16 @@ def sync_release_native(
             raise ChecksumMismatchError(
                 f"SHA-256 mismatch: expected {expected}, got {actual}"
             )
-        # Match the existing release workflow/bootstrap policy: the release
-        # SHA256SUMS.txt digest binds the official artifact, and PE x86_64 +
-        # PyInit__native (+ no heuristic-v3) is validated here. Required live
-        # symbol/version-marker checks are enforced by check_local_native().
-        validate_native_binary(data)
+        validate_native_binary(
+            data,
+            required_symbols=REQUIRED_NATIVE_SYMBOLS,
+            forbid_markers=FORBIDDEN_NATIVE_MARKERS,
+        )
         if on_phase is not None:
             on_phase("copying", "Installing native binary")
+        snapshot = _snapshot_native_outputs(repo, native_path)
         _replace_file_with_backup(temp_path, native_path, sleep_fn=sleep_fn)
-        persist_native_state(
+        state_ok = persist_native_state(
             repo,
             sha256=actual,
             source="release",
@@ -1092,7 +1322,29 @@ def sync_release_native(
             now_fn=now_fn,
             sleep_fn=sleep_fn,
         )
-        persist_native_sums(repo, actual, sleep_fn=sleep_fn)
+        sums_ok = persist_native_sums(repo, actual, sleep_fn=sleep_fn)
+        post = check_local_native(repo, binary_path=native_path)
+        if not (
+            state_ok
+            and sums_ok
+            and post.get("valid")
+            and post.get("sha256") == actual
+            and post.get("required_symbols_ok")
+        ):
+            restored = _restore_native_outputs(
+                repo, native_path, snapshot, sleep_fn=sleep_fn
+            )
+            result.update(
+                reason="post-check-failed",
+                error=(
+                    "installed release binary failed local validation"
+                    if restored
+                    else "installed release binary failed local validation; rollback incomplete"
+                ),
+            )
+            if log is not None:
+                log(f"[native] WARN {result['error']}")
+            return result
         result.update(ok=True, updated=True, reason="installed", sha256=actual)
         if log is not None:
             log(f"[native] installed verified release binary ({actual[:12]}...)")
@@ -1124,6 +1376,7 @@ def sync_dev_cargo_native(
     repo_dir: Path | str,
     *,
     cargo_runner: Callable[..., Any] | None = None,
+    python_exe: Path | str | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     on_phase: Callable[[str, str], Any] | None = None,
     now_fn: Callable[[], float] = time.time,
@@ -1142,16 +1395,21 @@ def sync_dev_cargo_native(
     native_path = repo / "src" / "balatro_fsd" / NATIVE_FILENAME
     if on_phase is not None:
         on_phase("building", "Building native from source")
+    build_env = _cargo_build_env(repo, python_exe)
     try:
         completed = runner(
             list(DEV_CARGO_BUILD_COMMAND),
             cwd=str(repo),
+            env=build_env,
             capture_output=True,
             text=True,
             check=False,
         )
     except Exception as exc:  # noqa: BLE001 - build failures keep old binary
-        result.update(reason="build-failed", error=_concise(f"{type(exc).__name__}: {exc}", 80))
+        result.update(
+            reason="build-failed",
+            error=_concise(f"{type(exc).__name__}: {exc}", 80),
+        )
         if log is not None:
             log(f"[native] WARN cargo build failed: {result['error']}")
         return result
@@ -1167,15 +1425,20 @@ def sync_dev_cargo_native(
         if log is not None:
             log(f"[native] WARN {result['error']}; keeping existing binary")
         return result
+    snapshot = _snapshot_native_outputs(repo, native_path)
     try:
         data = built_dll.read_bytes()
-        if len(data) <= 0:
-            raise UpdateError("built native artifact is empty")
+        validate_native_binary(
+            data,
+            asset_name="_native.dll",
+            required_symbols=REQUIRED_NATIVE_SYMBOLS,
+            forbid_markers=FORBIDDEN_NATIVE_MARKERS,
+        )
+        actual = sha256_bytes(data)
         if on_phase is not None:
             on_phase("copying", "Installing built native binary")
         _atomic_install_bytes(data, native_path, sleep_fn=sleep_fn)
-        actual = sha256_bytes(data)
-        persist_native_state(
+        state_ok = persist_native_state(
             repo,
             sha256=actual,
             source="local-cargo",
@@ -1183,18 +1446,49 @@ def sync_dev_cargo_native(
             now_fn=now_fn,
             sleep_fn=sleep_fn,
         )
-        persist_native_sums(repo, actual, sleep_fn=sleep_fn)
+        sums_ok = persist_native_sums(repo, actual, sleep_fn=sleep_fn)
+        post = check_local_native(repo, binary_path=native_path)
+        if not (
+            state_ok
+            and sums_ok
+            and post.get("valid")
+            and post.get("sha256") == actual
+            and post.get("required_symbols_ok")
+        ):
+            restored = _restore_native_outputs(
+                repo, native_path, snapshot, sleep_fn=sleep_fn
+            )
+            result.update(
+                reason="build-post-check-failed",
+                error=(
+                    "installed local build failed local validation"
+                    if restored
+                    else "installed local build failed local validation; rollback incomplete"
+                ),
+            )
+            if log is not None:
+                log(f"[native] WARN {result['error']}")
+            return result
         result.update(ok=True, updated=True, reason="installed", sha256=actual)
         if log is not None:
             log(f"[native] installed locally built binary ({actual[:12]}...)")
         return result
-    except Exception as exc:  # noqa: BLE001 - keep old binary on copy failure
+    except Exception as exc:  # noqa: BLE001 - keep old binary on failure
+        reason = (
+            "build-validation-failed" if isinstance(exc, UpdateError) else "copy-failed"
+        )
+        if isinstance(exc, OSError) and not isinstance(exc, UpdateError):
+            restored = _restore_native_outputs(
+                repo, native_path, snapshot, sleep_fn=sleep_fn
+            )
+            if not restored:
+                reason = "rollback-incomplete"
         result.update(
-            reason="copy-failed",
+            reason=reason,
             error=_concise(f"{type(exc).__name__}: {exc}", 80),
         )
         if log is not None:
-            log(f"[native] WARN local build install failed: {result['error']}")
+            log(f"[native] WARN local build install failed ({reason}): {result['error']}")
         return result
 
 
@@ -1211,6 +1505,7 @@ def run_update(
     fetch_asset_text: Callable[[str], str] | None = None,
     download_asset: Callable[[Mapping[str, Any], Path], None] | None = None,
     cargo_runner: Callable[..., Any] | None = None,
+    python_exe: Path | str | None = None,
     git_runner: Callable[..., Any] | None = None,
     which: Callable[[str], str | None] = shutil.which,
     now_fn: Callable[[], float] = time.time,
@@ -1455,6 +1750,7 @@ def run_update(
                     dev_result = sync_dev_cargo_native(
                         repo,
                         cargo_runner=cargo_runner,
+                        python_exe=python_exe,
                         sleep_fn=sleep_fn,
                         on_phase=_phase,
                         now_fn=now_fn,
@@ -1489,15 +1785,18 @@ def run_update(
             state["native_updated"] = native_updated
 
         local_after = check_local_native(repo) if sync_native else local_initial
-        native_path = repo / "src" / "balatro_fsd" / NATIVE_FILENAME
         if sync_native:
-            if native_updated and native_path.is_file() and native_path.stat().st_size > 0:
-                native_ready = True
-            else:
-                native_ready = bool(local_after.get("valid"))
-            state["native_ready"] = native_ready
             if local_after.get("sha256"):
                 state["native_sha256"] = str(local_after.get("sha256"))
+            if native_updated and not local_after.get("valid"):
+                native_updated = False
+                native_error = native_error or "post-install local native validation failed"
+            elif native_up_to_date and not local_after.get("valid"):
+                native_up_to_date = False
+                native_error = native_error or "local native validation failed"
+            native_ready = bool(local_after.get("valid"))
+            state["native_ready"] = native_ready
+            state["native_updated"] = native_updated
         else:
             state["native_ready"] = bool(local_initial.get("valid"))
 
@@ -1509,7 +1808,14 @@ def run_update(
             if mods_error:
                 final_message = "Native/mod sync failed; existing files kept"
             elif native_ready:
-                if native_reason in ("build-failed", "missing-artifact", "copy-failed"):
+                if native_reason in (
+                    "build-failed",
+                    "missing-artifact",
+                    "copy-failed",
+                    "build-validation-failed",
+                    "build-post-check-failed",
+                    "rollback-incomplete",
+                ):
                     final_message = "Native build failed; existing binary kept"
                 else:
                     final_message = "Native update failed; existing binary kept"
@@ -1577,6 +1883,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--skip-native", action="store_true", help="Sync mods only")
     parser.add_argument("--skip-mods", action="store_true", help="Sync native only")
     parser.add_argument("--no-dev-build", action="store_true", help="Disable cargo fallback")
+    parser.add_argument("--python-exe", default="", help="Interpreter for PYO3_PYTHON")
     parser.add_argument("--json", action="store_true", help="Print JSON result")
     args = parser.parse_args(argv)
 
@@ -1602,6 +1909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         mods_root=args.mods_root or None,
         status_path=args.status_file or None,
         release_tag=args.release_tag or None,
+        python_exe=args.python_exe or None,
         sync_native=not args.skip_native,
         sync_mods_enabled=not args.skip_mods,
         allow_dev_build=not args.no_dev_build,

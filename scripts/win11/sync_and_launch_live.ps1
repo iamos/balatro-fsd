@@ -1277,6 +1277,7 @@ function Invoke-NativeModUpdater {
         Write-LiveLog "WARN" ("updater python not found: " + $python + "; continuing with launcher native gate")
         return $result
     }
+    $updaterArgs += @("--python-exe", $python)
     $tag = ""
     if (($null -ne $ReleaseInfo) -and $ReleaseInfo.ContainsKey("Tag")) {
         $candidateTag = [string]$ReleaseInfo.Tag
@@ -1327,6 +1328,89 @@ function Invoke-NativeModUpdater {
         return $result
     } catch {
         Write-LiveLog "WARN" ("native/mod updater failed safely: " + $_.Exception.Message)
+        return $result
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Start-NativeModUpdaterBackground {
+    param(
+        [string]$Repo,
+        [string]$HudDirectory,
+        [string]$PythonExe,
+        [hashtable]$ReleaseInfo = $null
+    )
+    $result = @{
+        Started = $false
+        Pid = 0
+        StatusFile = ""
+        Message = ""
+    }
+    if ($script:DryRun) {
+        Write-LiveLog "DRYRUN" "would start background src\balatro_fsd\live\native_updater.py (non-blocking; existing native binary remains usable)"
+        return $result
+    }
+    $updaterScript = Join-Path (Join-Path (Join-Path (Join-Path $Repo "src") "balatro_fsd") "live") "native_updater.py"
+    if (-not (Test-Path -LiteralPath $updaterScript)) {
+        Write-LiveLog "WARN" ("native/mod updater script missing: " + $updaterScript + "; continuing with existing native binary")
+        return $result
+    }
+    $python = Resolve-VenvPython -Repo $Repo -Explicit $PythonExe
+    if (-not $python) {
+        $python = "python"
+    }
+    if ($null -eq (Get-Command $python -ErrorAction SilentlyContinue)) {
+        Write-LiveLog "WARN" ("updater python not found: " + $python + "; continuing with existing native binary")
+        return $result
+    }
+    if ($HudDirectory) {
+        $statusFile = Join-Path $HudDirectory "fsd_update_status.json"
+    } else {
+        $statusFile = Join-Path $script:ArtifactsDir "fsd_update_status.json"
+    }
+    $updaterArgs = @(
+        $updaterScript,
+        "--repo-root", $Repo,
+        "--status-file", $statusFile,
+        "--python-exe", $python
+    )
+    if ($HudDirectory) {
+        $updaterArgs += @("--hud-dir", $HudDirectory)
+    }
+    $tag = ""
+    if (($null -ne $ReleaseInfo) -and $ReleaseInfo.ContainsKey("Tag")) {
+        $candidateTag = [string]$ReleaseInfo.Tag
+        if (Test-SafeReleaseTag -Tag $candidateTag) {
+            $tag = $candidateTag
+        }
+    }
+    if ($tag) {
+        $updaterArgs += @("--release-tag", $tag)
+    }
+    $quotedUpdaterArgs = @()
+    foreach ($arg in $updaterArgs) {
+        $quotedUpdaterArgs += (Quote-ProcessArgument -Value $arg)
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $env:PYTHONDONTWRITEBYTECODE = "1"
+        $startParams = @{
+            FilePath = $python
+            ArgumentList = $quotedUpdaterArgs
+            WorkingDirectory = $Repo
+            WindowStyle = "Hidden"
+            PassThru = $true
+        }
+        $updaterProcess = Start-Process @startParams
+        $result.Started = $true
+        $result.Pid = $updaterProcess.Id
+        $result.StatusFile = $statusFile
+        Write-LiveLog "INFO" ("started background native/mod updater pid=" + $updaterProcess.Id + "; existing native binary remains usable")
+        return $result
+    } catch {
+        Write-LiveLog "WARN" ("background native/mod updater failed to start safely: " + $_.Exception.Message)
         return $result
     } finally {
         $ErrorActionPreference = $prevEap
@@ -1469,7 +1553,37 @@ try {
         try {
             Sync-GitRepository
             $releaseInfo = Get-LatestReleasePlan
-            $updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
+            $existingNativeUsable = $false
+            $nativePath = Join-Path (Join-Path (Join-Path $script:RepoRoot "src") "balatro_fsd") "_native.pyd"
+            if (Test-Path -LiteralPath $nativePath) {
+                try {
+                    if ((Get-Item -LiteralPath $nativePath).Length -gt 0) {
+                        $existingNativeUsable = $true
+                    }
+                } catch {
+                    $existingNativeUsable = $false
+                }
+            }
+            $updaterInfo = @{
+                Handled = $false
+                NativeReady = $false
+                RestartRequired = $false
+                Message = ""
+                ExitCode = 0
+            }
+            if ($existingNativeUsable) {
+                $backgroundUpdater = Start-NativeModUpdaterBackground -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
+                if ($backgroundUpdater.Started) {
+                    Write-LiveLog "INFO" ("native/mod updater running in background pid=" + $backgroundUpdater.Pid + "; launching with existing native binary")
+                } else {
+                    Write-LiveLog "WARN" "background native/mod updater not started; launching with existing native binary"
+                }
+                $updaterInfo.Handled = $true
+                $updaterInfo.NativeReady = $true
+                $updaterInfo.Message = "existing native binary usable; updater background"
+            } else {
+                $updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
+            }
             $resolvedCheckpoint = Sync-ReleaseCheckpoint -ReleaseInfo $releaseInfo
             if (-not $resolvedCheckpoint) {
                 $resolvedCheckpoint = Resolve-NewestLocalCheckpoint
