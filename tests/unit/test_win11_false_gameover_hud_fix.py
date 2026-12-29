@@ -493,11 +493,15 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
         }
 
         def base_view(
-            phase: str, hands_left: int, *, hand: list[Any] | None = None
+            phase: str,
+            hands_left: int,
+            *,
+            hand: list[Any] | None = None,
+            discards_left: int = 4,
         ) -> dict[str, Any]:
             g = _make_g(
                 phase,
-                current_round={"hands_left": hands_left, "discards_left": 4},
+                current_round={"hands_left": hands_left, "discards_left": discards_left},
                 hand=hand or [],
                 blind=blind if phase == "selecting_hand" else None,
                 deck=[],
@@ -519,7 +523,7 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
 
         blind_view = base_view("blind_select", 4)
         select_view = base_view("selecting_hand", 3, hand=[small])
-        select_view2 = base_view("selecting_hand", 2, hand=[small])
+        select_view2 = base_view("selecting_hand", 2, hand=[small], discards_left=3)
         frames = [
             blind_view,
             false_transient(blind_view, 4),

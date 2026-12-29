@@ -1972,7 +1972,7 @@ local function inspect_readiness(g, phase)
         local pack_open = cur_phase == "pack_opening"
             or (is_table(g.pack_cards) and g.pack_cards.REMOVED ~= true and pack_cards_n > 0)
         local out = {
-            state_complete = g.STATE_COMPLETE == true,
+            state_complete = g.STATE_COMPLETE ~= false,
             controller_locked = is_table(g.CONTROLLER) and g.CONTROLLER.locked == true,
             blind_on_deck = bod,
             blind_status_on_deck = blind_status,

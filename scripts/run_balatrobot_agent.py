@@ -5572,10 +5572,8 @@ def _run_agent_locked(
                             live_state_source, "invalidate_cached_view", None
                         )
                         if callable(inv_fn):
-                            try:
+                            with contextlib.suppress(Exception):
                                 inv_fn()
-                            except Exception:  # noqa: BLE001
-                                pass
                         try:
                             resync_gs = client.gamestate()
                             _note_rpc_success()
@@ -5599,6 +5597,7 @@ def _run_agent_locked(
                         )
                         action_barrier.force_reset()
                 if action_barrier.is_blocking:
+                    step = max(0, step - 1)
                     time.sleep(0.02)
                     continue
             last_anim_overlap_ms = 0.0
