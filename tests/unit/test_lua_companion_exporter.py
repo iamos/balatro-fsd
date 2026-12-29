@@ -383,7 +383,11 @@ class LuaCompanionExporterTest(unittest.TestCase):
         self.assertIn("write_atomic", source)
         self.assertIn("os.rename", source)
         self.assertIn("socket.tcp", source)
-        self.assertNotIn("pseudorandom", source)
+        # Seed/RNG may only be read to compute the irreversible run_digest
+        # side-channel hash; raw seed/pseudorandom values are never emitted.
+        self.assertIn("run_digest", source)
+        self.assertNotIn('"pseudorandom"', source)
+        self.assertNotIn('"seed"', source)
         self.assertNotIn("sort_id", source)
         self.assertNotIn("vendor/", source)
         self.assertIn("NDJSON", source)

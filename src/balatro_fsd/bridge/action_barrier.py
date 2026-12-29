@@ -330,6 +330,16 @@ def _extract_observation(
         "pack_open": _opt_bool(meta.get("pack_open")),
         "queues_pending_n": queues_pending_n,
         "queue_summary": queue_summary,
+        "overlay_open": (
+            _opt_bool(meta.get("overlay_open"))
+            if meta.get("overlay_open") is not None
+            else _opt_bool(obs_map.get("overlay_open"))
+        ),
+        "settings_paused": (
+            _opt_bool(meta.get("settings_paused"))
+            if meta.get("settings_paused") is not None
+            else _opt_bool(obs_map.get("settings_paused"))
+        ),
     }
 
 
@@ -537,6 +547,20 @@ def _structural_block_reason(
     return None
 
 
+def _overlay_block_reason(info: dict[str, Any]) -> str | None:
+    """Return overlay/settings hold reason (never part of structural checks).
+
+    Overlay/pause are transient UI holds: they must not call
+    ``reset_readiness`` or invalidate the board fingerprint/state_epoch so that
+    dispatching resumes immediately when the overlay closes.
+    """
+    if info.get("overlay_open") is True:
+        return "overlay_open"
+    if info.get("settings_paused") is True:
+        return "settings_paused"
+    return None
+
+
 def _is_structurally_ready(
     info: dict[str, Any],
     *,
@@ -671,7 +695,10 @@ class ActionBarrierFSM:
         ``blind_select`` even when exporter metadata is absent.
         """
         info = _extract_observation(obs, fsd_meta, source=source)
-        return _structural_block_reason(info, action_kind=action_kind)
+        reason = _structural_block_reason(info, action_kind=action_kind)
+        if reason is not None:
+            return reason
+        return _overlay_block_reason(info)
 
     def _required_debounce_s(self, action_kind: str | None = None) -> float:
         """Return readiness debounce for *action_kind* (speed-first scope).
@@ -894,6 +921,8 @@ class ActionBarrierFSM:
             return False
 
         if source == "balatrobot" or not info["has_exporter_meta"]:
+            if _overlay_block_reason(info) is not None:
+                return False
             if str(action_kind or "") in BLIND_BOUNDARY_ACTION_KINDS:
                 self._pending_transition_kind = None
             return True
@@ -907,6 +936,11 @@ class ActionBarrierFSM:
         if self._ready_key != ready_key or self._ready_since is None:
             self._ready_key = ready_key
             self._ready_since = t_now
+
+        # Overlay/settings hold: keep readiness anchor as-is (no reset), block
+        # dispatch until the transient UI closes; resume resumes immediately.
+        if _overlay_block_reason(info) is not None:
+            return False
 
         required_s = self._required_debounce_s(action_kind)
         if (t_now - self._ready_since) + _FLOAT_EPS_S < required_s:

@@ -164,6 +164,17 @@ E._pacing_last_error = nil
 E._prev_phase_ready = nil
 E._prev_anim_idle = nil
 E._pending_urgent_edge = false
+-- Run lifecycle state (public-only control/reset/log/HUD side-channel).
+E._run_generation = 0
+E._run_start_kind = "unknown"
+E._run_generation_pending = false
+E._run_table_epoch = 0
+E._start_run_hook_installed = false
+E._run_hook_owner = nil
+E._run_hook_table = nil
+E._run_hook_wrappers = setmetatable({}, { __mode = "k" })
+E._last_watch_fp = nil
+E._watch_initialized = false
 
 -- Forward declarations for helpers defined later but used by the fsd_meta
 -- side-channel / pacing reader above the transport section.
@@ -172,6 +183,8 @@ local now_seconds
 local public_state_fingerprint
 local refresh_pacing_mode_override
 local flush_send_buffer
+local stable_hash_hex
+local run_lifecycle_snapshot
 
 -- ---------------------------------------------------------------------------
 -- Fixed-slot single-writer SPSC bus (_G.BALATRO_FSD_BUS)
@@ -796,7 +809,19 @@ end
 local function reset_card_ids(g)
     local game = is_table(g) and g.GAME or nil
     if game ~= E._run_ref then
+        local had_run = E._run_ref ~= nil
         E._run_ref = game
+        E._run_table_epoch = (E._run_table_epoch or 0) + 1
+        if E._run_generation_pending then
+            -- start_run hook already counted this transition; consume pending.
+            E._run_generation_pending = false
+        elseif had_run then
+            -- Fallback boundary when the start_run hook is unavailable/missed:
+            -- a replaced G.GAME table marks a run transition (kind unknown).
+            E._run_generation = math.max(0, math.floor(number_or(E._run_generation, 0))) + 1
+            E._run_start_kind = "unknown"
+            E._last_watch_fp = nil
+        end
         E._card_ids = setmetatable({}, { __mode = "k" })
         E._card_id_next = nil
         E._verified_win = false
@@ -2674,6 +2699,16 @@ local function fingerprint_state(g, now)
     add("fsd.queues_pending_n", readiness.queues_pending_n)
     add("fsd.pack_open", readiness.pack_open and "1" or "0")
     add("fsd.state_fingerprint", public_state_fingerprint(g))
+    local life = run_lifecycle_snapshot(g, phase)
+    add("fsd.run_generation", life.run_generation)
+    add("fsd.run_start_kind", life.run_start_kind)
+    add("fsd.run_digest", life.run_digest or "")
+    add("fsd.overlay_open", life.overlay_open and "1" or "0")
+    add("fsd.overlay_kind", life.overlay_kind)
+    add("fsd.settings_paused", life.settings_paused and "1" or "0")
+    add("fsd.endless", life.endless and "1" or "0")
+    add("fsd.win_screen", life.win_screen and "1" or "0")
+    add("fsd.inactive_phase", life.inactive_phase or "")
     local pacing_override = refresh_pacing_mode_override(now)
     add("fsd.pacing_mode_override", pacing_override or "~")
     local game = is_table(g.GAME) and g.GAME or {}
@@ -3022,7 +3057,7 @@ end
 
 -- Deterministic, public-state-only string hash (three 32-bit arithmetic lanes;
 -- no bit library / string.pack dependency, exact under Lua double arithmetic).
-local function stable_hash_hex(text)
+stable_hash_hex = function(text)
     local h1 = 5381
     local h2 = 0
     local h3 = 17
@@ -3034,6 +3069,156 @@ local function stable_hash_hex(text)
         h3 = (h3 * 131 + b * 17 + (i % 65536)) % 4294967296
     end
     return hex32(h1) .. hex32(h2) .. hex32(h3)
+end
+
+-- Lifecycle digest: irreversible hash of the run seed. Raw seed/RNG is NEVER
+-- emitted; only this digest is exposed via the fsd_meta side-channel.
+local function run_digest_for_game(game)
+    if not is_table(game) then
+        return nil
+    end
+    local pr = game.pseudorandom
+    local seed = is_table(pr) and pr.seed or nil
+    if type(seed) ~= "string" or seed == "" then
+        return nil
+    end
+    return stable_hash_hex("fsd_run|" .. seed)
+end
+
+local function game_challenge_value(game)
+    if not is_table(game) then
+        return ""
+    end
+    local challenge = game.challenge
+    if is_table(challenge) then
+        challenge = challenge.id or challenge.key
+    end
+    if type(challenge) == "string" and challenge ~= "" then
+        return challenge
+    end
+    return ""
+end
+
+local function read_overlay_state(g)
+    local open = false
+    local kind = "none"
+    local ok = pcall(function()
+        local om = g.OVERLAY_MENU
+        if om == nil or om == false then
+            return
+        end
+        open = true
+        kind = "overlay"
+        local candidates = {}
+        local has_id = false
+        if is_table(om) then
+            local cfg = om.config
+            if is_table(cfg) then
+                candidates[#candidates + 1] = cfg.id
+                candidates[#candidates + 1] = cfg.ID
+                candidates[#candidates + 1] = cfg.key
+            end
+            candidates[#candidates + 1] = om.id
+            candidates[#candidates + 1] = om.ID
+            candidates[#candidates + 1] = om.key
+        end
+        local matched = nil
+        for i = 1, #candidates do
+            local c = candidates[i]
+            if type(c) == "string" and c ~= "" then
+                has_id = true
+                local low = c:lower()
+                if low:find("option", 1, true) then
+                    matched = "options"
+                elseif low:find("run_info", 1, true)
+                    or low:find("runinfo", 1, true)
+                    or low:find("run info", 1, true)
+                then
+                    matched = "run_info"
+                elseif low:find("deck", 1, true) then
+                    matched = "deck_view"
+                elseif low:find("pause", 1, true) then
+                    matched = "pause"
+                end
+                if matched ~= nil then
+                    break
+                end
+            end
+        end
+        if matched ~= nil then
+            kind = matched
+        elseif has_id then
+            kind = "other"
+        else
+            kind = "overlay"
+        end
+    end)
+    if not ok then
+        return false, "none"
+    end
+    return open, kind
+end
+
+run_lifecycle_snapshot = function(g, phase)
+    local out = {}
+    local root = is_table(g) and g or {}
+    local game = is_table(root.GAME) and root.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    phase = phase or current_phase(root)
+    local generation = math.floor(number_or(E._run_generation, 0))
+    if generation < 0 then
+        generation = 0
+    end
+    local start_kind = E._run_start_kind
+    if start_kind ~= "new" and start_kind ~= "continue" then
+        start_kind = "unknown"
+    end
+    local ante = math.floor(finite_or(number_or(rr.ante, number_or(game.ante, 1)), 1))
+    local win_ante = number_or(game.win_ante, 8)
+    local digest = run_digest_for_game(game)
+    local overlay_open, overlay_kind = read_overlay_state(root)
+    local settings_paused = is_table(root.SETTINGS) and root.SETTINGS.paused == true or false
+    local inactive = nil
+    if phase ~= "game_over" then
+        inactive = resolve_inactive_phase(root)
+    end
+    out.phase = phase
+    out.run_generation = generation
+    out.run_start_kind = start_kind
+    out.run_digest = digest
+    out.run_public_id = stable_hash_hex(
+        "fsd_rid|"
+            .. selected_back_key(root)
+            .. "|"
+            .. tostring(stake_level(root))
+            .. "|"
+            .. game_challenge_value(game)
+            .. "|"
+            .. tostring(win_ante)
+    )
+    out.overlay_open = overlay_open == true
+    out.overlay_kind = overlay_kind
+    out.settings_paused = settings_paused
+    out.endless = (game.won == true) and (ante > win_ante)
+    out.win_screen = (game.won == true) and (phase == "round_eval")
+    out.inactive_phase = inactive
+    out.ante = ante
+    out.win_ante = win_ante
+    return out
+end
+
+local function watch_state_token(g)
+    local life = run_lifecycle_snapshot(g, current_phase(g))
+    return table.concat({
+        tostring(life.overlay_open),
+        tostring(life.overlay_kind),
+        tostring(life.settings_paused),
+        tostring(life.run_generation),
+        tostring(life.run_start_kind),
+        tostring(life.endless),
+        tostring(life.win_screen),
+        tostring(life.inactive_phase or ""),
+    }, "|")
 end
 
 -- Public card token for the exported state fingerprint. Hidden/face-down cards
@@ -3106,6 +3291,13 @@ public_state_fingerprint = function(g)
         end
         add("back", selected_back_key(g))
         add("stake", stake_level(g))
+        add("run_generation", math.max(0, math.floor(number_or(E._run_generation, 0))))
+        add("challenge", game_challenge_value(game))
+        add("win_ante", finite_or(number_or(game.win_ante, 8), 8))
+        local digest = run_digest_for_game(game)
+        if digest ~= nil then
+            add("run_digest", digest)
+        end
         add("blind_on_deck", optional_string_field(game.blind_on_deck) or "")
         add("boss_rerolled", rr.boss_rerolled == true)
         add("won", game.won == true)
@@ -3347,11 +3539,18 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     meta.joker_cards_n = finite_or(readiness.joker_cards_n, 0)
     meta.round_eval_ready = readiness.round_eval_ready == true
     meta.terminal_state = phase == "game_over"
-    local inactive = nil
-    if phase ~= "game_over" then
-        inactive = resolve_inactive_phase(g)
-    end
+    local life = run_lifecycle_snapshot(g, phase)
+    local inactive = life.inactive_phase
     meta.inactive_phase = inactive ~= nil and inactive or JSON_NULL
+    meta.run_generation = life.run_generation
+    meta.run_start_kind = life.run_start_kind
+    meta.run_digest = life.run_digest ~= nil and life.run_digest or JSON_NULL
+    meta.run_public_id = life.run_public_id
+    meta.overlay_open = life.overlay_open == true
+    meta.overlay_kind = life.overlay_kind
+    meta.settings_paused = life.settings_paused == true
+    meta.endless = life.endless == true
+    meta.win_screen = life.win_screen == true
     return meta
 end
 
@@ -3485,6 +3684,59 @@ function E.install_game_hooks(g)
             return orig_status(...)
         end)
         E._trigger_status_hook_installed = true
+    end
+    -- start_run hook: monotonic run generation + new/continue classification.
+    -- Wrap only one entry point (root.start_run preferred, else FUNCS.start_run)
+    -- so delegated calls never double-increment.
+    local hook_owner = nil
+    local hook_orig = nil
+    if type(root.start_run) == "function" then
+        hook_owner = root
+        hook_orig = root.start_run
+    elseif is_table(root.FUNCS) and type(root.FUNCS.start_run) == "function" then
+        hook_owner = root.FUNCS
+        hook_orig = root.FUNCS.start_run
+    end
+    if hook_owner ~= nil
+        and E._run_hook_wrappers[hook_owner] ~= hook_orig
+    then
+        local ok_install, wrapper = pcall(function()
+            local wrapped = function(self, args, ...)
+                E._run_generation = math.max(
+                    0,
+                    math.floor(number_or(E._run_generation, 0))
+                ) + 1
+                local kind = "new"
+                if is_table(args) and args.savetext ~= nil then
+                    kind = "continue"
+                else
+                    local extra1 = select(1, ...)
+                    if is_table(extra1) and extra1.savetext ~= nil then
+                        kind = "continue"
+                    end
+                end
+                E._run_start_kind = kind
+                E._run_generation_pending = true
+                E._last_watch_fp = nil -- force urgent watch edge emission
+                return hook_orig(self, args, ...)
+            end
+            hook_owner.start_run = wrapped
+            return wrapped
+        end)
+        if ok_install and wrapper ~= nil then
+            E._run_hook_wrappers[hook_owner] = wrapper
+            E._start_run_hook_installed = true
+            E._run_hook_owner = hook_owner
+            E._run_hook_table = hook_owner
+        else
+            E._start_run_hook_installed = false
+            E._run_hook_owner = nil
+            E._run_hook_table = nil
+        end
+    elseif hook_owner ~= nil then
+        E._start_run_hook_installed = true
+        E._run_hook_owner = hook_owner
+        E._run_hook_table = hook_owner
     end
     return E._trigger_eval_hook_installed and E._trigger_status_hook_installed
 end
@@ -4772,6 +5024,17 @@ function E.tick(g, now)
     end
     E._prev_phase_ready = phase_ready_now
     E._prev_anim_idle = anim_idle_now
+    -- Lightweight watch-state edge check: overlay open/close, settings pause,
+    -- MENU entry/exit, run generation/kind changes bypass the normal 0.25s
+    -- throttle via the existing urgent-edge path (still capped by 0.1s).
+    local watch_now = watch_state_token(root)
+    if E._last_watch_fp == nil and E._watch_initialized ~= true then
+        E._last_watch_fp = watch_now
+        E._watch_initialized = true
+    elseif watch_now ~= E._last_watch_fp then
+        E._pending_urgent_edge = true
+        E._last_watch_fp = watch_now
+    end
 
     local elapsed = nil
     if E._last_tick_t ~= nil then
@@ -4930,6 +5193,15 @@ function E.reset()
     E._card_id_next = nil
     E._run_ref = nil
     E._verified_win = false
+    E._run_generation = 0
+    E._run_start_kind = "unknown"
+    E._run_generation_pending = false
+    E._run_table_epoch = 0
+    E._start_run_hook_installed = false
+    E._run_hook_owner = nil
+    E._run_hook_table = nil
+    E._last_watch_fp = nil
+    E._watch_initialized = false
     E._diag_last_phase = nil
     E._diag_last_write_t = nil
     E.diag_last_error = nil

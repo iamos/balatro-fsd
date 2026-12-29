@@ -224,6 +224,22 @@ FSD_META_KEYS = (
     "round_eval_ready",
     "terminal_state",
     "inactive_phase",
+    "run_generation",
+    "run_start_kind",
+    "run_digest",
+    "run_public_id",
+    "overlay_open",
+    "overlay_kind",
+    "settings_paused",
+    "endless",
+    "win_screen",
+)
+_RUN_START_KINDS = frozenset({"new", "continue", "unknown"})
+_OVERLAY_KINDS = frozenset(
+    {"none", "overlay", "options", "run_info", "deck_view", "pause", "other"}
+)
+_BOOL_FSD_META_KEYS = frozenset(
+    {"overlay_open", "settings_paused", "endless", "win_screen"}
 )
 _QUEUE_SUMMARY_KEYS = ("base", "main", "other", "pending_blocking")
 
@@ -258,6 +274,33 @@ def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
                     ):
                         qsum[qkey] = int(qval)
                 out[key] = qsum
+            continue
+        if key == "run_generation":
+            if isinstance(value, bool):
+                continue
+            if isinstance(value, int):
+                if value >= 0:
+                    out[key] = int(value)
+            elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+                iv = int(value)
+                if iv >= 0:
+                    out[key] = iv
+            continue
+        if key == "run_start_kind":
+            out[key] = value if isinstance(value, str) and value in _RUN_START_KINDS else "unknown"
+            continue
+        if key == "overlay_kind":
+            out[key] = value if isinstance(value, str) and value in _OVERLAY_KINDS else "other"
+            continue
+        if key in ("run_digest", "run_public_id"):
+            if isinstance(value, str) and value and all(
+                ch in "0123456789abcdefABCDEF" for ch in value
+            ):
+                out[key] = value
+            continue
+        if key in _BOOL_FSD_META_KEYS:
+            if isinstance(value, bool):
+                out[key] = value
             continue
         if value is None:
             out[key] = None

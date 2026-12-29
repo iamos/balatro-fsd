@@ -76,6 +76,20 @@ HUD.state = HUD.state or {
     confirm_ack_result = nil,
     dwell_active = nil,
     dwell_pad_ms = nil,
+    lifecycle = "waiting",
+    overlay_open = false,
+    overlay_kind = "",
+    settings_paused = false,
+    run_generation = 0,
+    run_start_kind = "unknown",
+    run_deck = "--",
+    run_stake = "--",
+    run_challenge = "",
+    run_won = false,
+    run_endless = false,
+    win_ante = 8,
+    menu_reason = "",
+    wait_reason = "",
 }
 
 HUD.control = HUD.control or {
@@ -1079,6 +1093,11 @@ local STATUS_COLORS = {
     PAUSED = { 0.96, 0.76, 0.22 },
     WAITING = { 0.62, 0.72, 0.84 },
     DISCONNECTED = { 0.92, 0.32, 0.32 },
+    MENU = { 0.62, 0.72, 0.84 },
+    ["NEW RUN"] = { 0.34, 0.74, 0.98 },
+    OVERLAY = { 0.98, 0.68, 0.24 },
+    VICTORY = { 0.29, 0.87, 0.50 },
+    ENDLESS = { 0.961, 0.773, 0.259 },
 }
 
 local function normalize_status_raw(status)
@@ -1150,11 +1169,22 @@ local function resolve_status_badge(state, control, ctx)
     local auto_on = state_auto_on(st, ctl, c)
     local live = type(c.live) == "table" and c.live or nil
     local active_run = resolve_active_run(st, live)
+    local lifecycle = tostring(st.lifecycle or ""):lower()
     local key
     if raw == "DISCONNECTED" then
         key = "DISCONNECTED"
     elseif paused then
         key = "PAUSED"
+    elseif lifecycle == "overlay" or st.overlay_open == true then
+        key = "OVERLAY"
+    elseif lifecycle == "menu" then
+        key = "MENU"
+    elseif lifecycle == "victory" then
+        key = "VICTORY"
+    elseif lifecycle == "new_run" then
+        key = "NEW RUN"
+    elseif lifecycle == "endless" and not busy then
+        key = "ENDLESS"
     elseif raw == "LAUNCHING..." or raw == "LAUNCHING" then
         key = "WAITING"
     elseif raw == "WAITING" or raw == "WAIT" or raw:find("WAITING", 1, true) ~= nil then
@@ -1259,6 +1289,9 @@ local function evaluate_action_rows(state, ctx)
     local paused = c.paused == true or st.paused == true or raw == "PAUSED"
     local now_s = tonumber(c.now_s) or 0
     local now_wall = tonumber(c.now_wall) or 0
+    local lifecycle = tostring(st.lifecycle or ""):lower()
+    local lifecycle_deck = tostring(st.run_deck or st.last_deck or st.deck or "--")
+    local lifecycle_stake = tostring(st.run_stake or st.last_stake or st.stake or "--")
     if raw == "DISCONNECTED" then
         return {
             clear = true,
@@ -1279,6 +1312,73 @@ local function evaluate_action_rows(state, ctx)
             sticky_allowed = false,
         }
     end
+    if lifecycle == "overlay" or st.overlay_open == true then
+        local kind = tostring(st.overlay_kind or "")
+        local guidance = "Overlay open - held"
+        if kind ~= "" and kind ~= "none" and kind ~= "overlay" and kind ~= "other" then
+            guidance = kind .. " - held"
+        end
+        return {
+            clear = true,
+            reason = "overlay",
+            reset_run = false,
+            guidance = guidance,
+            badge_key = "OVERLAY",
+            sticky_allowed = true,
+        }
+    end
+    if lifecycle == "menu" then
+        return {
+            clear = true,
+            reason = "waiting",
+            reset_run = true,
+            guidance = "Main menu - select run",
+            badge_key = "MENU",
+            sticky_allowed = false,
+        }
+    end
+    if lifecycle == "victory" then
+        return {
+            clear = true,
+            reason = "victory",
+            reset_run = false,
+            guidance = string.format(
+                "Victory - A%s %s/%s",
+                tostring(st.ante or 1),
+                lifecycle_deck,
+                lifecycle_stake
+            ),
+            badge_key = "VICTORY",
+            sticky_allowed = false,
+        }
+    end
+    if lifecycle == "new_run" then
+        local ch = tostring(st.run_challenge or "")
+        local suffix = ch ~= "" and " · Ch" or ""
+        return {
+            clear = true,
+            reason = "waiting",
+            reset_run = false,
+            guidance = string.format(
+                "New run · %s/%s%s",
+                lifecycle_deck,
+                lifecycle_stake,
+                suffix
+            ),
+            badge_key = "NEW RUN",
+            sticky_allowed = false,
+        }
+    end
+    if lifecycle == "game_over" then
+        return {
+            clear = true,
+            reason = "waiting",
+            reset_run = true,
+            guidance = auto_on and "Game over - restarting" or "Game over - waiting",
+            badge_key = "WAITING",
+            sticky_allowed = false,
+        }
+    end
     if raw == "LAUNCHING..." or raw == "LAUNCHING" then
         return {
             clear = true,
@@ -1289,9 +1389,10 @@ local function evaluate_action_rows(state, ctx)
             sticky_allowed = false,
         }
     end
-    if raw == "WAITING" or raw == "WAIT" or raw == "MENU" or raw == "MANUAL_WAIT"
+    if lifecycle ~= "endless" and (
+        raw == "WAITING" or raw == "WAIT" or raw == "MENU" or raw == "MANUAL_WAIT"
         or raw:find("WAITING", 1, true) ~= nil
-    then
+    ) then
         return {
             clear = true,
             reason = "waiting",
@@ -1301,7 +1402,7 @@ local function evaluate_action_rows(state, ctx)
             sticky_allowed = false,
         }
     end
-    if raw == "AUTO:OFF" or raw == "AUTO_OFF" then
+    if lifecycle ~= "endless" and (raw == "AUTO:OFF" or raw == "AUTO_OFF") then
         return {
             clear = true,
             reason = "waiting",
@@ -1311,7 +1412,7 @@ local function evaluate_action_rows(state, ctx)
             sticky_allowed = false,
         }
     end
-    if raw == "IDLE" and not (auto_on and active_run) then
+    if lifecycle ~= "endless" and raw == "IDLE" and not (auto_on and active_run) then
         return {
             clear = true,
             reason = "waiting",
@@ -1320,6 +1421,9 @@ local function evaluate_action_rows(state, ctx)
             badge_key = "WAITING",
             sticky_allowed = false,
         }
+    end
+    if lifecycle == "endless" and raw == "IDLE" then
+        raw = "RUNNING"
     end
     local target = c.target
     if type(target) ~= "table" then
@@ -3082,6 +3186,10 @@ local function maybe_record_sticky_from_state()
     if type(st) ~= "table" then
         return
     end
+    if HUD._skip_sticky_record_once then
+        HUD._skip_sticky_record_once = false
+        return
+    end
     local raw_status = normalize_status_raw(st.status)
     if raw_status == "DISCONNECTED"
         or raw_status == "PAUSED"
@@ -3101,6 +3209,12 @@ local function maybe_record_sticky_from_state()
     if phase == "game_over" or phase == "menu" then
         return
     end
+    local lifecycle = tostring(st.lifecycle or ""):lower()
+    if lifecycle == "menu" or lifecycle == "victory" or lifecycle == "game_over"
+        or lifecycle == "overlay" or st.overlay_open == true
+    then
+        return
+    end
     local raw_lbl = tostring(st.action_label or st.last_action or "")
     local clean_lbl = sanitize_display_text(raw_lbl, "")
     if clean_lbl == "" or clean_lbl == "-" or clean_lbl == "--" then
@@ -3113,6 +3227,60 @@ local function maybe_record_sticky_from_state()
         HUD._sticky.p_win = st.p_win
     end
     HUD._sticky.run_key = tostring(st.ante or 1) .. ":" .. tostring(st.round or 0)
+end
+
+local function apply_lifecycle_fields(parsed, previous_generation)
+    local lifecycle_raw = tostring(parsed.lifecycle or "waiting"):lower()
+    local allowed_lifecycles = {
+        run = true,
+        menu = true,
+        new_run = true,
+        overlay = true,
+        victory = true,
+        endless = true,
+        game_over = true,
+        waiting = true,
+        paused = true,
+        disconnected = true,
+    }
+    if not allowed_lifecycles[lifecycle_raw] then
+        lifecycle_raw = "waiting"
+    end
+    HUD.state.lifecycle = lifecycle_raw
+    HUD.state.overlay_open = normalize_bool_value(parsed.overlay_open) == true
+    HUD.state.overlay_kind = type(parsed.overlay_kind) == "string" and parsed.overlay_kind or ""
+    HUD.state.settings_paused = normalize_bool_value(parsed.settings_paused) == true
+    local run_generation = math.floor(
+        finite_number(parsed.run_generation, 0, 0, 1000000000)
+    )
+    HUD.state.run_generation = run_generation
+    HUD.state.run_start_kind = type(parsed.run_start_kind) == "string"
+        and parsed.run_start_kind or "unknown"
+    HUD.state.run_deck = type(parsed.run_deck) == "string" and parsed.run_deck or "--"
+    HUD.state.run_stake = type(parsed.run_stake) == "string" and parsed.run_stake or "--"
+    HUD.state.run_challenge = type(parsed.run_challenge) == "string"
+        and parsed.run_challenge or ""
+    HUD.state.run_won = normalize_bool_value(parsed.run_won) == true
+    HUD.state.run_endless = normalize_bool_value(parsed.run_endless) == true
+    HUD.state.win_ante = math.floor(
+        finite_number(parsed.win_ante, 8, 1, 1000)
+    )
+    HUD.state.menu_reason = type(parsed.menu_reason) == "string"
+        and parsed.menu_reason or ""
+    HUD.state.wait_reason = type(parsed.wait_reason) == "string"
+        and parsed.wait_reason or ""
+    local prev_gen = tonumber(previous_generation) or 0
+    if parsed.run_generation ~= nil and run_generation ~= prev_gen then
+        reset_sticky_and_anim()
+        HUD._last_run_marker = nil
+        HUD._skip_sticky_record_once = true
+    end
+    if lifecycle_raw == "menu" or lifecycle_raw == "game_over" then
+        reset_sticky_and_anim()
+        HUD._last_run_marker = nil
+        HUD._skip_sticky_record_once = true
+    end
+    return lifecycle_raw
 end
 
 local function poll_state_file()
@@ -3195,6 +3363,7 @@ local function poll_state_file()
         if fresh_read then
             HUD._last_receive_t = now
         end
+        local previous_run_generation = tonumber(HUD.state.run_generation) or 0
         local status = tostring(parsed.status or "DISCONNECTED")
         local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
         local wall_now = os.time and os.time() or 0
@@ -3321,6 +3490,7 @@ local function poll_state_file()
         if type(parsed.state_source) == "string" then
             HUD.state.state_source = parsed.state_source
         end
+        apply_lifecycle_fields(parsed, previous_run_generation)
 
         local action_sig = table.concat({
             tostring(HUD.state.step),
@@ -3534,6 +3704,7 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     if status == "DISCONNECTED" and now < (HUD._launching_until_t or 0) then
         status = "LAUNCHING..."
     end
+    local previous_run_generation = tonumber(HUD.state.run_generation) or 0
     local new_step = math.floor(finite_number(parsed.step, 0, 0, 1000000000))
     HUD.state.status = status
     HUD.state.step = new_step
@@ -3614,6 +3785,7 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     end
     HUD.state.dwell_active = normalize_bool_value(parsed.dwell_active)
     HUD.state.dwell_pad_ms = finite_number(parsed.dwell_pad_ms, nil, 0, 1000000)
+    apply_lifecycle_fields(parsed, previous_run_generation)
 
     if HUD._last_seen_step < 0 then
         HUD._last_seen_step = new_step
@@ -4437,6 +4609,29 @@ local function build_display_lines()
         auto_flag,
         infer_str
     )
+    local lifecycle = tostring(HUD.state.lifecycle or ""):lower()
+    local deck_val = tostring(HUD.state.run_deck or HUD.state.last_deck or HUD.state.deck or "--")
+    local stake_val = tostring(HUD.state.run_stake or HUD.state.last_stake or HUD.state.stake or "--")
+    meta_line = meta_line .. "  ·  " .. deck_val .. "/" .. stake_val
+    local challenge_val = tostring(HUD.state.run_challenge or "")
+    if challenge_val ~= "" then
+        local ch_short = challenge_val
+        if #ch_short > 12 then
+            ch_short = ch_short:sub(1, 12)
+        end
+        meta_line = meta_line .. "  ·  Ch:" .. ch_short
+    end
+    local lifecycle_labels = {
+        victory = "Victory",
+        endless = "Endless",
+        new_run = "New run",
+        overlay = "Overlay",
+        menu = "Menu",
+    }
+    local lifecycle_label = lifecycle_labels[lifecycle]
+    if lifecycle_label then
+        meta_line = meta_line .. "  ·  " .. lifecycle_label
+    end
     local source_line = string.format("Source %s  ·  %s", source_name, overlap_str)
     local shortcuts = "[F5] Mode  [F6] Pace  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
     local overlap_short = tostring(overlap_str):gsub("Overlap PIMC ", "")
@@ -4511,6 +4706,18 @@ local function draw_hud()
 
         local status = badge.label
         local sr, sg, sb = badge.r, badge.g, badge.b
+        local lifecycle = tostring(HUD.state.lifecycle or ""):lower()
+        local is_overlay = lifecycle == "overlay" or HUD.state.overlay_open == true
+        local is_menu = lifecycle == "menu"
+        local is_new_run = lifecycle == "new_run"
+        local is_victory = lifecycle == "victory"
+        local is_endless = lifecycle == "endless"
+        local is_game_over = lifecycle == "game_over"
+        local run_deck_disp = tostring(HUD.state.run_deck or HUD.state.last_deck or HUD.state.deck or "--")
+        local run_stake_disp = tostring(HUD.state.run_stake or HUD.state.last_stake or HUD.state.stake or "--")
+        local run_ctx_str = run_deck_disp .. "/" .. run_stake_disp
+        local run_challenge_str = tostring(HUD.state.run_challenge or "")
+        local run_challenge_suffix = run_challenge_str ~= "" and " · Ch" or ""
 
         -- Run-reset / disconnect / game_over / menu check resets sticky & anim cleanly.
         local did_reset = update_run_marker_and_maybe_reset(HUD.state, live, eval)
@@ -4566,6 +4773,9 @@ local function draw_hud()
         if eff_p_win == nil and use_sticky and type(HUD._sticky.p_win) == "number" then
             eff_p_win = HUD._sticky.p_win
         end
+        if is_victory and HUD.state.run_won == true then
+            eff_p_win = 1.0
+        end
         local pwin_str = (type(eff_p_win) == "number")
             and string.format("%.0f%%", eff_p_win * 100.0)
             or "--"
@@ -4598,7 +4808,7 @@ local function draw_hud()
         local eff_candidates = use_sticky
             and (HUD._sticky.top_candidates or {})
             or copy_sanitized_candidates(HUD.state.top_candidates)
-        local thinking_cue = thinking_dots_label(now_s)
+        local thinking_cue = is_overlay and "[HOLD]" or thinking_dots_label(now_s)
         local act_alpha = use_sticky and STICKY_DIM_ALPHA or 1.0
         local act_r, act_g, act_b = action_kind_color(eff_action_kind)
 
@@ -4649,6 +4859,27 @@ local function draw_hud()
             end
             cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
         end
+        if is_menu then
+            act_line = "Now: Main menu - select run"
+            cand_line = "Top: --"
+        elseif is_new_run then
+            act_line = "Now: New run · " .. run_ctx_str .. run_challenge_suffix
+            cand_line = "Top: --"
+        elseif is_victory then
+            act_line = "Now: Victory · " .. run_ctx_str
+            cand_line = auto_on and "Top: Restarting..." or "Top: Auto restart off"
+        elseif is_game_over then
+            local game_over_guid = sanitize_display_text(eval.guidance, "Game over - waiting")
+            act_line = "Now: " .. game_over_guid
+            cand_line = "Top: --"
+        elseif is_overlay and not use_sticky then
+            local overlay_guid = sanitize_display_text(eval.guidance, "Overlay open - held")
+            act_line = "Now: " .. overlay_guid
+            cand_line = "Top: --"
+        elseif is_endless and eval.clear then
+            act_line = "Now: Endless · A" .. tostring(HUD.state.ante or 1) .. " · " .. run_ctx_str
+            cand_line = "Top: --"
+        end
         local meta_line = string.format(
             "%s  ·  A%s R%s  ·  %s  ·  Auto:%s  ·  %s",
             wl_str,
@@ -4660,6 +4891,25 @@ local function draw_hud()
         )
         if review_label then
             meta_line = meta_line .. "  ·  " .. review_label
+        end
+        meta_line = meta_line .. "  ·  " .. run_deck_disp .. "/" .. run_stake_disp
+        if run_challenge_str ~= "" then
+            local ch_short = run_challenge_str
+            if #ch_short > 12 then
+                ch_short = ch_short:sub(1, 12)
+            end
+            meta_line = meta_line .. "  ·  Ch:" .. ch_short
+        end
+        local life_labels = {
+            victory = "Victory",
+            endless = "Endless",
+            new_run = "New run",
+            overlay = "Overlay",
+            menu = "Menu",
+        }
+        local life_label = life_labels[lifecycle]
+        if life_label then
+            meta_line = meta_line .. "  ·  " .. life_label
         end
 
         local w, h, x, y
@@ -4730,6 +4980,11 @@ local function draw_hud()
             if eval.reset_run then
                 win_token = "--"
             end
+            if is_new_run and type(HUD.state.p_win) ~= "number" then
+                win_token = "--"
+            elseif is_victory then
+                win_token = (HUD.state.run_won == true) and "100%" or pwin_str
+            end
             local center_action
             local center_action_with_c2 = nil
             if eval.reset_run then
@@ -4770,6 +5025,25 @@ local function draw_hud()
                 if c2_label and #c2_label > 0 then
                     center_action_with_c2 = top1_label .. " (2nd: " .. c2_label .. ")"
                 end
+            end
+            if is_menu then
+                center_action = "Menu · Select run"
+                center_action_with_c2 = nil
+            elseif is_new_run then
+                center_action = "New run · " .. run_ctx_str .. run_challenge_suffix
+                center_action_with_c2 = nil
+            elseif is_victory then
+                center_action = "Victory · " .. run_ctx_str
+                center_action_with_c2 = nil
+            elseif is_overlay and not use_sticky then
+                center_action = sanitize_display_text(eval.guidance, "Overlay open - held")
+                center_action_with_c2 = nil
+            elseif is_game_over then
+                center_action = sanitize_display_text(eval.guidance, "Game over - waiting")
+                center_action_with_c2 = nil
+            elseif is_endless and eval.clear then
+                center_action = "Endless · A" .. tostring(HUD.state.ante or 1) .. " · " .. run_ctx_str
+                center_action_with_c2 = nil
             end
 
             mini_cfg = {
@@ -4846,6 +5120,9 @@ local function draw_hud()
         local bar_pwin = eff_p_win
         if eval.reset_run then
             bar_pwin = nil
+        end
+        if is_victory and HUD.state.run_won == true then
+            bar_pwin = 1.0
         end
         local wr, wg, wb = win_bar_color(bar_pwin)
 
@@ -4972,8 +5249,11 @@ local function draw_hud()
                     end
                 end
 
-                local use_muted = eval.reset_run or eval.clear
-                if use_muted then
+                local use_muted = eval.reset_run or (eval.clear and not is_victory and not is_overlay)
+                if is_victory then
+                    local vc = HUD.PALETTE.emerald
+                    lg.setColor(vc[1], vc[2], vc[3], 0.98)
+                elseif use_muted then
                     local mc = HUD.PALETTE.muted
                     lg.setColor(mc[1], mc[2], mc[3], 0.96)
                 elseif use_sticky then
@@ -5066,7 +5346,10 @@ local function draw_hud()
             cy = cy + bar_h + 6
 
             -- Current action / sticky decision (dimmed 0.72) / guidance
-            if use_sticky then
+            if is_victory then
+                local vc = HUD.PALETTE.emerald
+                lg.setColor(vc[1], vc[2], vc[3], 1.0)
+            elseif use_sticky then
                 lg.setColor(act_r, act_g, act_b, act_alpha)
             elseif eval.clear then
                 local mc = HUD.PALETTE.muted
