@@ -1784,7 +1784,7 @@ class LauncherConsistencyFixTest(unittest.TestCase):
         cfg_b = mod.build_hud_config(REPO, state_source="balatrobot")
         vbs_b = mod.build_launch_vbs(cfg_b, r"C:\BalatroData\Roaming\Balatro\Mods\HUD")
         self.assertIn("--state-source balatrobot", vbs_b)
-        self.assertNotIn("--exporter-port", vbs_b)
+        self.assertIn("--exporter-port 47830", vbs_b)
 
         # HUD auto-sync forwards exporter state source/port to the sync launcher.
         files = {
@@ -1826,7 +1826,9 @@ class LauncherConsistencyFixTest(unittest.TestCase):
         self.assertEqual(len(res_b["launches"]), 1, res_b)
         cmd_b = res_b["launches"][0]
         self.assertIn('-StateSource "balatrobot"', cmd_b)
-        self.assertNotIn("-ExporterPort", cmd_b)
+        self.assertIn("-ExporterPort 47830", cmd_b)
+        self.assertIn("-NoAutoRestart", cmd_b)
+        self.assertNotIn("-AutoRestart", cmd_b.replace("-NoAutoRestart", ""))
 
         # HUD F10 fallback direct launcher passes exporter flags consistently.
         fallback_cfg = {

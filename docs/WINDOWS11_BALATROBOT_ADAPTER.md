@@ -221,15 +221,23 @@ python scripts\win11\setup_zero_shell.py
 설치 후 Balatro를 재시작하면 자동 로드됩니다. `fsd_hud_config.json`의
 `auto_launch: true`(기본)면 게임 로드 후 콘솔 창 없이 `scripts/run_balatrobot_agent.py`가
 백그라운드(`--wait-for-server --exit-on-disconnect --single-instance-lock`)로 자동 실행됩니다.
+`F6`(Normal/Turbo 페이싱 전환, `fsd_hud_control.json`의 `pacing` 기록),
 `F7`(Compact/Full 전환), `F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF),
 `F10`(수동 재기동) 핫키와 헤더 드래그 이동을 지원합니다.
+`fsd_hud_config.json`의 `state_source`(미지정 시 `exporter`), `exporter_port`(미지정 시
+`47830`), `auto_restart`(미지정 시 `false`)는 직접 실행 경로와 자동 동기화 경로 모두에서
+`--state-source <value> --exporter-port <value>` 및 `--auto-restart`/`--no-auto-restart`
+인자로 명시 전달됩니다. `launch_agent.vbs`가 이미 있어도 현재 설정으로 재생성됩니다.
+HUD는 `fsd_meta`(`phase_ready`, `anim_idle`, `state_fingerprint`, `pacing_mode_override`
+등 공개 준비 상태)를 최소한으로 표시하며 ghost recent-action 피드는 렌더링하지 않습니다.
 
 ### 2.6 Windows 11 자동 동기화/런처 (HUD 로드 훅, 기본 ON)
 
 Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지 않도록 숨김 백그라운드로
-`start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File <repo>\scripts\win11\sync_and_launch_live.ps1 -RepoRoot <repo> -HudDir <mod> -StateSource <exporter|balatrobot> -ExporterPort <port>`
-를 실행합니다(비 Windows 환경에서는 no-op). HUD는 설정의 `state_source`(기본 `exporter`)와
-`exporter_port`(기본 `47830`)를 전달해 exporter 상태 소스가 일관되게 사용되도록 합니다.
+`start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File <repo>\scripts\win11\sync_and_launch_live.ps1 -RepoRoot <repo> -HudDir <mod> -StateSource <exporter|balatrobot> -ExporterPort <port> -AutoRestart|-NoAutoRestart`
+를 실행합니다(비 Windows 환경에서는 no-op). HUD는 설정의 `state_source`(기본 `exporter`),
+`exporter_port`(기본 `47830`), `auto_restart`(기본 `false`)를 전달해 exporter 상태 소스와
+재시작 정책이 일관되게 사용되도록 합니다.
 동작 순서:
 
 1. `artifacts\live_autolaunch.log`에 진행/오류를 기록하고 `artifacts\live_autolaunch.lock` PID 락으로
@@ -420,6 +428,15 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--exporter-fallback-path <json>` | `%APPDATA%` 기본 경로 | exporter atomic JSON fallback 경로 |
 | `--exporter-receive-timeout-s <s>` | `1.0` | 새 PlayerView 대기 시간(초), 초과 시 fallback |
 | `--exporter-fallback-balatrobot` / `--no-exporter-fallback-balatrobot` | 켜짐 | exporter 실패 시 BalatroBot `gamestate` RPC로 안전 fallback |
+| `--pacing {normal,turbo}` | `normal` | 라이브 overlap PIMC/텔레메트리 페이싱. 우선순위: HUD/exporter override(`fsd_meta.pacing_mode_override` 또는 `fsd_hud_control.json`의 `pacing`) > CLI > 기본 `normal`. Normal은 위상별 최소 dwell까지 패딩하고 최대 dwell 예산 내 백그라운드 탐색, Turbo는 완료 시 0ms 추가 대기이며 pack/crisis에만 ≤80ms grace 사용 |
+| `--turbo` | 꺼짐 | `--pacing turbo` 편의 별칭(명시적 `--pacing`이 우선) |
+| `--live-overlap-pimc` / `--no-live-overlap-pimc` | 꺼짐 | opt-in 애니메이션 오버랩 anytime PIMC. exporter `fsd_meta`의 `phase_ready`에서 백그라운드 시작, `anim_idle`에서 완료/부분 결과 채택, fingerprint 불일치 시 stale 결과 폐기 후 bounded fallback. native `AnytimePimcSession` 심볼 부재, balatrobot-only/`fsd_meta` 부재, 스케줄러 오류 시 legacy 경로로 안전 fallback(기존 `--live-pimc` 동기 경로는 그대로 유지) |
+| `--live-overlap-chunk-size` / `--live-overlap-max-chunks` | `4` / `32` | anytime 백그라운드 청크 크기/최대 청크 수 |
+| `--live-overlap-candidates-m` / `--live-overlap-worlds-k` | `24` / `16` | 정책 후보 수 / 후보별 paired-CRN 월드 수 |
+| `--live-overlap-early-stop-margin` | `0.02` | anytime top1-top2 early-stop margin |
+| `--live-overlap-normal-dwell-min-ms` / `--live-overlap-normal-dwell-max-ms` | 위상별 기본(0.5–0.8s, pack 0.8–1.2s) | Normal dwell 최소/최대 명시 override(ms) |
+| `--live-overlap-turbo-grace-ms` | `60.0` | Turbo crisis/pack grace 상한(ms, 하드 캡 80ms) |
+| `--live-overlap-fallback-timeout-ms` | `40.0` | fingerprint mismatch 시 bounded short fallback 타임아웃(ms) |
 
 - 자동 회전 로그는 `artifacts/live_logs/`에 런마다 새 파일로 기록되며, 파일 수가
   20개를 초과하거나 총 크기가 50MB를 넘으면 오래된 파일부터 삭제합니다(삭제 실패는

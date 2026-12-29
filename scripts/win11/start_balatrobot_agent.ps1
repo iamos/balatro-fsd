@@ -64,7 +64,7 @@ param(
     [string]$SingleInstanceLock = "",
 
     [ValidateSet("balatrobot", "exporter")]
-    [string]$StateSource = "balatrobot",
+    [string]$StateSource = "exporter",
 
     [ValidateRange(1, 65535)]
     [int]$ExporterPort = 47830,
@@ -138,6 +138,8 @@ if ($NoAutoRestart) {
 $RepeatLastRunEnabled = (-not $NoRepeatLastRun) -and $AutoRestartEnabled
 if ($AutoRestartEnabled) {
     $AgentArgs += "--auto-restart"
+} else {
+    $AgentArgs += "--no-auto-restart"
 }
 if ($RepeatLastRunEnabled) {
     $AgentArgs += "--repeat-last-run"
@@ -173,8 +175,8 @@ if ($LogJsonl) {
     $AgentArgs += @("--log-jsonl", $LogJsonl)
 }
 $AgentArgs += @("--state-source", $StateSource)
+$AgentArgs += @("--exporter-port", "$ExporterPort")
 if ($StateSource -eq "exporter") {
-    $AgentArgs += @("--exporter-port", "$ExporterPort")
     if ($ExporterFallbackPath) {
         $AgentArgs += @("--exporter-fallback-path", $ExporterFallbackPath)
     }

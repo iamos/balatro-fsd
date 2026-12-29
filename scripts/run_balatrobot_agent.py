@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import importlib
 import json
 import math
 import os
@@ -51,10 +52,25 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     snapshot_pack_cards,
     terminal_outcome_for_gamestate,
 )
+from balatro_fsd.bridge.balatrobot_adapter import (
+    SHOP_REROLL_CAP,
+    apply_shop_reroll_guard,
+)
 from balatro_fsd.bridge.live_state_source import (
     STATE_SOURCE_EXPORTER,
     LiveStateSource,
     LiveStateUnavailableError,
+)
+from balatro_fsd.bridge.player_view_adapter import (
+    extract_fsd_meta,
+    sanitize_public_player_view,
+)
+from balatro_fsd.live.overlap_scheduler import (
+    DEFAULT_DWELL_WINDOWS_S,
+    OverlapPimcScheduler,
+    OverlapSchedulerConfig,
+    normalize_pacing_mode,
+    resolve_pacing_mode,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
 from balatro_fsd.strategy.combat_physics import compute_physics_probe_py
@@ -464,6 +480,93 @@ def build_parser() -> argparse.ArgumentParser:
             "atomic fallback file) used for public-state snapshot rollouts."
         ),
     )
+    parser.add_argument(
+        "--pacing",
+        choices=["normal", "turbo"],
+        default=None,
+        help=(
+            "Execution pacing preset for live overlap PIMC and telemetry: normal "
+            "(dwell-min padding + max-dwell background budget) or turbo (zero extra "
+            "wait; bounded <=80ms pack/crisis grace). Effective precedence: "
+            "HUD/exporter override > CLI (--pacing/--turbo) > default normal."
+        ),
+    )
+    parser.add_argument(
+        "--turbo",
+        action="store_true",
+        default=False,
+        help="Convenience alias for --pacing turbo (explicit --pacing still wins).",
+    )
+    parser.add_argument(
+        "--live-overlap-pimc",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable opt-in animation-overlapped anytime PIMC using exporter fsd_meta "
+            "readiness edges and the native AnytimePimcSession (default: off; legacy "
+            "synchronous policy/--live-pimc path is preserved)."
+        ),
+    )
+    parser.add_argument(
+        "--live-overlap-chunk-size",
+        type=int,
+        default=4,
+        help="Anytime PIMC candidate-world rollouts per chunk (default: 4).",
+    )
+    parser.add_argument(
+        "--live-overlap-max-chunks",
+        type=int,
+        default=32,
+        help="Anytime PIMC max background chunks per state (default: 32).",
+    )
+    parser.add_argument(
+        "--live-overlap-candidates-m",
+        type=int,
+        default=24,
+        help="Top-M policy candidates passed to overlap PIMC (default: 24).",
+    )
+    parser.add_argument(
+        "--live-overlap-worlds-k",
+        type=int,
+        default=16,
+        help="Paired-CRN rollout worlds per candidate for overlap PIMC (default: 16).",
+    )
+    parser.add_argument(
+        "--live-overlap-early-stop-margin",
+        type=float,
+        default=0.02,
+        help="Anytime PIMC early-stop top1-top2 margin (default: 0.02).",
+    )
+    parser.add_argument(
+        "--live-overlap-normal-dwell-min-ms",
+        type=float,
+        default=None,
+        help="Optional Normal pacing minimum dwell pad override in ms (default: phase map).",
+    )
+    parser.add_argument(
+        "--live-overlap-normal-dwell-max-ms",
+        type=float,
+        default=None,
+        help=(
+            "Optional Normal pacing maximum background dwell budget override in ms "
+            "(default: phase map)."
+        ),
+    )
+    parser.add_argument(
+        "--live-overlap-turbo-grace-ms",
+        type=float,
+        default=60.0,
+        help=(
+            "Turbo crisis/pack grace cap in ms (default: 60; hard-capped at 80ms "
+            "by the scheduler)."
+        ),
+    )
+    parser.add_argument(
+        "--live-overlap-fallback-timeout-ms",
+        type=float,
+        default=40.0,
+        help="Bounded short PIMC fallback timeout on fingerprint mismatch in ms (default: 40).",
+    )
     return parser
 
 
@@ -724,6 +827,295 @@ def _read_live_pimc_player_view(path: str | None) -> str | None:
         return text if text.strip() else None
     except (OSError, UnicodeDecodeError):
         return None
+
+
+def _resolve_cli_pacing(args: argparse.Namespace) -> str:
+    """Resolve CLI pacing: explicit --pacing wins, else --turbo alias, else normal."""
+    explicit = normalize_pacing_mode(getattr(args, "pacing", None))
+    if explicit is not None:
+        return explicit
+    if bool(getattr(args, "turbo", False)):
+        return "turbo"
+    return "normal"
+
+
+def _build_overlap_dwell_windows(args: argparse.Namespace) -> dict[str, tuple[float, float]]:
+    """Return phase dwell (min_s, max_s) map with optional CLI ms overrides."""
+    windows: dict[str, tuple[float, float]] = {
+        str(phase): (float(bounds[0]), float(bounds[1]))
+        for phase, bounds in DEFAULT_DWELL_WINDOWS_S.items()
+    }
+    min_raw = getattr(args, "live_overlap_normal_dwell_min_ms", None)
+    max_raw = getattr(args, "live_overlap_normal_dwell_max_ms", None)
+    min_s = None if min_raw is None else max(0.0, float(min_raw) / 1000.0)
+    max_s = None if max_raw is None else max(0.0, float(max_raw) / 1000.0)
+    if min_s is None and max_s is None:
+        return windows
+    for phase, (low, high) in list(windows.items()):
+        new_low = low if min_s is None else min_s
+        new_high = high if max_s is None else max_s
+        if new_high < new_low:
+            new_high = new_low
+        windows[phase] = (new_low, new_high)
+    return windows
+
+
+def _load_native_anytime_symbols() -> tuple[Any, Any, str | None]:
+    """Lazily load Worker-1 native AnytimePimcSession/PimcCancelHandle.
+
+    Returns ``(session_cls, cancel_cls, error_reason)``; never raises so the
+    live runner can gracefully degrade when the compiled extension predates the
+    anytime PIMC feature.
+    """
+    try:
+        native = importlib.import_module("balatro_fsd._native")
+    except Exception as exc:  # noqa: BLE001 - optional extension
+        return None, None, f"native_import_error:{type(exc).__name__}: {exc}"
+    session_cls = getattr(native, "AnytimePimcSession", None)
+    cancel_cls = getattr(native, "PimcCancelHandle", None)
+    if session_cls is None:
+        return None, cancel_cls, "native_symbol_missing:AnytimePimcSession"
+    return session_cls, cancel_cls, None
+
+
+def _make_overlap_session_factory(session_cls: Any, obs_version: str) -> Callable[[], Any]:
+    obs_version_text = str(obs_version or "")
+
+    def _factory() -> Any:
+        if obs_version_text:
+            try:
+                return session_cls(
+                    obs_version=obs_version_text,
+                    seed_max_index=1999,
+                    rayon_threads=1,
+                )
+            except TypeError:
+                try:
+                    return session_cls(obs_version_text, 1999, 1)
+                except TypeError:
+                    pass
+        return session_cls()
+
+    return _factory
+
+
+def _make_overlap_cancel_factory(cancel_cls: Any) -> Callable[[], Any]:
+    if cancel_cls is None:
+        def _none() -> Any:
+            return None
+
+        return _none
+
+    def _factory() -> Any:
+        return cancel_cls()
+
+    return _factory
+
+
+def _build_overlap_obs_payload(
+    player_view: Mapping[str, Any],
+    candidates: list[Any],
+    *,
+    args: argparse.Namespace,
+    decision_index: int = 0,
+) -> tuple[dict[str, Any], list[bool]]:
+    """Build Worker-1 anytime PIMC public obs_payload + candidate legal_mask."""
+    sanitized_view = sanitize_public_player_view(player_view)
+    candidate_specs: list[dict[str, int]] = []
+    for candidate in candidates:
+        candidate_specs.append(
+            {
+                "action_type": int(getattr(candidate, "action_type", 0)),
+                "entity_slot": int(getattr(candidate, "entity_slot", 0)),
+                "card_mask": int(getattr(candidate, "card_mask", 0)),
+                "target_mask": int(getattr(candidate, "target_mask", 0)),
+            }
+        )
+    payload: dict[str, Any] = {
+        "snapshot": sanitized_view,
+        "mode": "auto",
+        "candidates": candidate_specs,
+        "worlds_per_candidate": int(getattr(args, "live_overlap_worlds_k", 16)),
+        "max_play_actions": int(getattr(args, "live_pimc_max_play_actions", 4)),
+        "max_steps": int(getattr(args, "live_pimc_max_steps", 48)),
+        "seed_index": 0,
+        "decision_index": int(decision_index),
+    }
+    legal_mask = [True for _ in candidate_specs]
+    return payload, legal_mask
+
+
+def _overlap_action_from_best(
+    best: Any,
+    candidates: list[Any],
+) -> list[Any] | None:
+    """Map Worker-1/scheduler best_action (index/pointer/action) to an action list."""
+    if isinstance(best, bool):
+        return None
+    if isinstance(best, int):
+        if 0 <= best < len(candidates):
+            return list(candidates[best].action)
+        return None
+    if isinstance(best, Mapping):
+        if "action" in best and isinstance(best.get("action"), (list, tuple)):
+            return list(best["action"])
+        if all(
+            key in best
+            for key in ("action_type", "entity_slot", "card_mask", "target_mask")
+        ):
+            try:
+                target = (
+                    int(best["action_type"]),
+                    int(best["entity_slot"]),
+                    int(best["card_mask"]),
+                    int(best["target_mask"]),
+                )
+            except (TypeError, ValueError):
+                target = None
+            if target is not None:
+                for candidate in candidates:
+                    key = (
+                        int(getattr(candidate, "action_type", -1)),
+                        int(getattr(candidate, "entity_slot", -1)),
+                        int(getattr(candidate, "card_mask", -1)),
+                        int(getattr(candidate, "target_mask", -1)),
+                    )
+                    if key == target:
+                        return list(candidate.action)
+        return None
+    if isinstance(best, (list, tuple)):
+        if len(best) == 4 and all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in best
+        ):
+            target = tuple(int(item) for item in best)
+            for candidate in candidates:
+                key = (
+                    int(getattr(candidate, "action_type", -1)),
+                    int(getattr(candidate, "entity_slot", -1)),
+                    int(getattr(candidate, "card_mask", -1)),
+                    int(getattr(candidate, "target_mask", -1)),
+                )
+                if key == target:
+                    return list(candidate.action)
+            return None
+        if best and isinstance(best[0], str):
+            return list(best)
+    return None
+
+
+def _map_overlap_scheduler_decision(
+    scheduler_decision: Any,
+    *,
+    candidates: list[Any],
+    baseline: ActionDecision,
+    snapshot: Mapping[str, Any],
+    policy: Any,
+) -> ActionDecision:
+    """Map a scheduler decision back to a validated-later ActionDecision."""
+    status = str(getattr(scheduler_decision, "status", ""))
+    extra = getattr(scheduler_decision, "extra", None)
+    fallback_ran = bool(isinstance(extra, Mapping) and extra.get("fallback_ran"))
+    best = getattr(scheduler_decision, "best_action", None)
+    mapped_action: list[Any] | None = None
+    if status == "ready" or (status == "fallback" and fallback_ran):
+        mapped_action = _overlap_action_from_best(best, candidates)
+    elif status == "fallback":
+        mapped_action = _overlap_action_from_best(best, [])
+    if mapped_action is None:
+        return baseline
+    phase = str(snapshot.get("phase") or "")
+    if mapped_action and str(mapped_action[0]) == "Reroll":
+        try:
+            rerolls = int(getattr(policy, "rerolls_this_shop", 0) or 0)
+        except (TypeError, ValueError):
+            rerolls = 0
+        guarded, _overridden = apply_shop_reroll_guard(
+            mapped_action, phase=phase, rerolls_this_shop=min(rerolls, SHOP_REROLL_CAP)
+        )
+        if guarded is not None:
+            mapped_action = list(guarded)
+    source = str(getattr(baseline, "source", "") or "")
+    overlap_source = f"{source}:overlap_pimc" if source else "overlap_pimc"
+    return ActionDecision(
+        schema_version=baseline.schema_version,
+        mode=baseline.mode,
+        should_execute=baseline.should_execute,
+        action=list(mapped_action),
+        proposals=list(baseline.proposals),
+        expected_score=baseline.expected_score,
+        p_win=baseline.p_win,
+        latency_ms=baseline.latency_ms,
+        source=overlap_source,
+    )
+
+
+def _overlap_decision_telemetry(
+    scheduler_decision: Any,
+    *,
+    fallback_pacing: str,
+    default_status: str,
+) -> dict[str, Any]:
+    """Return additive JSONL telemetry fields from a SchedulerDecision."""
+    if scheduler_decision is None:
+        return {
+            "pacing_mode": fallback_pacing,
+            "anim_overlap_ms": 0.0,
+            "dwell_pad_ms": 0.0,
+            "overlap_pimc_status": default_status,
+            "overlap_pimc_fallback_reason": None,
+            "overlap_pimc_skip_reason": None,
+            "overlap_pimc_chunks": 0,
+            "overlap_pimc_early_stopped": False,
+            "overlap_pimc_cancelled": False,
+            "overlap_pimc_fingerprint_mismatch": False,
+            "overlap_pimc_rollouts": 0,
+            "overlap_pimc_join_wait_ms": 0.0,
+        }
+    pacing = normalize_pacing_mode(getattr(scheduler_decision, "pacing_mode", None))
+    extra = getattr(scheduler_decision, "extra", None)
+    data: dict[str, Any] = {
+        "pacing_mode": pacing or fallback_pacing,
+        "anim_overlap_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "anim_overlap_ms", 0.0)), 3
+        ),
+        "dwell_pad_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "dwell_pad_ms", 0.0)), 3
+        ),
+        "overlap_pimc_status": str(getattr(scheduler_decision, "status", default_status)),
+        "overlap_pimc_fallback_reason": getattr(
+            scheduler_decision, "fallback_reason", None
+        ),
+        "overlap_pimc_skip_reason": getattr(scheduler_decision, "skip_reason", None),
+        "overlap_pimc_chunks": int(getattr(scheduler_decision, "pimc_chunks", 0) or 0),
+        "overlap_pimc_early_stopped": bool(
+            getattr(scheduler_decision, "pimc_early_stopped", False)
+        ),
+        "overlap_pimc_cancelled": bool(
+            getattr(scheduler_decision, "pimc_cancelled", False)
+        ),
+        "overlap_pimc_fingerprint_mismatch": bool(
+            getattr(scheduler_decision, "fingerprint_mismatch", False)
+        ),
+        "overlap_pimc_rollouts": int(
+            getattr(scheduler_decision, "rollouts_done", 0) or 0
+        ),
+        "overlap_pimc_join_wait_ms": round(
+            _safe_nonneg_ms(getattr(scheduler_decision, "join_wait_ms", 0.0)), 3
+        ),
+    }
+    fingerprint = getattr(scheduler_decision, "fingerprint", None)
+    if isinstance(fingerprint, str) and fingerprint:
+        data["overlap_pimc_fingerprint"] = fingerprint[:128]
+    compute_tier = (
+        extra.get("compute_tier") if isinstance(extra, Mapping) else None
+    )
+    if isinstance(compute_tier, str) and compute_tier:
+        data["overlap_pimc_tier"] = compute_tier
+    error = getattr(scheduler_decision, "error", None)
+    if isinstance(error, str) and error:
+        data["overlap_pimc_error"] = error[:256]
+    return data
 
 
 def _safe_nonneg_ms(value: Any) -> float:
@@ -1865,6 +2257,45 @@ def run_agent(argv: list[str] | None = None) -> int:
             if int(args.live_pimc_max_steps) < 1:
                 parser.error("--live-pimc-max-steps must be >= 1")
 
+        if bool(getattr(args, "live_overlap_pimc", False)):
+            if int(args.live_overlap_chunk_size) < 1:
+                parser.error("--live-overlap-chunk-size must be >= 1")
+            if int(args.live_overlap_max_chunks) < 1:
+                parser.error("--live-overlap-max-chunks must be >= 1")
+            if int(args.live_overlap_candidates_m) < 1:
+                parser.error("--live-overlap-candidates-m must be >= 1")
+            if int(args.live_overlap_worlds_k) < 1:
+                parser.error("--live-overlap-worlds-k must be >= 1")
+            if (
+                int(args.live_overlap_candidates_m)
+                * int(args.live_overlap_worlds_k)
+                > 8192
+            ):
+                parser.error(
+                    "--live-overlap-candidates-m * --live-overlap-worlds-k must be <= 8192"
+                )
+            _validate_float_arg(
+                "--live-overlap-early-stop-margin",
+                args.live_overlap_early_stop_margin,
+                positive=False,
+            )
+            for flag, value in (
+                ("--live-overlap-normal-dwell-min-ms", args.live_overlap_normal_dwell_min_ms),
+                ("--live-overlap-normal-dwell-max-ms", args.live_overlap_normal_dwell_max_ms),
+            ):
+                if value is not None:
+                    _validate_float_arg(flag, float(value), positive=False)
+            _validate_float_arg(
+                "--live-overlap-turbo-grace-ms",
+                args.live_overlap_turbo_grace_ms,
+                positive=False,
+            )
+            _validate_float_arg(
+                "--live-overlap-fallback-timeout-ms",
+                args.live_overlap_fallback_timeout_ms,
+                positive=False,
+            )
+
         _validate_float_arg("--delay-ms", args.delay_ms, positive=False)
         _validate_float_arg("--timeout-s", args.timeout_s, positive=True)
         _validate_float_arg("--ui-retry-wait-ms", args.ui_retry_wait_ms, positive=False)
@@ -2022,6 +2453,69 @@ def _run_agent_locked(
                 flush=True,
             )
 
+    cli_pacing = _resolve_cli_pacing(args)
+    live_overlap_scheduler: Any = None
+    live_overlap_requested = bool(getattr(args, "live_overlap_pimc", False))
+    live_overlap_disabled_reason: str | None = None
+    if live_overlap_requested:
+        if str(getattr(args, "state_source", "balatrobot")) != STATE_SOURCE_EXPORTER:
+            live_overlap_disabled_reason = "state_source_not_exporter"
+        else:
+            session_cls, cancel_cls, native_error = _load_native_anytime_symbols()
+            if session_cls is None:
+                live_overlap_disabled_reason = native_error or "native_symbol_missing"
+            else:
+                try:
+                    overlap_config = OverlapSchedulerConfig(
+                        pacing_mode=cli_pacing,
+                        chunk_size=int(args.live_overlap_chunk_size),
+                        max_chunks=int(args.live_overlap_max_chunks),
+                        early_stop_margin=float(args.live_overlap_early_stop_margin),
+                        fallback_chunk_size=1,
+                        fallback_max_chunks=2,
+                        fallback_timeout_ms=float(args.live_overlap_fallback_timeout_ms),
+                        cancel_join_timeout_s=0.01,
+                        turbo_crisis_grace_ms=float(args.live_overlap_turbo_grace_ms),
+                        dwell_windows_s=_build_overlap_dwell_windows(args),
+                    )
+                    live_overlap_scheduler = OverlapPimcScheduler(
+                        overlap_config,
+                        session_factory=_make_overlap_session_factory(
+                            session_cls, str(getattr(policy, "obs_version", "") or "")
+                        ),
+                        cancel_handle_factory=_make_overlap_cancel_factory(cancel_cls),
+                    )
+                except Exception as exc:  # noqa: BLE001 - optional feature must degrade
+                    live_overlap_disabled_reason = (
+                        f"overlap_init_error:{type(exc).__name__}: {exc}"
+                    )
+                    live_overlap_scheduler = None
+        if live_overlap_scheduler is not None:
+            print(
+                "[balatrobot] live_overlap_pimc=on "
+                f"pacing={cli_pacing} "
+                f"chunk_size={int(args.live_overlap_chunk_size)} "
+                f"max_chunks={int(args.live_overlap_max_chunks)} "
+                f"candidates_m={int(args.live_overlap_candidates_m)} "
+                f"worlds_k={int(args.live_overlap_worlds_k)} "
+                "turbo_grace_ms="
+                f"{min(80.0, max(0.0, float(args.live_overlap_turbo_grace_ms))):.1f}",
+                flush=True,
+            )
+            if live_pimc_enabled:
+                print(
+                    "[balatrobot] note: --live-pimc also enabled; overlap PIMC path "
+                    "takes precedence while active.",
+                    flush=True,
+                )
+        else:
+            print(
+                "[balatrobot] live_overlap_pimc=fallback "
+                f"reason={live_overlap_disabled_reason or 'unavailable'} "
+                f"pacing={cli_pacing}",
+                flush=True,
+            )
+
     state_translator = StateTranslator()
     action_translator = ActionTranslator()
     step = 0
@@ -2058,6 +2552,17 @@ def _run_agent_locked(
     last_model_ms = 0.0
     last_pimc_ms = 0.0
     last_pimc_status = "-"
+    hud_pacing_override: str | None = None
+    last_pacing_mode = cli_pacing
+    last_anim_overlap_ms = 0.0
+    last_dwell_pad_ms = 0.0
+    last_overlap_extra: dict[str, Any] = {}
+    last_overlap_pimc_status = (
+        "on"
+        if live_overlap_scheduler is not None
+        else ("fallback" if live_overlap_requested else "off")
+    )
+    overlap_payload_cache: dict[str, Any] = {}
     last_rpc_ms = 0.0
     last_phase = "-"
     last_ante = 1
@@ -2188,17 +2693,44 @@ def _run_agent_locked(
         last_hud_write_at = now_mono
 
     def _sync_hud_control() -> None:
-        nonlocal paused, auto_restart, last_control_token
+        nonlocal paused, auto_restart, last_control_token, hud_pacing_override
         ctrl = read_hud_control_cached(hud_control_path, control_cache)
         if not ctrl:
             return
         token = ctrl.get("seq", ctrl.get("updated_at"))
         if "paused" in ctrl and isinstance(ctrl["paused"], bool):
             paused = bool(ctrl["paused"])
+        pacing = normalize_pacing_mode(ctrl.get("pacing"))
+        if pacing is not None:
+            hud_pacing_override = pacing
         if token is None or token != last_control_token:
             last_control_token = token
             if "auto_restart" in ctrl and isinstance(ctrl["auto_restart"], bool):
                 auto_restart = bool(ctrl["auto_restart"])
+
+    def _effective_pacing_for(
+        fsd_meta: Mapping[str, Any] | None,
+    ) -> tuple[str, str | None]:
+        override: str | None = None
+        if isinstance(fsd_meta, Mapping):
+            override = normalize_pacing_mode(fsd_meta.get("pacing_mode_override"))
+        if override is None:
+            override = hud_pacing_override
+        return resolve_pacing_mode(override, cli_pacing, "normal"), override
+
+    def _overlap_record_fields() -> dict[str, Any]:
+        fields: dict[str, Any] = {
+            "pacing_mode": last_pacing_mode,
+            "anim_overlap_ms": round(_safe_nonneg_ms(last_anim_overlap_ms), 3),
+            "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
+            "overlap_pimc_status": last_overlap_pimc_status,
+        }
+        for key, value in last_overlap_extra.items():
+            if key in fields:
+                continue
+            if value is None or isinstance(value, (bool, int, float, str)):
+                fields[key] = value
+        return fields
 
     def _wait_status() -> str:
         if paused:
@@ -2818,6 +3350,10 @@ def _run_agent_locked(
             if live_pimc_enabled
             else 0.0,
             "pimc_status": str(pimc_status) if live_pimc_enabled else "-",
+            "pacing_mode": last_pacing_mode,
+            "anim_overlap_ms": round(_safe_nonneg_ms(last_anim_overlap_ms), 3),
+            "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
+            "overlap_pimc_status": last_overlap_pimc_status,
             "infer_ms": _rounded_ms_or_none(infer_ms),
             "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
             "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
@@ -3306,6 +3842,43 @@ def _run_agent_locked(
                     exporter_round_eval_ready = bool(
                         sample_view.get("round_eval_ready")
                     )
+            state_fsd_meta: dict[str, Any] | None = None
+            if state_sample is not None:
+                sample_meta = getattr(state_sample, "fsd_meta", None)
+                if isinstance(sample_meta, Mapping):
+                    state_fsd_meta = dict(sample_meta)
+                else:
+                    sample_view_for_meta = getattr(state_sample, "player_view", None)
+                    if isinstance(sample_view_for_meta, Mapping):
+                        extracted_meta = extract_fsd_meta(sample_view_for_meta)
+                        if extracted_meta is not None:
+                            state_fsd_meta = extracted_meta
+            effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
+            last_pacing_mode = effective_pacing
+            last_anim_overlap_ms = 0.0
+            last_dwell_pad_ms = 0.0
+            last_overlap_extra = {}
+            if live_overlap_scheduler is not None:
+                if isinstance(state_fsd_meta, Mapping):
+                    last_overlap_pimc_status = "on"
+                else:
+                    last_overlap_pimc_status = "fallback_no_fsd_meta"
+                    last_overlap_extra = {
+                        "overlap_pimc_fallback_reason": "no_fsd_meta"
+                    }
+                    try:
+                        if live_overlap_scheduler.has_active_job:
+                            live_overlap_scheduler.reset()
+                    except Exception:  # noqa: BLE001 - degrade safely
+                        pass
+            elif live_overlap_requested:
+                last_overlap_pimc_status = "fallback"
+                last_overlap_extra = {
+                    "overlap_pimc_fallback_reason": live_overlap_disabled_reason
+                    or "overlap_unavailable"
+                }
+            else:
+                last_overlap_pimc_status = "off"
             if phase_now == "round_eval":
                 cash_block_reason: str | None = None
                 cash_key = (last_ante, last_round)
@@ -3343,6 +3916,7 @@ def _run_agent_locked(
                             "step_total_ms": _rounded_ms_or_none(
                                 _elapsed_ms(t_step0)
                             ),
+                            **_overlap_record_fields(),
                         },
                     )
                     if args.dry_run:
@@ -3715,12 +4289,167 @@ def _run_agent_locked(
             model_ms = 0.0
             pimc_ms = 0.0
             pimc_status = "-"
+            overlap_pending = False
             try:
                 t_inf0 = time.perf_counter()
                 t_probe0 = time.perf_counter()
                 physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
                 probe_ms = _safe_nonneg_ms((time.perf_counter() - t_probe0) * 1000.0)
-                if live_pimc_controller is not None:
+                overlap_active_step = (
+                    live_overlap_scheduler is not None
+                    and isinstance(state_fsd_meta, Mapping)
+                    and isinstance(getattr(state_sample, "player_view", None), Mapping)
+                )
+                overlap_cache_hit = False
+                if overlap_active_step:
+                    player_view = state_sample.player_view
+                    fp_key = str(state_fsd_meta.get("state_fingerprint") or "")
+                    if not fp_key:
+                        fp_key = _gamestate_fingerprint(snapshot)
+                    cached = overlap_payload_cache
+                    overlap_cache_hit = bool(
+                        isinstance(cached, Mapping)
+                        and cached.get("key") == fp_key
+                        and cached.get("phase") == phase_now
+                        and cached.get("obs_payload") is not None
+                    )
+                    if not overlap_cache_hit:
+                        baseline = None
+                        candidates: list[Any] = []
+                        method = getattr(policy, "decide_with_pimc_candidates", None)
+                        if callable(method):
+                            try:
+                                candidate_raw = method(
+                                    snapshot,
+                                    mask,
+                                    mode=OperationMode.FSD,
+                                    combat=None,
+                                    physics_hint=physics_hint,
+                                    probe_detail=probe_detail,
+                                    max_candidates=int(args.live_overlap_candidates_m),
+                                )
+                                if (
+                                    isinstance(candidate_raw, tuple)
+                                    and len(candidate_raw) == 2
+                                ):
+                                    baseline = candidate_raw[0]
+                                    candidates = list(candidate_raw[1] or [])
+                            except Exception:
+                                baseline = None
+                                candidates = []
+                        if baseline is None:
+                            baseline = policy.decide(
+                                snapshot,
+                                mask,
+                                mode=OperationMode.FSD,
+                                combat=None,
+                                physics_hint=physics_hint,
+                                probe_detail=probe_detail,
+                            )
+                        policy_timing_snapshot = getattr(
+                            policy, "last_timing_info", None
+                        )
+                        cached = {
+                            "key": fp_key,
+                            "phase": phase_now,
+                            "baseline": baseline,
+                            "candidates": candidates,
+                            "obs_payload": None,
+                            "legal_mask": None,
+                            "policy_timing": (
+                                dict(policy_timing_snapshot)
+                                if isinstance(policy_timing_snapshot, Mapping)
+                                else None
+                            ),
+                        }
+                        if candidates:
+                            try:
+                                obs_payload, legal_mask = _build_overlap_obs_payload(
+                                    player_view,
+                                    candidates,
+                                    args=args,
+                                )
+                                cached["obs_payload"] = obs_payload
+                                cached["legal_mask"] = legal_mask
+                            except Exception:
+                                cached["obs_payload"] = None
+                                cached["legal_mask"] = None
+                        overlap_payload_cache = cached
+                    baseline = cached["baseline"]
+                    candidates = cached["candidates"]
+                    obs_payload = cached["obs_payload"]
+                    legal_mask = cached["legal_mask"]
+                    if obs_payload is None or not candidates:
+                        decision = baseline
+                        last_overlap_pimc_status = "fallback_no_candidates"
+                        last_overlap_extra = {
+                            "overlap_pimc_fallback_reason": "no_candidates"
+                        }
+                    else:
+                        scheduler_decision = None
+                        try:
+                            scheduler_decision = live_overlap_scheduler.on_public_state(
+                                snapshot,
+                                obs_payload,
+                                legal_mask,
+                                fsd_meta=state_fsd_meta,
+                                metadata=(
+                                    {"pacing_mode_override": hud_pacing_override}
+                                    if hud_pacing_override is not None
+                                    else None
+                                ),
+                                pacing_mode=effective_pacing,
+                                fallback_action=(
+                                    list(baseline.action)
+                                    if getattr(baseline, "action", None) is not None
+                                    else None
+                                ),
+                            )
+                        except Exception as exc:  # noqa: BLE001 - degrade safely
+                            last_overlap_pimc_status = "error"
+                            overlap_error = f"{type(exc).__name__}: {exc}"
+                            last_overlap_extra = {"overlap_pimc_error": overlap_error[:256]}
+                            print(
+                                "[balatrobot] overlap PIMC scheduler error "
+                                f"(non-fatal): {overlap_error}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            decision = baseline
+                        else:
+                            overlap_telemetry = _overlap_decision_telemetry(
+                                scheduler_decision,
+                                fallback_pacing=effective_pacing,
+                                default_status="on",
+                            )
+                            last_pacing_mode = str(
+                                overlap_telemetry.get("pacing_mode") or effective_pacing
+                            )
+                            last_anim_overlap_ms = _safe_nonneg_ms(
+                                overlap_telemetry.get("anim_overlap_ms", 0.0)
+                            )
+                            last_dwell_pad_ms = _safe_nonneg_ms(
+                                overlap_telemetry.get("dwell_pad_ms", 0.0)
+                            )
+                            last_overlap_pimc_status = str(
+                                overlap_telemetry.get("overlap_pimc_status") or "on"
+                            )
+                            last_overlap_extra = dict(overlap_telemetry)
+                            scheduler_status = str(
+                                getattr(scheduler_decision, "status", "")
+                            )
+                            if scheduler_status in ("pending", "idle"):
+                                overlap_pending = True
+                                decision = baseline
+                            else:
+                                decision = _map_overlap_scheduler_decision(
+                                    scheduler_decision,
+                                    candidates=candidates,
+                                    baseline=baseline,
+                                    snapshot=snapshot,
+                                    policy=policy,
+                                )
+                elif live_pimc_controller is not None:
                     explicit_player_view_path = getattr(
                         args, "live_pimc_player_view_path", None
                     )
@@ -3781,7 +4510,9 @@ def _run_agent_locked(
                         probe_detail=probe_detail,
                     )
                 policy_timing = getattr(policy, "last_timing_info", None)
-                if isinstance(policy_timing, Mapping):
+                if isinstance(policy_timing, Mapping) and not (
+                    overlap_active_step and overlap_cache_hit
+                ):
                     subset_ms = _safe_nonneg_ms(policy_timing.get("subset_ms", 0.0))
                     model_ms = _safe_nonneg_ms(policy_timing.get("model_ms", 0.0))
                     probe_ms = max(
@@ -3812,6 +4543,7 @@ def _run_agent_locked(
                 if live_pimc_enabled:
                     inference_error_record["pimc_ms"] = round(pimc_ms, 3)
                     inference_error_record["pimc_status"] = pimc_status
+                inference_error_record.update(_overlap_record_fields())
                 _append_jsonl(args.log_jsonl, inference_error_record)
                 if live_log is not None:
                     live_log.write_error(
@@ -3833,6 +4565,30 @@ def _run_agent_locked(
                     )
                 exit_code = 1
                 break
+
+            if overlap_pending:
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": summary,
+                        "action": None,
+                        "wait": "overlap_pimc_pending",
+                        "phase": phase_now,
+                        "infer_ms": _rounded_ms_or_none(inference_ms),
+                        "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
+                        "action_rpc_ms": None,
+                        "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
+                        "dry_run": bool(args.dry_run),
+                        **_overlap_record_fields(),
+                    },
+                )
+                if args.dry_run:
+                    break
+                if args.mode != "auto" and args.delay_ms > 0:
+                    time.sleep(float(args.delay_ms) / 1000.0)
+                continue
 
             model_target_info = getattr(policy, "last_card_target_info", None)
             if isinstance(model_target_info, Mapping):
@@ -3920,6 +4676,7 @@ def _run_agent_locked(
                             "dry_run": bool(args.dry_run),
                             "error": note,
                             "ui_retry": no_action_ui_retry,
+                            **_overlap_record_fields(),
                             **(
                                 {
                                     "pimc_ms": round(pimc_ms, 3),
@@ -4100,6 +4857,7 @@ def _run_agent_locked(
                             "last_deck": last_deck,
                             "last_stake": last_stake,
                             "repeat_last_run": repeat_last_run,
+                            **_overlap_record_fields(),
                             **(
                                 {
                                     "pimc_ms": round(pimc_ms, 3),
@@ -4450,6 +5208,7 @@ def _run_agent_locked(
                         "last_deck": last_deck,
                         "last_stake": last_stake,
                         "repeat_last_run": repeat_last_run,
+                        **_overlap_record_fields(),
                         **(
                             {
                                 "pimc_ms": round(pimc_ms, 3),
@@ -4676,6 +5435,11 @@ def _run_agent_locked(
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130
     finally:
+        if live_overlap_scheduler is not None:
+            try:
+                live_overlap_scheduler.close()
+            except Exception:  # noqa: BLE001 - best-effort cleanup
+                pass
         if live_log is not None:
             live_log.close()
         live_state_source.close()

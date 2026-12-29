@@ -103,6 +103,15 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   top-level `win_verified` are normalized: raw `G.GAME.won=true` on an Ante-8
   boss loss becomes `false`/`false`, while a genuine win observed before
   `game_over` or Endless `ante >= win_ante + 1` is latched as `true`.
+- **Public readiness side-channel (`fsd_meta`)**: top-level `fsd_meta` carries
+  `phase_ready`, `anim_idle`, `state_fingerprint`, `pacing_mode_override`
+  (from throttled `fsd_hud_control.json` `pacing`, null/omitted when absent or
+  malformed), `state_complete`, `controller_locked`, queue/card counts, and
+  `round_eval_ready`. `state_fingerprint` hashes public state only (face-down
+  cards contribute only a public back marker). Legacy `round_eval_ready` and
+  `win_verified` remain top-level, and `fsd_meta` is never required by older
+  consumers. Readiness false->true edges (`phase_ready`/`anim_idle`) trigger a
+  bounded 0.1s urgent push.
 - **Diagnostic log**: `fsd_exporter_diag.log` (same mod dir / fallback dir) is
   appended only on phase transitions or a 10s heartbeat (never per frame), with
   `timestamp`, `phase`, `ante`, `round`, `fps`, `lua_kb`, and
