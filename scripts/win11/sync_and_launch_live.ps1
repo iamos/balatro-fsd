@@ -592,18 +592,354 @@ function Test-ProcessAlive {
     }
 }
 
+function Get-ProcessIdentity {
+    param([int]$ProcessId)
+    $result = @{
+        Alive = $false
+        Name = ""
+        CommandLine = ""
+        CommandLineKnown = $false
+        NameKnown = $false
+    }
+    if ($ProcessId -le 0) {
+        return $result
+    }
+    if (-not (Test-ProcessAlive -ProcessId $ProcessId)) {
+        return $result
+    }
+    $result.Alive = $true
+    try {
+        $cim = Get-CimInstance -ClassName Win32_Process -Filter ("ProcessId = " + $ProcessId) -ErrorAction Stop
+        if ($null -ne $cim) {
+            if ($cim.PSObject.Properties.Name -contains "Name") {
+                $result.Name = [string]$cim.Name
+                $result.NameKnown = ($result.Name.Length -gt 0)
+            }
+            if ($cim.PSObject.Properties.Name -contains "CommandLine") {
+                $result.CommandLine = [string]$cim.CommandLine
+                $result.CommandLineKnown = ($result.CommandLine.Length -gt 0)
+            }
+        }
+    } catch {
+        # CIM may be unavailable/denied; fall back to process name only below.
+    }
+    if ((-not $result.NameKnown) -or (-not $result.CommandLineKnown)) {
+        try {
+            $proc = Get-Process -Id $ProcessId -ErrorAction Stop
+            if ($null -ne $proc) {
+                if (-not $result.NameKnown) {
+                    $procName = [string]$proc.ProcessName
+                    if ($procName.Length -gt 0) {
+                        $result.Name = $procName
+                        $result.NameKnown = $true
+                    }
+                }
+            }
+        } catch {
+            # Process exited or inaccessible; identity remains unknown.
+        }
+    }
+    return $result
+}
+
+function Test-ProcessIdentityMarker {
+    param(
+        [int]$ProcessId,
+        [string]$Marker,
+        [switch]$RequireStrong
+    )
+    $result = @{
+        Alive = $false
+        Matches = $false
+        Strong = $false
+    }
+    if (($ProcessId -le 0) -or (-not $Marker)) {
+        return $result
+    }
+    $info = Get-ProcessIdentity -ProcessId $ProcessId
+    if (-not $info.Alive) {
+        return $result
+    }
+    $result.Alive = $true
+    if ($info.CommandLineKnown -and $info.CommandLine) {
+        $result.Strong = $true
+        $result.Matches = ($info.CommandLine.IndexOf($Marker, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+        return $result
+    }
+    if ($RequireStrong) {
+        return $result
+    }
+    if ($info.NameKnown -and $info.Name) {
+        $nameLower = $info.Name.ToLowerInvariant()
+        $markerLower = $Marker.ToLowerInvariant()
+        if ($markerLower -eq "sync_and_launch_live.ps1") {
+            $result.Matches = (($nameLower -eq "powershell") -or ($nameLower -eq "pwsh") -or ($nameLower -eq "powershell.exe") -or ($nameLower -eq "pwsh.exe"))
+        } elseif ($markerLower -eq "run_balatrobot_agent.py") {
+            $result.Matches = (($nameLower -eq "python") -or ($nameLower -eq "pythonw") -or ($nameLower -like "python*"))
+        } else {
+            $result.Matches = $true
+        }
+        return $result
+    }
+    # Identity cannot be disproved; keep conservative ownership match.
+    $result.Matches = $true
+    return $result
+}
+
 function Get-LockStatus {
-    if (-not (Test-Path -LiteralPath $script:LockPath)) {
-        return @{ State = "free"; Pid = 0 }
+    param(
+        [string]$Path = "",
+        [string]$ExpectedMarker = ""
+    )
+    if (-not $Path) {
+        $Path = $script:LockPath
     }
-    $info = Get-LockInfo -Path $script:LockPath
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return @{ State = "free"; Pid = 0; Reason = "missing"; OwnerMatches = $false }
+    }
+    $info = Get-LockInfo -Path $Path
     if ($null -eq $info) {
-        return @{ State = "stale"; Pid = 0 }
+        return @{ State = "stale"; Pid = 0; Reason = "invalid-lock"; OwnerMatches = $false }
     }
-    if (Test-ProcessAlive -ProcessId $info.Pid) {
-        return @{ State = "active"; Pid = $info.Pid }
+    if (-not (Test-ProcessAlive -ProcessId $info.Pid)) {
+        return @{ State = "stale"; Pid = $info.Pid; Reason = "dead-pid"; OwnerMatches = $false }
     }
-    return @{ State = "stale"; Pid = $info.Pid }
+    if ($ExpectedMarker) {
+        $identity = Test-ProcessIdentityMarker -ProcessId $info.Pid -Marker $ExpectedMarker
+        if (-not $identity.Alive) {
+            return @{ State = "stale"; Pid = $info.Pid; Reason = "dead-pid"; OwnerMatches = $false }
+        }
+        if (-not $identity.Matches) {
+            return @{ State = "stale"; Pid = $info.Pid; Reason = "pid-reused"; OwnerMatches = $false }
+        }
+    }
+    return @{ State = "active"; Pid = $info.Pid; Reason = "active"; OwnerMatches = $true }
+}
+
+function Get-AgentLockPath {
+    param([string]$HudDirectory = "")
+    if ($HudDirectory) {
+        return (Join-Path $HudDirectory "fsd_agent.lock")
+    }
+    return (Join-Path $script:ArtifactsDir "fsd_agent.lock")
+}
+
+function Get-AgentLockStatus {
+    param([string]$Path)
+    $status = Get-LockStatus -Path $Path -ExpectedMarker "run_balatrobot_agent.py"
+    if (($status.State -eq "stale") -and ($status.Reason -eq "invalid-lock") -and (Test-Path -LiteralPath $Path)) {
+        $ageSeconds = 999
+        try {
+            $ageSeconds = ((Get-Date) - (Get-Item -LiteralPath $Path).LastWriteTime).TotalSeconds
+        } catch {
+            $ageSeconds = 999
+        }
+        if ($ageSeconds -lt 2) {
+            Start-Sleep -Milliseconds 250
+            $status = Get-LockStatus -Path $Path -ExpectedMarker "run_balatrobot_agent.py"
+        }
+    }
+    return $status
+}
+
+function Remove-AgentLockIfOwner {
+    param(
+        [string]$Path,
+        [int]$ExpectedPid
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $Path)) {
+            return $true
+        }
+        $info = Get-LockInfo -Path $Path
+        if (($null -ne $info) -and ($ExpectedPid -gt 0) -and ($info.Pid -ne $ExpectedPid)) {
+            return $false
+        }
+        if (($ExpectedPid -gt 0) -and ($null -eq $info)) {
+            return $false
+        }
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+function Stop-AgentLockOwner {
+    param(
+        [string]$AgentLockPath,
+        [int]$ProcessId
+    )
+    $result = @{
+        Stopped = $false
+        Message = ""
+    }
+    if ($ProcessId -le 0) {
+        $result.Message = "invalid agent pid"
+        return $result
+    }
+    $current = Get-LockInfo -Path $AgentLockPath
+    if (($null -eq $current) -or ($current.Pid -ne $ProcessId)) {
+        $result.Message = "agent lock is no longer owned by pid=" + $ProcessId + "; refusing to terminate"
+        return $result
+    }
+    $identity = Test-ProcessIdentityMarker -ProcessId $ProcessId -Marker "run_balatrobot_agent.py" -RequireStrong
+    if (-not $identity.Alive) {
+        $removed = Remove-AgentLockIfOwner -Path $AgentLockPath -ExpectedPid $ProcessId
+        $result.Stopped = $true
+        if ($removed) {
+            $result.Message = "recorded agent pid=" + $ProcessId + " is already gone; reclaimed stale agent lock"
+        } else {
+            $result.Message = "recorded agent pid=" + $ProcessId + " is already gone; agent lock changed before reclaim"
+        }
+        return $result
+    }
+    if (-not ($identity.Strong -and $identity.Matches)) {
+        $result.Message = "refusing to terminate pid=" + $ProcessId + ": process identity is not strongly validated as run_balatrobot_agent.py"
+        return $result
+    }
+    try {
+        Stop-Process -Id $ProcessId -Force -ErrorAction Stop
+    } catch {
+        if (Test-ProcessAlive -ProcessId $ProcessId) {
+            $result.Message = "Stop-Process failed for agent pid=" + $ProcessId + ": " + $_.Exception.Message
+            return $result
+        }
+    }
+    $deadline = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Test-ProcessAlive -ProcessId $ProcessId)) {
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if (Test-ProcessAlive -ProcessId $ProcessId) {
+        $result.Message = "agent pid=" + $ProcessId + " still alive after bounded stop wait"
+        return $result
+    }
+    $removed = Remove-AgentLockIfOwner -Path $AgentLockPath -ExpectedPid $ProcessId
+    $result.Stopped = $true
+    if ($removed) {
+        $result.Message = "terminated unresponsive agent pid=" + $ProcessId + " and reclaimed fsd_agent.lock"
+    } else {
+        $result.Message = "terminated unresponsive agent pid=" + $ProcessId + "; agent lock was already replaced"
+    }
+    return $result
+}
+
+function Resolve-AgentLaunchPreflight {
+    param(
+        [string]$AgentLockPath,
+        [string]$ServerUrl = "http://127.0.0.1:12346",
+        [int]$HealthRetries = 2,
+        [int]$HealthRetryDelayMs = 750
+    )
+    $decision = @{
+        Action = "launch"
+        Pid = 0
+        HealthOk = $false
+        Message = ""
+    }
+    $status = Get-AgentLockStatus -Path $AgentLockPath
+    if ($status.State -eq "free") {
+        $decision.Action = "launch"
+        $decision.Message = "no existing agent lock; launching agent"
+        return $decision
+    }
+    if ($status.State -eq "stale") {
+        if ($status.Reason -eq "pid-reused") {
+            $removed = Remove-AgentLockIfOwner -Path $AgentLockPath -ExpectedPid $status.Pid
+            if ($removed) {
+                Write-LiveLog "WARN" ("existing agent lock pid=" + $status.Pid + " is alive but not run_balatrobot_agent.py (PID reuse/stale); reclaimed stale agent lock without terminating unrelated process")
+                $decision.Action = "launch"
+                $decision.Message = "reclaimed PID-reused stale agent lock without killing unrelated process"
+                return $decision
+            }
+            $status = Get-AgentLockStatus -Path $AgentLockPath
+            if ($status.State -ne "active") {
+                $decision.Action = "launch"
+                $decision.Message = "stale PID-reused agent lock changed during reclaim; letting agent SingleInstanceLock reclaim"
+                return $decision
+            }
+        } else {
+            Write-LiveLog "INFO" ("stale agent lock (reason=" + $status.Reason + ", pid=" + $status.Pid + "); new agent will reclaim via single-instance lock")
+            $decision.Action = "launch"
+            $decision.Message = "stale agent lock; launching agent"
+            return $decision
+        }
+    }
+    $decision.Pid = $status.Pid
+    $healthy = Test-BalatroBotServerHealth -Url $ServerUrl
+    if (-not $healthy) {
+        $retries = [Math]::Max(0, $HealthRetries)
+        for ($i = 0; $i -lt $retries; $i++) {
+            if ($HealthRetryDelayMs -gt 0) {
+                Start-Sleep -Milliseconds $HealthRetryDelayMs
+            }
+            if (Test-BalatroBotServerHealth -Url $ServerUrl) {
+                $healthy = $true
+                break
+            }
+        }
+    }
+    if ($healthy) {
+        $decision.Action = "adopt"
+        $decision.HealthOk = $true
+        $decision.Message = "existing agent pid=" + $status.Pid + " holds fsd_agent.lock and BalatroBot RPC is healthy; adopting running agent without duplicate launch"
+        Write-LiveLog "INFO" $decision.Message
+        return $decision
+    }
+    Write-LiveLog "WARN" ("existing agent pid=" + $status.Pid + " holds fsd_agent.lock but BalatroBot RPC health failed at " + $ServerUrl + " after " + (1 + [Math]::Max(0, $HealthRetries)) + " checks; attempting safe recovery")
+    $stopResult = Stop-AgentLockOwner -AgentLockPath $AgentLockPath -ProcessId $status.Pid
+    if ($stopResult.Stopped) {
+        $decision.Action = "launch"
+        $decision.Message = $stopResult.Message
+        Write-LiveLog "WARN" ("recovered unresponsive existing agent: " + $stopResult.Message)
+        return $decision
+    }
+    $decision.Action = "blocked"
+    $decision.Message = "existing agent pid=" + $status.Pid + " holds fsd_agent.lock, RPC unhealthy, and safe recovery failed: " + $stopResult.Message
+    Write-LiveLog "WARN" $decision.Message
+    return $decision
+}
+
+function Wait-ExistingAgentProcess {
+    param(
+        [int]$ProcessId,
+        [string]$AgentLockPath
+    )
+    if ($ProcessId -le 0) {
+        return
+    }
+    $pollCount = 0
+    while ($true) {
+        if (-not (Test-ProcessAlive -ProcessId $ProcessId)) {
+            Write-LiveLog "INFO" ("existing agent pid=" + $ProcessId + " exited")
+            return
+        }
+        $status = Get-LockStatus -Path $AgentLockPath
+        if (($status.State -eq "active") -and ($status.Pid -ne $ProcessId)) {
+            Write-LiveLog "INFO" ("agent lock owner changed to pid=" + $status.Pid + "; stopping wait for pid=" + $ProcessId)
+            return
+        }
+        if (($status.State -eq "stale") -and ($status.Pid -eq $ProcessId)) {
+            Write-LiveLog "INFO" ("agent lock for pid=" + $ProcessId + " became stale/removed; stopping wait")
+            return
+        }
+        if (($pollCount % 10) -eq 0) {
+            $identity = Test-ProcessIdentityMarker -ProcessId $ProcessId -Marker "run_balatrobot_agent.py"
+            if (-not $identity.Alive) {
+                Write-LiveLog "INFO" ("existing agent pid=" + $ProcessId + " is no longer alive")
+                return
+            }
+            if (-not $identity.Matches) {
+                Write-LiveLog "WARN" ("pid=" + $ProcessId + " no longer matches run_balatrobot_agent.py (PID reuse?); stopping wait")
+                return
+            }
+        }
+        $pollCount++
+        Start-Sleep -Milliseconds 1000
+    }
 }
 
 function Acquire-LauncherLock {
@@ -631,7 +967,7 @@ function Acquire-LauncherLock {
             }
             return $true
         } catch {
-            $status = Get-LockStatus
+            $status = Get-LockStatus -Path $script:LockPath -ExpectedMarker "sync_and_launch_live.ps1"
             if ($status.State -eq "active") {
                 Write-LiveLog "WARN" ("another launcher instance is active (pid=" + $status.Pid + "); skipping duplicate launch")
                 return $false
@@ -648,13 +984,21 @@ function Acquire-LauncherLock {
                 # A freshly created lock may still be mid-write; give it a brief grace period.
                 if ($status.Pid -le 0 -and $ageSeconds -lt 2) {
                     Start-Sleep -Milliseconds 250
-                    $status = Get-LockStatus
+                    $status = Get-LockStatus -Path $script:LockPath -ExpectedMarker "sync_and_launch_live.ps1"
                     if ($status.State -eq "active") {
                         Write-LiveLog "WARN" ("another launcher instance is active (pid=" + $status.Pid + "); skipping duplicate launch")
                         return $false
                     }
                 }
-                Write-LiveLog "WARN" "reclaiming stale launcher lock"
+                try {
+                    $agentStatus = Get-LockStatus -Path (Get-AgentLockPath -HudDirectory $script:HudDir) -ExpectedMarker "run_balatrobot_agent.py"
+                    if ($agentStatus.State -eq "active") {
+                        Write-LiveLog "WARN" ("stale launcher lock reclaimed while existing agent pid=" + $agentStatus.Pid + " still holds fsd_agent.lock; pre-launch check will adopt or safely recover without duplicate agent")
+                    }
+                } catch {
+                    # Best-effort diagnostic only; pre-launch check remains authoritative.
+                }
+                Write-LiveLog "WARN" ("reclaiming stale launcher lock (reason=" + $status.Reason + ", pid=" + $status.Pid + ")")
                 Remove-Item -LiteralPath $script:LockPath -Force -ErrorAction SilentlyContinue
             }
         }
@@ -2265,39 +2609,49 @@ try {
                     }
                 }
                 if ($nativeReady) {
-                    $agentScript = Join-Path (Join-Path $script:RepoRoot "scripts") "run_balatrobot_agent.py"
-                    $unsafeLaunchPath = $false
-                    foreach ($candidatePath in @($script:RepoRoot, $agentScript, $resolvedCheckpoint, $script:HudDir)) {
-                        if ($candidatePath -and (-not (Test-SafeLaunchPath -Path ([string]$candidatePath)))) {
-                            $unsafeLaunchPath = $true
+                    $agentLockPath = Get-AgentLockPath -HudDirectory $script:HudDir
+                    $preflight = Resolve-AgentLaunchPreflight -AgentLockPath $agentLockPath -ServerUrl $script:BalatroBotUrl
+                    if ($preflight.Action -eq "adopt") {
+                        Write-LiveLog "INFO" ("holding launcher lock while adopting existing agent pid=" + $preflight.Pid)
+                        Wait-ExistingAgentProcess -ProcessId $preflight.Pid -AgentLockPath $agentLockPath
+                        Write-LiveLog "INFO" ("existing agent pid=" + $preflight.Pid + " finished; no duplicate agent launched")
+                    } elseif ($preflight.Action -eq "blocked") {
+                        Write-LiveLog "WARN" ("skipping agent launch: " + $preflight.Message)
+                    } elseif ($preflight.Action -eq "launch") {
+                        $agentScript = Join-Path (Join-Path $script:RepoRoot "scripts") "run_balatrobot_agent.py"
+                        $unsafeLaunchPath = $false
+                        foreach ($candidatePath in @($script:RepoRoot, $agentScript, $resolvedCheckpoint, $script:HudDir)) {
+                            if ($candidatePath -and (-not (Test-SafeLaunchPath -Path ([string]$candidatePath)))) {
+                                $unsafeLaunchPath = $true
+                            }
                         }
-                    }
-                    if ($unsafeLaunchPath) {
-                        Write-LiveLog "ERROR" "unsafe control/quote characters in launch paths; skipping agent launch"
-                    } elseif (-not (Test-Path -LiteralPath $agentScript)) {
-                        Write-LiveLog "WARN" ("agent script not found: " + $agentScript + "; skipping launch")
-                    } else {
-                        $agentPython = Resolve-AgentPython -Repo $script:RepoRoot -Explicit $Python
-                        $agentArgs = Build-AgentArguments -Checkpoint $resolvedCheckpoint -DeviceName $Device -HudDirectory $script:HudDir
-                        Write-LiveLog "INFO" ("launching agent: " + (Format-AgentCommand -PythonExe $agentPython -AgentArgs $agentArgs))
-                        $quotedAgentArgs = @()
-                        foreach ($arg in $agentArgs) {
-                            $quotedAgentArgs += (Quote-ProcessArgument -Value $arg)
-                        }
-                        $startParams = @{
-                            FilePath = $agentPython
-                            ArgumentList = $quotedAgentArgs
-                            WorkingDirectory = $script:RepoRoot
-                            WindowStyle = "Hidden"
-                            PassThru = $true
-                        }
-                        $agentProcess = Start-Process @startParams
-                        Write-LiveLog "INFO" ("agent started pid=" + $agentProcess.Id + "; holding launcher lock until agent exits")
-                        try {
-                            $agentProcess.WaitForExit()
-                            Write-LiveLog "INFO" ("agent exited code=" + $agentProcess.ExitCode)
-                        } catch {
-                            Write-LiveLog "WARN" ("could not wait for agent process: " + $_.Exception.Message)
+                        if ($unsafeLaunchPath) {
+                            Write-LiveLog "ERROR" "unsafe control/quote characters in launch paths; skipping agent launch"
+                        } elseif (-not (Test-Path -LiteralPath $agentScript)) {
+                            Write-LiveLog "WARN" ("agent script not found: " + $agentScript + "; skipping launch")
+                        } else {
+                            $agentPython = Resolve-AgentPython -Repo $script:RepoRoot -Explicit $Python
+                            $agentArgs = Build-AgentArguments -Checkpoint $resolvedCheckpoint -DeviceName $Device -HudDirectory $script:HudDir
+                            Write-LiveLog "INFO" ("launching agent: " + (Format-AgentCommand -PythonExe $agentPython -AgentArgs $agentArgs))
+                            $quotedAgentArgs = @()
+                            foreach ($arg in $agentArgs) {
+                                $quotedAgentArgs += (Quote-ProcessArgument -Value $arg)
+                            }
+                            $startParams = @{
+                                FilePath = $agentPython
+                                ArgumentList = $quotedAgentArgs
+                                WorkingDirectory = $script:RepoRoot
+                                WindowStyle = "Hidden"
+                                PassThru = $true
+                            }
+                            $agentProcess = Start-Process @startParams
+                            Write-LiveLog "INFO" ("agent started pid=" + $agentProcess.Id + "; holding launcher lock until agent exits")
+                            try {
+                                $agentProcess.WaitForExit()
+                                Write-LiveLog "INFO" ("agent exited code=" + $agentProcess.ExitCode)
+                            } catch {
+                                Write-LiveLog "WARN" ("could not wait for agent process: " + $_.Exception.Message)
+                            }
                         }
                     }
                 }
