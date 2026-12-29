@@ -1,10 +1,9 @@
 //! Pointer action contract: legal pointer action/entity combinations resolve to valid actions,
 //! unrepresentable `jackdaw_core::Action` variants are explicitly allowlisted (F23), and
-//! pointer-resolution behaviors are pinned as current behavior. F18-F23/F25-F26 are closed as
-//! explicit `intentional_omit` excludes; F24 (shop overflow mask divergence) remains the only
-//! pinned OPTIONAL_LOW known gap.
-//!
-//! Production code is unchanged in this phase.
+//! pointer-resolution behaviors are pinned as current behavior. F18-F26 are closed as explicit
+//! `intentional_omit` excludes; F24 shop-overflow mask parity is fixed (entity-bearing action
+//! types whose entity index exceeds the token slot cap are omitted from the pointer mask in
+//! both Rust and Python).
 
 use std::collections::BTreeSet;
 
@@ -461,14 +460,14 @@ fn expected_pointer_masks(
             Action::PlayHand(_) => set_action(POINTER_ACT_PLAY_SUBSET),
             Action::Discard(_) => set_action(POINTER_ACT_DISCARD_SUBSET),
             Action::BuyCard(index) => {
-                set_action(POINTER_ACT_BUY_SHOP_ITEM);
                 if *index < POINTER_SHOP_MAX_SLOTS {
+                    set_action(POINTER_ACT_BUY_SHOP_ITEM);
                     set_entity(POINTER_ACT_BUY_SHOP_ITEM, POINTER_SHOP_TOKEN_START + *index);
                 }
             }
             Action::BuyAndUse { index, .. } => {
-                set_action(POINTER_ACT_BUY_AND_USE_SHOP_ITEM);
                 if *index < POINTER_SHOP_MAX_SLOTS {
+                    set_action(POINTER_ACT_BUY_AND_USE_SHOP_ITEM);
                     set_entity(
                         POINTER_ACT_BUY_AND_USE_SHOP_ITEM,
                         POINTER_SHOP_TOKEN_START + *index,
@@ -476,26 +475,26 @@ fn expected_pointer_masks(
                 }
             }
             Action::RedeemVoucher(index) => {
-                set_action(POINTER_ACT_BUY_VOUCHER);
                 let slot = shop_items.saturating_add(*index);
                 if slot < POINTER_SHOP_MAX_SLOTS {
+                    set_action(POINTER_ACT_BUY_VOUCHER);
                     set_entity(POINTER_ACT_BUY_VOUCHER, POINTER_SHOP_TOKEN_START + slot);
                 }
             }
             Action::OpenBooster(index) => {
-                set_action(POINTER_ACT_BUY_PACK);
                 let slot = shop_items
                     .saturating_add(shop_vouchers)
                     .saturating_add(*index);
                 if slot < POINTER_SHOP_MAX_SLOTS {
+                    set_action(POINTER_ACT_BUY_PACK);
                     set_entity(POINTER_ACT_BUY_PACK, POINTER_SHOP_TOKEN_START + slot);
                 }
             }
             Action::Reroll => set_action(POINTER_ACT_REROLL_SHOP),
             Action::NextRound => set_action(POINTER_ACT_NEXT_ROUND),
             Action::PickPackCard { index, .. } => {
-                set_action(POINTER_ACT_PICK_PACK_ITEM);
                 if *index < POINTER_PACK_MAX_SLOTS {
+                    set_action(POINTER_ACT_PICK_PACK_ITEM);
                     set_entity(
                         POINTER_ACT_PICK_PACK_ITEM,
                         POINTER_PACK_TOKEN_START + *index,
@@ -504,26 +503,22 @@ fn expected_pointer_masks(
             }
             Action::SkipPack => set_action(POINTER_ACT_SKIP_PACK),
             Action::SellCard { area, index } => match area {
-                AreaId::Jokers => {
+                AreaId::Jokers if *index < POINTER_JOKER_MAX_SLOTS => {
                     set_action(POINTER_ACT_SELL_JOKER);
-                    if *index < POINTER_JOKER_MAX_SLOTS {
-                        set_entity(POINTER_ACT_SELL_JOKER, POINTER_JOKER_TOKEN_START + *index);
-                    }
+                    set_entity(POINTER_ACT_SELL_JOKER, POINTER_JOKER_TOKEN_START + *index);
                 }
-                AreaId::Consumables => {
+                AreaId::Consumables if *index < POINTER_CONSUMABLE_MAX_SLOTS => {
                     set_action(POINTER_ACT_SELL_CONSUMABLE);
-                    if *index < POINTER_CONSUMABLE_MAX_SLOTS {
-                        set_entity(
-                            POINTER_ACT_SELL_CONSUMABLE,
-                            POINTER_CONSUMABLE_TOKEN_START + *index,
-                        );
-                    }
+                    set_entity(
+                        POINTER_ACT_SELL_CONSUMABLE,
+                        POINTER_CONSUMABLE_TOKEN_START + *index,
+                    );
                 }
                 _ => {}
             },
             Action::UseConsumable { index, .. } => {
-                set_action(POINTER_ACT_USE_CONSUMABLE);
                 if *index < POINTER_CONSUMABLE_MAX_SLOTS {
+                    set_action(POINTER_ACT_USE_CONSUMABLE);
                     set_entity(
                         POINTER_ACT_USE_CONSUMABLE,
                         POINTER_CONSUMABLE_TOKEN_START + *index,
@@ -1266,7 +1261,7 @@ fn f22_buy_and_use_targets_from_action_mask() {
 
 #[test]
 fn f24_shop_overflow_rust_pointer_contract() {
-    assert_exception("F24", "shop_overflow_rust_action_bit_without_entity");
+    assert_exception("F24", "shop_overflow_entity_cap_aligned");
     let game = overflow_state();
     let snapshot = extract_snapshot(&game);
     let mask = extract_action_mask(&game);
@@ -1280,14 +1275,13 @@ fn f24_shop_overflow_rust_pointer_contract() {
     assert_eq!(mask.redeemable_voucher_indices, vec![0]);
     assert_eq!(mask.openable_booster_indices, vec![0]);
 
+    // Entity-bearing pointer types without a representable token slot are omitted from the
+    // pointer action mask (aligned with Python `_pointer_legal_masks`).
     let expected_action_types = (1 << POINTER_ACT_BUY_SHOP_ITEM)
-        | (1 << POINTER_ACT_BUY_AND_USE_SHOP_ITEM)
-        | (1 << POINTER_ACT_BUY_VOUCHER)
-        | (1 << POINTER_ACT_BUY_PACK)
         | (1 << POINTER_ACT_REROLL_SHOP)
         | (1 << POINTER_ACT_NEXT_ROUND);
     assert_eq!(pm.action_type_mask, expected_action_types);
-    assert_eq!(pm.action_type_mask, 0x7e0);
+    assert_eq!(pm.action_type_mask, 0x620);
     assert_eq!(
         pm.entity_mask[POINTER_ACT_BUY_SHOP_ITEM],
         ((1u64 << 8) - 1) << POINTER_SHOP_TOKEN_START
@@ -1296,11 +1290,17 @@ fn f24_shop_overflow_rust_pointer_contract() {
     assert_eq!(pm.entity_mask[POINTER_ACT_BUY_VOUCHER], 0);
     assert_eq!(pm.entity_mask[POINTER_ACT_BUY_PACK], 0);
 
-    // Rust sets action bits but exposes no entity slots for overflowed offer classes.
-    assert!(pm.allows_action_type(POINTER_ACT_BUY_AND_USE_SHOP_ITEM));
-    assert!(pm.allows_action_type(POINTER_ACT_BUY_VOUCHER));
-    assert!(pm.allows_action_type(POINTER_ACT_BUY_PACK));
+    // Overflowed offer classes expose neither action bit nor entity slot in Rust.
+    assert!(!pm.allows_action_type(POINTER_ACT_BUY_AND_USE_SHOP_ITEM));
+    assert!(!pm.allows_action_type(POINTER_ACT_BUY_VOUCHER));
+    assert!(!pm.allows_action_type(POINTER_ACT_BUY_PACK));
     assert_eq!(pm.entity_mask[POINTER_ACT_BUY_SHOP_ITEM].count_ones(), 8);
+
+    // Exact parity with the canonical legal-action mask builder.
+    let legal = game.legal_actions();
+    let (want_mask, want_entities) = expected_pointer_masks(&snapshot, &legal);
+    assert_eq!(pm.action_type_mask, want_mask);
+    assert_eq!(pm.entity_mask, want_entities);
 }
 
 #[test]
@@ -1423,7 +1423,7 @@ fn pointer_manifest_explicit_exclude_closure() {
         .as_object()
         .expect("classification_rules");
     assert!(rules.contains_key("intentional_omit"));
-    assert!(rules.contains_key("known_gap_p2"));
+    assert!(!rules.contains_key("known_gap_p2"));
     let unrepresentable = manifest["unrepresentable_actions"]
         .as_array()
         .expect("unrepresentable_actions");
@@ -1450,14 +1450,13 @@ fn pointer_manifest_explicit_exclude_closure() {
                 .is_some_and(|s| !s.trim().is_empty()),
             "{tag}: rationale required"
         );
-        if tag == "F24" {
-            assert_eq!(status, "known_gap_p2");
-        } else {
-            assert!(
-                matches!(tag, "F18" | "F19" | "F20" | "F21" | "F22" | "F25" | "F26"),
-                "unexpected exception tag {tag}"
-            );
-            assert_eq!(status, "intentional_omit", "{tag}");
-        }
+        assert!(
+            matches!(
+                tag,
+                "F18" | "F19" | "F20" | "F21" | "F22" | "F24" | "F25" | "F26"
+            ),
+            "unexpected exception tag {tag}"
+        );
+        assert_eq!(status, "intentional_omit", "{tag}");
     }
 }

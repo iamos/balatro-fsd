@@ -1,7 +1,7 @@
 {
   "format": "zero_drop.pointer_action_contract/1",
   "schema_version": "1.0.0",
-  "description": "Pointer action contract allowlist: legal-but-unrepresentable jackdaw_core::Action variants (F23) and pointer-resolution behaviors (F18-F26). EXPLICIT_EXCLUDE entries (F18, F19, F20, F21, F22, F23, F25, F26) are closed with intentional_omit status + rationale; F24 remains the single pinned known_gap_p2 (shop overflow Rust/Python mask divergence). Production behavior is unchanged; any new unrepresentable Action variant or changed behavior fails contract tests until classified.",
+  "description": "Pointer action contract allowlist: legal-but-unrepresentable jackdaw_core::Action variants (F23) and pointer-resolution behaviors (F18-F26). EXPLICIT_EXCLUDE entries (F18-F26) are closed with intentional_omit status + rationale; F24 shop-overflow mask parity is fixed (entity-bearing actions beyond token slot caps are omitted from pointer masks in both Rust and Python). Production pointer action space is pinned by contract tests; any new unrepresentable Action variant or changed behavior fails contract tests until classified.",
   "unrepresentable_actions": [
     {
       "variant": "SortHand",
@@ -81,12 +81,12 @@
       "rationale": "F22 explicit exclude: pointer-resolution current behavior is intentionally pinned by the contract tests and not changed in this stage."
     },
     {
-      "id": "shop_overflow_rust_action_bit_without_entity",
+      "id": "shop_overflow_entity_cap_aligned",
       "f_tag": "F24",
-      "summary": "Pointer extraction sets action_type bits even when the entity slot falls outside the 8 shop token slots; Rust and Python pointer mask builders diverge on shop overflow (Python omits action bits for dropped buy-and-use/voucher/booster slots). Zero-entity action-type masks (including RerollBoss=16) are aligned: both keep entity_mask=0.",
-      "expected": "Rust overflow (10 shop items incl. planet at index 9 + 1 voucher + 1 booster): action_type_mask=0x7e0 (bits 5,6,7,8,9,10), buy entity mask=0x7f80000000 (slots 31..38), buy-and-use/voucher/pack entity masks=0. Python _pointer_legal_masks current behavior: action_type mask bits 5,9,10 only (0x620); zero-entity action types 0,1,2,3,4,9,10,12,16 have entity_mask=0 in both. See tests/unit/test_zero_drop_sensitivity.py F24 contract.",
-      "status": "known_gap_p2",
-      "rationale": "Shop overflow (9th shop slot) Rust/Python pointer action-type mask divergence remains a pinned known gap; zero-entity masks are aligned."
+      "summary": "Pointer extraction omits entity-bearing pointer action types when the entity index exceeds its token slot cap (shop 8, pack 5, joker 10, consumable 4). Rust pointer.rs and Python _pointer_legal_masks agree: overflow offer classes expose neither action_type nor entity bits. Zero-entity static types (including RerollBoss=16) keep entity_mask=0 in both.",
+      "expected": "Overflow state (10 shop items incl. planet at index 9 + 1 voucher + 1 booster): action_type_mask=0x620 (bits 5,9,10), buy entity mask=0x7f80000000 (slots 31..38), buy-and-use/voucher/pack action and entity masks absent (0). Zero-entity static types 0,1,2,3,4,9,10,12,16 have entity_mask=0 in both. See pointer_action_contract.rs f24_shop_overflow_rust_pointer_contract and tests/unit/test_zero_drop_sensitivity.py F24 parity test.",
+      "status": "intentional_omit",
+      "rationale": "F24 resolved: entity slots beyond the 8 shop token slots cannot be represented in pointer space, so their action bits are intentionally omitted in both Rust and Python; exact parity is pinned by contract tests."
     },
     {
       "id": "card_target_mask_16bit_and_sorted_forced_rules",
@@ -106,7 +106,6 @@
     }
   ],
   "classification_rules": {
-    "intentional_omit": "Explicitly excluded current behavior (not a production omission): behavior is documented, contract-pinned, and outside the state/observation or pointer-fix scope.",
-    "known_gap_p2": "Pinned OPTIONAL_LOW pointer-resolution divergence still tracked as a known gap."
+    "intentional_omit": "Explicitly excluded current behavior (not a production omission): behavior is documented, contract-pinned, and outside the state/observation or pointer-fix scope."
   }
 }

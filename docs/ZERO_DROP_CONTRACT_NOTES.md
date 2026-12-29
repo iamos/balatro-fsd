@@ -113,8 +113,10 @@ remain frozen bit-for-bit so legacy checkpoints and goldens are unaffected.
   (zero entity mask) are covered by a contract test; Python `REQUIRED_MASK_KEYS` and the
   legacy Lua bridge now emit `can_reroll_boss` and `sellable_consumable_indices`, closing the
   schema/obs slot mismatch. Python `_pointer_legal_masks` now also keeps `entity_mask=0` for
-  every zero-entity static type (0,1,2,3,4,9,10,12,16), matching Rust pointer.rs; the F24
-  known-gap entry now covers only shop-overflow action-bit divergence.
+  every zero-entity static type (0,1,2,3,4,9,10,12,16), matching Rust pointer.rs. F24
+  shop-overflow parity is fixed: entity-bearing pointer types without a representable token
+  slot are omitted from `action_type_mask` in both Rust pointer.rs and Python
+  `_pointer_legal_masks` (overflow state `action_type_mask=0x620`).
 
 ### Pipeline / eval / audit / live-adapter follow-up
 
@@ -214,12 +216,14 @@ the SSOT and accept `v11_zero_drop_p2` automatically.
     entries were reclassified (F4/F9/F15/F6 leftovers -> `intentional_omit`; F6 mapped paths
     `current_round.hands_played/discards_used/cash_out`, `consumable_usage.*` -> `mapped`;
     new 7 schema fields -> `mapped`).
-  - Pointer manifest (`unrepresentable_actions.json`): **F18, F19, F20, F21, F22, F23, F25,
-    F26** marked `status: intentional_omit` + rationale (behavior still contract-pinned).
+  - Pointer manifest (`unrepresentable_actions.json`): **F18, F19, F20, F21, F22, F23, F24,
+    F25, F26** marked `status: intentional_omit` + rationale (behavior contract-pinned).
 - OPTIONAL_LOW remaining known gaps (`known_gap_registry` with `priority: OPTIONAL_LOW`):
   **F5, F7, F12, F16, F17**.
-- **F24** (shop-overflow Rust/Python pointer action-type mask divergence) intentionally
-  remains the single pointer `known_gap_p2`; zero-entity masks are aligned.
+- **F24** (shop-overflow Rust/Python pointer action-type mask divergence) is **resolved**:
+  overwhelmed entity slots beyond the 8 shop token cap expose neither action bit nor entity
+  slot in both Rust and Python, and the pointer known-gap allowlist is empty (exception
+  count 0).
 
 `crates/balatro-core/tests/public_field_contract.rs` validates the closure registry and
 F6/F10 extraction+encoding; `tests/unit/test_zero_drop_sensitivity.py` verifies F6 7-field
