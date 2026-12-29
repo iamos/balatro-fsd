@@ -32,7 +32,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from balatro_fsd.bridge.action_barrier import ActionBarrierFSM, BarrierState
+from balatro_fsd.bridge.action_barrier import (
+    REFUSAL_BREAKER_BACKOFF_S,
+    ActionBarrierFSM,
+    BarrierState,
+)
 from balatro_fsd.bridge.balatrobot_adapter import (
     JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
     JOKER_ARITHMETIC_CATEGORY_RANK,
@@ -4417,6 +4421,7 @@ def _run_agent_locked(
         _reset_sticky_hud_decision()
         rejected_actions.clear()
         denied_consumable_actions.clear()
+        action_barrier.notify_transition_start("new_run")
         _note_rpc_success()
         print(
             f"[balatrobot] auto-restarted run deck={deck} stake={stake} "
@@ -5553,14 +5558,14 @@ def _run_agent_locked(
                             state_fsd_meta = extracted_meta
             effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
             last_pacing_mode = effective_pacing
+            sample_src = str(
+                getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
+                if state_sample is not None
+                else STATE_SOURCE_BALATROBOT
+            )
             if terminal_outcome is not None:
                 action_barrier.force_reset()
             elif action_barrier.is_blocking:
-                sample_src = str(
-                    getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
-                    if state_sample is not None
-                    else STATE_SOURCE_BALATROBOT
-                )
                 barrier_state = action_barrier.observe(
                     snapshot, state_fsd_meta, source=sample_src
                 )
@@ -6605,6 +6610,7 @@ def _run_agent_locked(
 
             action_succeeded = False
             transport_failed = False
+            pre_dispatch_deferred = False
             max_attempts = 8
             ui_retry_max_retries = max(
                 0,
@@ -6975,8 +6981,22 @@ def _run_agent_locked(
                 ui_retry_max_attempts = ui_retry_max_retries + 1
                 _set_hud_busy_status("ANIMATING")
                 if chosen_action and action_barrier.is_ready:
+                    action_kind_pre = str(chosen_action[0])
+                    if not action_barrier.check_pre_dispatch(
+                        snapshot,
+                        state_fsd_meta,
+                        source=sample_src,
+                        action_kind=action_kind_pre,
+                    ):
+                        # Bounded pre-dispatch debounce/structural wait:
+                        # preserve step budget and re-poll next tick.
+                        step = max(0, step - 1)
+                        time.sleep(0.02)
+                        action_succeeded = False
+                        pre_dispatch_deferred = True
+                        break
                     action_barrier.begin_dispatch(
-                        str(chosen_action[0]), snapshot, state_fsd_meta
+                        action_kind_pre, snapshot, state_fsd_meta
                     )
                 for cmd in exec_commands:
                     is_reorder_cmd = (
@@ -7450,6 +7470,34 @@ def _run_agent_locked(
                 if refusal_error is not None:
                     if action_barrier.state is BarrierState.DISPATCHING:
                         action_barrier.abort_dispatch(reason=refusal_error)
+                    breaker_tripped = action_barrier.record_refusal(
+                        snapshot,
+                        state_fsd_meta,
+                        source=sample_src,
+                        action_kind=str(chosen_action[0]) if chosen_action else None,
+                        reason=refusal_error,
+                    )
+                    if breaker_tripped:
+                        inv_fn = getattr(
+                            live_state_source, "invalidate_cached_view", None
+                        )
+                        if callable(inv_fn):
+                            with contextlib.suppress(Exception):
+                                inv_fn()
+                        try:
+                            client.gamestate()
+                            _note_rpc_success()
+                        except Exception as resync_exc:  # noqa: BLE001
+                            print(
+                                "[action-barrier] refusal breaker gamestate() "
+                                f"resync failed: {type(resync_exc).__name__}: "
+                                f"{resync_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        time.sleep(REFUSAL_BREAKER_BACKOFF_S)
+                        action_succeeded = False
+                        break
                     if transition_wait_error is not None:
                         # Transient select/skip transition race: bounded backoff and
                         # re-poll next loop; never add to rejected_actions/deadlock.
@@ -7698,6 +7746,8 @@ def _run_agent_locked(
                     continue
                 exit_code = 1
                 break
+            if pre_dispatch_deferred:
+                continue
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
                 rejected_actions.clear()
