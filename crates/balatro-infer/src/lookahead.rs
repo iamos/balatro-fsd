@@ -293,10 +293,12 @@ fn lookahead_eval_one_with_scratch(
     reseed_and_shuffle_remaining_deck_with_scratch(&mut g, public_seed, k, leaf);
     lookahead_apply_action(&mut g, action_type, indices, order_plan, leaf)?;
     let phase = g.gs.phase;
-    let terminal = if g.gs.won || (phase != Phase::SelectingHand && phase != Phase::GameOver) {
+    let terminal = if balatro_core::is_true_win(&g.gs) {
         LA_TERMINAL_WIN
     } else if phase == Phase::GameOver {
         LA_TERMINAL_LOSS
+    } else if phase != Phase::SelectingHand {
+        LA_TERMINAL_WIN
     } else {
         LA_TERMINAL_NONE
     };
@@ -1627,4 +1629,76 @@ pub(crate) fn write_shop_lookahead_into(
         }
     }
     Ok(k_active)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jackdaw_core::run::RunSpec;
+    use jackdaw_data::centers;
+
+    fn ante8_boss_selecting_game(seed: &str, losing: bool) -> Game {
+        let mut game = Game::new_run(&RunSpec {
+            back: centers::B_RED,
+            stake: 1,
+            seed: seed.to_string(),
+            challenge: None,
+        })
+        .expect("game init");
+        game.step(&Action::SelectBlind).expect("select blind");
+        assert_eq!(game.gs.phase, Phase::SelectingHand);
+        game.gs.round_resets.ante = 8.0;
+        game.gs.win_ante = 8.0;
+        game.gs.won = false;
+        let boss_id = jackdaw_data::blind_by_key("bl_hook").expect("boss blind");
+        let blind = game.gs.blind.as_mut().expect("active blind");
+        blind.key = Some(boss_id);
+        blind.boss = true;
+        blind.disabled = false;
+        blind.chips = if losing { 1_000_000.0 } else { 1.0 };
+        game.gs.chips = 0.0;
+        game.gs.current_round.hands_left = 1.0;
+        game
+    }
+
+    #[test]
+    fn lookahead_terminal_distinguishes_ante8_boss_defeat_from_genuine_win() {
+        let mut scratch = SolverScratch::default();
+        let loss_game = ante8_boss_selecting_game("LA_ANTE8_LOSS_0", true);
+        let (loss_terminal, loss_tokens) = lookahead_eval_one(
+            &loss_game,
+            0,
+            0,
+            3,
+            &[0],
+            None,
+            &PhysicsHint::default(),
+            TokenVersion::V7,
+            &mut scratch,
+        )
+        .expect("loss eval");
+        assert_eq!(
+            loss_terminal, LA_TERMINAL_LOSS,
+            "Ante-8 Boss defeat must classify as terminal loss"
+        );
+        assert!(loss_tokens.is_none());
+
+        let win_game = ante8_boss_selecting_game("LA_ANTE8_WIN_0", false);
+        let (win_terminal, _win_tokens) = lookahead_eval_one(
+            &win_game,
+            0,
+            0,
+            3,
+            &[0],
+            None,
+            &PhysicsHint::default(),
+            TokenVersion::V7,
+            &mut scratch,
+        )
+        .expect("win eval");
+        assert_eq!(
+            win_terminal, LA_TERMINAL_WIN,
+            "genuine Ante-8 Boss win must classify as terminal win"
+        );
+    }
 }

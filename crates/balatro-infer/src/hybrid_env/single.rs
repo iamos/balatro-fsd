@@ -839,7 +839,7 @@ impl HybridEnvCore {
         self.prev_ante = (g.gs.round_resets.ante.max(1.0)) as u32;
         self.prev_planet_levels = total_planet_levels_gained(&g);
         self.prev_chip_ratio = (snap.chips / blind_chips).min(1.0);
-        self.prev_won = g.gs.won;
+        self.prev_won = balatro_core::is_true_win(&g.gs);
         self.last_phase = Some(snap.phase);
 
         self.obs = obs;
@@ -1249,7 +1249,7 @@ impl HybridEnvCore {
                 if was_selecting && g.gs.phase == Phase::RoundEval {
                     self.blinds_beaten += 1;
                 }
-                if self.stop_on_win && g.gs.won && !self.prev_won {
+                if self.stop_on_win && balatro_core::is_true_win(&g.gs) && !self.prev_won {
                     // Stop the episode at the Ante-8 win transition; do not let
                     // `advance_env_auto_steps` / Endless carry the game further.
                     None
@@ -1366,7 +1366,7 @@ impl HybridEnvCore {
         let new_ante = (g.gs.round_resets.ante.max(1.0)) as u32;
         let new_planet_levels = total_planet_levels_gained(g);
         let fdr_hands_played = g.gs.current_round.hands_played;
-        let won = g.gs.won;
+        let won = balatro_core::is_true_win(&g.gs);
         let won_transition = won && !self.prev_won;
         let done = g.gs.phase == Phase::GameOver || (self.stop_on_win && won_transition);
         let truncated = !done && self.steps >= self.max_steps;

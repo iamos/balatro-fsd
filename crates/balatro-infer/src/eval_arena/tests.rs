@@ -1719,3 +1719,92 @@ fn test_eval_arena_hard_seeds_replays_exact_subset() {
     seeds.sort();
     assert_eq!(seeds, vec!["EXIT_TRAIN_1999", "EXIT_TRAIN_7"]);
 }
+
+#[test]
+fn eval_arena_ante8_boss_defeat_is_loss_with_death_record_and_genuine_win_is_win() {
+    let mut game = Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 1,
+        seed: "ARENA_ANTE8_LOSS_0".to_string(),
+        challenge: None,
+    })
+    .expect("game init");
+    // Raw vendor post-defeat state: `won=true` set before `game_over`, ante stays 8.
+    game.gs.won = true;
+    game.gs.phase = Phase::GameOver;
+    game.gs.round_resets.ante = 8.0;
+    game.gs.win_ante = 8.0;
+    let boss_id = jackdaw_data::blind_by_key("bl_hook").expect("boss blind");
+    let blind = game.gs.blind.as_mut().expect("active blind");
+    blind.key = Some(boss_id);
+    blind.boss = true;
+    blind.chips = 1000.0;
+    game.gs.chips = 0.0;
+
+    let mut slot = EvalSlot::new();
+    slot.game = Some(game);
+    slot.current_seed = "ARENA_ANTE8_LOSS_0".to_string();
+    slot.steps = 1;
+    slot.last_blind_is_boss = true;
+    slot.last_blind_name = Some("The Hook".to_string());
+    slot.finish_current_game(1500, false, false);
+
+    assert_eq!(slot.metrics.outcomes.len(), 1);
+    let outcome = &slot.metrics.outcomes[0];
+    assert!(!outcome.won, "Ante-8 Boss defeat must be a loss");
+    assert_eq!(outcome.ante, 8);
+    assert_eq!(slot.metrics.wins, 0, "wins must not increment on defeat");
+    assert_eq!(slot.metrics.dead_runs, 1);
+    assert_eq!(
+        slot.metrics.death_by_ante[7], 1,
+        "Ante-8 death bucket (index 7) must increment"
+    );
+
+    let mut arena = NativeEvalArenaCore::new_with_order(
+        1,
+        0,
+        "ARENA_ANTE8_".to_string(),
+        1,
+        1,
+        1,
+        1500,
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V7,
+    )
+    .expect("arena init");
+    arena.slots[0] = slot;
+    let summary: Value = serde_json::from_str(&arena.summary_json()).expect("summary json");
+    assert_eq!(summary["wins"], 0);
+    assert_eq!(summary["outcomes"][0]["won"], false);
+    assert!(
+        summary["outcomes"][0]["death"].is_object(),
+        "Ante-8 Boss defeat must carry death JSON"
+    );
+    assert_eq!(summary["failure_telemetry"]["death_by_ante"]["ante_8"], 1);
+
+    // Genuine Ante-8 win advances the ante to 9 via EaseAnte.
+    let mut win_game = Game::new_run(&RunSpec {
+        back: centers::B_RED,
+        stake: 1,
+        seed: "ARENA_ANTE8_WIN_0".to_string(),
+        challenge: None,
+    })
+    .expect("win game init");
+    win_game.gs.won = true;
+    win_game.gs.phase = Phase::BlindSelect;
+    win_game.gs.round_resets.ante = 9.0;
+    win_game.gs.win_ante = 8.0;
+    let mut win_slot = EvalSlot::new();
+    win_slot.game = Some(win_game);
+    win_slot.current_seed = "ARENA_ANTE8_WIN_0".to_string();
+    win_slot.steps = 1;
+    win_slot.finish_current_game(1500, false, false);
+    assert_eq!(win_slot.metrics.outcomes.len(), 1);
+    assert!(win_slot.metrics.outcomes[0].won);
+    assert_eq!(win_slot.metrics.outcomes[0].ante, 9);
+    assert_eq!(win_slot.metrics.wins, 1);
+    assert_eq!(win_slot.metrics.dead_runs, 0);
+    assert_eq!(win_slot.metrics.death_by_ante, [0; 8]);
+}
