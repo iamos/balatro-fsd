@@ -4,21 +4,24 @@
     Background auto-sync and live agent launcher for Windows 11 (BalatroFSD_HUD).
 
 .DESCRIPTION
-    Started hidden (via ``start /b "" powershell -NoProfile -WindowStyle Hidden``)
+    Started hidden/detached via a WMI Win32_Process.Create helper VBS
+    (``powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden``)
     when BalatroFSD_HUD loads in Balatro. It never blocks the game UI and is
     safe to run offline:
 
       1. Acquire a PID-backed single-instance lock
          (artifacts\live_autolaunch.lock) so Balatro restarts / Lua mode
          reloads cannot spawn duplicate run_balatrobot_agent.py processes.
-      2. Best-effort ``git pull --ff-only origin main`` ONLY when the working
-         tree is clean; failures/offline are logged as warnings and ignored.
-      3. Resolve the latest GitHub Release tag with
-         ``gh release list --limit 1 --json tagName``, locate a ``.pt`` asset,
-         and download it into ``artifacts\.tmp`` when missing locally, then
-         atomically rename it into ``artifacts\<asset>``. A non-empty verified
-         SHA-256 is required; fallback accepts only locally verified ``.pt``
-         with a strict companion ``.pt.sha256`` under ``artifacts\``.
+      2. Best-effort ``git pull --ff-only origin main`` ONLY when tracked
+         files are clean (untracked temp files allowed); conflicting untracked
+         files are preserved and offline/failures are logged as warnings.
+      3. Resolve the latest GitHub Release over HTTPS REST API (``gh`` CLI not
+         required; optional ``GH_TOKEN``/``GITHUB_TOKEN``), locate a ``.pt``
+         asset, and download it via HTTPS into ``artifacts\.tmp`` when missing
+         or mismatched locally, then atomically rename it into
+         ``artifacts\<asset>``. A verified SHA-256 (release digest or strict
+         companion ``.sha256``) is required; offline/rate-limit fallback keeps
+         locally verified files and writes a HUD update notice.
       4. Rebuild ``src\balatro_fsd\_native.pyd`` only when the combined SHA-256
          tree hash (``git rev-parse HEAD:crates`` and
          ``git rev-parse HEAD:vendor/jackdaw-balatro/crates``) differs from the
@@ -44,6 +47,7 @@ param(
     [string]$RepoRoot = "",
     [string]$Branch = "main",
     [string]$Remote = "origin",
+    [string]$ReleaseTag = "",
     [ValidateSet("auto", "cpu", "cuda")]
     [string]$Device = "cuda",
     [string]$Python = "",
@@ -69,6 +73,7 @@ $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
 $script:ExporterPort = [int]$ExporterPort
 $script:NoLiveOverlapPimc = [bool]$NoLiveOverlapPimc
+$script:ReleaseTag = [string]$ReleaseTag
 # Pinned Windows 11 live stack (keep in sync with install.ps1/docs/tests).
 $script:PinnedBalatroBotPackage = "balatrobot==1.5.2"
 $script:PinnedBalatroBotTag = "v1.5.2"
@@ -98,6 +103,314 @@ function Write-LiveLog {
         )
     } catch {
         # Logging must never break the background launcher.
+    }
+}
+
+function Get-UpdateStatusPath {
+    if ($script:HudDir) {
+        return (Join-Path $script:HudDir "fsd_update_status.json")
+    }
+    return (Join-Path $script:ArtifactsDir "fsd_update_status.json")
+}
+
+function Write-UpdateStatusNotice {
+    param(
+        [string]$Message,
+        [string]$Outcome = "fallback_offline",
+        [string]$Notice = "",
+        [string]$Phase = "error"
+    )
+    if ($script:DryRun) { return }
+    try {
+        $statusPath = Get-UpdateStatusPath
+        $dir = Split-Path -Parent $statusPath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $prev = $null
+        if (Test-Path -LiteralPath $statusPath) {
+            try {
+                $raw = [System.IO.File]::ReadAllText($statusPath)
+                if ($raw -and $raw.Trim().Length -gt 0) {
+                    $prev = $raw | ConvertFrom-Json
+                }
+            } catch {
+                $prev = $null
+            }
+        }
+        $prevSeq = [long]0
+        if (($null -ne $prev) -and ($prev.PSObject.Properties.Name -contains "seq")) {
+            try { $prevSeq = [long]$prev.seq } catch { $prevSeq = [long]0 }
+        }
+        if ($prevSeq -lt 0) { $prevSeq = [long]0 }
+        $clean = (([string]$Message) -replace '\s+', ' ').Trim()
+        if ($clean.Length -gt 96) { $clean = $clean.Substring(0, 93) + "..." }
+        $cleanNotice = (([string]$Notice) -replace '\s+', ' ').Trim()
+        if ($cleanNotice.Length -gt 96) { $cleanNotice = $cleanNotice.Substring(0, 93) + "..." }
+        $nativeReady = $false
+        $nativeUpdated = $false
+        $nativeSha = ""
+        $releaseTag = ""
+        $modsChanged = 0
+        $luaChanged = $false
+        $restartRequired = $false
+        if ($null -ne $prev) {
+            if ($prev.PSObject.Properties.Name -contains "native_ready") { try { $nativeReady = [bool]$prev.native_ready } catch { $nativeReady = $false } }
+            if ($prev.PSObject.Properties.Name -contains "native_updated") { try { $nativeUpdated = [bool]$prev.native_updated } catch { $nativeUpdated = $false } }
+            if ($prev.PSObject.Properties.Name -contains "native_sha256") { $nativeSha = [string]$prev.native_sha256 }
+            if ($prev.PSObject.Properties.Name -contains "release_tag") { $releaseTag = [string]$prev.release_tag }
+            if ($prev.PSObject.Properties.Name -contains "mods_changed_count") { try { $modsChanged = [int]$prev.mods_changed_count } catch { $modsChanged = 0 } }
+            if ($prev.PSObject.Properties.Name -contains "lua_changed") { try { $luaChanged = [bool]$prev.lua_changed } catch { $luaChanged = $false } }
+            if ($prev.PSObject.Properties.Name -contains "restart_required") { try { $restartRequired = [bool]$prev.restart_required } catch { $restartRequired = $false } }
+        }
+        $nowUnix = [long]([System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
+        $payload = [ordered]@{
+            schema = "win11_fsd_update_v1"
+            seq = ($prevSeq + 1)
+            updated_at = $nowUnix
+            phase = $Phase
+            message = $clean
+            outcome = $Outcome
+            source = "launcher"
+            native_ready = $nativeReady
+            native_updated = $nativeUpdated
+            native_sha256 = $nativeSha
+            release_tag = $releaseTag
+            mods_changed_count = [Math]::Max(0, $modsChanged)
+            lua_changed = $luaChanged
+            restart_required = $restartRequired
+            notice = $cleanNotice
+        }
+        $json = ($payload | ConvertTo-Json -Compress -Depth 4) + "`n"
+        $tmpPath = $statusPath + ".tmp." + $PID
+        [System.IO.File]::WriteAllText(
+            $tmpPath,
+            $json,
+            (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false)
+        )
+        Move-Item -LiteralPath $tmpPath -Destination $statusPath -Force
+    } catch {
+        # Best-effort HUD notice only; never break launch.
+    }
+}
+
+function Test-OfflineOrRateLimitError {
+    param(
+        [string]$Message = "",
+        [int]$StatusCode = 0
+    )
+    if (($StatusCode -eq 403) -or ($StatusCode -eq 429) -or ($StatusCode -ge 500)) {
+        return $true
+    }
+    if ($Message -match '(?i)rate.?limit|offline|timed?\s*out|timeout|name resolution|no such host|connection|network|remote name|unable to connect|ssl|tls|proxy|403|429|50[234]') {
+        return $true
+    }
+    return $false
+}
+
+function Write-UpdateFallbackNotice {
+    param([string]$Reason = "offline/rate limit")
+    Write-LiveLog "WARN" ("update lookup/download unavailable (" + $Reason + "); keeping local verified files; retry later or check network/manual update")
+    Write-UpdateStatusNotice -Message "Offline/rate limit; local kept - retry or manual" -Outcome "fallback_offline" -Notice ("Update unavailable (" + $Reason + "); local files kept; retry later or check network") -Phase "error"
+}
+
+function Get-GitHubRepoSlug {
+    param(
+        [string]$Repo,
+        [string]$RemoteName = "origin"
+    )
+    if (-not $Repo -or ($null -eq (Get-Command git -ErrorAction SilentlyContinue))) {
+        return $null
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $remoteOutput = @(& git -C $Repo remote get-url $RemoteName 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $remoteOutput.Count -eq 0) {
+            return $null
+        }
+        $url = (([string]$remoteOutput[0]).Trim())
+        if ($url -notmatch 'github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$') {
+            return $null
+        }
+        $owner = [string]$Matches[1]
+        $repoName = [string]$Matches[2]
+        if (($owner -eq ".") -or ($owner -eq "..") -or ($repoName -eq ".") -or ($repoName -eq "..")) {
+            return $null
+        }
+        return ($owner + "/" + $repoName)
+    } catch {
+        return $null
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Get-GitHubApiHeaders {
+    param([string]$Kind = "json")
+    $headers = @{
+        "User-Agent" = "balatro-fsd-win11-launcher"
+        "X-GitHub-Api-Version" = "2022-11-28"
+    }
+    if ($Kind -eq "binary") {
+        $headers["Accept"] = "application/octet-stream"
+    } else {
+        $headers["Accept"] = "application/vnd.github+json"
+    }
+    $token = [Environment]::GetEnvironmentVariable("GH_TOKEN")
+    if (-not $token) {
+        $token = [Environment]::GetEnvironmentVariable("GITHUB_TOKEN")
+    }
+    if ($token) {
+        $headers["Authorization"] = "Bearer " + $token
+    }
+    return $headers
+}
+
+function Test-SafeGitHubApiUrl {
+    param(
+        [string]$Url,
+        [string]$Slug = ""
+    )
+    if (-not $Url) { return $false }
+    try {
+        $uri = [System.Uri]$Url
+    } catch {
+        return $false
+    }
+    if ($uri.Scheme -ne "https" -or $uri.Host -ne "api.github.com") { return $false }
+    if ($uri.Port -ne 443) { return $false }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) { return $false }
+    if ($uri.Query -or $uri.Fragment) { return $false }
+    $path = $uri.AbsolutePath
+    if (-not $path.StartsWith("/") -or $path.Contains("..") -or $path.Contains("//") -or ($path -match '[\\\s\x00-\x1F]')) {
+        return $false
+    }
+    if ($Slug) {
+        $prefix = "/repos/" + $Slug + "/releases/"
+        if (-not $path.StartsWith($prefix, [System.StringComparison]::Ordinal)) { return $false }
+        if (($path -notmatch '/releases/latest$') -and ($path -notmatch '/releases/tags/[^/]+$')) { return $false }
+    } else {
+        if ($path -notmatch '^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/(latest|tags/[^/]+)$') { return $false }
+    }
+    return $true
+}
+
+function Test-SafeGitHubDownloadUrl {
+    param([string]$Url)
+    if (-not $Url) { return $false }
+    try {
+        $uri = [System.Uri]$Url
+    } catch {
+        return $false
+    }
+    if ($uri.Scheme -ne "https") { return $false }
+    if ($uri.Port -ne 443) { return $false }
+    if (-not [string]::IsNullOrEmpty($uri.UserInfo)) { return $false }
+    if ($uri.Query -or $uri.Fragment) { return $false }
+    $hostName = $uri.Host.ToLowerInvariant()
+    $path = $uri.AbsolutePath
+    if (-not $path.StartsWith("/") -or $path.Contains("..") -or $path.Contains("//") -or ($path -match '[\\\s\x00-\x1F]')) {
+        return $false
+    }
+    if ($hostName -eq "github.com") {
+        return ($path -match '^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/[^/]+/[^/]+$')
+    }
+    if ($hostName -eq "api.github.com") {
+        return ($path -match '^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/assets/[0-9]+$')
+    }
+    return $false
+}
+
+function Resolve-ReleaseAssetDownloadUrl {
+    param(
+        [hashtable]$ReleaseInfo,
+        [string]$AssetName
+    )
+    if (($null -eq $ReleaseInfo) -or -not $AssetName) { return $null }
+    if ($ReleaseInfo.ContainsKey("AssetUrls") -and ($null -ne $ReleaseInfo.AssetUrls)) {
+        $assetUrls = $ReleaseInfo.AssetUrls
+        if ($assetUrls.ContainsKey($AssetName)) {
+            $entry = $assetUrls[$AssetName]
+            $browser = ""
+            $api = ""
+            if ($entry.ContainsKey("BrowserUrl")) { $browser = [string]$entry.BrowserUrl }
+            if ($entry.ContainsKey("ApiUrl")) { $api = [string]$entry.ApiUrl }
+            if ($browser -and (Test-SafeGitHubDownloadUrl -Url $browser)) {
+                return @{ Url = $browser; Kind = "download" }
+            }
+            if ($api -and (Test-SafeGitHubDownloadUrl -Url $api)) {
+                return @{ Url = $api; Kind = "api_asset" }
+            }
+        }
+    }
+    $slug = ""
+    if ($ReleaseInfo.ContainsKey("Slug")) { $slug = [string]$ReleaseInfo.Slug }
+    $tag = ""
+    if ($ReleaseInfo.ContainsKey("Tag")) { $tag = [string]$ReleaseInfo.Tag }
+    if ($slug -and ($slug -match '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') -and (Test-SafeReleaseTag -Tag $tag)) {
+        $constructed = "https://github.com/" + $slug + "/releases/download/" + $tag + "/" + $AssetName
+        if (Test-SafeGitHubDownloadUrl -Url $constructed) {
+            return @{ Url = $constructed; Kind = "download" }
+        }
+    }
+    return $null
+}
+
+function Invoke-GitHubReleaseAssetDownload {
+    param(
+        [hashtable]$ReleaseInfo,
+        [string]$AssetName,
+        [string]$Destination
+    )
+    if (-not $AssetName -or -not $Destination) { return $false }
+    $resolved = Resolve-ReleaseAssetDownloadUrl -ReleaseInfo $ReleaseInfo -AssetName $AssetName
+    if ($null -eq $resolved) {
+        Write-LiveLog "WARN" ("no validated HTTPS download URL for release asset: " + $AssetName)
+        return $false
+    }
+    $kind = "json"
+    if ($resolved.Kind -eq "api_asset") { $kind = "binary" }
+    $headers = Get-GitHubApiHeaders -Kind $kind
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Stop"
+    try {
+        if (Test-Path -LiteralPath $Destination) {
+            Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+        }
+        Invoke-WebRequest -UseBasicParsing -Uri $resolved.Url -OutFile $Destination -Headers $headers -TimeoutSec 120 -ErrorAction Stop | Out-Null
+        if (-not (Test-Path -LiteralPath $Destination) -or ((Get-Item -LiteralPath $Destination).Length -le 0)) {
+            Write-LiveLog "WARN" ("HTTPS release download produced no/empty file for " + $AssetName)
+            return $false
+        }
+        return $true
+    } catch {
+        $detail = $_.Exception.Message
+        $status = 0
+        try {
+            if ($null -ne $_.Exception.Response -and $null -ne $_.Exception.Response.StatusCode) {
+                $status = [int]$_.Exception.Response.StatusCode
+            }
+        } catch {
+            $status = 0
+        }
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            $detail = $detail + " " + [string]$_.ErrorDetails.Message
+        }
+        Write-LiveLog "WARN" ("HTTPS release download failed for " + $AssetName + ": " + $detail)
+        if (Test-OfflineOrRateLimitError -Message $detail -StatusCode $status) {
+            Write-UpdateFallbackNotice -Reason "network/rate limit"
+        }
+        try {
+            if (Test-Path -LiteralPath $Destination) {
+                Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            # Best-effort cleanup only.
+        }
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
 }
 
@@ -301,7 +614,7 @@ function Release-LauncherLock {
 
 function Sync-GitRepository {
     if ($script:DryRun) {
-        Write-LiveLog "DRYRUN" ("would run only if clean (git status --porcelain empty): git -C " + $script:RepoRoot + " pull --ff-only " + $Remote + " " + $Branch)
+        Write-LiveLog "DRYRUN" ("would run only when tracked files are clean (git diff --quiet and git diff --cached --quiet; untracked temp files allowed): git -C " + $script:RepoRoot + " pull --ff-only " + $Remote + " " + $Branch)
         return
     }
     if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -311,21 +624,30 @@ function Sync-GitRepository {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $statusOutput = @(& git -C $script:RepoRoot status --porcelain 2>$null)
-        $statusExit = $LASTEXITCODE
-        if ($statusExit -ne 0) {
-            Write-LiveLog "WARN" ("git status failed (exit=" + $statusExit + "); skipping pull")
+        $unstagedOutput = @(& git -C $script:RepoRoot diff --quiet 2>$null)
+        $unstagedExit = $LASTEXITCODE
+        $stagedOutput = @(& git -C $script:RepoRoot diff --cached --quiet 2>$null)
+        $stagedExit = $LASTEXITCODE
+        if (($unstagedExit -gt 1) -or ($stagedExit -gt 1)) {
+            Write-LiveLog "WARN" ("git diff --quiet failed (unstaged=" + $unstagedExit + ", staged=" + $stagedExit + "); skipping pull")
             return
         }
-        $dirty = @($statusOutput | Where-Object { $_ -and ([string]$_).Trim().Length -gt 0 })
-        if ($dirty.Count -gt 0) {
-            Write-LiveLog "INFO" "working tree not clean; skipping git pull --ff-only"
+        if (($unstagedExit -eq 1) -or ($stagedExit -eq 1)) {
+            Write-LiveLog "INFO" "tracked local changes present; skipping git pull --ff-only"
             return
         }
         $pullOutput = @(& git -C $script:RepoRoot pull --ff-only $Remote $Branch 2>&1)
         $pullExit = $LASTEXITCODE
         if ($pullExit -ne 0) {
-            Write-LiveLog "WARN" ("git pull --ff-only failed (offline or non-fast-forward); continuing with local checkout: " + (($pullOutput | Out-String).Trim()))
+            $pullText = (($pullOutput | Out-String).Trim())
+            if ($pullText -match '(?i)untracked working tree files? would be (overwritten|removed)') {
+                Write-LiveLog "WARN" ("git pull --ff-only refused to overwrite conflicting untracked files; preserving local files and continuing with local checkout: " + $pullText)
+            } else {
+                Write-LiveLog "WARN" ("git pull --ff-only failed (offline or non-fast-forward); continuing with local checkout: " + $pullText)
+                if (Test-OfflineOrRateLimitError -Message $pullText) {
+                    Write-UpdateFallbackNotice -Reason "git pull offline"
+                }
+            }
             return
         }
         Write-LiveLog "INFO" "git pull --ff-only completed"
@@ -341,7 +663,7 @@ function Test-SafeReleaseTag {
     if (-not $Tag) { return $false }
     if ($Tag.StartsWith("-")) { return $false }
     if ($Tag.Contains("..")) { return $false }
-    if ($Tag -match '[\\/\*\?\[\]\s\x00-\x1F]') { return $false }
+    if ($Tag -match '[\\/\*\?\[\]\s#%\x00-\x1F]') { return $false }
     return $true
 }
 
@@ -440,6 +762,143 @@ function Test-CheckpointFile {
     return $true
 }
 
+function Write-CheckpointSha256Sidecar {
+    param(
+        [string]$CheckpointPath,
+        [string]$AssetName,
+        [string]$Digest,
+        [string]$Root = ""
+    )
+    if (-not $CheckpointPath -or -not $AssetName -or -not $Digest) { return $false }
+    if (-not (Test-SafeAssetName -Name $AssetName)) { return $false }
+    $digestLower = ([string]$Digest).Trim().ToLowerInvariant()
+    if ($digestLower -notmatch '^[0-9a-f]{64}$') { return $false }
+    try {
+        $sidecarPath = [System.IO.Path]::GetFullPath($CheckpointPath + ".sha256")
+        if ($Root) {
+            $rootFull = [System.IO.Path]::GetFullPath($Root)
+            if (-not (Test-PathUnderRoot -Candidate $sidecarPath -Root $rootFull)) { return $false }
+        }
+        $sidecarDir = Split-Path -Parent $sidecarPath
+        if ($sidecarDir -and -not (Test-Path -LiteralPath $sidecarDir)) {
+            New-Item -ItemType Directory -Path $sidecarDir -Force | Out-Null
+        }
+        $payload = ($digestLower + "  " + $AssetName + "`n")
+        $tmpPath = $sidecarPath + ".tmp." + $PID
+        [System.IO.File]::WriteAllText($tmpPath, $payload, [System.Text.Encoding]::ASCII)
+        if (Test-Path -LiteralPath $sidecarPath) {
+            $backupPath = $sidecarPath + ".bak." + $PID
+            if (Test-Path -LiteralPath $backupPath) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+            }
+            Move-Item -LiteralPath $sidecarPath -Destination $backupPath -Force
+            try {
+                [System.IO.File]::Move($tmpPath, $sidecarPath)
+            } catch {
+                if (Test-Path -LiteralPath $backupPath) {
+                    Move-Item -LiteralPath $backupPath -Destination $sidecarPath -Force -ErrorAction SilentlyContinue
+                }
+                throw
+            }
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        } else {
+            [System.IO.File]::Move($tmpPath, $sidecarPath)
+        }
+        return $true
+    } catch {
+        try {
+            $tmpCleanup = [System.IO.Path]::GetFullPath($CheckpointPath + ".sha256") + ".tmp." + $PID
+            if (Test-Path -LiteralPath $tmpCleanup) {
+                Remove-Item -LiteralPath $tmpCleanup -Force -ErrorAction SilentlyContinue
+            }
+        } catch {
+            # Best-effort cleanup only.
+        }
+        return $false
+    }
+}
+
+function Install-VerifiedCheckpointAtomic {
+    param(
+        [string]$StagedPath,
+        [string]$FinalPath,
+        [string]$AssetName,
+        [string]$Digest,
+        [string]$Root
+    )
+    if (-not $StagedPath -or -not $FinalPath -or -not $AssetName -or -not $Digest -or -not $Root) {
+        return $false
+    }
+    $rootFull = [System.IO.Path]::GetFullPath($Root)
+    if (-not (Test-PathUnderRoot -Candidate $FinalPath -Root $rootFull)) { return $false }
+    $sidecarPath = $FinalPath + ".sha256"
+    if (-not (Test-PathUnderRoot -Candidate $sidecarPath -Root $rootFull)) { return $false }
+    if (-not (Test-Path -LiteralPath $StagedPath)) { return $false }
+    $backupPath = $FinalPath + ".bak." + $PID
+    $sidecarBackup = $sidecarPath + ".bak." + $PID
+    $hadFinal = $false
+    $hadSidecar = $false
+    $newFinalInstalled = $false
+    $sidecarPrepared = $false
+    try {
+        if (Test-Path -LiteralPath $backupPath) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $sidecarBackup) {
+            Remove-Item -LiteralPath $sidecarBackup -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $FinalPath) {
+            Move-Item -LiteralPath $FinalPath -Destination $backupPath -Force
+            $hadFinal = $true
+        }
+        if (Test-Path -LiteralPath $sidecarPath) {
+            Move-Item -LiteralPath $sidecarPath -Destination $sidecarBackup -Force
+            $hadSidecar = $true
+        }
+        $sidecarPrepared = $true
+        [System.IO.File]::Move($StagedPath, $FinalPath)
+        $newFinalInstalled = $true
+        if (-not (Write-CheckpointSha256Sidecar -CheckpointPath $FinalPath -AssetName $AssetName -Digest $Digest -Root $rootFull)) {
+            throw "failed to persist verified checkpoint SHA-256 sidecar"
+        }
+        if (Test-Path -LiteralPath $backupPath) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+        }
+        if (Test-Path -LiteralPath $sidecarBackup) {
+            Remove-Item -LiteralPath $sidecarBackup -Force -ErrorAction SilentlyContinue
+        }
+        return $true
+    } catch {
+        try {
+            if ($newFinalInstalled -and (Test-Path -LiteralPath $FinalPath)) {
+                Remove-Item -LiteralPath $FinalPath -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path -LiteralPath $backupPath) {
+                if ($hadFinal -or (Test-Path -LiteralPath $FinalPath)) {
+                    Move-Item -LiteralPath $backupPath -Destination $FinalPath -Force
+                } else {
+                    Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if ($sidecarPrepared) {
+                if (Test-Path -LiteralPath $sidecarPath) {
+                    Remove-Item -LiteralPath $sidecarPath -Force -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath $sidecarBackup) {
+                    if ($hadSidecar) {
+                        Move-Item -LiteralPath $sidecarBackup -Destination $sidecarPath -Force
+                    } else {
+                        Remove-Item -LiteralPath $sidecarBackup -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+        } catch {
+            # Best-effort rollback only.
+        }
+        return $false
+    }
+}
+
 function Resolve-NewestLocalCheckpoint {
     if (-not (Test-Path -LiteralPath $script:ArtifactsDir)) {
         return $null
@@ -493,7 +952,7 @@ function Sync-ReleaseCheckpoint {
     }
     $expectedDigest = ""
     if ($ReleaseInfo.ContainsKey("Digest")) {
-        $digestText = ([string]$ReleaseInfo.Digest).Trim()
+        $digestText = ([string]$ReleaseInfo.Digest).Trim().ToLowerInvariant()
         if ($digestText.StartsWith("sha256:")) { $digestText = $digestText.Substring(7) }
         if ($digestText -match '^[0-9a-f]{64}$') { $expectedDigest = $digestText }
     }
@@ -515,9 +974,9 @@ function Sync-ReleaseCheckpoint {
     }
     if ($script:DryRun) {
         if ($expectedDigest) {
-            Write-LiveLog "DRYRUN" ("would verify local " + $asset + " or download release checkpoint " + $tag + "/" + $asset + " into artifacts\.tmp, require SHA-256 " + $expectedDigest + ", then atomic rename to artifacts\" + $asset)
+            Write-LiveLog "DRYRUN" ("would verify local " + $asset + " or download release checkpoint " + $tag + "/" + $asset + " via HTTPS REST asset URL into artifacts\.tmp, require SHA-256 " + $expectedDigest + ", then atomic backup-swap to artifacts\" + $asset + " and persist verified " + $asset + ".sha256 sidecar")
         } elseif ($shaAsset) {
-            Write-LiveLog "DRYRUN" ("would download checkpoint SHA-256 asset " + $shaAsset + " and require a verified digest before installing " + $asset + "; missing/invalid digest fails this checkpoint path")
+            Write-LiveLog "DRYRUN" ("would download checkpoint SHA-256 asset " + $shaAsset + " via HTTPS REST and require a verified digest before installing " + $asset + "; missing/invalid digest fails this checkpoint path")
         } else {
             Write-LiveLog "ERROR" ("refusing unverified checkpoint " + $asset + " during dry-run: no release digest metadata and no valid companion .sha256 asset")
         }
@@ -541,21 +1000,15 @@ function Sync-ReleaseCheckpoint {
             if (-not (Test-PathUnderRoot -Candidate $stagedSha -Root $stagingRoot)) {
                 Write-LiveLog "ERROR" ("staging checksum asset path escapes staging root: " + $shaAsset)
             } else {
-                if ($null -eq (Get-Command gh -ErrorAction SilentlyContinue)) {
-                    Write-LiveLog "ERROR" ("gh not found; cannot fetch checksum asset " + $shaAsset + " for checkpoint " + $asset)
+                if (-not (Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $shaAsset -Destination $stagedSha)) {
+                    Write-LiveLog "ERROR" ("release HTTPS download failed for checksum asset " + $shaAsset)
                 } else {
-                    $shaDownload = @(& gh release download --pattern $shaAsset --dir $stagingDir --clobber -- $tag 2>&1)
-                    $shaExit = $LASTEXITCODE
-                    if ($shaExit -ne 0 -or -not (Test-Path -LiteralPath $stagedSha)) {
-                        Write-LiveLog "ERROR" ("gh release download failed for checksum asset " + $shaAsset + " (exit=" + $shaExit + ")")
+                    $parsedSha = Parse-CheckpointSha256File -Path $stagedSha -AssetName $asset
+                    if ($parsedSha) {
+                        $expectedDigest = $parsedSha
+                        Write-LiveLog "INFO" ("resolved checkpoint SHA-256 from release asset " + $shaAsset)
                     } else {
-                        $parsedSha = Parse-CheckpointSha256File -Path $stagedSha -AssetName $asset
-                        if ($parsedSha) {
-                            $expectedDigest = $parsedSha
-                            Write-LiveLog "INFO" ("resolved checkpoint SHA-256 from release asset " + $shaAsset)
-                        } else {
-                            Write-LiveLog "ERROR" ("failed strict SHA-256 parse of checkpoint checksum asset " + $shaAsset + " for " + $asset)
-                        }
+                        Write-LiveLog "ERROR" ("failed strict SHA-256 parse of checkpoint checksum asset " + $shaAsset + " for " + $asset)
                     }
                 }
             }
@@ -567,21 +1020,19 @@ function Sync-ReleaseCheckpoint {
         if (Test-Path -LiteralPath $final) {
             if (Test-CheckpointFile -Path $final -ExpectedSize $expectedSize -ExpectedDigest $expectedDigest) {
                 Write-LiveLog "INFO" ("checkpoint already present locally and SHA-256 verified: " + $asset)
+                if (-not (Write-CheckpointSha256Sidecar -CheckpointPath $final -AssetName $asset -Digest $expectedDigest -Root $artifactsRoot)) {
+                    Write-LiveLog "WARN" ("verified local checkpoint installed but SHA-256 sidecar persistence failed: " + $asset + ".sha256")
+                }
                 return $final
             }
             Write-LiveLog "WARN" ("existing local checkpoint failed verified size/SHA-256 validation; refusing unverified file and attempting release download: " + $asset)
         }
-        if ($null -eq (Get-Command gh -ErrorAction SilentlyContinue)) {
-            Write-LiveLog "WARN" "gh not found for checkpoint download; falling back to verified local .pt under artifacts"
-            return (Resolve-NewestLocalCheckpoint)
-        }
         if (Test-Path -LiteralPath $stagedPath) {
             Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
         }
-        $downloadOutput = @(& gh release download --pattern $asset --dir $stagingDir --clobber -- $tag 2>&1)
-        $downloadExit = $LASTEXITCODE
-        if ($downloadExit -ne 0 -or -not (Test-Path -LiteralPath $stagedPath)) {
-            Write-LiveLog "WARN" ("gh release download failed for " + $tag + "/" + $asset + " (exit=" + $downloadExit + "); falling back to verified local .pt under artifacts")
+        $downloaded = Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $asset -Destination $stagedPath
+        if (-not $downloaded -or -not (Test-Path -LiteralPath $stagedPath)) {
+            Write-LiveLog "WARN" ("release HTTPS download failed for " + $tag + "/" + $asset + "; falling back to verified local .pt under artifacts")
             return (Resolve-NewestLocalCheckpoint)
         }
         if (-not (Test-CheckpointFile -Path $stagedPath -ExpectedSize $expectedSize -ExpectedDigest $expectedDigest)) {
@@ -589,12 +1040,13 @@ function Sync-ReleaseCheckpoint {
             Remove-Item -LiteralPath $stagedPath -Force -ErrorAction SilentlyContinue
             return (Resolve-NewestLocalCheckpoint)
         }
-        # Atomic rename within artifacts\ (same volume): artifacts\.tmp\<asset> -> artifacts\<asset>
-        if (Test-Path -LiteralPath $final) {
-            Remove-Item -LiteralPath $final -Force -ErrorAction SilentlyContinue
+        # Backup/swap install within artifacts\ (same volume), preserving the old
+        # checkpoint until the new file and its verified SHA-256 sidecar are in place.
+        if (-not (Install-VerifiedCheckpointAtomic -StagedPath $stagedPath -FinalPath $final -AssetName $asset -Digest $expectedDigest -Root $artifactsRoot)) {
+            Write-LiveLog "WARN" ("atomic checkpoint install failed for " + $asset + "; previous local checkpoint preserved, falling back to verified local .pt under artifacts")
+            return (Resolve-NewestLocalCheckpoint)
         }
-        [System.IO.File]::Move($stagedPath, $final)
-        Write-LiveLog "INFO" ("downloaded verified checkpoint " + $asset + " from release " + $tag + " (SHA-256 " + $expectedDigest + "; atomic rename .tmp -> artifacts)")
+        Write-LiveLog "INFO" ("downloaded verified checkpoint " + $asset + " from release " + $tag + " (SHA-256 " + $expectedDigest + "; atomic backup swap .tmp -> artifacts + verified .sha256 sidecar)")
         return $final
     } catch {
         Write-LiveLog "WARN" ("checkpoint download failed safely; falling back to verified local .pt under artifacts: " + $_.Exception.Message)
@@ -613,105 +1065,117 @@ function Sync-ReleaseCheckpoint {
 
 function Get-LatestReleasePlan {
     if ($script:DryRun) {
-        Write-LiveLog "DRYRUN" "would query latest private GitHub Release tag: gh release list --limit 1 --json tagName"
-        Write-LiveLog "DRYRUN" "would locate .pt asset via gh release view <tag> --json assets; if missing in artifacts\, download via gh release download <tag> --pattern <asset>.pt --dir artifacts\.tmp --clobber then atomic rename to artifacts\<asset>"
+        Write-LiveLog "DRYRUN" "would resolve owner/repo from git remote origin and query GitHub Release REST API over HTTPS: https://api.github.com/repos/<owner>/<repo>/releases/latest (or /releases/tags/<tag> when -ReleaseTag is set); optional GH_TOKEN/GITHUB_TOKEN Authorization header"
+        Write-LiveLog "DRYRUN" "would select .pt model asset (size/digest/.sha256 companion) plus _native.pyd + SHA256SUMS.txt and download assets via HTTPS into artifacts\.tmp then atomic rename; gh CLI not required"
         return $null
     }
-    if ($null -eq (Get-Command gh -ErrorAction SilentlyContinue)) {
-        Write-LiveLog "WARN" "gh not found; falling back to newest local .pt search (verified companion .sha256 required) under artifacts"
+    $slug = Get-GitHubRepoSlug -Repo $script:RepoRoot -RemoteName $Remote
+    if (-not $slug) {
+        Write-LiveLog "WARN" ("could not resolve GitHub owner/repo from git remote " + $Remote + "; falling back to newest local .pt search (verified companion .sha256 required) under artifacts")
+        return $null
+    }
+    $tag = [string]$script:ReleaseTag
+    if ($tag -and (-not (Test-SafeReleaseTag -Tag $tag))) {
+        Write-LiveLog "WARN" ("rejected unsafe/option-like release tag: " + $tag + "; falling back to newest local .pt search (verified companion .sha256 required) under artifacts")
+        return $null
+    }
+    if ($tag) {
+        $apiUrl = "https://api.github.com/repos/" + $slug + "/releases/tags/" + $tag
+    } else {
+        $apiUrl = "https://api.github.com/repos/" + $slug + "/releases/latest"
+    }
+    if (-not (Test-SafeGitHubApiUrl -Url $apiUrl -Slug $slug)) {
+        Write-LiveLog "WARN" ("rejected unsafe GitHub REST API URL: " + $apiUrl)
         return $null
     }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $listOutput = @(& gh release list --limit 1 --json tagName 2>$null)
-        $listExit = $LASTEXITCODE
-        if ($listExit -ne 0 -or $listOutput.Count -eq 0) {
-            Write-LiveLog "WARN" ("gh release list failed (exit=" + $listExit + "); falling back to newest local .pt search (verified companion .sha256 required) under artifacts")
+        $headers = Get-GitHubApiHeaders -Kind "json"
+        $response = Invoke-RestMethod -Method Get -Uri $apiUrl -Headers $headers -TimeoutSec 30 -ErrorAction Stop
+        if ($null -eq $response) {
+            Write-LiveLog "WARN" ("GitHub Release REST lookup returned empty response for " + $apiUrl + "; falling back to newest local .pt search")
             return $null
         }
-        $parsed = (($listOutput | Out-String).Trim()) | ConvertFrom-Json
-        $items = @($parsed)
-        if ($items.Count -eq 0) {
-            Write-LiveLog "WARN" "gh release list returned no releases; falling back to newest local .pt search (verified companion .sha256 required) under artifacts"
+        $parsedTag = ""
+        if ($response.PSObject.Properties.Name -contains "tag_name") { $parsedTag = [string]$response.tag_name }
+        if (-not $parsedTag -and ($response.PSObject.Properties.Name -contains "tagName")) { $parsedTag = [string]$response.tagName }
+        if (-not $parsedTag -or (-not (Test-SafeReleaseTag -Tag $parsedTag))) {
+            Write-LiveLog "WARN" ("could not parse safe release tag from GitHub REST response; falling back to newest local .pt search")
             return $null
         }
-        $first = $items[0]
-        $tag = ""
-        if (($null -ne $first) -and ($first.PSObject.Properties.Name -contains "tagName") -and $first.tagName) {
-            $tag = [string]$first.tagName
-        }
-        if (-not $tag) {
-            Write-LiveLog "WARN" "could not parse tagName from gh release list; falling back to newest local .pt search (verified companion .sha256 required) under artifacts"
-            return $null
-        }
-        if (-not (Test-SafeReleaseTag -Tag $tag)) {
-            Write-LiveLog "WARN" ("rejected unsafe/option-like release tag: " + $tag + "; falling back to newest local .pt search (verified companion .sha256 required) under artifacts")
-            return $null
-        }
+        $tag = $parsedTag
         Write-LiveLog "INFO" ("latest GitHub Release tag: " + $tag)
 
-        $viewOutput = @(& gh release view --json assets -- $tag 2>$null)
-        $viewExit = $LASTEXITCODE
-        if ($viewExit -ne 0 -or $viewOutput.Count -eq 0) {
-            Write-LiveLog "WARN" ("gh release view failed for " + $tag + " (exit=" + $viewExit + "); falling back to newest local .pt search (verified companion .sha256 required) under artifacts")
-            return $null
-        }
-        $view = (($viewOutput | Out-String).Trim()) | ConvertFrom-Json
         $candidates = @()
+        $assetUrls = @{}
         $nativeAssetFound = $false
         $nativeSumsFound = $false
         $shaAssets = @()
-        if (($null -ne $view) -and ($view.PSObject.Properties.Name -contains "assets") -and $view.assets) {
-            foreach ($asset in @($view.assets)) {
+        $assetsProperty = $response.PSObject.Properties["assets"]
+        if ($null -ne $assetsProperty) {
+            foreach ($asset in @($assetsProperty.Value)) {
+                if ($null -eq $asset) { continue }
                 $name = ""
-                if (($null -ne $asset) -and ($asset.PSObject.Properties.Name -contains "name") -and $asset.name) {
-                    $name = [string]$asset.name
+                if ($asset.PSObject.Properties.Name -contains "name") { $name = [string]$asset.name }
+                if (-not $name) { continue }
+                $browserUrl = ""
+                if ($asset.PSObject.Properties.Name -contains "browser_download_url") { $browserUrl = [string]$asset.browser_download_url }
+                $apiAssetUrl = ""
+                if ($asset.PSObject.Properties.Name -contains "url") { $apiAssetUrl = [string]$asset.url }
+                $size = [long]0
+                if ($asset.PSObject.Properties.Name -contains "size") {
+                    try {
+                        $size = [long]$asset.size
+                        if ($size -lt 0) { $size = [long]0 }
+                    } catch {
+                        $size = [long]0
+                    }
+                }
+                $digest = ""
+                if ($asset.PSObject.Properties.Name -contains "digest" -and $asset.digest) {
+                    $digestText = ([string]$asset.digest).Trim().ToLowerInvariant()
+                    if ($digestText.StartsWith("sha256:")) { $digestText = $digestText.Substring(7) }
+                    if ($digestText -match '^[0-9a-f]{64}$') {
+                        $digest = $digestText
+                    } else {
+                        Write-LiveLog "WARN" ("ignoring invalid SHA-256 digest metadata for asset: " + $name)
+                    }
+                }
+                $uploaded = ""
+                foreach ($uploadedProp in @("uploaded_at", "uploadedAt", "updated_at", "updatedAt")) {
+                    if ($uploaded -eq "" -and ($asset.PSObject.Properties.Name -contains $uploadedProp)) {
+                        if ($asset.$uploadedProp) { $uploaded = [string]$asset.$uploadedProp }
+                    }
                 }
                 if ($name -eq "_native.pyd") {
                     $nativeAssetFound = $true
+                    if (Test-SafeReleaseFileName -Name $name -AllowedNames @("_native.pyd")) {
+                        $assetUrls[$name] = @{ BrowserUrl = $browserUrl; ApiUrl = $apiAssetUrl }
+                    }
                 } elseif ($name -eq "SHA256SUMS.txt") {
                     $nativeSumsFound = $true
-                } elseif ($name -and $name.ToLowerInvariant().EndsWith(".sha256")) {
+                    if (Test-SafeReleaseFileName -Name $name -AllowedNames @("SHA256SUMS.txt")) {
+                        $assetUrls[$name] = @{ BrowserUrl = $browserUrl; ApiUrl = $apiAssetUrl }
+                    }
+                } elseif ($name.ToLowerInvariant().EndsWith(".sha256")) {
                     if (Test-SafeShaAssetName -Name $name) {
                         $shaAssets += $name
+                        $assetUrls[$name] = @{ BrowserUrl = $browserUrl; ApiUrl = $apiAssetUrl }
+                    } else {
+                        Write-LiveLog "WARN" ("rejected unsafe release checksum asset name: " + $name)
                     }
-                }
-                if ($name -and $name.ToLowerInvariant().EndsWith(".pt")) {
+                } elseif ($name.ToLowerInvariant().EndsWith(".pt")) {
                     if (-not (Test-SafeAssetName -Name $name)) {
                         Write-LiveLog "WARN" ("rejected unsafe release asset name: " + $name)
                         continue
                     }
-                    $uploaded = ""
-                    if (($asset.PSObject.Properties.Name -contains "uploadedAt") -and $asset.uploadedAt) {
-                        $uploaded = [string]$asset.uploadedAt
-                    }
-                    $expectedSize = 0
-                    if (($asset.PSObject.Properties.Name -contains "size") -and ($null -ne $asset.size)) {
-                        try {
-                            $expectedSize = [long]$asset.size
-                            if ($expectedSize -lt 0) { $expectedSize = 0 }
-                        } catch {
-                            $expectedSize = 0
-                        }
-                    }
-                    $expectedDigest = ""
-                    if (($asset.PSObject.Properties.Name -contains "digest") -and $asset.digest) {
-                        $digestText = ([string]$asset.digest).Trim()
-                        if ($digestText.StartsWith("sha256:")) {
-                            $digestText = $digestText.Substring(7)
-                        }
-                        if ($digestText -match '^[0-9a-f]{64}$') {
-                            $expectedDigest = $digestText
-                        } else {
-                            Write-LiveLog "WARN" ("ignoring invalid SHA-256 digest metadata for asset: " + $name)
-                        }
-                    }
+                    $assetUrls[$name] = @{ BrowserUrl = $browserUrl; ApiUrl = $apiAssetUrl }
                     $candidates += [pscustomobject]@{
                         Name = $name
                         Uploaded = $uploaded
-                        Size = $expectedSize
-                        Digest = $expectedDigest
+                        Size = $size
+                        Digest = $digest
                     }
                 }
             }
@@ -746,16 +1210,33 @@ function Get-LatestReleasePlan {
         }
         return @{
             Tag = $tag
+            Slug = $slug
             Asset = [string]$selected.Name
             Size = [long]$selected.Size
             Digest = [string]$selected.Digest
             ShaAsset = $selectedShaAsset
+            AssetUrls = $assetUrls
             NativeAvailable = ($nativeAssetFound -and $nativeSumsFound)
             NativeAsset = "_native.pyd"
             NativeSumsAsset = "SHA256SUMS.txt"
         }
     } catch {
-        Write-LiveLog "WARN" ("release lookup failed safely; falling back to newest local .pt search (verified companion .sha256 required) under artifacts: " + $_.Exception.Message)
+        $detail = $_.Exception.Message
+        $status = 0
+        try {
+            if ($null -ne $_.Exception.Response -and $null -ne $_.Exception.Response.StatusCode) {
+                $status = [int]$_.Exception.Response.StatusCode
+            }
+        } catch {
+            $status = 0
+        }
+        if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+            $detail = $detail + " " + [string]$_.ErrorDetails.Message
+        }
+        if (Test-OfflineOrRateLimitError -Message $detail -StatusCode $status) {
+            Write-UpdateFallbackNotice -Reason "offline/rate limit"
+        }
+        Write-LiveLog "WARN" ("GitHub Release REST lookup failed safely; keeping local verified model/binary and falling back to newest local .pt search (verified companion .sha256 required) under artifacts: " + $detail)
         return $null
     } finally {
         $ErrorActionPreference = $prevEap
@@ -788,12 +1269,8 @@ function Sync-ReleaseNative {
         return @{ Installed = $false; Verified = $false; Reason = "unsafe-asset-name" }
     }
     if ($script:DryRun) {
-        Write-LiveLog "DRYRUN" ("would download release prebuilt " + $tag + "/_native.pyd + SHA256SUMS.txt, verify SHA-256 + PE x86_64/PyInit__native markers, then atomically install to src\balatro_fsd\_native.pyd")
+        Write-LiveLog "DRYRUN" ("would download release prebuilt " + $tag + "/_native.pyd + SHA256SUMS.txt via HTTPS REST asset URLs, verify SHA-256 + PE x86_64/PyInit__native markers, then atomically install to src\balatro_fsd\_native.pyd")
         return @{ Installed = $false; Verified = $false; DryRun = $true; Reason = "dry-run" }
-    }
-    if ($null -eq (Get-Command gh -ErrorAction SilentlyContinue)) {
-        Write-LiveLog "WARN" "gh not found; falling back to local rebuild gate for _native.pyd"
-        return @{ Installed = $false; Verified = $false; Reason = "gh-missing" }
     }
     $stagingDir = Join-Path $script:ArtifactsDir ".tmp\native"
     $stagingRoot = [System.IO.Path]::GetFullPath($stagingDir)
@@ -815,14 +1292,14 @@ function Sync-ReleaseNative {
                 Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
             }
         }
-        $pydOut = @(& gh release download --pattern $nativeAsset --dir $stagingDir --clobber -- $tag 2>&1)
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedPyd)) {
-            Write-LiveLog "WARN" ("gh release download failed for prebuilt native " + $tag + "/_native.pyd; falling back to local rebuild gate")
+        $pydDownloaded = Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $nativeAsset -Destination $stagedPyd
+        if (-not $pydDownloaded -or -not (Test-Path -LiteralPath $stagedPyd)) {
+            Write-LiveLog "WARN" ("release HTTPS download failed for prebuilt native " + $tag + "/_native.pyd; falling back to local rebuild gate")
             return @{ Installed = $false; Verified = $false; Reason = "download-failed" }
         }
-        $sumsOut = @(& gh release download --pattern $sumsAsset --dir $stagingDir --clobber -- $tag 2>&1)
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedSums)) {
-            Write-LiveLog "WARN" ("gh release download failed for " + $tag + "/SHA256SUMS.txt; falling back to local rebuild gate")
+        $sumsDownloaded = Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $sumsAsset -Destination $stagedSums
+        if (-not $sumsDownloaded -or -not (Test-Path -LiteralPath $stagedSums)) {
+            Write-LiveLog "WARN" ("release HTTPS download failed for " + $tag + "/SHA256SUMS.txt; falling back to local rebuild gate")
             return @{ Installed = $false; Verified = $false; Reason = "sums-download-failed" }
         }
         $expectedNativeSha = Parse-CheckpointSha256File -Path $stagedSums -AssetName $nativeAsset
@@ -958,11 +1435,18 @@ function Ensure-BalatroBotServer {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $versionOutput = @(& uv run --no-project --with $script:PinnedBalatroBotPackage python -c "import importlib.metadata as m; print(m.version('balatrobot'))" 2>&1)
+        $versionOutput = @(& uv run --quiet --no-project --with $script:PinnedBalatroBotPackage python -c "import importlib.metadata as m; print(m.version('balatrobot'))" 2>$null)
         $versionExit = $LASTEXITCODE
-        $versionText = (($versionOutput | Out-String).Trim())
-        if ($versionExit -ne 0 -or ($versionText -ne "1.5.2")) {
-            Write-LiveLog "WARN" ("pinned BalatroBot package version check failed (expected 1.5.2, got " + $versionText + "); falling back to agent --wait-for-server")
+        $versionLine = ""
+        foreach ($versionRawLine in @($versionOutput)) {
+            if ($null -eq $versionRawLine) { continue }
+            $versionTrimmed = ([string]$versionRawLine).Trim()
+            if ($versionTrimmed.Length -gt 0) {
+                $versionLine = $versionTrimmed
+            }
+        }
+        if ($versionExit -ne 0 -or ($versionLine -ne "1.5.2")) {
+            Write-LiveLog "WARN" ("pinned BalatroBot package version check failed (expected 1.5.2, got " + $versionLine + "); falling back to agent --wait-for-server")
             return $false
         }
         $uri = [System.Uri]$Url

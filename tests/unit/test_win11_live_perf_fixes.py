@@ -2013,8 +2013,13 @@ class LauncherConsistencyFixTest(unittest.TestCase):
         )
         self.assertEqual(len(res["launches"]), 1, res)
         cmd = res["launches"][0]
-        self.assertIn('-StateSource "exporter"', cmd)
-        self.assertIn("-ExporterPort 47831", cmd)
+        self.assertIn("wscript.exe //B //Nologo", cmd)
+        self.assertIn("launch_auto_sync.vbs", cmd)
+        res_log = res["logs"].get(
+            r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD\fsd_hud_launch.log", ""
+        )
+        self.assertIn('-StateSource "exporter"', res_log)
+        self.assertIn("-ExporterPort 47831", res_log)
 
         files_b = {
             CONFIG_PATH: json.dumps(
@@ -2033,10 +2038,14 @@ class LauncherConsistencyFixTest(unittest.TestCase):
         )
         self.assertEqual(len(res_b["launches"]), 1, res_b)
         cmd_b = res_b["launches"][0]
-        self.assertIn('-StateSource "balatrobot"', cmd_b)
-        self.assertIn("-ExporterPort 47830", cmd_b)
-        self.assertIn("-NoAutoRestart", cmd_b)
-        self.assertNotIn("-AutoRestart", cmd_b.replace("-NoAutoRestart", ""))
+        self.assertIn("launch_auto_sync.vbs", cmd_b)
+        res_b_log = res_b["logs"].get(
+            r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD\fsd_hud_launch.log", ""
+        )
+        self.assertIn('-StateSource "balatrobot"', res_b_log)
+        self.assertIn("-ExporterPort 47830", res_b_log)
+        self.assertIn("-NoAutoRestart", res_b_log)
+        self.assertNotIn("-AutoRestart", res_b_log.replace("-NoAutoRestart", ""))
 
         # HUD F10 fallback direct launcher passes exporter flags consistently.
         fallback_cfg = {
@@ -2064,8 +2073,18 @@ class LauncherConsistencyFixTest(unittest.TestCase):
         fb_launches = res_fb["lua"].globals().MOCK_LAUNCHES
         self.assertEqual(len(fb_launches), 1)
         fb_cmd = str(fb_launches[1])
-        self.assertIn("--state-source exporter", fb_cmd)
-        self.assertIn("--exporter-port 47832", fb_cmd)
+        self.assertIn("wscript.exe //B //Nologo", fb_cmd)
+        self.assertIn("launch_agent_direct.vbs", fb_cmd)
+        fb_helper_path = (
+            r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD\launch_agent_direct.vbs"
+        )
+        fb_logs_table = res_fb["lua"].globals().MOCK_LOGS
+        fb_entries = fb_logs_table[fb_helper_path]
+        fb_helper = "".join(
+            str(fb_entries[i]) for i in range(1, len(fb_entries) + 1)
+        )
+        self.assertIn("--state-source exporter", fb_helper)
+        self.assertIn("--exporter-port 47832", fb_helper)
 
 
 if __name__ == "__main__":

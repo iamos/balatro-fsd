@@ -199,7 +199,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 
 | 확인/설치 항목 | 동작 |
 |---|---|
-| CLI 도구 | `git`, `uv`, `cargo`/`rustc`, `gh` 누락 시 `winget install` 실행 (`-DryRun`에서는 정확한 명령만 출력) |
+| CLI 도구 | `git`, `uv`, `cargo`/`rustc` 누락 시 `winget install` 실행 (`-DryRun`에서는 정확한 명령만 출력). `gh`는 선택 사항이며 없어도 Release API는 HTTPS REST로 동작 |
 | 저장소 | `balatro-fsd` 체크아웃 내부면 clean 시 `git pull --ff-only`, 아니면 `-Repo`를 `-InstallDir`로 clone |
 | Balatro 경로 감지 | `HKCU:\Software\Valve\Steam` + `libraryfolders.vdf` 스캔, fallback `C:\Program Files (x86)\Steam\steamapps\common\Balatro` |
 | Lovely Injector | `ethangreen-dev/lovely-injector` **v0.10.0** 고정 asset과 `winmm.dll` SHA-256 검증 후 원자적 설치(기존 hash 불일치 시 pinned 재설치) |

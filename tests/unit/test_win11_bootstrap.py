@@ -351,7 +351,7 @@ class Win11BootstrapTest(unittest.TestCase):
             'if (-not (Test-ToolAvailable "git"))',
             'if (-not (Test-ToolAvailable "uv"))',
             'if ((-not (Test-ToolAvailable "cargo")) -or (-not (Test-ToolAvailable "rustc")))',
-            'if (-not (Test-ToolAvailable "gh"))',
+            'Write-Step "gh optional',
             "HKCU:\\Software\\Valve\\Steam",
             "libraryfolders.vdf",
             "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Balatro",
@@ -369,6 +369,7 @@ class Win11BootstrapTest(unittest.TestCase):
         ]
         for needle in required_substrings:
             self.assertIn(needle, text)
+        self.assertNotIn('Install-WingetPackage -Id "GitHub.cli"', text)
 
     def test_install_ps1_steamodded_subdir_detection_and_windowsapps_python_guard(self) -> None:
         text = INSTALL_PS1_PATH.read_text(encoding="utf-8")

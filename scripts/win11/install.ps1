@@ -9,7 +9,7 @@
         powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/<owner>/balatro-fsd/main/scripts/win11/install.ps1 | iex"
 
     Layers (each guarded so an already-valid install is never clobbered):
-      1. Core CLI tools: git, uv, cargo/rustc, gh (winget when missing)
+      1. Core CLI tools: git, uv, cargo/rustc (winget when missing); gh optional
       2. Repository sync: git pull --ff-only when clean, else git clone -Repo into -InstallDir
       3. External Balatro mods: Lovely Injector (winmm.dll via
          https://github.com/ethangreen-dev/lovely-injector/releases),
@@ -141,11 +141,7 @@ function Ensure-CoreTools {
         Write-Step "cargo/rustc already installed (skip)"
     }
 
-    if (-not (Test-ToolAvailable "gh")) {
-        Install-WingetPackage -Id "GitHub.cli" -DisplayName "GitHub CLI (gh)"
-    } else {
-        Write-Step "gh already installed (skip)"
-    }
+    Write-Step "gh optional (not required; HTTPS GitHub REST release updater works without it)"
 }
 
 function Get-GitTopLevel {
