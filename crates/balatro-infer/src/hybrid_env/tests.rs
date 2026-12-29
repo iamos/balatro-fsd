@@ -550,6 +550,189 @@ fn force_next_play_to_clear_blind(env: &mut HybridEnvCore) {
     g.gs.chips = blind_chips;
 }
 
+/// Force the live game into a real Ante-8 Boss SelectingHand state so the next
+/// PlayHand drives the vendor `end_round` path (which sets raw `gs.won = true`
+/// before checking `game_over`). `losing=true` leaves the blind out of reach.
+fn force_ante8_boss_state(env: &mut HybridEnvCore, losing: bool) {
+    let mut g = env.game.take().expect("game");
+    assert_eq!(g.gs.phase, Phase::SelectingHand);
+    g.gs.round_resets.ante = 8.0;
+    g.gs.win_ante = 8.0;
+    g.gs.won = false;
+    let boss_id = jackdaw_data::blind_by_key("bl_hook").expect("boss blind");
+    let blind = g.gs.blind.as_mut().expect("active blind");
+    blind.key = Some(boss_id);
+    blind.boss = true;
+    blind.disabled = false;
+    blind.chips = if losing { 1_000_000.0 } else { 1.0 };
+    g.gs.chips = 0.0;
+    g.gs.current_round.hands_left = 1.0;
+    ptr_resync_env(env, g);
+}
+
+#[test]
+fn ante8_boss_defeat_is_classified_as_loss_across_reward_modes() {
+    for mode in ["pure_win", "pure_progress_win", "convex_progress_win", "v1"] {
+        let mut env = env_at_selecting_hand(mode, 0);
+        force_ante8_boss_state(&mut env, true);
+        let out = env
+            .step_with_card_mask(3, 1, false)
+            .expect("ante-8 boss loss step");
+        assert!(!out.refused, "{mode}: refused: {:?}", out.refused_error);
+        assert!(out.done, "{mode}: terminal loss must be done");
+        assert!(
+            !out.won,
+            "{mode}: Ante-8 Boss defeat must not be a true win"
+        );
+        assert_eq!(out.ante, 8, "{mode}");
+        let g = env.game.as_ref().expect("game");
+        assert!(
+            g.gs.won,
+            "{mode}: raw vendor won flag mutation precondition"
+        );
+        assert_eq!(g.gs.phase, Phase::GameOver, "{mode}");
+        assert!(!balatro_core::is_true_win(&g.gs), "{mode}");
+        assert!(!env.snapshot.won, "{mode}: snapshot must not report won");
+        assert!(
+            out.reward < 0.5,
+            "{mode}: Ante-8 loss must not pay any win bonus/credit, reward={}",
+            out.reward
+        );
+        let steering = out.steering.expect("steering episode on termination");
+        assert!(!steering.won, "{mode}: steering must classify as loss");
+    }
+}
+
+#[test]
+fn ante8_boss_defeat_applies_loss_penalty_not_win_bonus() {
+    let mut env = env_at_selecting_hand("pure_win", 0);
+    env.reward_config.loss_terminal_score_coef = 0.01;
+    force_ante8_boss_state(&mut env, true);
+    let out = env
+        .step_with_card_mask(3, 1, false)
+        .expect("ante-8 boss loss step");
+    assert!(out.done);
+    assert!(!out.won, "Ante-8 Boss defeat must not be won");
+    assert!(
+        out.reward < 0.0 && out.reward >= -0.01 - 1e-6,
+        "terminal loss penalty path must apply without win bonus, reward={}",
+        out.reward
+    );
+}
+
+#[test]
+fn ante8_boss_defeat_enqueues_fdr_snapshot_instead_of_discarding_as_win() {
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 2,
+        max_ante: 5,
+        ring_cap: 8,
+        max_replays: 2,
+    };
+    let mut env = fdr_test_env(cfg, false);
+    let _ = env.step(0, false).expect("select blind");
+    assert_eq!(env.fdr_pending_ante(), Some(2));
+    force_ante8_boss_state(&mut env, true);
+    let out = env
+        .step_with_card_mask(3, 1, false)
+        .expect("fdr ante-8 boss loss step");
+    assert!(out.done && !out.won);
+    assert_eq!(
+        env.fdr_ring_len(),
+        1,
+        "loss must enqueue the pending FDR snapshot"
+    );
+    assert_eq!(env.fdr_pending_ante(), None);
+    let stats: serde_json::Value =
+        serde_json::from_str(&env.fdr_stats_json()).expect("fdr stats json");
+    assert_eq!(stats["discarded_wins"], 0);
+    assert_eq!(stats["captured"], 1);
+}
+
+#[test]
+fn ante8_genuine_boss_win_reports_true_win_and_pays_once() {
+    for mode in ["pure_win", "pure_progress_win", "convex_progress_win"] {
+        let mut env = env_at_selecting_hand(mode, 0);
+        force_ante8_boss_state(&mut env, false);
+        let prev_blind = env.snapshot.blind.as_ref().expect("active blind");
+        let expected_clear = convex_progress_clear_reward(
+            env.snapshot.ante,
+            prev_blind.slot.as_deref(),
+            prev_blind.is_boss,
+        );
+        let out = env
+            .step_with_card_mask(3, 1, false)
+            .expect("ante-8 boss win step");
+        assert!(!out.refused, "{mode}: refused: {:?}", out.refused_error);
+        assert!(out.won, "{mode}: genuine Ante-8 Boss win must be won");
+        assert_eq!(out.ante, 9, "{mode}: genuine win must advance the ante");
+        assert!(!out.done, "{mode}: non-stop_on_win run continues after win");
+        let g = env.game.as_ref().expect("game");
+        assert!(balatro_core::is_true_win(&g.gs), "{mode}");
+        assert!(env.snapshot.won, "{mode}");
+        match mode {
+            "pure_win" => assert_eq!(out.reward, 1.0, "{mode}"),
+            "pure_progress_win" => assert_eq!(out.reward, 1.03, "{mode}"),
+            "convex_progress_win" => {
+                assert!(
+                    (f64::from(out.reward) - (expected_clear + 1.0)).abs() < 1e-6,
+                    "{mode}: reward={} expected={}",
+                    out.reward,
+                    expected_clear + 1.0
+                );
+            }
+            // Legacy branch is not asserted exactly; just verify no 100x win_bonus.
+            _ => {}
+        }
+        // The next Endless step keeps the true-win classification but must not
+        // pay the +1 win transition reward a second time.
+        let next_action = env
+            .action_mask
+            .iter()
+            .position(|&b| b)
+            .expect("legal action after win");
+        let next = env.step(next_action, false).expect("post-win step");
+        assert!(
+            next.won,
+            "{mode}: true win remains true in Endless (ante 9 > win_ante 8)"
+        );
+        if mode == "pure_win" {
+            assert_eq!(
+                next.reward, 0.0,
+                "{mode}: win bonus must be paid exactly once"
+            );
+        }
+    }
+}
+
+#[test]
+fn endless_loss_after_genuine_win_remains_true_win() {
+    let mut env = env_at_selecting_hand("pure_win", 0);
+    force_ante8_boss_state(&mut env, true);
+    {
+        let g = env.game.as_mut().expect("game");
+        // Post-win Endless state: already won the run (raw flag true), now ante 9.
+        g.gs.round_resets.ante = 9.0;
+        g.gs.win_ante = 8.0;
+        g.gs.won = true;
+    }
+    env.prev_won = true;
+    let out = env
+        .step_with_card_mask(3, 1, false)
+        .expect("endless loss step");
+    let g = env.game.as_ref().expect("game");
+    assert_eq!(g.gs.phase, Phase::GameOver);
+    assert!(g.gs.won);
+    assert_eq!(g.gs.round_resets.ante, 9.0);
+    assert!(balatro_core::is_true_win(&g.gs));
+    assert!(out.done);
+    assert!(out.won, "Endless loss after a genuine win stays a true win");
+    assert_eq!(
+        out.reward, 0.0,
+        "no duplicate win bonus and no loss penalty on true-win terminal"
+    );
+}
+
 #[test]
 fn pure_progress_win_reward_pays_only_blind_clears_and_win() {
     // Blind clear: +0.03, with all v1/v2 shaping disabled.

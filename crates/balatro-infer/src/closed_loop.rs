@@ -448,7 +448,7 @@ pub(crate) fn advance_auto_steps(world: &mut RolloutWorld) {
         return;
     };
     loop {
-        if game.gs.won || game.gs.phase == Phase::GameOver {
+        if balatro_core::is_true_win(&game.gs) || game.gs.phase == Phase::GameOver {
             break;
         }
         if repair_deadlocked_pack(game) {
@@ -506,7 +506,7 @@ pub(crate) fn update_world_status(
         return;
     };
     let phase = game.gs.phase;
-    if game.gs.won {
+    if balatro_core::is_true_win(&game.gs) {
         world.status = CL_STATUS_CLEARED;
         return;
     }
@@ -2192,5 +2192,61 @@ mod tests {
             .expect("guard-overridden reroll step");
         assert!(rollout.worlds[0].last_guard_overridden);
         assert_eq!(rollout.guard_override_count(), 1);
+    }
+
+    #[test]
+    fn closed_loop_terminal_status_uses_true_win_for_ante8_boss_defeat() {
+        let mut game = Game::new_run(&jackdaw_core::run::RunSpec {
+            back: jackdaw_data::centers::B_RED,
+            stake: 1,
+            seed: "CL_ANTE8_TRUE_WIN_TEST".to_string(),
+            challenge: None,
+        })
+        .expect("new_run");
+        // Raw vendor Ante-8 Boss defeat: won=true, GameOver, ante == win_ante.
+        game.gs.won = true;
+        game.gs.phase = Phase::GameOver;
+        game.gs.round_resets.ante = 8.0;
+        game.gs.win_ante = 8.0;
+        let mut world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        world.game = Some(game.clone());
+        update_world_status(
+            &mut world,
+            ClosedLoopMode::Combat,
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(
+            world.status, CL_STATUS_LOST,
+            "Ante-8 Boss defeat must be LOST, not CLEARED"
+        );
+
+        // Genuine Ante-8 win advances ante to 9 via EaseAnte (non-GameOver).
+        game.gs.phase = Phase::Shop;
+        game.gs.round_resets.ante = 9.0;
+        let mut win_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        win_world.game = Some(game.clone());
+        update_world_status(
+            &mut win_world,
+            ClosedLoopMode::Combat,
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(win_world.status, CL_STATUS_CLEARED);
+
+        // Endless loss after a genuine win (ante 9 > win_ante 8) remains CLEARED.
+        game.gs.phase = Phase::GameOver;
+        let mut endless_world = RolloutWorld::empty(TokenVersion::V9AllDeck, CL_STATUS_RUNNING);
+        endless_world.game = Some(game);
+        update_world_status(
+            &mut endless_world,
+            ClosedLoopMode::Combat,
+            Phase::SelectingHand,
+            4,
+            96,
+        );
+        assert_eq!(endless_world.status, CL_STATUS_CLEARED);
     }
 }

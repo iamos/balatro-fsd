@@ -376,6 +376,18 @@ fn card_shop_view(index: usize, card: &Card) -> ShopItemView {
     }
 }
 
+/// True Ante-win classification for the vendored engine's raw `gs.won` flag.
+///
+/// `jackdaw-core` sets `gs.won = true` at the end of the Ante-8 Boss round before
+/// checking whether the round was actually lost (`game_over`). A defeat there
+/// leaves `gs.won = true` with `phase = GameOver` and `ante == win_ante`; a
+/// genuine win advances the ante past `win_ante` via `EaseAnte` (and keeps the
+/// flag in Endless after later losses). Only a non-`GameOver` won state or an
+/// ended run past `win_ante` counts as a true win.
+pub fn is_true_win(gs: &jackdaw_core::state::GameState) -> bool {
+    gs.won && (gs.phase != Phase::GameOver || gs.round_resets.ante > gs.win_ante)
+}
+
 /// Build a canonical observable `StateSnapshot` from `jackdaw_core::Game`.
 pub fn extract_snapshot(game: &Game) -> StateSnapshot {
     let mut snap = StateSnapshot {
@@ -809,7 +821,7 @@ pub fn extract_snapshot_into(game: &Game, dst: &mut StateSnapshot) {
     dst.ante = gs.round_resets.ante.max(1.0) as u32;
     dst.round = gs.round.max(0.0) as u32;
     dst.stake = gs.stake.max(1.0) as u8;
-    dst.won = gs.won;
+    dst.won = is_true_win(gs);
     dst.dollars = gs.dollars.round() as i64;
     dst.interest_cap = gs.interest_cap.round() as i64;
     dst.reroll_cost = gs.current_round.reroll_cost.round() as i64;
@@ -1342,5 +1354,42 @@ mod tests {
         assert!(game.gs.areas.pack_cards().is_empty());
         // A second call is a no-op once the pack has returned.
         assert!(!repair_deadlocked_pack(&mut game));
+    }
+
+    #[test]
+    fn is_true_win_rejects_ante8_boss_defeat_and_accepts_genuine_win() {
+        let mut game = test_run("CORE_TRUE_WIN_TEST");
+        game.gs.win_ante = 8.0;
+        game.gs.round_resets.ante = 8.0;
+        game.gs.phase = Phase::SelectingHand;
+        game.gs.won = false;
+        assert!(!is_true_win(&game.gs));
+        assert!(!extract_snapshot(&game).won);
+
+        // Ante-8 Boss defeat: vendor sets `won=true` before `game_over` and does not
+        // advance the ante, so the raw flag leaks into a false win without the guard.
+        game.gs.won = true;
+        game.gs.phase = Phase::GameOver;
+        assert!(!is_true_win(&game.gs));
+        assert!(!extract_snapshot(&game).won);
+
+        // Genuine Ante-8 win advances the ante to 9 via EaseAnte and leaves GameOver.
+        for phase in [Phase::RoundEval, Phase::Shop, Phase::BlindSelect] {
+            game.gs.phase = phase;
+            game.gs.round_resets.ante = 9.0;
+            assert!(is_true_win(&game.gs));
+            assert!(extract_snapshot(&game).won);
+        }
+
+        // Endless loss after a genuine win remains a true win (ante 9 > win_ante 8).
+        game.gs.phase = Phase::GameOver;
+        game.gs.round_resets.ante = 9.0;
+        assert!(is_true_win(&game.gs));
+        assert!(extract_snapshot(&game).won);
+
+        // A non-GameOver won flag is a true win regardless of the ante field.
+        game.gs.phase = Phase::Shop;
+        game.gs.round_resets.ante = 8.0;
+        assert!(is_true_win(&game.gs));
     }
 }

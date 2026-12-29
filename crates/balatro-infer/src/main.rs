@@ -283,7 +283,7 @@ fn export_trajectories(
                     }
 
                     let final_ante = game.gs.round_resets.ante.max(1.0) as u32;
-                    let won = game.gs.won;
+                    let won = balatro_core::is_true_win(&game.gs);
                     if won {
                         local_wins += 1;
                     }
@@ -522,7 +522,7 @@ fn rollout_candidate_ev(
         }
 
         valid_rollouts += 1;
-        if branch_game.gs.won {
+        if balatro_core::is_true_win(&branch_game.gs) {
             wins += 1;
         }
         sum_ante += branch_game.gs.round_resets.ante.max(1.0);
@@ -696,7 +696,7 @@ fn export_oracle(
                     }
 
                     let final_ante = game.gs.round_resets.ante.max(1.0) as u32;
-                    let won = game.gs.won;
+                    let won = balatro_core::is_true_win(&game.gs);
                     if won {
                         local_wins += 1;
                     }
@@ -1074,7 +1074,7 @@ fn run_arena(
         }
 
         let ante = game.gs.round_resets.ante.max(1.0) as u32;
-        if game.gs.won {
+        if balatro_core::is_true_win(&game.gs) {
             wins += 1;
         } else {
             dead_runs += 1;
@@ -1197,7 +1197,7 @@ fn build_env_state_json(
         "mask": mask,
         "combat": combat,
         "done": game.gs.phase == Phase::GameOver,
-        "won": game.gs.won,
+        "won": balatro_core::is_true_win(&game.gs),
         "ante": game.gs.round_resets.ante.max(1.0) as u32,
         "blinds_beaten": blinds_beaten,
         "dollars": snap.dollars,

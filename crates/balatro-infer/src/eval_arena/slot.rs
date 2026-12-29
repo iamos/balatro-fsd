@@ -260,7 +260,7 @@ impl EvalSlot {
         self.play_subsets.clear();
 
         while game.gs.phase != Phase::GameOver && self.steps < max_steps {
-            if stop_on_win && game.gs.won {
+            if stop_on_win && balatro_core::is_true_win(&game.gs) {
                 break;
             }
             if self.swaps_this_hand == 0 {
@@ -1316,7 +1316,7 @@ impl EvalSlot {
             return;
         };
         if !refused {
-            let stop_on_win_finish = stop_on_win && game.gs.won;
+            let stop_on_win_finish = stop_on_win && balatro_core::is_true_win(&game.gs);
             if self.steps >= max_steps && game.gs.phase != Phase::GameOver && !stop_on_win_finish {
                 self.metrics.softlocks += 1;
             } else {
@@ -1324,7 +1324,7 @@ impl EvalSlot {
             }
         }
         let ante = game.gs.round_resets.ante.max(1.0) as u32;
-        let won = game.gs.won;
+        let won = balatro_core::is_true_win(&game.gs);
         let final_score = game.gs.chips;
         let blind_chips = game.gs.blind.as_ref().map_or(0.0, |b| b.chips);
         let score_ratio = if blind_chips > 0.0 {
