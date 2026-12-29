@@ -585,6 +585,52 @@ function Read-ModManifest {
     return $manifest
 }
 
+function Test-FsdModFileContentEqual {
+    param(
+        [string]$SourcePath,
+        [string]$TargetPath
+    )
+    if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath $TargetPath -PathType Leaf)) { return $false }
+    try {
+        $srcInfo = Get-Item -LiteralPath $SourcePath
+        $dstInfo = Get-Item -LiteralPath $TargetPath
+        if ($srcInfo.Length -ne $dstInfo.Length) { return $false }
+        $srcHash = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash
+        $dstHash = (Get-FileHash -LiteralPath $TargetPath -Algorithm SHA256).Hash
+        return ($srcHash -eq $dstHash)
+    } catch {
+        return $false
+    }
+}
+
+function Test-FsdModDirectoryUpToDate {
+    param(
+        [string]$SourceDir,
+        [string]$TargetDir,
+        [string]$MainFile
+    )
+    if (-not $MainFile) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $TargetDir $MainFile))) { return $false }
+    try {
+        $sourceRoot = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd([char[]]@('\', '/'))
+        $targetRoot = (Resolve-Path -LiteralPath $TargetDir).Path.TrimEnd([char[]]@('\', '/'))
+        $sourceFiles = @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -File)
+        if ($sourceFiles.Count -eq 0) { return $false }
+        foreach ($sourceFile in $sourceFiles) {
+            $relPath = $sourceFile.FullName.Substring($sourceRoot.Length)
+            $relPath = $relPath.TrimStart([char[]]@('\', '/'))
+            $targetFile = Join-Path $targetRoot $relPath
+            if (-not (Test-FsdModFileContentEqual -SourcePath $sourceFile.FullName -TargetPath $targetFile)) {
+                return $false
+            }
+        }
+        return $true
+    } catch {
+        return $false
+    }
+}
+
 function Install-FsdModDirectory {
     param(
         [string]$RepoRoot,
@@ -624,14 +670,20 @@ function Install-FsdModDirectory {
             if (([string]$targetManifest.id -eq [string]$sourceManifest.id) -and
                 ([string]$targetManifest.version -eq [string]$sourceManifest.version) -and
                 (Test-Path -LiteralPath (Join-Path $targetDir ($sourceManifest.main_file)))) {
-                $needsCopy = $false
+                # Manifest version can stay unchanged across repo Lua fixes; compare
+                # every source file by size + SHA-256 instead of trusting version alone.
+                if (Test-FsdModDirectoryUpToDate -SourceDir $sourceDir -TargetDir $targetDir -MainFile ([string]$sourceManifest.main_file)) {
+                    $needsCopy = $false
+                } else {
+                    Write-Step "$ModFolder manifest unchanged ($($sourceManifest.version)) but files changed; refreshing: $targetDir"
+                }
             }
         } catch {
             $needsCopy = $true
         }
     }
     if (-not $needsCopy) {
-        Write-Step "$ModFolder already installed (verified version $($sourceManifest.version), id $($sourceManifest.id)): $targetDir"
+        Write-Step "$ModFolder already installed (verified version $($sourceManifest.version), id $($sourceManifest.id), files identical): $targetDir"
         return
     }
     $stagingDir = $null

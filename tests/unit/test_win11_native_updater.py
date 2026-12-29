@@ -218,11 +218,16 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         with patcher:
             result = _run_native(repo, release, fetch, download)
         self.assertEqual(result["phase"], "updated")
-        self.assertEqual(result["outcome"], "updated")
+        self.assertEqual(result["outcome"], "updated_restart_required")
         self.assertTrue(result["native_updated"])
         self.assertTrue(result["native_ready"])
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["notice"], nu.NATIVE_RESTART_NOTICE)
         self.assertEqual(result["source"], "release")
-        self.assertEqual(result["message"], "Native binary updated")
+        self.assertEqual(
+            result["message"],
+            "Native binary updated - applies on next restart",
+        )
         self.assertEqual(result["native_sha256"], digest)
         phases = [item["phase"] for item in statuses]
         for needed in ("checking", "downloading", "verifying", "copying", "updated"):
@@ -245,8 +250,8 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertEqual(saved["schema"], nu.STATUS_SCHEMA)
         self.assertEqual(saved["phase"], "updated")
         self.assertEqual(saved["native_sha256"], digest)
-        self.assertEqual(saved["notice"], "")
-        self.assertFalse(saved["restart_required"])
+        self.assertEqual(saved["notice"], nu.NATIVE_RESTART_NOTICE)
+        self.assertTrue(saved["restart_required"])
         self.assertEqual(
             (repo / "artifacts" / "SHA256SUMS.txt").read_text(encoding="ascii"),
             f"{digest}  _native.pyd\n",
@@ -370,6 +375,8 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertEqual(result["message"], "Up to date")
         self.assertTrue(result["native_ready"])
         self.assertFalse(result["native_updated"])
+        self.assertFalse(result["restart_required"])
+        self.assertEqual(result["notice"], "")
         self.assertEqual(calls["fetch"], ["SHA256SUMS.txt"])
         self.assertEqual(calls["download"], [])
         self.assertEqual(native_path.read_bytes(), pe)
@@ -506,6 +513,8 @@ class ReleaseNativeUpdateTest(unittest.TestCase):
         self.assertEqual(result["phase"], "error")
         self.assertFalse(result["native_ready"])
         self.assertFalse(result["native_updated"])
+        self.assertFalse(result["restart_required"])
+        self.assertEqual(result["notice"], "")
         self.assertNotEqual(calls["n"], 0)
 
     def test_corrupt_hash_preserves_existing_binary(self) -> None:
@@ -640,9 +649,15 @@ class DevCargoFallbackTest(unittest.TestCase):
         self.assertEqual(cargo_calls[0], list(nu.DEV_CARGO_BUILD_COMMAND))
         self.assertIn("--locked", cargo_calls[0])
         self.assertEqual(result["phase"], "updated")
+        self.assertEqual(result["outcome"], "updated_restart_required")
         self.assertEqual(result["source"], "local-cargo")
         self.assertTrue(result["native_updated"])
-        self.assertEqual(result["message"], "Native binary updated")
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["notice"], nu.NATIVE_RESTART_NOTICE)
+        self.assertEqual(
+            result["message"],
+            "Native binary updated - applies on next restart",
+        )
         self.assertEqual(native_path.read_bytes(), built_pe)
         phases = [item["phase"] for item in statuses]
         for needed in ("building", "copying", "updated"):
@@ -1484,6 +1499,118 @@ class ModLuaSyncTest(unittest.TestCase):
         self.assertEqual(fourth["message"], "mod updated")
         self.assertEqual(fourth["seq"], 11)
 
+    def test_lua_changed_with_native_failure_emits_error_restart_notice(self) -> None:
+        repo = self.tmp / "repo-lua-native-fail"
+        old_pe = _pe_bytes(extra=b"OLD")
+        native_path = _write_native(repo, old_pe)
+        _make_mods(repo)
+        hud_dir = self.tmp / "hud-lua-native-fail"
+
+        def offline_lookup(_repo: Path, _tag: str | None) -> Any:
+            raise RuntimeError("offline 403 rate limit")
+
+        result = nu.run_update(
+            repo,
+            hud_dir=hud_dir,
+            appdata=self.appdata,
+            release_lookup=offline_lookup,
+            sync_mods_enabled=True,
+            allow_dev_build=False,
+            which=lambda _name: None,
+            now_fn=lambda: 2000.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(result["phase"], "error")
+        self.assertEqual(result["outcome"], "fallback_with_mod_restart")
+        self.assertTrue(result["restart_required"])
+        self.assertTrue(result["lua_changed"])
+        self.assertEqual(result["notice"], RESTART_NOTICE)
+        self.assertEqual(result["message"], nu.OFFLINE_FALLBACK_NOTICE)
+        self.assertTrue(result["native_ready"])
+        self.assertTrue(result["phase"] != "updated")
+        self.assertEqual(native_path.read_bytes(), old_pe)
+        saved = nu.read_status(hud_dir / nu.DEFAULT_STATUS_FILENAME)
+        assert saved is not None
+        self.assertEqual(saved["phase"], "error")
+        self.assertTrue(saved["restart_required"])
+        self.assertEqual(saved["notice"], RESTART_NOTICE)
+        self.assertEqual(saved["message"], nu.OFFLINE_FALLBACK_NOTICE)
+
+    def test_exception_after_lua_sync_preserves_error_restart_notice(self) -> None:
+        repo = self.tmp / "repo-exception-lua"
+        old_pe = _pe_bytes(extra=b"OLD")
+        _write_native(repo, old_pe)
+        _make_mods(repo)
+        hud_dir = self.tmp / "hud-exception-lua"
+        release = {
+            "tagName": "v-test-exception",
+            "publishedAt": "2026-01-01T00:00:00Z",
+            "assets": [],
+        }
+        with mock.patch.object(
+            nu, "sync_release_native", side_effect=RuntimeError("boom")
+        ):
+            result = nu.run_update(
+                repo,
+                hud_dir=hud_dir,
+                appdata=self.appdata,
+                release=release,
+                sync_mods_enabled=True,
+                allow_dev_build=False,
+                which=lambda _name: None,
+                now_fn=lambda: 2200.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(result["phase"], "error")
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["message"], "Update error: RuntimeError")
+        self.assertTrue(result["lua_changed"])
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["notice"], RESTART_NOTICE)
+        saved = nu.read_status(hud_dir / nu.DEFAULT_STATUS_FILENAME)
+        assert saved is not None
+        self.assertEqual(saved["phase"], "error")
+        self.assertTrue(saved["restart_required"])
+        self.assertEqual(saved["notice"], RESTART_NOTICE)
+        self.assertEqual(saved["message"], "Update error: RuntimeError")
+
+    def test_native_and_lua_update_sets_combined_restart_notice(self) -> None:
+        repo = self.tmp / "repo-both"
+        old_pe = _pe_bytes(extra=b"OLD")
+        _write_native(repo, old_pe)
+        _make_mods(repo)
+        new_pe = _pe_bytes(extra=b"NEW")
+        release, sums, _digest = _release(new_pe)
+        fetch, download, _calls = _callbacks(new_pe, sums)
+        hud_dir = self.tmp / "hud-both"
+        result = nu.run_update(
+            repo,
+            hud_dir=hud_dir,
+            appdata=self.appdata,
+            release=release,
+            fetch_asset_text=fetch,
+            download_asset=download,
+            sync_mods_enabled=True,
+            allow_dev_build=False,
+            which=lambda _name: None,
+            now_fn=lambda: 2100.0,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(result["phase"], "updated")
+        self.assertEqual(result["outcome"], "updated_restart_required")
+        self.assertTrue(result["native_updated"])
+        self.assertTrue(result["lua_changed"])
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["notice"], nu.COMBINED_RESTART_NOTICE)
+        self.assertEqual(
+            result["message"],
+            "Native binary updated + mods updated - applies on next restart",
+        )
+        saved = nu.read_status(hud_dir / nu.DEFAULT_STATUS_FILENAME)
+        assert saved is not None
+        self.assertTrue(saved["restart_required"])
+        self.assertEqual(saved["notice"], nu.COMBINED_RESTART_NOTICE)
+
     def test_sync_mods_changed_only_and_atomic_failure_preserves_old_file(self) -> None:
         first = nu.sync_mods(self.repo, appdata=self.appdata, sleep_fn=lambda _s: None)
         self.assertTrue(first["ok"], first)
@@ -1767,6 +1894,74 @@ class HudUpdateStatusLuaTest(unittest.TestCase):
         self.assertIsNone(line_fn())
         self.assertFalse(bool(lua.globals().BalatroFSD_HUD.update.restart_required))
 
+    def test_hud_native_restart_and_error_precedence_over_restart_notice(self) -> None:
+        lua = self._load()
+        path = "M:/hud/fsd_update_status.json"
+        now = int(time.time())
+        lua.globals().MOCK_TIME = 20.0
+        line_fn = lua.eval("function() return BalatroFSD_HUD._update_status_line() end")
+        color_fn = lua.eval("function() return BalatroFSD_HUD.update.color end")
+
+        # Native-only update shows restart guidance, not generic green updated.
+        status = {
+            "schema": nu.STATUS_SCHEMA,
+            "seq": 10,
+            "updated_at": now,
+            "phase": "updated",
+            "message": "Native binary updated - applies on next restart",
+            "notice": nu.NATIVE_RESTART_NOTICE,
+            "restart_required": True,
+        }
+        self._hud_set_file(lua, path, json.dumps(status), modtime=110.0)
+        lua.globals().MOCK_TIME = 21.0
+        lua.execute("BalatroFSD_HUD._update_last_poll_t = -1; BalatroFSD_HUD._poll_update_status()")
+        self.assertEqual(str(line_fn()), nu.NATIVE_RESTART_NOTICE)
+        self.assertEqual(str(color_fn()), "restart")
+
+        # phase=error must never be hidden by restart_required/notice.
+        status.update(
+            seq=11,
+            phase="error",
+            message="Offline/rate limit; local kept - retry or manual",
+            notice=RESTART_NOTICE,
+            restart_required=True,
+        )
+        self._hud_set_file(lua, path, json.dumps(status), modtime=111.0)
+        lua.globals().MOCK_TIME = 22.0
+        lua.execute("BalatroFSD_HUD._poll_update_status()")
+        error_line = str(line_fn())
+        self.assertIn("Offline/rate limit", error_line)
+        self.assertNotEqual(error_line, RESTART_NOTICE)
+        self.assertEqual(str(color_fn()), "error")
+
+        # Short error + restart notice fit within HUD max length: both shown, error primary.
+        status.update(
+            seq=12,
+            message="Native failed",
+            notice=RESTART_NOTICE,
+            restart_required=True,
+        )
+        self._hud_set_file(lua, path, json.dumps(status), modtime=112.0)
+        lua.globals().MOCK_TIME = 23.0
+        lua.execute("BalatroFSD_HUD._poll_update_status()")
+        combined = str(line_fn())
+        self.assertTrue(combined.startswith("Native failed"))
+        self.assertIn(RESTART_NOTICE, combined)
+        self.assertEqual(str(color_fn()), "error")
+
+        # Error without restart still shows error message and error color.
+        status.update(
+            seq=13,
+            message="Update failed",
+            notice="",
+            restart_required=False,
+        )
+        self._hud_set_file(lua, path, json.dumps(status), modtime=113.0)
+        lua.globals().MOCK_TIME = 24.0
+        lua.execute("BalatroFSD_HUD._poll_update_status()")
+        self.assertEqual(str(line_fn()), "Update failed")
+        self.assertEqual(str(color_fn()), "error")
+
 
 class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
     def test_ps1_invokes_updater_preserves_contracts_and_dry_run_guard(self) -> None:
@@ -1849,9 +2044,9 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertIn("$backgroundUpdaterStarted = $true", started_block)
         self.assertIn("$updaterInfo.Handled = $true", started_block)
         self.assertIn("$updaterInfo.NativeReady = $true", started_block)
-        self.assertIn(
-            "launching with validated existing native binary", started_block
-        )
+        self.assertIn("Wait-NativeModUpdaterBackground -Process", started_block)
+        self.assertIn("validated existing native binary", started_block)
+        self.assertIn("before agent launch to avoid native binary replacement race", started_block)
         bg_fallback_block = existing_block[
             existing_block.index(started_block) + len(started_block) :
         ]
@@ -1992,22 +2187,30 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             exec_part,
         )
 
-    def test_ps1_valid_existing_and_background_started_is_nonblocking_launch(self) -> None:
-        _text, exec_part, existing_block, _rest = self._ps_decision_parts()
+    def test_ps1_valid_existing_waits_bounded_for_background_updater_before_launch(self) -> None:
+        text, exec_part, existing_block, _rest = self._ps_decision_parts()
         started_block = _extract_ps_block(
             existing_block, "if ($backgroundUpdater.Started) {"
         )
         self.assertIn("$backgroundUpdaterStarted = $true", started_block)
         self.assertIn("$updaterInfo.Handled = $true", started_block)
         self.assertIn("$updaterInfo.NativeReady = $true", started_block)
-        self.assertIn(
-            "launching with validated existing native binary", started_block
+        self.assertIn("Wait-NativeModUpdaterBackground -Process", started_block)
+        self.assertIn("validated existing native binary", started_block)
+        self.assertIn("before agent launch to avoid native binary replacement race", started_block)
+        # Bounded wait (never WaitForExit() without a timeout) before agent launch.
+        wait_fn = _extract_ps_function(text, "Wait-NativeModUpdaterBackground")
+        self.assertIn("$proc.WaitForExit($TimeoutMs)", wait_fn)
+        self.assertIn("Stop-Process -Id $ProcessId -Force", wait_fn)
+        self.assertIn("exceeded", wait_fn)
+        self.assertIn("$TimeoutMs = 30000", wait_fn)
+        self.assertIn("$script:NativeUpdaterWaitTimeoutMs = 30000", text)
+        self.assertNotIn("WaitForExit()", wait_fn)
+        self.assertLess(
+            started_block.index("Wait-NativeModUpdaterBackground -Process"),
+            started_block.index("$updaterInfo.NativeReady = $backgroundWait.NativeReady"),
         )
-        self.assertNotIn("WaitForExit", started_block)
-        bg_fn = _extract_ps_function(
-            LAUNCHER_PATH.read_text(encoding="utf-8"),
-            "Start-NativeModUpdaterBackground",
-        )
+        bg_fn = _extract_ps_function(text, "Start-NativeModUpdaterBackground")
         self.assertIn("Start-Process @startParams", bg_fn)
         self.assertIn('WindowStyle = "Hidden"', bg_fn)
         self.assertNotIn("WaitForExit", bg_fn)
@@ -2015,9 +2218,72 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertNotIn(
             "$updaterInfo = Invoke-NativeModUpdater", started_block
         )
+        main = _ps_main(text)
         self.assertIn("Start-Process @startParams", exec_part)
         self.assertLess(
+            main.index("Wait-NativeModUpdaterBackground -Process $backgroundUpdater.Process"),
+            main.index("Start-Process @startParams"),
+        )
+        self.assertLess(
             exec_part.index("$backgroundUpdaterStarted = $true"),
+            exec_part.index("Start-Process @startParams"),
+        )
+
+    def test_ps1_background_updater_timeout_and_status_fallback_keep_validated_native(self) -> None:
+        text, exec_part, existing_block, _rest = self._ps_decision_parts()
+        started_block = _extract_ps_block(
+            existing_block, "if ($backgroundUpdater.Started) {"
+        )
+        for needle in (
+            "if ($backgroundWait.StatusRefreshed -and $backgroundWait.TerminalStatus "
+            "-and (-not $backgroundWait.TimedOut)) {",
+            "background updater timed out; using validated existing native binary",
+            "background native/mod updater timed out after ",
+            "and was stopped; continuing with validated existing native binary",
+            "$updaterInfo.RestartRequired = $backgroundWait.RestartRequired",
+            "background native/mod updater ended in non-terminal phase",
+            "background native/mod updater exited without refreshed status",
+        ):
+            self.assertIn(needle, started_block, needle)
+        wait_fn = _extract_ps_function(text, "Wait-NativeModUpdaterBackground")
+        for needle in (
+            "StatusFile",
+            "PreviousSeq",
+            "$statusSeq -gt $PreviousSeq",
+            "StatusRefreshed = $true",
+            "TerminalStatus = $false",
+            "if (($result.Phase -eq \"updated\") -or ($result.Phase -eq \"error\") "
+            "-or ($result.Phase -eq \"idle\")) {",
+            "NativeReady = [bool]$status.native_ready",
+            "RestartRequired = [bool]$status.restart_required",
+            "$proc.WaitForExit($TimeoutMs)",
+            "Stop-Process -Id $ProcessId -Force",
+            "[void]$proc.WaitForExit(3000)",
+        ):
+            self.assertIn(needle, wait_fn, needle)
+        # Start records previous status seq so wait only trusts newly written status.
+        bg_fn = _extract_ps_function(text, "Start-NativeModUpdaterBackground")
+        self.assertIn("PreviousSeq = [long]-1", bg_fn)
+        self.assertIn("$result.PreviousSeq = $previousSeq", bg_fn)
+        self.assertIn("$result.Process = $updaterProcess", bg_fn)
+        # Timeout branch still sets Handled/NativeReady for validated existing native,
+        # and agent launch remains after wait.
+        self.assertIn("$updaterInfo.Handled = $true", started_block)
+        self.assertIn("$updaterInfo.NativeReady = $true", started_block)
+        self.assertIn("Get-ValidatedExistingNativeFallback -Repo $script:RepoRoot", started_block)
+        fallback_fn = _extract_ps_function(text, "Get-ValidatedExistingNativeFallback")
+        self.assertIn("Get-NativeLocalCheck", fallback_fn)
+        self.assertIn('$nativePath + ".bak"', fallback_fn)
+        self.assertIn(
+            "Copy-Item -LiteralPath $backupPath -Destination $nativePath -Force",
+            fallback_fn,
+        )
+        self.assertLess(
+            exec_part.index("$backgroundWait = Wait-NativeModUpdaterBackground"),
+            exec_part.index("Get-ValidatedExistingNativeFallback"),
+        )
+        self.assertLess(
+            exec_part.index("Get-ValidatedExistingNativeFallback"),
             exec_part.index("Start-Process @startParams"),
         )
 
@@ -2059,6 +2325,13 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertEqual(nu.RESTART_NOTICE, RESTART_NOTICE)
         self.assertIn("restart", RESTART_NOTICE.lower())
         self.assertIn("Mod updated - applies on next restart", RESTART_NOTICE)
+        self.assertIn("restart", nu.NATIVE_RESTART_NOTICE.lower())
+        self.assertLessEqual(len(nu.NATIVE_RESTART_NOTICE), 56)
+        self.assertLessEqual(len(nu.COMBINED_RESTART_NOTICE), 56)
+        self.assertEqual(nu.restart_notice_for(True, False), nu.RESTART_NOTICE)
+        self.assertEqual(nu.restart_notice_for(False, True), nu.NATIVE_RESTART_NOTICE)
+        self.assertEqual(nu.restart_notice_for(True, True), nu.COMBINED_RESTART_NOTICE)
+        self.assertEqual(nu.restart_notice_for(False, False), "")
         self.assertEqual(
             nu.resolve_mods_root(appdata="C:/AppData"),
             Path("C:/AppData") / "Balatro" / "Mods",

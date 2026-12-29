@@ -80,9 +80,9 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 | Lovely Injector | `ethangreen-dev/lovely-injector` **v0.10.0** 고정 asset(`lovely-x86_64-pc-windows-msvc.zip`, SHA-256 `7f48…07ab`)과 `winmm.dll` SHA-256(`6f70…fea2`)을 검증 후 원자적 temp+replace로 설치(기존 파일 hash 불일치 시 pinned 재설치) |
 | Steamodded | `Steamodded/smods` 태그 **26.1223.0**(commit `980e5264ca22200bc219856d082e51656c1230be`) clone + HEAD commit/version 검증 후 `%APPDATA%\Balatro\Mods\smods` 설치 |
 | BalatroBot | `coder/balatrobot` 태그 **v1.5.2**(commit `9052d76f14723293f6c6b2cecaa791a5c4ae68f3`) clone + HEAD commit 검증 후 `%APPDATA%\Balatro\Mods\balatrobot` 설치, pinned commit 마커 검증 |
-| BalatroFSD Exporter/HUD | `mods/BalatroFSD_Exporter`, `mods/BalatroFSD_HUD`를 `%APPDATA%\Balatro\Mods\`에 설치하고 manifest id/version 일치 검증 |
+| BalatroFSD Exporter/HUD | `mods/BalatroFSD_Exporter`, `mods/BalatroFSD_HUD`를 `%APPDATA%\Balatro\Mods\`에 설치; manifest id/version 검증 + 소스 파일 크기/SHA-256 비교로 같은 manifest 버전에서도 변경된 Lua/파일을 갱신하고 동일 파일은 skip |
 | Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + pinned `torch==2.16.0`(nvidia-smi 감지 시 CUDA `cu132`, 아니면 CPU) + `numpy==2.5.4` 설치, 설치 후 버전 재검증(불일치 즉시 실패) |
-| `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt`를 우선 다운로드해 SHA-256/PE x86_64/`PyInit__native` 검증 후 temp+replace 원자적 설치. 로컬 `cargo build`는 `-RebuildNative`/`--native-source local` 명시 또는 검증 실패 로그 시에만 fallback |
+| `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt`를 우선 다운로드해 SHA-256/PE x86_64/`PyInit__native` 검증 후 temp+replace 원자적 설치. 로컬 `cargo build`는 `-RebuildNative`/`--native-source local` 명시 또는 Release prebuilt 경로가 없거나 검증 실패(`ok/up_to_date` 아님)하고 로컬 소스가 Release보다 새로우며 `cargo`가 있을 때만 fallback |
 | Release `.pt` + `.sha256` | git `origin`에서 해석한 저장소의 GitHub REST API(`releases/latest`/`releases/tags/<tag>`)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 non-empty SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선, release asset digest 지원); 검증된 `.pt.sha256` sidecar를 함께 저장하며 누락/불일치 시 해당 경로 ERROR 거부, fallback은 companion `.pt.sha256`으로 검증된 로컬 `.pt`만 허용 |
 | Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행. 생성 `fsd_hud_config.json`/`launch_agent.vbs`는 `state_source`(기본 `exporter`)·`exporter_port`(기본 `47830`)를 포함해 `--state-source exporter --exporter-port 47830`을 전달하며 `--state-source balatrobot`으로 변경 가능 |
 
@@ -224,6 +224,13 @@ python scripts\win11\setup_zero_shell.py
 `F6`(Normal/Turbo 페이싱 전환, `fsd_hud_control.json`의 `pacing` 기록),
 `F7`(Compact/Full 전환), `F8`(일시정지/재개), `F9`(자동 새 런 ON/OFF),
 `F10`(수동 재기동) 핫키와 헤더 드래그 이동을 지원합니다.
+`F10` 수동 실행은 repo에 `scripts\win11\sync_and_launch_live.ps1`가 있으면 detached WMI helper로
+그 런처를 호출해 최신 Release `.pt` 검증 다운로드/`SHA256SUMS.txt` sidecar 검증과 native/mod
+동기화를 거친 뒤 에이전트를 실행합니다. 런처는 HUD 설정의 `state_source`/`exporter_port`/
+`auto_restart`/`repeat_last_run`(또는 `no_repeat_last_run`)/`device`/`url`/`delay_ms`/`deck`/
+`stake`/`start_paused`/`auto_log_rotate`를 backward-compatible 선택 인자로 받아 에이전트
+명령에 동일하게 전달합니다. 런처 스크립트가 없는 경우에만 `launch_agent.vbs`/직접
+detached VBS fallback을 사용합니다. 자동 동기화 경로도 같은 런처를 사용합니다.
 `fsd_hud_config.json`의 `state_source`(미지정 시 `exporter`), `exporter_port`(미지정 시
 `47830`), `auto_restart`(미지정 시 `false`)는 직접 실행 경로와 자동 동기화 경로 모두에서
 `--state-source <value> --exporter-port <value>` 및 `--auto-restart`/`--no-auto-restart`
@@ -246,7 +253,24 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
    PID 재사용을 구분하며, 재사용된 무관 프로세스는 종료하지 않고 stale 락 파일만 회수합니다.
 2. 추적 중인 변경 파일이 없을 때만(`git diff --quiet` + `git diff --cached --quiet`) `git pull --ff-only origin main`을 시도하고,
    untracked 임시 파일은 허용하며 충돌하는 untracked 파일은 보존한 채 경고 후 계속 진행합니다.
-3. git `origin` 원격에서 `owner/repo`를 해석해 GitHub REST API(`/releases/latest` 또는 `/releases/tags/<tag>`)로
+3. 기존 `src\balatro_fsd\_native.pyd`가 빠른 로컬 검증(PE/심볼/체크섬/버전)을 통과하면
+   `native_updater.py`를 백그라운드로 시작하고, 에이전트 실행 전 최대 30초(기본 유한 대기) 완료를 기다립니다.
+   - 상태 JSON이 새 `seq`로 갱신되면 그 `native_ready`/`restart_required`를 반영하고, 시간 초과 시
+     updater를 중지한 뒤 검증된 기존 native로 안전하게 계속 진행합니다(무한 대기 없음, 실패/정체도
+     경고 로그 후 기존 native 유지). 에이전트는 updater 완료/중지 이후에만 시작해 native 교체와 경쟁하지 않습니다.
+   - 기존 native가 없거나 로컬 검증 실패 시 동기 `native_updater.py`를 실행하고, updater가
+     `Handled && NativeReady`를 증명하지 못하면 legacy native gate(`Sync-ReleaseNative` + 조건부 로컬 빌드)로 fallback합니다.
+   - `native_updater.py`는 mod 변경 파일을 원자적으로 동기화하고, Release에 `_native.pyd` +
+     `SHA256SUMS.txt`가 있으면 다운로드해 SHA-256, PE x86_64, `PyInit__native`(금지
+     `heuristic-v3` 부재)를 검증한 뒤 temp 파일 -> `src\balatro_fsd\_native.pyd` 원자적 교체로 설치합니다.
+     Release prebuilt가 없거나 검증 실패(`ok/up_to_date` 아님)한 경우에만, 그리고 로컬 소스가
+     Release보다 새로우며 `cargo`가 있을 때만 `git rev-parse HEAD:crates`와
+     `git rev-parse HEAD:vendor/jackdaw-balatro/crates` 트리 해시를 결합한 SHA-256 해시를
+     `artifacts\.native_crates_tree` 스탬프와 비교해 crates 또는 vendored jackdaw crates가 변경되었거나
+     스탬프/`_native.pyd`가 누락된 경우 `cargo build --locked --release -p balatro-py --features pyo3/extension-module`을
+     실행해 `target\release\_native.dll`을 임시 파일 후 atomic 교체합니다. 변경이 없으면 빌드를 건너뜁니다.
+     빌드/검증 실패는 경고만 기록하고 기존 `_native.pyd`를 유지합니다.
+4. git `origin` 원격에서 `owner/repo`를 해석해 GitHub REST API(`/releases/latest` 또는 `/releases/tags/<tag>`)로
    최신 Release 태그를 찾고 `<ckpt>.pt` + `<ckpt>.pt.sha256`(또는 release asset digest) 자산으로
    **비어 있지 않은 SHA-256을 반드시 확보**해 검증한 뒤 `artifacts\`에 없거나 불일치하면 HTTPS로
    `artifacts\.tmp`에 다운로드 후 검증된 `.pt.sha256` sidecar와 함께 atomic backup-swap으로 배치합니다.
@@ -255,15 +279,6 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
    ERROR로 거부하고 unverified `.pt`를 설치·이동·수용하지 않습니다. fallback은 companion
    `<ckpt>.pt.sha256`으로 SHA-256이 검증된 로컬 `.pt`만 허용하며(검증 없는 로컬 파일은 경고 후 거부),
    검증 실패/offline(오프라인)/rate-limit 시 경고 로그와 HUD 업데이트 안내를 남기고 그 검증된 로컬 `.pt`로 fallback합니다.
-4. Release에 `_native.pyd` + `SHA256SUMS.txt`가 있으면 먼저 다운로드해 SHA-256, PE x86_64,
-   `PyInit__native`(금지 `heuristic-v3` 부재)를 검증하고 temp 파일 -> `src\balatro_fsd\_native.pyd`
-   원자적 교체로 설치합니다. 검증 성공 시 로컬 빌드를 건너뜁니다.
-   release prebuilt가 없거나 검증 실패 시 경고를 남기고 fallback으로 `git rev-parse HEAD:crates`와
-   `git rev-parse HEAD:vendor/jackdaw-balatro/crates` 트리 해시를 결합한 SHA-256 해시를
-   `artifacts\.native_crates_tree` 스탬프와 비교해 crates 또는 vendored jackdaw crates가 변경되었거나
-   스탬프/`_native.pyd`가 누락된 경우에만 `PYO3_PYTHON=<venv> cargo build --release -p balatro-py --features pyo3/extension-module`을
-   실행해 `target\release\_native.dll`을 임시 파일 후 atomic 교체합니다. 변경이 없으면 빌드를 0s로 건너뜁니다.
-   빌드 실패는 경고만 기록하고 기존 `_native.pyd`를 유지합니다.
 5. 에이전트 실행 전 `POST /` JSON-RPC `health`로 BalatroBot 서버를 확인합니다. healthy가 아니면
    pinned `uv run --no-project --with balatrobot==1.5.2 balatrobot serve --host 127.0.0.1 --port 12346 --fast`를
    시작하고 health=ok까지 대기한 뒤에만 다음 단계로 진행합니다(실패 시 경고 후 에이전트의 `--wait-for-server`에 위임).
@@ -275,6 +290,14 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 7. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
    (추가로 `--mode auto --wait-for-server --exit-on-disconnect --state-source exporter --exporter-port 47830 --single-instance-lock ... --log-file artifacts\live_agent.log`)를
    백그라운드로 실행합니다(`-StateSource balatrobot`으로 변경 가능).
+7. `native_updater.py`는 `fsd_update_status.json`을 원자적으로 작성합니다. Lua 변경(`lua_changed`) 또는
+   native 바이너리 실제 갱신(`native_updated`) 시 `restart_required=true`와 restart 안내
+   (`Mod updated - applies on next restart` / `Native binary updated - applies on next restart` /
+   결합 시 `Native binary + mods updated - applies on next restart`)를 기록하고 HUD는 restart 색상/900s TTL로
+   표시합니다. HUD는 `phase=error` 메시지를 항상 우선 표시해 restart 안내가 오류를 가리지 않게 하며,
+   launcher의 offline fallback 알림은 이전 상태의 `restart_required`를 물려받지 않습니다. updater 무변경/실패(실제 갱신 없음)는
+   `restart_required=false`입니다. **대기하거나 HUD TTL이 지나는 것만으로는 적용되지 않으며, Lua/native 변경 적용에는
+   Balatro 재시작이 필요합니다.**
 
 - 저장소 루트 해석: `BALATRO_FSD_REPO` / `BALATRO_FSD_REPO_DIR` 환경변수 -> `fsd_hud_config.json`의
   `repo_dir` -> 모드 폴더의 `fsd_repo_root.txt` -> `%LOCALAPPDATA%\balatro-fsd\repo_root.txt`.

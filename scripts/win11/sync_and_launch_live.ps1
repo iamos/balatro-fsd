@@ -61,6 +61,14 @@ param(
     [string]$StateSource = "exporter",
     [ValidateRange(1, 65535)]
     [int]$ExporterPort = 47830,
+    [string]$Url = "http://127.0.0.1:12346",
+    [ValidateRange(0, 600000)]
+    [int]$DelayMs = 400,
+    [string]$Deck = "RED",
+    [string]$Stake = "WHITE",
+    [switch]$StartPaused,
+    [switch]$AutoLogRotate,
+    [switch]$NoAutoLogRotate,
     [switch]$NoLiveOverlapPimc,
     [switch]$SkipServerStart
 )
@@ -73,6 +81,13 @@ $script:NoAutoRestart = [bool]$NoAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
 $script:ExporterPort = [int]$ExporterPort
+$script:Url = [string]$Url
+$script:DelayMs = [int]$DelayMs
+$script:Deck = [string]$Deck
+$script:Stake = [string]$Stake
+$script:StartPaused = [bool]$StartPaused
+$script:AutoLogRotate = [bool]$AutoLogRotate
+$script:NoAutoLogRotate = [bool]$NoAutoLogRotate
 $script:NoLiveOverlapPimc = [bool]$NoLiveOverlapPimc
 $script:SkipServerStart = [bool]$SkipServerStart
 $script:ReleaseTag = [string]$ReleaseTag
@@ -85,6 +100,7 @@ $script:PinnedTorchVersion = "2.16.0"
 $script:PinnedNumpyVersion = "2.5.4"
 $script:GitHubAuthTokenResolved = $false
 $script:GitHubAuthToken = ""
+$script:NativeUpdaterWaitTimeoutMs = 30000
 
 function Write-LiveLog {
     param(
@@ -157,6 +173,8 @@ function Write-UpdateStatusNotice {
         $releaseTag = ""
         $modsChanged = 0
         $luaChanged = $false
+        # Fresh fallback/error notices must not inherit stale restart_required/notice
+        # from an older status update (which would obscure the new error message).
         $restartRequired = $false
         if ($null -ne $prev) {
             if ($prev.PSObject.Properties.Name -contains "native_ready") { try { $nativeReady = [bool]$prev.native_ready } catch { $nativeReady = $false } }
@@ -165,7 +183,6 @@ function Write-UpdateStatusNotice {
             if ($prev.PSObject.Properties.Name -contains "release_tag") { $releaseTag = [string]$prev.release_tag }
             if ($prev.PSObject.Properties.Name -contains "mods_changed_count") { try { $modsChanged = [int]$prev.mods_changed_count } catch { $modsChanged = 0 } }
             if ($prev.PSObject.Properties.Name -contains "lua_changed") { try { $luaChanged = [bool]$prev.lua_changed } catch { $luaChanged = $false } }
-            if ($prev.PSObject.Properties.Name -contains "restart_required") { try { $restartRequired = [bool]$prev.restart_required } catch { $restartRequired = $false } }
         }
         $nowUnix = [long]([System.DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
         $payload = [ordered]@{
@@ -2330,7 +2347,9 @@ function Start-NativeModUpdaterBackground {
     $result = @{
         Started = $false
         Pid = 0
+        Process = $null
         StatusFile = ""
+        PreviousSeq = [long]-1
         Message = ""
     }
     if ($script:DryRun) {
@@ -2381,6 +2400,18 @@ function Start-NativeModUpdaterBackground {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
+        $previousSeq = [long]-1
+        if (Test-Path -LiteralPath $statusFile) {
+            try {
+                $prevStatus = ([System.IO.File]::ReadAllText($statusFile) | ConvertFrom-Json)
+                if (($null -ne $prevStatus) -and ($prevStatus.PSObject.Properties.Name -contains "seq")) {
+                    $previousSeq = [long]$prevStatus.seq
+                }
+            } catch {
+                $previousSeq = [long]-1
+            }
+        }
+        $result.PreviousSeq = $previousSeq
         $env:PYTHONDONTWRITEBYTECODE = "1"
         $startParams = @{
             FilePath = $python
@@ -2392,6 +2423,7 @@ function Start-NativeModUpdaterBackground {
         $updaterProcess = Start-Process @startParams
         $result.Started = $true
         $result.Pid = $updaterProcess.Id
+        $result.Process = $updaterProcess
         $result.StatusFile = $statusFile
         Write-LiveLog "INFO" ("started background native/mod updater pid=" + $updaterProcess.Id + "; existing native binary remains usable")
         return $result
@@ -2401,6 +2433,138 @@ function Start-NativeModUpdaterBackground {
     } finally {
         $ErrorActionPreference = $prevEap
     }
+}
+
+function Wait-NativeModUpdaterBackground {
+    param(
+        $Process = $null,
+        [int]$ProcessId = 0,
+        [string]$StatusFile = "",
+        [long]$PreviousSeq = -1,
+        [int]$TimeoutMs = 30000
+    )
+    $result = @{
+        Completed = $false
+        TimedOut = $false
+        Stopped = $false
+        StatusRefreshed = $false
+        Phase = ""
+        TerminalStatus = $false
+        Handled = $false
+        NativeReady = $false
+        RestartRequired = $false
+        Message = ""
+    }
+    if ($TimeoutMs -lt 1) {
+        $TimeoutMs = 30000
+    }
+    if ($script:DryRun) {
+        return $result
+    }
+    $proc = $Process
+    if ($null -eq $proc -and $ProcessId -gt 0) {
+        $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $proc) {
+        $exited = $false
+        try {
+            $exited = [bool]$proc.WaitForExit($TimeoutMs)
+        } catch {
+            $exited = ($null -eq (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue))
+        }
+        if (-not $exited) {
+            if ($proc.HasExited) {
+                $result.Completed = $true
+            } else {
+                $result.TimedOut = $true
+                Write-LiveLog "WARN" ("background native/mod updater pid=" + $ProcessId + " exceeded " + $TimeoutMs + "ms; stopping it before agent launch to avoid a native binary replacement race")
+                try {
+                    # Stop the updater parent; an orphaned cargo child cannot install
+                    # _native.pyd without this parent, and the existing native binary
+                    # is revalidated/restored from .bak below before launch.
+                    Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+                    [void]$proc.WaitForExit(3000)
+                    if (-not $proc.HasExited) {
+                        try { $proc.Kill() } catch { }
+                        [void]$proc.WaitForExit(2000)
+                    }
+                } catch {
+                    Write-LiveLog "WARN" ("could not stop timed-out background updater safely: " + $_.Exception.Message)
+                }
+                $result.Stopped = $true
+            }
+        } else {
+            $result.Completed = $true
+        }
+    } else {
+        $result.Completed = $true
+    }
+    if ($StatusFile -and (Test-Path -LiteralPath $StatusFile)) {
+        try {
+            $raw = [System.IO.File]::ReadAllText($StatusFile)
+            if ($raw -and $raw.Trim().Length -gt 0) {
+                $status = $raw | ConvertFrom-Json
+                if ($null -ne $status) {
+                    $statusSeq = [long]-1
+                    if ($status.PSObject.Properties.Name -contains "seq") {
+                        try { $statusSeq = [long]$status.seq } catch { $statusSeq = [long]-1 }
+                    }
+                    if ($statusSeq -gt $PreviousSeq) {
+                        $result.StatusRefreshed = $true
+                        $result.Handled = $true
+                        if ($status.PSObject.Properties.Name -contains "phase") {
+                            try { $result.Phase = ([string]$status.phase).ToLowerInvariant() } catch { $result.Phase = "" }
+                        }
+                        if (($result.Phase -eq "updated") -or ($result.Phase -eq "error") -or ($result.Phase -eq "idle")) {
+                            $result.TerminalStatus = $true
+                        }
+                        if ($status.PSObject.Properties.Name -contains "message") {
+                            $result.Message = [string]$status.message
+                        }
+                        if ($status.PSObject.Properties.Name -contains "native_ready") {
+                            $result.NativeReady = [bool]$status.native_ready
+                        }
+                        if ($status.PSObject.Properties.Name -contains "restart_required") {
+                            $result.RestartRequired = [bool]$status.restart_required
+                        }
+                    } else {
+                        Write-LiveLog "WARN" "background updater status JSON was not refreshed by this run; not trusting it"
+                    }
+                }
+            }
+        } catch {
+            Write-LiveLog "WARN" ("could not parse background updater status JSON: " + $_.Exception.Message)
+        }
+    }
+    return $result
+}
+
+function Get-ValidatedExistingNativeFallback {
+    param(
+        [string]$Repo,
+        [string]$PythonExe
+    )
+    $nativePath = Join-Path (Join-Path (Join-Path $Repo "src") "balatro_fsd") "_native.pyd"
+    $check = Get-NativeLocalCheck -Repo $Repo -PythonExe $PythonExe
+    if ($check.Valid) {
+        return $check
+    }
+    $backupPath = $nativePath + ".bak"
+    if (Test-Path -LiteralPath $backupPath) {
+        try {
+            Write-LiveLog "WARN" "validated existing native was unavailable after updater stop; restoring .bak fallback"
+            Copy-Item -LiteralPath $backupPath -Destination $nativePath -Force
+            $restoredCheck = Get-NativeLocalCheck -Repo $Repo -PythonExe $PythonExe
+            if ($restoredCheck.Valid) {
+                Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+                return $restoredCheck
+            }
+            return $restoredCheck
+        } catch {
+            Write-LiveLog "WARN" ("could not restore existing native .bak fallback safely: " + $_.Exception.Message)
+        }
+    }
+    return $check
 }
 
 function Build-AgentArguments {
@@ -2413,11 +2577,14 @@ function Build-AgentArguments {
     $agentArgs = @(
         $agentScript,
         "--checkpoint", $Checkpoint,
+        "--url", $script:Url,
         "--device", $DeviceName,
         "--auto-joker-reorder",
         "--use-ema",
         "--mode", "auto",
-        "--delay-ms", "400",
+        "--delay-ms", "$script:DelayMs",
+        "--deck", $script:Deck,
+        "--stake", $script:Stake,
         "--wait-for-server",
         "--exit-on-disconnect",
         "--state-source", $script:StateSource,
@@ -2440,6 +2607,14 @@ function Build-AgentArguments {
         }
     } else {
         $agentArgs += "--no-auto-restart"
+    }
+    if ($script:StartPaused) {
+        $agentArgs += "--start-paused"
+    }
+    if ($script:NoAutoLogRotate) {
+        $agentArgs += "--no-auto-log-rotate"
+    } elseif ($script:AutoLogRotate) {
+        $agentArgs += "--auto-log-rotate"
     }
     if ($HudDirectory) {
         $agentArgs += @("--hud-dir", $HudDirectory)
@@ -2562,10 +2737,37 @@ try {
                 $backgroundUpdater = Start-NativeModUpdaterBackground -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
                 if ($backgroundUpdater.Started) {
                     $backgroundUpdaterStarted = $true
+                    Write-LiveLog "INFO" ("native/mod updater running in background pid=" + $backgroundUpdater.Pid + "; waiting up to " + $script:NativeUpdaterWaitTimeoutMs + "ms before agent launch to avoid native binary replacement race")
+                    $backgroundWait = Wait-NativeModUpdaterBackground -Process $backgroundUpdater.Process -ProcessId $backgroundUpdater.Pid -StatusFile $backgroundUpdater.StatusFile -PreviousSeq $backgroundUpdater.PreviousSeq -TimeoutMs $script:NativeUpdaterWaitTimeoutMs
                     $updaterInfo.Handled = $true
-                    $updaterInfo.NativeReady = $true
-                    $updaterInfo.Message = "existing native binary validated; updater background"
-                    Write-LiveLog "INFO" ("native/mod updater running in background pid=" + $backgroundUpdater.Pid + "; launching with validated existing native binary")
+                    if ($backgroundWait.StatusRefreshed -and $backgroundWait.TerminalStatus -and (-not $backgroundWait.TimedOut)) {
+                        $updaterInfo.NativeReady = $backgroundWait.NativeReady
+                        $updaterInfo.RestartRequired = $backgroundWait.RestartRequired
+                        $updaterInfo.Message = $backgroundWait.Message
+                        if ($updaterInfo.RestartRequired) {
+                            Write-LiveLog "INFO" "native/mod update applied; restart Balatro to load changes"
+                        }
+                        Write-LiveLog "INFO" ("background native/mod updater completed: " + $updaterInfo.Message + "; proceeding before agent launch")
+                    } else {
+                        $fallbackNativeCheck = Get-ValidatedExistingNativeFallback -Repo $script:RepoRoot -PythonExe $Python
+                        if ($fallbackNativeCheck.Valid) {
+                            $updaterInfo.NativeReady = $true
+                            if ($backgroundWait.TimedOut) {
+                                $updaterInfo.Message = "background updater timed out; using validated existing native binary"
+                                Write-LiveLog "WARN" ("background native/mod updater timed out after " + $script:NativeUpdaterWaitTimeoutMs + "ms and was stopped; continuing with validated existing native binary")
+                            } elseif ($backgroundWait.StatusRefreshed) {
+                                $updaterInfo.Message = "background updater ended without terminal status; using validated existing native binary"
+                                Write-LiveLog "WARN" ("background native/mod updater ended in non-terminal phase '" + $backgroundWait.Phase + "'; continuing with validated existing native binary")
+                            } else {
+                                $updaterInfo.Message = "background updater did not report status; using validated existing native binary"
+                                Write-LiveLog "WARN" "background native/mod updater exited without refreshed status; continuing with validated existing native binary"
+                            }
+                        } else {
+                            $updaterInfo.NativeReady = $false
+                            $updaterInfo.Message = "background updater fallback native validation failed"
+                            Write-LiveLog "WARN" "background updater timeout/failure left no validated existing native; falling back to legacy native gate"
+                        }
+                    }
                 } else {
                     Write-LiveLog "WARN" "background native/mod updater failed to start; falling back to synchronous updater and legacy native gate"
                 }

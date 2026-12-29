@@ -897,6 +897,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         for needle in (
             'HUD.AUTO_SYNC_SCRIPT_REL = "scripts\\\\win11\\\\sync_and_launch_live.ps1"',
             'HUD.AUTO_SYNC_VBS_FILE = "launch_auto_sync.vbs"',
+            'HUD.MANUAL_SYNC_VBS_FILE = "launch_manual_sync.vbs"',
             'HUD.DIRECT_LAUNCH_VBS_FILE = "launch_agent_direct.vbs"',
             'HUD.REPO_META_FILE = "fsd_repo_root.txt"',
             "BALATRO_FSD_REPO",
@@ -975,6 +976,176 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         call_again()
         launches_table = result["lua"].globals().MOCK_LAUNCHES
         self.assertEqual(len(launches_table), 1)
+
+    @unittest.skipIf(LuaRuntime is None, "lupa Lua runtime not available")
+    def test_lua_f10_manual_launch_routes_through_sync_launcher_when_available(self) -> None:
+        cfg = {
+            "repo_dir": REPO_A,
+            "pythonw_exe": "pythonw.exe",
+            "checkpoint": "stale-ckpt.pt",
+            "url": "http://127.0.0.1:47999",
+            "device": "cpu",
+            "delay_ms": 750,
+            "deck": "BLUE",
+            "stake": "GREEN",
+            "start_paused": True,
+            "auto_log_rotate": False,
+            "no_repeat_last_run": True,
+            "auto_launch": True,
+            "auto_sync_launch": False,
+            "state_source": "balatrobot",
+            "exporter_port": 47899,
+            "auto_restart": True,
+            "live_overlap_pimc": False,
+        }
+        res = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files={CONFIG_PATH: json.dumps(cfg), _script_path(REPO_A): "-- launcher script"},
+            windows=True,
+        )
+        # Auto-sync opt-out means module load does not launch anything.
+        self.assertEqual(res["launches"], [], res)
+        res["lua"].eval("function() return BalatroFSD_HUD.launch_agent(true) end")()
+        launches_table = res["lua"].globals().MOCK_LAUNCHES
+        self.assertEqual(len(launches_table), 1, res)
+        cmd = str(launches_table[1])
+        self.assertTrue(cmd.startswith("wscript.exe //B //Nologo "))
+        self.assertIn("launch_manual_sync.vbs", cmd)
+        self.assertNotIn("launch_agent_direct.vbs", cmd)
+        logs_table = res["lua"].globals().MOCK_LOGS
+        helper_path = MOD_DIR + r"\launch_manual_sync.vbs"
+        helper_entries = logs_table[helper_path]
+        helper = "".join(
+            str(helper_entries[i]) for i in range(1, len(helper_entries) + 1)
+        )
+        self.assertIn("Win32_Process", helper)
+        self.assertIn("ShowWindow = 0", helper)
+        self.assertIn("sync_and_launch_live.ps1", helper)
+        self.assertIn(_script_path(REPO_A), helper)
+        self.assertIn('-RepoRoot ""C:\\repo\\balatro-fsd""', helper)
+        self.assertIn('-HudDir ""C:\\BalatroData\\Roaming\\Balatro\\Mods\\BalatroFSD_HUD""', helper)
+        self.assertIn("-SkipServerStart", helper)
+        self.assertIn('-StateSource ""balatrobot""', helper)
+        self.assertIn("-ExporterPort 47899", helper)
+        self.assertIn('-Url ""http://127.0.0.1:47999""', helper)
+        self.assertIn("-DelayMs 750", helper)
+        self.assertIn('-Deck ""BLUE""', helper)
+        self.assertIn('-Stake ""GREEN""', helper)
+        self.assertIn('-Device ""cpu""', helper)
+        self.assertIn("-StartPaused", helper)
+        self.assertIn("-NoAutoLogRotate", helper)
+        self.assertIn("-NoRepeatLastRun", helper)
+        self.assertIn("-AutoRestart", helper)
+        self.assertNotIn("-NoAutoRestart", helper)
+        self.assertIn("-NoLiveOverlapPimc", helper)
+        # Manual launch delegates latest checkpoint/native/mod sync to launcher;
+        # it must not embed the stale cfg.checkpoint or run the agent directly.
+        self.assertNotIn("stale-ckpt.pt", helper)
+        self.assertNotIn("run_balatrobot_agent.py", helper)
+        log_entries = logs_table[HUD_LOG_PATH]
+        log_text = "".join(
+            str(log_entries[i]) for i in range(1, len(log_entries) + 1)
+        )
+        self.assertIn("launch_manual_sync launch:", log_text)
+        self.assertIn("launch_manual_sync target:", log_text)
+        self.assertIn("launch(manual) delegated to sync_and_launch_live.ps1", log_text)
+        self.assertNotIn("launch(manual) fallback", log_text)
+
+    @unittest.skipIf(LuaRuntime is None, "lupa Lua runtime not available")
+    def test_lua_auto_sync_forwards_agent_launch_config_fields(self) -> None:
+        cfg = {
+            "repo_dir": REPO_A,
+            "url": "http://127.0.0.1:47997",
+            "device": "cpu",
+            "delay_ms": 850,
+            "deck": "BLUE",
+            "stake": "GREEN",
+            "start_paused": True,
+            "auto_log_rotate": True,
+            "no_repeat_last_run": True,
+            "auto_launch": True,
+            "auto_sync_launch": True,
+            "state_source": "exporter",
+            "exporter_port": 47832,
+            "auto_restart": True,
+            "live_overlap_pimc": False,
+        }
+        res = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files={CONFIG_PATH: json.dumps(cfg), _script_path(REPO_A): "-- launcher script"},
+            windows=True,
+        )
+        self.assertEqual(len(res["launches"]), 1, res)
+        self.assertIn("launch_auto_sync.vbs", res["launches"][0])
+        logs_table = res["lua"].globals().MOCK_LOGS
+        helper_entries = logs_table[MOD_DIR + r"\launch_auto_sync.vbs"]
+        helper = "".join(
+            str(helper_entries[i]) for i in range(1, len(helper_entries) + 1)
+        )
+        for needle in (
+            '-Url ""http://127.0.0.1:47997""',
+            "-DelayMs 850",
+            '-Deck ""BLUE""',
+            '-Stake ""GREEN""',
+            '-Device ""cpu""',
+            "-StartPaused",
+            "-AutoLogRotate",
+            "-NoRepeatLastRun",
+            "-NoLiveOverlapPimc",
+            "-AutoRestart",
+        ):
+            self.assertIn(needle, helper, needle)
+        self.assertNotIn("-NoAutoLogRotate", helper)
+        self.assertNotIn("-NoAutoRestart", helper)
+
+    @unittest.skipIf(LuaRuntime is None, "lupa Lua runtime not available")
+    def test_lua_f10_manual_launch_falls_back_to_direct_only_without_launcher_script(self) -> None:
+        cfg = {
+            "repo_dir": REPO_A,
+            "pythonw_exe": "pythonw.exe",
+            "checkpoint": "fallback-ckpt.pt",
+            "url": "http://127.0.0.1:47998",
+            "device": "cpu",
+            "delay_ms": 650,
+            "deck": "BLUE",
+            "stake": "GREEN",
+            "start_paused": True,
+            "auto_log_rotate": False,
+            "auto_launch": False,
+            "auto_sync_launch": False,
+            "state_source": "exporter",
+            "exporter_port": 47831,
+            "auto_restart": False,
+        }
+        res = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files={CONFIG_PATH: json.dumps(cfg)},
+            windows=True,
+        )
+        res["lua"].eval("function() return BalatroFSD_HUD.launch_agent(true) end")()
+        launches_table = res["lua"].globals().MOCK_LAUNCHES
+        self.assertEqual(len(launches_table), 1, res)
+        self.assertIn("launch_agent_direct.vbs", str(launches_table[1]))
+        logs_table = res["lua"].globals().MOCK_LOGS
+        helper_entries = logs_table[MOD_DIR + r"\launch_agent_direct.vbs"]
+        helper = "".join(
+            str(helper_entries[i]) for i in range(1, len(helper_entries) + 1)
+        )
+        self.assertIn("fallback-ckpt.pt", helper)
+        self.assertIn('--url ""http://127.0.0.1:47998""', helper)
+        self.assertIn("--delay-ms 650", helper)
+        self.assertIn('--deck ""BLUE""', helper)
+        self.assertIn('--stake ""GREEN""', helper)
+        self.assertIn("--start-paused", helper)
+        self.assertIn("--no-auto-log-rotate", helper)
+        self.assertIn("--state-source exporter", helper)
+        self.assertIn("--exporter-port 47831", helper)
+        self.assertIn("--no-auto-restart", helper)
+        log_entries = logs_table[HUD_LOG_PATH]
+        log_text = "".join(
+            str(log_entries[i]) for i in range(1, len(log_entries) + 1)
+        )
+        self.assertIn("using direct fallback", log_text)
 
     @unittest.skipIf(LuaRuntime is None, "lupa Lua runtime not available")
     def test_lua_off_flags_and_default_on_without_config(self) -> None:
@@ -1072,6 +1243,16 @@ class Win11DocsTest(unittest.TestCase):
         self.assertIn("offline", doc.lower())
         self.assertIn("fallback", doc.lower())
         self.assertIn("--no-auto-sync-launch", doc)
+        for name, text in (("README.md", readme), ("adapter doc", doc)):
+            self.assertIn("최대 30초", text, name)
+            self.assertIn("restart_required", text, name)
+            self.assertIn("Balatro 재시작", text, name)
+            self.assertIn("F10", text, name)
+            self.assertIn("sync_and_launch_live.ps1", text, name)
+            self.assertIn("cargo", text, name)
+            self.assertIn("delay_ms", text, name)
+            self.assertIn("auto_log_rotate", text, name)
+        self.assertIn("Native binary updated - applies on next restart", doc)
 
 
 if __name__ == "__main__":

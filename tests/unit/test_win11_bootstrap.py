@@ -413,6 +413,53 @@ class Win11BootstrapTest(unittest.TestCase):
             resolution.index("Find-NonWindowsAppsPython"),
         )
 
+    def test_install_ps1_mod_compare_detects_changed_lua_same_manifest_version(self) -> None:
+        from tests.unit.test_win11_live_autolaunch import _extract_ps_block, _extract_ps_function
+
+        text = INSTALL_PS1_PATH.read_text(encoding="utf-8")
+        file_cmp = _extract_ps_function(text, "Test-FsdModFileContentEqual")
+        self.assertIn("Get-Item -LiteralPath $SourcePath", file_cmp)
+        self.assertIn("Get-Item -LiteralPath $TargetPath", file_cmp)
+        self.assertIn("$srcInfo.Length -ne $dstInfo.Length", file_cmp)
+        self.assertIn("Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256", file_cmp)
+        self.assertIn("Get-FileHash -LiteralPath $TargetPath -Algorithm SHA256", file_cmp)
+        dir_cmp = _extract_ps_function(text, "Test-FsdModDirectoryUpToDate")
+        self.assertIn("Get-ChildItem -LiteralPath $sourceRoot -Recurse -File", dir_cmp)
+        self.assertIn("$sourceFile.FullName.Substring($sourceRoot.Length)", dir_cmp)
+        self.assertIn("Join-Path $targetRoot $relPath", dir_cmp)
+        self.assertIn(
+            "Test-FsdModFileContentEqual -SourcePath $sourceFile.FullName -TargetPath $targetFile",
+            dir_cmp,
+        )
+        self.assertIn(
+            "if (-not (Test-Path -LiteralPath (Join-Path $TargetDir $MainFile))) { return $false }",
+            dir_cmp,
+        )
+        mod_fn = _extract_ps_function(text, "Install-FsdModDirectory")
+        self.assertIn("Read-ModManifest -Path (Join-Path $sourceDir $ManifestName)", mod_fn)
+        self.assertIn("Read-ModManifest -Path $targetManifestPath", mod_fn)
+        skip_block = _extract_ps_block(
+            mod_fn,
+            "if (([string]$targetManifest.id -eq [string]$sourceManifest.id) -and",
+        )
+        self.assertIn(
+            "Test-FsdModDirectoryUpToDate -SourceDir $sourceDir -TargetDir $targetDir",
+            skip_block,
+        )
+        self.assertIn("$needsCopy = $false", skip_block)
+        self.assertIn("manifest unchanged", skip_block)
+        self.assertIn("files changed; refreshing", skip_block)
+        # Old buggy behavior: same manifest id/version + main file skipped all
+        # copy without hashing/reading changed Lua or other files.
+        old_skip = mod_fn.index("$needsCopy = $false")
+        self.assertGreater(old_skip, mod_fn.index("Test-FsdModDirectoryUpToDate"))
+        self.assertIn(
+            "$ModFolder already installed (verified version $($sourceManifest.version), "
+            "id $($sourceManifest.id), files identical): $targetDir",
+            mod_fn,
+        )
+        self.assertIn("catch {\n            $needsCopy = $true\n        }", mod_fn)
+
     def test_install_ps1_temp_staging_atomic_and_finally_cleanup(self) -> None:
         text = INSTALL_PS1_PATH.read_text(encoding="utf-8")
         staging_literal = 'Join-Path $env:TEMP "balatro-fsd-$([guid]::NewGuid())"'

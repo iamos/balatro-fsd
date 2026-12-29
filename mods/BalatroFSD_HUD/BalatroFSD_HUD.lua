@@ -21,6 +21,7 @@ HUD.AUTO_SYNC_SCRIPT_REL = "scripts\\win11\\sync_and_launch_live.ps1"
 HUD.LOCK_FILE = "fsd_agent.lock"
 HUD.VBS_FILE = "launch_agent.vbs"
 HUD.AUTO_SYNC_VBS_FILE = "launch_auto_sync.vbs"
+HUD.MANUAL_SYNC_VBS_FILE = "launch_manual_sync.vbs"
 HUD.DIRECT_LAUNCH_VBS_FILE = "launch_agent_direct.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
 HUD.MAX_JSON_BYTES = 131072
@@ -1769,10 +1770,25 @@ local function configured_auto_restart(cfg)
     return false
 end
 
+local function configured_repeat_last_run(cfg)
+    if type(cfg) == "table" then
+        local no_repeat = normalize_bool_value(cfg.no_repeat_last_run)
+        if no_repeat ~= nil then
+            return no_repeat ~= true
+        end
+        local repeat_last_run = normalize_bool_value(cfg.repeat_last_run)
+        if repeat_last_run ~= nil then
+            return repeat_last_run == true
+        end
+    end
+    return true
+end
+
 HUD._normalize_bool_value = normalize_bool_value
 HUD._configured_state_source = configured_state_source
 HUD._configured_exporter_port = configured_exporter_port
 HUD._configured_auto_restart = configured_auto_restart
+HUD._configured_repeat_last_run = configured_repeat_last_run
 
 local function vbs_decode_codepoints(s)
     local out = {}
@@ -1948,6 +1964,144 @@ local function write_detached_wmi_vbs(vbs_path, cmd_line, cwd, src_path)
     return ok_write == true
 end
 
+local function build_launcher_script_command(cfg, repo_win, script_path, mod_win)
+    local ps_args = {
+        "powershell.exe",
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-WindowStyle",
+        "Hidden",
+        "-File",
+        win_quote(script_path),
+        "-RepoRoot",
+        win_quote(repo_win),
+        "-SkipServerStart",
+    }
+    if #mod_win > 0 then
+        ps_args[#ps_args + 1] = "-HudDir"
+        ps_args[#ps_args + 1] = win_quote(mod_win)
+    end
+    local state_source = configured_state_source(cfg)
+    local exporter_port = configured_exporter_port(cfg)
+    local auto_restart = configured_auto_restart(cfg)
+    local repeat_last_run = configured_repeat_last_run(cfg)
+    local url = "http://127.0.0.1:12346"
+    local deck = "RED"
+    local stake = "WHITE"
+    local device = nil
+    local delay_ms = 400
+    if type(cfg) == "table" then
+        url = tostring(cfg.url or url)
+        deck = tostring(cfg.deck or deck)
+        stake = tostring(cfg.stake or stake)
+        delay_ms = math.floor(finite_number(cfg.delay_ms, 400, 0, 600000))
+        if type(cfg.device) == "string" then
+            local device_norm = cfg.device:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+            if device_norm == "auto" or device_norm == "cpu" or device_norm == "cuda" then
+                device = device_norm
+            end
+        end
+    end
+    for _, text_value in ipairs({ url, deck, stake }) do
+        if not is_safe_win_arg(text_value) then
+            return nil
+        end
+    end
+    if device ~= nil and not is_safe_win_arg(device) then
+        return nil
+    end
+    ps_args[#ps_args + 1] = "-StateSource"
+    ps_args[#ps_args + 1] = win_quote(state_source)
+    ps_args[#ps_args + 1] = "-ExporterPort"
+    ps_args[#ps_args + 1] = string.format("%d", exporter_port)
+    ps_args[#ps_args + 1] = "-Url"
+    ps_args[#ps_args + 1] = win_quote(url)
+    if device ~= nil then
+        ps_args[#ps_args + 1] = "-Device"
+        ps_args[#ps_args + 1] = win_quote(device)
+    end
+    ps_args[#ps_args + 1] = "-DelayMs"
+    ps_args[#ps_args + 1] = string.format("%d", delay_ms)
+    ps_args[#ps_args + 1] = "-Deck"
+    ps_args[#ps_args + 1] = win_quote(deck)
+    ps_args[#ps_args + 1] = "-Stake"
+    ps_args[#ps_args + 1] = win_quote(stake)
+    if type(cfg) == "table" and cfg.start_paused == true then
+        ps_args[#ps_args + 1] = "-StartPaused"
+    end
+    local auto_log_rotate = nil
+    if type(cfg) == "table" then
+        auto_log_rotate = normalize_bool_value(cfg.auto_log_rotate)
+    end
+    if auto_log_rotate == true then
+        ps_args[#ps_args + 1] = "-AutoLogRotate"
+    elseif auto_log_rotate == false then
+        ps_args[#ps_args + 1] = "-NoAutoLogRotate"
+    end
+    if not repeat_last_run then
+        ps_args[#ps_args + 1] = "-NoRepeatLastRun"
+    end
+    local live_overlap = nil
+    if type(cfg) == "table" then
+        live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
+    end
+    if live_overlap == nil then
+        live_overlap = true
+    end
+    if not live_overlap then
+        ps_args[#ps_args + 1] = "-NoLiveOverlapPimc"
+    end
+    if auto_restart then
+        ps_args[#ps_args + 1] = "-AutoRestart"
+    else
+        ps_args[#ps_args + 1] = "-NoAutoRestart"
+    end
+    return table.concat(ps_args, " ")
+end
+
+local function launch_via_launcher_script(
+    log_prefix,
+    cfg,
+    mod_win,
+    repo_win,
+    script_path,
+    helper_file
+)
+    local target_cmd = build_launcher_script_command(cfg, repo_win, script_path, mod_win)
+    if type(target_cmd) ~= "string" or #target_cmd == 0 then
+        append_launch_log(log_prefix .. " error: unsafe launcher arguments rejected")
+        return false
+    end
+    local helper_dir = mod_win
+    if #helper_dir == 0 then
+        local temp_dir = nil
+        pcall(function()
+            temp_dir = os.getenv and os.getenv("TEMP") or nil
+        end)
+        if type(temp_dir) == "string" and #temp_dir > 0 then
+            helper_dir = normalize_win_dir(temp_dir)
+        end
+    end
+    if #helper_dir == 0 or not is_safe_win_arg(helper_dir) then
+        append_launch_log(log_prefix .. " skip: no safe helper directory for detached VBS")
+        return false
+    end
+    local helper_path = helper_dir .. "\\" .. helper_file
+    if not write_detached_wmi_vbs(helper_path, target_cmd, repo_win, repo_win .. "\\src") then
+        append_launch_log(log_prefix .. " error: failed to write detached helper " .. helper_path)
+        return false
+    end
+    local cmd = "wscript.exe //B //Nologo " .. win_quote(helper_path)
+    append_launch_log(log_prefix .. " launch: " .. cmd)
+    append_launch_log(log_prefix .. " target: " .. target_cmd)
+    if os.execute then
+        local rc = os.execute(cmd)
+        append_launch_log(log_prefix .. " return=" .. tostring(rc))
+    end
+    return true
+end
+
 local function maybe_launch_auto_sync()
     if HUD._auto_sync_launched then
         return
@@ -1995,72 +2149,14 @@ local function maybe_launch_auto_sync()
             append_launch_log("auto_sync skip: unsafe command characters in HudDir path")
             return
         end
-        local state_source = configured_state_source(cfg)
-        local exporter_port = configured_exporter_port(cfg)
-        local auto_restart = configured_auto_restart(cfg)
-        local ps_args = {
-            "powershell.exe",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-WindowStyle",
-            "Hidden",
-            "-File",
-            win_quote(script_path),
-            "-RepoRoot",
-            win_quote(repo_win),
-            "-SkipServerStart",
-        }
-        if #mod_win > 0 then
-            ps_args[#ps_args + 1] = "-HudDir"
-            ps_args[#ps_args + 1] = win_quote(mod_win)
-        end
-        ps_args[#ps_args + 1] = "-StateSource"
-        ps_args[#ps_args + 1] = win_quote(state_source)
-        ps_args[#ps_args + 1] = "-ExporterPort"
-        ps_args[#ps_args + 1] = string.format("%d", exporter_port)
-        local live_overlap = nil
-        if type(cfg) == "table" then
-            live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
-        end
-        if live_overlap == nil then
-            live_overlap = true
-        end
-        if not live_overlap then
-            ps_args[#ps_args + 1] = "-NoLiveOverlapPimc"
-        end
-        if auto_restart then
-            ps_args[#ps_args + 1] = "-AutoRestart"
-        else
-            ps_args[#ps_args + 1] = "-NoAutoRestart"
-        end
-        local target_cmd = table.concat(ps_args, " ")
-        local helper_dir = mod_win
-        if #helper_dir == 0 then
-            local temp_dir = nil
-            pcall(function()
-                temp_dir = os.getenv and os.getenv("TEMP") or nil
-            end)
-            if type(temp_dir) == "string" and #temp_dir > 0 then
-                helper_dir = normalize_win_dir(temp_dir)
-            end
-        end
-        if #helper_dir == 0 or not is_safe_win_arg(helper_dir) then
-            append_launch_log("auto_sync skip: no safe helper directory for detached VBS")
-            return
-        end
-        local helper_path = helper_dir .. "\\" .. HUD.AUTO_SYNC_VBS_FILE
-        if not write_detached_wmi_vbs(helper_path, target_cmd, repo_win, repo_win .. "\\src") then
-            append_launch_log("auto_sync error: failed to write detached helper " .. helper_path)
-            return
-        end
-        local cmd = "wscript.exe //B //Nologo " .. win_quote(helper_path)
-        append_launch_log("auto_sync launch: " .. cmd)
-        append_launch_log("auto_sync target: " .. target_cmd)
-        if os.execute then
-            local rc = os.execute(cmd)
-            append_launch_log("auto_sync return=" .. tostring(rc))
-        end
+        launch_via_launcher_script(
+            "auto_sync",
+            cfg,
+            mod_win,
+            repo_win,
+            script_path,
+            HUD.AUTO_SYNC_VBS_FILE
+        )
     end)
     if not ok then
         append_launch_log("error: auto_sync exception: " .. tostring(err))
@@ -2128,7 +2224,9 @@ local function write_launch_vbs_from_config(
     end
     if auto_restart then
         args[#args + 1] = "--auto-restart"
-        args[#args + 1] = "--repeat-last-run"
+        if configured_repeat_last_run(cfg) then
+            args[#args + 1] = "--repeat-last-run"
+        end
     else
         args[#args + 1] = "--no-auto-restart"
     end
@@ -2213,6 +2311,44 @@ local function launch_agent(manual)
             return
         end
         local repo_win = normalize_win_dir(repo_dir)
+        if not is_safe_win_arg(repo_win) then
+            append_launch_log("error: unsafe command characters in repo_dir")
+            return
+        end
+        local launcher_script = repo_win .. "\\" .. HUD.AUTO_SYNC_SCRIPT_REL
+        if file_exists(launcher_script) then
+            if not is_safe_win_arg(launcher_script) then
+                append_launch_log("error: unsafe command characters in launcher script path")
+                return
+            end
+            local mode_label = manual and "manual" or "auto"
+            if launch_via_launcher_script(
+                "launch_" .. mode_label .. "_sync",
+                cfg,
+                mod_win,
+                repo_win,
+                launcher_script,
+                HUD.MANUAL_SYNC_VBS_FILE
+            ) then
+                append_launch_log(
+                    string.format(
+                        "launch(%s) delegated to sync_and_launch_live.ps1 (verified release checkpoint + native/mod sync)",
+                        mode_label
+                    )
+                )
+                return
+            end
+            append_launch_log(
+                "error: launcher script dispatch failed; skipping direct fallback to avoid bypassing verified release sync"
+            )
+            return
+        else
+            append_launch_log(
+                "info: launcher script not found at repo-relative "
+                    .. HUD.AUTO_SYNC_SCRIPT_REL
+                    .. "; using direct fallback"
+            )
+        end
         local pythonw = cfg.pythonw_exe
         if type(pythonw) ~= "string" or #pythonw == 0 then
             pythonw = repo_win .. "\\.venv\\Scripts\\pythonw.exe"
@@ -2295,12 +2431,21 @@ local function launch_agent(manual)
             extra = extra .. " --live-overlap-pimc"
         end
         if auto_restart then
-            extra = extra .. " --auto-restart --repeat-last-run"
+            if configured_repeat_last_run(cfg) then
+                extra = extra .. " --auto-restart --repeat-last-run"
+            else
+                extra = extra .. " --auto-restart"
+            end
         else
             extra = extra .. " --no-auto-restart"
         end
         if cfg.start_paused == true then
             extra = extra .. " --start-paused"
+        end
+        local auto_log_rotate = normalize_bool_value(cfg.auto_log_rotate)
+        if auto_log_rotate ~= nil then
+            extra = extra
+                .. (auto_log_rotate and " --auto-log-rotate" or " --no-auto-log-rotate")
         end
 
         local target_cmd = string.format(
@@ -2865,16 +3010,26 @@ local function apply_update_status(parsed)
     local line = nil
     local color = "info"
     local ttl = HUD.UPDATE_STATUS_TTL_S
-    if restart_required and (notice ~= "" or message ~= "") then
+    if phase == "error" then
+        local error_line = message ~= "" and message or "Update failed"
+        if restart_required and notice ~= "" and notice ~= error_line then
+            local combined = error_line .. " | " .. notice
+            if #combined <= HUD.UPDATE_STATUS_MAX_LEN then
+                error_line = combined
+            end
+        end
+        line = error_line
+        color = "error"
+        if restart_required then
+            ttl = HUD.UPDATE_RESTART_TTL_S
+        end
+    elseif restart_required and (notice ~= "" or message ~= "") then
         line = notice ~= "" and notice or message
         color = "restart"
         ttl = HUD.UPDATE_RESTART_TTL_S
     elseif phase == "updated" then
         line = message ~= "" and message or "Update complete"
         color = "ok"
-    elseif phase == "error" then
-        line = message ~= "" and message or "Update failed"
-        color = "error"
     elseif phase == "checking" or phase == "downloading" or phase == "verifying"
         or phase == "building" or phase == "copying" then
         line = message ~= "" and message or ("Updating (" .. phase .. ")")
