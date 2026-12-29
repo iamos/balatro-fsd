@@ -734,7 +734,9 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         self.assertIn("Test-BalatroBotServerHealth", launcher)
         self.assertIn("balatrobot serve", launcher)
         self.assertNotRegex(launcher, r"uvx\s+balatrobot")
-        self.assertNotIn("releases/latest", launcher)
+        self.assertIn("releases/latest", launcher)
+        self.assertNotIn("gh release", launcher)
+        self.assertNotIn("Get-Command gh", launcher)
         self.assertIn(r'Join-Path $script:ArtifactsDir ".tmp\native"', launcher)
         # Main flow order: prebuilt native sync -> server health/start -> agent launch.
         main_marker = "$script:RepoRoot = Resolve-RepoRoot -Explicit $RepoRoot"
@@ -849,7 +851,11 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
 
         sync_fn = _extract_ps_function(launcher, "Sync-ReleaseCheckpoint")
         self.assertIn("Parse-CheckpointSha256File -Path $stagedSha -AssetName $asset", sync_fn)
-        self.assertIn("gh release download failed for checksum asset", sync_fn)
+        self.assertIn("release HTTPS download failed for checksum asset", sync_fn)
+        self.assertIn(
+            "Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $shaAsset",
+            sync_fn,
+        )
         self.assertIn("failed strict SHA-256 parse of checkpoint checksum asset", sync_fn)
         self.assertIn("refusing unverified checkpoint", sync_fn)
         self.assertIn(
@@ -867,7 +873,10 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         self.assertIn("downloaded verified checkpoint", sync_fn)
         # Refusal on missing digest precedes any release .pt download/move.
         refusal_index = sync_fn.index("if (-not $expectedDigest) {")
-        self.assertLess(refusal_index, sync_fn.index("gh release download --pattern $asset"))
+        download_call = (
+            "Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $asset"
+        )
+        self.assertLess(refusal_index, sync_fn.index(download_call))
         self.assertIn("return (Resolve-NewestLocalCheckpoint)", sync_fn[refusal_index:])
         self.assertIn(
             "Test-CheckpointFile -Path $final -ExpectedSize $expectedSize "
@@ -881,12 +890,13 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         )
         self.assertNotIn("Test-CheckpointFile -Path $final)", sync_fn)
         self.assertNotIn("Test-CheckpointFile -Path $stagedPath)", sync_fn)
-        remove_final_index = sync_fn.index("Remove-Item -LiteralPath $final")
-        self.assertGreater(
-            remove_final_index,
-            sync_fn.index("gh release download --pattern $asset"),
+        self.assertNotIn("Remove-Item -LiteralPath $final", sync_fn)
+        self.assertIn("Install-VerifiedCheckpointAtomic", sync_fn)
+        self.assertIn("Write-CheckpointSha256Sidecar", sync_fn)
+        self.assertIn(
+            "no release digest metadata and no valid companion .sha256 asset",
+            sync_fn,
         )
-        self.assertIn("no release digest metadata and no valid companion .sha256 asset", sync_fn)
         self.assertIn(
             "checkpoint download failed safely; falling back to verified local .pt", sync_fn
         )

@@ -44,6 +44,11 @@ E.DEFAULT_TCP_TIMEOUT_S = 0.0
 E.DEFAULT_RECONNECT_BACKOFF_S = 1.0
 E.MAX_PAYLOAD_BYTES = 262144
 E.MAX_SEND_BUFFER_BYTES = 262144
+E.BUS_VERSION = 1
+E.BUS_SLOT_COUNT = 32
+E.MAX_DRAIN_PER_FRAME = 16
+E.MAX_RECV_BUFFER_BYTES = 65536
+E.MAX_CTRL_OUTBOUND = 16
 E.ALLOWED_LOOPBACK_HOSTS = {
     ["127.0.0.1"] = true,
     ["localhost"] = true,
@@ -80,6 +85,9 @@ E.stats = E.stats or {
     ticks = 0,
     tcp_sends = 0,
     tcp_errors = 0,
+    tcp_recvs = 0,
+    ctrl_sends = 0,
+    ctrl_dropped = 0,
     fallback_writes = 0,
     fallback_errors = 0,
     payload_errors = 0,
@@ -98,6 +106,13 @@ E._send_buffer = ""
 E._send_pending_line = nil
 E._send_buffer_started = false
 E._last_buffered_payload = nil
+E._recv_buffer = ""
+E._ctrl_outbound = E._ctrl_outbound or {}
+E._ctrl_send_seq = E._ctrl_send_seq or 0
+E._frame_id = E._frame_id or 0
+E._last_delivered_board_fp = nil
+E._last_delivered_ui_fp = nil
+E._last_delivered_phase = nil
 E._next_connect_at = 0
 E._connect_deadline = nil
 E._last_payload = nil
@@ -152,6 +167,141 @@ local resolve_mod_dir
 local now_seconds
 local public_state_fingerprint
 local refresh_pacing_mode_override
+local flush_send_buffer
+
+-- ---------------------------------------------------------------------------
+-- Fixed-slot single-writer SPSC bus (_G.BALATRO_FSD_BUS)
+-- ---------------------------------------------------------------------------
+-- exporter_to_hud: Exporter writes, HUD reads/drains.
+-- hud_to_exporter: HUD writes, Exporter reads/drains.
+-- Pre-allocated 1-indexed ring buffer (SLOT_COUNT = 32); slots are overwritten
+-- in-place with zero per-frame table allocation.
+
+local function make_ring_buffer(slot_count)
+    local slots = {}
+    for i = 1, slot_count do
+        slots[i] = {
+            seq = 0,
+            msg_type = "",
+            frame_id = 0,
+            board_fp = "",
+            ui_fp = "",
+            json = "",
+        }
+    end
+    return {
+        slot_count = slot_count,
+        head = 1,
+        tail = 1,
+        count = 0,
+        dropped = 0,
+        slots = slots,
+    }
+end
+
+local function init_bus()
+    local g = _G
+    local bus = g.BALATRO_FSD_BUS
+    if type(bus) ~= "table" or bus.version ~= E.BUS_VERSION then
+        bus = {
+            version = E.BUS_VERSION,
+            tcp_connected = false,
+            last_inbound_t = 0,
+            exporter_to_hud = make_ring_buffer(E.BUS_SLOT_COUNT),
+            hud_to_exporter = make_ring_buffer(E.BUS_SLOT_COUNT),
+        }
+        g.BALATRO_FSD_BUS = bus
+    else
+        if type(bus.exporter_to_hud) ~= "table"
+            or type(bus.exporter_to_hud.slots) ~= "table"
+            or bus.exporter_to_hud.slot_count ~= E.BUS_SLOT_COUNT
+        then
+            bus.exporter_to_hud = make_ring_buffer(E.BUS_SLOT_COUNT)
+        end
+        if type(bus.hud_to_exporter) ~= "table"
+            or type(bus.hud_to_exporter.slots) ~= "table"
+            or bus.hud_to_exporter.slot_count ~= E.BUS_SLOT_COUNT
+        then
+            bus.hud_to_exporter = make_ring_buffer(E.BUS_SLOT_COUNT)
+        end
+        if type(bus.tcp_connected) ~= "boolean" then
+            bus.tcp_connected = false
+        end
+        if type(bus.last_inbound_t) ~= "number" then
+            bus.last_inbound_t = 0
+        end
+    end
+    return bus
+end
+
+local function copy_slot_fields(dst, src)
+    dst.seq = src.seq
+    dst.msg_type = src.msg_type
+    dst.frame_id = src.frame_id
+    dst.board_fp = src.board_fp
+    dst.ui_fp = src.ui_fp
+    dst.json = src.json
+end
+
+local function ring_slot_index(ring, offset)
+    local sc = ring.slot_count
+    return ((ring.head - 1 + offset) % sc) + 1
+end
+
+local function is_priority_inbound(msg_type)
+    return msg_type == "confirm_ack"
+end
+
+-- In-place SPSC write into exporter_to_hud. When full, drop the oldest
+-- non-confirm_ack slot to preserve confirm_ack whenever possible.
+local function bus_push_to_hud(seq, msg_type, frame_id, board_fp, ui_fp, json_line)
+    local bus = init_bus()
+    local ring = bus.exporter_to_hud
+    local sc = ring.slot_count
+    local slots = ring.slots
+    local target = nil
+    if ring.count >= sc then
+        ring.dropped = (ring.dropped or 0) + 1
+        local drop_offset = 0
+        for off = 0, ring.count - 1 do
+            local idx = ring_slot_index(ring, off)
+            if not is_priority_inbound(slots[idx].msg_type) then
+                drop_offset = off
+                break
+            end
+        end
+        if drop_offset == 0 then
+            target = slots[ring.head]
+            ring.head = (ring.head % sc) + 1
+            ring.count = ring.count - 1
+        else
+            -- Compact forward in-place from drop_offset to count-1 (no allocs).
+            for off = drop_offset, ring.count - 2 do
+                local dst = slots[ring_slot_index(ring, off)]
+                local src = slots[ring_slot_index(ring, off + 1)]
+                copy_slot_fields(dst, src)
+            end
+            ring.tail = ring_slot_index(ring, ring.count - 1)
+            target = slots[ring.tail]
+            ring.count = ring.count - 1
+        end
+    else
+        target = slots[ring.tail]
+    end
+    target.seq = tonumber(seq) or 0
+    target.msg_type = type(msg_type) == "string" and msg_type or ""
+    target.frame_id = tonumber(frame_id) or 0
+    target.board_fp = type(board_fp) == "string" and board_fp or ""
+    target.ui_fp = type(ui_fp) == "string" and ui_fp or ""
+    target.json = type(json_line) == "string" and json_line or ""
+    ring.tail = (ring.tail % sc) + 1
+    ring.count = ring.count + 1
+    return true
+end
+
+E.ensure_bus = init_bus
+E.bus_push_to_hud = bus_push_to_hud
+init_bus()
 
 -- ---------------------------------------------------------------------------
 -- JSON encoding (explicit null, array/object markers, deterministic keys)
@@ -1454,6 +1604,15 @@ local TERMINAL_STATE_NAMES = {
     GAME_WON = true,
 }
 
+-- Public non-run states (main menu / splash) are not part of the canonical
+-- PhaseKind vocabulary, so the PlayerView `phase` field stays schema-safe
+-- (last active phase / default) while `fsd_meta.inactive_phase` carries the
+-- explicit menu/splash signal for LiveStateSource and the agent.
+local INACTIVE_PHASE_BY_STATE = {
+    MENU = "menu",
+    SPLASH = "splash",
+}
+
 local function resolve_state_name(g)
     local state_name = nil
     if is_table(g) and is_table(g.STATES) then
@@ -1484,6 +1643,22 @@ local function is_terminal_state(g, state_name)
     return type(g.STATE) == "string" and g.STATE:upper() == upper
 end
 
+local function resolve_inactive_phase(g)
+    if not is_table(g) then
+        return nil
+    end
+    local state_name = resolve_state_name(g)
+    if type(state_name) ~= "string" then
+        return nil
+    end
+    local upper = state_name:upper()
+    if TERMINAL_STATE_NAMES[upper] then
+        return nil
+    end
+    return INACTIVE_PHASE_BY_STATE[upper]
+end
+E._resolve_inactive_phase = resolve_inactive_phase
+
 -- Only the real terminal GoLatro states (GAME_OVER / GAME_WON) may ever emit
 -- phase="game_over". Transient hand/round/tarot states (HAND_PLAYED,
 -- DRAW_TO_HAND, NEW_ROUND, PLAY_TAROT, ...), MENU, UNKNOWN and any unrecognized
@@ -1501,6 +1676,7 @@ local function current_phase(g)
     end
     local state_name = resolve_state_name(g)
     local phase = nil
+    local inactive = resolve_inactive_phase(g)
     if is_terminal_state(g, state_name) then
         phase = "game_over"
     else
@@ -1516,7 +1692,9 @@ local function current_phase(g)
             phase = E._last_non_terminal_phase or DEFAULT_ACTIVE_PHASE
         end
     end
-    if phase ~= "game_over" then
+    -- Menu/splash are non-run states: keep the schema-safe phase field but do
+    -- not let them overwrite the last known active run phase.
+    if phase ~= "game_over" and inactive == nil then
         E._last_non_terminal_phase = phase
     end
     E._phase_cache_states = g.STATES
@@ -1757,6 +1935,11 @@ local function inspect_readiness(g, phase)
                 result[k] = v
             end
         end
+    end
+    if resolve_inactive_phase(g) ~= nil then
+        result.phase_ready = false
+        result.anim_idle = false
+        result.round_eval_ready = false
     end
     return result
 end
@@ -2930,12 +3113,29 @@ refresh_pacing_mode_override = function(now)
     return value
 end
 
-local function build_fsd_meta(g, phase, now)
+local function compute_ui_fingerprint(g)
+    if not is_table(g) or not is_table(g.hand) then
+        return stable_hash_hex("ui|~|0")
+    end
+    local hl_fp = highlighted_fp(g.hand.highlighted)
+    local hl_cnt = int_or(g.hand.highlighted_count, 0)
+    return stable_hash_hex("ui|" .. hl_fp .. "|" .. tostring(hl_cnt))
+end
+
+local function build_fsd_meta(g, phase, now, frame_id_override)
     local readiness = inspect_readiness(g, phase)
     local meta = new_object()
+    local board_fp = public_state_fingerprint(g)
     meta.phase_ready = readiness.phase_ready == true
     meta.anim_idle = readiness.anim_idle == true
-    meta.state_fingerprint = public_state_fingerprint(g)
+    meta.state_fingerprint = board_fp
+    meta.board_fingerprint = board_fp
+    meta.ui_fingerprint = compute_ui_fingerprint(g)
+    if type(frame_id_override) == "number" then
+        meta.frame_id = math.floor(frame_id_override)
+    else
+        meta.frame_id = math.floor(E._frame_id or 0)
+    end
     local pacing = refresh_pacing_mode_override(now)
     meta.pacing_mode_override = pacing ~= nil and pacing or JSON_NULL
     meta.state_complete = readiness.state_complete == true
@@ -2952,6 +3152,11 @@ local function build_fsd_meta(g, phase, now)
     meta.joker_cards_n = finite_or(readiness.joker_cards_n, 0)
     meta.round_eval_ready = readiness.round_eval_ready == true
     meta.terminal_state = phase == "game_over"
+    local inactive = nil
+    if phase ~= "game_over" then
+        inactive = resolve_inactive_phase(g)
+    end
+    meta.inactive_phase = inactive ~= nil and inactive or JSON_NULL
     return meta
 end
 
@@ -3093,7 +3298,7 @@ end
 -- PlayerView assembly
 -- ---------------------------------------------------------------------------
 
-function E.serialize_player_view(g, now)
+function E.serialize_player_view(g, now, frame_id_override)
     g = g or G
     pcall(E.install_game_hooks, g)
     reset_card_ids(g)
@@ -3123,7 +3328,7 @@ function E.serialize_player_view(g, now)
     out.discard_size = #area_cards(g and g.discard)
     out.last_score = build_last_score(g)
     out.last_play = build_last_play(g)
-    local fsd_meta = build_fsd_meta(g, phase, now)
+    local fsd_meta = build_fsd_meta(g, phase, now, frame_id_override)
     out.fsd_meta = fsd_meta
     out.round_eval_ready = fsd_meta.round_eval_ready == true
     out.win_verified = verified_win == true
@@ -3258,6 +3463,16 @@ function E.reset_transport()
     E._send_pending_line = nil
     E._send_buffer_started = false
     E._last_buffered_payload = nil
+    E._recv_buffer = ""
+    E._ctrl_outbound = {}
+    E._ctrl_send_seq = 0
+    E._frame_id = 0
+    E._last_delivered_board_fp = nil
+    E._last_delivered_ui_fp = nil
+    E._last_delivered_phase = nil
+    local bus = init_bus()
+    bus.tcp_connected = false
+    bus.last_inbound_t = 0
     E._next_connect_at = 0
     E._connect_deadline = nil
     E._last_payload = nil
@@ -3587,6 +3802,15 @@ local function socket_writable(sock)
     return false
 end
 
+local function set_bus_connected(connected)
+    local bus = init_bus()
+    bus.tcp_connected = connected == true
+end
+
+function E.is_tcp_connected()
+    return E._socket ~= nil and E._socket_connecting ~= true
+end
+
 local function close_socket(now)
     if E._socket ~= nil then
         pcall(function()
@@ -3600,7 +3824,9 @@ local function close_socket(now)
     E._send_pending_line = nil
     E._send_buffer_started = false
     E._last_buffered_payload = nil
+    E._recv_buffer = ""
     E._next_connect_at = (now or 0) + E.config.reconnect_backoff_s
+    set_bus_connected(false)
 end
 
 local function ensure_socket(now)
@@ -3662,6 +3888,7 @@ local function ensure_socket(now)
     E._socket_connecting = false
     E._connect_deadline = nil
     E._next_connect_at = 0
+    set_bus_connected(true)
     return sock
 end
 
@@ -3673,9 +3900,165 @@ local function count_newlines(text)
     return count
 end
 
+local function line_has_confirm_seq(line)
+    if type(line) ~= "string" then
+        return false
+    end
+    return line:find('"confirm_seq"', 1, true) ~= nil
+end
+
+function E.enqueue_control_line(line)
+    if type(line) ~= "string" or #line == 0 then
+        return false, "empty control line"
+    end
+    if line:sub(-1) ~= "\n" then
+        line = line .. "\n"
+    end
+    if #line > E.MAX_PAYLOAD_BYTES then
+        E.stats.payload_errors = (E.stats.payload_errors or 0) + 1
+        return false, "control payload exceeds max bytes"
+    end
+    local q = E._ctrl_outbound
+    if type(q) ~= "table" then
+        q = {}
+        E._ctrl_outbound = q
+    end
+    if #q >= E.MAX_CTRL_OUTBOUND then
+        E.stats.ctrl_dropped = (E.stats.ctrl_dropped or 0) + 1
+        local drop_idx = 1
+        for i = 1, #q do
+            if not line_has_confirm_seq(q[i]) then
+                drop_idx = i
+                break
+            end
+        end
+        table.remove(q, drop_idx)
+    end
+    q[#q + 1] = line
+    return true, nil
+end
+
+-- Extract envelope metadata without building a full JSON AST (zero churn).
+local function parse_envelope_header(line)
+    local msg_type = line:match('"type"%s*:%s*"([^"]*)"')
+    local seq = tonumber(line:match('"seq"%s*:%s*([%-0-9%.eE]+)')) or 0
+    local frame_id = tonumber(line:match('"frame_id"%s*:%s*([%-0-9%.eE]+)')) or 0
+    local board_fp = line:match('"board_fingerprint"%s*:%s*"([^"]*)"') or ""
+    local ui_fp = line:match('"ui_fingerprint"%s*:%s*"([^"]*)"') or ""
+    return msg_type, seq, frame_id, board_fp, ui_fp
+end
+
+local function is_accepted_inbound_type(msg_type)
+    return msg_type == "hud_state"
+        or msg_type == "confirm_ack"
+        or msg_type == "update_status"
+end
+
+-- Non-blocking full-duplex receive inside love.update:
+-- 1. Pass E._recv_buffer into sock:receive("*l", E._recv_buffer).
+-- 2. Preserve partial bytes on err == "timeout"; cap at MAX_RECV_BUFFER_BYTES.
+-- 3. Strip trailing CR; bound loop to MAX_DRAIN_PER_FRAME.
+function E.poll_inbound(now)
+    local sock = E._socket
+    if sock == nil or E._socket_connecting == true or type(sock.receive) ~= "function" then
+        return 0
+    end
+    now = tonumber(now) or now_seconds()
+    local received = 0
+    local bus = init_bus()
+    for _ = 1, E.MAX_DRAIN_PER_FRAME do
+        local line, err, partial = sock:receive("*l", E._recv_buffer)
+        if line ~= nil then
+            E._recv_buffer = ""
+            line = line:gsub("\r$", "")
+            if #line > 0 then
+                local msg_type, seq, frame_id, board_fp, ui_fp = parse_envelope_header(line)
+                if is_accepted_inbound_type(msg_type) then
+                    bus_push_to_hud(seq, msg_type, frame_id, board_fp, ui_fp, line)
+                    bus.last_inbound_t = now
+                    E.stats.tcp_recvs = (E.stats.tcp_recvs or 0) + 1
+                    received = received + 1
+                end
+            end
+        elseif err == "timeout" then
+            E._recv_buffer = partial or ""
+            if #E._recv_buffer > E.MAX_RECV_BUFFER_BYTES then
+                E.stats.tcp_errors = (E.stats.tcp_errors or 0) + 1
+                E.last_error = "recv buffer overflow"
+                E._recv_buffer = ""
+                close_socket(now)
+            end
+            break
+        else
+            E.stats.tcp_errors = (E.stats.tcp_errors or 0) + 1
+            E.last_error = "recv: " .. tostring(err)
+            close_socket(now)
+            break
+        end
+    end
+    return received
+end
+
+local function wrap_control_envelope(seq, frame_id, board_fp, ui_fp, raw_json)
+    if type(raw_json) ~= "string" or #raw_json == 0 then
+        return nil
+    end
+    if raw_json:match('"type"%s*:') ~= nil then
+        return raw_json
+    end
+    local s = math.floor(tonumber(seq) or 0)
+    local fid = math.floor(tonumber(frame_id) or 0)
+    local bfp = type(board_fp) == "string" and board_fp or ""
+    local ufp = type(ui_fp) == "string" and ui_fp or ""
+    return string.format(
+        '{"type":"hud_control","seq":%d,"frame_id":%d,"board_fingerprint":%s,"ui_fingerprint":%s,"payload":%s}',
+        s,
+        fid,
+        escape_string(bfp),
+        escape_string(ufp),
+        raw_json
+    )
+end
+
+-- Drain up to MAX_DRAIN_PER_FRAME entries from hud_to_exporter into the
+-- dedicated control FIFO (separate from player_view coalescing slot).
+function E.drain_bus_outbound(now)
+    local bus = init_bus()
+    local ring = bus.hud_to_exporter
+    local drained = 0
+    local sc = ring.slot_count
+    local slots = ring.slots
+    while ring.count > 0 and drained < E.MAX_DRAIN_PER_FRAME do
+        local slot = slots[ring.head]
+        local seq = slot.seq
+        local msg_type = slot.msg_type
+        local frame_id = slot.frame_id
+        local board_fp = slot.board_fp
+        local ui_fp = slot.ui_fp
+        local raw_json = slot.json
+        ring.head = (ring.head % sc) + 1
+        ring.count = ring.count - 1
+        drained = drained + 1
+        if (msg_type == "hud_control" or msg_type == "") and #raw_json > 0 then
+            if seq == 0 then
+                E._ctrl_send_seq = (E._ctrl_send_seq or 0) + 1
+                seq = E._ctrl_send_seq
+            end
+            local line = wrap_control_envelope(seq, frame_id, board_fp, ui_fp, raw_json)
+            if line ~= nil then
+                E.enqueue_control_line(line)
+            end
+        end
+    end
+    if drained > 0 and E._socket ~= nil then
+        flush_send_buffer(now)
+    end
+    return drained
+end
+
 -- Attempt to drain the non-blocking send buffer. Returns "sent", "pending",
 -- "no_socket", or "error" and updates stats/backoff on hard socket errors.
-local function flush_send_buffer(now)
+flush_send_buffer = function(now)
     local sock = E._socket
     if sock == nil then
         return "no_socket", "socket unavailable"
@@ -3704,10 +4087,17 @@ local function flush_send_buffer(now)
     local guard = 0
     while guard < 8 do
         if #E._send_buffer == 0 then
-            if E._send_pending_line ~= nil then
+            local q = E._ctrl_outbound
+            if type(q) == "table" and #q > 0 then
+                -- Control FIFO always has priority and is never coalesced away.
+                E._send_buffer = table.remove(q, 1)
+                E._send_buffer_started = false
+                E._send_buffer_is_ctrl = true
+            elseif E._send_pending_line ~= nil then
                 E._send_buffer = E._send_pending_line
                 E._send_pending_line = nil
                 E._send_buffer_started = false
+                E._send_buffer_is_ctrl = false
             else
                 break
             end
@@ -3720,12 +4110,17 @@ local function flush_send_buffer(now)
                 E._send_buffer = E._send_buffer:sub(sent + 1)
                 local lines = count_newlines(sent_text)
                 if lines > 0 then
-                    E.stats.tcp_sends = E.stats.tcp_sends + lines
+                    if E._send_buffer_is_ctrl then
+                        E.stats.ctrl_sends = (E.stats.ctrl_sends or 0) + lines
+                    else
+                        E.stats.tcp_sends = E.stats.tcp_sends + lines
+                    end
                 end
                 if #E._send_buffer > 0 then
                     E._send_buffer_started = true
                 else
                     E._send_buffer_started = false
+                    E._send_buffer_is_ctrl = false
                 end
                 if #E._send_buffer == 0 and E._send_pending_line == nil then
                     E._last_buffered_payload = nil
@@ -3733,6 +4128,7 @@ local function flush_send_buffer(now)
                 if E._socket_connecting then
                     E._socket_connecting = false
                     E._connect_deadline = nil
+                    set_bus_connected(true)
                 end
             else
                 return "pending", nil
@@ -3774,14 +4170,16 @@ function E.send_line(payload, now)
             E._send_buffer = line
             E._send_pending_line = nil
             E._send_buffer_started = false
-        elseif E._send_buffer_started ~= true then
-            -- Coalesce unsent complete frames: keep only the latest line.
+            E._send_buffer_is_ctrl = false
+        elseif E._send_buffer_started ~= true and E._send_buffer_is_ctrl ~= true then
+            -- Coalesce unsent complete player_view frames: keep only the latest.
+            -- Never overwrite an active hud_control frame.
             E._send_buffer = line
             E._send_pending_line = nil
             E._send_buffer_started = false
         else
-            -- A partial frame is already on the wire; keep its remainder and
-            -- coalesce everything newer into a single pending latest line.
+            -- A partial frame or control frame is active; keep it and
+            -- coalesce newer player_view frames into a single pending slot.
             E._send_pending_line = line
         end
         E._last_buffered_payload = payload
@@ -3842,20 +4240,30 @@ function E.deliver(payload, now, state_key)
     return false
 end
 
-local function export_document(root, now)
-    local view = E.serialize_player_view(root, now)
+local function export_document(root, now, frame_id_override)
+    local view = E.serialize_player_view(root, now, frame_id_override)
     local phase = type(view.phase) == "string" and view.phase or current_phase(root)
     local game = is_table(view.game) and view.game or {}
     local state_key = tostring(phase)
         .. "|" .. tostring(game.ante or 0)
         .. "|" .. tostring(game.round or 0)
-    return E.encode_json(view), state_key, phase
+    local meta = is_table(view.fsd_meta) and view.fsd_meta or {}
+    return E.encode_json(view), state_key, phase, meta.board_fingerprint, meta.ui_fingerprint
 end
 
 function E.push_once(g, now)
     local root = g or G
     now = now or 0
-    local ok_build, payload, state_key, phase = pcall(export_document, root, now)
+    local board_fp_probe = public_state_fingerprint(root)
+    local ui_fp_probe = compute_ui_fingerprint(root)
+    local phase_probe = current_phase(root)
+    local same_board = E._last_delivered_board_fp ~= nil
+        and board_fp_probe == E._last_delivered_board_fp
+        and phase_probe == E._last_delivered_phase
+    local highlight_only = same_board and ui_fp_probe ~= E._last_delivered_ui_fp
+    local candidate_frame_id = (E._frame_id or 0) + (same_board and 0 or 1)
+    local ok_build, payload, state_key, phase, board_fp, ui_fp =
+        pcall(export_document, root, now, candidate_frame_id)
     if not ok_build then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload: " .. tostring(payload)
@@ -3872,6 +4280,12 @@ function E.push_once(g, now)
     if ok then
         E._last_payload = payload
         E._last_pushed_phase = phase
+        if not highlight_only then
+            E._frame_id = candidate_frame_id
+        end
+        E._last_delivered_board_fp = board_fp
+        E._last_delivered_ui_fp = ui_fp
+        E._last_delivered_phase = phase
     end
     return ok, payload
 end
@@ -4109,7 +4523,16 @@ function E.tick(g, now)
         return false
     end
     now = now or now_seconds()
-    if E._socket ~= nil and (#E._send_buffer > 0 or E._send_pending_line ~= nil) then
+    -- Full-duplex non-blocking bus/socket pump runs every tick regardless of
+    -- player_view push throttling so confirm/ack frames stay low-latency.
+    if E._socket ~= nil then
+        pcall(E.poll_inbound, now)
+    end
+    pcall(E.drain_bus_outbound, now)
+    if E._socket ~= nil
+        and (#E._send_buffer > 0 or E._send_pending_line ~= nil
+            or (type(E._ctrl_outbound) == "table" and #E._ctrl_outbound > 0))
+    then
         flush_send_buffer(now)
     end
     E.stats.ticks = E.stats.ticks + 1
@@ -4173,6 +4596,15 @@ function E.tick(g, now)
     local payload = nil
     local state_key = nil
     local phase = nil
+    local board_fp = nil
+    local ui_fp = nil
+    local board_fp_probe = public_state_fingerprint(root)
+    local ui_fp_probe = compute_ui_fingerprint(root)
+    local highlight_only = E._last_delivered_board_fp ~= nil
+        and board_fp_probe == E._last_delivered_board_fp
+        and phase_now_probe == E._last_delivered_phase
+        and ui_fp_probe ~= E._last_delivered_ui_fp
+    local candidate_frame_id = (E._frame_id or 0) + (highlight_only and 0 or 1)
     if fp ~= nil
         and E._cached_fp == fp
         and E._cached_payload ~= nil
@@ -4180,10 +4612,13 @@ function E.tick(g, now)
         payload = E._cached_payload
         state_key = E._cached_state_key
         phase = E._cached_phase
+        board_fp = board_fp_probe
+        ui_fp = ui_fp_probe
     else
         local ok_build
         local build_payload
-        ok_build, build_payload, state_key, phase = pcall(export_document, root, now)
+        ok_build, build_payload, state_key, phase, board_fp, ui_fp =
+            pcall(export_document, root, now, candidate_frame_id)
         if not ok_build then
             E.stats.payload_errors = E.stats.payload_errors + 1
             E.last_error = "payload: " .. tostring(build_payload)
@@ -4196,6 +4631,12 @@ function E.tick(g, now)
             E._cached_state_key = state_key
             E._cached_phase = phase
         end
+    end
+    if highlight_only then
+        -- Highlight-only changes never increment frame_id or re-transmit a
+        -- redundant player_view frame.
+        E._last_delivered_ui_fp = ui_fp_probe
+        return false
     end
     if payload == E._last_payload then
         if E._pending_urgent_edge == true then
@@ -4210,6 +4651,10 @@ function E.tick(g, now)
     if ok then
         E._last_payload = payload
         E._last_pushed_phase = phase
+        E._frame_id = candidate_frame_id
+        E._last_delivered_board_fp = board_fp
+        E._last_delivered_ui_fp = ui_fp
+        E._last_delivered_phase = phase
         if E._pending_urgent_edge == true then
             E._pending_urgent_edge = false
         end
@@ -4239,6 +4684,9 @@ function E.reset()
         ticks = 0,
         tcp_sends = 0,
         tcp_errors = 0,
+        tcp_recvs = 0,
+        ctrl_sends = 0,
+        ctrl_dropped = 0,
         fallback_writes = 0,
         fallback_errors = 0,
         payload_errors = 0,

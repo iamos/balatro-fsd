@@ -617,13 +617,16 @@ class WindowsBoundaryStaticTest(unittest.TestCase):
         self.assertIn("GetFullPath", root_fn)
         self.assertIn("StartsWith", root_fn)
         release_fn = _extract_ps_function(text, "Get-LatestReleasePlan")
-        self.assertIn("--json assets -- $tag", release_fn)
+        self.assertIn("Invoke-RestMethod", release_fn)
+        self.assertIn("Get-GitHubRepoSlug", release_fn)
+        self.assertIn("releases/latest", release_fn)
+        self.assertIn("Test-SafeGitHubApiUrl", release_fn)
         self.assertIn("Test-SafeReleaseTag", release_fn)
         self.assertIn("Test-SafeAssetName", release_fn)
         self.assertIn("digest", release_fn.lower())
         self.assertIn("size", release_fn.lower())
         sync_fn = _extract_ps_function(text, "Sync-ReleaseCheckpoint")
-        self.assertIn("--pattern $asset --dir $stagingDir --clobber -- $tag", sync_fn)
+        self.assertIn("Invoke-GitHubReleaseAssetDownload", sync_fn)
         self.assertIn("Test-PathUnderRoot", sync_fn)
         self.assertIn("Test-CheckpointFile", sync_fn)
         self.assertIn("Get-FileHash", _extract_ps_function(text, "Test-CheckpointFile"))
@@ -861,7 +864,8 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
         self.assertLessEqual(float(st3.ante), 1000)
         self.assertGreaterEqual(float(st3.round), 0)
 
-        # Malformed state JSON keeps last valid state; huge file returns nil.
+        # Malformed state JSON must not retain a stale badge (DISCONNECTED);
+        # huge file still returns nil.
         res4 = helpers["run"](
             env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
             files={
@@ -877,7 +881,9 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
         res4["lua"].execute(
             "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
         )
-        self.assertEqual(res4["lua"].globals().BalatroFSD_HUD.state.status, "RUNNING")
+        self.assertEqual(
+            res4["lua"].globals().BalatroFSD_HUD.state.status, "DISCONNECTED"
+        )
         res4["lua"].globals().MOCK_FILES[state_path] = "{" + '"x":"' + ("a" * 200000) + '"}'
         parsed_fn = res4["lua"].eval(
             "function() return BalatroFSD_HUD._read_json_file('fsd_hud_state.json') end"

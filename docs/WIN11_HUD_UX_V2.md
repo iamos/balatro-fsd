@@ -42,7 +42,7 @@ Distinct labels and colors are resolved by `HUD._resolve_status_badge(...)`:
 | --- | --- | --- |
 | `PLAYING` | Active run, Turbo pacing / not dwelling | `(0.24, 0.84, 0.48)` |
 | `THINKING` | `busy`/`thinking` or inference/action executing | `(0.34, 0.74, 0.98)` |
-| `DWELL` | Normal-pacing animation dwell wait | `(0.72, 0.55, 0.98)` |
+| `DWELL` | Explicit dwell-wait state (`dwell_active`/`dwell_pad_ms`/raw `DWELL`) | `(0.72, 0.55, 0.98)` |
 | `PAUSED` | Paused via control/state/status | `(0.96, 0.76, 0.22)` |
 | `WAITING` | Menu / waiting for run / auto-off / launch | `(0.62, 0.72, 0.84)` |
 | `DISCONNECTED` | Agent not connected / stale heartbeat | `(0.92, 0.32, 0.32)` |
@@ -55,9 +55,9 @@ When `Auto:ON` and a run is active, legacy `IDLE` is mapped to the active
 - Keys `F6` pacing Normal/Turbo, `F7` Full/Mini, `F8` Pause/Resume,
   `F9` Auto:ON/OFF, `F10` manual agent launch.
 - Every `[F6]`..`[F10]` button is clickable with the left mouse button and
-  highlights its current mode/ON-OFF state (`[F6] Normal|Turbo`,
+  highlights its current mode/ON-OFF state (`[F6] Pace:Normal|Turbo`,
   `[F8] Pause|Resume`, `[F9] Auto:ON|OFF`).
-- Full-mode footer contains `[F6] Normal|Turbo` plus `[F7] Mini`,
+- Full-mode footer contains `[F6] Pace` plus `[F7] Mini`,
   `[F8] Pause|Resume`, `[F9] Auto:ON|OFF`, `[F10] Run`.
 - Mini mode is a 2-line compact panel: status badge + Win% + pacing
   (+ review_status) on line 1, clickable `[F6]`, `[F7] Full`, `[F8]`, `[F9]`,

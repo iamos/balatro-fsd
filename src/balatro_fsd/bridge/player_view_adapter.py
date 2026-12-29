@@ -40,8 +40,11 @@ from balatro_fsd.strategy.physics_formulas import (
     RANK_NOMINAL_CHIPS,
     SEAL_ORDER,
     TARGET_LESS_HAND_CONSUMABLES,
+    blue_joker_chips_per_card as _blue_joker_chips_per_card,
     joker_editionless as _joker_editionless,
+    mystic_summit_extra as _mystic_summit_extra,
 )
+from balatro_fsd.util.json_safe import json_safe_public as _public_json_value
 
 TOP_LEVEL_KEYS = (
     "format",
@@ -152,6 +155,23 @@ ABILITY_REQUIRED_KEYS = (
     "extra",
     "forced_selection",
 )
+_ABILITY_NUMERIC_FIELDS: tuple[str, ...] = tuple(
+    key for key in ABILITY_REQUIRED_KEYS if key not in ("extra", "forced_selection")
+)
+_ABILITY_OPTIONAL_NUMERIC_FIELDS: tuple[str, ...] = (
+    "invis_rounds",
+    "caino_xmult",
+    "yorick_discards",
+    "burnt_hand",
+    "loyalty_remaining",
+)
+_ABILITY_BOOL_FIELDS: tuple[str, ...] = (
+    "forced_selection",
+    "couponed",
+    "played_this_ante",
+    "perma_debuff",
+    "queue_negative_removal",
+)
 DECK_ENTRY_KEYS = (
     "key",
     "front",
@@ -173,6 +193,9 @@ FSD_META_KEYS = (
     "phase_ready",
     "anim_idle",
     "state_fingerprint",
+    "board_fingerprint",
+    "ui_fingerprint",
+    "frame_id",
     "pacing_mode_override",
     "state_complete",
     "controller_locked",
@@ -188,6 +211,7 @@ FSD_META_KEYS = (
     "joker_cards_n",
     "round_eval_ready",
     "terminal_state",
+    "inactive_phase",
 )
 
 
@@ -697,6 +721,8 @@ def _joker_functional_stats(
     *,
     phase: Any = None,
     hands_left: Any = None,
+    discards_left: Any = None,
+    deck_remaining: Any = None,
 ) -> tuple[float, float, float, bool, float]:
     key = _to_str(card.get("key"), "")
     if _set_for_key(key) != "Joker":
@@ -709,13 +735,36 @@ def _joker_functional_stats(
         x_mult_val = max(x_mult_val, _to_float(ability.get("caino_xmult"), 0.0))
     extra = ability.get("extra")
     if isinstance(extra, Mapping):
-        chips_val += _to_float(extra.get("chips"), 0.0)
-        mult_val += _to_float(extra.get("mult"), 0.0)
-        xm = extra.get("x_mult", extra.get("Xmult"))
-        if xm is not None:
-            xm_val = _to_float(xm, 0.0)
-            if xm_val > 1.0:
-                x_mult_val = max(x_mult_val, xm_val)
+        if key == "j_half":
+            # Half Joker depends on the chosen PlayHand subset size; combat
+            # scoring evaluates it per-subset from public extra/defaults.
+            pass
+        elif key == "j_mystic_summit":
+            d_remaining, summit_mult = _mystic_summit_extra(extra)
+            if (
+                discards_left is not None
+                and max(0, _to_int(discards_left, 0)) == int(d_remaining)
+            ):
+                mult_val += summit_mult
+        elif key in ("j_blue_joker", "j_odd_todd"):
+            # Blue Joker is evaluated per remaining deck card below; Odd Todd is
+            # per scored odd-rank card in combat_physics. Never fold their
+            # mapping extra into flat chips_val (avoids double counting).
+            pass
+        else:
+            chips_val += _to_float(extra.get("chips"), 0.0)
+            mult_val += _to_float(extra.get("mult"), 0.0)
+            xm = extra.get("x_mult", extra.get("Xmult"))
+            if xm is not None:
+                xm_val = _to_float(xm, 0.0)
+                if xm_val > 1.0:
+                    x_mult_val = max(x_mult_val, xm_val)
+    if key == "j_blue_joker" and deck_remaining is not None:
+        chips_val += _blue_joker_chips_per_card(extra) * float(
+            max(0, _to_int(deck_remaining, 0))
+        )
+    # j_odd_todd scalar extra is applied per scored odd-rank card in combat_physics;
+    # j_certificate is a round-start-only effect (no immediate scoring contribution).
     if key == "j_acrobat":
         # Public scalar ability.extra=3 is Acrobat's last-hand xMult, active
         # only while selecting a hand with hands_left <= 1; otherwise neutral.
@@ -811,12 +860,59 @@ def _translate_hand_card(card: Mapping[str, Any], index: int) -> dict[str, Any]:
     }
 
 
+def _joker_ability_fields(
+    card: Mapping[str, Any],
+    *,
+    hidden: bool = False,
+) -> dict[str, Any]:
+    """Preserve public PlayerView ability/extra fields matching StateSnapshot JokerView.
+
+    Keeps configurable ``ability.extra`` (mult/size/d_remaining/chips/...) and
+    public ability numbers available to combat scoring and arithmetic helpers in
+    the same shape as the BalatroBot path; hidden cards keep zeroed defaults.
+    """
+    if hidden:
+        return {
+            **{field: 0.0 for field in _ABILITY_NUMERIC_FIELDS},
+            "extra": None,
+            **{key: False for key in _ABILITY_BOOL_FIELDS},
+            **{key: None for key in _ABILITY_OPTIONAL_NUMERIC_FIELDS},
+            "to_do_poker_hand": None,
+        }
+    ability = _as_mapping(card.get("ability"))
+    fields: dict[str, Any] = {
+        field: _to_float(ability.get(field), 0.0)
+        for field in _ABILITY_NUMERIC_FIELDS
+    }
+    fields["extra"] = _public_json_value(ability.get("extra"))
+    for option_key in _ABILITY_OPTIONAL_NUMERIC_FIELDS:
+        raw = ability.get(option_key)
+        if raw is None or isinstance(raw, bool):
+            fields[option_key] = None
+        else:
+            try:
+                value = float(raw)
+            except (TypeError, ValueError, OverflowError):
+                value = float("nan")
+            fields[option_key] = value if math.isfinite(value) else None
+    todo_raw = ability.get("to_do_poker_hand")
+    if isinstance(todo_raw, Mapping):
+        todo_raw = todo_raw.get("name") or todo_raw.get("key")
+    todo_text = _to_str(todo_raw).strip() if todo_raw is not None else ""
+    fields["to_do_poker_hand"] = todo_text or None
+    for flag_key in _ABILITY_BOOL_FIELDS:
+        fields[flag_key] = _to_bool(ability.get(flag_key), False)
+    return fields
+
+
 def _translate_joker(
     card: Mapping[str, Any],
     index: int,
     *,
     phase: Any = None,
     hands_left: Any = None,
+    discards_left: Any = None,
+    deck_remaining: Any = None,
 ) -> dict[str, Any]:
     if _is_hidden_card(card):
         return {
@@ -836,11 +932,18 @@ def _translate_joker(
             "is_scaling": False,
             "scaling_counter": 0.0,
             "perish_tally": 0.0,
+            **_joker_ability_fields(card, hidden=True),
         }
     key = _to_str(card.get("key"), "")
     stickers = _sticker_fields(card)
     chips_val, mult_val, x_mult_val, is_scaling, scaling_counter = (
-        _joker_functional_stats(card, phase=phase, hands_left=hands_left)
+        _joker_functional_stats(
+            card,
+            phase=phase,
+            hands_left=hands_left,
+            discards_left=discards_left,
+            deck_remaining=deck_remaining,
+        )
     )
     return {
         "index": index,
@@ -859,6 +962,7 @@ def _translate_joker(
         "is_scaling": is_scaling,
         "scaling_counter": scaling_counter,
         "perish_tally": stickers["perish_tally"],
+        **_joker_ability_fields(card),
     }
 
 
@@ -1134,6 +1238,8 @@ class PlayerViewAdapter:
         cr = _as_mapping(view.get("current_round"))
         phase_view = _to_str(view.get("phase"), "game_over")
         hands_left_view = max(0, _to_int(cr.get("hands_left"), 0))
+        discards_left_view = max(0, _to_int(cr.get("discards_left"), 0))
+        deck_remaining_view = max(0, _to_int(view.get("deck_size"), 0))
         blind_raw = view.get("blind")
         blind_map = blind_raw if isinstance(blind_raw, Mapping) else None
         blinds = _as_mapping(view.get("blinds"))
@@ -1155,6 +1261,8 @@ class PlayerViewAdapter:
                 i,
                 phase=phase_view,
                 hands_left=hands_left_view,
+                discards_left=discards_left_view,
+                deck_remaining=deck_remaining_view,
             )
             for i, card in enumerate(jokers_raw)
         ]
@@ -1297,8 +1405,8 @@ class PlayerViewAdapter:
             "dollars": _round_i64(game.get("dollars"), 0),
             "interest_cap": _round_i64(game.get("interest_cap"), 25),
             "reroll_cost": _round_i64(cr.get("reroll_cost"), 5),
-            "hands_left": max(0, _to_int(cr.get("hands_left"), 0)),
-            "discards_left": max(0, _to_int(cr.get("discards_left"), 0)),
+            "hands_left": hands_left_view,
+            "discards_left": discards_left_view,
             "chips": _to_float(game.get("chips"), 0.0),
             "blind_chips": blind_chips,
             "blind": blind_view,
@@ -1311,7 +1419,7 @@ class PlayerViewAdapter:
             "shop_vouchers": shop_vouchers,
             "shop_boosters": shop_boosters,
             "pack_cards": pack_cards,
-            "deck_remaining": max(0, _to_int(view.get("deck_size"), 0)),
+            "deck_remaining": deck_remaining_view,
             "deck_total": len(deck),
             "poker_hands": poker_hands,
             "deck_summary": _deck_summary(deck),

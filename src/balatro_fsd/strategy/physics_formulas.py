@@ -7,6 +7,7 @@ re-exported (aliased) from their historical locations.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -143,3 +144,61 @@ def joker_editionless(jokers: list[Mapping[str, Any]]) -> bool:
         )
         for j in jokers
     )
+
+
+HALF_JOKER_DEFAULT_MULT: float = 20.0
+HALF_JOKER_DEFAULT_SIZE: float = 3.0
+MYSTIC_SUMMIT_DEFAULT_D_REMAINING: float = 0.0
+MYSTIC_SUMMIT_DEFAULT_MULT: float = 15.0
+ODD_TODD_DEFAULT_CHIPS: float = 31.0
+BLUE_JOKER_DEFAULT_CHIPS_PER_CARD: float = 2.0
+
+
+def _public_number(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return float(default)
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    return out if math.isfinite(out) else float(default)
+
+
+def half_joker_extra(extra: Any) -> tuple[float, float]:
+    """Return ``(mult, size)`` for Half Joker's public ``ability.extra``."""
+    if isinstance(extra, Mapping):
+        mult = _public_number(extra.get("mult"), HALF_JOKER_DEFAULT_MULT)
+        size = _public_number(extra.get("size"), HALF_JOKER_DEFAULT_SIZE)
+        return max(0.0, mult), max(0.0, size)
+    return HALF_JOKER_DEFAULT_MULT, HALF_JOKER_DEFAULT_SIZE
+
+
+def mystic_summit_extra(extra: Any) -> tuple[float, float]:
+    """Return ``(d_remaining, mult)`` for Mystic Summit's public ``ability.extra``."""
+    if isinstance(extra, Mapping):
+        d_remaining = _public_number(
+            extra.get("d_remaining"), MYSTIC_SUMMIT_DEFAULT_D_REMAINING
+        )
+        mult = _public_number(extra.get("mult"), MYSTIC_SUMMIT_DEFAULT_MULT)
+        return max(0.0, d_remaining), max(0.0, mult)
+    return MYSTIC_SUMMIT_DEFAULT_D_REMAINING, MYSTIC_SUMMIT_DEFAULT_MULT
+
+
+def odd_todd_chips_per_card(extra: Any) -> float:
+    """Return Odd Todd's +Chips per scored odd-rank card from public extra."""
+    if isinstance(extra, Mapping):
+        raw = extra.get("chips")
+        if raw is None:
+            raw = extra.get("chip_mod")
+        return max(0.0, _public_number(raw, ODD_TODD_DEFAULT_CHIPS))
+    return max(0.0, _public_number(extra, ODD_TODD_DEFAULT_CHIPS))
+
+
+def blue_joker_chips_per_card(extra: Any) -> float:
+    """Return Blue Joker's +Chips per remaining deck card from public extra."""
+    if isinstance(extra, Mapping):
+        raw = extra.get("chips")
+        if raw is None:
+            raw = extra.get("chip_mod")
+        return max(0.0, _public_number(raw, BLUE_JOKER_DEFAULT_CHIPS_PER_CARD))
+    return max(0.0, _public_number(extra, BLUE_JOKER_DEFAULT_CHIPS_PER_CARD))

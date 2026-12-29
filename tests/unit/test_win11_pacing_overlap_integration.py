@@ -46,6 +46,7 @@ from tests.unit.test_win11_ante8_cashout_logging_fixes import (
 )
 from tests.unit.test_win11_live_autolaunch import (
     CONFIG_PATH,
+    HUD_LOG_PATH,
     MOD_DIR,
     REPO_A,
     _assert_ps_delimiters_balanced,
@@ -270,7 +271,15 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
             for i in range(1, len(res["lua"].globals().MOCK_LAUNCHES) + 1)
         ]
         self.assertEqual(len(launches), 1, res)
-        return res, launches[0]
+        self.assertIn("wscript.exe //B //Nologo", launches[0])
+        self.assertIn("launch_agent_direct.vbs", launches[0])
+        helper_path = MOD_DIR + r"\launch_agent_direct.vbs"
+        logs_table = res["lua"].globals().MOCK_LOGS
+        entries = logs_table[helper_path]
+        helper_text = "".join(str(entries[i]) for i in range(1, len(entries) + 1))
+        self.assertIn("Win32_Process", helper_text)
+        self.assertIn("ShowWindow = 0", helper_text)
+        return res, helper_text
 
     def test_hud_config_exporter_port_and_auto_restart_false_forwarded(self) -> None:
         auto_files = {
@@ -290,11 +299,13 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
             windows=True,
         )
         self.assertEqual(len(auto["launches"]), 1, auto)
-        auto_cmd = auto["launches"][0]
-        self.assertIn('-StateSource "exporter"', auto_cmd)
-        self.assertIn("-ExporterPort 47830", auto_cmd)
-        self.assertIn("-NoAutoRestart", auto_cmd)
-        self.assertNotIn("-AutoRestart", auto_cmd.replace("-NoAutoRestart", ""))
+        self.assertIn("wscript.exe //B //Nologo", auto["launches"][0])
+        self.assertIn("launch_auto_sync.vbs", auto["launches"][0])
+        auto_log = auto["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "exporter"', auto_log)
+        self.assertIn("-ExporterPort 47830", auto_log)
+        self.assertIn("-NoAutoRestart", auto_log)
+        self.assertNotIn("-AutoRestart", auto_log.replace("-NoAutoRestart", ""))
 
         _res, direct_cmd = self._direct_launch(
             self._config(
@@ -319,10 +330,11 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
             windows=True,
         )
         self.assertEqual(len(auto["launches"]), 1, auto)
-        auto_cmd = auto["launches"][0]
-        self.assertIn('-StateSource "exporter"', auto_cmd)
-        self.assertIn("-ExporterPort 47830", auto_cmd)
-        self.assertIn("-NoAutoRestart", auto_cmd)
+        self.assertIn("launch_auto_sync.vbs", auto["launches"][0])
+        auto_log = auto["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "exporter"', auto_log)
+        self.assertIn("-ExporterPort 47830", auto_log)
+        self.assertIn("-NoAutoRestart", auto_log)
 
         _res, direct_cmd = self._direct_launch(self._config())
         self.assertIn("--state-source exporter", direct_cmd)
@@ -362,10 +374,12 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
         )
         self.assertEqual(len(auto["launches"]), 1, auto)
         cmd = auto["launches"][0]
-        self.assertIn('-StateSource "balatrobot"', cmd)
-        self.assertIn("-ExporterPort 47899", cmd)
-        self.assertIn("-AutoRestart", cmd)
-        self.assertNotIn("-NoAutoRestart", cmd)
+        self.assertIn("launch_auto_sync.vbs", cmd)
+        auto_log = auto["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "balatrobot"', auto_log)
+        self.assertIn("-ExporterPort 47899", auto_log)
+        self.assertIn("-AutoRestart", auto_log)
+        self.assertNotIn("-NoAutoRestart", auto_log)
 
     def test_hud_launch_regenerates_stale_vbs_from_current_config(self) -> None:
         vbs_path = MOD_DIR + r"\launch_agent.vbs"
@@ -545,6 +559,11 @@ class Ps1LauncherDefaultsTest(unittest.TestCase):
         self.assertIn('$agentArgs += "--no-auto-restart"', fn)
         self.assertIn("$script:AutoRestart", fn)
         self.assertIn("$script:NoAutoRestart", fn)
+        # Coherent exporter + overlap activation defaults/switches.
+        self.assertIn('[string]$StateSource = "exporter"', sync_text)
+        self.assertIn("[switch]$NoLiveOverlapPimc", sync_text)
+        self.assertIn("$script:NoLiveOverlapPimc", fn)
+        self.assertIn('$agentArgs += "--live-overlap-pimc"', fn)
 
     def test_setup_zero_shell_vbs_forwards_explicit_pacing_state_and_restart(self) -> None:
         setup_path = REPO / "scripts" / "win11" / "setup_zero_shell.py"
@@ -591,6 +610,41 @@ class Ps1LauncherDefaultsTest(unittest.TestCase):
             ("true", True),
         ):
             self.assertIs(mod._coerce_bool(value), expected)
+        # state_source=balatrobot constrains overlap flag off in stored config/VBS.
+        cfg_bal = mod.build_hud_config(REPO, state_source="balatrobot")
+        self.assertFalse(cfg_bal["live_overlap_pimc"])
+        vbs_bal = mod.build_launch_vbs(
+            cfg_bal, r"C:\BalatroData\Roaming\Balatro\Mods\BalatroFSD_HUD"
+        )
+        self.assertNotIn("--live-overlap-pimc", vbs_bal)
+
+    @unittest.skipUnless(HAS_LUPA, "lupa unavailable")
+    def test_hud_auto_sync_forwards_no_live_overlap_opt_out(self) -> None:
+        files = {
+            CONFIG_PATH: json.dumps(
+                {
+                    "repo_dir": REPO_A,
+                    "auto_launch": True,
+                    "auto_sync_launch": True,
+                    "state_source": "exporter",
+                    "exporter_port": 47830,
+                    "live_overlap_pimc": False,
+                }
+            ),
+            _script_path(REPO_A): "-- launcher script",
+        }
+        res = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files=files,
+            windows=True,
+        )
+        self.assertGreaterEqual(len(res["launches"]), 1, res)
+        cmd = str(res["launches"][0])
+        self.assertIn("wscript.exe //B //Nologo", cmd)
+        self.assertIn("launch_auto_sync.vbs", cmd)
+        auto_log = res["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "exporter"', auto_log)
+        self.assertIn("-NoLiveOverlapPimc", auto_log)
 
 
 class SchedulerNativeLookupTest(unittest.TestCase):
@@ -1575,6 +1629,79 @@ class RunnerPacingAndOverlapTest(unittest.TestCase):
             self.assertEqual(rec["action"], ["NextRound"])
             self.assertEqual(rec["pacing_mode"], "normal")
             self.assertEqual(rec["overlap_pimc_status"], "off")
+
+    def test_hud_payload_overlap_inactive_on_fallback_no_fsd_meta_and_dwell_fields(self) -> None:
+        view = _load_shop_view()
+        sample = _exporter_sample(view, include_meta=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_state = Path(tmp) / "fsd_hud_state.json"
+            code, combined, _rpc, _holder = self._run_agent(
+                [sample],
+                extra_args=[
+                    "--live-overlap-pimc",
+                    "--pacing",
+                    "turbo",
+                    "--hud-state-path",
+                    str(hud_state),
+                ],
+                max_steps=1,
+                native=(_FakePimcSession, _FakeCancelHandle, None),
+            )
+            self.assertEqual(code, 0, combined)
+            payload = json.loads(hud_state.read_text(encoding="utf-8"))
+            # Final exit payload marks the closed scheduler inactive (no stale on).
+            self.assertEqual(payload["overlap_pimc_status"], "closed")
+            self.assertIs(payload["overlap_pimc_active"], False)
+            self.assertIn("dwell_pad_ms", payload)
+            self.assertIn("dwell_active", payload)
+            self.assertEqual(payload["dwell_pad_ms"], 0.0)
+            self.assertIs(payload["dwell_active"], False)
+
+    def test_hud_payload_emits_dwell_pad_and_active_for_normal_pacing(self) -> None:
+        done = threading.Event()
+        _FakePimcSession.results = [1]
+        _FakePimcSession.events = [done]
+        view = _load_shop_view()
+        meta_ready = {
+            "phase_ready": True,
+            "anim_idle": False,
+            "state_fingerprint": "fp-hud-dwell",
+        }
+        meta_idle = dict(meta_ready, anim_idle=True)
+
+        def second_sample() -> LiveStateSample:
+            done.wait(1.0)
+            return _exporter_sample(view, fsd_meta=meta_idle)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_state = Path(tmp) / "fsd_hud_state.json"
+            code, combined, _rpc, _holder = self._run_agent(
+                [
+                    _exporter_sample(view, fsd_meta=meta_ready),
+                    second_sample,
+                ],
+                extra_args=[
+                    "--live-overlap-pimc",
+                    "--pacing",
+                    "normal",
+                    "--live-overlap-normal-dwell-min-ms",
+                    "25",
+                    "--live-overlap-normal-dwell-max-ms",
+                    "50",
+                    "--hud-state-path",
+                    str(hud_state),
+                ],
+                max_steps=2,
+                native=(_FakePimcSession, _FakeCancelHandle, None),
+            )
+            self.assertEqual(code, 0, combined)
+            payload = json.loads(hud_state.read_text(encoding="utf-8"))
+            # Final disconnect payload marks the closed scheduler inactive while
+            # preserving the last dwell_pad_ms telemetry value.
+            self.assertIs(payload["overlap_pimc_active"], False)
+            self.assertEqual(payload["overlap_pimc_status"], "closed")
+            self.assertGreaterEqual(payload["dwell_pad_ms"], 15.0)
+            self.assertIs(payload["dwell_active"], False)
 
 
 if __name__ == "__main__":

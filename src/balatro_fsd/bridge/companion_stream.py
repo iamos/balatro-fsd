@@ -19,6 +19,7 @@ import ipaddress
 import json
 import select
 import socket
+import threading
 import time
 from collections import deque
 from collections.abc import Iterator, Mapping
@@ -39,6 +40,19 @@ from balatro_fsd.util.atomic_io import atomic_write_json
 DEFAULT_HOST = DEFAULT_EXPORTER_HOST
 DEFAULT_PORT = DEFAULT_EXPORTER_PORT
 _reject_json_constant = reject_json_constant
+
+# Locked duplex NDJSON contract constants (docs/HUD_PROCESS_FSM_DESIGN.md §7.1)
+MSG_PLAYER_VIEW = "player_view"
+MSG_HUD_CONTROL = "hud_control"
+MSG_HUD_STATE = "hud_state"
+MSG_CONFIRM_ACK = "confirm_ack"
+MSG_UPDATE_STATUS = "update_status"
+INBOUND_MESSAGE_TYPES: frozenset[str] = frozenset({MSG_PLAYER_VIEW, MSG_HUD_CONTROL})
+OUTBOUND_MESSAGE_TYPES: frozenset[str] = frozenset(
+    {MSG_HUD_STATE, MSG_CONFIRM_ACK, MSG_UPDATE_STATUS}
+)
+CONTROL_QUEUE_MAXLEN = 32
+CONFIRM_ACK_QUEUE_MAXLEN = 16
 
 
 class CompanionStreamError(RuntimeError):
@@ -155,6 +169,105 @@ def decode_player_view_line(
             f"PlayerView line format {payload.get('format')!r} != {PLAYER_VIEW_FORMAT!r}"
         )
     return dict(payload)
+
+
+def decode_duplex_line(
+    line: bytes | str,
+    *,
+    require_player_view_format: bool = True,
+    max_line_bytes: int = DEFAULT_MAX_LINE_BYTES,
+) -> tuple[str, dict[str, Any]]:
+    """Decode an inbound duplex NDJSON line or legacy raw PlayerView line.
+
+    Returns ``(kind, data)`` where ``kind`` is ``"player_view"``,
+    ``"hud_control"``, or ``"legacy_player_view"``. Legacy frames without a
+    ``"type"`` key continue to be validated as raw ``jackdaw.player_view/1``.
+    """
+    if isinstance(line, bytes):
+        if len(line) > max_line_bytes:
+            raise CompanionStreamProtocolError(
+                f"line exceeds {max_line_bytes} bytes ({len(line)} bytes)"
+            )
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CompanionStreamProtocolError("line is not valid UTF-8") from exc
+    else:
+        text = str(line)
+        if len(text.encode("utf-8")) > max_line_bytes:
+            raise CompanionStreamProtocolError(
+                f"line exceeds {max_line_bytes} bytes"
+            )
+    text = text.strip()
+    if not text:
+        raise CompanionStreamProtocolError("empty NDJSON line")
+    try:
+        obj = parse_json_strict(text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise CompanionStreamProtocolError(f"invalid JSON: {exc}") from exc
+    if not isinstance(obj, Mapping):
+        raise CompanionStreamProtocolError(
+            f"NDJSON line must be a JSON object, got {type(obj).__name__}"
+        )
+    if "type" not in obj:
+        if require_player_view_format and obj.get("format") != PLAYER_VIEW_FORMAT:
+            raise CompanionStreamProtocolError(
+                f"PlayerView line format {obj.get('format')!r} != {PLAYER_VIEW_FORMAT!r}"
+            )
+        return ("legacy_player_view", dict(obj))
+
+    msg_type = obj.get("type")
+    if not isinstance(msg_type, str) or msg_type not in INBOUND_MESSAGE_TYPES:
+        raise CompanionStreamProtocolError(f"unsupported message type: {msg_type!r}")
+    inner = obj.get("payload")
+    if not isinstance(inner, Mapping):
+        raise CompanionStreamProtocolError(
+            f"envelope {msg_type!r} payload must be a JSON object"
+        )
+    if (
+        msg_type == MSG_PLAYER_VIEW
+        and require_player_view_format
+        and inner.get("format") != PLAYER_VIEW_FORMAT
+    ):
+        raise CompanionStreamProtocolError(
+            f"PlayerView envelope format {inner.get('format')!r} != {PLAYER_VIEW_FORMAT!r}"
+        )
+    envelope: dict[str, Any] = {
+        "type": msg_type,
+        "seq": int(obj.get("seq") or 0),
+        "frame_id": int(obj.get("frame_id") or 0),
+        "board_fingerprint": str(obj.get("board_fingerprint") or ""),
+        "ui_fingerprint": str(obj.get("ui_fingerprint") or ""),
+        "payload": dict(inner),
+    }
+    return (msg_type, envelope)
+
+
+def encode_duplex_envelope(
+    msg_type: str,
+    payload: Mapping[str, Any],
+    *,
+    seq: int,
+    frame_id: int = 0,
+    board_fingerprint: str = "",
+    ui_fingerprint: str = "",
+) -> bytes:
+    """Encode an outbound duplex NDJSON envelope terminated by ``\\n``."""
+    envelope = {
+        "type": str(msg_type),
+        "seq": int(seq),
+        "frame_id": int(frame_id),
+        "board_fingerprint": str(board_fingerprint or ""),
+        "ui_fingerprint": str(ui_fingerprint or ""),
+        "payload": dict(payload),
+    }
+    raw = json.dumps(
+        envelope,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return (raw + "\n").encode("utf-8")
 
 
 def _canonical_signature(payload: Mapping[str, Any]) -> bytes:
@@ -328,11 +441,26 @@ class PlayerViewStreamReceiver:
         self.config = base
         self._listener: socket.socket | None = None
         self._clients: dict[socket.socket, bytearray] = {}
+        self._client_send_bufs: dict[socket.socket, bytearray] = {}
+        self._lock = threading.RLock()
+        self._wake_event = threading.Event()
         # Latest-only coalescing queue: a slow consumer can never build an
         # unbounded backlog; intermediate states collapse into the newest one.
         self._pending: deque[dict[str, Any]] = deque(maxlen=1)
+        # Bounded FIFO for hud_control envelopes; never overwritten by player_view.
+        self._control_queue: deque[dict[str, Any]] = deque(
+            maxlen=CONTROL_QUEUE_MAXLEN
+        )
+        # Outbound queues: confirm_ack FIFO prioritized ahead of latest-only slots.
+        self._outbound_seq: int = 0
+        self._outbound_confirm_acks: deque[bytes] = deque(
+            maxlen=CONFIRM_ACK_QUEUE_MAXLEN
+        )
+        self._outbound_hud_state: bytes | None = None
+        self._outbound_update_status: bytes | None = None
         self._latest: dict[str, Any] | None = None
         self._latest_source: str | None = None
+        self._latest_envelope_meta: dict[str, Any] | None = None
         self._last_signature: bytes | None = None
         self._last_tcp_wall_ns: int | None = None
         self._last_frame_monotonic: float | None = None
@@ -375,11 +503,40 @@ class PlayerViewStreamReceiver:
 
     @property
     def active_client_count(self) -> int:
-        return len(self._clients)
+        with self._lock:
+            return len(self._clients)
 
     @property
     def has_clients(self) -> bool:
-        return bool(self._clients)
+        with self._lock:
+            return bool(self._clients)
+
+    @property
+    def is_connected(self) -> bool:
+        """True while at least one TCP duplex peer is connected."""
+        with self._lock:
+            return bool(self._clients)
+
+    def prune_disconnected_clients(self) -> int:
+        """Non-blocking poll to prune closed/EOF TCP clients and return remaining count."""
+        with self._lock:
+            if self._listener is not None and not self._closed:
+                self._poll_tcp(0.0)
+            return len(self._clients)
+
+    @property
+    def wake_event(self) -> threading.Event:
+        """Event set on inbound frames, control messages, outbound push, or disconnect."""
+        return self._wake_event
+
+    @property
+    def latest_envelope_meta(self) -> dict[str, Any] | None:
+        with self._lock:
+            return (
+                dict(self._latest_envelope_meta)
+                if self._latest_envelope_meta is not None
+                else None
+            )
 
     def last_frame_age_s(self, now: float | None = None) -> float | None:
         if self._last_frame_monotonic is None:
@@ -439,11 +596,191 @@ class PlayerViewStreamReceiver:
         self._next_retry_at = 0.0
 
     def _close_client(self, sock: socket.socket) -> None:
-        self._clients.pop(sock, None)
+        with self._lock:
+            self._clients.pop(sock, None)
+            self._client_send_bufs.pop(sock, None)
         try:
             sock.close()
         except OSError:
             pass
+        self._wake_event.set()
+
+    def _enqueue_outbound(
+        self,
+        msg_type: str,
+        payload: Mapping[str, Any],
+        *,
+        frame_id: int = 0,
+        board_fingerprint: str = "",
+        ui_fingerprint: str = "",
+    ) -> int | None:
+        with self._lock:
+            if not self._clients:
+                return None
+            self._outbound_seq += 1
+            seq = self._outbound_seq
+            encoded = encode_duplex_envelope(
+                msg_type,
+                payload,
+                seq=seq,
+                frame_id=frame_id,
+                board_fingerprint=board_fingerprint,
+                ui_fingerprint=ui_fingerprint,
+            )
+            if msg_type == MSG_CONFIRM_ACK:
+                self._outbound_confirm_acks.append(encoded)
+            elif msg_type == MSG_HUD_STATE:
+                self._outbound_hud_state = encoded
+            elif msg_type == MSG_UPDATE_STATUS:
+                self._outbound_update_status = encoded
+            else:
+                raise CompanionStreamProtocolError(
+                    f"unsupported outbound message type: {msg_type!r}"
+                )
+            self._wake_event.set()
+            self._flush_outbound_locked()
+            return seq
+
+    def send_hud_state(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        frame_id: int = 0,
+        board_fingerprint: str = "",
+        ui_fingerprint: str = "",
+    ) -> int | None:
+        """Queue latest-only ``hud_state`` outbound envelope; returns ``seq`` or ``None``."""
+        return self._enqueue_outbound(
+            MSG_HUD_STATE,
+            payload,
+            frame_id=frame_id,
+            board_fingerprint=board_fingerprint,
+            ui_fingerprint=ui_fingerprint,
+        )
+
+    def send_confirm_ack(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        frame_id: int = 0,
+        board_fingerprint: str = "",
+        ui_fingerprint: str = "",
+    ) -> int | None:
+        """Queue FIFO ``confirm_ack`` prioritized ahead of ``hud_state``."""
+        return self._enqueue_outbound(
+            MSG_CONFIRM_ACK,
+            payload,
+            frame_id=frame_id,
+            board_fingerprint=board_fingerprint,
+            ui_fingerprint=ui_fingerprint,
+        )
+
+    def send_update_status(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        frame_id: int = 0,
+        board_fingerprint: str = "",
+        ui_fingerprint: str = "",
+    ) -> int | None:
+        """Queue latest-only optional ``update_status`` outbound envelope."""
+        return self._enqueue_outbound(
+            MSG_UPDATE_STATUS,
+            payload,
+            frame_id=frame_id,
+            board_fingerprint=board_fingerprint,
+            ui_fingerprint=ui_fingerprint,
+        )
+
+    def _fill_send_buf_locked(self, buf: bytearray) -> None:
+        """Append outbound lines by priority: confirm_ack -> hud_state -> update_status."""
+        if (
+            not self._outbound_confirm_acks
+            and self._outbound_hud_state is None
+            and self._outbound_update_status is None
+        ):
+            return
+        while self._outbound_confirm_acks:
+            buf.extend(self._outbound_confirm_acks.popleft())
+        if self._outbound_hud_state is not None:
+            buf.extend(self._outbound_hud_state)
+            self._outbound_hud_state = None
+        if self._outbound_update_status is not None:
+            buf.extend(self._outbound_update_status)
+            self._outbound_update_status = None
+
+    def _flush_outbound_locked(self) -> bool:
+        """Non-blocking write of prioritized outbound envelopes to connected clients."""
+        if not self._clients:
+            return False
+        has_pending_global = bool(
+            self._outbound_confirm_acks
+            or self._outbound_hud_state is not None
+            or self._outbound_update_status is not None
+        )
+        # Move prioritized global queue into each connected client's send buffer.
+        if has_pending_global:
+            staged = bytearray()
+            self._fill_send_buf_locked(staged)
+            if staged:
+                for sock in list(self._clients.keys()):
+                    client_buf = self._client_send_bufs.setdefault(sock, bytearray())
+                    client_buf.extend(staged)
+        sent_any = False
+        dead_socks: list[socket.socket] = []
+        for sock in list(self._clients.keys()):
+            client_buf = self._client_send_bufs.get(sock)
+            if not client_buf:
+                continue
+            try:
+                sent = sock.send(client_buf)
+            except (BlockingIOError, InterruptedError):
+                continue
+            except OSError:
+                dead_socks.append(sock)
+                continue
+            if sent > 0:
+                del client_buf[:sent]
+                sent_any = True
+        for sock in dead_socks:
+            self._stats.inc("tcp_errors")
+            self._clients.pop(sock, None)
+            self._client_send_bufs.pop(sock, None)
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self._stats.inc("disconnects")
+            self._schedule_backoff(time.monotonic())
+            self._wake_event.set()
+        return sent_any
+
+    def flush_outbound(self) -> bool:
+        with self._lock:
+            return self._flush_outbound_locked()
+
+    def poll_control(self) -> dict[str, Any] | None:
+        """Pop the oldest queued ``hud_control`` envelope (FIFO) or ``None``."""
+        with self._lock:
+            if not self._control_queue:
+                return None
+            return self._control_queue.popleft()
+
+    def drain_controls(self, max_items: int | None = None) -> list[dict[str, Any]]:
+        """Drain up to ``max_items`` queued ``hud_control`` envelopes in FIFO order."""
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            limit = len(self._control_queue) if max_items is None else max(0, int(max_items))
+            while self._control_queue and len(out) < limit:
+                out.append(self._control_queue.popleft())
+        return out
+
+    def wait_for_event(self, timeout: float | None = None) -> bool:
+        """Block on ``wake_event`` until signaled or ``timeout`` expires (0% idle CPU)."""
+        signaled = self._wake_event.wait(timeout=timeout)
+        if signaled:
+            self._wake_event.clear()
+        return signaled
 
     def _record_snapshot(
         self, snapshot: dict[str, Any], source: str, *, wall_ns: int | None = None
@@ -487,14 +824,17 @@ class PlayerViewStreamReceiver:
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             except OSError:
                 pass
-            was_connected = self._had_client or bool(self._clients)
-            if was_connected:
-                self._stats.inc("disconnects")
-            self._clients[conn] = bytearray()
-            self._had_client = True
+            with self._lock:
+                was_connected = self._had_client or bool(self._clients)
+                if was_connected:
+                    self._stats.inc("disconnects")
+                self._clients[conn] = bytearray()
+                self._client_send_bufs[conn] = bytearray()
+                self._had_client = True
             accepted_any = True
             self._stats.inc("connections_accepted")
             self._reset_backoff()
+            self._wake_event.set()
 
     def _consume_buffer(self, sock: socket.socket, buffer: bytearray) -> bool:
         did_work = False
@@ -515,7 +855,7 @@ class PlayerViewStreamReceiver:
             if not raw_line.strip():
                 continue
             try:
-                payload = decode_player_view_line(
+                kind, obj = decode_duplex_line(
                     raw_line,
                     require_player_view_format=self.config.require_player_view_format,
                     max_line_bytes=self.config.max_line_bytes,
@@ -523,8 +863,49 @@ class PlayerViewStreamReceiver:
             except CompanionStreamProtocolError:
                 self._stats.inc("frames_invalid")
                 continue
-            self._record_snapshot(payload, "tcp")
-            did_work = True
+            if kind == MSG_HUD_CONTROL:
+                with self._lock:
+                    self._control_queue.append(obj)
+                    self._last_frame_monotonic = time.monotonic()
+                self._stats.inc("frames_received")
+                self._reset_backoff()
+                self._wake_event.set()
+                did_work = True
+            elif kind == MSG_PLAYER_VIEW:
+                with self._lock:
+                    self._latest_envelope_meta = {
+                        "type": obj["type"],
+                        "seq": obj["seq"],
+                        "frame_id": obj["frame_id"],
+                        "board_fingerprint": obj["board_fingerprint"],
+                        "ui_fingerprint": obj["ui_fingerprint"],
+                    }
+                self._record_snapshot(obj["payload"], "tcp")
+                self._wake_event.set()
+                did_work = True
+            else:
+                fsd_meta = obj.get("fsd_meta")
+                if isinstance(fsd_meta, Mapping):
+                    with self._lock:
+                        self._latest_envelope_meta = {
+                            "type": MSG_PLAYER_VIEW,
+                            "seq": 0,
+                            "frame_id": int(fsd_meta.get("frame_id") or 0),
+                            "board_fingerprint": str(
+                                fsd_meta.get("board_fingerprint")
+                                or fsd_meta.get("state_fingerprint")
+                                or ""
+                            ),
+                            "ui_fingerprint": str(
+                                fsd_meta.get("ui_fingerprint") or ""
+                            ),
+                        }
+                else:
+                    with self._lock:
+                        self._latest_envelope_meta = None
+                self._record_snapshot(obj, "tcp")
+                self._wake_event.set()
+                did_work = True
 
     def _read_client(self, sock: socket.socket) -> bool:
         buffer = self._clients.get(sock)
@@ -574,9 +955,17 @@ class PlayerViewStreamReceiver:
     def _poll_tcp(self, wait_s: float) -> bool:
         if self._listener is None:
             return False
-        read_list: list[socket.socket] = [self._listener, *self._clients.keys()]
+        with self._lock:
+            read_list: list[socket.socket] = [self._listener, *self._clients.keys()]
+            write_list: list[socket.socket] = [
+                sock
+                for sock, buf in self._client_send_bufs.items()
+                if buf and sock in self._clients
+            ]
         try:
-            readable, _w, _x = select.select(read_list, [], [], max(0.0, wait_s))
+            readable, writable, _x = select.select(
+                read_list, write_list, [], max(0.0, wait_s)
+            )
         except ValueError:
             return False
         except OSError:
@@ -590,6 +979,10 @@ class PlayerViewStreamReceiver:
                     did_work = True
             else:
                 if self._read_client(sock):
+                    did_work = True
+        if writable:
+            with self._lock:
+                if self._flush_outbound_locked():
                     did_work = True
         return did_work
 

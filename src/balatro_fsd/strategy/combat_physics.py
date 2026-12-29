@@ -24,6 +24,10 @@ from balatro_fsd.strategy.physics_formulas import (
     HAND_NAME_TO_ID as _HAND_NAME_TO_ID,
     POKER_HAND_NAMES,
     RANK_NOMINAL_CHIPS as _RANK_NOMINAL_CHIPS,
+    blue_joker_chips_per_card,
+    half_joker_extra,
+    mystic_summit_extra,
+    odd_todd_chips_per_card,
 )
 
 SUBSET_MAX: int = 256
@@ -119,6 +123,14 @@ def _norm_enh(card: dict[str, Any]) -> str:
 def _norm_edition(card: dict[str, Any]) -> str:
     ed = card.get("edition")
     return str(ed).strip().lower() if ed else ""
+
+
+def _is_odd_rank_for_odd_todd(card: dict[str, Any]) -> bool:
+    """True for ranks 3/5/7/9/Ace (jackdaw ``odd_todd`` public rank rule)."""
+    rank = _RANK_NUM.get(str(card.get("rank") or ""))
+    if rank is None:
+        return False
+    return (rank <= 10 and rank % 2 == 1) or rank == 14
 
 
 def _has_active_joker(snapshot: dict[str, Any], key: str) -> bool:
@@ -341,6 +353,21 @@ def evaluate_hand_subset(
     if not played:
         return 0.0, "High Card", 0, 0.0, 0.0
 
+    active_jokers: list[Any] = []
+    for j in snapshot.get("jokers") or ():
+        if not isinstance(j, dict):
+            continue
+        if j.get("debuffed"):
+            continue
+        if j.get("perishable") and float(j.get("perish_tally", 1.0)) <= 0.0:
+            continue
+        active_jokers.append(j)
+    odd_todd_chips = sum(
+        odd_todd_chips_per_card(j.get("extra"))
+        for j in active_jokers
+        if str(j.get("key") or "") == "j_odd_todd"
+    )
+
     four_fingers = _has_active_joker(snapshot, "j_four_fingers")
     shortcut = _has_active_joker(snapshot, "j_shortcut")
     smeared = _has_active_joker(snapshot, "j_smeared_joker")
@@ -387,6 +414,8 @@ def evaluate_hand_subset(
         card_chips = 50.0 if enh == "m_stone" else _card_base_chips(card)
         for _ in range(retriggers):
             chips += card_chips
+            if odd_todd_chips > 0.0 and _is_odd_rank_for_odd_todd(card):
+                chips += odd_todd_chips
             if enh == "m_bonus":
                 chips += 30.0
             elif enh == "m_mult":
@@ -411,16 +440,49 @@ def evaluate_hand_subset(
                 mult *= 1.5
 
     # Public non-debuffed Joker aggregate stats & editions
-    for j in snapshot.get("jokers") or ():
-        if j.get("debuffed"):
-            continue
-        if j.get("perishable") and float(j.get("perish_tally", 1.0)) <= 0.0:
-            continue
+    deck_remaining = max(0.0, float(snapshot.get("deck_remaining", 0.0) or 0.0))
+    discards_left_joker = max(0, int(snapshot.get("discards_left", 0) or 0))
+    for j in active_jokers:
+        key = str(j.get("key") or "")
         ed = _norm_edition(j)
         if ed == "foil":
             chips += 50.0
-        chips += max(0.0, float(j.get("chips_val", 0.0)))
-        mult += max(0.0, float(j.get("mult_val", 0.0)))
+        stored_chips = max(0.0, float(j.get("chips_val", 0.0)))
+        stored_mult = max(0.0, float(j.get("mult_val", 0.0)))
+        if key == "j_blue_joker":
+            dynamic_chips = blue_joker_chips_per_card(j.get("extra")) * deck_remaining
+            base_chips = (
+                stored_chips - dynamic_chips
+                if stored_chips + 1e-9 >= dynamic_chips
+                else stored_chips
+            )
+            chips += max(0.0, base_chips) + dynamic_chips
+            mult += stored_mult
+        elif key == "j_half":
+            nominal_mult, size = half_joker_extra(j.get("extra"))
+            active_mult = nominal_mult if float(len(played)) <= size else 0.0
+            base_mult = (
+                stored_mult - nominal_mult
+                if stored_mult + 1e-9 >= nominal_mult
+                else stored_mult
+            )
+            chips += stored_chips
+            mult += max(0.0, base_mult) + active_mult
+        elif key == "j_mystic_summit":
+            d_remaining, summit_mult = mystic_summit_extra(j.get("extra"))
+            active_mult = (
+                summit_mult if discards_left_joker == int(d_remaining) else 0.0
+            )
+            base_mult = (
+                stored_mult - summit_mult
+                if stored_mult + 1e-9 >= summit_mult
+                else stored_mult
+            )
+            chips += stored_chips
+            mult += max(0.0, base_mult) + active_mult
+        else:
+            chips += stored_chips
+            mult += stored_mult
         if ed == "holo":
             mult += 10.0
         x_val = float(j.get("x_mult_val", 1.0))

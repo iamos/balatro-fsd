@@ -56,6 +56,9 @@ from balatro_fsd.strategy.physics_formulas import (
     ALWAYS_USABLE_CONSUMABLES,
     POKER_HAND_NAMES,
     TARGET_LESS_HAND_CONSUMABLES,
+    blue_joker_chips_per_card as _blue_joker_chips_per_card,
+    mystic_summit_extra as _mystic_summit_extra,
+    odd_todd_chips_per_card as _odd_todd_chips_per_card,
 )
 from balatro_fsd.strategy.physics_formulas import (
     EDITION_ARITHMETIC_BONUS as _EDITION_ARITHMETIC_BONUS,
@@ -1890,7 +1893,15 @@ def evaluate_joker_arithmetic(
         if hint_category == JOKER_ARITHMETIC_CATEGORY_CHIPS and chips_val <= 0.0:
             if key == "j_blue_joker" and isinstance(snapshot, Mapping):
                 deck_remaining = _to_int(snapshot.get("deck_remaining"), 0)
-                chips_val = max(1.0, 2.0 * float(max(0, deck_remaining)))
+                chips_val = max(
+                    1.0,
+                    _blue_joker_chips_per_card(card.get("extra"))
+                    * float(max(0, deck_remaining)),
+                )
+            elif key == "j_odd_todd":
+                chips_val = max(
+                    1.0, _odd_todd_chips_per_card(card.get("extra"))
+                )
             elif is_scaling and scaling_counter > 1.0:
                 chips_val = scaling_counter
             elif key == "j_banner" and isinstance(snapshot, Mapping):
@@ -1904,18 +1915,25 @@ def evaluate_joker_arithmetic(
                 chips_val = 1.0
             hint_channel = hint_category
         elif hint_category == JOKER_ARITHMETIC_CATEGORY_MULT and mult_val <= 0.0:
-            if key == "j_supernova":
-                if is_scaling and scaling_counter > 1.0:
-                    mult_val = scaling_counter
-                else:
-                    mult_val = _public_played_hand_count(snapshot) + 1.0
-            elif is_scaling and scaling_counter > 0.0:
-                mult_val = scaling_counter
-            elif hint_default > 0.0:
-                mult_val = hint_default
+            if key == "j_mystic_summit" and isinstance(snapshot, Mapping):
+                d_remaining, summit_mult = _mystic_summit_extra(card.get("extra"))
+                discards_left = max(0, _to_int(snapshot.get("discards_left"), 0))
+                if discards_left == int(d_remaining):
+                    mult_val = summit_mult
+                    hint_channel = hint_category
             else:
-                mult_val = max(1.0, scaling_counter)
-            hint_channel = hint_category
+                if key == "j_supernova":
+                    if is_scaling and scaling_counter > 1.0:
+                        mult_val = scaling_counter
+                    else:
+                        mult_val = _public_played_hand_count(snapshot) + 1.0
+                elif is_scaling and scaling_counter > 0.0:
+                    mult_val = scaling_counter
+                elif hint_default > 0.0:
+                    mult_val = hint_default
+                else:
+                    mult_val = max(1.0, scaling_counter)
+                hint_channel = hint_category
         elif hint_category == JOKER_ARITHMETIC_CATEGORY_XMULT and x_mult_val <= 1.0:
             if key == "j_acrobat" and not acrobat_active:
                 # Inactive Acrobat stays neutral (edition xMult still applies
@@ -2008,6 +2026,11 @@ def classify_transient_ui_error(exc: BaseException | None) -> str | None:
     )
     if any(marker in message for marker in permanent_markers):
         return None
+    if is_blind_transition_error(exc):
+        # Exact BalatroBot endpoint assert family (select/skip) fired during a
+        # phase transition (e.g. blind not yet materialized on deck). Keep the
+        # safe matcher narrow so unrelated permanent errors stay permanent.
+        return "ui_not_ready"
     ui_ui_patterns = (
         "field 'buttons'",
         'field "buttons"',
@@ -2057,6 +2080,35 @@ def classify_transient_ui_error(exc: BaseException | None) -> str | None:
     if "not found" in message and "button" in message:
         return "ui_not_ready"
     return None
+
+
+def is_blind_transition_error(exc: BaseException | None) -> bool:
+    """True for BalatroBot's select()/skip() ``no blind on deck`` transition race."""
+    if not isinstance(exc, BalatroBotRPCError):
+        return False
+    error_name = (exc.error_name or "").strip().upper()
+    if error_name in {"BAD_REQUEST", "INVALID_STATE", "NOT_ALLOWED"}:
+        return False
+    if exc.code in {-32001, -32002, -32003}:
+        return False
+    if error_name and error_name != "INTERNAL_ERROR":
+        return False
+    if error_name != "INTERNAL_ERROR" and exc.code != -32000:
+        return False
+    message = (exc.message or "").lower()
+    if "no blind on deck" not in message:
+        return False
+    return any(
+        marker in message
+        for marker in (
+            "select() called with no blind on deck",
+            "skip() called with no blind on deck",
+            "select:",
+            "skip:",
+            "endpoints/select.lua",
+            "endpoints/skip.lua",
+        )
+    )
 
 
 def is_transient_ui_error(exc: BaseException | None) -> bool:
@@ -2677,6 +2729,8 @@ class StateTranslator:
         *,
         phase: Any = None,
         hands_left: Any = None,
+        discards_left: Any = None,
+        deck_remaining: Any = None,
     ) -> dict[str, Any]:
         """Translate public joker functional stats mirroring balatro-core::extract.rs.
 
@@ -2706,13 +2760,37 @@ class StateTranslator:
             raw_x = max(raw_x, _to_float(caino_raw, 0.0))
         extra = ability.get("extra")
         if isinstance(extra, Mapping):
-            raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
-            raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))
-            for extra_key in ("x_mult", "Xmult", "xmult"):
-                if extra_key in extra:
-                    xm_val = _to_float(extra.get(extra_key), 0.0)
-                    if xm_val > 1.0:
-                        raw_x = max(raw_x, xm_val)
+            if key == "j_half":
+                # Half Joker (+Mult when played hand has <= size cards) depends
+                # on the chosen PlayHand subset; evaluated per-subset in combat.
+                pass
+            elif key == "j_mystic_summit":
+                d_remaining, summit_mult = _mystic_summit_extra(extra)
+                if (
+                    discards_left is not None
+                    and max(0, _to_int(discards_left, 0)) == int(d_remaining)
+                ):
+                    raw_mult += summit_mult
+            elif key in ("j_blue_joker", "j_odd_todd"):
+                # Blue Joker is evaluated per remaining deck card below; Odd Todd
+                # is per scored odd-rank card in combat_physics. Never also fold
+                # their mapping extra into flat chips_val (double counting).
+                pass
+            else:
+                raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
+                raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))
+                for extra_key in ("x_mult", "Xmult", "xmult"):
+                    if extra_key in extra:
+                        xm_val = _to_float(extra.get(extra_key), 0.0)
+                        if xm_val > 1.0:
+                            raw_x = max(raw_x, xm_val)
+        if key == "j_blue_joker" and deck_remaining is not None:
+            raw_chips += _blue_joker_chips_per_card(extra) * float(
+                max(0, _to_int(deck_remaining, 0))
+            )
+        # Scalar exact-value jokers such as j_odd_todd (extra=31) are per-scored-card
+        # effects; combat scoring applies them to matching cards, not unconditionally.
+        # j_certificate has no immediate scoring effect (round-start hand addition only).
 
         edition = self._edition_from_card(card_map)
         ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
@@ -2792,6 +2870,8 @@ class StateTranslator:
         *,
         phase: Any = None,
         hands_left: Any = None,
+        discards_left: Any = None,
+        deck_remaining: Any = None,
     ) -> dict[str, Any]:
         card_map = _as_mapping(card)
         state = _as_mapping(card_map.get("state"))
@@ -2832,7 +2912,11 @@ class StateTranslator:
                 _lookup(state, "debuff", "debuffed", default=_extra_lookup(card_map, "debuffed"))
             ),
             **self._joker_functional_fields(
-                card_map, phase=phase, hands_left=hands_left
+                card_map,
+                phase=phase,
+                hands_left=hands_left,
+                discards_left=discards_left,
+                deck_remaining=deck_remaining,
             ),
             "perish_tally": stickers["perish_tally"],
             **self._joker_ability_fields(card_map),
@@ -3514,12 +3598,35 @@ class StateTranslator:
                 0,
             ),
         )
+        discards_left_value = max(
+            0,
+            _to_int(
+                _lookup(
+                    round_info,
+                    "discards_left",
+                    default=_lookup(gamestate, "discards_left", default=0),
+                ),
+                0,
+            ),
+        )
+        if cards_raw:
+            deck_remaining = len(cards_raw)
+        else:
+            deck_remaining = max(
+                0,
+                _to_int(
+                    _lookup(cards_area, "count", default=_lookup(gamestate, "deck_remaining")),
+                    0,
+                ),
+            )
         jokers = [
             self._translate_joker(
                 card,
                 i,
                 phase=phase,
                 hands_left=hands_left_value,
+                discards_left=discards_left_value,
+                deck_remaining=deck_remaining,
             )
             for i, card in enumerate(jokers_raw)
         ]
@@ -3531,17 +3638,6 @@ class StateTranslator:
         shop_vouchers = [self._translate_shop_item(card, i) for i, card in enumerate(vouchers_raw)]
         shop_boosters = [self._translate_shop_item(card, i) for i, card in enumerate(boosters_raw)]
         pack_cards = [self._translate_shop_item(card, i) for i, card in enumerate(pack_raw)]
-
-        if cards_raw:
-            deck_remaining = len(cards_raw)
-        else:
-            deck_remaining = max(
-                0,
-                _to_int(
-                    _lookup(cards_area, "count", default=_lookup(gamestate, "deck_remaining")),
-                    0,
-                ),
-            )
         deck_total_raw = _lookup(gamestate, "deck_total")
         if deck_total_raw is not None:
             deck_total = max(0, _to_int(deck_total_raw, 0))
@@ -3714,17 +3810,7 @@ class StateTranslator:
                 5,
             ),
             "hands_left": hands_left_value,
-            "discards_left": max(
-                0,
-                _to_int(
-                    _lookup(
-                        round_info,
-                        "discards_left",
-                        default=_lookup(gamestate, "discards_left", default=0),
-                    ),
-                    0,
-                ),
-            ),
+            "discards_left": discards_left_value,
             "chips": _to_float(
                 _lookup(round_info, "chips", default=_lookup(gamestate, "chips")),
                 0.0,

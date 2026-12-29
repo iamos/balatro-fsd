@@ -645,3 +645,96 @@ sequenceDiagram
 4. **배지 `DWELL` 오탐 및 `THINKING` 부재**: HUD는 `pacing=="normal"`이면 DWELL로 표시하고 (`mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:566-573`), `ANIMATING` busy는 action RPC 구간에만 설정된다 (`scripts/run_balatrobot_agent.py:5715`, `:5903`). 추론 중에는 THINKING이 아니라 DWELL/PLAYING으로 보인다.
 5. **F6 라벨 불일치와 F9 auto_restart 결합**: HUD footer는 `[F6] Mode`라고 표기하지만 F6은 pacing 토글 (`mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:2618` vs `:2932-2938`)이고, F9는 `auto_restart` 토글 (`mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:2947-2954`)이다. 또한 HUD keypressed 훅은 F키 처리 후에도 이전 게임 handler를 호출한다 (`mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:3099-3105`).
 6. **Windows control swap/parser 제약**: HUD `replace_file_atomic`은 백업 swap 중 target 파일을 잠시 제거할 수 있고 (`mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:1842-1901`), Agent `write_hud_state`는 OSError를 무시하며 (`scripts/run_balatrobot_agent.py:947-962`), HUD fallback parser는 flat scalar/5개 배열 외 nested 구조를 지원하지 않는다 (`mods/BalatroFSD_HUD/BalatroFSD_HUD.lua:1061-1133`). Phase 2 approval/ack는 이 제약을 전제로 flat key + 재시도/강제 파싱으로 설계해야 한다.
+
+---
+
+## 7. Phase 1 Wire & Memory Contract (Locked)
+
+본 절은 Bidirectional TCP Socket + Lua In-Memory SPSC Bus + HUD v3/v4 FSM 구현(Phase 2)을 위한 **잠금 계약(Locked Contract)**이다. 기존 `companion_stream.py`의 `jackdaw.player_view/1` 처리와 `BalatroFSD_HUD.lua`의 flat parser 제약을 깨지 않고 확장한다.
+
+### 7.1 Bidirectional TCP NDJSON (`127.0.0.1:47830`)
+
+- **전송 계층**: 단일 loopback TCP 소켓(`127.0.0.1:47830`, `TCP_NODELAY=1`, NDJSON `\n` 구분).
+- **Envelope 형식**:
+  ```json
+  {"type": "<msg_type>", "seq": 123, "frame_id": 45, "board_fingerprint": "hex", "ui_fingerprint": "hex", "payload": { ... }}
+  ```
+  - **하위 호환 규칙**: `type` 키가 없고 `"format": "jackdaw.player_view/1"`이면 legacy `player_view` 프레임으로 해석한다 (`companion_stream.py` 기존 테스트/클라이언트 무중단).
+  - **공통 필수 메타**: `seq`(송신 방향별 단조 증가 정수), `frame_id`(실제 전송되는 `player_view`마다 +1; highlight-only 재빌드는 증가시키지 않음), `board_fingerprint`(공개 보드 상태 해시, `fsd_meta.state_fingerprint` 호환), `ui_fingerprint`(선택/강조 상태 해시, 보드 추론/승인 무효화 금지).
+- **메시지 4종 + 선택 1종** (모두 `payload` 내부는 **flat scalar + HUD 지원 5개 배열** 유지):
+
+| `type` | 방향 | 필수 flat `payload` 키 | Coalescing / 큐 정책 |
+| --- | --- | --- | --- |
+| `player_view` | Lua Exporter → Python Agent | `jackdaw.player_view/1` 문서 (`fsd_meta`에 `board_fingerprint`, `ui_fingerprint`, `frame_id` 포함) | Latest-only (`deque(maxlen=1)`); unsent complete frame 덮어쓰기 허용 |
+| `hud_control` | Lua Exporter → Python Agent (HUD에서 Bus로 수신) | `paused`, `auto_restart`, `compact`, `pacing`, `mode` (`fsd\|autopilot\|hint`), `mode_seq`, `confirm_seq`, `confirm_board_fp`, `hud_x`, `hud_y`, `updated_at` | FIFO 무손실(유계 큐, 예: `maxlen=32`); `player_view` coalescing으로 절대 덮어쓰지 않음 |
+| `hud_state` | Python Agent → Lua Exporter (Bus로 HUD 전달) | `status`, `mode`, `step`, `p_win`, `phase`, `ante`, `round`, `hands_left`, `discards_left`, `hand_signature`, `state_key`, `action_state_key`, `board_fingerprint`, `ui_fingerprint`, `frame_id`, `target_area`, `target_indices`, `top_candidates`, `dwell_active`, `dwell_pad_ms`, `confirm_ack_seq`, `confirm_ack_fp`, `confirm_ack_result`, `paused`, `auto_restart`, `updated_at` | Latest-only + ack 변경 시 즉시 push(heartbeat에도 최신 `confirm_ack_*` 유지) |
+| `confirm_ack` | Python Agent → Lua Exporter (Bus로 HUD 전달) | `confirm_ack_seq`, `confirm_ack_fp`, `confirm_ack_result` (`accepted\|rejected_stale\|rejected_mode`), `board_fingerprint`, `frame_id`, `updated_at` | FIFO 무손실(유계 큐, 예: `maxlen=16`); `confirm_seq`당 1회 idempotent emit |
+| `update_status` *(optional)* | Python Agent → Lua Exporter (Bus로 HUD 전달) | `phase`, `message`, `notice`, `restart_required`, `seq`, `updated_at` | Latest-only; 미구현/미전송 시 기존 파일 fallback 유지 |
+
+- **디스크 JSON 격하**: `fsd_hud_control.json` / `fsd_hud_state.json`은 **cold-start prefs 영속화**와 **TCP 단절 시 fallback** 전용으로 격하한다. TCP 연결 중 정상 경로의 제어/상태/승인/ack는 TCP NDJSON으로만 주고받는다.
+- **Adapter 허용 키 (`src/balatro_fsd/bridge/player_view_adapter.py`)**: `FSD_META_KEYS`에 scalar 공개 키 `board_fingerprint`, `ui_fingerprint`, `frame_id`를 추가한다(기존 `state_fingerprint` 유지).
+- **LuaSocket 비동기 Full-Duplex 제약 및 규칙 (`BalatroFSD_Exporter.lua`)**:
+  - `sock:settimeout(0)` 유지; `love.update` 내부에서 `socket.select`를 non-zero timeout으로 호출 금지.
+  - 수신: `local line, err, partial = sock:receive("*l", E._recv_buffer)`.
+    - `line ~= nil` → `line:gsub("\r$", "")` 후 파싱, `E._recv_buffer = ""`.
+    - `err == "timeout"` → `E._recv_buffer = partial or ""`로 보존(부분 수신 바이트 유실 방지). `#E._recv_buffer > MAX_RECV_BUFFER_BYTES (65536)`이면 버퍼 폐기 + 소켓 재연결.
+    - `err == "closed"` 또는 기타 하드 에러 → `close_socket(now)` 후 백오프 재연결.
+    - 프레임당 수신 루프 상한: `MAX_DRAIN_PER_FRAME = 16`.
+  - 송신: 기존 `E._send_buffer` 부분 전송 처리 유지. `hud_control` 라인은 `player_view` coalescing 슬롯(`E._send_pending_line`)과 분리된 유계 FIFO 큐(`MAX_CTRL_OUTBOUND = 16`)로 관리한다.
+
+### 7.2 Lua In-Memory SPSC Bus (`_G.BALATRO_FSD_BUS`)
+
+- 단일 Lua VM 내부에서 Exporter와 HUD가 파일 I/O 없이 통신하기 위한 **고정 슬롯 단일 생산자-단일 소비자(SPSC)** 테이블이다.
+- **전역 네임스페이스**: `_G.BALATRO_FSD_BUS = { version = 1, exporter_to_hud = {...}, hud_to_exporter = {...} }`.
+- **Single-Writer 소유권**:
+  - `exporter_to_hud`: **Exporter만 write**, HUD만 read/drain.
+  - `hud_to_exporter`: **HUD만 write**, Exporter만 read/drain.
+- **링 버퍼 구조 및 메모리/GC 제약**:
+  - 사전 할당 고정 슬롯(`SLOT_COUNT = 32`, 1-indexed 링 버퍼): `slots[1..32]`, `head`(소비 인덱스), `tail`(생산 인덱스), `dropped`(overflow 카운터).
+  - 각 슬롯 테이블은 `{ seq = 0, msg_type = "", frame_id = 0, board_fp = "", ui_fp = "", json = "" }` 형태로 **재사용(in-place overwrite)**하여 프레임당 테이블 할당/GC churn을 차단한다.
+  - 가득 찬 경우(`count == SLOT_COUNT`): `hud_to_exporter`의 `hud_control`은 오래된 비-승인 항목만 drop/카운트하고 `confirm_seq` 포함 슬롯은 보존을 우선한다. `exporter_to_hud`는 가장 오래된 `hud_state`를 덮어쓴다(최신 상태 우선, `confirm_ack` 우선 보존).
+  - 프레임당 드레인 상한: `MAX_DRAIN_PER_FRAME = 16` (`love.update` frame budget 보호).
+
+### 7.3 Deadlock-Free FSM Transitions & Timeout Constants
+
+| 상수명 | 기본값 | 용도 / 탈출 전이 |
+| --- | --- | --- |
+| `AGENT_FAST_POLL_S` | `0.04` (40ms) | `AWAIT_CONFIRM` / `AWAIT_MANUAL` 시 TCP/fallback control 빠른 폴링 |
+| `MAX_TRANSITION_WAIT_S` | `8.0` | `TRANSITIONING` 타임아웃 탈출: `anim_idle`/phase 안정이 기한 내 미도달 시 `INFERRING` resync(연결 생존 시) 또는 `DISCONNECTED`(transport/RPC 미응답 시) |
+| `CONFIRM_ACK_TIMEOUT_S` | `1.5` | HUD `CONFIRM_PENDING` 타임아웃 탈출: `confirm_ack` 미수신 시 무조건 `HIDDEN` 복귀(UI 잠금 방지) |
+| `ACTION_STALE_S` | `2.5` | HUD overlay / action row stale → `HIDDEN` |
+| `STALE_TIMEOUT_S` | `10.0` | HUD / Agent disconnect 기준 → `DISCONNECTED` |
+
+- **전역 탈출 규칙(모든 활성 상태 `INFERRING`, `DWELL`, `AWAIT_CONFIRM`, `AWAIT_MANUAL`, `TRANSITIONING` 공통)**:
+  - `MENU` / `GAME_OVER` / `SPLASH` 감지(또는 terminal + auto_restart off) → 즉시 **`WAITING_FOR_RUN`** (overlay `HIDDEN`, pending confirm 폐기).
+  - `F8` (`paused=true`) → 즉시 **`PAUSED`** (overlay `HIDDEN`, 실행 차단).
+  - Transport/RPC 치명 오류 또는 10s watchdog → 즉시 **`DISCONNECTED`**.
+- **`HIGHLIGHT_YIELDED` 승인 정책**:
+  - Space 승인은 **`HIGHLIGHT_OWNED` 상태에서만** `CONFIRM_PENDING`으로 진입한다.
+  - `HIGHLIGHT_YIELDED`에서 Space를 누른 경우: 사용자 수동 선택을 존중해 자동 승인하지 않고, **`HIGHLIGHT_YIELDED`를 유지**한다(명시적 yield 해제 또는 추천 조합 복귀 후에만 `HIGHLIGHT_OWNED` → Space 승인 가능). 이는 사용자가 카드를 고르는 도중 실수로 AI 액션을 발사하는 사고를 차단한다.
+
+### 7.4 Async Overlap PIMC Pipelining
+
+- `INFERRING`은 단일 빠른 정책 forward 1회(**+0ms**)로 Top-1을 즉시 산출해 `DWELL` 또는 `AWAIT_CONFIRM`으로 진입한다.
+- Overlap PIMC 백그라운드 정제는 `DWELL` / `AWAIT_CONFIRM` 진행 중 병렬 실행할 수 있으며, 다음 3 조건을 **모두** 만족할 때만 overlay와 대기 액션을 갱신한다:
+  1. `result.board_fingerprint == current.board_fingerprint` (보드 불변),
+  2. 검증된 개선(예: 기대값/안전도 우위 및 legal action 검증 통과),
+  3. 아직 `EXECUTING` 진입 전(`confirm_seq` 미소비).
+- `board_fingerprint`가 바뀐 늦은 Overlap 결과는 즉시 폐기한다.
+
+### 7.5 Schema Parity Preservation
+
+- `OperationMode.AUTOPILOT`(`src/balatro_fsd/schema.py`, Rust/Lua schema 1.0.0)은 **legacy 그대로 유지**한다(수정 금지, fixtures 재생성 불필요).
+- HUD 3단계 모드(`fsd | autopilot | hint`)는 별도 `mode` 필드로 전달하고 `authorize_execution()`에서만 매핑한다:
+  - `hint` → `OperationMode.ADVISOR` (`should_execute=False`, RPC 실행 절대 차단).
+  - `fsd` → `OperationMode.FSD` (`should_execute=True` + DWELL 만료 게이트).
+  - `autopilot` → `OperationMode.FSD` (`should_execute=True` + `confirm_seq` 단조 증가 & `confirm_board_fp == board_fingerprint` 게이트).
+
+### 7.6 Phase 2 Exact File Ownership Split
+
+| Track | Branch | 소유 파일 (독점 편집) |
+| --- | --- | --- |
+| **Python track** | `feat/tcp-bus-py` | `src/balatro_fsd/bridge/companion_stream.py`, `src/balatro_fsd/bridge/player_view_adapter.py`, `src/balatro_fsd/bridge/agent_fsm.py` *(new)*, `scripts/run_balatrobot_agent.py`, Python unit tests (`tests/unit/test_tcp_bus*.py`, `tests/unit/test_agent_fsm*.py`) |
+| **Lua track** | `feat/tcp-bus-lua` | `mods/BalatroFSD_Exporter/BalatroFSD_Exporter.lua`, `mods/BalatroFSD_HUD/BalatroFSD_HUD.lua`, `tests/unit/test_lua_tcp_bus_and_hud_fsm.py` *(new)* |
+
+두 트랙은 파일 영역이 완전히 분리되어 병렬 작업 가능하며, 위 §7.1–7.5 와이어/버스/FSM 계약을 공통 기준으로 삼는다.

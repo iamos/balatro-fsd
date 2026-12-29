@@ -607,7 +607,9 @@ class AgentLiveLogWiringTest(unittest.TestCase):
             self.assertEqual(step_record["state_source"], "balatrobot")
             self.assertEqual(step_record["phase"], "selecting_hand")
             self.assertEqual(step_record["p_win"], 0.42)
-            self.assertEqual(step_record["est_score"], 1234.5)
+            # Step est_score uses the chosen PlayHand action's physics score,
+            # not the policy's unrelated best-play expected_score (1234.5).
+            self.assertEqual(step_record["est_score"], 16.0)
             self.assertEqual(step_record["action"], ["PlayHand", [0]])
             self.assertEqual(step_record["held_jokers"][0]["name"], "Blueprint")
             outcome = outcomes[0]
