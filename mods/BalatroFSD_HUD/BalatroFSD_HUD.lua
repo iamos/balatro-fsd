@@ -2965,6 +2965,12 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     local status = tostring(parsed.status or "DISCONNECTED")
     local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
     local wall_now = os.time and os.time() or 0
+    if updated_at <= 0 then
+        -- Live TCP bus pushes may omit updated_at; default to wall_now so a
+        -- missing/non-positive timestamp does not force DISCONNECTED while
+        -- explicit stale timestamps still trip STALE_TIMEOUT_S.
+        updated_at = wall_now
+    end
     if updated_at <= 0 or (wall_now > 0 and (wall_now - updated_at) > HUD.STALE_TIMEOUT_S) then
         status = "DISCONNECTED"
     end
@@ -4168,8 +4174,8 @@ local function install_hooks()
                 poll_bus_inbound()
             else
                 poll_state_file()
-                poll_update_status()
             end
+            poll_update_status()
             step_hud_fsm({ now_s = get_time_s() })
             maybe_auto_launch(dt)
             if prev_update then

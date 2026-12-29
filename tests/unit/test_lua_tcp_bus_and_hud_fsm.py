@@ -105,8 +105,11 @@ love = {{
   timer = {{ getTime = function() return MOCK_TIME end, getFPS = function() return 60 end }},
   filesystem = {{
     getInfo = function(name)
-      local path = "M:/hud/" .. tostring(name)
-      local content = MOCK_FILES[path]
+      local key = tostring(name)
+      local content = MOCK_FILES[key]
+      if content == nil then
+        content = MOCK_FILES["M:/hud/" .. key]
+      end
       if content == nil then return nil end
       return {{ modtime = MOCK_WALL_TIME, size = #content }}
     end,
@@ -616,6 +619,58 @@ DISK_STATUS = BalatroFSD_HUD.state.status
         )
         self.assertEqual(lua.eval("DISK_STEP"), 42)
         self.assertEqual(lua.eval("DISK_STATUS"), "RUNNING")
+
+    def test_bus_state_missing_updated_at_stays_live_and_stale_disconnects(self) -> None:
+        lua = _load_exporter_and_hud()
+        script = """
+_G.BALATRO_FSD_BUS.tcp_connected = true
+BalatroFSD_HUD._launching_until_t = 0
+local push_seq = 0
+local function push_and_update(payload_json)
+  push_seq = push_seq + 1
+  local line = '{"type":"hud_state","seq":' .. push_seq
+    .. ',"frame_id":' .. push_seq
+    .. ',"board_fingerprint":"bfp","ui_fingerprint":"ui","payload":'
+    .. payload_json .. '}'
+  BalatroFSD_Exporter.bus_push_to_hud(push_seq, "hud_state", push_seq, "bfp", "ui", line)
+  MOCK_TIME = MOCK_TIME + 0.05
+  love.update(0.016)
+end
+
+-- Missing updated_at defaults to wall_now (stays PLAYING)
+push_and_update('{"status":"PLAYING","step":7,"phase":"selecting_hand"}')
+S_MISSING = BalatroFSD_HUD.state.status
+U_MISSING = BalatroFSD_HUD.state.updated_at
+
+-- Non-positive updated_at defaults to wall_now (stays DWELL)
+push_and_update('{"status":"DWELL","step":8,"phase":"selecting_hand","updated_at":0}')
+S_ZERO = BalatroFSD_HUD.state.status
+U_ZERO = BalatroFSD_HUD.state.updated_at
+
+-- Explicit stale updated_at still trips STALE_TIMEOUT_S -> DISCONNECTED
+push_and_update('{"status":"PLAYING","step":9,"phase":"selecting_hand","updated_at":__STALE__}')
+S_STALE = BalatroFSD_HUD.state.status
+""".replace("__STALE__", str(WALL_NOW - 20))
+        lua.execute(script)
+        self.assertEqual(lua.eval("S_MISSING"), "PLAYING")
+        self.assertEqual(int(lua.eval("U_MISSING")), WALL_NOW)
+        self.assertEqual(lua.eval("S_ZERO"), "DWELL")
+        self.assertEqual(int(lua.eval("U_ZERO")), WALL_NOW)
+        self.assertEqual(lua.eval("S_STALE"), "DISCONNECTED")
+
+    def test_update_status_polled_while_tcp_connected(self) -> None:
+        lua = _load_exporter_and_hud()
+        script = """
+_G.BALATRO_FSD_BUS.tcp_connected = true
+MOCK_FILES["M:/hud/fsd_update_status.json"] = (
+    '{"phase":"updated","message":"Updated to v1.2.3","seq":5,"updated_at":__NOW__}'
+)
+BalatroFSD_HUD._update_last_poll_t = -1
+love.update(0.016)
+UPDATE_LINE = BalatroFSD_HUD._update_status_line()
+""".replace("__NOW__", str(WALL_NOW))
+        lua.execute(script)
+        self.assertEqual(lua.eval("UPDATE_LINE"), "Updated to v1.2.3")
 
 
 if __name__ == "__main__":
