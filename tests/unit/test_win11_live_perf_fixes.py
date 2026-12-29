@@ -1484,7 +1484,12 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
                 mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
             )
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(
+                _load_cli_module(), "ROUND_EVAL_CASH_OUT_SETTLE_S", 0.0
+            ),
+        ):
             code, out, err = AgentPerfFixTest._run_agent(
                 self,
                 handler,
@@ -1625,7 +1630,7 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
                     ["--hud-dir", str(Path(tmp) / "hud")],
                     max_steps=4,
                 )
-            files = sorted(log_dir.glob("live_run_*.jsonl"))
+            files = sorted(log_dir.glob("*.jsonl"))
             self.assertEqual(len(files), 1, out + err)
             records = [
                 json.loads(line)

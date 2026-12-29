@@ -74,7 +74,8 @@ E.configure({ host = "127.0.0.1", port = 47830, fallback_path = "...",
               fallback_retry_backoff_s = 0.25,
               connect_timeout_s = 2.0,
               always_write_file = false })
-E.serialize_player_view(g)  -- PlayerView Lua table (g defaults to global G)
+E.serialize_player_view(g)  -- PlayerView Lua table (g defaults to global G;
+                            -- includes top-level round_eval_ready/win_verified side-channels)
 E.export_json(g)            -- compact JSON string
 E.push_once(g, now)         -- build + encode + push or atomic file fallback
 E.tick(g, now)              -- event-driven change detector (throttled)
@@ -96,6 +97,18 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   `0.0.0.0`, LAN IPs, hostnames, or `::1`) is rejected with `E.last_error` and
   leaves the previous loopback host unchanged; the socket layer also blocks
   connecting to a non-loopback `E.config.host` if mutated directly.
+- **Round-eval / true-win probes**: top-level `round_eval_ready` is a read-only
+  `pcall` probe (phase `round_eval`, `G.round_eval ~= nil`, event base queue
+  settled, `cash_out_button` present; never mutates `G`). `run.won` and
+  top-level `win_verified` are normalized: raw `G.GAME.won=true` on an Ante-8
+  boss loss becomes `false`/`false`, while a genuine win observed before
+  `game_over` or Endless `ante >= win_ante + 1` is latched as `true`.
+- **Diagnostic log**: `fsd_exporter_diag.log` (same mod dir / fallback dir) is
+  appended only on phase transitions or a 10s heartbeat (never per frame), with
+  `timestamp`, `phase`, `ante`, `round`, `fps`, `lua_kb`, and
+  `round_eval_ready`. It caps at 512KB with Windows-safe `.1` rotation (max 2
+  files), all `pcall`-protected and warning-only; a separate `pcall` tick in
+  `love.update` runs even if the main exporter tick errors.
 - **Delivery retry**: `_last_payload` is recorded only after delivery succeeds.
   If both TCP and the atomic JSON fallback fail, the unchanged payload is
   retried on the next `tick()` once the throttle interval allows.

@@ -69,6 +69,12 @@ def _managed_files(log_dir: Path) -> list[Path]:
     return sorted(log_dir.glob("live_run_*.jsonl"), key=lambda p: p.name)
 
 
+def _run_files(log_dir: Path) -> list[Path]:
+    if not log_dir.is_dir():
+        return []
+    return sorted(log_dir.glob("*.jsonl"), key=lambda p: p.name)
+
+
 class LiveLogRotatorCoreTest(unittest.TestCase):
     def test_defaults_and_gitignore_cover_artifacts_live_logs(self) -> None:
         self.assertEqual(DEFAULT_LIVE_LOG_DIR, Path("artifacts") / "live_logs")
@@ -183,24 +189,25 @@ class LiveLogRotatorCoreTest(unittest.TestCase):
     def test_size_cap_applies_to_single_active_file_after_append(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log_dir = Path(tmp) / "live_logs"
+            max_bytes = 900
             with LiveLogRotator(
                 log_dir,
                 max_files=20,
-                max_bytes=500,
+                max_bytes=max_bytes,
                 pid=4,
                 warn=lambda _msg: None,
                 timestamp=datetime(2026, 1, 6, tzinfo=UTC),
             ) as rotator:
                 assert rotator.path is not None
                 for step in range(1, 6):
-                    self.assertTrue(rotator.write_step(step=step, pad="z" * 180))
-                    self.assertLessEqual(rotator.path.stat().st_size, 500)
+                    self.assertTrue(rotator.write_step(step=step, pad="z" * 250))
+                    self.assertLessEqual(rotator.path.stat().st_size, max_bytes)
                 records = _read_jsonl(rotator.path)
                 self.assertEqual(records[-1]["step"], 5)
                 self.assertEqual(len(records), 1)
                 # An oversized single record is skipped without violating the cap.
-                self.assertFalse(rotator.write_step(step=6, pad="q" * 600))
-                self.assertLessEqual(rotator.path.stat().st_size, 500)
+                self.assertFalse(rotator.write_step(step=6, pad="q" * 1600))
+                self.assertLessEqual(rotator.path.stat().st_size, max_bytes)
 
     def test_deletion_failure_warns_only_and_logging_continues(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -579,7 +586,7 @@ class AgentLiveLogWiringTest(unittest.TestCase):
             with mock.patch.object(rotator_mod, "DEFAULT_LIVE_LOG_DIR", auto_dir):
                 code, combined, _sleeps = self._run_agent()
             self.assertEqual(code, 0, combined)
-            files = _managed_files(auto_dir)
+            files = _run_files(auto_dir)
             self.assertEqual(len(files), 1)
             records = _read_jsonl(files[0])
             refused = [r for r in records if r["event"] == "refused"]
@@ -621,7 +628,7 @@ class AgentLiveLogWiringTest(unittest.TestCase):
                 )
             self.assertEqual(code, 0, combined)
             self.assertFalse(auto_dir.exists())
-            self.assertEqual(_managed_files(auto_dir), [])
+            self.assertEqual(_run_files(auto_dir), [])
 
     def test_explicit_log_jsonl_keeps_original_path_and_no_rotation_takeover(self) -> None:
         import balatro_fsd.bridge.live_log_rotator as rotator_mod
@@ -635,7 +642,7 @@ class AgentLiveLogWiringTest(unittest.TestCase):
                 )
             self.assertEqual(code, 0, combined)
             self.assertFalse(auto_dir.exists())
-            self.assertEqual(_managed_files(auto_dir), [])
+            self.assertEqual(_run_files(auto_dir), [])
             self.assertTrue(explicit_path.is_file())
             records = _read_jsonl(explicit_path)
             self.assertGreaterEqual(len(records), 2)

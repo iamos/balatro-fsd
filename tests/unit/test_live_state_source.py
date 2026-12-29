@@ -144,8 +144,20 @@ class LiveStateSourceTest(unittest.TestCase):
         ):
             mapped = exporter_view_to_gamestate({"phase": phase}, {"won": False})
             self.assertEqual(mapped["state"], expected)
+        # Raw won on game_over is not a win (Ante-8 boss loss shares G.GAME.won).
         self.assertEqual(
             exporter_view_to_gamestate({"phase": "game_over"}, {"won": True})["state"],
+            "GAME_OVER",
+        )
+        self.assertEqual(
+            exporter_view_to_gamestate(
+                {
+                    "phase": "game_over",
+                    "run": {"won": True},
+                    "win_verified": True,
+                },
+                {"won": True},
+            )["state"],
             "GAME_WON",
         )
         self.assertEqual(

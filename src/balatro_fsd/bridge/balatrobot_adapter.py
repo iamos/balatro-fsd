@@ -214,15 +214,29 @@ def is_terminal_gamestate(
 def terminal_outcome_for_gamestate(
     gamestate: Mapping[str, Any] | None,
     snapshot: Mapping[str, Any] | None = None,
+    verified_win: bool = False,
 ) -> str | None:
-    """Return ``'win'``/``'loss'`` only for actual terminal raw states."""
+    """Return ``'win'``/``'loss'`` only for actual terminal raw states.
+
+    Raw ``GAME_OVER`` with ``won=true`` is not a win: vanilla/jackdaw sets
+    ``G.GAME.won`` for the boss of exactly ``win_ante`` before its game-over
+    check, so losing the Ante-8 boss also carries ``won=true``. Only an
+    explicit ``GAME_WON`` state or a caller-supplied/verified win latch
+    (``won`` observed before ``game_over`` or Ante-8 clear -> ante>=9) yields
+    ``'win'``.
+    """
     raw = raw_gamestate_state(gamestate)
     if raw == "GAME_WON":
         return "win"
     if raw == "GAME_OVER":
-        if isinstance(snapshot, Mapping) and bool(snapshot.get("won")):
-            return "win"
-        return "loss"
+        verified = bool(verified_win)
+        if isinstance(snapshot, Mapping):
+            if (
+                snapshot.get("win_verified") is True
+                or snapshot.get("verified_win") is True
+            ):
+                verified = True
+        return "win" if verified else "loss"
     return None
 
 
@@ -441,6 +455,7 @@ _PUBLIC_JOKER_ARITHMETIC_HINTS: dict[str, tuple[str, float]] = {
     "j_photograph": (JOKER_ARITHMETIC_CATEGORY_XMULT, 2.0),
     "j_baseball": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
     "j_bloodstone": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
+    "j_acrobat": (JOKER_ARITHMETIC_CATEGORY_XMULT, 3.0),
 }
 
 
@@ -1923,6 +1938,7 @@ def evaluate_joker_arithmetic(
     caller (deterministic tie behavior).
     """
     card = _as_mapping(joker)
+    key = _to_str(card.get("key"), "").strip()
     chips_val = max(0.0, _to_float(card.get("chips_val"), 0.0))
     mult_val = max(0.0, _to_float(card.get("mult_val"), 0.0))
     x_mult_val = max(1.0, _to_float(card.get("x_mult_val"), 1.0))
@@ -1932,17 +1948,32 @@ def evaluate_joker_arithmetic(
     ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
         edition, (0.0, 0.0, 1.0)
     )
+    acrobat_active = False
+    if key == "j_acrobat":
+        phase = _to_str(snapshot.get("phase"), "") if isinstance(snapshot, Mapping) else ""
+        hands_left_raw = (
+            snapshot.get("hands_left") if isinstance(snapshot, Mapping) else None
+        )
+        acrobat_active = (
+            phase == "selecting_hand"
+            and hands_left_raw is not None
+            and max(0, _to_int(hands_left_raw, 0)) <= 1
+        )
     if ed_chips > 0.0 and chips_val <= 0.0:
         chips_val = ed_chips
     if ed_mult > 0.0 and mult_val <= 0.0:
         mult_val = ed_mult
-    if ed_x > 1.0 and x_mult_val <= 1.0:
+    if key == "j_acrobat":
+        # Public scalar ability.extra=3 is Acrobat's last-hand xMult; it is
+        # active only while selecting a hand with hands_left <= 1, else neutral.
+        base_x = 3.0 if acrobat_active else 1.0
+        x_mult_val = base_x * (ed_x if ed_x > 1.0 else 1.0)
+    elif ed_x > 1.0 and x_mult_val <= 1.0:
         x_mult_val = ed_x
 
     explicit_signal = (
         chips_val > 1e-9 or mult_val > 1e-9 or x_mult_val > 1.0 + 1e-9
     )
-    key = _to_str(card.get("key"), "").strip()
     hint = _PUBLIC_JOKER_ARITHMETIC_HINTS.get(key)
     hint_channel: str | None = None
     if hint is not None:
@@ -1977,13 +2008,16 @@ def evaluate_joker_arithmetic(
                 mult_val = max(1.0, scaling_counter)
             hint_channel = hint_category
         elif hint_category == JOKER_ARITHMETIC_CATEGORY_XMULT and x_mult_val <= 1.0:
-            if is_scaling and scaling_counter > 1.0:
-                x_mult_val = scaling_counter
-            elif scaling_counter > 1.0:
-                x_mult_val = scaling_counter
-            elif hint_default > 1.0:
-                x_mult_val = hint_default
-            hint_channel = hint_category
+            if key == "j_acrobat" and not acrobat_active:
+                # Inactive Acrobat stays neutral (edition xMult still applies
+                # above when present); do not apply the x3 hint.
+                hint_channel = None
+            else:
+                if (is_scaling and scaling_counter > 1.0) or scaling_counter > 1.0:
+                    x_mult_val = scaling_counter
+                elif hint_default > 1.0:
+                    x_mult_val = hint_default
+                hint_channel = hint_category
         if hint_channel is not None and not explicit_signal:
             category = hint_channel
         elif x_mult_val > 1.0 + 1e-9:
@@ -2776,7 +2810,13 @@ class StateTranslator:
             fields[flag_key] = _to_bool(ability.get(flag_key), False)
         return fields
 
-    def _joker_functional_fields(self, card: Mapping[str, Any]) -> dict[str, Any]:
+    def _joker_functional_fields(
+        self,
+        card: Mapping[str, Any],
+        *,
+        phase: Any = None,
+        hands_left: Any = None,
+    ) -> dict[str, Any]:
         """Translate public joker functional stats mirroring balatro-core::extract.rs.
 
         Canonical aliases (top-level or ``fsd``/``extra``/``ability``) win when
@@ -2819,12 +2859,23 @@ class StateTranslator:
         )
         chips_val = max(0.0, raw_chips + ed_chips)
         mult_val = max(0.0, raw_mult + ed_mult)
-        x_mult_val = max(1.0, raw_x) * (ed_x if ed_x > 1.0 else 1.0)
+        if key == "j_acrobat":
+            # Public scalar ability.extra=3 is Acrobat's last-hand xMult,
+            # active only while selecting a hand with hands_left <= 1.
+            acrobat_active = (
+                _to_str(phase, "") == "selecting_hand"
+                and hands_left is not None
+                and max(0, _to_int(hands_left, 0)) <= 1
+            )
+            base_x = 3.0 if acrobat_active else 1.0
+            x_mult_val = base_x * (ed_x if ed_x > 1.0 else 1.0)
+        else:
+            x_mult_val = max(1.0, raw_x) * (ed_x if ed_x > 1.0 else 1.0)
         if direct_chips is not _SENTINEL:
             chips_val = _to_float(direct_chips, 0.0)
         if direct_mult is not _SENTINEL:
             mult_val = _to_float(direct_mult, 0.0)
-        if direct_x is not _SENTINEL:
+        if key != "j_acrobat" and direct_x is not _SENTINEL:
             x_mult_val = _to_float(direct_x, 1.0)
         if direct_scaling is not _SENTINEL:
             is_scaling = _to_bool(direct_scaling, False)
@@ -2873,7 +2924,14 @@ class StateTranslator:
             key,
         )
 
-    def _translate_joker(self, card: Any, index: int) -> dict[str, Any]:
+    def _translate_joker(
+        self,
+        card: Any,
+        index: int,
+        *,
+        phase: Any = None,
+        hands_left: Any = None,
+    ) -> dict[str, Any]:
         card_map = _as_mapping(card)
         state = _as_mapping(card_map.get("state"))
         hidden = _to_bool(_lookup(state, "hidden", default=_extra_lookup(card_map, "hidden")))
@@ -2912,7 +2970,9 @@ class StateTranslator:
             "debuffed": _to_bool(
                 _lookup(state, "debuff", "debuffed", default=_extra_lookup(card_map, "debuffed"))
             ),
-            **self._joker_functional_fields(card_map),
+            **self._joker_functional_fields(
+                card_map, phase=phase, hands_left=hands_left
+            ),
             "perish_tally": stickers["perish_tally"],
             **self._joker_ability_fields(card_map),
         }
@@ -3582,7 +3642,26 @@ class StateTranslator:
         boosters_area, boosters_raw = self._area(gamestate, "packs", "shop_boosters", "boosters")
         pack_area, pack_raw = self._area(gamestate, "pack", "pack_cards")
 
-        jokers = [self._translate_joker(card, i) for i, card in enumerate(jokers_raw)]
+        hands_left_value = max(
+            0,
+            _to_int(
+                _lookup(
+                    round_info,
+                    "hands_left",
+                    default=_lookup(gamestate, "hands_left", default=0),
+                ),
+                0,
+            ),
+        )
+        jokers = [
+            self._translate_joker(
+                card,
+                i,
+                phase=phase,
+                hands_left=hands_left_value,
+            )
+            for i, card in enumerate(jokers_raw)
+        ]
         consumables = [
             self._translate_consumable(card, i) for i, card in enumerate(consumables_raw)
         ]
@@ -3773,17 +3852,7 @@ class StateTranslator:
                 ),
                 5,
             ),
-            "hands_left": max(
-                0,
-                _to_int(
-                    _lookup(
-                        round_info,
-                        "hands_left",
-                        default=_lookup(gamestate, "hands_left", default=0),
-                    ),
-                    0,
-                ),
-            ),
+            "hands_left": hands_left_value,
             "discards_left": max(
                 0,
                 _to_int(

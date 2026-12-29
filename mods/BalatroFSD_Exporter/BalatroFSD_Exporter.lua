@@ -73,7 +73,10 @@ E.stats = E.stats or {
     fallback_writes = 0,
     fallback_errors = 0,
     payload_errors = 0,
+    diag_writes = 0,
+    diag_errors = 0,
 }
+E._verified_win = false
 
 E._socket = nil
 E._socket_module = nil
@@ -611,6 +614,7 @@ local function reset_card_ids(g)
         E._run_ref = game
         E._card_ids = setmetatable({}, { __mode = "k" })
         E._card_id_next = nil
+        E._verified_win = false
         clear_section_caches()
     end
 end
@@ -1450,6 +1454,123 @@ local function current_phase(g)
     return phase
 end
 
+local function event_queue_settled(queue)
+    if not is_table(queue) then
+        return false
+    end
+    for i = 1, #queue do
+        local event = queue[i]
+        if event ~= nil then
+            if not (is_table(event) and event.complete == true) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+local function ui_has_cash_out_button(g)
+    local ok, found = pcall(function()
+        local round_eval = is_table(g) and g.round_eval or nil
+        if is_table(round_eval) then
+            if round_eval.cash_out_button ~= nil then
+                return true
+            end
+            if type(round_eval.get_UIE_by_ID) == "function" then
+                if round_eval:get_UIE_by_ID("cash_out_button") ~= nil then
+                    return true
+                end
+            end
+        end
+        local ui = is_table(g) and g.I or nil
+        local boxes = is_table(ui) and ui.UIBOX or nil
+        if is_table(boxes) then
+            for i = 1, #boxes do
+                local box = boxes[i]
+                if is_table(box) and type(box.get_UIE_by_ID) == "function" then
+                    if box:get_UIE_by_ID("cash_out_button") ~= nil then
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end)
+    return ok and found == true
+end
+
+-- Read-only public readiness probe for the round-evaluation cash-out screen.
+-- True only when the phase is round_eval, G.round_eval exists, the base event
+-- queue is empty/settled (all delayed add_round_eval_row events finished), and
+-- the cash_out_button has materialized. Never mutates G.
+local function round_eval_ready(g, phase)
+    if phase ~= "round_eval" or not is_table(g) then
+        return false
+    end
+    local ok, ready = pcall(function()
+        if g.round_eval == nil then
+            return false
+        end
+        if g.STATE_COMPLETE == false then
+            return false
+        end
+        local controller = g.CONTROLLER
+        if is_table(controller) and controller.locked == true then
+            return false
+        end
+        local em = g.E_MANAGER
+        local queues = is_table(em) and em.queues or nil
+        local base = is_table(queues) and queues.base or nil
+        if not event_queue_settled(base) then
+            return false
+        end
+        return ui_has_cash_out_button(g)
+    end)
+    return ok and ready == true
+end
+
+-- Live true-win normalization. Vanilla/jackdaw sets G.GAME.won for the boss
+-- of exactly win_ante before checking game-over, so an Ante-8 boss loss also
+-- carries G.GAME.won=true. A genuine win is latched only when raw won was seen
+-- while the run was still active (before game_over) or when the run reached
+-- Endless (ante >= win_ante + 1). On game_over without such a latch the run is
+-- reported as not won.
+local function update_verified_win(g, phase)
+    local game = is_table(g) and g.GAME or {}
+    if game.won ~= true then
+        E._verified_win = false
+        return false
+    end
+    if phase ~= "game_over" then
+        E._verified_win = true
+        return true
+    end
+    if E._verified_win == true then
+        return true
+    end
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local ante = number_or(rr.ante, number_or(game.ante, 1))
+    local win_ante = number_or(game.win_ante, 8)
+    if ante >= win_ante + 1 then
+        E._verified_win = true
+        return true
+    end
+    return false
+end
+
+-- ---------------------------------------------------------------------------
+-- Diagnostic log (phase transitions / 10s heartbeat; bounded, pcall-safe)
+-- ---------------------------------------------------------------------------
+
+E.DIAG_LOG_FILENAME = "fsd_exporter_diag.log"
+E.DIAG_LOG_BACKUP_SUFFIX = ".1"
+E.DIAG_LOG_MAX_BYTES = 512 * 1024
+E.DIAG_LOG_MAX_FILES = 2
+E.DIAG_HEARTBEAT_S = 10.0
+E._diag_last_phase = nil
+E._diag_last_write_t = nil
+E.diag_last_error = nil
+
 local DECK_NAME_TO_KEY = {
     RED = "b_red",
     BLUE = "b_blue",
@@ -1541,7 +1662,7 @@ local function optional_string_field(value)
     return nil
 end
 
-local function build_run(g)
+local function build_run(g, phase, verified_win)
     local game = is_table(g) and g.GAME or {}
     local out = new_object()
     out.back = selected_back_key(g)
@@ -1552,7 +1673,7 @@ local function build_run(g)
     end
     out.challenge = type(challenge) == "string" and challenge ~= "" and challenge or JSON_NULL
     out.win_ante = finite_or(number_or(game.win_ante, 8), 8)
-    out.won = game.won == true
+    out.won = verified_win == true
     return out
 end
 
@@ -1962,10 +2083,15 @@ local function fingerprint_state(g)
             parts[#parts + 1] = key .. "=" .. fp_scalar(value)
         end
     end
+    local phase = current_phase(g)
     add("state", g.STATE)
-    add("phase", current_phase(g))
+    add("phase", phase)
     add("states", tostring(g.STATES))
     add("states_map", g.STATES)
+    add("state_complete", g.STATE_COMPLETE)
+    add("controller_locked", is_table(g.CONTROLLER) and g.CONTROLLER.locked or nil)
+    add("round_eval_ready", round_eval_ready(g, phase) and "1" or "0")
+    add("verified_win", E._verified_win == true and "1" or "0")
     local game = is_table(g.GAME) and g.GAME or {}
     local cr = is_table(game.current_round) and game.current_round or {}
     local rr = is_table(game.round_resets) and game.round_resets or {}
@@ -2216,27 +2342,32 @@ local function build_hands_cached(g)
     return value
 end
 
-local function run_cache_key(g)
+local function run_cache_key(g, phase, verified_win)
     local game = is_table(g) and g.GAME or {}
     local challenge = game.challenge
     if is_table(challenge) then
         challenge = challenge.id or challenge.key
     end
+    local rr = is_table(game.round_resets) and game.round_resets or {}
     return table.concat({
         selected_back_key(g),
         fp_scalar(stake_level(g)),
         fp_scalar(challenge),
         fp_scalar(game.win_ante),
         fp_scalar(game.won),
+        fp_scalar(phase),
+        fp_scalar(rr.ante),
+        fp_scalar(game.ante),
+        verified_win == true and "1" or "0",
     }, "\1")
 end
 
-local function build_run_cached(g)
-    local key = run_cache_key(g)
+local function build_run_cached(g, phase, verified_win)
+    local key = run_cache_key(g, phase, verified_win)
     if E._run_cache_key == key and E._run_cache_value ~= nil then
         return E._run_cache_value
     end
-    local value = build_run(g)
+    local value = build_run(g, phase, verified_win)
     E._run_cache_key = key
     E._run_cache_value = value
     return value
@@ -2294,11 +2425,14 @@ function E.serialize_player_view(g)
     g = g or G
     reset_card_ids(g)
     local phase = current_phase(g)
+    local verified_win = update_verified_win(g, phase)
     local game = is_table(g) and g.GAME or {}
     local out = new_object()
     out.format = E.PLAYER_VIEW_FORMAT
     out.phase = phase
-    out.run = build_run_cached(g)
+    out.run = build_run_cached(g, phase, verified_win)
+    out.round_eval_ready = round_eval_ready(g, phase)
+    out.win_verified = verified_win
     out.game = build_game(g, phase)
     out.current_round = build_current_round(g, phase)
     out.blind = build_blind(g)
@@ -2397,6 +2531,13 @@ function E.configure(opts)
             E._mod_dir = opts.mod_dir
         else
             E._mod_dir = nil
+        end
+    end
+    if opts.diag_log_path ~= nil then
+        if type(opts.diag_log_path) == "string" and opts.diag_log_path ~= "" then
+            E.config.diag_log_path = opts.diag_log_path
+        else
+            E.config.diag_log_path = nil
         end
     end
     return E.config
@@ -3040,6 +3181,217 @@ local function now_seconds()
     return 0
 end
 
+local function diag_log_path()
+    if type(E.config.diag_log_path) == "string" and E.config.diag_log_path ~= "" then
+        return E.config.diag_log_path
+    end
+    local dir = resolve_mod_dir()
+    if dir ~= nil then
+        return dir .. E.DIAG_LOG_FILENAME
+    end
+    local fallback = E.fallback_path()
+    if type(fallback) == "string" and fallback ~= "" then
+        local parent = fallback:match("^(.*[/\\])")
+        if parent ~= nil and parent ~= "" then
+            return parent .. E.DIAG_LOG_FILENAME
+        end
+    end
+    return nil
+end
+
+local function diag_warn(message)
+    local text = tostring(message or "diag error")
+    if E.diag_last_error == text then
+        return
+    end
+    E.diag_last_error = text
+    pcall(print, "[BalatroFSD_Exporter] diag warning: " .. text)
+end
+
+local function diag_rotate(path)
+    local backup = path .. E.DIAG_LOG_BACKUP_SUFFIX
+    if path_exists(backup) then
+        pcall(os.remove, backup)
+    end
+    if path_exists(path) then
+        local moved = safe_rename(path, backup)
+        if not moved then
+            pcall(function()
+                local fh = io.open(path, "wb")
+                if fh then
+                    pcall(function() fh:close() end)
+                end
+            end)
+        end
+    end
+end
+
+local function diag_write_line(path, line)
+    if type(path) ~= "string" or path == "" then
+        return false, "no diag path"
+    end
+    local ok, err = pcall(function()
+        local line_bytes = #line
+        if line_bytes > E.DIAG_LOG_MAX_BYTES then
+            error("diag line exceeds max bytes")
+        end
+        local size = 0
+        local probe = io.open(path, "rb")
+        if probe then
+            local p_ok, p_size = pcall(function()
+                probe:seek("end")
+                return probe:seek() or 0
+            end)
+            pcall(function() probe:close() end)
+            if p_ok and type(p_size) == "number" then
+                size = p_size
+            end
+        end
+        if size + line_bytes > E.DIAG_LOG_MAX_BYTES then
+            diag_rotate(path)
+            local check = io.open(path, "rb")
+            if check then
+                local c_ok, c_size = pcall(function()
+                    check:seek("end")
+                    return check:seek() or 0
+                end)
+                pcall(function() check:close() end)
+                if c_ok and type(c_size) == "number" and c_size + line_bytes > E.DIAG_LOG_MAX_BYTES then
+                    error("diag rotation could not enforce max bytes")
+                end
+            end
+            size = 0
+        end
+        local fh, open_err = io.open(path, "ab")
+        if not fh then
+            error("open: " .. tostring(open_err))
+        end
+        local write_ok, write_res = pcall(function()
+            return fh:write(line)
+        end)
+        pcall(function() fh:flush() end)
+        pcall(function() fh:close() end)
+        if not write_ok or not write_res then
+            error("write: " .. tostring(write_res))
+        end
+        E.stats.diag_writes = (E.stats.diag_writes or 0) + 1
+        return true
+    end)
+    if not ok then
+        E.stats.diag_errors = (E.stats.diag_errors or 0) + 1
+        diag_warn(err)
+        return false, err
+    end
+    E.diag_last_error = nil
+    return true, nil
+end
+
+local function diag_timestamp()
+    local ok, stamp = pcall(function()
+        return os.date("!%Y-%m-%dT%H:%M:%SZ")
+    end)
+    if ok and type(stamp) == "string" and stamp ~= "" then
+        return stamp
+    end
+    return tostring(os.time and os.time() or 0)
+end
+
+local function diag_fps()
+    local ok, value = pcall(function()
+        if love and love.timer then
+            if type(love.timer.getFPS) == "function" then
+                local fps = love.timer.getFPS()
+                if type(fps) == "number" then
+                    return fps
+                end
+            end
+            if type(love.timer.getDelta) == "function" then
+                local delta = love.timer.getDelta()
+                if type(delta) == "number" and delta > 0 then
+                    return 1.0 / delta
+                end
+            end
+        end
+        return 0
+    end)
+    if ok and type(value) == "number" and value == value then
+        return math.max(0, value)
+    end
+    return 0
+end
+
+local function diag_lua_kb()
+    local ok, kb = pcall(function()
+        return collectgarbage("count")
+    end)
+    if ok and type(kb) == "number" and kb == kb then
+        return kb
+    end
+    return 0
+end
+
+function E.write_diag_record(g, phase, now)
+    local root = g or G
+    if not is_table(root) then
+        return false
+    end
+    local path = diag_log_path()
+    if path == nil then
+        return false
+    end
+    phase = phase or current_phase(root)
+    local game = is_table(root.GAME) and root.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local ante = finite_or(number_or(rr.ante, number_or(game.ante, 1)), 1)
+    local round_num = finite_or(number_or(game.round, 0), 0)
+    local record = {
+        timestamp = diag_timestamp(),
+        phase = phase,
+        ante = ante,
+        round = round_num,
+        fps = diag_fps(),
+        lua_kb = diag_lua_kb(),
+        round_eval_ready = round_eval_ready(root, phase),
+    }
+    local ok_encode, line = pcall(function()
+        return E.encode_json(record) .. "\n"
+    end)
+    if not ok_encode or type(line) ~= "string" then
+        E.stats.diag_errors = (E.stats.diag_errors or 0) + 1
+        diag_warn(line or "encode failed")
+        return false
+    end
+    return diag_write_line(path, line)
+end
+
+function E.diag_tick(g, now)
+    local root = g or G
+    if not is_table(root) then
+        return false
+    end
+    now = now or now_seconds()
+    local ok_phase, phase = pcall(current_phase, root)
+    if not ok_phase or type(phase) ~= "string" then
+        return false
+    end
+    local first = E._diag_last_phase == nil
+    local phase_changed = (not first) and phase ~= E._diag_last_phase
+    local heartbeat = E._diag_last_write_t ~= nil
+        and (now - E._diag_last_write_t) >= E.DIAG_HEARTBEAT_S
+    if not (first or phase_changed or heartbeat) then
+        return false
+    end
+    local ok_write, wrote = pcall(E.write_diag_record, root, phase, now)
+    E._diag_last_phase = phase
+    E._diag_last_write_t = now
+    if not ok_write then
+        E.stats.diag_errors = (E.stats.diag_errors or 0) + 1
+        diag_warn(wrote)
+        return false
+    end
+    return wrote == true
+end
+
 function E.tick(g, now)
     if E.config.enabled ~= true then
         return false
@@ -3137,6 +3489,7 @@ function E.install_hooks()
     love.update = function(dt, ...)
         prev_update(dt, ...)
         pcall(E.tick)
+        pcall(E.diag_tick)
     end
     return true
 end
@@ -3149,11 +3502,17 @@ function E.reset()
         fallback_writes = 0,
         fallback_errors = 0,
         payload_errors = 0,
+        diag_writes = 0,
+        diag_errors = 0,
     }
     E.reset_transport()
     E._card_ids = setmetatable({}, { __mode = "k" })
     E._card_id_next = nil
     E._run_ref = nil
+    E._verified_win = false
+    E._diag_last_phase = nil
+    E._diag_last_write_t = nil
+    E.diag_last_error = nil
     E.last_error = nil
 end
 
