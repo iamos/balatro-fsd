@@ -321,6 +321,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--v41-adapter-lr-mult",
+        type=float,
+        default=1.0,
+        help=(
+            "Optimizer LR multiplier for v41_cls_readout_* and new_feat_* adapter "
+            "parameters (default 1.0 = shared; V41 uses 5.0 = 7.5e-6 at base 1.5e-6)."
+        ),
+    )
+    parser.add_argument(
         "--use-mc-pwin-advantage",
         action="store_true",
         help=(

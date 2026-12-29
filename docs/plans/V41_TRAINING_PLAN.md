@@ -43,6 +43,7 @@ Passed directly to `scripts/run_v32a_converge.py`:
 - `--v41-cls-readout-init-std 0.0`
 - `--use-v41-new-feature-adapter`
 - `--v41-new-feature-init-std 0.01`
+- `--v41-adapter-lr-mult 5.0` (differential LR for `v41_cls_readout_ln.*`, `v41_cls_readout_proj.*`, `new_feat_global_proj.*`, `new_feat_group_projs.*`: `5.0 × 1.5e-6 = 7.5e-6`, aligned with `skip_lr_mult=5.0`)
 
 ### Decision 4 — Phase 1 Short KL Anchor Decay (Pilot Only)
 - `kl_kickstart_steps` in `ppo_trainer.py` counts **environment steps** (`kl_kickstart_steps_done += buffer.size` per cycle, where `rollout_steps = 32768`).
@@ -133,6 +134,8 @@ PYTHONPATH=src CUDA_VISIBLE_DEVICES="" "$TORCH_PY" scripts/run_v41.py \
   --out-dir artifacts/v41_run
 
 # 2. Verify artifacts/v41_run/pilot/pilot_report.md (all 11 metrics), then main (block mode, KL 0.0)
+#    Note: --v41-adapter-lr-mult 5.0 (7.5e-6 at base 1.5e-6) is injected automatically.
+#    Optional: --neural-gate-mode {warn,block,off} overrides main's default 'block'.
 PYTHONPATH=src CUDA_VISIBLE_DEVICES="" "$TORCH_PY" scripts/run_v41.py \
   --mode main \
   --out-dir artifacts/v41_run \

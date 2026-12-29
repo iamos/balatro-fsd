@@ -56,6 +56,7 @@ DEFAULT_OBS_VERSION = "v11_zero_drop_p2"
 DEFAULT_PHYSICS_SUMMARY_VERSION = 2
 DEFAULT_V41_CLS_READOUT_INIT_STD = 0.0
 DEFAULT_V41_NEW_FEATURE_INIT_STD = 0.01
+DEFAULT_V41_ADAPTER_LR_MULT = 5.0
 
 DEFAULT_ROLLOUT_STEPS = 32768
 DEFAULT_PILOT_SEGMENTS = 2
@@ -248,6 +249,8 @@ def _common_v41_converge_flags(
         str(int(DEFAULT_FDR_MAX_REPLAYS)),
         "--pwin-calib-mask-fdr-replay",
         "--allow-physics-summary-v1-to-v2-warmstart",
+        "--v41-adapter-lr-mult",
+        repr(float(DEFAULT_V41_ADAPTER_LR_MULT)),
         "--exit-coef",
         "0.0",
         "--exit-coef-final",
@@ -382,10 +385,15 @@ def build_main_cmd(
     max_segments: int = DEFAULT_MAIN_SEGMENTS,
     cycles_per_segment: int = DEFAULT_CYCLES_PER_SEGMENT,
     pilot_segments: int = DEFAULT_PILOT_SEGMENTS,
+    neural_gate_mode: str = "block",
     python_exe: str | None = None,
     preset: str = DEFAULT_PRESET,
 ) -> list[str]:
-    """Build the V41 main command (`--neural-gate-mode block`, KL strictly OFF)."""
+    """Build the V41 main command (default ``--neural-gate-mode block``, KL strictly OFF)."""
+    if neural_gate_mode not in ("warn", "block", "off"):
+        raise ValueError(
+            f"invalid neural_gate_mode {neural_gate_mode!r}; expected warn/block/off"
+        )
     py = python_exe or resolve_python()
     base = out_dir.rstrip("/")
     pilot_ckpt = f"{base}/pilot/entity_token_v41_pilot_seg{int(pilot_segments)}.pt"
@@ -401,7 +409,7 @@ def build_main_cmd(
         start_segment=1,
         end_segment=int(max_segments),
         cycles_per_segment=int(cycles_per_segment),
-        neural_gate_mode="block",
+        neural_gate_mode=str(neural_gate_mode),
         kl_beta0=0.0,
         kl_kickstart_steps=0,
         preset=preset,
@@ -844,6 +852,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-segments", type=int, default=None)
     p.add_argument("--cycles-per-segment", type=int, default=DEFAULT_CYCLES_PER_SEGMENT)
     p.add_argument("--preset", default=DEFAULT_PRESET)
+    p.add_argument(
+        "--neural-gate-mode",
+        choices=["warn", "block", "off"],
+        default=None,
+        help=(
+            "Optional override for --mode main neural gate mode "
+            "(default: 'block' when omitted; pilot always uses 'warn')."
+        ),
+    )
     p.add_argument("--allow-from-scratch", action="store_true", default=False)
     p.add_argument("--skip-sha-check", action="store_true", default=False)
     p.add_argument("--eval-checkpoint", default=None)
@@ -865,12 +882,16 @@ def main(argv: list[str] | None = None) -> int:
         cycles_per_segment=args.cycles_per_segment,
         preset=args.preset,
     )
+    main_gate_mode = (
+        str(args.neural_gate_mode) if args.neural_gate_mode is not None else "block"
+    )
     main_cmd = build_main_cmd(
         base_checkpoint=None if args.mode == "dry-run" else (args.base_checkpoint if args.base_checkpoint != V40_CANDIDATE_PATH else None),
         out_dir=args.out_dir,
         max_segments=main_segs,
         cycles_per_segment=args.cycles_per_segment,
         pilot_segments=DEFAULT_PILOT_SEGMENTS,
+        neural_gate_mode=main_gate_mode,
         preset=args.preset,
     )
 
