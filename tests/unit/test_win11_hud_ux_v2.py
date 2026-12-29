@@ -1,0 +1,1095 @@
+"""CPU-only tests for Win11 HUD UX v2 (stale clear, status badges, clickable controls)."""
+
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+from typing import Any
+
+try:
+    from lupa import LuaRuntime  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - optional runtime
+    LuaRuntime = None  # type: ignore[assignment,misc]
+
+REPO = Path(__file__).resolve().parents[2]
+HUD_LUA = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+HAS_LUPA = LuaRuntime is not None
+
+STATE_PATH = "M:/hud/fsd_hud_state.json"
+CONTROL_PATH = "M:/hud/fsd_hud_control.json"
+LAUNCH_LOG_PATH = "M:/hud/fsd_hud_launch.log"
+WALL_NOW = 1700000000
+
+
+def _lua_table(lua: Any, value: Any) -> Any:
+    if isinstance(value, dict):
+        table = lua.table()
+        for key, item in value.items():
+            if item is None:
+                continue
+            table[key] = _lua_table(lua, item)
+        return table
+    if isinstance(value, (list, tuple)):
+        table = lua.table()
+        for index, item in enumerate(value, 1):
+            if item is None:
+                continue
+            table[index] = _lua_table(lua, item)
+        return table
+    return value
+
+
+def _py_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _py_value(v) for k, v in value.items()}
+    try:
+        keys = list(value.keys())
+    except Exception:
+        return value
+    if keys and all(isinstance(k, int) for k in keys) and sorted(keys) == list(
+        range(1, len(keys) + 1)
+    ):
+        return [_py_value(value[i]) for i in range(1, len(keys) + 1)]
+    return {str(k): _py_value(value[k]) for k in keys}
+
+
+def _load_hud():
+    """Load BalatroFSD_HUD.lua with mocked love (graphics/mouse/key) and file IO."""
+    if LuaRuntime is None:
+        raise unittest.SkipTest("lupa unavailable")
+    source = HUD_LUA.read_text(encoding="utf-8")
+    lua = LuaRuntime(unpack_returned_tuples=True)
+    lua.execute(
+        f"""
+MOCK_FILES = {{}}
+MOCK_WRITES = {{}}
+MOCK_TEXT = {{}}
+MOCK_RECTS = {{}}
+MOCK_UNDERLYING_PRESSES = {{}}
+MOCK_UNDERLYING_RELEASES = {{}}
+MOCK_UNDERLYING_KEYS = {{}}
+MOCK_TIME = 100.0
+MOCK_WALL_TIME = {WALL_NOW}
+MOCK_SCREEN_W = 1280
+MOCK_SCREEN_H = 720
+CUR_R, CUR_G, CUR_B, CUR_A = 1, 1, 1, 1
+local real_os = os
+local function make_write_handle(path)
+  return {{
+    write = function(self, data)
+      local arr = MOCK_WRITES[path]
+      if not arr then
+        arr = {{}}
+        MOCK_WRITES[path] = arr
+      end
+      arr[#arr + 1] = tostring(data)
+    end,
+    close = function(self) end,
+  }}
+end
+os = {{
+  time = function() return MOCK_WALL_TIME end,
+  date = real_os.date,
+  difftime = real_os.difftime,
+  getenv = function(name) return nil end,
+  execute = function(cmd) return 0 end,
+  rename = function(a, b)
+    local arr = MOCK_WRITES[a]
+    if arr then
+      MOCK_FILES[b] = table.concat(arr)
+    end
+    return true
+  end,
+  remove = function(path)
+    MOCK_FILES[path] = nil
+    return true
+  end,
+}}
+io = {{
+  open = function(path, mode)
+    if mode == "rb" then
+      local data = MOCK_FILES[path]
+      if data == nil then return nil end
+      return {{
+        read = function(self, n) return data end,
+        close = function(self) end,
+      }}
+    end
+    if mode == "wb" then
+      MOCK_WRITES[path] = {{}}
+      return make_write_handle(path)
+    end
+    if mode == "ab" then
+      if not MOCK_WRITES[path] then MOCK_WRITES[path] = {{}} end
+      return make_write_handle(path)
+    end
+    return nil
+  end,
+}}
+package = {{ config = "/" }}
+SMODS = nil
+json = nil
+G = nil
+MOCK_FONT = {{
+  getWidth = function(self, s) return #tostring(s or "") * 8 end,
+  getHeight = function(self) return 14 end,
+}}
+love = {{
+  timer = {{ getTime = function() return MOCK_TIME end }},
+  graphics = {{
+    getDimensions = function() return MOCK_SCREEN_W, MOCK_SCREEN_H end,
+    getColor = function() return CUR_R, CUR_G, CUR_B, CUR_A end,
+    setColor = function(r, g, b, a)
+      CUR_R, CUR_G, CUR_B, CUR_A = r or 1, g or 1, b or 1, a or 1
+    end,
+    getFont = function() return MOCK_FONT end,
+    setFont = function(f) end,
+    setLineWidth = function(w) end,
+    print = function(text, x, y)
+      MOCK_TEXT[#MOCK_TEXT + 1] = {{
+        text = tostring(text),
+        x = x,
+        y = y,
+        r = CUR_R,
+        g = CUR_G,
+        b = CUR_B,
+        a = CUR_A,
+      }}
+    end,
+    printf = function(text, x, y, limit, align)
+      MOCK_TEXT[#MOCK_TEXT + 1] = {{
+        text = tostring(text),
+        x = x,
+        y = y,
+        r = CUR_R,
+        g = CUR_G,
+        b = CUR_B,
+        a = CUR_A,
+      }}
+    end,
+    rectangle = function(mode, x, y, w, h, rx, ry)
+      MOCK_RECTS[#MOCK_RECTS + 1] = {{
+        mode = mode,
+        x = x,
+        y = y,
+        w = w,
+        h = h,
+        r = CUR_R,
+        g = CUR_G,
+        b = CUR_B,
+        a = CUR_A,
+      }}
+    end,
+    circle = function() end,
+  }},
+  update = function(dt) end,
+  draw = function(...) end,
+  keypressed = function(key)
+    MOCK_UNDERLYING_KEYS[#MOCK_UNDERLYING_KEYS + 1] = tostring(key)
+  end,
+  mousepressed = function(x, y, b)
+    MOCK_UNDERLYING_PRESSES[#MOCK_UNDERLYING_PRESSES + 1] = {{ x, y, b }}
+  end,
+  mousemoved = function(x, y) end,
+  mousereleased = function(x, y, b)
+    MOCK_UNDERLYING_RELEASES[#MOCK_UNDERLYING_RELEASES + 1] = {{ x, y, b }}
+  end,
+}}
+"""
+    )
+    lua.execute(source)
+    lua.execute("BalatroFSD_HUD._mod_dir = 'M:/hud/'")
+    return lua
+
+
+def _reset_mock(lua: Any) -> None:
+    g = lua.globals()
+    for name in (
+        "MOCK_TEXT",
+        "MOCK_RECTS",
+        "MOCK_UNDERLYING_PRESSES",
+        "MOCK_UNDERLYING_RELEASES",
+        "MOCK_UNDERLYING_KEYS",
+    ):
+        g[name] = lua.table()
+
+
+def _write_file(lua: Any, path: str, content: str) -> None:
+    lua.globals().MOCK_FILES[path] = content
+
+
+def _set_state(lua: Any, payload: dict[str, Any], path: str = STATE_PATH) -> None:
+    _write_file(lua, path, json.dumps(payload))
+
+
+def _poll(lua: Any, *, now_s: float | None = None, wall: int | None = None) -> None:
+    if now_s is not None:
+        lua.globals().MOCK_TIME = now_s
+    if wall is not None:
+        lua.globals().MOCK_WALL_TIME = wall
+    lua.execute("BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()")
+
+
+def _draw(lua: Any, *, now_s: float | None = None, wall: int | None = None) -> None:
+    if now_s is not None:
+        lua.globals().MOCK_TIME = now_s
+    if wall is not None:
+        lua.globals().MOCK_WALL_TIME = wall
+    _reset_mock(lua)
+    lua.eval("function() love.draw() end")()
+
+
+def _texts(lua: Any) -> list[dict[str, Any]]:
+    table = lua.globals().MOCK_TEXT
+    out: list[dict[str, Any]] = []
+    for index in range(1, len(table) + 1):
+        row = table[index]
+        out.append(
+            {
+                "text": str(row["text"]),
+                "x": float(row["x"]),
+                "y": float(row["y"]),
+                "r": float(row["r"]),
+                "g": float(row["g"]),
+                "b": float(row["b"]),
+                "a": float(row["a"]),
+            }
+        )
+    return out
+
+
+def _joined_text(lua: Any) -> str:
+    return "\n".join(item["text"] for item in _texts(lua))
+
+
+def _buttons(lua: Any) -> list[dict[str, Any]]:
+    table = lua.globals().BalatroFSD_HUD.ui.buttons
+    out: list[dict[str, Any]] = []
+    if table is None:
+        return out
+    for index in range(1, len(table) + 1):
+        row = table[index]
+        color = [float(row["color"][i]) for i in range(1, 4)]
+        out.append(
+            {
+                "key": str(row["key"]),
+                "label": str(row["label"]),
+                "active": bool(row["active"]),
+                "x": float(row["x"]),
+                "y": float(row["y"]),
+                "w": float(row["w"]),
+                "h": float(row["h"]),
+                "color": color,
+            }
+        )
+    return out
+
+
+def _button_map(lua: Any) -> dict[str, dict[str, Any]]:
+    return {button["key"]: button for button in _buttons(lua)}
+
+
+def _click(lua: Any, x: float, y: float, button: int = 1) -> None:
+    love = lua.globals().love
+    love.mousepressed(x, y, button)
+    love.mousereleased(x, y, button)
+
+
+def _click_button(lua: Any, key: str) -> None:
+    button = _button_map(lua)[key]
+    _click(lua, button["x"] + button["w"] * 0.5, button["y"] + button["h"] * 0.5, 1)
+
+
+def _underlying_presses(lua: Any) -> list[list[Any]]:
+    table = lua.globals().MOCK_UNDERLYING_PRESSES
+    out: list[list[Any]] = []
+    for index in range(1, len(table) + 1):
+        row = table[index]
+        out.append([row[1], row[2], row[3]])
+    return out
+
+
+def _underlying_releases(lua: Any) -> list[list[Any]]:
+    table = lua.globals().MOCK_UNDERLYING_RELEASES
+    out: list[list[Any]] = []
+    for index in range(1, len(table) + 1):
+        row = table[index]
+        out.append([row[1], row[2], row[3]])
+    return out
+
+
+def _control(lua: Any) -> dict[str, Any]:
+    raw = lua.globals().MOCK_FILES[CONTROL_PATH]
+    return json.loads(str(raw)) if raw else {}
+
+
+def _base_state(**overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": "RUNNING",
+        "step": 7,
+        "p_win": 0.42,
+        "last_action": "Discard AH 8H 6S 6H 4S",
+        "action_kind": "discard",
+        "action_label": "Discard AH 8H 6S 6H 4S",
+        "target_area": "hand",
+        "target_indices": [0, 1, 2, 3, 4],
+        "top_candidates": [
+            {"label": "Discard 5 low", "prob": 0.31},
+            {"label": "Play Pair", "prob": 0.27},
+        ],
+        "phase": "selecting_hand",
+        "ante": 3,
+        "round": 7,
+        "hands_left": 3,
+        "discards_left": 2,
+        "hand_cards": ["KS", "QH", "10S", "10H", "9C", "9D", "8C", "5D"],
+        "wins": 0,
+        "losses": 45,
+        "auto_restart": True,
+        "paused": False,
+        "inference_ms": 41.0,
+        "review_status": "idle",
+        "updated_at": WALL_NOW,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def _eval_rows(lua: Any, state: dict[str, Any], ctx: dict[str, Any]):
+    fn = lua.eval(
+        "function(s, c) local r = BalatroFSD_HUD._evaluate_action_rows(s, c); "
+        "return r.clear, r.reason, r.reset_run, r.guidance, r.age, r.mismatch_field end"
+    )
+    return fn(_lua_table(lua, state), _lua_table(lua, ctx))
+
+
+def _badge(lua: Any, state: dict[str, Any], control: dict[str, Any], ctx: dict[str, Any]):
+    fn = lua.eval(
+        "function(s, c, x) local b = BalatroFSD_HUD._resolve_status_badge(s, c, x); "
+        "return b.key, b.label, b.r, b.g, b.b, b.pacing, b.active_run end"
+    )
+    return fn(_lua_table(lua, state), _lua_table(lua, control), _lua_table(lua, ctx))
+
+
+@unittest.skipUnless(HAS_LUPA, "lupa unavailable")
+class Win11HudUxV2Test(unittest.TestCase):
+    def test_disconnected_clears_now_top_and_resets_run_values(self) -> None:
+        lua = _load_hud()
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertIn("Discard 5 low", text)
+        self.assertIn("W0/L45", text)
+        self.assertIn("A3 R7", text)
+
+        # Agent disconnects but state file still carries old run/action fields.
+        _set_state(lua, _base_state(status="DISCONNECTED", updated_at=WALL_NOW + 1))
+        _poll(lua, now_s=101.0, wall=WALL_NOW + 1)
+        _draw(lua, now_s=101.1, wall=WALL_NOW + 1)
+        text = _joined_text(lua)
+        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertNotIn("Discard 5 low", text)
+        self.assertNotIn("W0/L45", text)
+        self.assertNotIn("A3 R7", text)
+        self.assertNotIn("Win 42%", text)
+        self.assertIn("Disconnected - waiting for agent", text)
+        self.assertIn("W--/L--", text)
+        self.assertIn("A-- R--", text)
+        self.assertIn("DISCONNECTED", text)
+
+        clear, reason, reset_run, guidance, _age, _field = _eval_rows(
+            lua,
+            _base_state(status="DISCONNECTED"),
+            {"now_s": 101.0, "now_wall": WALL_NOW + 1, "last_receive_s": 101.0},
+        )
+        self.assertTrue(clear)
+        self.assertEqual(reason, "disconnected")
+        self.assertTrue(reset_run)
+        self.assertIn("Disconnected", str(guidance))
+
+    def test_paused_and_waiting_clear_now_top_guidance(self) -> None:
+        lua = _load_hud()
+        for status, expected in (
+            ("PAUSED", "Paused - press F8 to resume"),
+            ("WAITING", "Waiting - no active run"),
+        ):
+            _reset_mock(lua)
+            _set_state(lua, _base_state(status=status, updated_at=WALL_NOW))
+            _poll(lua, now_s=100.0, wall=WALL_NOW)
+            _draw(lua, now_s=100.1, wall=WALL_NOW)
+            text = _joined_text(lua)
+            self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+            self.assertNotIn("Discard 5 low", text)
+            self.assertIn(expected, text)
+            self.assertIn("Top: --", text)
+            # Only DISCONNECTED resets prior-run values.
+            self.assertIn("W0/L45", text)
+            self.assertIn("A3 R7", text)
+            self.assertIn(status, text)
+
+        clear, reason, _reset, _guidance, _age, _field = _eval_rows(
+            lua,
+            _base_state(status="RUNNING", paused=True),
+            {"now_s": 100.0, "now_wall": WALL_NOW, "last_receive_s": 100.0},
+        )
+        self.assertTrue(clear)
+        self.assertEqual(reason, "paused")
+
+    def test_mismatch_clears_on_all_game_state_components(self) -> None:
+        lua = _load_hud()
+        mismatch_fn = lua.eval(
+            "function(t, l) return BalatroFSD_HUD._detect_action_mismatch(t, l) end"
+        )
+        base = {
+            "phase": "selecting_hand",
+            "ante": 3,
+            "round": 7,
+            "hands_left": 3,
+            "discards_left": 2,
+            "hand_cards": ["KS", "QH", "10S", "10H", "9C", "9D", "8C", "5D"],
+        }
+        for field, value in (
+            ("ante", 4),
+            ("round", 8),
+            ("phase", "shop"),
+            ("hands_left", 2),
+            ("discards_left", 1),
+            ("hand_cards", ["KS", "QH", "10S", "10H", "9C", "9D", "8C", "6D"]),
+        ):
+            live = dict(base)
+            live[field] = value
+            mismatch, field_name = mismatch_fn(
+                _lua_table(lua, base), _lua_table(lua, live)
+            )
+            self.assertTrue(mismatch, field)
+            self.assertEqual(str(field_name), field)
+
+        # Reordered composition is not a mismatch (composition comparison).
+        same_reordered = dict(base)
+        same_reordered["hand_cards"] = list(reversed(base["hand_cards"]))
+        mismatch, _ = mismatch_fn(
+            _lua_table(lua, base), _lua_table(lua, same_reordered)
+        )
+        self.assertFalse(mismatch)
+
+        # Optional fields absent: safe fallback on phase/ante/round only.
+        minimal_target = {"phase": "selecting_hand", "ante": 3, "round": 7}
+        mismatch, _ = mismatch_fn(
+            _lua_table(lua, minimal_target),
+            _lua_table(lua, {"phase": "selecting_hand", "ante": 3, "round": 7}),
+        )
+        self.assertFalse(mismatch)
+        mismatch, field_name = mismatch_fn(
+            _lua_table(lua, minimal_target),
+            _lua_table(lua, {"phase": "shop", "ante": 3, "round": 7}),
+        )
+        self.assertTrue(mismatch)
+        self.assertEqual(str(field_name), "phase")
+
+        # Optional state_key/action_state_key mismatch.
+        mismatch, field_name = mismatch_fn(
+            _lua_table(lua, {"action_state_key": "k1", "state_key": "k2"}),
+            _lua_table(lua, {}),
+        )
+        self.assertTrue(mismatch)
+        self.assertEqual(str(field_name), "state_key")
+        mismatch, _ = mismatch_fn(
+            _lua_table(lua, {"action_state_key": "k1"}),
+            _lua_table(lua, {"state_key": "k1"}),
+        )
+        self.assertFalse(mismatch)
+
+        # Integration via polling (pure-Lua parser) + live G snapshot.
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        state = lua.globals().BalatroFSD_HUD.state
+        self.assertEqual(int(state.hands_left), 3)
+        self.assertEqual(int(state.discards_left), 2)
+        self.assertEqual(len(_py_value(state.hand_cards)), 8)
+        # Live game moved on: hands_left changed while old action still shown.
+        lua.execute(
+            """
+            G = {
+              GAME = {
+                round_resets = { ante = 3 },
+                round = 7,
+                current_round = { hands_left = 2, discards_left = 2 },
+              },
+              STATE = 2,
+              STATES = { SELECTING_HAND = 2 },
+              hand = { cards = {
+                { base = { suit = "Spades", value = "King" } },
+                { base = { suit = "Hearts", value = "Queen" } },
+                { base = { suit = "Spades", value = "10" } },
+                { base = { suit = "Hearts", value = "10" } },
+                { base = { suit = "Clubs", value = "9" } },
+                { base = { suit = "Diamonds", value = "9" } },
+                { base = { suit = "Clubs", value = "8" } },
+                { base = { suit = "Diamonds", value = "5" } },
+              } },
+            }
+            """
+        )
+        _draw(lua, now_s=100.2, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertNotIn("Discard 5 low", text)
+        self.assertIn("State changed - waiting for next action", text)
+
+        # Hand composition mismatch from live G (same fold/hands counts).
+        lua.execute(
+            """
+            G.GAME.current_round.hands_left = 3
+            G.hand.cards[8].base.value = "6"
+            G.hand.cards[8].base.suit = "Diamonds"
+            """
+        )
+        _draw(lua, now_s=100.3, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertIn("State changed - waiting for next action", text)
+
+        # Matching live G restores fresh action rendering.
+        lua.execute(
+            """
+            G.hand.cards[8].base.value = "5"
+            G.hand.cards[8].base.suit = "Diamonds"
+            """
+        )
+        _draw(lua, now_s=100.4, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertIn("Discard 5 low", text)
+
+    def test_stale_age_threshold_and_optional_field_absent_fallback(self) -> None:
+        lua = _load_hud()
+        state = _base_state()
+        state.pop("updated_at", None)
+        # Age < 2.5s -> fresh (monotonic fallback when optional fields absent).
+        clear, reason, _reset, _guidance, age, _field = _eval_rows(
+            lua,
+            state,
+            {"now_s": 10.0, "last_receive_s": 7.6},
+        )
+        self.assertFalse(clear)
+        self.assertEqual(reason, "fresh")
+        self.assertAlmostEqual(float(age), 2.4, places=3)
+
+        # Age >= 2.5s -> stale clear, optional hand fields absent safe fallback.
+        clear, reason, _reset, guidance, age, _field = _eval_rows(
+            lua,
+            state,
+            {"now_s": 10.0, "last_receive_s": 7.4},
+        )
+        self.assertTrue(clear)
+        self.assertEqual(reason, "stale")
+        self.assertAlmostEqual(float(age), 2.6, places=3)
+        self.assertIn("Waiting for fresh agent state", str(guidance))
+
+    def test_stale_age_optional_action_timestamp_and_idle(self) -> None:
+        lua = _load_hud()
+        # Optional action_updated_at (epoch wall-clock) takes precedence when fresh.
+        state = _base_state(updated_at=WALL_NOW, action_updated_at=WALL_NOW)
+        clear, reason, *_ = _eval_rows(
+            lua,
+            state,
+            {
+                "now_s": 10.0,
+                "now_wall": WALL_NOW + 3.0,
+                "last_receive_s": 1.0,
+                "last_action_s": 1.0,
+            },
+        )
+        # updated_at itself is also stale at +3.0; action_updated_at same -> stale.
+        self.assertTrue(clear)
+        self.assertEqual(reason, "stale")
+        state_fresh_action = _base_state(
+            updated_at=WALL_NOW, action_updated_at=WALL_NOW + 2.8
+        )
+        clear, reason, *_ = _eval_rows(
+            lua,
+            state_fresh_action,
+            {
+                "now_s": 10.0,
+                "now_wall": WALL_NOW + 3.0,
+                "last_receive_s": 1.0,
+            },
+        )
+        self.assertFalse(clear, reason)
+
+        # IDLE + Auto:ON + active run is NOT immediately cleared as waiting; it
+        # clears after >= 2.5s since last action.
+        idle_state = _base_state(status="IDLE", auto_restart=True)
+        active_live = {"phase": "selecting_hand"}
+        clear, reason, _reset, _guidance, age, _field = _eval_rows(
+            lua,
+            idle_state,
+            {
+                "now_s": 10.0,
+                "now_wall": WALL_NOW,
+                "auto_on": True,
+                "live": active_live,
+                "last_action_s": 8.0,
+            },
+        )
+        self.assertFalse(clear, reason)
+        self.assertAlmostEqual(float(age), 2.0, places=3)
+        clear, reason, _reset, guidance, age, _field = _eval_rows(
+            lua,
+            idle_state,
+            {
+                "now_s": 10.6,
+                "now_wall": WALL_NOW,
+                "auto_on": True,
+                "live": active_live,
+                "last_action_s": 8.0,
+            },
+        )
+        self.assertTrue(clear)
+        self.assertEqual(reason, "stale")
+        self.assertIn("Waiting for next action", str(guidance))
+
+        # Absent fields and no clocks: no crash, not stale (safe fallback).
+        clear, reason, *_ = _eval_rows(lua, {"status": "RUNNING"}, {})
+        self.assertFalse(clear)
+        self.assertEqual(reason, "fresh")
+
+    def test_stale_state_clears_drawn_rows_after_timeout(self) -> None:
+        lua = _load_hud()
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.5, wall=WALL_NOW)
+        self.assertIn("Discard AH 8H 6S 6H 4S", _joined_text(lua))
+
+        # No new state received for 2.6s (heartbeat stale too).
+        _draw(lua, now_s=102.6, wall=WALL_NOW + 3)
+        text = _joined_text(lua)
+        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertNotIn("Discard 5 low", text)
+        self.assertIn("Waiting for fresh agent state", text)
+
+    def test_status_badge_labels_colors_and_auto_on_mapping(self) -> None:
+        lua = _load_hud()
+        cases = [
+            # name, state, control, ctx, expected
+            (
+                "playing",
+                {"status": "RUNNING", "busy": False},
+                {"pacing": "turbo"},
+                {},
+                "PLAYING",
+            ),
+            (
+                "dwell",
+                {"status": "RUNNING", "busy": False},
+                {"pacing": "normal"},
+                {},
+                "DWELL",
+            ),
+            (
+                "thinking",
+                {"status": "RUNNING", "busy": True},
+                {"pacing": "normal"},
+                {},
+                "THINKING",
+            ),
+            (
+                "thinking-field",
+                {"status": "RUNNING", "thinking": True},
+                {"pacing": "turbo"},
+                {},
+                "THINKING",
+            ),
+            (
+                "paused",
+                {"status": "PAUSED"},
+                {"pacing": "normal"},
+                {},
+                "PAUSED",
+            ),
+            (
+                "paused-control",
+                {"status": "RUNNING"},
+                {"paused": True},
+                {},
+                "PAUSED",
+            ),
+            (
+                "waiting",
+                {"status": "WAITING"},
+                {},
+                {},
+                "WAITING",
+            ),
+            (
+                "disconnected",
+                {"status": "DISCONNECTED"},
+                {},
+                {},
+                "DISCONNECTED",
+            ),
+            (
+                "idle-auto-on-active-normal",
+                {"status": "IDLE", "auto_restart": True, "phase": "selecting_hand"},
+                {"pacing": "normal"},
+                {"auto_on": True, "live": {"phase": "selecting_hand"}},
+                "DWELL",
+            ),
+            (
+                "idle-auto-on-active-turbo",
+                {"status": "IDLE", "auto_restart": True, "phase": "selecting_hand"},
+                {"pacing": "turbo"},
+                {"auto_on": True, "live": {"phase": "selecting_hand"}},
+                "PLAYING",
+            ),
+            (
+                "idle-auto-off",
+                {"status": "IDLE", "auto_restart": False, "phase": "selecting_hand"},
+                {},
+                {"auto_on": False, "live": {"phase": "selecting_hand"}},
+                "WAITING",
+            ),
+            (
+                "auto-off-legacy",
+                {"status": "AUTO:OFF"},
+                {},
+                {},
+                "WAITING",
+            ),
+        ]
+        colors: dict[str, tuple[float, float, float]] = {}
+        for name, state, control, ctx, expected in cases:
+            key, label, r, g, b, _pacing, _active = _badge(lua, state, control, ctx)
+            self.assertEqual(key, expected, name)
+            self.assertEqual(label, expected, name)
+            self.assertNotEqual(key, "IDLE", name)
+            colors.setdefault(
+                expected,
+                (round(float(r), 3), round(float(g), 3), round(float(b), 3)),
+            )
+        six = {"PLAYING", "THINKING", "DWELL", "PAUSED", "WAITING", "DISCONNECTED"}
+        self.assertEqual(set(colors), six)
+        self.assertEqual(len(set(colors.values())), 6)
+        self.assertEqual(colors["PLAYING"], (0.24, 0.84, 0.48))
+        self.assertEqual(colors["THINKING"], (0.34, 0.74, 0.98))
+        self.assertEqual(colors["DWELL"], (0.72, 0.55, 0.98))
+        self.assertEqual(colors["PAUSED"], (0.96, 0.76, 0.22))
+        self.assertEqual(colors["WAITING"], (0.62, 0.72, 0.84))
+        self.assertEqual(colors["DISCONNECTED"], (0.92, 0.32, 0.32))
+
+    def test_full_footer_buttons_highlights_and_mouse_actions(self) -> None:
+        lua = _load_hud()
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        text = _joined_text(lua)
+        for expected in (
+            "[F6] Normal",
+            "[F7] Mini",
+            "[F8] Pause",
+            "[F9] Auto:ON",
+            "[F10] Run",
+        ):
+            self.assertIn(expected, text)
+        # Existing footer tail stays compatible in source/constants.
+        self.assertEqual(
+            str(lua.globals().BalatroFSD_HUD.FOOTER_TAIL),
+            "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run",
+        )
+        buttons = _buttons(lua)
+        self.assertEqual([b["key"] for b in buttons], ["f6", "f7", "f8", "f9", "f10"])
+        ui = lua.globals().BalatroFSD_HUD.ui
+        # Buttons live inside panel bounds and do not overlap each other.
+        for i, button in enumerate(buttons):
+            self.assertGreaterEqual(button["x"], float(ui.x))
+            self.assertLessEqual(button["x"] + button["w"], float(ui.x) + float(ui.w))
+            self.assertGreaterEqual(button["y"], float(ui.y))
+            self.assertLessEqual(button["y"] + button["h"], float(ui.y) + float(ui.h))
+            if i > 0:
+                previous = buttons[i - 1]
+                self.assertLessEqual(previous["x"] + previous["w"], button["x"])
+        bmap = _button_map(lua)
+        self.assertTrue(bmap["f6"]["active"])
+        self.assertFalse(bmap["f7"]["active"])
+        self.assertFalse(bmap["f8"]["active"])
+        self.assertTrue(bmap["f9"]["active"])
+        normal_color = tuple(bmap["f6"]["color"])
+        # Clicking F6 toggles Normal -> Turbo, persists control contract, blocks click-through.
+        _reset_mock(lua)
+        before_seq = int(_control(lua).get("seq", 0))
+        _click_button(lua, "f6")
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertEqual(_underlying_releases(lua), [])
+        ctrl = _control(lua)
+        self.assertEqual(ctrl["pacing"], "turbo")
+        self.assertGreater(int(ctrl["seq"]), before_seq)
+        self.assertIn("updated_at", ctrl)
+        _draw(lua, now_s=100.2, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("[F6] Turbo", text)
+        bmap = _button_map(lua)
+        self.assertEqual(bmap["f6"]["label"], "[F6] Turbo")
+        self.assertNotEqual(tuple(bmap["f6"]["color"]), normal_color)
+
+        # F8 pause via click: label/highlight changes, control paused true.
+        _reset_mock(lua)
+        _click_button(lua, "f8")
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertTrue(_control(lua)["paused"])
+        _draw(lua, now_s=100.3, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("[F8] Resume", text)
+        self.assertIn("Paused - press F8 to resume", text)
+        self.assertTrue(_button_map(lua)["f8"]["active"])
+        # Clicking again resumes.
+        _reset_mock(lua)
+        _click_button(lua, "f8")
+        self.assertFalse(_control(lua)["paused"])
+        _draw(lua, now_s=100.4, wall=WALL_NOW)
+        self.assertIn("[F8] Pause", _joined_text(lua))
+        self.assertFalse(_button_map(lua)["f8"]["active"])
+
+        # F9 toggles Auto ON/OFF and highlights state.
+        _reset_mock(lua)
+        _click_button(lua, "f9")
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertFalse(_control(lua)["auto_restart"])
+        _draw(lua, now_s=100.5, wall=WALL_NOW)
+        self.assertIn("[F9] Auto:OFF", _joined_text(lua))
+        self.assertFalse(_button_map(lua)["f9"]["active"])
+        _reset_mock(lua)
+        _click_button(lua, "f9")
+        self.assertTrue(_control(lua)["auto_restart"])
+        _draw(lua, now_s=100.6, wall=WALL_NOW)
+        self.assertIn("[F9] Auto:ON", _joined_text(lua))
+        self.assertTrue(_button_map(lua)["f9"]["active"])
+
+        # F10 click triggers manual launch path (spy on exported launch_agent).
+        lua.globals().BalatroFSD_HUD.launch_agent = lua.eval(
+            "function(manual) MOCK_LAUNCHED = tostring(manual) end"
+        )
+        _reset_mock(lua)
+        _click_button(lua, "f10")
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertEqual(str(lua.globals().MOCK_LAUNCHED), "true")
+
+        # F7 click switches to mini and persists compact true.
+        _reset_mock(lua)
+        _click_button(lua, "f7")
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertTrue(_control(lua)["compact"])
+        self.assertTrue(bool(lua.globals().BalatroFSD_HUD.ui.compact))
+
+        # Keyboard F6 path remains wired.
+        lua.globals().love.keypressed("f6")
+        self.assertEqual(_control(lua)["pacing"], "normal")
+
+    def test_mouse_inside_hud_blocks_clickthrough_and_preserves_drag(self) -> None:
+        lua = _load_hud()
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        ui = lua.globals().BalatroFSD_HUD.ui
+        x = float(ui.x)
+        y = float(ui.y)
+        w = float(ui.w)
+        h = float(ui.h)
+
+        # Click in HUD body (non-button): consumed, underlying not called.
+        _reset_mock(lua)
+        _click(lua, x + w * 0.5, y + h * 0.72, 1)
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertEqual(_underlying_releases(lua), [])
+
+        # Right click inside HUD also blocked.
+        _reset_mock(lua)
+        _click(lua, x + 8, y + h * 0.5, 2)
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertEqual(_underlying_releases(lua), [])
+
+        # Header drag repositions HUD and persists hud_x/hud_y.
+        _reset_mock(lua)
+        grab_x = x + 14
+        grab_y = y + 8
+        lua.globals().love.mousepressed(grab_x, grab_y, 1)
+        self.assertEqual(_underlying_presses(lua), [])
+        lua.globals().love.mousemoved(grab_x + 40, grab_y + 25)
+        lua.globals().love.mousereleased(grab_x + 40, grab_y + 25, 1)
+        self.assertEqual(_underlying_releases(lua), [])
+        ctrl = _control(lua)
+        self.assertAlmostEqual(float(ctrl["hud_x"]), x + 40, delta=1.0)
+        self.assertAlmostEqual(float(ctrl["hud_y"]), y + 25, delta=1.0)
+
+        # Click outside HUD still reaches underlying Balatro UI.
+        _reset_mock(lua)
+        lua.globals().love.mousepressed(5, 5, 1)
+        lua.globals().love.mousereleased(5, 5, 1)
+        self.assertEqual(len(_underlying_presses(lua)), 1)
+        self.assertEqual(len(_underlying_releases(lua)), 1)
+
+    def test_mini_mode_shows_status_win_pacing_and_clickable_buttons(self) -> None:
+        lua = _load_hud()
+        _write_file(
+            lua,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        self.assertTrue(bool(lua.globals().BalatroFSD_HUD.ui.compact))
+        text = _joined_text(lua)
+        self.assertIn("DWELL", text)
+        self.assertIn("Win 42%", text)
+        self.assertIn("Pacing Normal", text)
+        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+        for expected in (
+            "[F6] Normal",
+            "[F7] Full",
+            "[F8] Pause",
+            "[F9] Auto:ON",
+            "[F10] Run",
+        ):
+            self.assertIn(expected, text)
+
+        buttons = _buttons(lua)
+        self.assertEqual([b["key"] for b in buttons], ["f6", "f7", "f8", "f9", "f10"])
+        ui = lua.globals().BalatroFSD_HUD.ui
+        # Mini stays ultra-compact (2 lines) and hitboxes fit inside panel.
+        for i, button in enumerate(buttons):
+            self.assertGreaterEqual(button["x"], float(ui.x))
+            self.assertLessEqual(button["x"] + button["w"], float(ui.x) + float(ui.w))
+            self.assertLessEqual(button["y"] + button["h"], float(ui.y) + float(ui.h))
+            if i > 0:
+                previous = buttons[i - 1]
+                self.assertLessEqual(previous["x"] + previous["w"], button["x"])
+        # Printed button labels align inside their hitboxes.
+        texts = _texts(lua)
+        for button in buttons:
+            matches = [t for t in texts if t["text"] == button["label"]]
+            self.assertTrue(matches, button["label"])
+            match = matches[-1]
+            self.assertGreaterEqual(match["x"], button["x"])
+            self.assertLessEqual(match["x"], button["x"] + button["w"])
+            self.assertGreaterEqual(match["y"], button["y"])
+            self.assertLessEqual(match["y"], button["y"] + button["h"])
+
+        # Mini click F6 toggles pacing and updates compact rendering/control.
+        _reset_mock(lua)
+        _click_button(lua, "f6")
+        self.assertEqual(_underlying_presses(lua), [])
+        self.assertEqual(_control(lua)["pacing"], "turbo")
+        _draw(lua, now_s=100.2, wall=WALL_NOW)
+        self.assertIn("[F6] Turbo", _joined_text(lua))
+        self.assertIn("Pacing Turbo", _joined_text(lua))
+        # Mini click F8 pauses, F9 toggles auto, F10 launches.
+        _reset_mock(lua)
+        _click_button(lua, "f8")
+        self.assertTrue(_control(lua)["paused"])
+        _draw(lua, now_s=100.3, wall=WALL_NOW)
+        self.assertIn("[F8] Resume", _joined_text(lua))
+        _reset_mock(lua)
+        _click_button(lua, "f8")
+        self.assertFalse(_control(lua)["paused"])
+        _draw(lua, now_s=100.4, wall=WALL_NOW)
+        _reset_mock(lua)
+        _click_button(lua, "f9")
+        self.assertFalse(_control(lua)["auto_restart"])
+        _draw(lua, now_s=100.5, wall=WALL_NOW)
+        self.assertIn("[F9] Auto:OFF", _joined_text(lua))
+        _reset_mock(lua)
+        lua.globals().BalatroFSD_HUD.launch_agent = lua.eval(
+            "function(manual) MOCK_MINI_LAUNCHED = tostring(manual) end"
+        )
+        _click_button(lua, "f10")
+        self.assertEqual(str(lua.globals().MOCK_MINI_LAUNCHED), "true")
+        # Mini click F7 returns to full mode and persists compact false.
+        _reset_mock(lua)
+        _click_button(lua, "f7")
+        self.assertFalse(_control(lua)["compact"])
+        self.assertFalse(bool(lua.globals().BalatroFSD_HUD.ui.compact))
+        _draw(lua, now_s=100.6, wall=WALL_NOW)
+        self.assertIn("[F7] Mini", _joined_text(lua))
+
+    def test_nil_safe_missing_optional_fields_and_review_labels(self) -> None:
+        lua = _load_hud()
+        # Minimal state JSON: no optional UX v2 fields at all.
+        _set_state(lua, {"status": "RUNNING", "updated_at": WALL_NOW})
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        state = lua.globals().BalatroFSD_HUD.state
+        self.assertEqual(str(state.status), "RUNNING")
+        for field in (
+            "hands_left",
+            "discards_left",
+            "hand_cards",
+            "hand_signature",
+            "action_state_key",
+            "state_key",
+            "busy",
+            "thinking",
+            "pacing_mode",
+            "overlap_pimc_active",
+            "state_source",
+            "action_updated_at",
+            "received_at",
+        ):
+            self.assertIsNone(state[field], field)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("DWELL", text)
+        self.assertIn("[F6] Normal", text)
+
+        # Partial optional fields parse cleanly (pure-Lua fallback parser).
+        _set_state(
+            lua,
+            {
+                "status": "RUNNING",
+                "updated_at": WALL_NOW,
+                "hands_left": 2,
+                "hand_signature": "KS,QH,10S",
+                "busy": True,
+                "pacing_mode": "turbo",
+                "overlap_pimc_active": True,
+                "state_source": "exporter",
+                "review_status": "reviewing",
+            },
+        )
+        _poll(lua, now_s=100.2, wall=WALL_NOW)
+        state = lua.globals().BalatroFSD_HUD.state
+        self.assertEqual(int(state.hands_left), 2)
+        self.assertEqual(str(state.hand_signature), "KS,QH,10S")
+        self.assertIs(state.busy, True)
+        self.assertEqual(str(state.pacing_mode), "turbo")
+        self.assertIs(state.overlap_pimc_active, True)
+        self.assertEqual(str(state.state_source), "exporter")
+        _draw(lua, now_s=100.3, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("THINKING", text)
+        self.assertIn("검토 중", text)
+
+        _set_state(
+            lua,
+            {
+                "status": "RUNNING",
+                "updated_at": WALL_NOW,
+                "review_status": "confirmed",
+            },
+        )
+        _poll(lua, now_s=100.4, wall=WALL_NOW)
+        _draw(lua, now_s=100.5, wall=WALL_NOW)
+        self.assertIn("확정", _joined_text(lua))
+
+        # Malformed / absent control file and malformed state keep safe defaults.
+        _write_file(lua, STATE_PATH, '{"status": "RUNNING"')
+        _poll(lua, now_s=100.6, wall=WALL_NOW)
+        self.assertEqual(str(lua.globals().BalatroFSD_HUD.state.status), "RUNNING")
+        _draw(lua, now_s=100.7, wall=WALL_NOW)
+
+
+if __name__ == "__main__":
+    unittest.main()
