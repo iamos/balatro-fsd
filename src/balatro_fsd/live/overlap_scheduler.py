@@ -37,6 +37,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from balatro_fsd.bridge.phase_state_machine import (
+    LEGACY_PHASE_ALIASES as _PHASE_ALIASES,
+)
+
 PACING_MODES = ("normal", "turbo")
 TURBO_CRISIS_GRACE_CAP_MS = 80.0
 
@@ -52,27 +56,6 @@ NORMAL_DWELL_WINDOWS_S: dict[str, tuple[float, float]] = {
 DEFAULT_DWELL_WINDOWS_S: dict[str, tuple[float, float]] = {
     **NORMAL_DWELL_WINDOWS_S,
     "default": (0.5, 0.8),
-}
-
-_PHASE_ALIASES: dict[str, str] = {
-    "selecting_hand": "selecting_hand",
-    "blind_select": "blind_select",
-    "round_eval": "round_eval",
-    "shop": "shop",
-    "pack_opening": "pack_opening",
-    "booster_opened": "pack_opening",
-    "smods_booster_opened": "pack_opening",
-    "pack": "pack_opening",
-    "tarot_pack": "pack_opening",
-    "planet_pack": "pack_opening",
-    "spectral_pack": "pack_opening",
-    "standard_pack": "pack_opening",
-    "buffoon_pack": "pack_opening",
-    "cashout": "cash_out",
-    "cashout_screen": "cash_out",
-    "game_over": "game_over",
-    "game_won": "game_over",
-    "menu": "menu",
 }
 
 _CASH_OUT_PHASES = frozenset({"cash_out", "cashout", "round_eval"})
