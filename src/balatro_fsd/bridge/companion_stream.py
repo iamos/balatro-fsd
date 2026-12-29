@@ -517,6 +517,13 @@ class PlayerViewStreamReceiver:
         with self._lock:
             return bool(self._clients)
 
+    def prune_disconnected_clients(self) -> int:
+        """Non-blocking poll to prune closed/EOF TCP clients and return remaining count."""
+        with self._lock:
+            if self._listener is not None and not self._closed:
+                self._poll_tcp(0.0)
+            return len(self._clients)
+
     @property
     def wake_event(self) -> threading.Event:
         """Event set on inbound frames, control messages, outbound push, or disconnect."""

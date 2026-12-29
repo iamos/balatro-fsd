@@ -104,6 +104,7 @@ class LiveStateSample:
     fallback_reason: str | None = None
     player_view: dict[str, Any] | None = None
     fsd_meta: dict[str, Any] | None = None
+    cached_replay: bool = False
 
 
 def default_exporter_fallback_path(
@@ -508,8 +509,21 @@ class LiveStateSource:
                     if grace > 0.0:
                         view = self._receiver.receive(timeout=grace)
                 if view is None:
-                    view = copy.deepcopy(dict(cached_view))
-                    replay_cached_round_eval = True
+                    prune_fn = getattr(self._receiver, "prune_disconnected_clients", None)
+                    if callable(prune_fn):
+                        try:
+                            client_alive = int(prune_fn()) > 0
+                        except Exception:  # noqa: BLE001
+                            client_alive = False
+                    else:
+                        active_count = getattr(self._receiver, "active_client_count", None)
+                        if active_count is not None:
+                            client_alive = int(active_count) > 0
+                        else:
+                            client_alive = bool(getattr(self._receiver, "has_clients", False))
+                    if client_alive:
+                        view = copy.deepcopy(dict(cached_view))
+                        replay_cached_round_eval = True
             else:
                 view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
         except Exception as exc:  # noqa: BLE001
@@ -548,6 +562,7 @@ class LiveStateSource:
                 source=STATE_SOURCE_EXPORTER,
                 player_view=view_copy,
                 fsd_meta=fsd_meta,
+                cached_replay=replay_cached_round_eval,
             ),
             None,
             source_kind,

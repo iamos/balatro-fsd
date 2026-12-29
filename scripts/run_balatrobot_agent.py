@@ -241,6 +241,12 @@ def _probe_game_reachability(
         else None
     )
     if str(state_source) == STATE_SOURCE_EXPORTER and receiver is not None:
+        prune_fn = getattr(receiver, "prune_disconnected_clients", None)
+        if callable(prune_fn):
+            try:
+                prune_fn()
+            except Exception:  # noqa: BLE001
+                pass
         try:
             clients = getattr(receiver, "active_client_count", None)
             if clients is None:
@@ -4167,7 +4173,8 @@ def _run_agent_locked(
                 pre_snapshot = state_sample.snapshot
                 pre_mask = state_sample.mask
                 consecutive_disconnects = 0
-                _watchdog_mark_reachable()
+                if not bool(getattr(state_sample, "cached_replay", False)):
+                    _watchdog_mark_reachable()
                 _anomaly_call("observe_rpc_success")
             except LiveStateUnavailableError as exc:
                 print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)

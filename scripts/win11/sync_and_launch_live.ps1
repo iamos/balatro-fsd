@@ -61,7 +61,8 @@ param(
     [string]$StateSource = "exporter",
     [ValidateRange(1, 65535)]
     [int]$ExporterPort = 47830,
-    [switch]$NoLiveOverlapPimc
+    [switch]$NoLiveOverlapPimc,
+    [switch]$SkipServerStart
 )
 
 Set-StrictMode -Version Latest
@@ -73,6 +74,7 @@ $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
 $script:ExporterPort = [int]$ExporterPort
 $script:NoLiveOverlapPimc = [bool]$NoLiveOverlapPimc
+$script:SkipServerStart = [bool]$SkipServerStart
 $script:ReleaseTag = [string]$ReleaseTag
 # Pinned Windows 11 live stack (keep in sync with install.ps1/docs/tests).
 $script:PinnedBalatroBotPackage = "balatrobot==1.5.2"
@@ -1423,6 +1425,10 @@ function Ensure-BalatroBotServer {
     if (Test-BalatroBotServerHealth -Url $Url) {
         Write-LiveLog "INFO" ("BalatroBot server already healthy: " + $Url)
         return $true
+    }
+    if ($script:SkipServerStart) {
+        Write-LiveLog "INFO" "skipping balatrobot serve spawn (-SkipServerStart): in-game HUD launch relies on the running Steam Balatro mod + agent --wait-for-server"
+        return $false
     }
     if ($script:DryRun) {
         Write-LiveLog "DRYRUN" ("would start pinned uvx --from " + $script:PinnedBalatroBotPackage + " balatrobot serve --host 127.0.0.1 --port 12346 --fast, then wait for POST / health before launching the agent")

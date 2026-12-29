@@ -2009,6 +2009,7 @@ local function maybe_launch_auto_sync()
             win_quote(script_path),
             "-RepoRoot",
             win_quote(repo_win),
+            "-SkipServerStart",
         }
         if #mod_win > 0 then
             ps_args[#ps_args + 1] = "-HudDir"
@@ -2175,7 +2176,28 @@ local function launch_agent(manual)
         local has_repo_dir = type(repo_dir) == "string" and #repo_dir > 0
         if file_exists(vbs_path) and not has_repo_dir then
             -- Backward-compatible path when launch_agent.vbs exists but config
-            -- has no repo_dir to rebuild it from.
+            -- has no repo_dir to rebuild it from. Refuse legacy WScript.Shell
+            -- .Run scripts without Win32_Process so we never trap Steam's Job Object.
+            local vbs_text = ""
+            pcall(function()
+                local fh = io.open(vbs_path, "rb")
+                if fh then
+                    vbs_text = fh:read(65536) or ""
+                    fh:close()
+                end
+            end)
+            local vbs_low = tostring(vbs_text):lower()
+            local uses_wscript_run = vbs_low:find("wscript.shell", 1, true) ~= nil
+                and vbs_low:find(".run", 1, true) ~= nil
+            local uses_win32_process = vbs_low:find("win32_process", 1, true) ~= nil
+            if uses_wscript_run and not uses_win32_process then
+                append_launch_log(
+                    "warn: skipping legacy launch_agent.vbs without repo_dir "
+                        .. "(uses WScript.Shell.Run without Win32_Process; "
+                        .. "would trap Steam Job Object)"
+                )
+                return
+            end
             local cmd = "wscript.exe //B //Nologo " .. win_quote(vbs_path)
             append_launch_log(
                 string.format("launch(%s) via wscript: %s", manual and "manual" or "auto", cmd)

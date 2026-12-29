@@ -1454,6 +1454,8 @@ class RoundEvalCashOutFastPathTest(unittest.TestCase):
                 self.frames = list(frames)
                 self.port = 47830
                 self.last_source = "tcp"
+                self.active_client_count = 1
+                self.has_clients = True
                 self.timeouts: list[float] = []
 
             def start(self) -> _SlowEmptyReceiver:
