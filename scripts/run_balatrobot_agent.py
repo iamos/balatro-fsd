@@ -49,6 +49,10 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     snapshot_pack_cards,
     terminal_outcome_for_gamestate,
 )
+from balatro_fsd.bridge.live_state_source import (
+    LiveStateSource,
+    LiveStateUnavailableError,
+)
 from balatro_fsd.schema import ActionDecision, OperationMode
 from balatro_fsd.strategy.combat_physics import compute_physics_probe_py
 from balatro_fsd.strategy.joker_reorder import (
@@ -293,6 +297,51 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="JSON_PATH",
         help="Explicit path for fsd_hud_state.json (control file defaults to sibling).",
+    )
+    parser.add_argument(
+        "--state-source",
+        choices=["balatrobot", "exporter"],
+        default="balatrobot",
+        help=(
+            "Live public state source: 'balatrobot' JSON-RPC gamestate (default) or "
+            "'exporter' BalatroFSD_Exporter loopback PlayerView NDJSON/atomic JSON."
+        ),
+    )
+    parser.add_argument(
+        "--exporter-host",
+        default="127.0.0.1",
+        help="Loopback host for the exporter receiver (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--exporter-port",
+        type=int,
+        default=47830,
+        help="Loopback TCP port for the exporter receiver (default: 47830).",
+    )
+    parser.add_argument(
+        "--exporter-fallback-path",
+        default=None,
+        metavar="JSON_PATH",
+        help=(
+            "Atomic JSON fallback path written by BalatroFSD_Exporter when TCP is "
+            "unavailable (default: %%APPDATA%%\\Balatro\\Mods\\BalatroFSD_Exporter\\"
+            "fsd_player_view.json on Windows)."
+        ),
+    )
+    parser.add_argument(
+        "--exporter-receive-timeout-s",
+        type=float,
+        default=1.0,
+        help="Seconds to wait for a new exporter PlayerView before fallback (default: 1.0).",
+    )
+    parser.add_argument(
+        "--exporter-fallback-balatrobot",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Safely fall back to the BalatroBot gamestate RPC state source when the "
+            "Lua exporter is unavailable/invalid (default: enabled)."
+        ),
     )
     parser.add_argument(
         "--dump-gamestate",
@@ -1483,6 +1532,14 @@ def run_agent(argv: list[str] | None = None) -> int:
         if args.disconnect_threshold < 1:
             parser.error("--disconnect-threshold must be >= 1")
 
+        if int(args.exporter_port) < 0 or int(args.exporter_port) > 65535:
+            parser.error("--exporter-port must be in 0..65535")
+        if (
+            not math.isfinite(float(args.exporter_receive_timeout_s))
+            or float(args.exporter_receive_timeout_s) < 0
+        ):
+            parser.error("--exporter-receive-timeout-s must be a finite number >= 0")
+
         def _validate_float_arg(flag: str, value: float, *, positive: bool) -> None:
             if not math.isfinite(value):
                 parser.error(f"{flag} must be a finite number")
@@ -1544,7 +1601,6 @@ def run_agent(argv: list[str] | None = None) -> int:
         _validate_float_arg(
             "--restart-retry-max-s", args.restart_retry_max_s, positive=True
         )
-
         lock: SingleInstanceLock | None = None
         if args.single_instance_lock:
             lock = SingleInstanceLock(args.single_instance_lock)
@@ -2193,6 +2249,26 @@ def _run_agent_locked(
             startup_transition_attempted = True
             last_state_fp = None
 
+    live_state_source = LiveStateSource(
+        state_source=str(getattr(args, "state_source", "balatrobot")),
+        client=client,
+        exporter_host=str(getattr(args, "exporter_host", "127.0.0.1")),
+        exporter_port=int(getattr(args, "exporter_port", 47830)),
+        exporter_fallback_path=getattr(args, "exporter_fallback_path", None),
+        exporter_receive_timeout_s=float(
+            getattr(args, "exporter_receive_timeout_s", 1.0)
+        ),
+        fallback_to_balatrobot=bool(
+            getattr(args, "exporter_fallback_balatrobot", True)
+        ),
+        log=lambda message: print(message, file=sys.stderr, flush=True),
+    )
+    if live_state_source.state_source == "exporter":
+        print(
+            f"[balatrobot] state_source=exporter host={live_state_source.exporter_host} "
+            f"port={live_state_source.receiver_port or live_state_source.exporter_port} "
+            f"fallback_to_balatrobot={live_state_source.fallback_to_balatrobot}"
+        )
     _emit_hud(
         _wait_status()
         if repeat_last_run
@@ -2212,9 +2288,26 @@ def _run_agent_locked(
 
             step += 1
             t_gs0 = time.perf_counter()
+            pre_snapshot: dict[str, Any] | None = None
+            pre_mask: dict[str, Any] | None = None
             try:
-                gamestate = client.gamestate()
+                state_sample = live_state_source.fetch()
+                gamestate = state_sample.gamestate
+                pre_snapshot = state_sample.snapshot
+                pre_mask = state_sample.mask
                 consecutive_disconnects = 0
+            except LiveStateUnavailableError as exc:
+                print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "error": f"state_source: {exc}",
+                    },
+                )
+                exit_code = 1
+                break
             except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
                 print(f"[balatrobot] gamestate failed: {exc}", file=sys.stderr)
                 _append_jsonl(
@@ -2441,7 +2534,10 @@ def _run_agent_locked(
                 _sleep_with_heartbeat(wait_s)
                 continue
             try:
-                snapshot, mask = state_translator.translate(gamestate)
+                if pre_snapshot is not None and pre_mask is not None:
+                    snapshot, mask = pre_snapshot, pre_mask
+                else:
+                    snapshot, mask = state_translator.translate(gamestate)
             except StateTranslationError as exc:
                 print(
                     f"[balatrobot] unsupported gamestate phase/state (fail-safe wait): "
@@ -2507,8 +2603,21 @@ def _run_agent_locked(
                     if remaining <= 0:
                         break
                     time.sleep(min(pack_poll_s, remaining))
+                    pack_pre_snapshot: dict[str, Any] | None = None
+                    pack_pre_mask: dict[str, Any] | None = None
                     try:
-                        gamestate = client.gamestate()
+                        pack_sample = live_state_source.fetch()
+                        gamestate = pack_sample.gamestate
+                        pack_pre_snapshot = pack_sample.snapshot
+                        pack_pre_mask = pack_sample.mask
+                    except LiveStateUnavailableError as exc:
+                        pack_wait_error = f"state_source: {exc}"
+                        print(
+                            f"[balatrobot] pack-wait state source failed: {pack_wait_error}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
                     except (
                         BalatroBotRPCError,
                         BalatroBotTransportError,
@@ -2522,7 +2631,10 @@ def _run_agent_locked(
                         )
                         break
                     try:
-                        snapshot, mask = state_translator.translate(gamestate)
+                        if pack_pre_snapshot is not None and pack_pre_mask is not None:
+                            snapshot, mask = pack_pre_snapshot, pack_pre_mask
+                        else:
+                            snapshot, mask = state_translator.translate(gamestate)
                     except Exception as exc:
                         pack_wait_error = f"state_translation: {type(exc).__name__}: {exc}"
                         print(
@@ -3544,6 +3656,7 @@ def _run_agent_locked(
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130
     finally:
+        live_state_source.close()
         _emit_hud("DISCONNECTED")
         print(
             "[JOKER_REORDER_SUMMARY] "

@@ -129,9 +129,40 @@ class NativeReleasePrebuiltTest(unittest.TestCase):
             f"{digest}  _native.pyd\n{('c' * 64)}  other.pyd\n",
             f"{digest}  _native.pyd\n{digest}  _native.pyd\n",
             f"{digest}  _native.pyd\n{('c' * 64)}  _native.pyd\n",
+            f"{digest}  _native.pyd\r",
+            f"{digest}  _native.pyd\r\r\n",
+            f"{digest}  _native.pyd\n\r",
+            f"{digest}\r  _native.pyd",
         ):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 self.mod.parse_sha256sums_text(bad, "_native.pyd")
+
+    def test_fetch_release_asset_text_preserves_lone_cr_bytes(self) -> None:
+        digest = hashlib.sha256(b"native").hexdigest()
+        lone_cr = f"{digest}  _native.pyd\r".encode()
+        valid_crlf = f"{digest}  _native.pyd\r\n".encode()
+
+        def _fake_download(_repo, _tag, _asset, destination: Path, **_kwargs) -> None:
+            destination.write_bytes(lone_cr)
+
+        with mock.patch.object(self.mod, "download_release_asset", side_effect=_fake_download):
+            fetched = self.mod.fetch_release_asset_text("/tmp/repo", "v-test", "SHA256SUMS.txt")
+        self.assertTrue(fetched.endswith("\r"))
+        self.assertNotIn("\n", fetched)
+        with self.assertRaises(ValueError):
+            self.mod.parse_sha256sums_text(fetched, "_native.pyd")
+
+        def _fake_download_valid(_repo, _tag, _asset, destination: Path, **_kwargs) -> None:
+            destination.write_bytes(valid_crlf)
+
+        with mock.patch.object(
+            self.mod, "download_release_asset", side_effect=_fake_download_valid
+        ):
+            fetched_valid = self.mod.fetch_release_asset_text(
+                "/tmp/repo", "v-test", "SHA256SUMS.txt"
+            )
+        self.assertEqual(fetched_valid, valid_crlf.decode())
+        self.assertEqual(self.mod.parse_sha256sums_text(fetched_valid, "_native.pyd"), digest)
 
     def test_validate_native_binary_policy_markers(self) -> None:
         good = _pe_bytes()
@@ -170,6 +201,11 @@ class NativeReleasePrebuiltTest(unittest.TestCase):
             self.assertEqual(info["expected_sha256"], digest)
             self.assertEqual(native_path.read_bytes(), native_bytes)
             self.assertFalse(native_path.with_name("_native.pyd.part").exists())
+            persisted_sums = repo / "artifacts" / "SHA256SUMS.txt"
+            self.assertEqual(
+                persisted_sums.read_bytes(), f"{digest}  _native.pyd\n".encode("ascii")
+            )
+            self.assertEqual(info["sha256sums_path"], str(persisted_sums))
             self.assertEqual(len(downloaded), 1)
             self.assertTrue(str(downloaded[0]).endswith(".part"))
 
@@ -880,6 +916,8 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         self.assertNotIn("TrimEnd", native_fn)
         self.assertNotIn("rawSumsText", native_fn)
         self.assertNotIn("[0-9a-fA-F]", native_fn)
+        self.assertIn('Join-Path $script:ArtifactsDir "SHA256SUMS.txt"', native_fn)
+        self.assertIn("WriteAllText($sumsCachePath", native_fn)
 
         rebuild_fn = _extract_ps_function(launcher, "Invoke-ConditionalNativeRebuild")
         self.assertIn('$tmpNative = ""', rebuild_fn)
@@ -941,7 +979,16 @@ class Win11PackagingPinsAndContractsTest(unittest.TestCase):
         workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn('if raw.endswith("\\r\\n"):', workflow)
         self.assertIn('if not line or "\\r" in line or "\\n" in line:', workflow)
+        self.assertIn(
+            'raw = (root / "SHA256SUMS.txt").read_bytes().decode("utf-8")', workflow
+        )
+        self.assertNotIn('SHA256SUMS.txt").read_text(', workflow)
         self.assertNotIn(".splitlines()", workflow)
+        self.assertIn(
+            'raw = pathlib.Path("SHA256SUMS.txt").read_bytes().decode("utf-8")',
+            release_doc,
+        )
+        self.assertNotIn('SHA256SUMS.txt").read_text(', release_doc)
 
     def test_powershell_top_level_functions_are_unique_in_every_script(self) -> None:
         from tests.unit.test_win11_live_autolaunch import _extract_ps_function

@@ -63,6 +63,16 @@ param(
 
     [string]$SingleInstanceLock = "",
 
+    [ValidateSet("balatrobot", "exporter")]
+    [string]$StateSource = "balatrobot",
+
+    [ValidateRange(1, 65535)]
+    [int]$ExporterPort = 47830,
+
+    [string]$ExporterFallbackPath = "",
+
+    [switch]$NoExporterFallbackBalatrobot,
+
     [string]$Python = ""
 )
 
@@ -157,7 +167,19 @@ if ($DumpGamestate) {
 if ($LogJsonl) {
     $AgentArgs += @("--log-jsonl", $LogJsonl)
 }
+$AgentArgs += @("--state-source", $StateSource)
+if ($StateSource -eq "exporter") {
+    $AgentArgs += @("--exporter-port", "$ExporterPort")
+    if ($ExporterFallbackPath) {
+        $AgentArgs += @("--exporter-fallback-path", $ExporterFallbackPath)
+    }
+    if ($NoExporterFallbackBalatrobot) {
+        $AgentArgs += "--no-exporter-fallback-balatrobot"
+    } else {
+        $AgentArgs += "--exporter-fallback-balatrobot"
+    }
+}
 
-Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled checkpoint=$Checkpoint"
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled state_source=$StateSource checkpoint=$Checkpoint"
 & $Python -u @AgentArgs
 exit $LASTEXITCODE

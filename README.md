@@ -193,7 +193,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 - 옵션: `-Repo <git-url>`, `-InstallDir C:\dev\balatro-fsd`, `-ReleaseTag <tag>`, `-SkipMods`, `-RebuildNative`.
 - 체크아웃 밖에서 실행할 때는 `-Repo https://github.com/<owner>/balatro-fsd.git`를 함께 전달하세요(기본 클론 경로 `C:\dev\balatro-fsd`).
 - 모든 설치 레이어는 이미 유효한 설치가 존재하면 건너뛰며, `git pull --ff-only`는 작업 트리가 깨끗할 때만 수행합니다.
-- 시작 순서: pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 → BalatroBot v1.5.2 → Lua Exporter/HUD) → Balatro 실행 → `scripts\win11\start_balatrobot_server.ps1`로 pinned `balatrobot==1.5.2` 서버 시작 및 JSON-RPC `health` 확인 → FSD 에이전트/HUD 실행.
+- 시작 순서: pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 → BalatroBot v1.5.2 → Lua Exporter/HUD) → Balatro 실행 → `scripts\win11\start_balatrobot_server.ps1`로 pinned `balatrobot==1.5.2` 서버 시작 및 JSON-RPC `health` 확인 → `scripts\win11\preflight_win11.py` 원클릭 사전 점검 → FSD 에이전트/HUD 실행.
+- 원클릭 사전 점검: `python scripts\win11\preflight_win11.py --json-out artifacts\preflight.json` (`_native.pyd`/체크포인트 SHA-256·로드/`obs_version`, torch/numpy/CUDA 보고, BalatroBot/Steamodded/Lovely/Exporter/HUD 버전 정렬, loopback TCP 포트; blocking 실패 시 exit 1, 진단용 `--allow-blocking-failures`만 exit 0).
+- 상태 소스: `scripts/run_balatrobot_agent.py --state-source exporter|balatrobot` (기본 `balatrobot`; exporter 실패 시 `--exporter-fallback-balatrobot` 기본 ON으로 BalatroBot RPC 상태 소스로 안전 fallback, 제어 RPC는 항상 pinned BalatroBot).
 
 | 확인/설치 항목 | 동작 |
 |---|---|

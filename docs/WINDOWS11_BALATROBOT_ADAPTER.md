@@ -19,7 +19,9 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
 
 - `src/balatro_fsd/bridge/balatrobot_adapter.py`
   (`BalatroBotRPCClient`, `StateTranslator`, `ActionTranslator`)
-- `scripts/run_balatrobot_agent.py` (실행 CLI)
+- `scripts/run_balatrobot_agent.py` (실행 CLI; `--state-source exporter|balatrobot`)
+- `src/balatro_fsd/bridge/live_state_source.py` (공개 상태 소스 선택 + Lua Exporter 실패 시 BalatroBot RPC 안전 fallback)
+- `scripts/win11/preflight_win11.py` (Windows 11 원클릭 사전 점검: native/checkpoint SHA-256, checkpoint load/obs_version, torch/numpy/CUDA 보고, 모드 버전 정렬, loopback TCP 포트, JSON/표 요약)
 - `scripts/win11/install.ps1` (Windows 11 멱등 원라인 설치 스크립트; pinned Lovely/Steamodded/BalatroBot + Lua Exporter/HUD 설치·버전 검증)
 - `scripts/win11/bootstrap_win11.py` (Python 3.14 `.venv` / pinned `torch==2.16.0` + `numpy==2.5.4` / Release prebuilt `_native.pyd` SHA-256 검증·원자적 설치 / checkpoint `.pt`+`.sha256` / Zero-Shell HUD 부트스트랩)
 - `scripts/win11/start_balatrobot_server.ps1` (pinned `balatrobot==1.5.2` 서버 시작 + JSON-RPC `health` 대기)
@@ -32,6 +34,8 @@ v35a_ext / v36a)를 **순수 Python JSON-RPC 2.0 Pull 클라이언트**로 연�
 - `tests/unit/test_win11_live_autolaunch.py` (자동 동기화/런처 DryRun·오프라인 fallback·재빌드 게이트·단일 인스턴스 락·Lua 훅 테스트)
 - `tests/unit/test_rl_policy_parity.py` (CPU-only 0-ULP 패리티 및 Red Deck White Stake 롤아웃 테스트)
 - `tests/unit/test_win11_bootstrap.py` (설치 스크립트 정적 검증 / SHA-256 동기화 / dry-run·check-only 테스트)
+- `tests/unit/test_win11_preflight.py` (preflight pass/fail, SHA lone-CR 거부, manifest/sidecar, 모드 버전 불일치, 포트, JSON/표/exit code)
+- `tests/unit/test_live_state_source.py` (exporter 상태 소스 번역 + BalatroBot fallback + agent `--state-source` 배선)
 
 ---
 
@@ -85,6 +89,60 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개,
 `F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를
 마우스로 드래그해 위치 이동.
+
+### Windows 11 원클릭 사전 점검 (preflight)
+
+설치와 pinned BalatroBot 서버 시작 후, 라이브 에이전트를 띄우기 전에
+`scripts\win11\preflight_win11.py`로 `_native.pyd` import/SHA-256, 체크포인트
+로드/`obs_version`/SHA-256, torch/numpy/CUDA 버전, 모드 버전 정렬, loopback TCP
+포트를 한 번에 점검합니다.
+
+```powershell
+python scripts\win11\preflight_win11.py --json-out artifacts\preflight.json
+# 표 요약 대신 JSON만 stdout으로 출력
+python scripts\win11\preflight_win11.py --json
+# 진단 전용: blocking 실패가 있어도 exit 0 (리포트에는 FAIL 유지)
+python scripts\win11\preflight_win11.py --allow-blocking-failures --json-out artifacts\preflight.json
+```
+
+점검 항목:
+
+- **`_native.pyd`**: 존재 여부 → byte-strict SHA-256 검증(`SHA256SUMS.txt`,
+  `--native-sums`, `--native-sha256`, 또는 `--manifest`의 `native_sha256`) →
+  해시 통과 후에만 `balatro_fsd._native` import smoke. 해시 파일은 lone CR을
+  거부하고 LF/CRLF만 허용합니다. Release prebuilt 설치 경로는 검증된 canonical
+  `artifacts\SHA256SUMS.txt`를 남기며 preflight는 `SHA256SUMS.txt`(저장소 루트/
+  native 디렉터리/`artifacts\`)와 native 옆 `.sha256`을 자동 탐색합니다. 로컬
+  `cargo build` 산출물은 `--native-sha256` 또는 `--manifest`로 해시를 공급하세요.
+- **체크포인트**: 최신 `artifacts\*.pt` 자동 탐지 또는 `--checkpoint`; companion
+  `<ckpt>.pt.sha256`(또는 `--checkpoint-sha256`/`--manifest`) byte-strict SHA-256 →
+  통과 후에만 PyTorch 로드 → `obs_version` 정렬(`--expected-obs-version`, 기본
+  `v9_all_deck`, 빈 문자열로 생략 가능).
+- **런타임**: Python/torch/numpy 버전 보고(pinned `2.16.0`/`2.5.4`와 다르면
+  non-blocking warn), CUDA 가용 여부/버전 보고(`--require-cuda`면 CUDA 부재 시
+  blocking fail), `balatrobot` 패키지가 현재 인터프리터에 설치된 경우 `1.5.2`
+  정렬 검사(없으면 uvx pinned 서버 사용을 전제로 warn).
+- **모드/스택**: Lovely Injector `v0.10.0`의 `winmm.dll` SHA-256, Steamodded
+  `26.1223.0` 선언 버전, BalatroBot mod `fsd_pinned_commit.txt` pinned commit
+  `9052d76…`, `BalatroFSD_Exporter`/`BalatroFSD_HUD` 설치 manifest id/version이
+  저장소 `mods/` manifest와 일치하는지, main Lua 파일 존재 여부.
+- **loopback TCP 포트**: `http://127.0.0.1:12346`(BalatroBot JSON-RPC) 연결 가능
+  여부(blocking), exporter receiver 기본 포트 `127.0.0.1:47830` 바인드 가능 여부
+  (사용 중이면 stale receiver 경고 warn).
+- **출력/종료 코드**: 기본은 표 요약, `--json-out PATH`는 JSON 리포트를 원자적으로
+  기록(`--json`은 JSON을 stdout으로 출력). 통과/경고는 exit `0`, blocking 실패는
+  exit `1`(명시적 `--allow-blocking-failures` 시에만 `0`), 잘못된 CLI는 exit `2`.
+  리포트에는 환경변수/토큰/시크릿 값을 기록하지 않습니다.
+
+`--manifest` JSON 예시(필요한 키만 선택):
+
+```json
+{
+  "native_sha256": "<64자리 lowercase sha256>",
+  "checkpoint_sha256": "<64자리 lowercase sha256>",
+  "obs_version": "v9_all_deck"
+}
+```
 
 ---
 
@@ -257,6 +315,36 @@ uvx --from balatrobot==1.5.2 balatrobot serve --fast
   -Mode auto -DelayMs 300 -AutoRestart -Deck RED -Stake WHITE -LogJsonl logs\v36a_live.jsonl
 ```
 
+### 상태 소스 선택 — `--state-source exporter|balatrobot`
+
+기본값은 `--state-source balatrobot`이며 기존처럼 BalatroBot JSON-RPC `gamestate`를
+상태 소스로 사용합니다. `--state-source exporter`를 지정하면 에이전트가 loopback
+receiver(`127.0.0.1:47830`)를 열어 `BalatroFSD_Exporter`가 보내는 공개
+`jackdaw.player_view/1` NDJSON을 `PlayerViewAdapter`로 변환해 사용하고, TCP가
+없으면 exporter의 atomic JSON fallback
+(`%APPDATA%\Balatro\Mods\BalatroFSD_Exporter\fsd_player_view.json`)을 읽습니다.
+두 모드 모두 **액션/제어 RPC는 pinned BalatroBot v1.5.2가 그대로 담당**하며,
+공개 상태만 사용합니다.
+
+- Lua Exporter가 없거나 바인드/수신 타임아웃/파싱/변환에 실패하면 기본적으로
+  경고 로그를 남기고 **BalatroBot `gamestate` RPC 상태 소스로 안전 fallback**합니다
+  (`--exporter-fallback-balatrobot` 기본 ON). 복구되면 다음 스텝에서 exporter로
+  자동 전환합니다.
+- fallback을 금지하려면 `--no-exporter-fallback-balatrobot`을 사용합니다. 이 경우
+  exporter 상태 소스 실패 시 `state source unavailable` 오류로 exit `1`합니다.
+- 관련 옵션: `--exporter-host`(기본 `127.0.0.1`, loopback만 허용),
+  `--exporter-port`(기본 `47830`), `--exporter-fallback-path`,
+  `--exporter-receive-timeout-s`(기본 `1.0`).
+- PowerShell 래퍼: `-StateSource exporter -ExporterPort 47830` 옵션을 전달할 수
+  있으며 `-NoExporterFallbackBalatrobot`으로 fallback을 끕니다.
+
+```powershell
+.\scripts\win11\start_balatrobot_agent.ps1 `
+  -Checkpoint artifacts\entity_token_v36a_seg6.pt `
+  -Url http://127.0.0.1:12346 `
+  -Mode auto -StateSource exporter -ExporterPort 47830
+```
+
 ### 모드 B — Windows 11 Balatro + Mac Studio LAN 원격 추론
 
 Windows 11에서 BalatroBot 서버를 LAN에 열고(신뢰된 사설 LAN + 방화벽에서 TCP 12346
@@ -320,6 +408,12 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--dump-gamestate <json>` | 없음 | 원본 `gamestate` JSON 1회 저장 후 종료 |
 | `--dry-run` | 꺼짐 | 실제 액션 RPC 없이 선택 액션/지연시간(ms)만 출력 |
 | `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 |
+| `--state-source {balatrobot,exporter}` | `balatrobot` | 공개 상태 소스: BalatroBot `gamestate` RPC 또는 `BalatroFSD_Exporter` loopback PlayerView NDJSON/atomic JSON. 제어 RPC는 항상 BalatroBot |
+| `--exporter-host <host>` | `127.0.0.1` | exporter receiver loopback host |
+| `--exporter-port <port>` | `47830` | exporter receiver loopback TCP port |
+| `--exporter-fallback-path <json>` | `%APPDATA%` 기본 경로 | exporter atomic JSON fallback 경로 |
+| `--exporter-receive-timeout-s <s>` | `1.0` | 새 PlayerView 대기 시간(초), 초과 시 fallback |
+| `--exporter-fallback-balatrobot` / `--no-exporter-fallback-balatrobot` | 켜짐 | exporter 실패 시 BalatroBot `gamestate` RPC로 안전 fallback |
 
 - `--use-ema`로 요청했지만 체크포인트에 `ema_state_dict`가 없으면 원본 `state_dict`로
   폴백하고 시작 로그에 `weights=weights`로 표시합니다.
@@ -607,3 +701,4 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
       Balatro에서 런을 시작한 뒤 다시 실행하세요.
 - [ ] **Ctrl+C / 연결 끊김**: CLI는 `KeyboardInterrupt`/transport 오류를 잡아 안전하게
       종료합니다. 필요 시 `logs/*.jsonl`의 마지막 레코드로 원인 확인.
+- [ ] **Exporter 상태 소스 fallback**: 로그 `[live-state] exporter state unavailable ... falling back to balatrobot RPC state source`가 보이면 `BalatroFSD_Exporter` 모드 로드 여부, `47830` 포트 경합, `preflight_win11.py`의 `tcp_exporter_port`/`mod_balatrofsd_exporter` 결과를 확인하세요. 상태 소스는 fallback되어도 액션 RPC는 계속 BalatroBot이 수행합니다.

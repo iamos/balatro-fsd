@@ -11,11 +11,17 @@ This document covers the lightweight public-state data path added for Phase 4:
   `src/balatro_fsd/bridge/player_view_centers.py` (public vanilla center
   display-name/set table generated from the pinned vendored jackdaw data)
 - **Receiver CLI**: `scripts/run_companion_receiver.py`
+- **Live agent state-source integration**:
+  `src/balatro_fsd/bridge/live_state_source.py`,
+  `scripts/run_balatrobot_agent.py --state-source exporter|balatrobot`
+- **Windows 11 preflight**: `scripts/win11/preflight_win11.py`
 - **Sim2Sim/Real diff**: `scripts/verify_sim2sim_diff.py`
 - **Fixtures/tests**: `tests/fixtures/player_view/player_view_shop.json`,
   `tests/fixtures/player_view/sim_state_shop.json`,
   `tests/unit/test_lua_companion_exporter.py`,
-  `tests/unit/test_sim2sim_diff.py`
+  `tests/unit/test_sim2sim_diff.py`,
+  `tests/unit/test_live_state_source.py`,
+  `tests/unit/test_win11_preflight.py`
 
 `coder/balatrobot` v1.5.2 is kept pinned and unmodified: it remains the RPC/UI
 control path. The companion exporter only reads the public `G` table and pushes
@@ -134,6 +140,45 @@ Options also include `--print-json`, `--print-snapshot` (adapter-converted
 canonical `{snapshot, mask}`), `--max-views`, `--poll-timeout-s`.
 Exit codes: `0` clean stop, `1` runtime error, `2` invalid CLI.
 
+## Live Agent Integration & Safe Fallback
+
+`scripts/run_balatrobot_agent.py` accepts `--state-source exporter|balatrobot`
+(default `balatrobot`). BalatroBot v1.5.2 remains the only action/control RPC
+layer in both modes.
+
+```powershell
+# Primary public-state path: listen for the Lua exporter on loopback TCP
+# 127.0.0.1:47830 (and read the atomic JSON fallback if TCP is unavailable).
+python scripts\run_balatrobot_agent.py `
+  --checkpoint artifacts\entity_token_v36a_seg6.pt `
+  --state-source exporter --exporter-port 47830 `
+  --exporter-fallback-balatrobot
+```
+
+- The agent binds the loopback receiver itself and translates each
+  `jackdaw.player_view/1` document through `PlayerViewAdapter` before policy
+  inference; the translated snapshot/mask follows the same canonical schema as
+  the BalatroBot gamestate path.
+- If the exporter is missing, cannot bind/receive, sends invalid frames, or
+  fails translation, the default `--exporter-fallback-balatrobot` path logs a
+  warning once and safely reads `gamestate` from BalatroBot RPC instead. When
+  exporter frames resume, the agent returns to the exporter source.
+- `--no-exporter-fallback-balatrobot` disables that safety net and exits with
+  code 1 (`state source unavailable`) instead of silently switching sources.
+- Other options: `--exporter-host` (loopback only), `--exporter-port`,
+  `--exporter-fallback-path`, `--exporter-receive-timeout-s`.
+- Windows wrappers expose `-StateSource exporter` (`start_balatrobot_agent.ps1`)
+  and `-StateSource` (`sync_and_launch_live.ps1`); default remains
+  `balatrobot` for HUD auto-launch compatibility.
+- Before live launch, run `scripts/win11/preflight_win11.py --json-out
+  artifacts/preflight.json` to verify the exporter mod manifest/version,
+  native/checkpoint SHA-256, checkpoint `obs_version`, torch/numpy/CUDA
+  versions, BalatroBot/Steamodded/Lovely pins, and loopback ports
+  (`tcp_balatrobot_port` listening, `tcp_exporter_port` available/in-use).
+  Blocking failures exit 1 (or 0 only with documented
+  `--allow-blocking-failures` diagnostic flag); JSON and table summaries are
+  both produced without secrets.
+
 ## PlayerView Adapter
 
 `src/balatro_fsd/bridge/player_view_adapter.py`:
@@ -196,7 +241,8 @@ CPU-only commands (from repository root):
 ```bash
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src CUDA_VISIBLE_DEVICES="" \
   <TORCH_PY> -B -m unittest \
-  tests.unit.test_lua_companion_exporter tests.unit.test_sim2sim_diff -v
+  tests.unit.test_lua_companion_exporter tests.unit.test_sim2sim_diff \
+  tests.unit.test_live_state_source tests.unit.test_win11_preflight -v
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src CUDA_VISIBLE_DEVICES="" \
   <TORCH_PY> -B -m unittest discover -s tests/unit -p "test_*.py" -v
 CARGO_BUILD_JOBS=4 CARGO_NET_OFFLINE=true \

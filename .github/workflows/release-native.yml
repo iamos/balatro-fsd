@@ -268,7 +268,7 @@ jobs:
           import sys
 
           root = pathlib.Path(".")
-          raw = (root / "SHA256SUMS.txt").read_text(encoding="utf-8")
+          raw = (root / "SHA256SUMS.txt").read_bytes().decode("utf-8")
           if raw.endswith("\r\n"):
               line = raw[:-2]
           elif raw.endswith("\n"):
