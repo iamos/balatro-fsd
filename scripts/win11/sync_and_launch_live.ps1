@@ -1237,6 +1237,102 @@ function Invoke-ConditionalNativeRebuild {
     }
 }
 
+function Invoke-NativeModUpdater {
+    param(
+        [string]$Repo,
+        [string]$HudDirectory,
+        [string]$PythonExe,
+        [hashtable]$ReleaseInfo = $null
+    )
+    $result = @{
+        Handled = $false
+        NativeReady = $false
+        RestartRequired = $false
+        Message = ""
+        ExitCode = -1
+    }
+    if ($script:DryRun) {
+        Write-LiveLog "DRYRUN" "would run src\balatro_fsd\live\native_updater.py (release _native.pyd preferred; dev cargo fallback only when local source newer + cargo; mod Lua sync + atomic status JSON for HUD)"
+        return $result
+    }
+    $updaterScript = Join-Path (Join-Path (Join-Path (Join-Path $Repo "src") "balatro_fsd") "live") "native_updater.py"
+    if (-not (Test-Path -LiteralPath $updaterScript)) {
+        Write-LiveLog "WARN" ("native/mod updater script missing: " + $updaterScript + "; continuing with launcher native gate")
+        return $result
+    }
+    $python = Resolve-VenvPython -Repo $Repo -Explicit $PythonExe
+    if (-not $python) {
+        $python = "python"
+    }
+    if ($HudDirectory) {
+        $statusFile = Join-Path $HudDirectory "fsd_update_status.json"
+    } else {
+        $statusFile = Join-Path $script:ArtifactsDir "fsd_update_status.json"
+    }
+    $updaterArgs = @($updaterScript, "--repo-root", $Repo, "--status-file", $statusFile)
+    if ($HudDirectory) {
+        $updaterArgs += @("--hud-dir", $HudDirectory)
+    }
+    if ($null -eq (Get-Command $python -ErrorAction SilentlyContinue)) {
+        Write-LiveLog "WARN" ("updater python not found: " + $python + "; continuing with launcher native gate")
+        return $result
+    }
+    $tag = ""
+    if (($null -ne $ReleaseInfo) -and $ReleaseInfo.ContainsKey("Tag")) {
+        $candidateTag = [string]$ReleaseInfo.Tag
+        if (Test-SafeReleaseTag -Tag $candidateTag) {
+            $tag = $candidateTag
+        }
+    }
+    if ($tag) {
+        $updaterArgs += @("--release-tag", $tag)
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $env:PYTHONDONTWRITEBYTECODE = "1"
+        $output = @(& $python @updaterArgs 2>&1)
+        $exitCode = $LASTEXITCODE
+        $result.ExitCode = $exitCode
+        foreach ($line in @($output)) {
+            if ($null -ne $line -and ([string]$line).Trim().Length -gt 0) {
+                Write-LiveLog "INFO" ("updater: " + ([string]$line).Trim())
+            }
+        }
+        $result.Handled = $true
+        if (Test-Path -LiteralPath $statusFile) {
+            try {
+                $status = ([System.IO.File]::ReadAllText($statusFile) | ConvertFrom-Json)
+                if ($null -ne $status) {
+                    if ($status.PSObject.Properties.Name -contains "message") {
+                        $result.Message = [string]$status.message
+                    }
+                    if ($status.PSObject.Properties.Name -contains "native_ready") {
+                        $result.NativeReady = [bool]$status.native_ready
+                    }
+                    if ($status.PSObject.Properties.Name -contains "restart_required") {
+                        $result.RestartRequired = [bool]$status.restart_required
+                    }
+                    if ($result.RestartRequired) {
+                        Write-LiveLog "INFO" "HUD mod files changed; update applies on next Balatro restart"
+                    }
+                }
+            } catch {
+                Write-LiveLog "WARN" ("could not parse updater status JSON: " + $_.Exception.Message)
+            }
+        }
+        if ($exitCode -ne 0) {
+            Write-LiveLog "WARN" ("native/mod updater exited with code " + $exitCode + "; launcher native fallback remains available")
+        }
+        return $result
+    } catch {
+        Write-LiveLog "WARN" ("native/mod updater failed safely: " + $_.Exception.Message)
+        return $result
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Build-AgentArguments {
     param(
         [string]$Checkpoint,
@@ -1351,6 +1447,7 @@ if ($script:DryRun) {
         Write-LiveLog "DRYRUN" ("native rebuild: skipped (reason=" + $decision.Reason + ", crates=" + $decision.CratesHash + ")")
     }
     Write-LiveLog "DRYRUN" "native prebuilt policy: prefer release _native.pyd + SHA256SUMS.txt (SHA-256 + PE x86_64/PyInit__native verified, atomic temp -> replace); fallback to local rebuild gate only after logged failure validation"
+    [void](Invoke-NativeModUpdater -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python)
     Write-LiveLog "DRYRUN" "BalatroBot server order: verify POST / health at http://127.0.0.1:12346; if unhealthy start pinned balatrobot==1.5.2 serve and wait for health before launching agent"
     $dryRunCheckpoint = $localCheckpoint
     if (-not $dryRunCheckpoint) {
@@ -1372,6 +1469,7 @@ try {
         try {
             Sync-GitRepository
             $releaseInfo = Get-LatestReleasePlan
+            $updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
             $resolvedCheckpoint = Sync-ReleaseCheckpoint -ReleaseInfo $releaseInfo
             if (-not $resolvedCheckpoint) {
                 $resolvedCheckpoint = Resolve-NewestLocalCheckpoint
@@ -1380,18 +1478,23 @@ try {
                 Write-LiveLog "WARN" "no .pt checkpoint available locally or from release; skipping agent launch"
             } else {
                 Write-LiveLog "INFO" ("resolved checkpoint: " + $resolvedCheckpoint)
-                $prebuiltNative = Sync-ReleaseNative -ReleaseInfo $releaseInfo
                 $nativeReady = $true
-                if ($prebuiltNative.Installed) {
-                    Write-LiveLog "INFO" "using verified release prebuilt _native.pyd; skipping local rebuild gate"
+                if ($updaterInfo.Handled -and $updaterInfo.NativeReady) {
+                    Write-LiveLog "INFO" ("native/mod updater complete: " + $updaterInfo.Message + "; skipping legacy native download/rebuild gate")
                 } else {
-                    Write-LiveLog "INFO" "release prebuilt _native.pyd not used; falling back to local rebuild gate (logged)"
-                    $decision = Get-NativeRebuildDecision -Repo $script:RepoRoot
-                    $venvPython = Resolve-VenvPython -Repo $script:RepoRoot -Explicit $Python
-                    $rebuildOk = Invoke-ConditionalNativeRebuild -Repo $script:RepoRoot -Decision $decision -PythonExe $venvPython
-                    if ($decision.Needed -and (-not $rebuildOk) -and (-not (Test-Path -LiteralPath $decision.NativePath))) {
-                        Write-LiveLog "ERROR" "native extension missing and rebuild failed; skipping agent launch"
-                        $nativeReady = $false
+                    $prebuiltNative = Sync-ReleaseNative -ReleaseInfo $releaseInfo
+                    $nativeReady = $true
+                    if ($prebuiltNative.Installed) {
+                        Write-LiveLog "INFO" "using verified release prebuilt _native.pyd; skipping local rebuild gate"
+                    } else {
+                        Write-LiveLog "INFO" "release prebuilt _native.pyd not used; falling back to local rebuild gate (logged)"
+                        $decision = Get-NativeRebuildDecision -Repo $script:RepoRoot
+                        $venvPython = Resolve-VenvPython -Repo $script:RepoRoot -Explicit $Python
+                        $rebuildOk = Invoke-ConditionalNativeRebuild -Repo $script:RepoRoot -Decision $decision -PythonExe $venvPython
+                        if ($decision.Needed -and (-not $rebuildOk) -and (-not (Test-Path -LiteralPath $decision.NativePath))) {
+                            Write-LiveLog "ERROR" "native extension missing and rebuild failed; skipping agent launch"
+                            $nativeReady = $false
+                        }
                     }
                 }
                 if ($nativeReady) {
