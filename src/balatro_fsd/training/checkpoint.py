@@ -54,6 +54,9 @@ from balatro_fsd.training.token_model import (
     POINTER_NUM_CARD_ENTITIES,
     PRIV_DIM,
     SUBSET_FEAT_DIM,
+    V41_DEFAULT_CLS_READOUT_INIT_STD,
+    V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
+    V41_DEFAULT_NEW_FEATURE_INIT_STD,
     BalatroEntityTokenTransformer,
     model_kwargs_from_config,
 )
@@ -263,21 +266,49 @@ def adapt_v8_state_dict_to_v9(
             out[key] = tensor.clone()
     return out
 
+def _validate_new_column_init_scale(scale: float) -> float:
+    val = float(scale)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(
+            f"new_column_init_scale must be finite and >= 0, got {scale!r}"
+        )
+    return val
+
+
+def _new_column_noise(
+    shape: tuple[int, int],
+    *,
+    dtype: torch.dtype,
+    device: torch.device,
+    scale: float,
+    seed: int,
+) -> torch.Tensor:
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(int(seed) & 0x7FFFFFFF)
+    noise = torch.randn(shape, generator=gen, dtype=torch.float32)
+    return (noise * float(scale)).to(device=device, dtype=dtype)
+
+
 def adapt_v9_state_dict_to_v10(
     state_dict: dict[str, torch.Tensor],
     *,
     v9_group_dims: Mapping[str, int] | None = None,
     v10_group_dims: Mapping[str, int] | None = None,
     token_groups: tuple[str, ...] | list[str] | None = None,
+    new_column_init_scale: float = 0.0,
+    new_column_init_seed: int = 0,
 ) -> dict[str, torch.Tensor]:
     """Explicit opt-in warm-start adapter: v9 group projections zero-padded to v10.
 
     ``v10_zero_drop`` appends feature columns to the jokers, shop, pack and boss group
-    projections. New columns are initialized to exactly zero so step-0 outputs are
-    identical to the source v9 model for both legacy and v10 inputs (the appended input
-    channels contribute zero). Every state_dict key is preserved and all other tensors
-    are copied bit-identically.
+    projections. New columns are initialized to exactly zero by default so step-0
+    outputs are identical to the source v9 model for both legacy and v10 inputs (the
+    appended input channels contribute zero). With the opt-in v41
+    ``new_column_init_scale > 0``, appended columns receive deterministic N(0, scale^2)
+    noise instead (explicit zero-trap escape; outputs change from step 0). Every
+    state_dict key is preserved and all other tensors are copied bit-identically.
     """
+    scale = _validate_new_column_init_scale(new_column_init_scale)
     old_dims = {
         str(k): int(v) for k, v in (v9_group_dims or GROUP_DIMS_V8).items()
     }
@@ -314,6 +345,15 @@ def adapt_v9_state_dict_to_v10(
                         if new_width > old_width:
                             expanded = tensor.new_zeros((int(tensor.shape[0]), new_width))
                             expanded[:, :old_width] = tensor
+                            if scale > 0.0:
+                                expanded[:, old_width:new_width] = _new_column_noise(
+                                    (int(tensor.shape[0]), new_width - old_width),
+                                    dtype=expanded.dtype,
+                                    device=expanded.device,
+                                    scale=scale,
+                                    seed=int(new_column_init_seed)
+                                    + 1009 * (group_idx + 1),
+                                )
                             out[key] = expanded
                             padded += 1
                         else:
@@ -332,16 +372,20 @@ def adapt_v10_state_dict_to_v11(
     *,
     v10_global_dim: int = GLOBAL_TOKEN_DIM_V10,
     v11_global_dim: int = GLOBAL_TOKEN_DIM_V11,
+    new_column_init_scale: float = 0.0,
+    new_column_init_seed: int = 0,
 ) -> dict[str, torch.Tensor]:
     """Explicit opt-in warm-start adapter: v10 ``global_proj.0.weight`` zero-padding.
 
     ``v11_zero_drop_p2`` appends 41 GLOBAL feature columns (F6 7 + F10 34) and keeps
     the v10 group layout unchanged (1497 flat dims). Only
     ``global_proj.0.weight`` grows from ``(*, 211)`` to ``(*, 252)``;
-    ``[:, 211:252]`` is exactly zero so step-0 outputs are identical to the source
-    v10 model even with arbitrary non-zero F6/F10 inputs. All other keys/tensors are
-    preserved bit-identically.
+    ``[:, 211:252]`` is exactly zero by default so step-0 outputs are identical to the
+    source v10 model even with arbitrary non-zero F6/F10 inputs. With opt-in v41
+    ``new_column_init_scale > 0``, appended columns receive deterministic N(0, scale^2)
+    noise instead. All other keys/tensors are preserved bit-identically.
     """
+    scale = _validate_new_column_init_scale(new_column_init_scale)
     if "global_proj.0.weight" not in state_dict:
         raise ValueError("v10 state_dict missing global_proj.0.weight")
     src = state_dict["global_proj.0.weight"]
@@ -360,6 +404,19 @@ def adapt_v10_state_dict_to_v11(
         if key == "global_proj.0.weight":
             expanded = tensor.new_zeros((int(tensor.shape[0]), int(v11_global_dim)))
             expanded[:, : int(v10_global_dim)] = tensor
+            if scale > 0.0:
+                expanded[:, int(v10_global_dim) : int(v11_global_dim)] = (
+                    _new_column_noise(
+                        (
+                            int(tensor.shape[0]),
+                            int(v11_global_dim) - int(v10_global_dim),
+                        ),
+                        dtype=expanded.dtype,
+                        device=expanded.device,
+                        scale=scale,
+                        seed=int(new_column_init_seed),
+                    )
+                )
             out[key] = expanded
         else:
             out[key] = tensor.clone()
@@ -1147,6 +1204,8 @@ _STRICT_BOOL_CONFIG_KEYS: tuple[str, ...] = (
     "use_l2_readout_skip",
     "use_phase_readout_adapter",
     "use_dual_privileged_critic",
+    "use_v41_new_feature_adapter",
+    "use_v41_cls_readout",
     "reset_critic_head",
     "reset_calibration_heads",
     "freeze_policy_encoder",
@@ -1175,6 +1234,9 @@ _STRICT_FLOAT_CONFIG_KEYS: tuple[str, ...] = (
     "critic_vmax",
     "value_v_min",
     "value_v_max",
+    "v41_new_feature_init_std",
+    "v41_new_feature_init_scale",
+    "v41_cls_readout_init_std",
 )
 
 
@@ -1256,6 +1318,14 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
                 raise _checkpoint_field_error(source, f"config.{key}", ">= 0", cfg[key])
             elif key == "critic_sigma_ratio" and value <= 0.0:
                 raise _checkpoint_field_error(source, f"config.{key}", "> 0", cfg[key])
+            elif key in (
+                "v41_new_feature_init_std",
+                "v41_new_feature_init_scale",
+                "v41_cls_readout_init_std",
+            ) and value < 0.0:
+                raise _checkpoint_field_error(
+                    source, f"config.{key}", ">= 0", cfg[key]
+                )
 
     for min_key, max_key in (
         ("critic_vmin", "critic_vmax"),
@@ -1473,6 +1543,12 @@ def load_token_checkpoint(
     use_l2_readout_skip: bool | None = None,
     use_phase_readout_adapter: bool | None = None,
     use_dual_privileged_critic: bool | None = None,
+    use_v41_new_feature_adapter: bool | None = None,
+    v41_new_feature_init_std: float | None = None,
+    v41_new_feature_init_scale: float | None = None,
+    v41_new_feature_init_seed: int = 0,
+    use_v41_cls_readout: bool | None = None,
+    v41_cls_readout_init_std: float | None = None,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
     allow_value_support_transition: bool = False,
@@ -1777,6 +1853,42 @@ def load_token_checkpoint(
     if use_dual_privileged_critic is not None:
         kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
         cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
+    if use_v41_new_feature_adapter is not None:
+        kwargs["use_v41_new_feature_adapter"] = bool(use_v41_new_feature_adapter)
+        cfg["use_v41_new_feature_adapter"] = bool(use_v41_new_feature_adapter)
+    if v41_new_feature_init_std is not None:
+        val = _require_finite_number(
+            v41_new_feature_init_std,
+            source="load_token_checkpoint",
+            key="v41_new_feature_init_std",
+        )
+        if val < 0.0:
+            raise ValueError("v41_new_feature_init_std must be >= 0")
+        kwargs["v41_new_feature_init_std"] = val
+        cfg["v41_new_feature_init_std"] = val
+    if v41_new_feature_init_scale is not None:
+        val = _validate_new_column_init_scale(v41_new_feature_init_scale)
+        kwargs["v41_new_feature_init_scale"] = val
+        cfg["v41_new_feature_init_scale"] = val
+    if use_v41_cls_readout is not None:
+        kwargs["use_v41_cls_readout"] = bool(use_v41_cls_readout)
+        cfg["use_v41_cls_readout"] = bool(use_v41_cls_readout)
+    if v41_cls_readout_init_std is not None:
+        val = _require_finite_number(
+            v41_cls_readout_init_std,
+            source="load_token_checkpoint",
+            key="v41_cls_readout_init_std",
+        )
+        if val < 0.0:
+            raise ValueError("v41_cls_readout_init_std must be >= 0")
+        kwargs["v41_cls_readout_init_std"] = val
+        cfg["v41_cls_readout_init_std"] = val
+    resolved_new_feature_init_scale = float(
+        kwargs.get(
+            "v41_new_feature_init_scale",
+            V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
+        )
+    )
     model = BalatroEntityTokenTransformer(**kwargs)
     if upgrade_v8_to_v9:
         state_dict = adapt_v8_state_dict_to_v9(state_dict)
@@ -1786,9 +1898,15 @@ def load_token_checkpoint(
             v9_group_dims=legacy_group_dims,
             v10_group_dims=GROUP_DIMS_V10,
             token_groups=TOKEN_GROUPS,
+            new_column_init_scale=resolved_new_feature_init_scale,
+            new_column_init_seed=int(v41_new_feature_init_seed),
         )
     if upgrade_v10_to_v11:
-        state_dict = adapt_v10_state_dict_to_v11(state_dict)
+        state_dict = adapt_v10_state_dict_to_v11(
+            state_dict,
+            new_column_init_scale=resolved_new_feature_init_scale,
+            new_column_init_seed=int(v41_new_feature_init_seed) + 7919,
+        )
     if (
         bool(kwargs.get("use_split_phase_heads", False))
         or bool(kwargs.get("use_physics_skip", False))
@@ -1894,6 +2012,18 @@ def load_token_checkpoint(
             if getattr(model, "use_phase_readout_adapter", False)
             and k.startswith("phase_readout_")
         ]
+        v41_feature_adapter_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_v41_new_feature_adapter", False)
+            and k.startswith(("new_feat_global_proj.", "new_feat_group_projs."))
+        ]
+        v41_cls_readout_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_v41_cls_readout", False)
+            and k.startswith(("v41_cls_readout_ln.", "v41_cls_readout_proj."))
+        ]
         subset_missing = [
             k
             for k in missing
@@ -1912,6 +2042,8 @@ def load_token_checkpoint(
             and k not in ro_skip_missing
             and k not in l2_ro_skip_missing
             and k not in phase_ro_adapter_missing
+            and k not in v41_feature_adapter_missing
+            and k not in v41_cls_readout_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):
@@ -2031,6 +2163,19 @@ def load_token_checkpoint(
             },
             "optimizer_reset": True,
         }
+    if (
+        (upgrade_v9_to_v10 or upgrade_v10_to_v11)
+        and resolved_new_feature_init_scale > 0.0
+    ):
+        online_state = dict(online_state)
+        ws = online_state.get("warm_start")
+        if isinstance(ws, Mapping):
+            merged = dict(ws)
+            merged["new_feature_init_scale"] = float(
+                resolved_new_feature_init_scale
+            )
+            merged["new_feature_init_seed"] = int(v41_new_feature_init_seed)
+            online_state["warm_start"] = merged
     if upgrade_ps_v1_to_v2:
         ps_meta = {
             "from": int(PHYSICS_SUMMARY_VERSION_LEGACY),
@@ -2286,6 +2431,40 @@ def _snapshot_to_cpu(obj: Any) -> Any:
     return _rebuild(obj)
 
 
+_V41_MODEL_CONFIG_FIELDS: tuple[tuple[str, str, object], ...] = (
+    ("use_v41_new_feature_adapter", "use_v41_new_feature_adapter", False),
+    (
+        "v41_new_feature_init_std",
+        "v41_new_feature_init_std",
+        V41_DEFAULT_NEW_FEATURE_INIT_STD,
+    ),
+    (
+        "v41_new_feature_init_scale",
+        "v41_new_feature_init_scale",
+        V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
+    ),
+    ("use_v41_cls_readout", "use_v41_cls_readout", False),
+    (
+        "v41_cls_readout_init_std",
+        "v41_cls_readout_init_std",
+        V41_DEFAULT_CLS_READOUT_INIT_STD,
+    ),
+)
+
+
+def _merge_v41_model_config(
+    cfg_save: dict[str, Any], model: Any
+) -> dict[str, Any]:
+    """Persist non-default v41 opt-in model flags into saved checkpoint config."""
+    for key, attr, default in _V41_MODEL_CONFIG_FIELDS:
+        val = getattr(model, attr, None)
+        if val is None:
+            continue
+        if key in cfg_save or val != default:
+            cfg_save[key] = val
+    return cfg_save
+
+
 class AsyncCheckpointSaver:
     """Serialized 1-worker async atomic checkpoint writer.
 
@@ -2351,7 +2530,7 @@ class AsyncCheckpointSaver:
                 cfg.get("physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY),
             )
         )
-        cfg_save = copy.deepcopy(dict(cfg))
+        cfg_save = _merge_v41_model_config(copy.deepcopy(dict(cfg)), model)
         cfg_save["physics_summary_version"] = psv
         payload: dict[str, Any] = {
             "config": cfg_save,
@@ -2485,7 +2664,7 @@ def save_token_checkpoint(
         raise ValueError(
             f"physics_summary_version must be 1 or 2, got {physics_summary_version!r}"
         )
-    cfg_to_save = dict(cfg)
+    cfg_to_save = _merge_v41_model_config(dict(cfg), model)
     cfg_to_save["value_v_min"] = value_v_min
     cfg_to_save["value_v_max"] = value_v_max
     cfg_to_save["critic_vmin"] = value_v_min
