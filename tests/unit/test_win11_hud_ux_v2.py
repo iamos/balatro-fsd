@@ -134,8 +134,26 @@ package = {{ config = "/" }}
 SMODS = nil
 json = nil
 G = nil
+MOCK_PROP_FONT = false
+MOCK_PROP_WIDTHS = {{
+  ["W"] = 13, ["i"] = 4, ["n"] = 9, [" "] = 3, ["%"] = 11, ["|"] = 5,
+  ["1"] = 7, ["0"] = 10, ["4"] = 9, ["2"] = 8, ["7"] = 6, ["-"] = 6, ["+"] = 7,
+  ["P"] = 11, ["l"] = 4, ["a"] = 8, ["y"] = 8, ["F"] = 10, ["u"] = 8, ["s"] = 7,
+  ["h"] = 8, ["D"] = 12, ["r"] = 5, ["e"] = 8, ["c"] = 7, ["d"] = 8, ["S"] = 10,
+  ["H"] = 11, ["O"] = 12, ["N"] = 12, ["T"] = 11, ["I"] = 4, ["K"] = 11,
+}}
 MOCK_FONT = {{
-  getWidth = function(self, s) return #tostring(s or "") * 8 end,
+  getWidth = function(self, s)
+    local str = tostring(s or "")
+    if MOCK_PROP_FONT then
+      local total = 0
+      for i = 1, #str do
+        total = total + (MOCK_PROP_WIDTHS[str:sub(i, i)] or 8)
+      end
+      return total
+    end
+    return #str * 8
+  end,
   getHeight = function(self) return 14 end,
 }}
 love = {{
@@ -303,6 +321,46 @@ def _buttons(lua: Any) -> list[dict[str, Any]]:
 
 def _button_map(lua: Any) -> dict[str, dict[str, Any]]:
     return {button["key"]: button for button in _buttons(lua)}
+
+
+def _text_width(lua: Any, text: str) -> float:
+    fn = lua.eval("function(s) return love.graphics.getFont():getWidth(s) end")
+    return float(fn(text))
+
+
+def _center_parts(lua: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    texts = _texts(lua)
+    prefix = next(t for t in texts if t["text"] == "Win ")
+    sep = next(t for t in texts if t["text"] == "|")
+    tokens = [
+        t
+        for t in texts
+        if abs(t["y"] - prefix["y"]) <= 1e-6
+        and t["x"] > prefix["x"] + 1e-6
+        and t["x"] < sep["x"]
+        and t["text"] not in ("|", "")
+    ]
+    token = tokens[0]
+    win = {
+        "text": prefix["text"] + token["text"],
+        "x": prefix["x"],
+        "y": prefix["y"],
+        "token_x": token["x"],
+        "token_text": token["text"],
+        "right_edge": token["x"] + _text_width(lua, token["text"]),
+    }
+    buttons = _buttons(lua)
+    right_limit = buttons[1]["x"] if len(buttons) > 1 else 1e12
+    actions = [
+        t
+        for t in texts
+        if abs(t["y"] - win["y"]) <= 1e-6
+        and t["x"] > sep["x"] + 1e-6
+        and t["x"] < right_limit
+        and t["text"] not in ("|", "")
+    ]
+    actions.sort(key=lambda t: t["x"])
+    return win, sep, (actions[0] if actions else None)
 
 
 def _rects(lua: Any) -> list[dict[str, Any]]:
@@ -1047,7 +1105,10 @@ class Win11HudUxV2Test(unittest.TestCase):
         text = _joined_text(lua)
         self.assertIn("PLAYING", text)
         self.assertNotIn("DWELL", text)
-        self.assertIn("Win 42% |", text)
+        win_c, sep_c, action_c = _center_parts(lua)
+        self.assertEqual(win_c["text"], "Win 42%")
+        self.assertEqual(sep_c["text"], "|")
+        self.assertIsNotNone(action_c)
         self.assertNotIn("Pacing Normal", text)
         for expected in (
             "[F5] FSD",
@@ -1083,13 +1144,15 @@ class Win11HudUxV2Test(unittest.TestCase):
         # 3-Zone left-to-right order: status badge -> [F5] -> Center (Win XX% | ...) -> [F6]..[F10].
         texts = _texts(lua)
         t_status = next(t for t in texts if t["text"] == "PLAYING")
-        t_center = next(t for t in texts if t["text"].startswith("Win 42% |"))
+        win_c, sep_c, action_c = _center_parts(lua)
         self.assertLess(t_status["x"], buttons[0]["x"])
-        self.assertGreaterEqual(t_center["x"], buttons[0]["x"] + buttons[0]["w"])
-        self.assertLessEqual(
-            t_center["x"] + len(t_center["text"]) * 8.0,
-            buttons[1]["x"],
-        )
+        self.assertGreaterEqual(win_c["x"], buttons[0]["x"] + buttons[0]["w"])
+        self.assertLessEqual(sep_c["x"], buttons[1]["x"])
+        if action_c is not None:
+            self.assertLessEqual(
+                action_c["x"] + _text_width(lua, action_c["text"]),
+                buttons[1]["x"],
+            )
         # Printed button labels align inside their hitboxes.
         for button in buttons:
             matches = [t for t in texts if t["text"] == button["label"]]
@@ -1180,12 +1243,14 @@ class Win11HudUxV2Test(unittest.TestCase):
         _poll(lua_mid, now_s=100.0, wall=WALL_NOW)
         _draw(lua_mid, now_s=100.1, wall=WALL_NOW)
         buttons_mid = _buttons(lua_mid)
-        center_mid = [t for t in _texts(lua_mid) if t["text"].startswith("Win 42%")]
-        self.assertTrue(center_mid)
-        self.assertTrue(center_mid[0]["text"].endswith("..."), center_mid[0]["text"])
-        self.assertGreaterEqual(center_mid[0]["x"], buttons_mid[0]["x"] + buttons_mid[0]["w"])
+        win_mid, sep_mid, action_mid = _center_parts(lua_mid)
+        self.assertEqual(win_mid["text"], "Win 42%")
+        self.assertEqual(sep_mid["text"], "|")
+        self.assertIsNotNone(action_mid)
+        self.assertTrue(action_mid["text"].endswith("..."), action_mid["text"])
+        self.assertGreaterEqual(win_mid["x"], buttons_mid[0]["x"] + buttons_mid[0]["w"])
         self.assertLessEqual(
-            center_mid[0]["x"] + len(center_mid[0]["text"]) * 8.0,
+            action_mid["x"] + _text_width(lua_mid, action_mid["text"]),
             buttons_mid[1]["x"],
         )
 
@@ -1210,7 +1275,11 @@ class Win11HudUxV2Test(unittest.TestCase):
         )
         _poll(lua_wide, now_s=100.0, wall=WALL_NOW)
         _draw(lua_wide, now_s=100.1, wall=WALL_NOW)
-        self.assertIn("Win 76% | Play Full House (2nd: Discard)", _joined_text(lua_wide))
+        win_wide, sep_wide, action_wide = _center_parts(lua_wide)
+        self.assertEqual(win_wide["text"], "Win 76%")
+        self.assertEqual(sep_wide["text"], "|")
+        self.assertIsNotNone(action_wide)
+        self.assertEqual(action_wide["text"], "Play Full House (2nd: Discard)")
 
         # 3) Very narrow widths: zero overflow, zero overlap across all 6 buttons.
         for screen_w in (800, 640, 480, 320):
@@ -1270,6 +1339,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         )
         variants = [
             ("THINKING", 0.42, "Play Flush", "play"),
+            ("THINKING", 1.0, "Play Flush", "play"),
             ("PLAYING", 0.07, "Play Flush", "play"),
             ("DWELL", 0.97, "Play Pair", "play"),
             ("PAUSED", 0.65, "Play Flush", "play"),
@@ -1278,9 +1348,13 @@ class Win11HudUxV2Test(unittest.TestCase):
         ]
         gauge_xs: set[float] = set()
         win_xs: set[float] = set()
+        sep_xs: set[float] = set()
         action_xs: set[float] = set()
         f5_xs: set[float] = set()
         badge_widths: set[float] = set()
+        gap_before_sep: set[float] = set()
+        gap_after_sep: set[float] = set()
+        seen_tokens: set[str] = set()
         for index, (status, p_win, action_label, action_kind) in enumerate(variants):
             _set_state(
                 lua,
@@ -1297,6 +1371,11 @@ class Win11HudUxV2Test(unittest.TestCase):
                 ),
             )
             _poll(lua, now_s=100.0 + index, wall=WALL_NOW + index)
+            lua.execute(
+                "BalatroFSD_HUD._anim.pwin_disp = nil; "
+                "BalatroFSD_HUD._anim.pwin_prev = nil; "
+                "BalatroFSD_HUD._display_p_win = nil"
+            )
             _draw(lua, now_s=100.1 + index, wall=WALL_NOW + index)
             rects = _rects(lua)
             gauge = next(
@@ -1319,32 +1398,130 @@ class Win11HudUxV2Test(unittest.TestCase):
             f5_xs.add(f5["x"])
             # Gap between left status badge and [F5] is 6px in default layout.
             self.assertAlmostEqual(f5["x"] - (pill["x"] + pill["w"]), 6.0, places=3)
-            center = next(
-                t for t in _texts(lua) if t["text"].startswith("Win ")
-            )
-            win_xs.add(center["x"])
-            # Action text is pinned after the fixed-width Win field + "| ".
-            sep_idx = center["text"].find("|")
-            self.assertGreaterEqual(sep_idx, 8)
-            action_xs.add(center["x"] + (sep_idx + 2) * 8.0)
+            win_c, sep_c, action_c = _center_parts(lua)
+            self.assertIsNotNone(action_c)
+            seen_tokens.add(win_c["text"])
+            win_xs.add(win_c["x"])
+            sep_xs.add(sep_c["x"])
+            action_xs.add(action_c["x"])
+            sep_end = sep_c["x"] + _text_width(lua, sep_c["text"])
+            gap_before_sep.add(round(sep_c["x"] - win_c["right_edge"], 4))
+            gap_after_sep.add(round(action_c["x"] - sep_end, 4))
+        self.assertIn("Win 100%", seen_tokens)
+        self.assertIn("Win 7%", seen_tokens)
+        self.assertIn("Win --", seen_tokens)
         self.assertEqual(len(gauge_xs), 1, gauge_xs)
         self.assertEqual(len(win_xs), 1, win_xs)
+        self.assertEqual(len(sep_xs), 1, sep_xs)
         self.assertEqual(len(action_xs), 1, action_xs)
         self.assertEqual(len(f5_xs), 1, f5_xs)
         self.assertEqual(len(badge_widths), 1, badge_widths)
-        # Deterministic fixed-width Win field strings all reserve the same 8 chars.
-        padded = lua.eval(
-            """
-            function()
-              local a = BalatroFSD_HUD._format_fixed_win_label(nil, "42%")
-              local b = BalatroFSD_HUD._format_fixed_win_label(nil, "100%")
-              local c = BalatroFSD_HUD._format_fixed_win_label(nil, "--")
-              local d = BalatroFSD_HUD._format_fixed_win_label(nil, "7%")
-              return #a, #b, #c, #d
-            end
-            """
-        )()
-        self.assertEqual(list(padded), [8, 8, 8, 8])
+        # Visible spacing before/after `|` is identical for every Win token.
+        self.assertEqual(len(gap_before_sep), 1, gap_before_sep)
+        self.assertEqual(len(gap_after_sep), 1, gap_after_sep)
+        self.assertGreater(next(iter(gap_before_sep)), 0.0)
+        self.assertGreater(next(iter(gap_after_sep)), 0.0)
+
+    def test_topbar_proportional_font_pins_center_and_visible_gap(self) -> None:
+        lua = _load_hud()
+        lua.globals().MOCK_PROP_FONT = True
+        lua.globals().MOCK_SCREEN_W = 1280
+        _write_file(
+            lua,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        cases = [
+            ("RUNNING", 0.07),
+            ("RUNNING", 0.42),
+            ("RUNNING", 1.0),
+            ("RUNNING", None),
+            ("THINKING", 0.42),
+            ("THINKING", 1.0),
+            ("DWELL", 0.65),
+            ("PAUSED", 0.42),
+        ]
+        gauge_xs: set[float] = set()
+        win_xs: set[float] = set()
+        sep_xs: set[float] = set()
+        action_xs: set[float] = set()
+        gap_before_sep: set[float] = set()
+        gap_after_sep: set[float] = set()
+        win_widths: set[float] = set()
+        seen_tokens: set[str] = set()
+        for index, (status, p_win) in enumerate(cases):
+            _set_state(
+                lua,
+                _base_state(
+                    status=status,
+                    p_win=p_win,
+                    action_label="Play Flush",
+                    action_kind="play",
+                    top_candidates=[
+                        {"label": "Play Flush", "prob": 0.7},
+                        {"label": "Discard", "prob": 0.2},
+                    ],
+                    updated_at=WALL_NOW + index,
+                ),
+            )
+            _poll(lua, now_s=100.0 + index, wall=WALL_NOW + index)
+            lua.execute(
+                "BalatroFSD_HUD._anim.pwin_disp = nil; "
+                "BalatroFSD_HUD._anim.pwin_prev = nil; "
+                "BalatroFSD_HUD._display_p_win = nil"
+            )
+            _draw(lua, now_s=100.1 + index, wall=WALL_NOW + index)
+            gauge = next(
+                r
+                for r in _rects(lua)
+                if r["mode"] == "fill" and r["w"] == 40.0 and 10.0 <= r["h"] <= 16.0
+            )
+            gauge_xs.add(gauge["x"])
+            win_c, sep_c, action_c = _center_parts(lua)
+            self.assertIsNotNone(action_c)
+            seen_tokens.add(win_c["text"])
+            win_xs.add(win_c["x"])
+            sep_xs.add(sep_c["x"])
+            action_xs.add(action_c["x"])
+            win_w = _text_width(lua, win_c["token_text"])
+            win_widths.add(win_w)
+            gap_before_sep.add(round(sep_c["x"] - win_c["right_edge"], 4))
+            gap_after_sep.add(
+                round(
+                    action_c["x"] - (sep_c["x"] + _text_width(lua, sep_c["text"])),
+                    4,
+                )
+            )
+            # Hitboxes remain exactly equal to drawn button rectangles.
+            rects = _rects(lua)
+            for button in _buttons(lua):
+                matches = [
+                    r
+                    for r in rects
+                    if abs(r["x"] - button["x"]) <= 1e-6
+                    and abs(r["y"] - button["y"]) <= 1e-6
+                    and abs(r["w"] - button["w"]) <= 1e-6
+                    and abs(r["h"] - button["h"]) <= 1e-6
+                    and r["mode"] in ("fill", "line")
+                ]
+                self.assertGreaterEqual(len(matches), 2, button["key"])
+        self.assertIn("Win 100%", seen_tokens)
+        self.assertIn("Win 7%", seen_tokens)
+        self.assertIn("Win --", seen_tokens)
+        # Proportional widths really vary across Win tokens.
+        self.assertGreater(len(win_widths), 1, win_widths)
+        # All anchors and visible gaps stay identical (0px drift).
+        for values, label in (
+            (gauge_xs, "gauge_x"),
+            (win_xs, "win_x"),
+            (sep_xs, "sep_x"),
+            (action_xs, "action_x"),
+            (gap_before_sep, "gap_before_sep"),
+            (gap_after_sep, "gap_after_sep"),
+        ):
+            self.assertEqual(len(values), 1, f"{label}: {values}")
+        self.assertGreater(next(iter(gap_before_sep)), 0.0)
+        self.assertGreater(next(iter(gap_after_sep)), 0.0)
 
     def test_topbar_no_duplicate_thinking_dots_and_pulse_alpha(self) -> None:
         lua = _load_hud()
@@ -1364,21 +1541,24 @@ class Win11HudUxV2Test(unittest.TestCase):
             ),
         )
         _poll(lua, now_s=100.0, wall=WALL_NOW)
-        center_texts: list[str] = []
+        center_texts: list[tuple[str, str, str]] = []
         dot_alphas: list[float] = []
         gauge_positions: set[tuple[float, float]] = set()
         for offset in (0.1, 0.36, 0.9):
             _draw(lua, now_s=100.0 + offset, wall=WALL_NOW)
             texts = _texts(lua)
-            center = next(t for t in texts if t["text"].startswith("Win 65%"))
-            self.assertIn("Play Flush", center["text"])
-            self.assertNotIn("THINKING", center["text"])
-            self.assertNotIn("...", center["text"])
+            win_c, sep_c, action_c = _center_parts(lua)
+            self.assertEqual(win_c["text"], "Win 65%")
+            self.assertEqual(sep_c["text"], "|")
+            self.assertIsNotNone(action_c)
+            self.assertEqual(action_c["text"], "Play Flush")
+            self.assertNotIn("THINKING", win_c["text"])
+            self.assertNotIn("THINKING", action_c["text"])
             self.assertFalse(
                 any("THINKING." in t["text"] for t in texts),
                 [t["text"] for t in texts],
             )
-            center_texts.append(center["text"])
+            center_texts.append((win_c["text"], sep_c["text"], action_c["text"]))
             circles = _circles(lua)
             self.assertTrue(circles)
             dot = circles[0]

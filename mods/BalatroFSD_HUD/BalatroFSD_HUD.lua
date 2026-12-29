@@ -4094,6 +4094,7 @@ local MINI_TIGHT_BTN_GAP = 3
 local MINI_TIGHT_SEP_GAP = 4
 local MINI_EVAL_W = 40
 local MINI_EVAL_GAP = 4
+local MINI_WIN_SEP_GAP = 4
 local STATUS_BADGE_MAX_LABEL = "DISCONNECTED"
 local WIN_LABEL_MAX_STRING = "Win 100%"
 
@@ -4105,25 +4106,16 @@ end
 HUD._status_badge_reserved_text_width = status_badge_reserved_text_width
 HUD._STATUS_BADGE_MAX_LABEL = STATUS_BADGE_MAX_LABEL
 
--- Deterministic fixed-width reservation for the center `Win XX%` numeric area
--- based on the widest possible label (`Win 100%`) so digits/`--` never shift
--- the separator `|` or the action text x coordinate.
-local function format_fixed_win_label(font, pwin_token)
-    local base = "Win " .. tostring(pwin_token or "--")
-    local max_w = text_width(font, WIN_LABEL_MAX_STRING)
-    local cur_w = text_width(font, base)
-    if cur_w >= max_w then
-        return base
-    end
-    local space_w = text_width(font, " ")
-    if space_w <= 0 then
-        return base
-    end
-    local pad_n = math.max(0, math.ceil((max_w - cur_w) / space_w))
-    return base .. string.rep(" ", pad_n)
+-- Deterministic fixed-width reservation for the center `Win XX%` area based
+-- on the widest possible label (`Win 100%`). Separator/action draw at anchors
+-- derived only from this reservation and fixed pixel gaps, never from the
+-- actual rendered width of the current Win label (safe for proportional fonts).
+local function win_label_reserved_width(font)
+    return text_width(font, WIN_LABEL_MAX_STRING)
 end
-HUD._format_fixed_win_label = format_fixed_win_label
+HUD._win_label_reserved_width = win_label_reserved_width
 HUD._WIN_LABEL_MAX_STRING = WIN_LABEL_MAX_STRING
+HUD._MINI_WIN_SEP_GAP = MINI_WIN_SEP_GAP
 
 local function clip_text_to_width(font, s, max_w)
     local str = tostring(s or "")
@@ -4727,20 +4719,24 @@ local function draw_hud()
                 end
             end
 
-            -- Build Center Live Info text: Win XX% | <top-1> [(2nd: <cand2>)]
-            -- Win numeric area is fixed-width (max string `Win 100%`) so digit
-            -- changes never shift separator `|` or action text x position.
+            -- Build Center Live Info segments: Win XX% | <top-1> [(2nd: <cand2>)]
+            -- Win label, separator `|`, and action text are drawn as separate
+            -- segments at fixed x anchors (Win label origin + reserved max width
+            -- `Win 100%` + constant pixel gaps). Their positions never depend on
+            -- the rendered width of the current Win token (proportional-safe).
             -- THINKING progress is conveyed by the pulsing left status dot only;
             -- no duplicate trailing THINKING dots are appended to center text.
-            local fixed_win_label = format_fixed_win_label(prev_font, pwin_str)
-            local center_base
-            local center_with_c2 = nil
+            local win_token = pwin_str
             if eval.reset_run then
-                center_base = format_fixed_win_label(prev_font, "--") .. "| "
-                    .. sanitize_display_text(eval.guidance, "Agent offline")
+                win_token = "--"
+            end
+            local center_action
+            local center_action_with_c2 = nil
+            if eval.reset_run then
+                center_action = sanitize_display_text(eval.guidance, "Agent offline")
             elseif use_sticky then
                 local top1_label = eff_action_label
-                center_base = fixed_win_label .. "| " .. top1_label
+                center_action = top1_label
                 local c2_label = nil
                 for i = 1, math.min(3, #eff_candidates) do
                     local c = eff_candidates[i]
@@ -4753,15 +4749,13 @@ local function draw_hud()
                     end
                 end
                 if c2_label and #c2_label > 0 then
-                    center_with_c2 = fixed_win_label .. "| " .. top1_label
-                        .. " (2nd: " .. c2_label .. ")"
+                    center_action_with_c2 = top1_label .. " (2nd: " .. c2_label .. ")"
                 end
             elseif eval.clear then
-                center_base = fixed_win_label .. "| "
-                    .. sanitize_display_text(eval.guidance, "Analyzing...")
+                center_action = sanitize_display_text(eval.guidance, "Analyzing...")
             else
                 local top1_label = eff_action_label ~= "" and eff_action_label or "-"
-                center_base = fixed_win_label .. "| " .. top1_label
+                center_action = top1_label
                 local c2_label = nil
                 for i = 1, math.min(3, #eff_candidates) do
                     local c = eff_candidates[i]
@@ -4774,7 +4768,7 @@ local function draw_hud()
                     end
                 end
                 if c2_label and #c2_label > 0 then
-                    center_with_c2 = center_base .. " (2nd: " .. c2_label .. ")"
+                    center_action_with_c2 = top1_label .. " (2nd: " .. c2_label .. ")"
                 end
             end
 
@@ -4797,8 +4791,12 @@ local function draw_hud()
                 right_budget = right_budget,
                 eval_w = MINI_EVAL_W,
                 eval_gap = MINI_EVAL_GAP,
-                center_base = center_base,
-                center_with_c2 = center_with_c2,
+                win_sep_gap = MINI_WIN_SEP_GAP,
+                win_max_w = win_label_reserved_width(prev_font),
+                win_prefix = "Win ",
+                win_token = win_token,
+                center_base = center_action,
+                center_with_c2 = center_action_with_c2,
             }
         else
             local header_w = text_width(prev_font, status) + 28
@@ -4923,9 +4921,11 @@ local function draw_hud()
             )
 
             -- CENTER ZONE: fixed-x inline win-rate gauge + Win XX% | <action> + optional Δ flash.
-            -- All x anchors are pinned to the fixed left layout (gauge at center_x,
-            -- text at center_x + eval_w + eval_gap); content width never re-centers
-            -- or shifts the Eval Bar / Win% / action text horizontally.
+            -- All x anchors are structural constants (independent of the rendered
+            -- width of the current Win token): gauge at center_x, Win label at
+            -- win_x, separator at sep_x = win_x + max("Win 100%") + gap, and
+            -- action text at action_x = sep_x + w("|") + gap. This prevents any
+            -- 1px shift even with proportional fonts.
             local center_x = left_end + mini_cfg.z_gap
             local center_right = right_start - mini_cfg.z_gap
             local center_avail_w = center_right - center_x
@@ -4933,6 +4933,10 @@ local function draw_hud()
             local eval_gap = mini_cfg.eval_gap
             if center_avail_w > eval_w + eval_gap then
                 local delta_gap = 5
+                local win_x = center_x + eval_w + eval_gap
+                local sep_x = win_x + mini_cfg.win_max_w + mini_cfg.win_sep_gap
+                local sep_w = text_width(prev_font, "|")
+                local action_x = sep_x + sep_w + mini_cfg.win_sep_gap
                 local base_text_w = text_width(prev_font, mini_cfg.center_base)
                 local c2_text_w = mini_cfg.center_with_c2
                     and text_width(prev_font, mini_cfg.center_with_c2)
@@ -4941,9 +4945,7 @@ local function draw_hud()
                     and text_width(prev_font, delta_str)
                     or 0
 
-                local text_x = center_x + eval_w + eval_gap
-                local text_avail_w = center_right - text_x
-
+                local text_avail_w = math.max(0, center_right - action_x)
                 local delta_w = 0
                 if raw_delta_w > 0 and (text_avail_w - raw_delta_w - delta_gap) >= base_text_w then
                     delta_w = raw_delta_w
@@ -4956,7 +4958,6 @@ local function draw_hud()
                 end
                 local center_text = ellipsize_text_to_width(prev_font, candidate, text_avail_w)
                 local draw_w = (#center_text > 0) and text_width(prev_font, center_text) or 0
-                local cursor_x = text_x
 
                 local gauge_h = math.min(16, math.max(10, h - 10))
                 local gauge_y = y + (h - gauge_h) * 0.5
@@ -4971,26 +4972,49 @@ local function draw_hud()
                     end
                 end
 
-                if #center_text > 0 then
-                    if eval.reset_run then
-                        local mc = HUD.PALETTE.muted
-                        lg.setColor(mc[1], mc[2], mc[3], 0.96)
-                    elseif use_sticky then
-                        lg.setColor(act_r, act_g, act_b, STICKY_DIM_ALPHA)
-                    elseif eval.clear then
-                        local mc = HUD.PALETTE.muted
-                        lg.setColor(mc[1], mc[2], mc[3], 0.96)
-                    else
-                        lg.setColor(act_r, act_g, act_b, 0.98)
-                    end
-                    lg.print(center_text, cursor_x, text_y)
-                    cursor_x = cursor_x + draw_w
+                local use_muted = eval.reset_run or eval.clear
+                if use_muted then
+                    local mc = HUD.PALETTE.muted
+                    lg.setColor(mc[1], mc[2], mc[3], 0.96)
+                elseif use_sticky then
+                    lg.setColor(act_r, act_g, act_b, STICKY_DIM_ALPHA)
+                else
+                    lg.setColor(act_r, act_g, act_b, 0.98)
+                end
+                -- Keep `Win` prefix at its fixed origin and right-align the
+                -- numeric token inside the reserved `Win 100%` box so the
+                -- visible gap before `|` is identical for 7%/42%/100%/-- even
+                -- with proportional glyph widths. Position anchors never depend
+                -- on the rendered width of the token.
+                local token_w = text_width(prev_font, mini_cfg.win_token)
+                local token_x = win_x + math.max(0, mini_cfg.win_max_w - token_w)
+                local prefix_draw = clip_text_to_width(
+                    prev_font,
+                    mini_cfg.win_prefix,
+                    math.max(0, center_right - win_x)
+                )
+                if #prefix_draw > 0 then
+                    lg.print(prefix_draw, win_x, text_y)
+                end
+                local token_draw = clip_text_to_width(
+                    prev_font,
+                    mini_cfg.win_token,
+                    math.max(0, center_right - token_x)
+                )
+                if #token_draw > 0 and token_x <= center_right + 0.01 then
+                    lg.print(token_draw, token_x, text_y)
+                end
+                if sep_x + sep_w <= center_right + 0.01 then
+                    lg.print("|", sep_x, text_y)
+                end
+                if #center_text > 0 and action_x <= center_right + 0.01 then
+                    lg.print(center_text, action_x, text_y)
                 end
 
                 if delta_w > 0 and delta_str then
                     local dc = delta_pos and HUD.PALETTE.emerald or HUD.PALETTE.coral
                     lg.setColor(dc[1], dc[2], dc[3], delta_alpha)
-                    lg.print(delta_str, cursor_x + delta_gap, text_y)
+                    lg.print(delta_str, action_x + draw_w + delta_gap, text_y)
                 end
             end
 
