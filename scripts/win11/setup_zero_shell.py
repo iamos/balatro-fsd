@@ -74,6 +74,7 @@ def build_hud_config(
     auto_sync_launch: bool = True,
     start_paused: bool = False,
     auto_restart: bool = True,
+    auto_log_rotate: bool = True,
 ) -> dict[str, Any]:
     """Build the canonical ``fsd_hud_config.json`` dictionary."""
     repo = Path(repo_dir).resolve()
@@ -90,6 +91,7 @@ def build_hud_config(
         "auto_sync_launch": bool(auto_sync_launch),
         "start_paused": bool(start_paused),
         "auto_restart": bool(auto_restart),
+        "auto_log_rotate": bool(auto_log_rotate),
     }
 
 
@@ -157,6 +159,10 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
         args.append("--repeat-last-run")
     if config.get("start_paused", False):
         args.append("--start-paused")
+    if config.get("auto_log_rotate", True):
+        args.append("--auto-log-rotate")
+    else:
+        args.append("--no-auto-log-rotate")
 
     cmd_line = _vbs_escape(" ".join(args))
     lines = [
@@ -256,6 +262,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Auto-restart new run after GAME_OVER/win (default: true).",
     )
+    parser.add_argument(
+        "--auto-log-rotate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Pass auto-rotating JSONL live logs under artifacts/live_logs/ to the "
+            "launched agent (default: true; use --no-auto-log-rotate to disable)."
+        ),
+    )
     return parser
 
 
@@ -276,6 +291,7 @@ def main(argv: list[str] | None = None) -> int:
         auto_sync_launch=args.auto_sync_launch,
         start_paused=args.start_paused,
         auto_restart=args.auto_restart,
+        auto_log_rotate=args.auto_log_rotate,
     )
     config_path = install_zero_shell(repo_dir, target_dir, config)
     print(f"[zero-shell] Installed BalatroFSD_HUD to {target_dir}")

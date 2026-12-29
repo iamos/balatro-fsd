@@ -407,7 +407,8 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--auto-joker-reorder` / `--no-auto-joker-reorder` | 켜짐 | PlayHand 직전에 Rust 물리 solver와 동일한 `sol.joker_swaps`로 조커를 자동 정렬(`rearrange {"jokers": [...]}` 1회). 최적 순서/조커 0~1장이면 RPC 0회 no-op; RPC 실패/타임아웃은 경고 후 PlayHand 계속 |
 | `--dump-gamestate <json>` | 없음 | 원본 `gamestate` JSON 1회 저장 후 종료 |
 | `--dry-run` | 꺼짐 | 실제 액션 RPC 없이 선택 액션/지연시간(ms)만 출력 |
-| `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 |
+| `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 (명시 시 자동 회전 로거는 비활성) |
+| `--auto-log-rotate` / `--no-auto-log-rotate` | 켜짐 | `--log-jsonl` 미지정 시 `artifacts/live_logs/live_run_YYYYMMDD_HHMMSS_<pid>.jsonl`에 스텝/거부/최종 WIN-LOSS JSONL 자동 기록·회전(파일 20개, 총 50MB 상한, 오래된 파일부터 삭제; Zero-Shell `launch_agent.vbs`도 기본 전달) |
 | `--state-source {balatrobot,exporter}` | `balatrobot` | 공개 상태 소스: BalatroBot `gamestate` RPC 또는 `BalatroFSD_Exporter` loopback PlayerView NDJSON/atomic JSON. 제어 RPC는 항상 BalatroBot |
 | `--exporter-host <host>` | `127.0.0.1` | exporter receiver loopback host |
 | `--exporter-port <port>` | `47830` | exporter receiver loopback TCP port |
@@ -415,6 +416,11 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--exporter-receive-timeout-s <s>` | `1.0` | 새 PlayerView 대기 시간(초), 초과 시 fallback |
 | `--exporter-fallback-balatrobot` / `--no-exporter-fallback-balatrobot` | 켜짐 | exporter 실패 시 BalatroBot `gamestate` RPC로 안전 fallback |
 
+- 자동 회전 로그는 `artifacts/live_logs/`에 런마다 새 파일로 기록되며, 파일 수가
+  20개를 초과하거나 총 크기가 50MB를 넘으면 오래된 파일부터 삭제합니다(삭제 실패는
+  경고만 남기고 게임 플레이를 중단하지 않음). 활성 파일 단독으로 50MB를 넘기면 해당
+  파일을 비운 뒤 최신 레코드를 기록합니다. `--no-auto-log-rotate` 또는 명시적
+  `--log-jsonl`로 비활성/기존 동작을 선택할 수 있습니다.
 - `--use-ema`로 요청했지만 체크포인트에 `ema_state_dict`가 없으면 원본 `state_dict`로
   폴백하고 시작 로그에 `weights=weights`로 표시합니다.
 - v34 / v35a / v35a_ext / v36a의 `use_nonlinear_physics_skip=True`,
