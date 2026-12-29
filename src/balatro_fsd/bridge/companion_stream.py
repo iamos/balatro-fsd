@@ -877,6 +877,25 @@ class PlayerViewStreamReceiver:
                 self._wake_event.set()
                 did_work = True
             else:
+                fsd_meta = obj.get("fsd_meta")
+                if isinstance(fsd_meta, Mapping):
+                    with self._lock:
+                        self._latest_envelope_meta = {
+                            "type": MSG_PLAYER_VIEW,
+                            "seq": 0,
+                            "frame_id": int(fsd_meta.get("frame_id") or 0),
+                            "board_fingerprint": str(
+                                fsd_meta.get("board_fingerprint")
+                                or fsd_meta.get("state_fingerprint")
+                                or ""
+                            ),
+                            "ui_fingerprint": str(
+                                fsd_meta.get("ui_fingerprint") or ""
+                            ),
+                        }
+                else:
+                    with self._lock:
+                        self._latest_envelope_meta = None
                 self._record_snapshot(obj, "tcp")
                 self._wake_event.set()
                 did_work = True

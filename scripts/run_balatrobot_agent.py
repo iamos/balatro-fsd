@@ -3100,6 +3100,8 @@ def _run_agent_locked(
         source = live_state_source
         if source is None:
             return None
+        if hasattr(source, "receiver"):
+            return source.receiver
         return getattr(source, "_receiver", None)
 
     def _duplex_connected() -> bool:
@@ -4179,7 +4181,12 @@ def _run_agent_locked(
                 )
                 rpc_ok, exporter_ok, both_unreachable = _watchdog_tick(force=True)
                 has_exporter_feed = (
-                    getattr(live_state_source, "_receiver", None) is not None
+                    (
+                        getattr(live_state_source, "receiver", None)
+                        if hasattr(live_state_source, "receiver")
+                        else getattr(live_state_source, "_receiver", None)
+                    )
+                    is not None
                     or getattr(live_state_source, "_latest_player_view", None)
                     is not None
                 )

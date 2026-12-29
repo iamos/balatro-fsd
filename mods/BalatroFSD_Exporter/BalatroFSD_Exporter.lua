@@ -167,6 +167,7 @@ local resolve_mod_dir
 local now_seconds
 local public_state_fingerprint
 local refresh_pacing_mode_override
+local flush_send_buffer
 
 -- ---------------------------------------------------------------------------
 -- Fixed-slot single-writer SPSC bus (_G.BALATRO_FSD_BUS)
@@ -4057,7 +4058,7 @@ end
 
 -- Attempt to drain the non-blocking send buffer. Returns "sent", "pending",
 -- "no_socket", or "error" and updates stats/backoff on hard socket errors.
-local function flush_send_buffer(now)
+flush_send_buffer = function(now)
     local sock = E._socket
     if sock == nil then
         return "no_socket", "socket unavailable"

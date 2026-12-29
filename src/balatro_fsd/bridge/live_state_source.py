@@ -460,6 +460,11 @@ class LiveStateSource:
             self._receiver_error = f"{type(exc).__name__}: {exc}"
 
     @property
+    def receiver(self) -> Any | None:
+        """Read-only access to the active loopback stream receiver."""
+        return self._receiver
+
+    @property
     def receiver_port(self) -> int | None:
         if self._receiver is None:
             return None
