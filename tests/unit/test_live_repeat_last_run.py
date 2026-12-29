@@ -459,6 +459,8 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                 max_steps=0,
             )
             self.assertEqual(code, 0, f"out={out}\nerr={err}")
+            self.assertIn("game closed detected", out)
+            self.assertNotIn("RPC recovery timeout", out)
             self.assertFalse(lock_path.exists(), "lock must be released on clean exit")
             self.assertTrue(any(observed_statuses), observed_statuses)
             self.assertNotIn("DISCONNECTED", observed_statuses)

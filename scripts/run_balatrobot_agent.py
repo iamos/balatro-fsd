@@ -80,6 +80,7 @@ from balatro_fsd.bridge.player_view_adapter import (
     sanitize_public_player_view,
 )
 from balatro_fsd.bridge.phase_state_machine import (
+    InFlightStatus,
     InFlightTransition,
     SessionPhase,
     normalize_session_phase,
@@ -394,10 +395,11 @@ class GameClosedWatchdog:
         self.last_probe_at: float | None = None
         self.last_rpc_reachable: bool | None = None
         self.last_exporter_reachable: bool | None = None
+        self._closed_latched = False
 
     @property
     def closed(self) -> bool:
-        return bool(self._machine.closed)
+        return self._closed_latched
 
     def mark_reachable(self, now: float | None = None) -> None:
         self._machine.mark_reachable(now=now)
@@ -413,6 +415,8 @@ class GameClosedWatchdog:
         if snapshot.checked and (snapshot.rpc_ok or snapshot.exporter_ok):
             current = float(self._clock()) if now is None else float(now)
             self.last_reachable_at = current
+        if snapshot.action is HealthAction.EXIT_GAME_CLOSED:
+            self._closed_latched = True
         return (
             snapshot.checked,
             snapshot.rpc_ok,
@@ -422,7 +426,7 @@ class GameClosedWatchdog:
 
     def is_closed(self, *, now: float | None = None, force: bool = False) -> bool:
         self.probe(now=now, force=force)
-        return bool(self._machine.closed)
+        return self._closed_latched
 
 
 def _resolve_rpc_dead_timeout_s(args: Any) -> float:
@@ -439,6 +443,8 @@ def _resolve_rpc_dead_timeout_s(args: Any) -> float:
         getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
     )
     if threshold_s != GAME_CLOSED_WATCHDOG_S:
+        # Legacy wrappers overrode --game-closed-watchdog-s and expected the old
+        # 0.5..5.0s RPC-only grace coupling; keep that bounded compatibility.
         if threshold_s > 0.0:
             return max(0.5, min(RPC_ONLY_DISCONNECT_GRACE_S, threshold_s))
         return RPC_ONLY_DISCONNECT_GRACE_S
@@ -611,7 +617,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=GAME_CLOSED_WATCHDOG_S,
         help=(
             "Exit cleanly when both BalatroBot RPC and exporter endpoints are "
-            "continuously unreachable for this many seconds (default: 10.0)."
+            "continuously unreachable for this many seconds (default: 10.0). "
+            "Legacy non-default overrides also cap the RPC-only recovery grace "
+            "used when --rpc-dead-timeout-s is not given."
         ),
     )
     parser.add_argument(
@@ -717,13 +725,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--exit-on-disconnect",
         action="store_true",
-        help="Exit cleanly (code 0) after --disconnect-threshold consecutive RPC failures.",
+        help=(
+            "Exit cleanly (code 0) after bounded health-state timers: "
+            "--rpc-dead-timeout-s when RPC stays unreachable while the exporter "
+            "is alive, or --game-closed-watchdog-s when both endpoints stay "
+            "unreachable."
+        ),
     )
     parser.add_argument(
         "--disconnect-threshold",
         type=int,
         default=5,
-        help="Consecutive RPC failures before exiting when --exit-on-disconnect is set (default: 5).",
+        help=(
+            "Deprecated compatibility flag (accepted and validated as >= 1; "
+            "default: 5). Runtime exit timing is governed by the time-bounded "
+            "--rpc-dead-timeout-s and --game-closed-watchdog-s health-state timers."
+        ),
     )
     parser.add_argument(
         "--single-instance-lock",
@@ -2081,6 +2098,8 @@ def _restart_run(
 
         stable_count = 0
         in_menu = False
+        menu_transition_matched = source_phase is not SessionPhase.GAME_OVER
+        menu_transition_timed_out = False
         while True:
             if state is not None and not state.transition_in_progress:
                 return False
@@ -2090,8 +2109,6 @@ def _restart_run(
                     return _cancelled(reason)
             gs = client.gamestate()
             cur_state = raw_gamestate_state(gs)
-            if is_active_run_raw_state(cur_state):
-                return _cancelled("manual_run_detected")
             now = time.monotonic()
             observed_phase = normalize_session_phase(cur_state)
             if source_phase is None and observed_phase is not None:
@@ -2111,13 +2128,52 @@ def _restart_run(
                             ttl_s=max(0.001, deadline - now),
                             now=now,
                         )
+                        menu_transition_matched = False
+            if (
+                source_phase is SessionPhase.GAME_OVER
+                and observed_phase is not None
+                and observed_phase is not SessionPhase.MENU
+                and observed_phase is not SessionPhase.GAME_OVER
+                and not validate_phase_transition(source_phase, observed_phase)
+            ):
+                if is_active_run_raw_state(cur_state):
+                    # Preserve existing manual-run cancellation telemetry while
+                    # enforcing the SM-1 GAME_OVER -> MENU-only edge.
+                    return _cancelled("manual_run_detected")
+                return _cancelled(
+                    "invalid_phase_transition:"
+                    f"{source_phase.value}->{observed_phase.value}"
+                )
+            if is_active_run_raw_state(cur_state):
+                return _cancelled("manual_run_detected")
             if menu_transition.active and observed_phase is not None:
-                menu_transition.observe(observed_phase, gs, now=now)
+                status = menu_transition.observe(observed_phase, gs, now=now)
+                if status is InFlightStatus.MATCHED:
+                    if (
+                        source_phase is SessionPhase.GAME_OVER
+                        and not validate_phase_transition(
+                            SessionPhase.GAME_OVER, SessionPhase.MENU
+                        )
+                    ):
+                        raise ValueError(
+                            "SM-1 requires GAME_OVER -> MENU restart transition"
+                        )
+                    menu_transition_matched = True
+                elif status is InFlightStatus.TIMED_OUT:
+                    menu_transition_timed_out = True
+                    break
             if cur_state == "MENU":
                 stable_count += 1
             else:
                 stable_count = 0
-            if stable_count >= required_stable and (now - t_menu) >= min_cooldown:
+            if (
+                stable_count >= required_stable
+                and (now - t_menu) >= min_cooldown
+                and (
+                    source_phase is not SessionPhase.GAME_OVER
+                    or menu_transition_matched
+                )
+            ):
                 in_menu = True
                 break
             if now >= deadline:
@@ -2130,14 +2186,23 @@ def _restart_run(
                 time.sleep(min(0.01, remaining))
 
         if not in_menu:
+            if menu_transition_timed_out:
+                raise BalatroBotTransportError(
+                    "SM-1 GAME_OVER -> MENU transition timed out before start()"
+                )
             raise BalatroBotTransportError(
                 f"timed out waiting for {required_stable} stable MENU poll(s) + "
                 f"{min_cooldown:.2f}s cooldown after {menu_timeout_s:.1f}s before start()"
             )
-        if source_phase is SessionPhase.GAME_OVER and not validate_phase_transition(
-            SessionPhase.GAME_OVER, SessionPhase.MENU
-        ):
-            raise ValueError("SM-1 requires settled MENU after GAME_OVER")
+        if source_phase is SessionPhase.GAME_OVER:
+            if not menu_transition_matched:
+                raise BalatroBotTransportError(
+                    "SM-1 GAME_OVER -> MENU transition was not matched before start()"
+                )
+            if not validate_phase_transition(
+                SessionPhase.GAME_OVER, SessionPhase.MENU
+            ):
+                raise ValueError("SM-1 requires settled MENU after GAME_OVER")
         menu_transition.clear()
         if abort_check is not None:
             reason = abort_check()
@@ -3739,6 +3804,7 @@ def _run_agent_locked(
                 return "cancelled_control"
             try:
                 gs = client.gamestate()
+                _note_rpc_success()
             except (
                 BalatroBotRPCError,
                 BalatroBotTransportError,
@@ -3977,6 +4043,7 @@ def _run_agent_locked(
         last_state_fp = None
         rejected_actions.clear()
         denied_consumable_actions.clear()
+        _note_rpc_success()
         print(
             f"[balatrobot] auto-restarted run deck={deck} stake={stake} "
             f"(W={wins}/L={losses}).",
@@ -4145,12 +4212,18 @@ def _run_agent_locked(
         _handle_health_snapshot(snapshot)
         return snapshot
 
+    def _note_rpc_success() -> None:
+        nonlocal rpc_call_failure_latched
+        rpc_call_failure_latched = False
+
     def _observe_health(
         *,
         rpc_ok: bool,
         exporter_ok: bool,
         now: float | None = None,
     ) -> BridgeHealthSnapshot:
+        if rpc_ok:
+            _note_rpc_success()
         snapshot = health_machine.observe(rpc_ok, exporter_ok, now=now)
         _handle_health_snapshot(snapshot)
         return snapshot
@@ -4883,6 +4956,20 @@ def _run_agent_locked(
                         gamestate = pack_sample.gamestate
                         pack_pre_snapshot = pack_sample.snapshot
                         pack_pre_mask = pack_sample.mask
+                        if (
+                            str(
+                                getattr(
+                                    pack_sample,
+                                    "source",
+                                    STATE_SOURCE_BALATROBOT,
+                                )
+                            )
+                            == STATE_SOURCE_BALATROBOT
+                            and not bool(
+                                getattr(pack_sample, "cached_replay", False)
+                            )
+                        ):
+                            _note_rpc_success()
                         _anomaly_call("observe_rpc_success")
                     except LiveStateUnavailableError as exc:
                         pack_wait_error = f"state_source: {exc}"
@@ -6510,6 +6597,7 @@ def _run_agent_locked(
                                     _heartbeat_tick()
                                     try:
                                         probe_gs = client.gamestate()
+                                        _note_rpc_success()
                                         _anomaly_call("observe_rpc_success")
                                         probe_snapshot, _probe_mask = (
                                             state_translator.translate(probe_gs)
@@ -6589,6 +6677,7 @@ def _run_agent_locked(
                             )
                             break
                         else:
+                            _note_rpc_success()
                             _anomaly_call("observe_rpc_success")
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_succeeded"] += 1
@@ -6844,6 +6933,7 @@ def _run_agent_locked(
                     transport_failed = True
                     break
 
+                _note_rpc_success()
                 _anomaly_call("observe_action_success", chosen_action)
                 if (
                     isinstance(chosen_action, (list, tuple))
@@ -6909,6 +6999,7 @@ def _run_agent_locked(
                         _heartbeat_tick()
                         try:
                             recovery_gs = client.gamestate()
+                            _note_rpc_success()
                             _anomaly_call("observe_rpc_success")
                         except (
                             BalatroBotRPCError,

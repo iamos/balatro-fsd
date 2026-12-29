@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import copy
+import io
 import json
+import math
 import tempfile
 import time
 import unittest
@@ -11,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from balatro_fsd.bridge.balatrobot_adapter import StateTranslator
 from balatro_fsd.bridge.connection_state_machine import (
     DEFAULT_GAME_CLOSED_TIMEOUT_S,
     DEFAULT_RPC_DEAD_TIMEOUT_S,
@@ -20,11 +24,16 @@ from balatro_fsd.bridge.connection_state_machine import (
     HealthAction,
     state_for_endpoints,
 )
+from balatro_fsd.bridge.live_state_source import LiveStateSample
 from balatro_fsd.bridge.phase_state_machine import (
     SessionPhase,
     validate_phase_transition,
 )
-from tests.unit.test_balatrobot_adapter import _base_gamestate, _blinds
+from tests.unit.test_balatrobot_adapter import (
+    _base_gamestate,
+    _blinds,
+    _hand_cards_from_fixture,
+)
 from tests.unit.test_win11_false_gameover_hud_fix import (
     _REAL_SLEEP,
     _load_cli_module,
@@ -88,9 +97,9 @@ class ConnectionStateMachineUnitTest(unittest.TestCase):
         self.assertEqual(
             HUD_STATUS_BY_STATE[BridgeHealthState.GAME_CLOSED], "DISCONNECTED"
         )
-        self.assertNotEqual(
+        self.assertEqual(
             HUD_STATUS_BY_STATE[BridgeHealthState.EXPORTER_DEGRADED],
-            "DISCONNECTED",
+            "CONNECTED",
         )
 
     def test_all_states_times_probe_combinations_transition_matrix(self) -> None:
@@ -362,6 +371,79 @@ class ConnectionStateMachineUnitTest(unittest.TestCase):
         self.assertIs(snap.state, BridgeHealthState.GAME_CLOSED)
         self.assertEqual(broken.both_down_since, 10.0)
 
+    def test_diagnostic_message_respects_exit_on_disconnect_flag(self) -> None:
+        no_exit = BridgeHealthMachine(
+            rpc_dead_timeout_s=5.0,
+            exit_on_disconnect=False,
+        )
+        no_exit.observe(False, True, now=0.0)
+        message = no_exit.diagnostic_message()
+        self.assertIn("exit_on_disconnect disabled", message)
+        self.assertNotIn("waiting up to", message)
+        self.assertIn("rpc_ok=False", message)
+        self.assertIn("exporter_ok=True", message)
+        self.assertIn("both_unreachable=False", message)
+        self.assertNotIn("both endpoints unreachable", message)
+
+        with_exit = BridgeHealthMachine(
+            rpc_dead_timeout_s=5.0,
+            exit_on_disconnect=True,
+        )
+        with_exit.observe(False, True, now=0.0)
+        timed_message = with_exit.diagnostic_message()
+        self.assertIn("waiting up to 5.0s", timed_message)
+        self.assertIn("clean exit", timed_message)
+
+    def test_non_finite_now_rejected_without_poisoning_timers(self) -> None:
+        machine = BridgeHealthMachine(
+            rpc_dead_timeout_s=15.0,
+            game_closed_timeout_s=10.0,
+            exit_on_disconnect=True,
+            clock_fn=lambda: 0.0,
+        )
+        machine.observe(False, True, now=10.0)
+        self.assertEqual(machine.rpc_down_since, 10.0)
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.assertRaises(ValueError):
+                machine.observe(False, True, now=bad)
+            with self.assertRaises(ValueError):
+                machine.update(False, True, now=bad)
+            with self.assertRaises(ValueError):
+                machine.action(now=bad)
+            with self.assertRaises(ValueError):
+                machine.snapshot(now=bad)
+        self.assertEqual(machine.rpc_down_since, 10.0)
+        self.assertTrue(math.isfinite(machine.rpc_down_since))
+        self.assertIs(
+            machine.update(False, True, now=25.0), HealthAction.EXIT_RPC_DEAD
+        )
+
+        # GAME_CLOSED with an infinite timestamp must be rejected, then still
+        # exit once a real finite deadline is observed.
+        machine.observe(False, False, now=50.0)
+        self.assertEqual(machine.both_down_since, 50.0)
+        with self.assertRaises(ValueError):
+            machine.update(False, False, now=math.inf)
+        self.assertEqual(machine.both_down_since, 50.0)
+        self.assertIs(
+            machine.update(False, False, now=60.0),
+            HealthAction.EXIT_GAME_CLOSED,
+        )
+
+        # A broken clock returning NaN/Inf falls back to the last finite time
+        # instead of poisoning timers or creating an absorbing state.
+        broken_clock = BridgeHealthMachine(
+            rpc_dead_timeout_s=5.0,
+            game_closed_timeout_s=4.0,
+            exit_on_disconnect=True,
+            clock_fn=lambda: math.nan,
+        )
+        broken_clock.observe(False, False, now=20.0)
+        self.assertEqual(broken_clock.both_down_since, 20.0)
+        self.assertIs(broken_clock.action(), HealthAction.CONTINUE)
+        broken_clock.update(False, False, now=24.0)
+        self.assertIs(broken_clock.action(), HealthAction.EXIT_GAME_CLOSED)
+
     def test_invalid_thresholds_rejected(self) -> None:
         for kwargs in (
             {"rpc_dead_timeout_s": -1.0},
@@ -396,6 +478,71 @@ class ConnectionStateMachineUnitTest(unittest.TestCase):
             probe_interval_s=0.0,
         )
         self.assertFalse(wd_rpc.is_closed(force=True))
+
+    def test_cli_help_describes_time_bounded_disconnect_semantics(self) -> None:
+        cli = _load_cli_module()
+        help_text = cli.build_parser().format_help()
+        self.assertIn("--rpc-dead-timeout-s", help_text)
+        self.assertIn("--game-closed-watchdog-s", help_text)
+        self.assertIn("Deprecated compatibility flag", help_text)
+        self.assertIn("time-bounded", help_text)
+        self.assertIn("bounded health-state", help_text)
+        self.assertIn("health-state", help_text)
+        self.assertNotIn(
+            "Exit cleanly (code 0) after --disconnect-threshold consecutive RPC failures.",
+            help_text,
+        )
+        parser = cli.build_parser()
+        default_args = parser.parse_args(["--checkpoint", "dummy.pt"])
+        self.assertEqual(default_args.disconnect_threshold, 5)
+        self.assertIsNone(default_args.rpc_dead_timeout_s)
+        with (
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            cli.run_agent(
+                ["--checkpoint", "dummy.pt", "--disconnect-threshold", "0"]
+            )
+
+    def test_legacy_watchdog_explicit_now_and_closed_latch(self) -> None:
+        cli = _load_cli_module()
+        wd = cli.GameClosedWatchdog(
+            probe_fn=lambda: (False, False),
+            clock_fn=lambda: 0.0,
+            threshold_s=10.0,
+            probe_interval_s=0.0,
+        )
+        self.assertFalse(wd.closed)
+        self.assertTrue(wd.is_closed(now=100.0, force=True))
+        self.assertTrue(wd.closed)
+        # Once latched, legacy closed stays true even when explicit now retreats.
+        self.assertTrue(wd.is_closed(now=1.0, force=True))
+        self.assertTrue(wd.closed)
+
+        wd2 = cli.GameClosedWatchdog(
+            probe_fn=lambda: (False, False),
+            clock_fn=lambda: 0.0,
+            threshold_s=10.0,
+            probe_interval_s=0.0,
+        )
+        checked, rpc_ok, exporter_ok, both = wd2.probe(now=100.0, force=True)
+        self.assertTrue(checked)
+        self.assertFalse(rpc_ok)
+        self.assertFalse(exporter_ok)
+        self.assertTrue(both)
+        self.assertTrue(wd2.closed)
+
+        # Just before threshold with explicit now does not latch.
+        wd3 = cli.GameClosedWatchdog(
+            probe_fn=lambda: (False, False),
+            clock_fn=lambda: 0.0,
+            threshold_s=10.0,
+            probe_interval_s=0.0,
+        )
+        self.assertFalse(wd3.is_closed(now=9.999, force=True))
+        self.assertFalse(wd3.closed)
+        self.assertTrue(wd3.is_closed(now=10.0, force=True))
+        self.assertTrue(wd3.closed)
 
 
 class AgentConnectionMachineIntegrationTest(unittest.TestCase):
@@ -575,6 +722,114 @@ class AgentConnectionMachineIntegrationTest(unittest.TestCase):
             self.assertEqual(writes[-1], "DISCONNECTED")
             self.assertTrue(all(status != "DISCONNECTED" for status in writes[:-1]))
 
+    def test_action_transport_recovery_clears_rpc_failure_latch_for_probe(
+        self,
+    ) -> None:
+        cli = _load_cli_module()
+        hand_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        snapshot, mask = StateTranslator().translate(hand_gs)
+        sample = LiveStateSample(
+            gamestate=hand_gs,
+            snapshot=snapshot,
+            mask=mask,
+            source="exporter",
+        )
+        shop_gs = _base_gamestate(state="SHOP")
+
+        class _ExporterStaticSource:
+            state_source = "exporter"
+            exporter_host = "127.0.0.1"
+            exporter_port = 47830
+            receiver_port = 47830
+            fallback_to_balatrobot = False
+
+            def fetch(self) -> LiveStateSample:
+                return sample
+
+            def close(self) -> None:
+                pass
+
+        source = _ExporterStaticSource()
+        state = {"play_calls": 0, "recovery_calls": 0}
+
+        class _FakeRPC:
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def check_health(self) -> dict[str, Any]:
+                return {"status": "ok"}
+
+            def gamestate(self) -> dict[str, Any]:
+                state["recovery_calls"] += 1
+                if state["play_calls"] <= 1:
+                    # First transport failure recovery stays unchanged -> fails.
+                    return copy.deepcopy(hand_gs)
+                # Second transport failure recovery advances phase -> recovered.
+                return copy.deepcopy(shop_gs)
+
+            def call(self, method: str, *_args: Any, **_kwargs: Any) -> Any:
+                if method == "play":
+                    state["play_calls"] += 1
+                    if state["play_calls"] <= 2:
+                        raise cli.BalatroBotTransportError("action timeout")
+                return {"ok": True}
+
+        def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
+            stack.enter_context(
+                mock.patch.object(mod, "BalatroBotRPCClient", _FakeRPC)
+            )
+            stack.enter_context(
+                mock.patch.object(mod, "LiveStateSource", lambda *_a, **_k: source)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    mod, "_probe_game_reachability", return_value=(True, True)
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(mod, "GAME_CLOSED_PROBE_INTERVAL_S", 0.0)
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    mod, "ACTION_TRANSPORT_RECOVERY_INTERVAL_S", 0.0
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(mod.time, "sleep", side_effect=lambda *_a: None)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, combined, _ = _run_agent_with_cli(
+                cli,
+                patch_cli=patch_cli,
+                max_steps=3,
+                policy_cls=_StubPolicy,
+                extra_args=[
+                    "--state-source",
+                    "exporter",
+                    "--exit-on-disconnect",
+                    "--rpc-dead-timeout-s",
+                    "30.0",
+                    "--hud-dir",
+                    str(Path(tmp) / "hud"),
+                ],
+            )
+        self.assertEqual(code, 0, combined)
+        self.assertEqual(state["play_calls"], 3, combined)
+        self.assertNotIn("RPC recovery timeout", combined)
+        # Only the initial RPC failure may log RPC_DEAD; if the action-transport
+        # recovery left the latch set, the next watchdog probe would log it again.
+        self.assertEqual(
+            combined.count("RPC unreachable while game exporter alive"),
+            1,
+            combined,
+        )
+        self.assertNotIn("both endpoints unreachable", combined)
+
     def test_agent_game_closed_exits_after_configured_timeout(self) -> None:
         cli = _load_cli_module()
 
@@ -711,6 +966,68 @@ class RestartTwoStepPhaseTest(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertIsNone(direct.start_params)
         self.assertEqual(transition2.last_cancel_reason, "manual_run_detected")
+
+        # Non-active forbidden GAME_OVER transition is rejected explicitly by
+        # the SM-1 edge table (not merely by active-run detection).
+        splash = _FakeClient(["GAME_OVER", "SPLASH"])
+        transition3 = cli.TransitionState(post_start_cooldown_s=0.0)
+        ok3 = cli._restart_run(
+            splash,
+            deck="RED",
+            stake="WHITE",
+            menu_timeout_s=1.0,
+            menu_poll_s=0.0,
+            menu_stable_polls=1,
+            menu_cooldown_s=0.0,
+            transition_state=transition3,
+            from_phase="GAME_OVER",
+        )
+        self.assertFalse(ok3)
+        self.assertIsNone(splash.start_params)
+        self.assertEqual(
+            transition3.last_cancel_reason,
+            "invalid_phase_transition:game_over->splash",
+        )
+
+    def test_restart_from_game_over_bounded_when_menu_never_arrives(self) -> None:
+        cli = _load_cli_module()
+
+        class _StuckGameOverClient:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def menu(self) -> dict[str, Any]:
+                self.calls.append("menu")
+                return {"ok": True}
+
+            def gamestate(self) -> dict[str, Any]:
+                self.calls.append("gamestate")
+                return {"state": "GAME_OVER"}
+
+            def start(self, **_kwargs: Any) -> dict[str, Any]:
+                self.calls.append("start")
+                return {"ok": True}
+
+        client = _StuckGameOverClient()
+        transition = cli.TransitionState(post_start_cooldown_s=0.0)
+        started = time.monotonic()
+        with self.assertRaises(cli.BalatroBotTransportError):
+            cli._restart_run(
+                client,
+                deck="RED",
+                stake="WHITE",
+                menu_timeout_s=0.05,
+                menu_poll_s=0.0,
+                menu_stable_polls=1,
+                menu_cooldown_s=0.0,
+                transition_state=transition,
+                from_phase="GAME_OVER",
+            )
+        elapsed = time.monotonic() - started
+        self.assertGreaterEqual(elapsed, 0.04)
+        self.assertLess(elapsed, 1.0)
+        self.assertNotIn("start", client.calls)
+        self.assertFalse(transition.transition_in_progress)
 
     def test_auto_restart_timeline_game_over_menu_polls_then_blind_select(self) -> None:
         cli = _load_cli_module()

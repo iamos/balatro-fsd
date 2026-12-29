@@ -849,7 +849,8 @@ class AgentPerfFixTest(unittest.TestCase):
             return {"ok": True}
 
         with tempfile.TemporaryDirectory() as tmp:
-            code, _out, _err = self._run_agent(
+            run_started = time.monotonic()
+            code, out, _err = self._run_agent(
                 disconnect_handler,
                 [
                     "--exit-on-disconnect",
@@ -862,11 +863,15 @@ class AgentPerfFixTest(unittest.TestCase):
                 ],
                 max_steps=0,
             )
+            run_elapsed = time.monotonic() - run_started
         self.assertEqual(code, 0)
+        self.assertIn("game closed detected", out)
+        self.assertNotIn("RPC recovery timeout", out)
+        self.assertGreaterEqual(run_elapsed, 0.45)
         self.assertGreaterEqual(len(times), 3)
+        self.assertLessEqual(len(times), 12)
         gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
         self.assertTrue(all(g >= 0.13 for g in gaps), gaps)
-        self.assertGreaterEqual(time.monotonic() - times[0], 0.4)
 
         # Normal auto loop with --delay-ms 0 still sleeps between gamestate polls.
         from tests.unit.test_balatrobot_adapter import _base_gamestate
@@ -1032,7 +1037,7 @@ class AgentPerfFixTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             hud_dir = Path(tmp) / "hud"
-            code, _out, err = self._run_agent(
+            code, out, err = self._run_agent(
                 handler,
                 [
                     "--auto-restart",
@@ -1049,6 +1054,9 @@ class AgentPerfFixTest(unittest.TestCase):
                 patch_cli=patch_writer,
             )
         self.assertEqual(code, 0, err)
+        self.assertIn("game closed detected", out)
+        self.assertNotIn("RPC recovery timeout", out)
+        self.assertGreaterEqual(time.monotonic() - started, 1.4)
         self.assertGreaterEqual(gamestate_count["n"], 4)
         # Initial running/idle write + ~1Hz heartbeat(s) + final disconnected.
         self.assertGreaterEqual(len(writes), 2)

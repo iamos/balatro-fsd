@@ -3413,8 +3413,10 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
 
         server = MockBalatrobotServer(error_handler)
         self.addCleanup(server.close)
+        stdout = io.StringIO()
         stderr = io.StringIO()
-        with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+        started = time.monotonic()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
             code = cli.run_agent(
                 [
                     "--checkpoint",
@@ -3423,14 +3425,16 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                     server.url,
                     "--device",
                     "cpu",
-                    "--max-steps",
-                    "1",
                     "--game-closed-watchdog-s",
                     "0.1",
                 ]
             )
+        elapsed = time.monotonic() - started
         self.assertEqual(code, 0)
         self.assertIn("gamestate failed", stderr.getvalue())
+        self.assertIn("game closed detected", stdout.getvalue())
+        self.assertNotIn("RPC recovery timeout", stdout.getvalue())
+        self.assertGreaterEqual(elapsed, 0.09)
 
         slow = MockBalatrobotServer(lambda method, _params: {"status": "ok"}, response_delay_s=0.4)
         self.addCleanup(slow.close)
@@ -3993,7 +3997,9 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
 
         server = MockBalatrobotServer(handler)
         self.addCleanup(server.close)
-        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        stdout = io.StringIO()
+        started = time.monotonic()
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
             code = cli.run_agent(
                 [
                     "--checkpoint",
@@ -4013,8 +4019,15 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                     "0.5",
                 ]
             )
+        elapsed = time.monotonic() - started
         self.assertEqual(code, 0)
+        # Threshold is compatibility-only; exit is bounded by the GAME_CLOSED
+        # state-machine timer (0.5s), not by the old 3-failure count.
+        self.assertGreaterEqual(elapsed, 0.45)
+        self.assertIn("game closed detected", stdout.getvalue())
+        self.assertNotIn("RPC recovery timeout", stdout.getvalue())
         self.assertGreaterEqual(gs_calls["n"], 3)
+        self.assertLessEqual(gs_calls["n"], 10)
 
     def test_single_instance_lock_prevents_duplicate_and_cleans_up(self) -> None:
         cli = _load_cli_module()

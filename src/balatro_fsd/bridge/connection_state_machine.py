@@ -69,7 +69,8 @@ _STATE_BY_ENDPOINTS: dict[tuple[bool, bool], BridgeHealthState] = {
 
 HUD_STATUS_BY_STATE: dict[BridgeHealthState, str] = {
     BridgeHealthState.CONNECTED: "CONNECTED",
-    BridgeHealthState.EXPORTER_DEGRADED: "EXPORTER_DEGRADED",
+    # RPC fallback is still connected from the HUD's perspective.
+    BridgeHealthState.EXPORTER_DEGRADED: "CONNECTED",
     BridgeHealthState.RPC_DEAD_GAME_ALIVE: "DISCONNECTED",
     BridgeHealthState.GAME_CLOSED: "DISCONNECTED",
 }
@@ -141,7 +142,8 @@ class BridgeHealthMachine:
             probe_interval_s, "probe_interval_s"
         )
         self._legacy_reachable_anchor = bool(legacy_reachable_anchor)
-        self._last_reachable_at = float(self._clock())
+        self._last_finite_now: float | None = None
+        self._last_reachable_at = self._now(None)
         self.state = BridgeHealthState.CONNECTED
         self.rpc_ok = True
         self.exporter_ok = True
@@ -175,7 +177,26 @@ class BridgeHealthMachine:
         return self.action() is HealthAction.EXIT_GAME_CLOSED
 
     def _now(self, now: float | None) -> float:
-        return float(self._clock() if now is None else now)
+        """Return a finite monotonic timestamp; never poison timers with NaN/Inf."""
+        if now is None:
+            try:
+                raw = float(self._clock())
+            except (TypeError, ValueError):
+                raw = math.nan
+            if math.isfinite(raw):
+                self._last_finite_now = raw
+                return raw
+            if self._last_finite_now is not None:
+                return self._last_finite_now
+            return 0.0
+        try:
+            value = float(now)
+        except (TypeError, ValueError):
+            raise ValueError("now must be a finite number") from None
+        if not math.isfinite(value):
+            raise ValueError("now must be a finite number")
+        self._last_finite_now = value
+        return value
 
     def _elapsed_since(self, since: float | None, now: float) -> float:
         if since is None:
@@ -221,9 +242,14 @@ class BridgeHealthMachine:
             f"both_unreachable={both})"
         )
         if self.state is BridgeHealthState.RPC_DEAD_GAME_ALIVE:
+            if self.exit_on_disconnect:
+                return (
+                    f"{prefix}; waiting up to {self.rpc_dead_timeout_s:.1f}s "
+                    "for RPC recovery before clean exit."
+                )
             return (
-                f"{prefix}; waiting up to {self.rpc_dead_timeout_s:.1f}s "
-                "for RPC recovery."
+                f"{prefix}; exit_on_disconnect disabled; waiting for RPC "
+                "recovery without an exit timer."
             )
         if self.state is BridgeHealthState.GAME_CLOSED:
             return (
