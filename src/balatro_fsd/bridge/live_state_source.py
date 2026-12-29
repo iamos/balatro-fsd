@@ -407,6 +407,7 @@ class LiveStateSource:
         fallback_used: bool = False,
         fallback_reason: str | None = None,
         gamestate: Mapping[str, Any] | None = None,
+        from_cache: bool = False,
     ) -> LiveStateSample:
         if gamestate is not None:
             state_obj: Any = gamestate
@@ -416,11 +417,13 @@ class LiveStateSource:
                     "balatrobot client is required for RPC state source/fallback"
                 )
             state_obj = self.client.gamestate()
+            from_cache = False
         if not isinstance(state_obj, Mapping):
             raise LiveStateError("BalatroBot gamestate did not return a JSON object")
         state_dict = dict(state_obj)
         self._last_rpc_gamestate = state_dict
-        self._last_rpc_at = time.monotonic()
+        if not from_cache:
+            self._last_rpc_at = time.monotonic()
         return LiveStateSample(
             gamestate=state_dict,
             snapshot=None,
@@ -432,11 +435,12 @@ class LiveStateSource:
 
     def _validate_exporter_sample(
         self, sample: LiveStateSample, source_kind: str
-    ) -> tuple[str | None, dict[str, Any] | None]:
+    ) -> tuple[str | None, dict[str, Any] | None, bool]:
         if not self.validate_exporter_freshness or sample.player_view is None:
-            return None, None
+            return None, None, False
         reference: dict[str, Any] | None = None
         fetched: dict[str, Any] | None = None
+        used_cache = False
         recent_cached = (
             self._last_rpc_gamestate is not None
             and self._last_rpc_at is not None
@@ -446,7 +450,8 @@ class LiveStateSource:
             # Fallback files can survive across runs/phases; actively compare
             # against a fresh BalatroBot public state before trusting them.
             # Reuse a <=2s cached RPC reference so 4Hz file polling does not
-            # issue an extra gamestate RPC per file sample.
+            # issue an extra gamestate RPC per file sample, but still apply
+            # strict mismatch validation for every file-source sample.
             try:
                 candidate = self.client.gamestate()
             except Exception:  # noqa: BLE001 - validation RPC failure is non-fatal
@@ -458,6 +463,7 @@ class LiveStateSource:
                 reference = fetched
         if reference is None and recent_cached:
             reference = self._last_rpc_gamestate
+            used_cache = True
         if reference is None and self._last_rpc_gamestate is not None:
             recent = (
                 self._last_rpc_at is not None
@@ -465,16 +471,26 @@ class LiveStateSource:
             )
             if recent:
                 reference = self._last_rpc_gamestate
+                used_cache = True
+        fallback_ref = fetched if fetched is not None else (reference if used_cache else None)
         if reference is None:
-            return None, fetched
+            return None, fallback_ref, used_cache
         snapshot = sample.snapshot or {}
         exporter_key = _exporter_state_freshness(sample.player_view, snapshot)
         rpc_key = _rpc_state_freshness(reference)
         if rpc_key is None:
-            return None, fetched
-        if fetched is not None:
-            return _mismatched_exporter_reason(exporter_key, rpc_key), fetched
-        return _stale_exporter_reason(exporter_key, rpc_key), fetched
+            return None, fallback_ref, used_cache
+        if source_kind == "file" or fetched is not None:
+            return (
+                _mismatched_exporter_reason(exporter_key, rpc_key),
+                fallback_ref,
+                used_cache,
+            )
+        return (
+            _stale_exporter_reason(exporter_key, rpc_key),
+            fallback_ref,
+            used_cache,
+        )
 
     def fetch(self) -> LiveStateSample:
         """Fetch the next public state sample.
@@ -485,7 +501,7 @@ class LiveStateSource:
         if self.state_source == STATE_SOURCE_EXPORTER:
             sample, reason, source_kind = self._exporter_sample()
             if sample is not None:
-                stale_reason, fetched_rpc = self._validate_exporter_sample(
+                stale_reason, fetched_rpc, from_cache = self._validate_exporter_sample(
                     sample, source_kind or "unknown"
                 )
                 if stale_reason is not None:
@@ -502,6 +518,7 @@ class LiveStateSource:
                             fallback_used=True,
                             fallback_reason=stale_reason,
                             gamestate=fetched_rpc,
+                            from_cache=from_cache,
                         )
                     raise LiveStateUnavailableError(
                         f"exporter state source stale: {stale_reason}"

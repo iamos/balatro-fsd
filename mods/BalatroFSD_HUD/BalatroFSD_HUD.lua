@@ -896,6 +896,67 @@ end
 HUD.launch_agent = launch_agent
 HUD._read_json_file = read_json_file
 
+local function safe_rename(src, dst)
+    local ok, result, err = pcall(os.rename, src, dst)
+    if ok and result then
+        return true, nil
+    end
+    if ok then
+        return false, err or "rename failed"
+    end
+    return false, result or "rename failed"
+end
+
+-- Windows-safe atomic replace without unlinking destination first.
+local function replace_file_atomic(tmp, target)
+    local backup = target .. ".bak"
+    local max_attempts = 3
+    local last_err = nil
+    for _ = 1, max_attempts do
+        if not file_exists(target) and file_exists(backup) then
+            local recovered, rerr = safe_rename(backup, target)
+            if not recovered then
+                last_err = rerr
+            end
+        end
+        local direct_ok, derr = safe_rename(tmp, target)
+        if direct_ok then
+            if file_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            return true, nil
+        end
+        last_err = derr
+        if file_exists(target) then
+            if file_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            if not file_exists(backup) then
+                local moved, merr = safe_rename(target, backup)
+                if moved then
+                    local placed, perr = safe_rename(tmp, target)
+                    if placed then
+                        pcall(os.remove, backup)
+                        return true, nil
+                    end
+                    last_err = perr or last_err
+                    local restored, rerr = safe_rename(backup, target)
+                    if not restored then
+                        last_err = rerr or last_err
+                    end
+                else
+                    last_err = merr or last_err
+                end
+            end
+        end
+    end
+    if file_exists(target) then
+        pcall(os.remove, tmp)
+    end
+    return false, "rename: " .. tostring(last_err)
+end
+HUD._replace_file_atomic = replace_file_atomic
+
 local function write_control_file()
     local ok = pcall(function()
         local next_seq = finite_number((HUD.control.seq or 0) + 1, 1, 0, 1000000000)
@@ -922,17 +983,7 @@ local function write_control_file()
             fh:write(payload)
             fh:close()
             if os.rename then
-                local renamed = false
-                for _ = 1, 3 do
-                    local ok_r, result = pcall(os.rename, tmp, target)
-                    if ok_r and result then
-                        renamed = true
-                        break
-                    end
-                end
-                if not renamed then
-                    pcall(os.remove, tmp)
-                end
+                replace_file_atomic(tmp, target)
             end
         else
             local direct = io.open(target, "wb")
@@ -944,6 +995,7 @@ local function write_control_file()
     end)
     return ok
 end
+HUD._write_control_file = write_control_file
 
 -- Diegetic in-world card feedback (fully pcall-protected)
 local function action_style(kind)

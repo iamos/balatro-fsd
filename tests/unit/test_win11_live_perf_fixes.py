@@ -33,7 +33,7 @@ from tests.unit.test_lua_companion_exporter import (
     _lua_table,
     _make_g,
 )
-from tests.unit.test_win11_live_fixes import _load_lua_exporter
+from tests.unit.test_win11_live_fixes import _blind_view, _load_lua_exporter
 
 try:
     from lupa import LuaRuntime  # type: ignore[import-not-found]
@@ -154,6 +154,29 @@ def _hud_set_file(
 
 def _hud_open_count(lua: Any, path: str) -> int:
     return int(lua.globals().MOCK_OPEN_COUNTS[path] or 0)
+
+
+def _load_hud_lua_real(mod_dir: Path):
+    """Load BalatroFSD_HUD.lua with real io/os rooted at *mod_dir*."""
+    if LuaRuntime is None:
+        raise unittest.SkipTest("lupa unavailable")
+    lua = LuaRuntime(unpack_returned_tuples=True)
+    smods = lua.table()
+    current_mod = lua.table()
+    current_mod["path"] = str(mod_dir) + "/"
+    smods["current_mod"] = current_mod
+    lua.globals().SMODS = smods
+    love = lua.table()
+    noop = lua.eval("function() end")
+    love["update"] = noop
+    love["draw"] = noop
+    love["keypressed"] = noop
+    love["mousepressed"] = noop
+    love["mousemoved"] = noop
+    love["mousereleased"] = noop
+    lua.globals().love = love
+    lua.execute(HUD_LUA.read_text(encoding="utf-8"))
+    return lua, lua.globals().BalatroFSD_HUD
 
 
 @unittest.skipUnless(HAS_LUPA, "lupa unavailable")
@@ -400,7 +423,9 @@ class ExporterPerfFixLuaTest(unittest.TestCase):
         ok2, err2 = exporter.write_atomic("NEW2")
         self.assertFalse(ok2)
         self.assertIn("rename", str(err2))
-        self.assertEqual(int(lua.globals().RENAME_CALLS), int(exporter.RENAME_MAX_ATTEMPTS))
+        max_attempts = int(exporter.RENAME_MAX_ATTEMPTS)
+        self.assertGreaterEqual(int(lua.globals().RENAME_CALLS), max_attempts)
+        self.assertLessEqual(int(lua.globals().RENAME_CALLS), max_attempts * 2)
         self.assertEqual(fallback.read_text(encoding="utf-8"), "KEEP")
         removed2 = [
             str(lua.globals().REMOVED_PATHS[i])
@@ -408,6 +433,85 @@ class ExporterPerfFixLuaTest(unittest.TestCase):
         ]
         self.assertNotIn(str(fallback), removed2)
         self.assertFalse(Path(str(fallback) + ".tmp").exists())
+
+    def test_windows_non_overwrite_rename_backup_swap_restore_and_fallback(self) -> None:
+        lua, exporter, tmp = self._load()
+        fallback = tmp / "fsd_player_view.json"
+        _configure(lua, exporter, {"fallback_path": str(fallback)})
+        lua.globals().WIN_TMP_PATH = str(fallback) + ".tmp"
+        lua.globals().WIN_TARGET_PATH = str(fallback)
+        lua.execute(
+            r"""
+            REAL_RENAME = os.rename
+            WIN_FAIL_INSTALL = false
+            WIN_RENAME_CALLS = {}
+            function WIN_EXISTS(p)
+              local fh = io.open(p, "rb")
+              if fh then fh:close(); return true end
+              return false
+            end
+            os.rename = function(a, b)
+              WIN_RENAME_CALLS[#WIN_RENAME_CALLS + 1] = {a, b}
+              if WIN_EXISTS(b) then
+                return nil, "File exists"
+              end
+              if WIN_FAIL_INSTALL and a == WIN_TMP_PATH and b == WIN_TARGET_PATH then
+                return nil, "simulated install failure"
+              end
+              return REAL_RENAME(a, b)
+            end
+            """
+        )
+        # First write (destination absent) and repeated updates (destination
+        # exists; os.rename refuses overwrite like Windows Lua builds).
+        for content in ("OLD", "NEW", "NEW2"):
+            ok, err = exporter.write_atomic(content)
+            self.assertTrue(ok, err)
+            self.assertEqual(fallback.read_text(encoding="utf-8"), content)
+            self.assertFalse(Path(str(fallback) + ".bak").exists())
+            self.assertFalse(Path(str(fallback) + ".tmp").exists())
+
+        # Install failure after destination was moved to backup must restore
+        # the previous destination content (never lose it).
+        lua.globals().WIN_FAIL_INSTALL = True
+        calls_before = len(lua.globals().WIN_RENAME_CALLS)
+        ok_fail, err_fail = exporter.write_atomic("BAD")
+        self.assertFalse(ok_fail)
+        self.assertIn("rename", str(err_fail))
+        self.assertEqual(fallback.read_text(encoding="utf-8"), "NEW2")
+        self.assertFalse(Path(str(fallback) + ".bak").exists())
+        self.assertFalse(Path(str(fallback) + ".tmp").exists())
+        self.assertGreater(len(lua.globals().WIN_RENAME_CALLS), calls_before)
+
+        lua.globals().WIN_FAIL_INSTALL = False
+        ok_after, err_after = exporter.write_atomic("FIXED")
+        self.assertTrue(ok_after, err_after)
+        self.assertEqual(fallback.read_text(encoding="utf-8"), "FIXED")
+
+        # Integration: exporter fallback delivery through push_once succeeds
+        # for 2nd+ state updates under non-overwriting os.rename.
+        lua.execute("MOCK_CALLS = {}; MOCK_CONNECT_MODE = 'fail'")
+        _configure(
+            lua,
+            exporter,
+            {
+                "host": "127.0.0.1",
+                "port": 47830,
+                "fallback_path": str(fallback),
+                "min_push_interval_s": 0.0,
+                "reconnect_backoff_s": 0.0,
+                "fallback_write_interval_s": 0.5,
+            },
+        )
+        lua.globals().G = _lua_table(lua, _make_g("shop", deck=[]))
+        ok_push1, _ = exporter.push_once(None, 0.0)
+        self.assertTrue(ok_push1)
+        self.assertEqual(json.loads(fallback.read_text())["game"]["dollars"], 9)
+        lua.globals().G.GAME.dollars = 123
+        ok_push2, _ = exporter.push_once(None, 0.6)
+        self.assertTrue(ok_push2)
+        self.assertEqual(json.loads(fallback.read_text())["game"]["dollars"], 123)
+        self.assertFalse(Path(str(fallback) + ".bak").exists())
 
     def test_send_queue_latest_only_256kb_cap_and_pending_connect_timeout(self) -> None:
         lua, exporter, tmp = self._load()
@@ -583,6 +687,73 @@ class ReceiverPerfFixPythonTest(unittest.TestCase):
         self.assertLessEqual(default_cfg.fallback_poll_interval_s, 0.5)
         cfg = CompanionStreamConfig(fallback_poll_interval_s=0.4)
         self.assertEqual(cfg.fallback_poll_interval_s, 0.4)
+
+    def test_cached_freshness_reference_keeps_strict_mismatch_for_file(self) -> None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="fsd_fb_strict_"))
+        self.addCleanup(lambda: shutil.rmtree(temp_dir, ignore_errors=True))
+        fallback = temp_dir / "fsd_player_view.json"
+        view = _load_player_view_fixture()
+        write_atomic_json(fallback, view)
+
+        class _Client:
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, Any]] = []
+
+            def gamestate(self) -> dict[str, Any]:
+                self.calls.append(("gamestate", None))
+                return {"state": "SHOP", "ante_num": 1, "round_num": 1}
+
+        client = _Client()
+        source = LiveStateSource(
+            state_source="exporter",
+            client=client,
+            exporter_port=0,
+            exporter_fallback_path=fallback,
+            exporter_receive_timeout_s=0.5,
+            exporter_fallback_poll_s=0.02,
+        )
+        self.addCleanup(source.close)
+        first = source.fetch()
+        self.assertEqual(first.source, "exporter")
+        self.assertEqual(client.calls, [("gamestate", None)])
+
+        ante_bad = copy.deepcopy(view)
+        ante_bad["game"]["ante"] = 2
+        round_bad = copy.deepcopy(view)
+        round_bad["game"]["round"] = 2
+        phase_bad = _blind_view()
+        for idx, bad_view in enumerate((ante_bad, round_bad, phase_bad)):
+            write_atomic_json(fallback, bad_view)
+            source._receiver._fallback_next_poll = 0.0
+            rejected = source.fetch()
+            self.assertEqual(rejected.source, "balatrobot", idx)
+            self.assertTrue(rejected.fallback_used, idx)
+            self.assertIn("does not match", rejected.fallback_reason or "", idx)
+            # Strict mismatch uses cached reference without an extra RPC.
+            self.assertEqual(client.calls, [("gamestate", None)], idx)
+            self.assertIsNotNone(source._last_rpc_at)
+            self.assertEqual(rejected.gamestate["state"], "SHOP", idx)
+
+        # Valid matching file within the cache window is still accepted.
+        matching = copy.deepcopy(view)
+        matching["game"]["dollars"] = 555
+        write_atomic_json(fallback, matching)
+        source._receiver._fallback_next_poll = 0.0
+        accepted = source.fetch()
+        self.assertEqual(accepted.source, "exporter")
+        self.assertEqual(accepted.player_view["game"]["dollars"], 555)
+        self.assertEqual(client.calls, [("gamestate", None)])
+
+        # Cache expiry path unchanged: refresh RPC once for the next file sample.
+        source._last_rpc_at = time.monotonic() - (EXPORTER_FRESHNESS_CACHE_S + 0.5)
+        refreshed = copy.deepcopy(view)
+        refreshed["game"]["dollars"] = 556
+        write_atomic_json(fallback, refreshed)
+        source._receiver._fallback_next_poll = 0.0
+        after_expiry = source.fetch()
+        self.assertEqual(after_expiry.source, "exporter")
+        self.assertEqual(after_expiry.player_view["game"]["dollars"], 556)
+        self.assertEqual(len(client.calls), 2)
 
 
 class AgentPerfFixTest(unittest.TestCase):
@@ -942,6 +1113,63 @@ class HudPerfFixLuaTest(unittest.TestCase):
         ]
         self.assertIn("poll_state_file()", update_block)
         self.assertNotIn("poll_state_file()", draw_block)
+
+    def test_hud_control_f8_windows_non_overwrite_backup_swap_and_restore(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fsd_hud_win_"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        lua, _hud = _load_hud_lua_real(tmp)
+        control = tmp / "fsd_hud_control.json"
+
+        # First F8 create (destination absent) then install non-overwriting
+        # rename emulation (Windows Lua repair behavior).
+        lua.globals().love.keypressed("f8")
+        self.assertEqual(json.loads(control.read_text(encoding="utf-8"))["seq"], 1)
+        self.assertTrue(json.loads(control.read_text(encoding="utf-8"))["paused"])
+        lua.globals().WIN_TMP_PATH = str(control) + ".tmp"
+        lua.globals().WIN_TARGET_PATH = str(control)
+        lua.execute(
+            r"""
+            REAL_RENAME = os.rename
+            WIN_FAIL_INSTALL = false
+            function WIN_EXISTS(p)
+              local fh = io.open(p, "rb")
+              if fh then fh:close(); return true end
+              return false
+            end
+            os.rename = function(a, b)
+              if WIN_EXISTS(b) then return nil, "File exists" end
+              if WIN_FAIL_INSTALL and a == WIN_TMP_PATH and b == WIN_TARGET_PATH then
+                return nil, "simulated install failure"
+              end
+              return REAL_RENAME(a, b)
+            end
+            """
+        )
+        # Second F8 must replace existing control file via backup swap.
+        lua.globals().love.keypressed("f8")
+        state2 = json.loads(control.read_text(encoding="utf-8"))
+        self.assertEqual(state2["seq"], 2)
+        self.assertFalse(state2["paused"])
+        self.assertFalse(Path(str(control) + ".bak").exists())
+        self.assertFalse(Path(str(control) + ".tmp").exists())
+
+        # Third F8 with install failure: restore old destination intact.
+        lua.globals().WIN_FAIL_INSTALL = True
+        lua.globals().love.keypressed("f8")
+        state_fail = json.loads(control.read_text(encoding="utf-8"))
+        self.assertEqual(state_fail["seq"], 2)
+        self.assertFalse(state_fail["paused"])
+        self.assertFalse(Path(str(control) + ".bak").exists())
+        self.assertFalse(Path(str(control) + ".tmp").exists())
+
+        # Recovery: next F8 updates again and toggles values/seq.
+        lua.globals().WIN_FAIL_INSTALL = False
+        lua.globals().love.keypressed("f8")
+        lua.globals().love.keypressed("f8")
+        state_recovered = json.loads(control.read_text(encoding="utf-8"))
+        self.assertEqual(state_recovered["seq"], 5)
+        self.assertTrue(state_recovered["paused"])
+        self.assertFalse(Path(str(control) + ".bak").exists())
 
     def test_is_complete_json_object_byte_parser_and_direct_json_decode(self) -> None:
         source = HUD_LUA.read_text(encoding="utf-8")

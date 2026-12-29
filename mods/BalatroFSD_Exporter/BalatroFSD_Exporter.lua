@@ -2042,13 +2042,17 @@ local function fingerprint_state(g)
     add("cr.dollars", cr.dollars)
     add("cr.most_played_poker_hand", cr.most_played_poker_hand)
     add("cr.idol_card", cr.idol_card)
+    add("cr.idol", cr.idol)
     add("cr.idol_suit", cr.idol_suit)
     add("cr.idol_rank", cr.idol_rank)
     add("cr.mail_card", cr.mail_card)
+    add("cr.mail", cr.mail)
     add("cr.mail_rank", cr.mail_rank)
     add("cr.ancient_card", cr.ancient_card)
+    add("cr.ancient", cr.ancient)
     add("cr.ancient_suit", cr.ancient_suit)
     add("cr.castle_card", cr.castle_card)
+    add("cr.castle", cr.castle)
     add("cr.castle_suit", cr.castle_suit)
     add("cr.eye_hands", cr.eye_hands)
     add("cr.mouth_hand", cr.mouth_hand)
@@ -2058,8 +2062,44 @@ local function fingerprint_state(g)
     add("rr.blind_tags", rr.blind_tags)
     add("rr.boss_rerolled", rr.boss_rerolled)
     add("orbital", game.orbital_choices)
+    local function add_blind_cfg(prefix, key)
+        if type(key) ~= "string" or not is_table(g.P_BLINDS) then
+            return
+        end
+        local cfg = g.P_BLINDS[key]
+        if is_table(cfg) then
+            parts[#parts + 1] = prefix
+                .. "="
+                .. fp_scalar(cfg.key)
+                .. ":"
+                .. fp_scalar(cfg.name)
+                .. ":"
+                .. fp_scalar(cfg.mult)
+                .. ":"
+                .. fp_scalar(cfg.dollars)
+                .. ":"
+                .. (cfg.boss ~= nil and "1" or "0")
+        end
+    end
+    for _, slot in ipairs({ "Small", "Big", "Boss" }) do
+        local key = read_choice(rr.blind_choices, slot)
+        if key == nil and slot == "Small" then
+            key = "bl_small"
+        elseif key == nil and slot == "Big" then
+            key = "bl_big"
+        end
+        add_blind_cfg("pblind." .. slot, key)
+    end
     local blind = game.blind
     if is_table(blind) then
+        local blind_cfg_key = nil
+        if is_table(blind.config) and is_table(blind.config.blind) then
+            blind_cfg_key = blind.config.blind.key
+        end
+        if type(blind_cfg_key) ~= "string" or blind_cfg_key == "" then
+            blind_cfg_key = blind.key
+        end
+        add_blind_cfg("pblind.current", blind_cfg_key)
         add("blind.key", blind.key)
         add("blind.name", blind.name)
         add("blind.chips", blind.chips)
@@ -2434,6 +2474,80 @@ function E.fallback_path()
     return E.config.fallback_file or E.DEFAULT_FALLBACK_FILE
 end
 
+local function path_exists(path)
+    local fh = io.open(path, "rb")
+    if fh then
+        pcall(function() fh:close() end)
+        return true
+    end
+    return false
+end
+
+local function safe_rename(src, dst)
+    local ok, result, err = pcall(os.rename, src, dst)
+    if ok and result then
+        return true, nil
+    end
+    if ok then
+        return false, err or "rename failed"
+    end
+    return false, result or "rename failed"
+end
+
+-- Windows-safe atomic replace without ever unlinking the destination first.
+-- Some Windows Lua builds cannot os.rename over an existing file, so after a
+-- direct rename fails we swap via a backup name: destination -> backup,
+-- temp -> destination, then remove backup best-effort. On install failure the
+-- old destination is restored from backup; temp/backup are preserved for a
+-- safe retry and the destination is never lost.
+function E.replace_file_atomic(tmp, path)
+    local backup = path .. ".bak"
+    local max_attempts = math.max(1, int_or(E.RENAME_MAX_ATTEMPTS, 3))
+    local last_err = nil
+    for _ = 1, max_attempts do
+        if not path_exists(path) and path_exists(backup) then
+            local recovered, rerr = safe_rename(backup, path)
+            if not recovered then
+                last_err = rerr
+            end
+        end
+        local direct_ok, derr = safe_rename(tmp, path)
+        if direct_ok then
+            if path_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            return true, nil
+        end
+        last_err = derr
+        if path_exists(path) then
+            if path_exists(backup) then
+                pcall(os.remove, backup)
+            end
+            if not path_exists(backup) then
+                local moved, merr = safe_rename(path, backup)
+                if moved then
+                    local placed, perr = safe_rename(tmp, path)
+                    if placed then
+                        pcall(os.remove, backup)
+                        return true, nil
+                    end
+                    last_err = perr or last_err
+                    local restored, rerr = safe_rename(backup, path)
+                    if not restored then
+                        last_err = rerr or last_err
+                    end
+                else
+                    last_err = merr or last_err
+                end
+            end
+        end
+    end
+    if path_exists(path) then
+        pcall(os.remove, tmp)
+    end
+    return false, "rename: " .. tostring(last_err)
+end
+
 function E.write_atomic(payload)
     local path = E.fallback_path()
     if type(path) ~= "string" or path == "" then
@@ -2454,24 +2568,7 @@ function E.write_atomic(payload)
     end
     pcall(function() fh:flush() end)
     pcall(function() fh:close() end)
-    -- Windows-safe atomic replace: never unlink the destination first. Retry
-    -- the rename a few times and let the caller back off on transient locks
-    -- (e.g. AV/indexer holding the destination open for a moment).
-    local renamed, rerr = false, nil
-    local max_attempts = math.max(1, int_or(E.RENAME_MAX_ATTEMPTS, 3))
-    for _ = 1, max_attempts do
-        local ok_rename, result, rename_err = pcall(os.rename, tmp, path)
-        if ok_rename and result then
-            renamed = true
-            break
-        end
-        rerr = ok_rename and rename_err or result
-    end
-    if not renamed then
-        pcall(os.remove, tmp)
-        return false, "rename: " .. tostring(rerr)
-    end
-    return true, nil
+    return E.replace_file_atomic(tmp, path)
 end
 
 local function fallback_min_interval_s()

@@ -101,13 +101,17 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   retried on the next `tick()` once the throttle interval allows.
 - **Fallback transport**: when LuaSocket is unavailable, connect fails, or send
   fails, the exporter writes `fsd_player_view.json` (or configured
-  `fallback_path`) via a temp file `<path>.tmp` + `os.rename`. Rename retries
-  never delete the destination first (Windows-safe) and failed writes/renames
-  use exponential backoff; writes are throttled to >=0.5s and only occur when
-  the state-key/payload changes. The JSON file contains the same PlayerView
-  object with no trailing newline. Once the fallback file exists it is also
-  refreshed on subsequent changed state even while TCP is healthy, so it cannot
-  remain stuck on an older phase such as `blind_select`.
+  `fallback_path`) via a temp file `<path>.tmp` and a Windows-safe atomic
+  replace that never unlinks the destination first: try direct `os.rename`;
+  on non-overwriting/Windows failure swap via `destination -> <path>.bak`,
+  `temp -> destination`, then remove `<path>.bak` best-effort; if install fails
+  restore `<path>.bak -> destination` and keep destination/temp safe for retry.
+  Failed writes/renames use exponential backoff; writes are throttled to
+  >=0.5s and only occur when the state-key/payload changes. The JSON file
+  contains the same PlayerView object with no trailing newline. Once the
+  fallback file exists it is also refreshed on subsequent changed state even
+  while TCP is healthy, so it cannot remain stuck on an older phase such as
+  `blind_select`.
 - **Reconnect/backoff**: after a failed connect/send the socket is closed and
   reconnect is suppressed for `reconnect_backoff_s` (default 1.0s); state
   changes during the backoff still use the atomic file fallback.
@@ -292,8 +296,12 @@ approved OS temp directories for atomic fallback/reconnect tests.
   saved and checked with `verify_sim2sim_diff.py`, then adjusted if the Steam
   version differs.
 - Lua `os.rename` cannot atomically overwrite an existing destination on some
-  Windows Lua builds; the exporter retries after removing the destination, so
-  a brief missing-file window is possible on Windows fallback updates. The
-  Python reader treats a missing/partial file as `None` and retries.
+  Windows Lua builds; the exporter (and HUD control writer) use a bounded
+  backup/swap/restore protocol (`destination -> <path>.bak`, `temp ->
+  destination`, restore on failure, best-effort backup cleanup) without
+  unlinking the destination first. A very brief destination-absent window can
+  still exist between the two renames; the Python reader treats a
+  missing/partial file as `None` and retries, and the backup is restored on
+  failure so the existing destination is never lost.
 - BalatroBot v1.5.2 remains the control/RPC layer; the companion exporter does
   not execute actions. Phase 4 Tier-2 live PIMC selection remains future work.
