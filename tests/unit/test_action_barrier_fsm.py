@@ -836,6 +836,76 @@ class ActionBarrierFSMTest(unittest.TestCase):
             )
         )
 
+    def test_unified_pre_dispatch_reason_matches_check_pre_dispatch(self) -> None:
+        clock = _FakeClock(50.0)
+        fsm = ActionBarrierFSM(clock=clock)
+        # Missing exporter metadata: blind_select without blind_on_deck blocks
+        # SelectBlind in both helpers; with blind_on_deck both pass immediately.
+        self.assertEqual(
+            fsm.pre_dispatch_block_reason(
+                "SelectBlind",
+                {"phase": "blind_select", "blind_on_deck": None},
+                None,
+                source="balatrobot",
+            ),
+            "blind_on_deck_missing",
+        )
+        self.assertFalse(
+            fsm.check_pre_dispatch(
+                {"phase": "blind_select", "blind_on_deck": None},
+                None,
+                source="balatrobot",
+                action_kind="SelectBlind",
+            )
+        )
+        self.assertIsNone(
+            fsm.pre_dispatch_block_reason(
+                "SelectBlind",
+                {"phase": "blind_select", "blind_on_deck": "Small"},
+                None,
+                source="balatrobot",
+            )
+        )
+        self.assertTrue(
+            fsm.check_pre_dispatch(
+                {"phase": "blind_select", "blind_on_deck": "Small"},
+                None,
+                source="balatrobot",
+                action_kind="SelectBlind",
+            )
+        )
+        # Unified helper catches phase_ready=False for PlayHand too.
+        self.assertEqual(
+            fsm.pre_dispatch_block_reason(
+                "PlayHand",
+                {"phase": "selecting_hand"},
+                {"phase_ready": False},
+                source="exporter",
+            ),
+            "phase_not_ready",
+        )
+        # Debounce remaining reports exact remaining window without stalling.
+        ready_obs = {"phase": "blind_select", "blind_on_deck": "Small"}
+        ready_meta = {"state_epoch": 1, "phase_ready": True, "blind_select_ready": True}
+        self.assertAlmostEqual(
+            fsm.pre_dispatch_debounce_remaining_s(
+                ready_obs, ready_meta, source="exporter", action_kind="SelectBlind"
+            ),
+            fsm.debounce_transition_s,
+        )
+        clock.advance(fsm.debounce_transition_s)
+        self.assertEqual(
+            fsm.pre_dispatch_debounce_remaining_s(
+                ready_obs, ready_meta, source="exporter", action_kind="SelectBlind"
+            ),
+            0.0,
+        )
+        self.assertTrue(
+            fsm.check_pre_dispatch(
+                ready_obs, ready_meta, source="exporter", action_kind="SelectBlind"
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

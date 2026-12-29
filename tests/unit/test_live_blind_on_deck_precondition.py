@@ -27,8 +27,24 @@ from tests.unit.test_win11_false_gameover_hud_fix import (
 )
 
 
+class _FakeClock:
+    def __init__(self, start: float = 100.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, dt: float) -> None:
+        self.t += max(0.0, float(dt))
+
+
 class _SeqStateSource:
-    def __init__(self, samples: list[LiveStateSample]) -> None:
+    def __init__(
+        self,
+        samples: list[LiveStateSample],
+        *,
+        clock: _FakeClock | None = None,
+    ) -> None:
         self._samples = list(samples)
         self._index = 0
         self.state_source = "exporter"
@@ -40,7 +56,8 @@ class _SeqStateSource:
         self._receiver = None
         self.closed = False
         self.invalidated = 0
-        self.action_barrier = ActionBarrierFSM()
+        self.clock = clock
+        self.action_barrier = ActionBarrierFSM(clock=clock)
 
     def fetch(self) -> LiveStateSample:
         if self._index < len(self._samples):
@@ -160,8 +177,20 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
                 mock.patch.object(mod, "_probe_game_reachability", return_value=(True, True))
             )
             stack.enter_context(
-                mock.patch.object(mod.time, "sleep", side_effect=lambda *_a, **_k: None)
+                mock.patch.object(
+                    mod.time,
+                    "sleep",
+                    side_effect=(
+                        source.clock.sleep
+                        if source.clock is not None
+                        else (lambda *_a, **_k: None)
+                    ),
+                )
             )
+            if source.clock is not None:
+                stack.enter_context(
+                    mock.patch.object(mod.time, "monotonic", side_effect=source.clock)
+                )
             for attr, value in (patch_extra or {}).items():
                 stack.enter_context(mock.patch.object(mod, attr, value))
 
@@ -193,7 +222,7 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
             phase_ready=True,
             fingerprint="fp-ready",
         )
-        source = _SeqStateSource([unprepared, ready])
+        source = _SeqStateSource([unprepared, ready], clock=_FakeClock())
         client = _RecordingRPCClient()
         with tempfile.TemporaryDirectory() as tmp:
             jsonl_path = Path(tmp) / "agent.jsonl"
@@ -268,10 +297,10 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
         synthesized = _blind_select_sample(
             blind_on_deck="Small",
             blind_select_ready=None,
-            phase_ready=False,
+            phase_ready=True,
             fingerprint="fp-synthesized",
         )
-        source = _SeqStateSource([synthesized])
+        source = _SeqStateSource([synthesized], clock=_FakeClock())
         client = _RecordingRPCClient(refuse_select=True)
         with tempfile.TemporaryDirectory() as tmp:
             jsonl_path = Path(tmp) / "refusal.jsonl"
@@ -280,12 +309,16 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
                 client,
                 max_steps=8,
                 jsonl_path=jsonl_path,
-                patch_extra={"BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S": 0.0},
+                patch_extra={
+                    "BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S": 0.0,
+                    "NO_BLIND_ON_DECK_RESYNC_COOLDOWN_BASE_S": 1.0,
+                    "NO_BLIND_ON_DECK_RESYNC_COOLDOWN_MAX_S": 1.0,
+                },
             )
             self.assertEqual(code, 0, combined)
-            # Threshold=5 deterministic refusals, then bounded resync/cooldown;
-            # never 8 blind retries and never a deadlock/rejected-action latch.
-            self.assertEqual(client.action_calls, ["select"] * 5, combined)
+            # Single refusal circuit breaker threshold=3, then bounded
+            # resync/cooldown; never 8 blind retries and never a deadlock latch.
+            self.assertEqual(client.action_calls, ["select"] * 3, combined)
             self.assertEqual(
                 sum(1 for m, _ in client.calls if m == "gamestate"), 1
             )
@@ -298,7 +331,7 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
             ]
             resync = [r for r in records if r.get("wait") == "no_blind_on_deck_resync"]
             self.assertEqual(len(resync), 1, records)
-            self.assertEqual(resync[0].get("refusal_count"), 5)
+            self.assertEqual(resync[0].get("refusal_count"), 3)
             self.assertTrue(resync[0].get("resync_ok"))
             self.assertTrue(
                 any(
@@ -308,7 +341,7 @@ class LiveBlindOnDeckPreconditionAgentTest(unittest.TestCase):
                 records,
             )
             self.assertIn(
-                "deterministic no-blind-on-deck transition refusal repeated 5 times",
+                "deterministic no-blind-on-deck transition refusal repeated 3 times",
                 combined,
             )
 

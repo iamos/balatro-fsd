@@ -33,6 +33,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from balatro_fsd.bridge.action_barrier import (
+    DEFAULT_PRE_DISPATCH_MAX_HOLD_S,
     REFUSAL_BREAKER_BACKOFF_S,
     ActionBarrierFSM,
     BarrierState,
@@ -134,12 +135,11 @@ _HUD_STATE_WRITE_SUPPRESSED = 0
 _HUD_STATE_WRITE_LAST_ERROR: str | None = None
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
-# Structural select/skip pre-dispatch readiness guard + bounded recovery.
-BLIND_SELECT_PRECONDITION_HOLD_MAX_S = 1.5
+# Structural pre-dispatch readiness guard + bounded recovery.
+BLIND_SELECT_PRECONDITION_HOLD_MAX_S = DEFAULT_PRE_DISPATCH_MAX_HOLD_S
 BLIND_SELECT_PRECONDITION_HOLD_POLL_S = 0.02
 BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S = 0.5
 BLIND_SELECT_PRECONDITION_RESYNC_COOLDOWN_S = 0.5
-NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD = 5
 NO_BLIND_ON_DECK_RESYNC_COOLDOWN_BASE_S = 0.25
 NO_BLIND_ON_DECK_RESYNC_COOLDOWN_MAX_S = 1.0
 MAX_DENIED_CONSUMABLE_ACTIONS = 16
@@ -3500,7 +3500,6 @@ def _run_agent_locked(
     }
     last_reorder_state_fp: str | None = None
     reordered_this_state = False
-    consecutive_no_blind_refusals = 0
     no_blind_resync_count = 0
     no_blind_refusal_cooldown_until = 0.0
     no_blind_refusal_cooldown_fp: str | None = None
@@ -6189,7 +6188,6 @@ def _run_agent_locked(
                 denied_consumable_actions.clear()
                 reordered_this_state = False
                 last_reorder_state_fp = None
-                consecutive_no_blind_refusals = 0
                 no_blind_refusal_cooldown_until = 0.0
                 no_blind_refusal_cooldown_fp = None
                 blind_precondition_cooldown_until = 0.0
@@ -6202,6 +6200,7 @@ def _run_agent_locked(
             pimc_ms = 0.0
             pimc_status = "-"
             overlap_pending = False
+            overlap_pending_timeout_fallback = False
             _set_hud_busy_status("THINKING")
             _emit_hud("THINKING")
             try:
@@ -6411,6 +6410,7 @@ def _run_agent_locked(
                                         pass
                                     decision = baseline
                                     overlap_pending = False
+                                    overlap_pending_timeout_fallback = True
                                     last_overlap_pimc_status = (
                                         "fallback_pending_timeout"
                                     )
@@ -6695,7 +6695,6 @@ def _run_agent_locked(
 
             action_succeeded = False
             transport_failed = False
-            pre_dispatch_deferred = False
             max_attempts = 8
             ui_retry_max_retries = max(
                 0,
@@ -6830,15 +6829,49 @@ def _run_agent_locked(
                 if chosen_action and action_barrier.is_ready:
                     action_name = str(chosen_action[0])
                     now_mono = time.monotonic()
-                    if action_name in ("SelectBlind", "SkipBlind"):
-                        if (
-                            no_blind_refusal_cooldown_fp == state_fp
-                            and now_mono < no_blind_refusal_cooldown_until
-                        ):
-                            pre_dispatch_reason: str | None = (
-                                "no_blind_on_deck_refusal_cooldown"
+                    pre_dispatch_reason: str | None = None
+                    if (
+                        action_name in ("SelectBlind", "SkipBlind")
+                        and no_blind_refusal_cooldown_fp == state_fp
+                        and now_mono < no_blind_refusal_cooldown_until
+                    ):
+                        pre_dispatch_reason = "no_blind_on_deck_refusal_cooldown"
+                    else:
+                        pre_dispatch_reason = (
+                            action_barrier.pre_dispatch_block_reason(
+                                action_name,
+                                snapshot,
+                                state_fsd_meta,
+                                source=sample_src,
                             )
-                        else:
+                        )
+                    if (
+                        overlap_pending_timeout_fallback
+                        and pre_dispatch_reason in ("phase_not_ready", "debounce_wait")
+                    ):
+                        # Bounded non-absorbing fallback after overlap PIMC
+                        # pending/idle timeout: do not stall forever on
+                        # phase_not_ready once overlap already timed out.
+                        pre_dispatch_reason = None
+                    if pre_dispatch_reason is None and not overlap_pending_timeout_fallback:
+                        debounce_rem_s = action_barrier.pre_dispatch_debounce_remaining_s(
+                            snapshot,
+                            state_fsd_meta,
+                            source=sample_src,
+                            action_kind=action_name,
+                            now=now_mono,
+                        )
+                        if debounce_rem_s > 0.0:
+                            _set_hud_busy_status(None)
+                            time.sleep(min(debounce_rem_s, 0.25))
+                            now_mono = time.monotonic()
+                        if not action_barrier.check_pre_dispatch(
+                            snapshot,
+                            state_fsd_meta,
+                            source=sample_src,
+                            action_kind=action_name,
+                            now=now_mono,
+                        ):
                             pre_dispatch_reason = (
                                 action_barrier.pre_dispatch_block_reason(
                                     action_name,
@@ -6846,14 +6879,14 @@ def _run_agent_locked(
                                     state_fsd_meta,
                                     source=sample_src,
                                 )
+                                or "debounce_wait"
                             )
-                    else:
-                        pre_dispatch_reason = None
                     if pre_dispatch_reason is None:
                         action_barrier.clear_pre_dispatch_hold()
                         blind_precondition_cooldown_until = 0.0
                         blind_precondition_cooldown_fp = None
                     else:
+                        _set_hud_busy_status(None)
                         pre_dispatch_blocked = True
                         held_s = action_barrier.note_pre_dispatch_block(
                             pre_dispatch_reason,
@@ -6954,9 +6987,11 @@ def _run_agent_locked(
                                     fsd_meta=state_fsd_meta,
                                     held_s=held_s,
                                 )
-                            # Preserve the step budget while waiting for a
-                            # bounded settle window; timeout/resync consumes it.
-                            step = max(0, step - 1)
+                            # Preserve the step budget only for a bounded
+                            # blind_on_deck_missing settle window; timeout and
+                            # other reasons consume step rather than looping.
+                            if pre_dispatch_reason == "blind_on_deck_missing":
+                                step = max(0, step - 1)
                             time.sleep(BLIND_SELECT_PRECONDITION_HOLD_POLL_S)
                         else:
                             resync_ok, resync_error = (
@@ -7242,22 +7277,8 @@ def _run_agent_locked(
                 ui_retry_max_attempts = ui_retry_max_retries + 1
                 _set_hud_busy_status("ANIMATING")
                 if chosen_action and action_barrier.is_ready:
-                    action_kind_pre = str(chosen_action[0])
-                    if not action_barrier.check_pre_dispatch(
-                        snapshot,
-                        state_fsd_meta,
-                        source=sample_src,
-                        action_kind=action_kind_pre,
-                    ):
-                        # Bounded pre-dispatch debounce/structural wait:
-                        # preserve step budget and re-poll next tick.
-                        step = max(0, step - 1)
-                        time.sleep(0.02)
-                        action_succeeded = False
-                        pre_dispatch_deferred = True
-                        break
                     action_barrier.begin_dispatch(
-                        action_kind_pre, snapshot, state_fsd_meta
+                        str(chosen_action[0]), snapshot, state_fsd_meta
                     )
                 for cmd in exec_commands:
                     is_reorder_cmd = (
@@ -7288,8 +7309,6 @@ def _run_agent_locked(
                                 ui_class is not None
                                 and is_blind_transition_error(exc)
                             )
-                            if blind_transition_error:
-                                consecutive_no_blind_refusals += 1
                             if cmd.method == "cash_out" and (
                                 ui_class is not None
                                 or (exc.error_name or "").strip().upper()
@@ -7302,11 +7321,7 @@ def _run_agent_locked(
                                 ui_retry_last_error = f"{type(exc).__name__}: {exc}"
                                 if (
                                     ui_retry_retries_used < ui_retry_max_retries
-                                    and not (
-                                        blind_transition_error
-                                        and consecutive_no_blind_refusals
-                                        >= NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD
-                                    )
+                                    and not blind_transition_error
                                 ):
                                     ui_retry_retries_used += 1
                                     wait_ms = ui_retry_wait_ms
@@ -7377,15 +7392,15 @@ def _run_agent_locked(
                                 transition_wait_error = refusal_error
                                 print(
                                     "[balatrobot] transient transition error "
-                                    f"(count={consecutive_no_blind_refusals}/"
-                                    f"{NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD}, "
+                                    f"(same_epoch_refusals="
+                                    f"{action_barrier.same_epoch_refusals + 1}/"
+                                    f"{action_barrier.max_same_epoch_refusals}, "
                                     f"retry next poll, no deadlock): "
                                     f"{json.dumps(chosen_action)} -> {refusal_error}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
                                 break
-                            consecutive_no_blind_refusals = 0
                             _anomaly_call(
                                 "observe_refusal",
                                 chosen_action,
@@ -7756,35 +7771,15 @@ def _run_agent_locked(
                         reason=refusal_error,
                     )
                     if breaker_tripped:
-                        inv_fn = getattr(
-                            live_state_source, "invalidate_cached_view", None
-                        )
-                        if callable(inv_fn):
-                            with contextlib.suppress(Exception):
-                                inv_fn()
-                        try:
-                            client.gamestate()
-                            _note_rpc_success()
-                        except Exception as resync_exc:  # noqa: BLE001
+                        resync_ok, resync_error = _resync_unprepared_blind_state()
+                        if not resync_ok and resync_error:
                             print(
                                 "[action-barrier] refusal breaker gamestate() "
-                                f"resync failed: {type(resync_exc).__name__}: "
-                                f"{resync_exc}",
+                                f"resync failed: {resync_error}",
                                 file=sys.stderr,
                                 flush=True,
                             )
-                        time.sleep(REFUSAL_BREAKER_BACKOFF_S)
-                        action_succeeded = False
-                        break
-                    if transition_wait_error is not None:
-                        # Transient select/skip transition race: bounded backoff and
-                        # re-poll next loop; never add to rejected_actions/deadlock.
-                        # Deterministic "no blind on deck" repetition escapes via
-                        # one fresh gamestate resync + bounded cooldown safe wait.
-                        if (
-                            consecutive_no_blind_refusals
-                            >= NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD
-                        ):
+                        if transition_wait_error is not None:
                             now_mono = time.monotonic()
                             no_blind_resync_count += 1
                             cooldown_s = min(
@@ -7792,17 +7787,15 @@ def _run_agent_locked(
                                 NO_BLIND_ON_DECK_RESYNC_COOLDOWN_BASE_S
                                 * float(no_blind_resync_count),
                             )
-                            resync_ok, resync_error = (
-                                _resync_unprepared_blind_state()
-                            )
                             no_blind_refusal_cooldown_fp = state_fp
                             no_blind_refusal_cooldown_until = now_mono + cooldown_s
                             no_blind_refusal_last_log_at = now_mono
                             action_barrier.clear_pre_dispatch_hold()
+                            tripped_n = action_barrier.max_same_epoch_refusals
                             print(
                                 "[action-barrier] deterministic no-blind-on-deck "
                                 "transition refusal repeated "
-                                f"{consecutive_no_blind_refusals} times "
+                                f"{tripped_n} times "
                                 f"(action={json.dumps(chosen_action)}); "
                                 f"resync_ok={resync_ok} bounded cooldown "
                                 f"{cooldown_s:.2f}s "
@@ -7819,17 +7812,18 @@ def _run_agent_locked(
                                 source=sample_src,
                                 snapshot=snapshot,
                                 fsd_meta=state_fsd_meta,
-                                refusal_count=consecutive_no_blind_refusals,
+                                refusal_count=tripped_n,
                                 resync_count=no_blind_resync_count,
                                 error=transition_wait_error,
                                 resync_ok=resync_ok,
                                 resync_error=resync_error,
                             )
-                            consecutive_no_blind_refusals = 0
-                            if cooldown_s > 0:
-                                time.sleep(cooldown_s)
-                            action_succeeded = False
-                            break
+                        time.sleep(REFUSAL_BREAKER_BACKOFF_S)
+                        action_succeeded = False
+                        break
+                    if transition_wait_error is not None:
+                        # Transient select/skip transition race: bounded backoff and
+                        # re-poll next loop; never add to rejected_actions/deadlock.
                         backoff_s = min(
                             REFUSAL_BACKOFF_MAX_S,
                             max(
@@ -7860,7 +7854,6 @@ def _run_agent_locked(
                 if action_barrier.state is BarrierState.DISPATCHING:
                     action_barrier.mark_dispatched()
 
-                consecutive_no_blind_refusals = 0
                 no_blind_resync_count = 0
                 no_blind_refusal_cooldown_until = 0.0
                 no_blind_refusal_cooldown_fp = None
@@ -8086,8 +8079,6 @@ def _run_agent_locked(
                     continue
                 exit_code = 1
                 break
-            if pre_dispatch_deferred:
-                continue
             if not action_succeeded:
                 # Exhausted non-rejected actions for this state; re-poll next tick instead of crashing.
                 rejected_actions.clear()

@@ -35,6 +35,7 @@ from balatro_fsd.bridge.phase_state_machine import normalize_session_phase
 # IDLE_READY until the public snapshot is prepared.
 PRE_DISPATCH_BLIND_ACTIONS = frozenset({"SelectBlind", "SkipBlind"})
 PRE_DISPATCH_DIAG_INTERVAL_S = 0.5
+DEFAULT_PRE_DISPATCH_MAX_HOLD_S = 1.5
 TRANSITION_ACTION_KINDS: frozenset[str] = frozenset(
     {
         "SkipBlind",
@@ -492,28 +493,56 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
     )
 
 
-def _is_structurally_ready(info: dict[str, Any]) -> bool:
-    if info["controller_locked"] is True:
-        return False
-    if info["state_complete"] is False:
-        return False
-    if info["phase_ready"] is False:
-        return False
-    if info["queues_pending_n"] is not None and info["queues_pending_n"] > 0:
-        return False
-    if info["tag_transition_pending"] is True:
-        return False
+def _structural_block_reason(
+    info: dict[str, Any],
+    *,
+    action_kind: str | None = None,
+) -> str | None:
+    """Single structural pre-dispatch readiness check (public-state-only).
+
+    Handles ``has_exporter_meta=False`` consistently: missing optional exporter
+    metadata degrades gracefully without falsely stalling, while missing
+    ``blind_on_deck`` on ``blind_select`` still blocks ``SelectBlind``/
+    ``SkipBlind`` actions because the underlying BalatroBot endpoints assert it
+    is non-nil.
+    """
+    is_blind_action = str(action_kind or "") in PRE_DISPATCH_BLIND_ACTIONS
     if info["phase"] == "blind_select":
-        if info["blind_select_ready"] is False:
-            return False
-        if info["blind_status_on_deck"] == "Skipped":
-            return False
+        if is_blind_action and info["blind_on_deck"] is None:
+            return "blind_on_deck_missing"
         if (
             info["has_exporter_meta"]
             and info["blind_on_deck"] not in VALID_BLIND_ON_DECK
         ):
-            return False
-    return True
+            return (
+                "blind_on_deck_missing"
+                if info["blind_on_deck"] is None
+                else "blind_on_deck_invalid"
+            )
+    if info["controller_locked"] is True:
+        return "controller_locked"
+    if info["state_complete"] is False:
+        return "state_incomplete"
+    if info["phase_ready"] is False:
+        return "phase_not_ready"
+    if info["queues_pending_n"] is not None and info["queues_pending_n"] > 0:
+        return "blocking_events_pending"
+    if info["tag_transition_pending"] is True:
+        return "tag_transition_pending"
+    if info["phase"] == "blind_select":
+        if info["blind_select_ready"] is False:
+            return "blind_select_not_ready"
+        if info["blind_status_on_deck"] == "Skipped":
+            return "blind_status_skipped"
+    return None
+
+
+def _is_structurally_ready(
+    info: dict[str, Any],
+    *,
+    action_kind: str | None = None,
+) -> bool:
+    return _structural_block_reason(info, action_kind=action_kind) is None
 
 
 def _settle_satisfied(anchor: BarrierAnchor | None, info: dict[str, Any]) -> bool:
@@ -617,32 +646,65 @@ class ActionBarrierFSM:
     def is_blocking(self) -> bool:
         return self.state is not BarrierState.IDLE_READY
 
+    @property
+    def same_epoch_refusals(self) -> int:
+        return self._same_epoch_refusals
+
     def pre_dispatch_block_reason(
         self,
-        action_kind: str,
+        action_kind: str | None,
         obs: Mapping[str, Any] | None,
         fsd_meta: Mapping[str, Any] | None = None,
         *,
         source: str = "exporter",
     ) -> str | None:
-        """Return a structural reason to hold a blind-select dispatch.
+        """Return a structural reason to hold dispatch, or ``None`` if ready.
 
-        Public-state-only: ``SelectBlind``/``SkipBlind`` require the game to
-        have materialized a blind on deck (``G.GAME.blind_on_deck``) and, when
-        the exporter reports it, ``blind_select_ready`` must not be false.
-        Missing optional exporter metadata degrades gracefully for legacy
-        ``state_source=balatrobot`` snapshots that only expose blind_on_deck.
+        Public-state-only: unifies structural readiness across all actions and
+        ``has_exporter_meta=False`` snapshots. ``SelectBlind``/``SkipBlind``
+        additionally require a materialized ``blind_on_deck`` on
+        ``blind_select`` even when exporter metadata is absent.
         """
-        if str(action_kind or "") not in PRE_DISPATCH_BLIND_ACTIONS:
-            return None
         info = _extract_observation(obs, fsd_meta, source=source)
-        if info["phase"] != "blind_select":
-            return None
-        if info["blind_on_deck"] is None:
-            return "blind_on_deck_missing"
-        if info["blind_select_ready"] is False:
-            return "blind_select_not_ready"
-        return None
+        return _structural_block_reason(info, action_kind=action_kind)
+
+    def _required_debounce_s(self, action_kind: str | None = None) -> float:
+        if self._pending_transition_kind is not None or (
+            action_kind is not None and action_kind in TRANSITION_ACTION_KINDS
+        ):
+            return self.debounce_transition_s
+        return self.debounce_normal_s
+
+    def pre_dispatch_debounce_remaining_s(
+        self,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        action_kind: str | None = None,
+        now: float | None = None,
+    ) -> float:
+        """Return remaining continuous-readiness debounce seconds (0.0 if ready)."""
+        if self.state is not BarrierState.IDLE_READY:
+            return 0.0
+        t_now = float(self._clock() if now is None else now)
+        info = _extract_observation(obs, fsd_meta, source=source)
+        if _structural_block_reason(info, action_kind=action_kind) is not None:
+            return 0.0
+        if source == "balatrobot" or not info["has_exporter_meta"]:
+            return 0.0
+        ready_key = (
+            info["state_epoch"],
+            info["phase"],
+            info["blind_on_deck"],
+            info["blind_status_on_deck"],
+        )
+        if self._ready_key != ready_key or self._ready_since is None:
+            self._ready_key = ready_key
+            self._ready_since = t_now
+        required_s = self._required_debounce_s(action_kind)
+        remaining = required_s - (t_now - self._ready_since)
+        return max(0.0, remaining) if remaining > _FLOAT_EPS_S else 0.0
 
     def note_pre_dispatch_block(
         self,
@@ -804,7 +866,7 @@ class ActionBarrierFSM:
         t_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta, source=source)
 
-        if not _is_structurally_ready(info):
+        if _structural_block_reason(info, action_kind=action_kind) is not None:
             self.reset_readiness()
             return False
 
@@ -822,14 +884,7 @@ class ActionBarrierFSM:
             self._ready_key = ready_key
             self._ready_since = t_now
 
-        required_s = (
-            self.debounce_transition_s
-            if (
-                self._pending_transition_kind is not None
-                or (action_kind is not None and action_kind in TRANSITION_ACTION_KINDS)
-            )
-            else self.debounce_normal_s
-        )
+        required_s = self._required_debounce_s(action_kind)
         if (t_now - self._ready_since) + _FLOAT_EPS_S < required_s:
             return False
 
@@ -943,7 +998,7 @@ class ActionBarrierFSM:
         if self.state is BarrierState.IDLE_READY:
             info = _extract_observation(obs, fsd_meta, source=source)
             if source != "balatrobot" and info["has_exporter_meta"]:
-                if not _is_structurally_ready(info):
+                if _structural_block_reason(info) is not None:
                     self.reset_readiness()
                 else:
                     ready_key = (
