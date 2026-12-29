@@ -596,14 +596,13 @@ class ActionBarrierFSMTest(unittest.TestCase):
 
     def test_chattering_readiness_resets_debounce_timer_and_blocks_dispatch(self) -> None:
         clock = _FakeClock(10.0)
-        fsm = ActionBarrierFSM(
-            debounce_normal_s=0.06,
-            debounce_transition_s=0.18,
-            clock=clock,
-        )
-        obs = {"phase": "selecting_hand", "hands_left": 4}
+        fsm = ActionBarrierFSM(clock=clock)
+        obs = {"phase": "blind_select", "blind_on_deck": "Small"}
         ready_meta = {
             "state_epoch": 5,
+            "blind_on_deck": "Small",
+            "blind_status_on_deck": "Select",
+            "blind_select_ready": True,
             "phase_ready": True,
             "state_complete": True,
             "controller_locked": False,
@@ -612,40 +611,36 @@ class ActionBarrierFSMTest(unittest.TestCase):
         }
         unready_meta = dict(ready_meta, phase_ready=False)
 
-        # Frame becomes ready at t=10.000 -> starts timer, blocked (<60ms).
+        # Frame becomes ready at t=10.000 -> starts blind-boundary timer.
         self.assertFalse(
-            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="PlayHand")
+            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="SelectBlind")
         )
         # 48ms later: still blocked (<60ms).
         clock.advance(0.048)
         self.assertFalse(
-            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="PlayHand")
+            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="SelectBlind")
         )
         # 16ms chattering dip to phase_ready=False resets timer.
         clock.advance(0.016)
         self.assertFalse(
-            fsm.check_pre_dispatch(obs, unready_meta, source="exporter", action_kind="PlayHand")
+            fsm.check_pre_dispatch(obs, unready_meta, source="exporter", action_kind="SelectBlind")
         )
         # Recovers to ready=True at t=10.064 -> must wait a FULL fresh 60ms.
         self.assertFalse(
-            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="PlayHand")
+            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="SelectBlind")
         )
         clock.advance(0.059)
         self.assertFalse(
-            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="PlayHand")
+            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="SelectBlind")
         )
         clock.advance(0.001)
         self.assertTrue(
-            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="PlayHand")
+            fsm.check_pre_dispatch(obs, ready_meta, source="exporter", action_kind="SelectBlind")
         )
 
-    def test_debounce_normal_60ms_vs_transition_and_new_run_180ms(self) -> None:
+    def test_general_actions_zero_debounce_immediate_even_after_new_run(self) -> None:
         clock = _FakeClock(50.0)
-        fsm = ActionBarrierFSM(
-            debounce_normal_s=0.06,
-            debounce_transition_s=0.18,
-            clock=clock,
-        )
+        fsm = ActionBarrierFSM(clock=clock)
         shop_obs = {"phase": "shop", "dollars": 10}
         shop_meta = {
             "state_epoch": 20,
@@ -655,43 +650,122 @@ class ActionBarrierFSMTest(unittest.TestCase):
             "queues_pending_n": 0,
             "tag_transition_pending": False,
         }
+        hand_obs = {"phase": "selecting_hand", "hands_left": 4}
+        hand_meta = dict(shop_meta, state_epoch=21)
 
-        # Normal in-phase action releases at 60ms.
-        self.assertFalse(
-            fsm.check_pre_dispatch(shop_obs, shop_meta, source="exporter", action_kind="Buy")
+        for kind in ("PlayHand", "Discard", "Buy", "Sell", "Reroll", "PickPackCard", "CashOut"):
+            obs = hand_obs if kind in ("PlayHand", "Discard") else shop_obs
+            meta = hand_meta if kind in ("PlayHand", "Discard") else shop_meta
+            with self.subTest(kind=kind, phase="initial"):
+                self.assertEqual(
+                    fsm.pre_dispatch_debounce_remaining_s(
+                        obs, meta, source="exporter", action_kind=kind
+                    ),
+                    0.0,
+                )
+                self.assertTrue(
+                    fsm.check_pre_dispatch(
+                        obs, meta, source="exporter", action_kind=kind
+                    )
+                )
+
+        # notify_transition_start("new_run") / state reset / state_epoch change
+        # must never throttle normal actions.
+        fsm.notify_transition_start("new_run")
+        for epoch, kind, obs, meta in (
+            (22, "PlayHand", hand_obs, hand_meta),
+            (23, "Discard", hand_obs, hand_meta),
+            (24, "Buy", shop_obs, shop_meta),
+            (25, "Sell", shop_obs, shop_meta),
+            (26, "Reroll", shop_obs, shop_meta),
+            (27, "PickPackCard", shop_obs, shop_meta),
+            (28, "CashOut", shop_obs, shop_meta),
+        ):
+            cur_meta = dict(meta, state_epoch=epoch)
+            with self.subTest(kind=kind, epoch=epoch):
+                self.assertEqual(
+                    fsm.pre_dispatch_debounce_remaining_s(
+                        obs, cur_meta, source="exporter", action_kind=kind
+                    ),
+                    0.0,
+                )
+                self.assertTrue(
+                    fsm.check_pre_dispatch(
+                        obs, cur_meta, source="exporter", action_kind=kind
+                    )
+                )
+
+        # force_reset (new run / game_over hard reset) likewise leaves 0ms.
+        fsm.force_reset()
+        self.assertEqual(
+            fsm.pre_dispatch_debounce_remaining_s(
+                shop_obs, shop_meta, source="exporter", action_kind="Buy"
+            ),
+            0.0,
         )
-        clock.advance(0.06)
         self.assertTrue(
-            fsm.check_pre_dispatch(shop_obs, shop_meta, source="exporter", action_kind="Buy")
+            fsm.check_pre_dispatch(
+                shop_obs, shop_meta, source="exporter", action_kind="Buy"
+            )
         )
 
-        # Phase-transition action requires full 180ms even on same key.
-        self.assertFalse(
-            fsm.check_pre_dispatch(shop_obs, shop_meta, source="exporter", action_kind="NextRound")
+    def test_blind_boundary_debounce_capped_within_80ms_and_new_run_after_restart(self) -> None:
+        clock = _FakeClock(1.0)
+        fsm = ActionBarrierFSM(clock=clock)
+        self.assertGreaterEqual(fsm.debounce_transition_s, 0.05)
+        self.assertLessEqual(fsm.debounce_transition_s, 0.08)
+        self.assertEqual(fsm.debounce_normal_s, 0.0)
+        obs = {"phase": "blind_select", "blind_on_deck": "Small"}
+        meta = {
+            "state_epoch": 1,
+            "blind_on_deck": "Small",
+            "blind_status_on_deck": "Select",
+            "blind_select_ready": True,
+            "phase_ready": True,
+            "state_complete": True,
+            "controller_locked": False,
+            "queues_pending_n": 0,
+            "tag_transition_pending": False,
+        }
+        for kind in ("SelectBlind", "SkipBlind"):
+            rem = fsm.pre_dispatch_debounce_remaining_s(
+                obs, meta, source="exporter", action_kind=kind
+            )
+            self.assertGreater(rem, 0.0)
+            self.assertLessEqual(rem, 0.08)
+            self.assertFalse(
+                fsm.check_pre_dispatch(obs, meta, source="exporter", action_kind=kind)
+            )
+
+        # auto_restart new_run resets blind-boundary readiness but stays <=80ms.
+        fsm.notify_transition_start("new_run")
+        new_obs = {"phase": "blind_select", "blind_on_deck": "Big"}
+        new_meta = dict(meta, state_epoch=2, blind_on_deck="Big")
+        rem = fsm.pre_dispatch_debounce_remaining_s(
+            new_obs, new_meta, source="exporter", action_kind="SelectBlind"
         )
-        clock.advance(0.119)
+        self.assertGreater(rem, 0.0)
+        self.assertLessEqual(rem, 0.08)
         self.assertFalse(
-            fsm.check_pre_dispatch(shop_obs, shop_meta, source="exporter", action_kind="NextRound")
+            fsm.check_pre_dispatch(new_obs, new_meta, source="exporter", action_kind="SelectBlind")
+        )
+        clock.advance(0.059)
+        self.assertFalse(
+            fsm.check_pre_dispatch(new_obs, new_meta, source="exporter", action_kind="SelectBlind")
         )
         clock.advance(0.001)
         self.assertTrue(
-            fsm.check_pre_dispatch(shop_obs, shop_meta, source="exporter", action_kind="NextRound")
+            fsm.check_pre_dispatch(new_obs, new_meta, source="exporter", action_kind="SelectBlind")
         )
 
-        # Post-auto_restart new_run forces 180ms debounce even for normal actions.
-        fsm.notify_transition_start("new_run")
-        hand_obs = {"phase": "selecting_hand", "hands_left": 4}
-        hand_meta = dict(shop_meta, state_epoch=21)
-        self.assertFalse(
-            fsm.check_pre_dispatch(hand_obs, hand_meta, source="exporter", action_kind="PlayHand")
-        )
-        clock.advance(0.06)
-        self.assertFalse(
-            fsm.check_pre_dispatch(hand_obs, hand_meta, source="exporter", action_kind="PlayHand")
-        )
-        clock.advance(0.12)
-        self.assertTrue(
-            fsm.check_pre_dispatch(hand_obs, hand_meta, source="exporter", action_kind="PlayHand")
+        # Legacy larger constructor arg is capped at the 80ms blind-boundary max.
+        capped = ActionBarrierFSM(clock=_FakeClock(5.0), debounce_transition_s=0.18)
+        self.assertLessEqual(capped.debounce_transition_s, 0.08)
+        self.assertLessEqual(
+            capped.pre_dispatch_debounce_remaining_s(
+                obs, meta, source="exporter", action_kind="SkipBlind"
+            ),
+            0.08,
         )
 
     def test_pre_dispatch_blocks_unready_blind_select_and_post_restart_and_key_change(self) -> None:
@@ -733,7 +807,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
             fsm.check_pre_dispatch(base_obs, skipped_bs, source="exporter", action_kind="SelectBlind")
         )
 
-        # Key change (Small -> Big) resets debounce timer.
+        # Key change (Small -> Big) resets the <=80ms blind-boundary timer.
         self.assertFalse(
             fsm.check_pre_dispatch(base_obs, ready_meta, source="exporter", action_kind="SelectBlind")
         )
@@ -743,7 +817,7 @@ class ActionBarrierFSMTest(unittest.TestCase):
         self.assertFalse(
             fsm.check_pre_dispatch(big_obs, big_meta, source="exporter", action_kind="SelectBlind")
         )
-        clock.advance(0.179)
+        clock.advance(0.059)
         self.assertFalse(
             fsm.check_pre_dispatch(big_obs, big_meta, source="exporter", action_kind="SelectBlind")
         )
@@ -817,12 +891,28 @@ class ActionBarrierFSMTest(unittest.TestCase):
             "tag_transition_pending": False,
             "queue_summary": {"base": 2, "main": 1, "other": 1, "pending_blocking": 0},
         }
-        self.assertFalse(
-            fsm.check_pre_dispatch(obs, live2_meta, source="exporter", action_kind="PlayHand")
+        self.assertEqual(
+            fsm.pre_dispatch_debounce_remaining_s(
+                obs, live2_meta, source="exporter", action_kind="PlayHand"
+            ),
+            0.0,
         )
-        clock.advance(0.06)
         self.assertTrue(
             fsm.check_pre_dispatch(obs, live2_meta, source="exporter", action_kind="PlayHand")
+        )
+
+        # new_run does not throttle normal actions.
+        fsm.notify_transition_start("new_run")
+        self.assertEqual(
+            fsm.pre_dispatch_debounce_remaining_s(
+                obs, dict(live2_meta, state_epoch=10), source="exporter", action_kind="PlayHand"
+            ),
+            0.0,
+        )
+        self.assertTrue(
+            fsm.check_pre_dispatch(
+                obs, dict(live2_meta, state_epoch=10), source="exporter", action_kind="PlayHand"
+            )
         )
 
         # RPC-only balatrobot source (no fsd_meta) bypasses debounce (0ms).
