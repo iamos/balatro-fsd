@@ -1951,15 +1951,15 @@ def _restart_run(
     min_poll_interval_s: float = 0.0,
     transition_state: TransitionState | None = None,
     abort_check: Callable[[], str | None] | None = None,
-    skip_menu: bool = False,
 ) -> bool:
     """Safely restart via ``menu()`` -> stable MENU polls + cooldown -> ``start()``.
 
     Calling ``start()`` directly from ``GAME_OVER`` triggers a ``viewed_back`` nil
-    index error inside coder/balatrobot ``endpoints/start.lua``. Requires consecutive
-    ``MENU`` gamestate polls and a minimum wall-clock cooldown before start so low-FPS
-    transitions cannot overlap. Returns ``False`` when blocked by an in-progress or
-    post-start cooldown transition (no RPC sent).
+    index error inside coder/balatrobot ``endpoints/start.lua``. Always route
+    through ``menu()`` and require consecutive ``MENU`` gamestate polls and a
+    minimum wall-clock cooldown after the menu response before calling start so
+    GAME_OVER/menu transitions cannot overlap start(). Returns ``False`` when
+    blocked by an in-progress or post-start cooldown transition (no RPC sent).
     """
     deck_norm = normalize_deck_for_start(deck)
     stake_norm = normalize_stake_for_start(stake)
@@ -1982,13 +1982,12 @@ def _restart_run(
             if reason:
                 return _cancelled(reason)
         t_menu = time.monotonic()
-        if not skip_menu:
-            try:
-                client.menu()
-            except BalatroBotRPCError as exc:
-                err_name = (exc.error_name or "").upper()
-                if "INVALID_STATE" not in err_name and exc.code != -32002:
-                    raise
+        try:
+            client.menu()
+        except BalatroBotRPCError as exc:
+            err_name = (exc.error_name or "").upper()
+            if "INVALID_STATE" not in err_name and exc.code != -32002:
+                raise
 
         required_stable = max(1, int(menu_stable_polls))
         min_cooldown = max(0.0, float(menu_cooldown_s))
@@ -3117,7 +3116,6 @@ def _run_agent_locked(
     restart_failure_count = 0
     restart_backoff_until = 0.0
     last_restart_error: str | None = None
-    restart_skip_menu = False
     restart_start_error_count = 0
     restart_suspended_reason: str | None = None
     waiting_for_run_announced = False
@@ -3534,7 +3532,7 @@ def _run_agent_locked(
     ) -> str:
         nonlocal restart_failure_count, restart_backoff_until, last_restart_error
         nonlocal startup_transition_attempted, last_state_fp, restart_pending
-        nonlocal restart_skip_menu, restart_start_error_count, restart_suspended_reason
+        nonlocal restart_start_error_count, restart_suspended_reason
         nonlocal waiting_for_run_announced
         if not auto_restart:
             return "auto_restart_off"
@@ -3678,7 +3676,6 @@ def _run_agent_locked(
                 ),
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
-                skip_menu=bool(restart_skip_menu),
             )
         except (
             BalatroBotRPCError,
@@ -3688,7 +3685,6 @@ def _run_agent_locked(
         ) as exc:
             viewed_back_error = _is_start_viewed_back_error(exc)
             if viewed_back_error:
-                restart_skip_menu = True
                 restart_start_error_count += 1
                 max_start_retries = max(
                     1,
@@ -3705,7 +3701,17 @@ def _run_agent_locked(
                     print(
                         "[balatrobot] auto-restart suspended after "
                         f"{restart_start_error_count} start() viewed_back/nil "
-                        "failure(s); waiting without menu()/start() loop.",
+                        f"failure(s) (max={max_start_retries}); waiting without "
+                        "menu()/start() loop until a new run is observed.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    print(
+                        "[balatrobot] start() viewed_back/nil failure "
+                        f"({restart_start_error_count}/{max_start_retries}); "
+                        "returning to menu and waiting for stable MENU before "
+                        "retrying start().",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -3734,8 +3740,14 @@ def _run_agent_locked(
                     "restart_failure_count": int(restart_failure_count),
                     "backoff_s": round(delay_s, 3),
                     "viewed_back_error": bool(viewed_back_error),
+                    "viewed_back_recovery": (
+                        "suspended"
+                        if viewed_back_error and restart_suspended_reason is not None
+                        else ("retry_after_menu" if viewed_back_error else None)
+                    ),
                     "start_error_retries": int(restart_start_error_count),
                     "restart_suspended": restart_suspended_reason is not None,
+                    "restart_suspended_reason": restart_suspended_reason,
                     "last_deck": last_deck,
                     "last_stake": last_stake,
                     "repeat_last_run": repeat_last_run,
@@ -3819,7 +3831,6 @@ def _run_agent_locked(
         restart_failure_count = 0
         restart_backoff_until = 0.0
         last_restart_error = None
-        restart_skip_menu = False
         restart_start_error_count = 0
         restart_suspended_reason = None
         waiting_for_run_announced = False
@@ -3842,7 +3853,7 @@ def _run_agent_locked(
         nonlocal last_deck, last_stake, handled_terminal_fp, terminal_wait_logged_fp
         nonlocal restart_pending, restart_failure_count, restart_backoff_until
         nonlocal last_restart_error, startup_transition_attempted, last_state_fp
-        nonlocal restart_skip_menu, restart_start_error_count, restart_suspended_reason
+        nonlocal restart_start_error_count, restart_suspended_reason
         nonlocal waiting_for_run_announced
         phase_now = str(snapshot.get("phase") or "")
         if phase_now not in (
@@ -3906,7 +3917,6 @@ def _run_agent_locked(
             restart_failure_count = 0
             restart_backoff_until = 0.0
             last_restart_error = None
-            restart_skip_menu = False
             restart_start_error_count = 0
             restart_suspended_reason = None
             waiting_for_run_announced = False
@@ -4386,6 +4396,10 @@ def _run_agent_locked(
                     and not (last_deck and last_stake)
                 ):
                     wait_label = "waiting_for_last_run_identity"
+                elif restart_suspended_reason is not None:
+                    wait_label = (
+                        f"auto_restart_suspended_{restart_suspended_reason}"
+                    )
                 elif (
                     raw_state == "MENU"
                     and repeat_last_run
@@ -5159,6 +5173,31 @@ def _run_agent_locked(
                                 "restart_pending": bool(restart_pending),
                                 "auto_restart": auto_restart,
                                 "paused": paused,
+                            },
+                        )
+                    _emit_hud(_wait_status())
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+                if restart_suspended_reason is not None:
+                    if terminal_wait_logged_fp != terminal_fp:
+                        terminal_wait_logged_fp = terminal_fp
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": summary,
+                                "action": None,
+                                "wait": (
+                                    "auto_restart_suspended_"
+                                    f"{restart_suspended_reason}"
+                                ),
+                                "raw_state": raw_state,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "restart_suspended_reason": restart_suspended_reason,
                             },
                         )
                     _emit_hud(_wait_status())
