@@ -71,7 +71,14 @@ class TestV33SteeringFlagsAndParsers(unittest.TestCase):
         flags = self.mod.compute_steering_flags(6, bad)
         self.assertEqual(
             flags,
-            ["CLS_COLLAPSE", "MACRO_MISS", "HL1_FATAL", "SUB_ENT_LOW", "SHOP_ENT_NULL"],
+            [
+                "CLS_COLLAPSE",
+                "MACRO_MISS",
+                "HL1_FATAL",
+                "SUB_ENT_LOW",
+                "SHOP_ENT_NULL",
+                "FAKE_CONVERGENCE",
+            ],
         )
 
         # NaN shop_ent also triggers SHOP_ENT_NULL.
