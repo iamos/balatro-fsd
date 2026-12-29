@@ -84,6 +84,54 @@ class _FakeReceiver:
         self.closed = True
 
 
+class _FakeLiveReceiver(_FakeReceiver):
+    def __init__(
+        self,
+        frames: list[dict[str, Any] | None],
+        *,
+        alive: bool = True,
+        last_source: str = "tcp",
+    ) -> None:
+        super().__init__(frames)
+        self.alive = alive
+        self.last_source = last_source
+        self.timeouts: list[float] = []
+        self.prune_calls = 0
+
+    def receive(self, timeout: float = 0.0) -> dict[str, Any] | None:
+        self.timeouts.append(timeout)
+        if not self.frames:
+            return None
+        return self.frames.pop(0)
+
+    def prune_disconnected_clients(self) -> int:
+        self.prune_calls += 1
+        return 1 if self.alive else 0
+
+
+def _make_selecting_hand_view(
+    *, ante: int = 1, round_num: int = 1, hands_left: int = 4
+) -> dict[str, Any]:
+    view = _load_shop_view()
+    view["phase"] = "selecting_hand"
+    view["shop"] = None
+    view["game"]["ante"] = ante
+    view["game"]["round"] = round_num
+    view["current_round"]["hands_left"] = hands_left
+    view["blind"] = {
+        "key": "bl_small",
+        "name": "Small Blind",
+        "chips": 300,
+        "mult": 1.0,
+        "dollars": 3,
+        "boss": False,
+        "disabled": False,
+        "eye_hands": [],
+        "mouth_hand": None,
+    }
+    return view
+
+
 class _FakePolicy:
     last_observation = None
 
@@ -580,6 +628,111 @@ class LiveStateSourceTest(unittest.TestCase):
         self.assertIn("--exporter-fallback-balatrobot", source)
         self.assertIn("live_state_source.fetch()", source)
         self.assertIn("live_state_source.close()", source)
+
+    def test_selecting_hand_cached_replay_avoids_timeout_loop_when_client_alive(self) -> None:
+        first_view = _make_selecting_hand_view(hands_left=4)
+        updated_view = _make_selecting_hand_view(hands_left=3)
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(first_view), None, None, copy.deepcopy(updated_view)],
+            alive=True,
+        )
+        client = _FakeClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        s1 = source.fetch()
+        self.assertEqual(s1.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(s1.cached_replay)
+        self.assertEqual(s1.gamestate["state"], "SELECTING_HAND")
+
+        # Unchanged board poll: fast-polls (0.0 + 0.05s) instead of blocking 1.0s,
+        # replays cached view, makes 0 RPC calls, logs no fallback/recovery churn.
+        s2 = source.fetch()
+        self.assertEqual(s2.source, STATE_SOURCE_EXPORTER)
+        self.assertTrue(s2.cached_replay)
+        self.assertEqual(s2.gamestate["state"], "SELECTING_HAND")
+        self.assertEqual(s2.snapshot["hands_left"], 4)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+        self.assertEqual(source.fallback_count, 0)
+        self.assertGreaterEqual(receiver.prune_calls, 1)
+        self.assertEqual(receiver.timeouts[1:], [0.0, 0.05])
+
+        # Fresh frame arriving immediately replaces cached replay.
+        s3 = source.fetch()
+        self.assertEqual(s3.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(s3.cached_replay)
+        self.assertEqual(s3.snapshot["hands_left"], 3)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+
+    def test_selecting_hand_does_not_replay_when_client_disconnected(self) -> None:
+        view = _make_selecting_hand_view()
+        receiver = _FakeLiveReceiver([copy.deepcopy(view), None, None], alive=True)
+        client = _FakeClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=False,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        _ = source.fetch()
+        receiver.alive = False
+        with self.assertRaises(LiveStateUnavailableError):
+            source.fetch()
+        self.assertGreaterEqual(receiver.prune_calls, 1)
+
+    def test_selecting_hand_cached_replay_rejected_when_stale_vs_recent_rpc(self) -> None:
+        view = _make_selecting_hand_view(ante=1, round_num=1)
+        receiver = _FakeLiveReceiver([copy.deepcopy(view), None, None], alive=True)
+        client = _FakeClient({"state": "SHOP", "ante_num": 1, "round_num": 1})
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        _ = source.fetch()
+        # Simulate a recent RPC reference showing the game progressed to SHOP.
+        source._last_rpc_gamestate = {"state": "SHOP", "ante_num": 1, "round_num": 1}
+        source._last_rpc_at = time.monotonic()
+
+        stale = source.fetch()
+        self.assertEqual(stale.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(stale.fallback_used)
+        self.assertIn("exporter state stale", stale.fallback_reason or "")
+        self.assertEqual(stale.gamestate["state"], "SHOP")
+
+    def test_inactive_and_terminal_cached_views_do_not_replay(self) -> None:
+        for label in ("menu", "game_over"):
+            view = _make_selecting_hand_view()
+            if label == "menu":
+                view["fsd_meta"] = {"terminal_state": False, "inactive_phase": "menu"}
+            else:
+                view["phase"] = "game_over"
+                view["current_round"]["hands_left"] = 0
+                view["run"]["won"] = False
+            receiver = _FakeLiveReceiver([copy.deepcopy(view), None], alive=True)
+            source = LiveStateSource(
+                state_source=STATE_SOURCE_EXPORTER,
+                exporter_receive_timeout_s=0.05,
+                fallback_to_balatrobot=False,
+                receiver_factory=lambda _cfg, rx=receiver: rx,
+            )
+            _ = source.fetch()
+            with self.assertRaises(LiveStateUnavailableError):
+                source.fetch()
+            self.assertEqual(receiver.prune_calls, 0, f"label={label}")
 
 
 if __name__ == "__main__":
