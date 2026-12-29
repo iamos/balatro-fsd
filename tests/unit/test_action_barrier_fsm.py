@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 
 from balatro_fsd.bridge.action_barrier import ActionBarrierFSM, BarrierState
 from balatro_fsd.bridge.player_view_adapter import extract_fsd_meta
 from tests.unit.test_lua_companion_exporter import (
+    _configure,
     _load_exporter,
     _lua_table,
     _make_g,
+    _socket_calls,
 )
 
 try:
@@ -225,7 +229,143 @@ class ExporterBlindSelectReadinessTest(unittest.TestCase):
         self.assertGreater(m3["state_epoch"], e2)
 
 
+    @unittest.skipUnless(HAS_LUPA, "lupa unavailable")
+    def test_readiness_metadata_change_emits_snapshot_with_same_public_state(self) -> None:
+        lua, exporter = _load_exporter(with_mock_socket=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            fallback = Path(tmp) / "player_view.json"
+            _configure(
+                lua,
+                exporter,
+                {
+                    "host": "127.0.0.1",
+                    "port": 47830,
+                    "fallback_path": str(fallback),
+                    "min_push_interval_s": 0.0,
+                    "reconnect_backoff_s": 0.0,
+                },
+            )
+            lua.execute("MOCK_SOCKET_CALLS = {}")
+            # Blocking queue keeps phase_ready false both before and after the
+            # pane materializes; only blind_select_ready/readiness metadata flips.
+            g = _make_blind_select_g(
+                "Small",
+                "Select",
+                queues={
+                    "base": [{"blocking": True, "complete": False}],
+                    "main": [],
+                },
+            )
+            g_tbl = _lua_table(lua, g)
+            lua.globals().G = g_tbl
+            view1 = json.loads(exporter.export_json())
+            meta1 = extract_fsd_meta(view1)
+            assert meta1 is not None
+            self.assertFalse(meta1["blind_select_ready"])
+            self.assertFalse(meta1["phase_ready"])
+
+            self.assertTrue(exporter.tick(None, 10.0))
+            sends_after_first = [
+                c for c in _socket_calls(lua) if c[0] == "send"
+            ]
+            self.assertEqual(len(sends_after_first), 1)
+
+            _attach_blind_pane(lua, g_tbl, "Small")
+            view2 = json.loads(exporter.export_json())
+            meta2 = extract_fsd_meta(view2)
+            assert meta2 is not None
+            self.assertTrue(meta2["blind_select_ready"])
+            self.assertFalse(meta2["phase_ready"])
+
+            # Public board fingerprint is unchanged; readiness metadata must
+            # still bust the dirty-fingerprint cache and emit a fresh snapshot.
+            self.assertEqual(meta2["state_fingerprint"], meta1["state_fingerprint"])
+            self.assertTrue(exporter.tick(None, 10.1))
+            sends = [c for c in _socket_calls(lua) if c[0] == "send"]
+            self.assertEqual(len(sends), 2)
+            emitted = json.loads(sends[-1][1][:-1])
+            self.assertTrue(emitted["fsd_meta"]["blind_select_ready"])
+
+
 class ActionBarrierFSMTest(unittest.TestCase):
+    def test_pre_dispatch_guard_blocks_blind_actions_until_state_prepared(self) -> None:
+        clock = _FakeClock()
+        logs: list[str] = []
+        fsm = ActionBarrierFSM(clock=clock, log=logs.append)
+        obs_missing = {
+            "phase": "blind_select",
+            "ante": 1,
+            "round": 0,
+            "blind_on_deck": None,
+        }
+        meta_unprepared = {
+            "state_epoch": 1,
+            "blind_on_deck": None,
+            "blind_select_ready": False,
+            "phase_ready": False,
+            "tag_transition_pending": True,
+        }
+        self.assertEqual(fsm.state, BarrierState.IDLE_READY)
+        self.assertEqual(
+            fsm.pre_dispatch_block_reason("SelectBlind", obs_missing, meta_unprepared),
+            "blind_on_deck_missing",
+        )
+        self.assertEqual(
+            fsm.pre_dispatch_block_reason("SkipBlind", obs_missing, meta_unprepared),
+            "blind_on_deck_missing",
+        )
+        held = fsm.note_pre_dispatch_block(
+            "blind_on_deck_missing", obs_missing, meta_unprepared, now=clock()
+        )
+        self.assertEqual(held, 0.0)
+        self.assertEqual(fsm.state, BarrierState.IDLE_READY)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("reason=pre_dispatch_hold:blind_on_deck_missing", logs[0])
+        self.assertIn("blind_select_ready=False", logs[0])
+
+        # Rate-limited diagnostics while holding the same unprepared state.
+        clock.advance(0.1)
+        fsm.note_pre_dispatch_block(
+            "blind_on_deck_missing", obs_missing, meta_unprepared, now=clock()
+        )
+        self.assertEqual(len(logs), 1)
+        clock.advance(0.5)
+        held2 = fsm.note_pre_dispatch_block(
+            "blind_on_deck_missing", obs_missing, meta_unprepared, now=clock()
+        )
+        self.assertAlmostEqual(held2, 0.6)
+        self.assertEqual(len(logs), 2)
+
+        # blind_select_ready=false blocks even when blind_on_deck is present.
+        obs_small = {"phase": "blind_select", "blind_on_deck": "Small"}
+        self.assertEqual(
+            fsm.pre_dispatch_block_reason(
+                "SelectBlind", obs_small, {"blind_select_ready": False}
+            ),
+            "blind_select_not_ready",
+        )
+        # Missing blind_on_deck blocks even if legacy ready metadata is absent.
+        self.assertEqual(
+            fsm.pre_dispatch_block_reason("SelectBlind", obs_missing, {}),
+            "blind_on_deck_missing",
+        )
+        # Legacy/balatrobot snapshots without exporter readiness metadata pass
+        # once blind_on_deck exists; non-blind actions are unaffected.
+        self.assertIsNone(fsm.pre_dispatch_block_reason("SelectBlind", obs_small, {}))
+        self.assertIsNone(
+            fsm.pre_dispatch_block_reason(
+                "SkipBlind", obs_small, {"blind_select_ready": True}
+            )
+        )
+        self.assertIsNone(
+            fsm.pre_dispatch_block_reason(
+                "PlayHand", {"phase": "selecting_hand"}, None
+            )
+        )
+        fsm.clear_pre_dispatch_hold()
+        self.assertIsNone(fsm.pre_dispatch_hold_reason)
+        self.assertEqual(fsm.pre_dispatch_hold_elapsed_s, 0.0)
+
     def test_consecutive_skip_blind_turbo_blocks_stale_second_skip(self) -> None:
         clock = _FakeClock()
         fsm = ActionBarrierFSM(commit_timeout_s=3.0, settle_timeout_s=5.0, clock=clock)

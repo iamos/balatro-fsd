@@ -28,6 +28,14 @@ from typing import Any
 
 from balatro_fsd.bridge.phase_state_machine import normalize_session_phase
 
+# Structural pre-dispatch readiness guard: these actions are backed by
+# BalatroBot endpoints that assert ``G.GAME.blind_on_deck ~= nil`` (and the
+# exporter pane/select button must be materialized) once ``G.STATE`` is
+# ``BLIND_SELECT``.  The guard blocks dispatch even while the barrier FSM is
+# IDLE_READY until the public snapshot is prepared.
+PRE_DISPATCH_BLIND_ACTIONS = frozenset({"SelectBlind", "SkipBlind"})
+PRE_DISPATCH_DIAG_INTERVAL_S = 0.5
+
 
 class BarrierState(StrEnum):
     """Explicit Action-Barrier FSM state."""
@@ -539,6 +547,10 @@ class ActionBarrierFSM:
         self.recovery_attempts: int = 0
         self.last_diagnostic: str | None = None
         self._settle_started_at: float | None = None
+        self.pre_dispatch_hold_reason: str | None = None
+        self.pre_dispatch_hold_started_at: float | None = None
+        self.pre_dispatch_hold_wait_count: int = 0
+        self._pre_dispatch_last_log_at: float | None = None
 
     @property
     def is_ready(self) -> bool:
@@ -547,6 +559,80 @@ class ActionBarrierFSM:
     @property
     def is_blocking(self) -> bool:
         return self.state is not BarrierState.IDLE_READY
+
+    def pre_dispatch_block_reason(
+        self,
+        action_kind: str,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+    ) -> str | None:
+        """Return a structural reason to hold a blind-select dispatch.
+
+        Public-state-only: ``SelectBlind``/``SkipBlind`` require the game to
+        have materialized a blind on deck (``G.GAME.blind_on_deck``) and, when
+        the exporter reports it, ``blind_select_ready`` must not be false.
+        Missing optional exporter metadata degrades gracefully for legacy
+        ``state_source=balatrobot`` snapshots that only expose blind_on_deck.
+        """
+        if str(action_kind or "") not in PRE_DISPATCH_BLIND_ACTIONS:
+            return None
+        info = _extract_observation(obs, fsd_meta, source=source)
+        if info["phase"] != "blind_select":
+            return None
+        if info["blind_on_deck"] is None:
+            return "blind_on_deck_missing"
+        if info["blind_select_ready"] is False:
+            return "blind_select_not_ready"
+        return None
+
+    def note_pre_dispatch_block(
+        self,
+        reason: str,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        now: float | None = None,
+    ) -> float:
+        """Record one held pre-dispatch poll and return hold elapsed seconds.
+
+        Emits a rate-limited action-barrier diagnostic while held; the caller
+        remains responsible for the bounded wait/resync policy.
+        """
+        t_now = float(self._clock() if now is None else now)
+        if self.pre_dispatch_hold_started_at is None:
+            self.pre_dispatch_hold_started_at = t_now
+            self.pre_dispatch_hold_wait_count = 0
+        self.pre_dispatch_hold_reason = str(reason)
+        self.pre_dispatch_hold_wait_count += 1
+        if (
+            self._pre_dispatch_last_log_at is None
+            or (t_now - self._pre_dispatch_last_log_at)
+            >= PRE_DISPATCH_DIAG_INTERVAL_S
+        ):
+            self._emit_diagnostic(
+                obs,
+                fsd_meta,
+                source=source,
+                now=t_now,
+                reason=f"pre_dispatch_hold:{reason}",
+            )
+            self._pre_dispatch_last_log_at = t_now
+        return max(0.0, t_now - self.pre_dispatch_hold_started_at)
+
+    def clear_pre_dispatch_hold(self) -> None:
+        self.pre_dispatch_hold_reason = None
+        self.pre_dispatch_hold_started_at = None
+        self.pre_dispatch_hold_wait_count = 0
+        self._pre_dispatch_last_log_at = None
+
+    @property
+    def pre_dispatch_hold_elapsed_s(self) -> float:
+        if self.pre_dispatch_hold_started_at is None:
+            return 0.0
+        return max(0.0, float(self._clock()) - self.pre_dispatch_hold_started_at)
 
     def begin_dispatch(
         self,
@@ -562,6 +648,7 @@ class ActionBarrierFSM:
             )
         t_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta)
+        self.clear_pre_dispatch_hold()
         self.action_seq += 1
         anchor = BarrierAnchor(
             action_seq=self.action_seq,
@@ -605,6 +692,7 @@ class ActionBarrierFSM:
         self.anchor = None
         self.recovery_attempts = 0
         self._settle_started_at = None
+        self.clear_pre_dispatch_hold()
         self.state = BarrierState.IDLE_READY
 
     def force_reset(self) -> None:
@@ -636,6 +724,7 @@ class ActionBarrierFSM:
             f"state_epoch={info['state_epoch']}",
             f"phase={info['phase']}",
             f"blind_on_deck={info['blind_on_deck']}",
+            f"blind_select_ready={info['blind_select_ready']}",
             f"controller_locked={info['controller_locked']}",
             f"state_complete={info['state_complete']}",
             f"phase_ready={info['phase_ready']}",

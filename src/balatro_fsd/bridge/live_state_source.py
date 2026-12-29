@@ -874,7 +874,17 @@ class LiveStateSource:
                 self._latest_view_accepted_at
             )
             if age_since_accept > EXPORTER_IDLE_REPLAY_MAX_AGE_S:
-                return False
+                # The exporter resends an unchanged public payload as a
+                # lightweight TCP heartbeat; the receiver dedupes identical
+                # frames (no queued fresh frame) but refreshes its frame-age
+                # clock.  Treat a fresh receiver heartbeat from a live peer as
+                # readiness-refresh proof so unchanged states keep serving the
+                # cached public view instead of falling back to RPC forever.
+                heartbeat_age = self._receiver_cached_frame_age_s()
+                if heartbeat_age is None or heartbeat_age > EXPORTER_IDLE_REPLAY_MAX_AGE_S:
+                    return False
+                if not self._receiver_client_alive():
+                    return False
         return self._latest_view_source in (None, "tcp", "unknown")
 
     def _resync_inconsistent_transition(

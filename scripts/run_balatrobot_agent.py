@@ -130,6 +130,14 @@ _HUD_STATE_WRITE_SUPPRESSED = 0
 _HUD_STATE_WRITE_LAST_ERROR: str | None = None
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
+# Structural select/skip pre-dispatch readiness guard + bounded recovery.
+BLIND_SELECT_PRECONDITION_HOLD_MAX_S = 1.5
+BLIND_SELECT_PRECONDITION_HOLD_POLL_S = 0.02
+BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S = 0.5
+BLIND_SELECT_PRECONDITION_RESYNC_COOLDOWN_S = 0.5
+NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD = 5
+NO_BLIND_ON_DECK_RESYNC_COOLDOWN_BASE_S = 0.25
+NO_BLIND_ON_DECK_RESYNC_COOLDOWN_MAX_S = 1.0
 MAX_DENIED_CONSUMABLE_ACTIONS = 16
 IDLE_BACKOFF_MIN_S = 0.05
 AUTO_MIN_POLL_INTERVAL_S = 0.15
@@ -3488,6 +3496,14 @@ def _run_agent_locked(
     }
     last_reorder_state_fp: str | None = None
     reordered_this_state = False
+    consecutive_no_blind_refusals = 0
+    no_blind_resync_count = 0
+    no_blind_refusal_cooldown_until = 0.0
+    no_blind_refusal_cooldown_fp: str | None = None
+    no_blind_refusal_last_log_at = 0.0
+    blind_precondition_cooldown_until = 0.0
+    blind_precondition_cooldown_fp: str | None = None
+    blind_precondition_last_log_at = 0.0
     control_cache: dict[str, Any] = {"sig": None, "data": None, "seq": None}
     last_hud_compare_key: str | None = None
     last_hud_write_at = 0.0
@@ -4688,6 +4704,69 @@ def _run_agent_locked(
             )
         return None
 
+    def _resync_unprepared_blind_state() -> tuple[bool, str | None]:
+        """Drop cached exporter state and refresh a fresh RPC gamestate."""
+        invalidate_fn = getattr(live_state_source, "invalidate_cached_view", None)
+        if callable(invalidate_fn):
+            with contextlib.suppress(Exception):
+                invalidate_fn()
+        if client is None:
+            return False, "rpc_client_unavailable"
+        try:
+            fresh_gamestate = client.gamestate()
+            _note_rpc_success()
+            _anomaly_call("observe_rpc_success")
+            with contextlib.suppress(Exception):
+                state_translator.translate(fresh_gamestate)
+            return True, None
+        except Exception as exc:  # noqa: BLE001 - resync is best-effort/bounded
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _record_blind_wait(
+        wait_label: str,
+        *,
+        step: int,
+        summary: Mapping[str, Any],
+        action: Any,
+        reason: str,
+        source: str,
+        snapshot: Mapping[str, Any],
+        fsd_meta: Mapping[str, Any] | None,
+        held_s: float | None = None,
+        refusal_count: int | None = None,
+        resync_count: int | None = None,
+        error: str | None = None,
+        resync_ok: bool | None = None,
+        resync_error: str | None = None,
+    ) -> None:
+        meta = fsd_meta if isinstance(fsd_meta, Mapping) else {}
+        record: dict[str, Any] = {
+            "timestamp": _utc_now(),
+            "step": step,
+            "state": summary,
+            "action": list(action) if isinstance(action, (list, tuple)) else action,
+            "wait": wait_label,
+            "reason": reason,
+            "phase": str(snapshot.get("phase") or ""),
+            "blind_on_deck": snapshot.get("blind_on_deck"),
+            "blind_select_ready": meta.get("blind_select_ready"),
+            "source": source,
+            "dry_run": bool(args.dry_run),
+        }
+        if held_s is not None:
+            record["held_s"] = round(float(held_s), 3)
+        if refusal_count is not None:
+            record["refusal_count"] = int(refusal_count)
+        if resync_count is not None:
+            record["resync_count"] = int(resync_count)
+        if error is not None:
+            record["error"] = error
+        if resync_ok is not None:
+            record["resync_ok"] = bool(resync_ok)
+        if resync_error is not None:
+            record["resync_error"] = resync_error
+        _append_jsonl(args.log_jsonl, record)
+
     def _end_live_log_run(
         *, clean_exit: bool = True, write_session_end: bool = True
     ) -> None:
@@ -5553,14 +5632,14 @@ def _run_agent_locked(
                             state_fsd_meta = extracted_meta
             effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
             last_pacing_mode = effective_pacing
+            sample_src = str(
+                getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
+                if state_sample is not None
+                else STATE_SOURCE_BALATROBOT
+            )
             if terminal_outcome is not None:
                 action_barrier.force_reset()
             elif action_barrier.is_blocking:
-                sample_src = str(
-                    getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
-                    if state_sample is not None
-                    else STATE_SOURCE_BALATROBOT
-                )
                 barrier_state = action_barrier.observe(
                     snapshot, state_fsd_meta, source=sample_src
                 )
@@ -6105,6 +6184,12 @@ def _run_agent_locked(
                 denied_consumable_actions.clear()
                 reordered_this_state = False
                 last_reorder_state_fp = None
+                consecutive_no_blind_refusals = 0
+                no_blind_refusal_cooldown_until = 0.0
+                no_blind_refusal_cooldown_fp = None
+                blind_precondition_cooldown_until = 0.0
+                blind_precondition_cooldown_fp = None
+                action_barrier.clear_pre_dispatch_hold()
 
             probe_ms = 0.0
             subset_ms = 0.0
@@ -6648,6 +6733,7 @@ def _run_agent_locked(
                 continue
 
             agent_fsm.mark_executing()
+            pre_dispatch_blocked = False
             for _attempt in range(max_attempts):
                 chosen_action, commands, used_fallback, note = select_safe_plan(
                     decision,
@@ -6732,6 +6818,181 @@ def _run_agent_locked(
                             ),
                         )
                     pending_ui_retry = None
+                    break
+
+                pre_dispatch_blocked = False
+                if chosen_action and action_barrier.is_ready:
+                    action_name = str(chosen_action[0])
+                    now_mono = time.monotonic()
+                    if action_name in ("SelectBlind", "SkipBlind"):
+                        if (
+                            no_blind_refusal_cooldown_fp == state_fp
+                            and now_mono < no_blind_refusal_cooldown_until
+                        ):
+                            pre_dispatch_reason: str | None = (
+                                "no_blind_on_deck_refusal_cooldown"
+                            )
+                        else:
+                            pre_dispatch_reason = (
+                                action_barrier.pre_dispatch_block_reason(
+                                    action_name,
+                                    snapshot,
+                                    state_fsd_meta,
+                                    source=sample_src,
+                                )
+                            )
+                    else:
+                        pre_dispatch_reason = None
+                    if pre_dispatch_reason is None:
+                        action_barrier.clear_pre_dispatch_hold()
+                        blind_precondition_cooldown_until = 0.0
+                        blind_precondition_cooldown_fp = None
+                    else:
+                        pre_dispatch_blocked = True
+                        held_s = action_barrier.note_pre_dispatch_block(
+                            pre_dispatch_reason,
+                            snapshot,
+                            state_fsd_meta,
+                            source=sample_src,
+                            now=now_mono,
+                        )
+                        reason_key = f"{state_fp}|{action_name}|{pre_dispatch_reason}"
+                        if (
+                            pre_dispatch_reason
+                            == "no_blind_on_deck_refusal_cooldown"
+                        ):
+                            # Deterministic refusal cooldown latch: bounded safe
+                            # wait, no hot retry on unchanged unprepared state.
+                            if (
+                                no_blind_refusal_last_log_at <= 0.0
+                                or (now_mono - no_blind_refusal_last_log_at)
+                                >= BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S
+                            ):
+                                no_blind_refusal_last_log_at = now_mono
+                                _record_blind_wait(
+                                    "no_blind_on_deck_refusal_cooldown",
+                                    step=step,
+                                    summary=summary,
+                                    action=chosen_action,
+                                    reason=pre_dispatch_reason,
+                                    source=sample_src,
+                                    snapshot=snapshot,
+                                    fsd_meta=state_fsd_meta,
+                                    held_s=held_s,
+                                    resync_count=no_blind_resync_count,
+                                )
+                            remaining_s = max(
+                                0.0,
+                                no_blind_refusal_cooldown_until - now_mono,
+                            )
+                            wait_s = min(
+                                remaining_s,
+                                max(
+                                    BLIND_SELECT_PRECONDITION_HOLD_POLL_S,
+                                    _auto_wait_s(IDLE_BACKOFF_MIN_S),
+                                ),
+                            )
+                            if wait_s > 0:
+                                time.sleep(wait_s)
+                        elif (
+                            blind_precondition_cooldown_fp == state_fp
+                            and now_mono < blind_precondition_cooldown_until
+                        ):
+                            if (
+                                blind_precondition_last_log_at <= 0.0
+                                or (now_mono - blind_precondition_last_log_at)
+                                >= BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S
+                            ):
+                                blind_precondition_last_log_at = now_mono
+                                _record_blind_wait(
+                                    "blind_select_precondition_cooldown",
+                                    step=step,
+                                    summary=summary,
+                                    action=chosen_action,
+                                    reason=pre_dispatch_reason,
+                                    source=sample_src,
+                                    snapshot=snapshot,
+                                    fsd_meta=state_fsd_meta,
+                                    held_s=held_s,
+                                )
+                            remaining_s = max(
+                                0.0,
+                                blind_precondition_cooldown_until - now_mono,
+                            )
+                            wait_s = min(
+                                remaining_s,
+                                max(
+                                    BLIND_SELECT_PRECONDITION_HOLD_POLL_S,
+                                    _auto_wait_s(IDLE_BACKOFF_MIN_S),
+                                ),
+                            )
+                            if wait_s > 0:
+                                time.sleep(wait_s)
+                        elif (
+                            held_s < BLIND_SELECT_PRECONDITION_HOLD_MAX_S
+                        ):
+                            if (
+                                blind_precondition_last_log_at <= 0.0
+                                or (now_mono - blind_precondition_last_log_at)
+                                >= BLIND_SELECT_PRECONDITION_LOG_INTERVAL_S
+                            ):
+                                blind_precondition_last_log_at = now_mono
+                                _record_blind_wait(
+                                    "blind_select_precondition_pending",
+                                    step=step,
+                                    summary=summary,
+                                    action=chosen_action,
+                                    reason=pre_dispatch_reason,
+                                    source=sample_src,
+                                    snapshot=snapshot,
+                                    fsd_meta=state_fsd_meta,
+                                    held_s=held_s,
+                                )
+                            # Preserve the step budget while waiting for a
+                            # bounded settle window; timeout/resync consumes it.
+                            step = max(0, step - 1)
+                            time.sleep(BLIND_SELECT_PRECONDITION_HOLD_POLL_S)
+                        else:
+                            resync_ok, resync_error = (
+                                _resync_unprepared_blind_state()
+                            )
+                            blink_wait_s = (
+                                BLIND_SELECT_PRECONDITION_RESYNC_COOLDOWN_S
+                            )
+                            blind_precondition_cooldown_until = (
+                                now_mono + blink_wait_s
+                            )
+                            blind_precondition_cooldown_fp = state_fp
+                            action_barrier.clear_pre_dispatch_hold()
+                            print(
+                                "[action-barrier] blind_select precondition "
+                                f"hold timed out after {held_s:.2f}s "
+                                f"reason={pre_dispatch_reason} "
+                                f"blind_on_deck={snapshot.get('blind_on_deck')} "
+                                "blind_select_ready="
+                                f"{(state_fsd_meta or {}).get('blind_select_ready')} "
+                                f"resync_ok={resync_ok}; bounded safe wait "
+                                f"{blink_wait_s:.2f}s "
+                                f"(state_key={reason_key[:64]})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            _record_blind_wait(
+                                "blind_select_precondition_timeout_resync",
+                                step=step,
+                                summary=summary,
+                                action=chosen_action,
+                                reason=pre_dispatch_reason,
+                                source=sample_src,
+                                snapshot=snapshot,
+                                fsd_meta=state_fsd_meta,
+                                held_s=held_s,
+                                resync_ok=resync_ok,
+                                resync_error=resync_error,
+                            )
+                            if blink_wait_s > 0:
+                                time.sleep(blink_wait_s)
+                if pre_dispatch_blocked:
                     break
 
                 target_telemetry = _target_telemetry(
@@ -7003,6 +7264,12 @@ def _run_agent_locked(
                                 client.call(cmd.method, cmd.params)
                         except BalatroBotRPCError as exc:
                             ui_class = classify_transient_ui_error(exc)
+                            blind_transition_error = (
+                                ui_class is not None
+                                and is_blind_transition_error(exc)
+                            )
+                            if blind_transition_error:
+                                consecutive_no_blind_refusals += 1
                             if cmd.method == "cash_out" and (
                                 ui_class is not None
                                 or (exc.error_name or "").strip().upper()
@@ -7013,7 +7280,14 @@ def _run_agent_locked(
                             if ui_class is not None:
                                 ui_retry_error_class = ui_class
                                 ui_retry_last_error = f"{type(exc).__name__}: {exc}"
-                                if ui_retry_retries_used < ui_retry_max_retries:
+                                if (
+                                    ui_retry_retries_used < ui_retry_max_retries
+                                    and not (
+                                        blind_transition_error
+                                        and consecutive_no_blind_refusals
+                                        >= NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD
+                                    )
+                                ):
                                     ui_retry_retries_used += 1
                                     wait_ms = ui_retry_wait_ms
                                     event = {
@@ -7074,20 +7348,24 @@ def _run_agent_locked(
                                     denied_consumable_actions, chosen_action
                                 )
                             refusal_error = f"{type(exc).__name__}: {exc}"
-                            if ui_class is not None and is_blind_transition_error(exc):
+                            if blind_transition_error:
                                 # Transition race (select/skip before blind is on
                                 # deck): do not mark the action permanently rejected
                                 # or promote to ACTION_DEADLOCK; bounded backoff then
-                                # re-poll the public state.
+                                # re-poll the public state, with a deterministic
+                                # repetition breaker below.
                                 transition_wait_error = refusal_error
                                 print(
                                     "[balatrobot] transient transition error "
-                                    f"(retry next poll, no deadlock): "
+                                    f"(count={consecutive_no_blind_refusals}/"
+                                    f"{NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD}, "
+                                    f"retry next poll, no deadlock): "
                                     f"{json.dumps(chosen_action)} -> {refusal_error}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
                                 break
+                            consecutive_no_blind_refusals = 0
                             _anomaly_call(
                                 "observe_refusal",
                                 chosen_action,
@@ -7453,6 +7731,57 @@ def _run_agent_locked(
                     if transition_wait_error is not None:
                         # Transient select/skip transition race: bounded backoff and
                         # re-poll next loop; never add to rejected_actions/deadlock.
+                        # Deterministic "no blind on deck" repetition escapes via
+                        # one fresh gamestate resync + bounded cooldown safe wait.
+                        if (
+                            consecutive_no_blind_refusals
+                            >= NO_BLIND_ON_DECK_REFUSAL_RESYNC_THRESHOLD
+                        ):
+                            now_mono = time.monotonic()
+                            no_blind_resync_count += 1
+                            cooldown_s = min(
+                                NO_BLIND_ON_DECK_RESYNC_COOLDOWN_MAX_S,
+                                NO_BLIND_ON_DECK_RESYNC_COOLDOWN_BASE_S
+                                * float(no_blind_resync_count),
+                            )
+                            resync_ok, resync_error = (
+                                _resync_unprepared_blind_state()
+                            )
+                            no_blind_refusal_cooldown_fp = state_fp
+                            no_blind_refusal_cooldown_until = now_mono + cooldown_s
+                            no_blind_refusal_last_log_at = now_mono
+                            action_barrier.clear_pre_dispatch_hold()
+                            print(
+                                "[action-barrier] deterministic no-blind-on-deck "
+                                "transition refusal repeated "
+                                f"{consecutive_no_blind_refusals} times "
+                                f"(action={json.dumps(chosen_action)}); "
+                                f"resync_ok={resync_ok} bounded cooldown "
+                                f"{cooldown_s:.2f}s "
+                                f"(resync_count={no_blind_resync_count})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            _record_blind_wait(
+                                "no_blind_on_deck_resync",
+                                step=step,
+                                summary=summary,
+                                action=chosen_action,
+                                reason="no_blind_on_deck",
+                                source=sample_src,
+                                snapshot=snapshot,
+                                fsd_meta=state_fsd_meta,
+                                refusal_count=consecutive_no_blind_refusals,
+                                resync_count=no_blind_resync_count,
+                                error=transition_wait_error,
+                                resync_ok=resync_ok,
+                                resync_error=resync_error,
+                            )
+                            consecutive_no_blind_refusals = 0
+                            if cooldown_s > 0:
+                                time.sleep(cooldown_s)
+                            action_succeeded = False
+                            break
                         backoff_s = min(
                             REFUSAL_BACKOFF_MAX_S,
                             max(
@@ -7483,6 +7812,13 @@ def _run_agent_locked(
                 if action_barrier.state is BarrierState.DISPATCHING:
                     action_barrier.mark_dispatched()
 
+                consecutive_no_blind_refusals = 0
+                no_blind_resync_count = 0
+                no_blind_refusal_cooldown_until = 0.0
+                no_blind_refusal_cooldown_fp = None
+                blind_precondition_cooldown_until = 0.0
+                blind_precondition_cooldown_fp = None
+                action_barrier.clear_pre_dispatch_hold()
                 _note_rpc_success()
                 _anomaly_call("observe_action_success", chosen_action)
                 if (
@@ -7551,6 +7887,10 @@ def _run_agent_locked(
                 action_succeeded = True
                 break
 
+            if pre_dispatch_blocked:
+                if args.dry_run:
+                    break
+                continue
             if args.dry_run and action_succeeded:
                 break
             if transport_failed:
