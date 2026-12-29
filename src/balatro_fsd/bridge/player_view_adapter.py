@@ -15,16 +15,33 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
-from balatro_fsd.bridge.balatrobot_adapter import POKER_HAND_NAMES
 from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_NAME, CENTER_KEY_TO_SET
+from balatro_fsd.bridge.protocol import (
+    ACTIVE_PHASES,
+    PLAYER_VIEW_FORMAT,
+    PLAYER_VIEW_PHASES,
+    as_list as _as_list,
+    as_mapping as _as_mapping,
+    to_bool as _to_bool,
+    to_float as _to_float,
+    to_int as _to_int,
+    to_str as _to_str,
+)
 from balatro_fsd.card_targets import card_target_requirement, has_valid_target_selection
 from balatro_fsd.schema import SCHEMA_VERSION
-
-PLAYER_VIEW_FORMAT = "jackdaw.player_view/1"
-PLAYER_VIEW_PHASES = frozenset(
-    {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening", "game_over"}
+from balatro_fsd.strategy.physics_formulas import (
+    ALWAYS_USABLE_CONSUMABLES,
+    EDITION_ARITHMETIC_BONUS,
+    EDITION_ORDER,
+    ENHANCEMENT_ORDER,
+    IS_SCALING_JOKER_KEYS,
+    PLANET_CONSUMABLES,
+    POKER_HAND_NAMES,
+    RANK_NOMINAL_CHIPS,
+    SEAL_ORDER,
+    TARGET_LESS_HAND_CONSUMABLES,
+    joker_editionless as _joker_editionless,
 )
-ACTIVE_PHASES = PLAYER_VIEW_PHASES - {"game_over"}
 
 TOP_LEVEL_KEYS = (
     "format",
@@ -209,93 +226,12 @@ def sanitize_public_player_view(view: Any) -> dict[str, Any]:
         raise ValueError("PlayerView must be an object")
     return {key: view[key] for key in TOP_LEVEL_KEYS if key in view}
 
-ENHANCEMENT_ORDER = (
-    "m_bonus",
-    "m_mult",
-    "m_wild",
-    "m_glass",
-    "m_steel",
-    "m_stone",
-    "m_gold",
-    "m_lucky",
-)
 ENHANCEMENT_KEYS = frozenset(ENHANCEMENT_ORDER)
-EDITION_ORDER = ("foil", "holo", "polychrome", "negative")
 EDITION_KEYS = frozenset(EDITION_ORDER)
-SEAL_ORDER = ("red", "blue", "purple", "gold")
 SEAL_KEYS = frozenset(SEAL_ORDER)
 CONSUMABLE_SETS = frozenset({"Tarot", "Planet", "Spectral"})
 PLAYING_SETS = frozenset({"Default", "Enhanced"})
-PLANET_KEYS = frozenset(k for k, s in CENTER_KEY_TO_SET.items() if s == "Planet")
-ALWAYS_USABLE_CONSUMABLES = frozenset(
-    {"c_hermit", "c_temperance", "c_black_hole"} | set(PLANET_KEYS)
-)
-TARGET_LESS_HAND_CONSUMABLES = frozenset(
-    {"c_familiar", "c_grim", "c_incantation", "c_immolate", "c_sigil", "c_ouija"}
-)
-
-RANK_NOMINAL_CHIPS: dict[str, float] = {
-    "2": 2.0,
-    "3": 3.0,
-    "4": 4.0,
-    "5": 5.0,
-    "6": 6.0,
-    "7": 7.0,
-    "8": 8.0,
-    "9": 9.0,
-    "10": 10.0,
-    "Jack": 10.0,
-    "Queen": 10.0,
-    "King": 10.0,
-    "Ace": 11.0,
-}
-EDITION_ARITHMETIC_BONUS: dict[str, tuple[float, float, float]] = {
-    "foil": (50.0, 0.0, 1.0),
-    "holo": (0.0, 10.0, 1.0),
-    "polychrome": (0.0, 0.0, 1.5),
-    "negative": (0.0, 0.0, 1.0),
-}
-
-IS_SCALING_JOKER_KEYS = frozenset(
-    {
-        "j_green_joker",
-        "j_ride_the_bus",
-        "j_red_card",
-        "j_square",
-        "j_runner",
-        "j_ice_cream",
-        "j_constellation",
-        "j_hologram",
-        "j_vampire",
-        "j_obelisk",
-        "j_lucky_cat",
-        "j_campfire",
-        "j_madness",
-        "j_ceremonial",
-        "j_trousers",
-        "j_flash",
-        "j_fortune_teller",
-        "j_castle",
-        "j_wee",
-        "j_hiker",
-        "j_rocket",
-        "j_caino",
-        "j_yorick",
-        "j_glass",
-        "j_steel_joker",
-        "j_stone",
-        "j_bull",
-        "j_bootstraps",
-        "j_swashbuckler",
-        "j_erosion",
-        "j_throwback",
-        "j_hit_the_road",
-        "j_stencil",
-        "j_blue_joker",
-        "j_supernova",
-        "j_egg",
-    }
-)
+PLANET_KEYS = PLANET_CONSUMABLES
 
 
 class PlayerViewTranslationError(ValueError):
@@ -314,36 +250,6 @@ class PlayerViewTranslationError(ValueError):
         ]
 
 
-def _as_mapping(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
-
-
-def _as_list(value: Any) -> list[Any]:
-    return list(value) if isinstance(value, (list, tuple)) else []
-
-
-def _to_float(value: Any, default: float = 0.0) -> float:
-    if value is None or isinstance(value, bool):
-        return float(default)
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return float(default)
-    return out if math.isfinite(out) else float(default)
-
-
-def _to_int(value: Any, default: int = 0) -> int:
-    if value is None or isinstance(value, bool):
-        return int(default)
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return int(default)
-    if not math.isfinite(out) or abs(out) > 1.0e12:
-        return int(default)
-    return int(round(out))
-
-
 def _round_i64(value: Any, default: int = 0) -> int:
     if value is None or isinstance(value, bool):
         return int(default)
@@ -356,30 +262,6 @@ def _round_i64(value: Any, default: int = 0) -> int:
     if out >= 0:
         return int(math.floor(out + 0.5))
     return int(math.ceil(out - 0.5))
-
-
-def _to_bool(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return bool(default)
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in ("true", "1", "yes", "on"):
-            return True
-        if norm in ("false", "0", "no", "off", "", "none", "null"):
-            return False
-    return bool(default)
-
-
-def _to_str(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    if isinstance(value, str):
-        return value
-    return str(value)
 
 
 def _validate_card(card: Any, path: str, issues: list[dict[str, Any]]) -> None:
@@ -1108,17 +990,6 @@ def _deck_summary(deck: list[Any]) -> dict[str, Any]:
                 if isinstance(rank, str) and rank in rank_order:
                     summary["remaining_rank_counts"][rank_order[rank]] += 1
     return summary
-
-
-def _joker_editionless(jokers: list[Mapping[str, Any]]) -> bool:
-    return any(
-        isinstance(j, Mapping)
-        and (
-            not isinstance(j.get("edition"), str)
-            or not j.get("edition", "").strip()
-        )
-        for j in jokers
-    )
 
 
 def _consumable_usable(

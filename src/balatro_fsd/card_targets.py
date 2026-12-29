@@ -19,6 +19,8 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from balatro_fsd.strategy.mask_math import bitmask_to_indices
+
 POINTER_NUM_CARD_ENTITIES = 9
 POINTER_CONSUMABLE_CARD_SLOTS = 4
 POINTER_PACK_CARD_SLOTS = 5
@@ -345,8 +347,7 @@ def build_pointer_card_metadata(
 
 def decode_target_mask(mask_u16: int) -> list[int]:
     """Decode a 16-bit hand-slot mask into sorted hand indices."""
-    m = int(mask_u16) & 0xFFFF
-    return [i for i in range(POINTER_HAND_MAX_SLOTS) if (m >> i) & 1]
+    return bitmask_to_indices(mask_u16, width=POINTER_HAND_MAX_SLOTS)
 
 
 def validate_pointer_card_targets(

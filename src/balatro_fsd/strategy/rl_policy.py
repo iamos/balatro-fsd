@@ -41,6 +41,11 @@ from balatro_fsd.strategy.combat_physics import (
     estimate_boss_impact_py,
 )
 from balatro_fsd.strategy.joker_reorder import compute_joker_reorder
+from balatro_fsd.strategy.mask_math import (
+    bitmask_to_indices as _bitmask_to_indices,
+    masked_log_softmax_1d as _shared_masked_log_softmax_1d,
+    masked_log_softmax_rows as _masked_log_softmax_rows,
+)
 from balatro_fsd.training.checkpoint import checkpoint_obs_version, load_token_checkpoint
 from balatro_fsd.training.encoder import (
     ENTITY_DIM,
@@ -109,48 +114,7 @@ class PimcCandidate:
 
 def _masked_log_softmax_1d(logits: Any, valid_mask: Any) -> Any:
     """Numpy fp64 masked log-softmax mirroring postgame_review candidate math."""
-    import numpy as np
-
-    x = np.asarray(logits, dtype=np.float64)
-    m = np.asarray(valid_mask, dtype=bool)
-    if x.shape != m.shape:
-        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
-    out = np.full(x.shape, -math.inf, dtype=np.float64)
-    if not bool(np.any(m)):
-        return out
-    valid = x[m]
-    vmax = float(np.max(valid))
-    if not math.isfinite(vmax):
-        out[m] = -math.inf
-        return out
-    exps = np.exp(valid - vmax)
-    lse = vmax + math.log(float(np.sum(exps)))
-    out[m] = valid - lse
-    return out
-
-
-def _masked_log_softmax_rows(logits: Any, mask: Any) -> Any:
-    import numpy as np
-
-    x = np.asarray(logits, dtype=np.float64)
-    m = np.asarray(mask, dtype=bool)
-    if x.shape != m.shape:
-        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
-    out = np.full(x.shape, -math.inf, dtype=np.float64)
-    for row in range(x.shape[0]):
-        xr = x[row]
-        mr = m[row]
-        if not bool(np.any(mr)):
-            continue
-        valid = xr[mr]
-        vmax = float(np.max(valid))
-        if not math.isfinite(vmax):
-            out[row, mr] = -math.inf
-            continue
-        exps = np.exp(valid - vmax)
-        lse = vmax + math.log(float(np.sum(exps)))
-        out[row, mr] = valid - lse
-    return out
+    return _shared_masked_log_softmax_1d(logits, valid_mask)
 
 
 def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
@@ -160,11 +124,6 @@ def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
         return json.loads(estimate_boss_impact_json(json.dumps(snap)))
     except Exception:
         return estimate_boss_impact_py(snap)[0]
-
-
-def _bitmask_to_indices(mask_u16: int) -> list[int]:
-    m = int(mask_u16) & 0xFFFF
-    return [i for i in range(16) if (m >> i) & 1]
 
 
 def _targets_for_choice(mask: dict[str, Any], key: str, index: int) -> Any:

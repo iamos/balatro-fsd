@@ -65,6 +65,7 @@ from balatro_fsd.bridge.player_view_adapter import (
     extract_fsd_meta,
     sanitize_public_player_view,
 )
+from balatro_fsd.bridge.protocol import parse_json_strict, reject_json_constant
 from balatro_fsd.live.amber_acorn_tracker import AmberAcornTracker
 from balatro_fsd.live.overlap_scheduler import (
     DEFAULT_DWELL_WINDOWS_S,
@@ -103,8 +104,7 @@ JSONL_TIMING_FIELDS = (
 )
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+_reject_json_constant = reject_json_constant
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -676,7 +676,7 @@ def read_hud_control(path: Path | None) -> dict[str, Any] | None:
         text = raw_bytes.decode("utf-8")
         if not text.strip():
             return None
-        parsed = json.loads(text, parse_constant=_reject_json_constant)
+        parsed = parse_json_strict(text)
         if isinstance(parsed, dict):
             return parsed
     except (

@@ -19,11 +19,11 @@ Standard library only; no model, torch, or native imports.
 from __future__ import annotations
 
 import json
-import os
-import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+from balatro_fsd.util.atomic_io import atomic_write_json
 
 UNSEEN_PREFIX = "UNSEEN_"
 UNSEEN_NAMESPACE = UNSEEN_PREFIX
@@ -726,38 +726,16 @@ def mark_seed_window_used(
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / (
-        f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    atomic_write_json(
+        path,
+        payload,
+        indent=2,
+        sort_keys=True,
+        ensure_ascii=False,
+        trailing_newline=True,
+        use_mkstemp=False,
+        fsync_dir=True,
     )
-    try:
-        with tmp.open("w", encoding="utf-8") as fh:
-            json.dump(
-                payload,
-                fh,
-                indent=2,
-                sort_keys=True,
-                ensure_ascii=False,
-            )
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, target)
-        try:
-            dir_fd = os.open(str(target.parent), os.O_RDONLY)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        except OSError:
-            pass
-    finally:
-        if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
 
 
 def registry_state_payload(
