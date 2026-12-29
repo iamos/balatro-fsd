@@ -335,7 +335,16 @@ def apply_warmstart_shrink_perturb(
 
 def _classify_param_module(name: str) -> str:
     """Classify a parameter name into one of 5 lightweight diagnostic groups."""
-    if name.startswith(CRITIC_PARAM_PREFIXES):
+    if name.startswith(
+        (
+            *CRITIC_PARAM_PREFIXES,
+            *CRITIC_HEAD_PREFIXES,
+            *CALIBRATION_HEAD_PREFIXES,
+            "value_head_priv_",
+            "value_skip_",
+            "value_priv_",
+        )
+    ):
         return "value_head"
     if name.startswith(SUBSET_HEAD_PREFIXES):
         return "subset_head"
@@ -346,6 +355,9 @@ def _classify_param_module(name: str) -> str:
             "readout_norm.",
             "readout_proj.",
             "context_fuse.",
+            "mean_pool_",
+            "l2_pool_",
+            "phase_readout_",
             "norm.",
         )
     ):
@@ -677,39 +689,152 @@ def update_ema_state_dict(
     _apply_ema_update_plan(plan, d, d_warm, use_warmup=use_warmup)
 
 
-def reset_critic_head(model: Any) -> None:
-    """Reinitialize only the public value head and privileged critic MLP.
+def _init_value_linear(layer: torch.nn.Linear) -> None:
+    """Initialize a public/privileged value projection near a small PureWin prior."""
+    nn.init.normal_(layer.weight, mean=0.0, std=0.01)
+    if layer.bias is not None:
+        if layer.out_features > 1:
+            nn.init.zeros_(layer.bias)
+        else:
+            nn.init.constant_(layer.bias, 0.15)
 
-    Shared encoder/trunk, 36-macro policy heads, and the play/discard subset scorers
-    are left bit-identical.  The reset starts the critic near a small positive
-    PureWin prior (``value_mean=0.0, value_std=1.0`` -> [0, 1] returns) so the
-    initial value scale cannot shock the actor.
+
+def _reset_physics_skip_mlp(mod: Any) -> None:
+    """Reinitialize a PhysicsSkipResidualMLP to its step-0 zero-output residual state."""
+    fc1 = getattr(mod, "fc1", None)
+    if isinstance(fc1, torch.nn.Linear):
+        fc1.reset_parameters()
+    ln = getattr(mod, "ln", None)
+    if isinstance(ln, torch.nn.LayerNorm):
+        ln.reset_parameters()
+    ctx_film = getattr(mod, "ctx_film", None)
+    if isinstance(ctx_film, torch.nn.Linear):
+        nn.init.zeros_(ctx_film.weight)
+        if ctx_film.bias is not None:
+            nn.init.zeros_(ctx_film.bias)
+    fc2 = getattr(mod, "fc2", None)
+    if isinstance(fc2, torch.nn.Linear):
+        nn.init.zeros_(fc2.weight)
+        if fc2.bias is not None:
+            nn.init.zeros_(fc2.bias)
+
+
+def reset_critic_head(model: Any) -> list[str]:
+    """Reinitialize all present value/critic heads (legacy, split-phase, dual-privileged).
+
+    Shared encoder/trunk, readout/adapters, 36-macro policy heads, calibration heads,
+    and the play/discard subset scorers are left bit-identical.  Returns the exact list
+    of head attribute names that were actually reset.
     """
+    reset_names: list[str] = []
     with torch.no_grad():
-        if hasattr(model, "value_head") and isinstance(model.value_head, torch.nn.Linear):
-            nn.init.normal_(model.value_head.weight, mean=0.0, std=0.01)
-            if model.value_head.out_features > 1:
-                nn.init.zeros_(model.value_head.bias)
-            else:
-                nn.init.constant_(model.value_head.bias, 0.15)
+        vh = getattr(model, "value_head", None)
+        if isinstance(vh, torch.nn.Linear):
+            _init_value_linear(vh)
+            reset_names.append("value_head")
+
         critic = getattr(model, "critic_mlp", None)
         if critic is not None:
             base = getattr(critic, "base", None)
             if isinstance(base, torch.nn.Linear):
-                base.weight.copy_(model.value_head.weight)
-                base.bias.copy_(model.value_head.bias)
+                if isinstance(vh, torch.nn.Linear) and base.weight.shape == vh.weight.shape:
+                    base.weight.copy_(vh.weight)
+                    if base.bias is not None and vh.bias is not None:
+                        base.bias.copy_(vh.bias)
+                else:
+                    _init_value_linear(base)
             residual = getattr(critic, "residual", None)
             if residual is not None:
-                for i, layer in enumerate(residual):
+                for layer in residual:
                     if not isinstance(layer, torch.nn.Linear):
                         continue
                     if layer.out_features == 1:
                         nn.init.zeros_(layer.weight)
-                        nn.init.zeros_(layer.bias)
+                        if layer.bias is not None:
+                            nn.init.zeros_(layer.bias)
                     else:
                         nn.init.kaiming_uniform_(layer.weight, a=math.sqrt(5))
-                        bound = 1.0 / math.sqrt(max(1, layer.in_features))
-                        nn.init.uniform_(layer.bias, -bound, bound)
+                        if layer.bias is not None:
+                            bound = 1.0 / math.sqrt(max(1, layer.in_features))
+                            nn.init.uniform_(layer.bias, -bound, bound)
+            reset_names.append("critic_mlp")
+
+        for attr in ("value_head_combat", "value_head_shop"):
+            head = getattr(model, attr, None)
+            if isinstance(head, torch.nn.Linear):
+                _init_value_linear(head)
+                reset_names.append(attr)
+
+        for attr in ("value_skip_combat", "value_skip_shop"):
+            skip = getattr(model, attr, None)
+            if isinstance(skip, torch.nn.Linear):
+                nn.init.zeros_(skip.weight)
+                if skip.bias is not None:
+                    nn.init.zeros_(skip.bias)
+                reset_names.append(attr)
+
+        for priv_attr, pub_attr in (
+            ("value_head_priv_combat", "value_head_combat"),
+            ("value_head_priv_shop", "value_head_shop"),
+        ):
+            priv_head = getattr(model, priv_attr, None)
+            if not isinstance(priv_head, torch.nn.Linear):
+                continue
+            pub_head = getattr(model, pub_attr, None)
+            if (
+                isinstance(pub_head, torch.nn.Linear)
+                and priv_head.out_features == pub_head.out_features
+                and priv_head.in_features >= pub_head.in_features
+            ):
+                pub_in = pub_head.in_features
+                priv_head.weight[:, :pub_in].copy_(pub_head.weight)
+                if priv_head.in_features > pub_in:
+                    priv_head.weight[:, pub_in:].zero_()
+                if priv_head.bias is not None and pub_head.bias is not None:
+                    priv_head.bias.copy_(pub_head.bias)
+            else:
+                _init_value_linear(priv_head)
+            reset_names.append(priv_attr)
+
+        for priv_attr, pub_attr in (
+            ("value_priv_skip_combat", "value_skip_combat"),
+            ("value_priv_skip_shop", "value_skip_shop"),
+        ):
+            priv_skip = getattr(model, priv_attr, None)
+            if not isinstance(priv_skip, torch.nn.Linear):
+                continue
+            pub_skip = getattr(model, pub_attr, None)
+            if (
+                isinstance(pub_skip, torch.nn.Linear)
+                and priv_skip.weight.shape == pub_skip.weight.shape
+            ):
+                priv_skip.weight.copy_(pub_skip.weight)
+            else:
+                nn.init.zeros_(priv_skip.weight)
+            if priv_skip.bias is not None:
+                nn.init.zeros_(priv_skip.bias)
+            reset_names.append(priv_attr)
+
+        for attr in ("value_priv_extra_combat", "value_priv_extra_shop"):
+            extra = getattr(model, attr, None)
+            if isinstance(extra, torch.nn.Linear):
+                nn.init.zeros_(extra.weight)
+                if extra.bias is not None:
+                    nn.init.zeros_(extra.bias)
+                reset_names.append(attr)
+
+        for attr in (
+            "value_skip_mlp_combat",
+            "value_skip_mlp_shop",
+            "value_priv_skip_mlp_combat",
+            "value_priv_skip_mlp_shop",
+        ):
+            mlp = getattr(model, attr, None)
+            if mlp is not None:
+                _reset_physics_skip_mlp(mlp)
+                reset_names.append(attr)
+
+    return reset_names
 
 
 def set_critic_only_trainable(model: Any, critic_only: bool) -> None:
@@ -875,20 +1000,20 @@ def apply_head_reset_flags(model: Any, args: Any) -> dict[str, Any]:
     )
     critic_heads_reset: list[str] = []
     if reset_critic_head_requested:
-        reset_critic_head(model)
-        critic_heads_reset.append("value_head")
-        if getattr(model, "critic_mlp", None) is not None:
-            critic_heads_reset.append("critic_mlp")
-        print(
-            "[critic-reset] reinitialized value_head"
-            + (
-                " + critic_mlp"
-                if getattr(model, "critic_mlp", None) is not None
-                else ""
+        critic_heads_reset = reset_critic_head(model)
+        if critic_heads_reset:
+            print(
+                "[critic-reset] reinitialized "
+                + " + ".join(critic_heads_reset)
+                + " only; encoder/policy/subset weights untouched",
+                flush=True,
             )
-            + " only; encoder/policy/subset weights untouched",
-            flush=True,
-        )
+        else:
+            print(
+                "[critic-reset] requested but model has no critic heads to reset; "
+                "nothing reset",
+                flush=True,
+            )
     calibration_heads_reset: list[str] = []
     if reset_calibration_heads_requested:
         calibration_heads_reset = reset_calibration_heads(model)

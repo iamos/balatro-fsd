@@ -276,20 +276,31 @@ class TestReadoutCollapseFix(unittest.TestCase):
                 p.add_(0.123)
         before = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
-        # Audit finding: on split-phase/dual-privileged models, value_head and
-        # critic_mlp are None so reset_critic_head() is currently a no-op.
+        # On split-phase/dual-privileged models, reset_critic_head() now resets all
+        # present split-phase/dual-priv/skip value heads and returns exact names.
         self.assertIsNone(model.value_head)
         self.assertIsNone(model.critic_mlp)
-        reset_critic_head(model)
+        reset_critic_names = reset_critic_head(model)
+        self.assertIn("value_head_combat", reset_critic_names)
+        self.assertIn("value_head_shop", reset_critic_names)
+        self.assertIn("value_head_priv_combat", reset_critic_names)
+        self.assertIn("value_head_priv_shop", reset_critic_names)
+        self.assertNotIn("value_head", reset_critic_names)
+        self.assertNotIn("critic_mlp", reset_critic_names)
         after_critic = model.state_dict()
+        critic_prefixes = tuple(f"{n}." for n in reset_critic_names)
         for k, v in before.items():
-            self.assertTrue(torch.equal(v, after_critic[k]), f"unexpected change: {k}")
+            if k.startswith(critic_prefixes):
+                self.assertFalse(torch.equal(v, after_critic[k]), f"not reset: {k}")
+            else:
+                self.assertTrue(torch.equal(v, after_critic[k]), f"unexpected change: {k}")
 
         # reset_calibration_heads() resets ONLY p_win_calib_head & aux_survival_head.
+        before_calib = {k: v.detach().clone() for k, v in model.state_dict().items()}
         reset_heads = reset_calibration_heads(model)
         self.assertEqual(reset_heads, ["p_win_calib_head", "aux_survival_head"])
         after_calib = model.state_dict()
-        for k, v in before.items():
+        for k, v in before_calib.items():
             if k.startswith(("p_win_calib_head.", "aux_survival_head.")):
                 self.assertFalse(torch.equal(v, after_calib[k]), f"not reset: {k}")
             else:

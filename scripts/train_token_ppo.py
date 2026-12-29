@@ -36,6 +36,7 @@ from balatro_fsd.training.native_collector import (
     _stake_cycle_telemetry,
 )
 from balatro_fsd.review.postgame_review import EXIT_TRAIN_MAX_INDEX
+from balatro_fsd.review.postmortem import validate_postmortem_seed  # noqa: E402
 from balatro_fsd.training.obs_versions import (  # noqa: E402
     DEFAULT_OBS_VERSION,
     OBS_VERSION_CHOICES,
@@ -1220,6 +1221,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validate_async_prefetch_args(args)
         validate_public_baseline_source_args(args)
+        validate_postmortem_seed(str(getattr(args, "seed_prefix", "")))
     except ValueError as exc:
         print(f"[train] rejected: {exc}", file=sys.stderr)
         raise SystemExit(2) from exc
