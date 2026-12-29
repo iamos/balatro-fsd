@@ -84,7 +84,7 @@ pinned BalatroBot 서버 시작 및 `POST /` `health` 확인 → FSD 에이전�
 | Python / PyTorch | `bootstrap_win11.py`가 `uv venv --python 3.14` + pinned `torch==2.16.0`(nvidia-smi 감지 시 CUDA `cu132`, 아니면 CPU) + `numpy==2.5.4` 설치, 설치 후 버전 재검증(불일치 즉시 실패) |
 | `_native.pyd` | Release prebuilt `_native.pyd` + `SHA256SUMS.txt`를 우선 다운로드해 SHA-256/PE x86_64/`PyInit__native` 검증 후 temp+replace 원자적 설치. 로컬 `cargo build`는 `-RebuildNative`/`--native-source local` 명시 또는 검증 실패 로그 시에만 fallback |
 | Release `.pt` + `.sha256` | `gh release view --json tagName,body,assets`(API fallback)로 `<ckpt>.pt`와 `<ckpt>.pt.sha256`을 사용해 non-empty SHA-256 검증·temp+replace 원자적 설치(companion `.sha256` 우선); 누락/불일치 시 해당 경로 ERROR 거부, fallback은 companion `.pt.sha256`으로 검증된 로컬 `.pt`만 허용 |
-| Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행 |
+| Zero-Shell HUD | 검증된 체크포인트 경로로 `scripts/win11/setup_zero_shell.py` 실행. 생성 `fsd_hud_config.json`/`launch_agent.vbs`는 `state_source`(기본 `exporter`)·`exporter_port`(기본 `47830`)를 포함해 `--state-source exporter --exporter-port 47830`을 전달하며 `--state-source balatrobot`으로 변경 가능 |
 
 게임 내 HUD 핫키: `F7` Compact/Full 패널 전환, `F8` AI 일시정지/재개,
 `F9` 자동 새 런 ON/OFF, `F10` Zero-Shell 에이전트 수동 재기동, 패널 헤더를
@@ -227,11 +227,13 @@ python scripts\win11\setup_zero_shell.py
 ### 2.6 Windows 11 자동 동기화/런처 (HUD 로드 훅, 기본 ON)
 
 Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지 않도록 숨김 백그라운드로
-`start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File <repo>\scripts\win11\sync_and_launch_live.ps1 -RepoRoot <repo> -HudDir <mod>`
-를 실행합니다(비 Windows 환경에서는 no-op). 동작 순서:
+`start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File <repo>\scripts\win11\sync_and_launch_live.ps1 -RepoRoot <repo> -HudDir <mod> -StateSource <exporter|balatrobot> -ExporterPort <port>`
+를 실행합니다(비 Windows 환경에서는 no-op). HUD는 설정의 `state_source`(기본 `exporter`)와
+`exporter_port`(기본 `47830`)를 전달해 exporter 상태 소스가 일관되게 사용되도록 합니다.
+동작 순서:
 
 1. `artifacts\live_autolaunch.log`에 진행/오류를 기록하고 `artifacts\live_autolaunch.lock` PID 락으로
-   Balatro 재시작/Lua 모드 리로드 시 중복 `run_balatrobot_agent.py` 실행을 방지합니다(죽은 PID는 안전하게 회수).
+   Balatro 재시작/Lua 모드 리로드 시 중복 `run_balatrobot_agent.py` 실행을 방지합니다(죽은 PID는 경고 로그 후 안전하게 회수, 살아있는 PID는 거부).
 2. 작업 트리가 깨끗할 때만(`git status --porcelain` 비어 있음) `git pull --ff-only origin main`을 시도하고,
    실패/오프라인은 경고 로그 후 계속 진행합니다.
 3. `gh release list --limit 1 --json tagName`으로 최신 비공개 Release 태그를 찾고 `<ckpt>.pt` +
@@ -255,8 +257,8 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
    pinned `uv run --no-project --with balatrobot==1.5.2 balatrobot serve --host 127.0.0.1 --port 12346 --fast`를
    시작하고 health=ok까지 대기한 뒤에만 다음 단계로 진행합니다(실패 시 경고 후 에이전트의 `--wait-for-server`에 위임).
 6. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
-   (추가로 `--mode auto --wait-for-server --exit-on-disconnect --single-instance-lock ... --log-file artifacts\live_agent.log`)를
-   백그라운드로 실행합니다.
+   (추가로 `--mode auto --wait-for-server --exit-on-disconnect --state-source exporter --exporter-port 47830 --single-instance-lock ... --log-file artifacts\live_agent.log`)를
+   백그라운드로 실행합니다(`-StateSource balatrobot`으로 변경 가능).
 
 - 저장소 루트 해석: `BALATRO_FSD_REPO` / `BALATRO_FSD_REPO_DIR` 환경변수 -> `fsd_hud_config.json`의
   `repo_dir` -> 모드 폴더의 `fsd_repo_root.txt` -> `%LOCALAPPDATA%\balatro-fsd\repo_root.txt`.
@@ -306,7 +308,7 @@ uvx --from balatrobot==1.5.2 balatrobot serve --fast
   `-Device cuda`를 사용합니다.
 - 기본은 EMA 가중치 우선(`--use-ema`)입니다. 원본 `state_dict`를 쓰려면
   `-NoUseEma`를 넘깁니다.
-- 자동 연속 실행:
+- 단일 실행이 기본값입니다(`-AutoRestart` 미지정 시 `--auto-restart`를 전달하지 않음; `-NoAutoRestart` 호환 유지). 자동 연속 실행은 `-AutoRestart`를 명시합니다:
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
@@ -336,7 +338,10 @@ receiver(`127.0.0.1:47830`)를 열어 `BalatroFSD_Exporter`가 보내는 공개
   `--exporter-port`(기본 `47830`), `--exporter-fallback-path`,
   `--exporter-receive-timeout-s`(기본 `1.0`).
 - PowerShell 래퍼: `-StateSource exporter -ExporterPort 47830` 옵션을 전달할 수
-  있으며 `-NoExporterFallbackBalatrobot`으로 fallback을 끕니다.
+  있으며 `-NoExporterFallbackBalatrobot`으로 fallback을 끕니다. HUD/Zero-Shell
+  자동 실행은 기본적으로 `--state-source exporter --exporter-port 47830`을 전달하고
+  (`fsd_hud_config.json`의 `state_source`/`exporter_port`로 변경 가능), exporter가
+  없으면 기본 fallback 정책으로 BalatroBot RPC 상태 소스를 사용합니다.
 
 ```powershell
 .\scripts\win11\start_balatrobot_agent.ps1 `
@@ -504,6 +509,18 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
   비교)을 건너뜁니다. exporter fallback 파일은 `(mtime_ns, size)` 캐시로 변경 시에만
   읽고, 파일 fallback 신선도 검증 RPC는 최대 2초 캐시를 재사용합니다(fallback 폴링
   기본 0.25s).
+- `pack({"skip":true})`(SkipPack)은 기존 RPC 타임아웃이 5초보다 클 때만 5초 전용
+  타임아웃을 사용합니다(일반 팩 픽은 기존 타임아웃 유지). 모든 액션 RPC의
+  `BalatroBotTransportError`(타임아웃 포함)는 즉시 종료하지 않고 `gamestate`를
+  최대 3회(0.5초 간격) 재조회해 상태 진행/`pack_opening` 이탈/유효 위상 복귀를
+  확인하면 경고만 남기고 자동 복구합니다. 연속 복구 실패 시에만 안전 종료합니다.
+- Ante 8 Boss 격파 후 Endless(Ante 9+)로 진입하면 `live_logs`에 `result="WIN"`
+  outcome을 해당 런당 정확히 1회 기록합니다(반복 스냅샷/Endless 계속 플레이/추후
+  `GAME_WON`에서 중복 기록하지 않음). 일반 `GAME_WON` WIN 및 `GAME_OVER` LOSS 기록은
+  그대로 유지됩니다.
+- 단일 인스턴스 락은 종료/예외 시 항상 해제되며, 시작 시 기록된 PID가 실제로
+  종료된 stale lock은 경고 로그 후 자동 회수합니다(살아있는 PID 중복 실행은 계속
+  거부, Windows OpenProcess 권한 오류는 살아있는 것으로 보수 처리).
 - JSONL 레코드에는 `timestamp`, `step`, `state` 요약(`phase`, `ante`, `round`,
   `dollars`, `hands_left`, `discards_left`, 손/조커/소모품/상점/팩 수), `action`,
   `method`, `params`, `inference_ms`, `rpc_ms`(총 RPC), `gamestate_rpc_ms`,

@@ -53,7 +53,9 @@ param(
     [switch]$NoAutoRestart,
     [switch]$NoRepeatLastRun,
     [ValidateSet("balatrobot", "exporter")]
-    [string]$StateSource = "balatrobot"
+    [string]$StateSource = "balatrobot",
+    [ValidateRange(1, 65535)]
+    [int]$ExporterPort = 47830
 )
 
 Set-StrictMode -Version Latest
@@ -62,6 +64,7 @@ $script:DryRun = [bool]$DryRun
 $script:NoAutoRestart = [bool]$NoAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
+$script:ExporterPort = [int]$ExporterPort
 # Pinned Windows 11 live stack (keep in sync with install.ps1/docs/tests).
 $script:PinnedBalatroBotPackage = "balatrobot==1.5.2"
 $script:PinnedBalatroBotTag = "v1.5.2"
@@ -1251,6 +1254,9 @@ function Build-AgentArguments {
         "--exit-on-disconnect",
         "--state-source", $script:StateSource
     )
+    if ($script:StateSource -eq "exporter") {
+        $agentArgs += @("--exporter-port", "$script:ExporterPort")
+    }
     if (-not $script:NoAutoRestart) {
         $agentArgs += "--auto-restart"
     }

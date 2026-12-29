@@ -699,6 +699,26 @@ local function resolve_repo_root(cfg)
     return nil
 end
 
+local function configured_state_source(cfg)
+    local raw = "exporter"
+    if type(cfg) == "table" and type(cfg.state_source) == "string" then
+        raw = cfg.state_source
+    end
+    raw = raw:lower()
+    if raw ~= "balatrobot" and raw ~= "exporter" then
+        raw = "exporter"
+    end
+    return raw
+end
+
+local function configured_exporter_port(cfg)
+    local port = 47830
+    if type(cfg) == "table" then
+        port = math.floor(finite_number(cfg.exporter_port, 47830, 1, 65535))
+    end
+    return port
+end
+
 local function maybe_launch_auto_sync()
     if HUD._auto_sync_launched then
         return
@@ -746,6 +766,8 @@ local function maybe_launch_auto_sync()
             append_launch_log("auto_sync skip: unsafe command characters in HudDir path")
             return
         end
+        local state_source = configured_state_source(cfg)
+        local exporter_port = configured_exporter_port(cfg)
         local cmd = string.format(
             'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
             win_quote(script_path),
@@ -753,6 +775,10 @@ local function maybe_launch_auto_sync()
         )
         if #mod_win > 0 then
             cmd = cmd .. " -HudDir " .. win_quote(mod_win)
+        end
+        cmd = cmd .. " -StateSource " .. win_quote(state_source)
+        if state_source == "exporter" then
+            cmd = cmd .. " -ExporterPort " .. tostring(exporter_port)
         end
         append_launch_log("auto_sync launch: " .. cmd)
         if os.execute then
@@ -853,7 +879,12 @@ local function launch_agent(manual)
             end
         end
 
-        local extra = ""
+        local state_source = configured_state_source(cfg)
+        local exporter_port = configured_exporter_port(cfg)
+        local extra = " --state-source " .. state_source
+        if state_source == "exporter" then
+            extra = extra .. " --exporter-port " .. tostring(exporter_port)
+        end
         if cfg.auto_restart ~= false then
             extra = extra .. " --auto-restart --repeat-last-run"
         end

@@ -126,8 +126,13 @@ $AgentArgs = @(
     "--deck", $Deck,
     "--stake", $Stake
 )
-$AutoRestartEnabled = -not $NoAutoRestart
-if ($PSBoundParameters.ContainsKey("AutoRestart") -and (-not $AutoRestart)) {
+# Default is single-run. Auto-restart is opt-in via -AutoRestart; -NoAutoRestart
+# remains accepted and wins for backward compatibility.
+$AutoRestartEnabled = $false
+if ($PSBoundParameters.ContainsKey("AutoRestart") -and $AutoRestart) {
+    $AutoRestartEnabled = $true
+}
+if ($NoAutoRestart) {
     $AutoRestartEnabled = $false
 }
 $RepeatLastRunEnabled = (-not $NoRepeatLastRun) -and $AutoRestartEnabled

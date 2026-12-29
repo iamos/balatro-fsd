@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import json
 import math
 import os
@@ -69,6 +70,9 @@ REFUSAL_BACKOFF_MAX_S = 0.25
 IDLE_BACKOFF_MIN_S = 0.05
 AUTO_MIN_POLL_INTERVAL_S = 0.15
 HUD_HEARTBEAT_INTERVAL_S = 1.0
+PACK_SKIP_CALL_TIMEOUT_S = 5.0
+ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS = 3
+ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 
@@ -763,16 +767,25 @@ def _is_pid_alive(pid: int) -> bool:
             kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
             handle = kernel32.OpenProcess(0x1000, False, int(pid))
             if not handle:
-                return False
+                last_error = int(kernel32.GetLastError())
+                # 5=ERROR_ACCESS_DENIED: process exists but requires privilege.
+                if last_error == 5:
+                    return True
+                # 87=ERROR_INVALID_PARAMETER / 1168=ERROR_NOT_FOUND: clearly dead.
+                if last_error in (87, 1168):
+                    return False
+                # Be conservative: unknown OpenProcess errors are not proof of death.
+                return True
             try:
                 exit_code = ctypes.c_ulong(0)
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return int(exit_code.value) == 259  # STILL_ACTIVE
-                return False
+                return True
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:
-            return False
+            # Fall through to os.kill fallback when ctypes is unavailable.
+            pass
     try:
         os.kill(int(pid), 0)
         return True
@@ -780,8 +793,12 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err == errno.ESRCH:
+            return False
+        # EPERM / unknown errors: treat as alive unless clearly absent.
+        return True
 
 
 class SingleInstanceLock:
@@ -834,6 +851,17 @@ class SingleInstanceLock:
             old_pid = 0
         return old_pid, raw
 
+    def _read_owner_stable(self) -> tuple[int, str | None]:
+        # A concurrent creator can briefly expose an empty/partial file between
+        # O_CREAT|O_EXCL and write; retry briefly before treating it as stale.
+        old_pid, raw = self._read_owner()
+        for _ in range(3):
+            if raw is None or old_pid > 0:
+                return old_pid, raw
+            time.sleep(0.01)
+            old_pid, raw = self._read_owner()
+        return old_pid, raw
+
     def acquire(self) -> bool:
         try:
             if self.path.parent and not self.path.parent.exists():
@@ -844,7 +872,7 @@ class SingleInstanceLock:
             except FileExistsError:
                 pass
             for _ in range(3):
-                old_pid, raw_before = self._read_owner()
+                old_pid, raw_before = self._read_owner_stable()
                 if raw_before is None:
                     # Owner released between attempts; retry exclusive create.
                     try:
@@ -867,11 +895,18 @@ class SingleInstanceLock:
                 except OSError:
                     return False
                 try:
-                    current_pid, raw_after = self._read_owner()
+                    current_pid, raw_after = self._read_owner_stable()
                     if raw_after is not None and raw_after != raw_before:
                         continue
                     if current_pid and _is_pid_alive(current_pid):
                         return False
+                    print(
+                        f"[balatrobot] reclaiming stale lock {self.path} "
+                        f"(recorded pid={current_pid if current_pid > 0 else 'missing/invalid'} "
+                        "is not alive)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                     try:
                         self.path.unlink()
                     except FileNotFoundError:
@@ -1604,6 +1639,28 @@ def _format_commands(commands: list[RPCCommand]) -> str:
     )
 
 
+def _pack_skip_call_timeout_s(
+    client: Any,
+    method: str,
+    params: Any,
+    *,
+    default_timeout_s: float | None = None,
+) -> float | None:
+    """Use a shorter dedicated timeout only for pack(skip=true) on long timeouts."""
+    if method != "pack" or not isinstance(params, Mapping):
+        return None
+    if params.get("skip") is not True:
+        return None
+    existing = getattr(client, "timeout", default_timeout_s)
+    if existing is None:
+        existing = default_timeout_s
+    if isinstance(existing, bool) or not isinstance(existing, (int, float)):
+        return None
+    if not math.isfinite(float(existing)) or float(existing) <= PACK_SKIP_CALL_TIMEOUT_S:
+        return None
+    return PACK_SKIP_CALL_TIMEOUT_S
+
+
 def _dump_gamestate(client: BalatroBotRPCClient, out_path: str) -> int:
     try:
         gamestate = client.gamestate()
@@ -1876,6 +1933,8 @@ def _run_agent_locked(
     last_ante = 1
     last_round = 0
     run_active = False
+    run_win_logged = False
+    consecutive_action_recovery_failures = 0
     startup_transition_attempted = False
     repeat_last_run = bool(getattr(args, "repeat_last_run", False))
     cli_deck = normalize_deck_for_start(args.deck)
@@ -3021,59 +3080,70 @@ def _run_agent_locked(
                     handled_terminal_fp = terminal_fp
                     terminal_wait_logged_fp = None
                     restart_pending = True
-                    if terminal_outcome == "win":
-                        wins += 1
-                    else:
-                        losses += 1
+                    suppress_duplicate_win = (
+                        terminal_outcome == "win" and run_win_logged
+                    )
                     run_outcome = terminal_outcome
                     last_action = f"RUN_{run_outcome.upper()}"
-                    print(
-                        f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
-                        f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
-                        flush=True,
-                    )
-                    _append_jsonl(
-                        args.log_jsonl,
-                        {
-                            "timestamp": _utc_now(),
-                            "step": step,
-                            "state": summary,
-                            "action": None,
-                            "inference_ms": 0.0,
-                            "probe_ms": 0.0,
-                            "subset_ms": 0.0,
-                            "model_ms": 0.0,
-                            "rpc_ms": round(gamestate_rpc_ms, 3),
-                            "dry_run": bool(args.dry_run),
-                            "terminal": True,
-                            "outcome": run_outcome,
-                            "wins": wins,
-                            "losses": losses,
-                            "last_deck": last_deck,
-                            "last_stake": last_stake,
-                            "repeat_last_run": repeat_last_run,
-                            "auto_restart": auto_restart,
-                            "paused": paused,
-                            "auto_restart_off": not auto_restart,
-                        },
-                    )
-                    if live_log is not None:
-                        live_log.write_outcome(
-                            run_outcome,
-                            wins=wins,
-                            losses=losses,
-                            preceding_state=last_live_state,
-                            **_live_log_step_fields(
-                                step=step,
-                                snapshot=snapshot,
-                                summary=summary,
-                                p_win=last_p_win,
-                                action=last_action,
-                                est_score=last_est_score,
-                                pimc_ms=last_pimc_ms,
-                                pimc_status=last_pimc_status,
-                            ),
+                    if suppress_duplicate_win:
+                        print(
+                            "[balatrobot] duplicate win terminal suppressed; "
+                            "WIN already logged at Ante 8 -> Endless transition.",
+                            flush=True,
                         )
+                    else:
+                        if terminal_outcome == "win":
+                            wins += 1
+                            run_win_logged = True
+                        else:
+                            losses += 1
+                        print(
+                            f"[balatrobot] {run_outcome} detected (phase={last_phase}, "
+                            f"state={raw_state or 'UNKNOWN'}, step={step}, W={wins}/L={losses}).",
+                            flush=True,
+                        )
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": summary,
+                                "action": None,
+                                "inference_ms": 0.0,
+                                "probe_ms": 0.0,
+                                "subset_ms": 0.0,
+                                "model_ms": 0.0,
+                                "rpc_ms": round(gamestate_rpc_ms, 3),
+                                "dry_run": bool(args.dry_run),
+                                "terminal": True,
+                                "outcome": run_outcome,
+                                "wins": wins,
+                                "losses": losses,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "auto_restart": auto_restart,
+                                "paused": paused,
+                                "auto_restart_off": not auto_restart,
+                            },
+                        )
+                        if live_log is not None:
+                            live_log.write_outcome(
+                                run_outcome,
+                                wins=wins,
+                                losses=losses,
+                                preceding_state=last_live_state,
+                                **_live_log_step_fields(
+                                    step=step,
+                                    snapshot=snapshot,
+                                    summary=summary,
+                                    p_win=last_p_win,
+                                    action=last_action,
+                                    est_score=last_est_score,
+                                    pimc_ms=last_pimc_ms,
+                                    pimc_status=last_pimc_status,
+                                ),
+                            )
                 run_active = False
                 _sync_hud_control()
                 if args.dry_run:
@@ -3197,6 +3267,69 @@ def _run_agent_locked(
                     wait_s = max(wait_s, backoff_rem)
                 _sleep_with_heartbeat(wait_s)
                 continue
+
+            if not run_active:
+                run_win_logged = False
+            # Ante 8 Boss cleared -> Endless (Ante 9+) instead of GAME_WON:
+            # record exactly one WIN outcome for this run, preserving normal
+            # GAME_WON handling when Endless is not entered.
+            if (
+                not run_win_logged
+                and terminal_outcome is None
+                and snapshot.get("phase") != "game_over"
+                and last_ante >= 9
+            ):
+                run_win_logged = True
+                wins += 1
+                last_action = "RUN_WIN"
+                print(
+                    "[balatrobot] win detected (Ante 8 cleared -> Endless "
+                    f"ante={last_ante} phase={last_phase} step={step} "
+                    f"W={wins}/L={losses}).",
+                    flush=True,
+                )
+                _append_jsonl(
+                    args.log_jsonl,
+                    {
+                        "timestamp": _utc_now(),
+                        "step": step,
+                        "state": summary,
+                        "action": None,
+                        "inference_ms": round(float(last_inference_ms), 3),
+                        "probe_ms": round(float(last_probe_ms), 3),
+                        "subset_ms": round(float(last_subset_ms), 3),
+                        "model_ms": round(float(last_model_ms), 3),
+                        "rpc_ms": round(gamestate_rpc_ms, 3),
+                        "dry_run": bool(args.dry_run),
+                        "terminal": False,
+                        "endless_win": True,
+                        "outcome": "win",
+                        "wins": wins,
+                        "losses": losses,
+                        "last_deck": last_deck,
+                        "last_stake": last_stake,
+                        "repeat_last_run": repeat_last_run,
+                        "auto_restart": auto_restart,
+                        "paused": paused,
+                    },
+                )
+                if live_log is not None:
+                    live_log.write_outcome(
+                        "win",
+                        wins=wins,
+                        losses=losses,
+                        preceding_state=last_live_state,
+                        **_live_log_step_fields(
+                            step=step,
+                            snapshot=snapshot,
+                            summary=summary,
+                            p_win=last_p_win,
+                            action=last_action,
+                            est_score=last_est_score,
+                            pimc_ms=last_pimc_ms,
+                            pimc_status=last_pimc_status,
+                        ),
+                    )
 
             run_active = True
             state_fp = _gamestate_fingerprint(snapshot)
@@ -3613,6 +3746,7 @@ def _run_agent_locked(
                 t_act0 = time.perf_counter()
                 refusal_error: str | None = None
                 transport_error: str | None = None
+                transport_recoverable = False
                 ui_retry_retries_used = 0
                 ui_retry_events: list[dict[str, Any]] = []
                 ui_retry_error_class: str | None = None
@@ -3633,7 +3767,18 @@ def _run_agent_locked(
                     while True:
                         call_attempt = ui_retry_retries_used + 1
                         try:
-                            client.call(cmd.method, cmd.params)
+                            pack_skip_timeout = _pack_skip_call_timeout_s(
+                                client,
+                                cmd.method,
+                                cmd.params,
+                                default_timeout_s=float(args.timeout_s),
+                            )
+                            if pack_skip_timeout is not None:
+                                client.call(
+                                    cmd.method, cmd.params, timeout=pack_skip_timeout
+                                )
+                            else:
+                                client.call(cmd.method, cmd.params)
                         except BalatroBotRPCError as exc:
                             ui_class = classify_transient_ui_error(exc)
                             if ui_class is not None:
@@ -3714,6 +3859,9 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                                 break
+                            transport_recoverable = isinstance(
+                                exc, BalatroBotTransportError
+                            )
                             transport_error = (
                                 f"{type(exc).__name__}: {exc} "
                                 f"(error_class={transport_class})"
@@ -3959,12 +4107,124 @@ def _run_agent_locked(
                 last_rpc_ms = total_rpc_ms
                 recent_actions = [last_action_label, *recent_actions][:3]
                 _emit_hud("PAUSED" if paused else "RUNNING")
+                consecutive_action_recovery_failures = 0
                 action_succeeded = True
                 break
 
             if args.dry_run and action_succeeded:
                 break
             if transport_failed:
+                if transport_recoverable:
+                    old_phase = str(snapshot.get("phase") or "")
+                    old_state_fp = state_fp
+                    recovered = False
+                    recovery_detail = ""
+                    for recovery_attempt in range(
+                        1, ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS + 1
+                    ):
+                        time.sleep(ACTION_TRANSPORT_RECOVERY_INTERVAL_S)
+                        _sync_hud_control()
+                        _heartbeat_tick()
+                        try:
+                            recovery_gs = client.gamestate()
+                        except (
+                            BalatroBotRPCError,
+                            BalatroBotTransportError,
+                            BalatroBotProtocolError,
+                        ) as recovery_exc:
+                            recovery_detail = (
+                                f"gamestate failed: {type(recovery_exc).__name__}: "
+                                f"{recovery_exc}"
+                            )
+                            print(
+                                f"[balatrobot] action transport recovery "
+                                f"{recovery_attempt}/"
+                                f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} "
+                                f"failed: {recovery_detail}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                        try:
+                            recovery_snapshot, _recovery_mask = (
+                                state_translator.translate(recovery_gs)
+                            )
+                        except Exception as recovery_exc:  # noqa: BLE001
+                            recovery_detail = (
+                                "state translation failed: "
+                                f"{type(recovery_exc).__name__}: {recovery_exc}"
+                            )
+                            print(
+                                f"[balatrobot] action transport recovery "
+                                f"{recovery_attempt}/"
+                                f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} "
+                                f"failed: {recovery_detail}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            continue
+                        recovery_phase = str(
+                            recovery_snapshot.get("phase") or ""
+                        )
+                        recovery_fp = _gamestate_fingerprint(recovery_snapshot)
+                        phase_changed = recovery_phase != old_phase
+                        state_advanced = recovery_fp != old_state_fp
+                        pack_left = (
+                            old_phase == "pack_opening"
+                            and recovery_phase != "pack_opening"
+                        )
+                        if state_advanced or phase_changed or pack_left:
+                            recovered = True
+                            print(
+                                f"[balatrobot] action transport timeout "
+                                f"auto-recovered on attempt {recovery_attempt}/"
+                                f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS}: "
+                                f"{transport_error} -> phase={recovery_phase} "
+                                f"raw_state={raw_gamestate_state(recovery_gs) or 'UNKNOWN'}; "
+                                "continuing",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            break
+                        recovery_detail = (
+                            f"state unchanged (phase={recovery_phase})"
+                        )
+                        print(
+                            f"[balatrobot] action transport recovery "
+                            f"{recovery_attempt}/"
+                            f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} "
+                            f"inconclusive: {recovery_detail}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    if recovered:
+                        consecutive_action_recovery_failures = 0
+                        consecutive_disconnects = 0
+                        last_state_fp = None
+                        rejected_actions.clear()
+                        _emit_hud("PAUSED" if paused else "RUNNING")
+                        continue
+                    consecutive_action_recovery_failures += 1
+                    print(
+                        "[balatrobot] action transport recovery failed after "
+                        f"{ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS} attempt(s) "
+                        f"(consecutive_recovery_failures="
+                        f"{consecutive_action_recovery_failures}): {recovery_detail}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if (
+                        consecutive_action_recovery_failures
+                        > ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS
+                    ):
+                        print(
+                            "[balatrobot] consecutive action transport recovery "
+                            "failures exceeded limit; exiting safely.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        exit_code = 1
+                        break
                 if exit_on_disconnect:
                     consecutive_disconnects += 1
                     _emit_hud("DISCONNECTED")

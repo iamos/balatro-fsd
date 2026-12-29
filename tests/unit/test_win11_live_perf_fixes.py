@@ -6,12 +6,14 @@ import contextlib
 import copy
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
 import time
 import types
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -765,6 +767,8 @@ class AgentPerfFixTest(unittest.TestCase):
         max_steps: int = 0,
         mode: str = "auto",
         delay_ms: str = "0",
+        timeout_s: str = "2.0",
+        policy_cls: Any = None,
         patch_cli: Any = None,
     ) -> tuple[int, str, str]:
         from tests.unit.test_balatrobot_adapter import MockBalatrobotServer
@@ -792,7 +796,7 @@ class AgentPerfFixTest(unittest.TestCase):
                     p_win=0.5,
                 )
 
-        fake_policy_module.TokenTransformerPolicy = _StubPolicy  # type: ignore[attr-defined]
+        fake_policy_module.TokenTransformerPolicy = policy_cls or _StubPolicy  # type: ignore[attr-defined]
         stdout = io.StringIO()
         stderr = io.StringIO()
         stack = contextlib.ExitStack()
@@ -819,7 +823,7 @@ class AgentPerfFixTest(unittest.TestCase):
                     "--delay-ms",
                     delay_ms,
                     "--timeout-s",
-                    "2.0",
+                    timeout_s,
                     "--max-steps",
                     str(max_steps),
                 ]
@@ -1244,6 +1248,609 @@ class HudPerfFixLuaTest(unittest.TestCase):
         self.assertEqual(decoded["status"], "RUNNING")
         self.assertEqual(int(decoded["step"]), 9)
         self.assertEqual(int(lua.globals().DECODE_CALLS), 1)
+
+
+class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
+    def test_skip_pack_uses_5s_timeout_and_recovers_on_blind_select(self) -> None:
+        from tests.unit.test_balatrobot_adapter import (
+            _base_gamestate,
+            _blinds,
+            _pack_case,
+        )
+
+        _load_cli_module()
+        pack_gs = _pack_case()[0]
+        blind_gs = _base_gamestate(
+            state="BLIND_SELECT", blinds=_blinds(small_status="SELECT")
+        )
+        calls = {"gamestate": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                calls["gamestate"] += 1
+                return copy.deepcopy(pack_gs if calls["gamestate"] == 1 else blind_gs)
+            if method in ("pack", "select"):
+                return {"ok": True}
+            return {"ok": True}
+
+        class _PackPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, snapshot: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                action = (
+                    ["SkipPack"]
+                    if snapshot.get("phase") == "pack_opening"
+                    else ["SelectBlind"]
+                )
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=action,
+                    proposals=[],
+                    p_win=0.5,
+                )
+
+        observed = {"pack_timeouts": [], "pack_calls": 0}
+
+        def patch_call(stack: contextlib.ExitStack, mod: Any) -> None:
+            real_call = mod.BalatroBotRPCClient.call
+
+            def wrapped(
+                client_self: Any,
+                method: str,
+                params: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "pack":
+                    observed["pack_calls"] += 1
+                    observed["pack_timeouts"].append(kwargs.get("timeout"))
+                    if (
+                        isinstance(params, Mapping)
+                        and params.get("skip") is True
+                        and observed["pack_calls"] == 1
+                    ):
+                        raise mod.BalatroBotTransportError(
+                            "timeout calling balatrobot method 'pack'"
+                        )
+                return real_call(client_self, method, params, **kwargs)
+
+            stack.enter_context(
+                mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                ["--hud-dir", str(Path(tmp) / "hud")],
+                max_steps=2,
+                timeout_s="30.0",
+                policy_cls=_PackPolicy,
+                patch_cli=patch_call,
+            )
+        combined = out + err
+        self.assertEqual(code, 0, combined)
+        self.assertEqual(observed["pack_timeouts"], [5.0])
+        self.assertIn("auto-recovered", combined)
+        self.assertGreaterEqual(calls["gamestate"], 3)
+
+    def test_normal_pack_pick_keeps_normal_timeout(self) -> None:
+        from tests.unit.test_balatrobot_adapter import _pack_case
+
+        _load_cli_module()
+        pack_gs = _pack_case()[0]
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(pack_gs)
+            return {"ok": True}
+
+        class _PickPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, _snapshot: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["PickPackCard", 0, None],
+                    proposals=[],
+                    p_win=0.5,
+                )
+
+        observed: list[Any] = []
+
+        def patch_call(stack: contextlib.ExitStack, mod: Any) -> None:
+            real_call = mod.BalatroBotRPCClient.call
+
+            def wrapped(
+                client_self: Any,
+                method: str,
+                params: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "pack":
+                    observed.append(kwargs.get("timeout"))
+                return real_call(client_self, method, params, **kwargs)
+
+            stack.enter_context(
+                mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                ["--hud-dir", str(Path(tmp) / "hud")],
+                max_steps=1,
+                timeout_s="30.0",
+                policy_cls=_PickPolicy,
+                patch_cli=patch_call,
+            )
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(observed, [None])
+
+    def test_play_transport_timeout_recovers_advanced_state(self) -> None:
+        from tests.unit.test_balatrobot_adapter import (
+            _base_gamestate,
+            _blinds,
+            _hand_cards_from_fixture,
+        )
+
+        _load_cli_module()
+        hand_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        eval_gs = _base_gamestate(
+            state="ROUND_EVAL",
+            hand=[],
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        calls = {"gamestate": 0, "play_attempts": 0, "cash_out": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                calls["gamestate"] += 1
+                return copy.deepcopy(hand_gs if calls["gamestate"] == 1 else eval_gs)
+            if method == "play":
+                return {"ok": True}
+            if method == "cash_out":
+                calls["cash_out"] += 1
+                return {"ok": True}
+            return {"ok": True}
+
+        class _PlayPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, snapshot: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                action = (
+                    ["PlayHand", [0, 1]]
+                    if snapshot.get("phase") == "selecting_hand"
+                    else ["CashOut"]
+                )
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=action,
+                    proposals=[],
+                    p_win=0.5,
+                )
+
+        def patch_call(stack: contextlib.ExitStack, mod: Any) -> None:
+            real_call = mod.BalatroBotRPCClient.call
+            failed = {"once": False}
+
+            def wrapped(
+                client_self: Any,
+                method: str,
+                params: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "play":
+                    calls["play_attempts"] += 1
+                    if not failed["once"]:
+                        failed["once"] = True
+                        raise mod.BalatroBotTransportError(
+                            "timeout calling balatrobot method 'play'"
+                        )
+                return real_call(client_self, method, params, **kwargs)
+
+            stack.enter_context(
+                mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                ["--hud-dir", str(Path(tmp) / "hud")],
+                max_steps=2,
+                timeout_s="30.0",
+                policy_cls=_PlayPolicy,
+                patch_cli=patch_call,
+            )
+        combined = out + err
+        self.assertEqual(code, 0, combined)
+        self.assertIn("auto-recovered", combined)
+        self.assertEqual(calls["play_attempts"], 1)
+        self.assertEqual(calls["cash_out"], 1)
+        self.assertGreaterEqual(calls["gamestate"], 3)
+
+    def test_action_transport_consecutive_recovery_failure_exits_safely(self) -> None:
+        from tests.unit.test_balatrobot_adapter import (
+            _base_gamestate,
+            _blinds,
+            _hand_cards_from_fixture,
+        )
+
+        _load_cli_module()
+        hand_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
+        )
+        calls = {"gamestate_total": 0, "recovery_gamestate": 0, "play": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(hand_gs)
+            return {"ok": True}
+
+        class _PlayPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, _snapshot: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["PlayHand", [0, 1]],
+                    proposals=[],
+                    p_win=0.5,
+                )
+
+        def patch_call(stack: contextlib.ExitStack, mod: Any) -> None:
+            real_call = mod.BalatroBotRPCClient.call
+
+            def wrapped(
+                client_self: Any,
+                method: str,
+                params: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "play":
+                    calls["play"] += 1
+                    raise mod.BalatroBotTransportError("timeout play")
+                if method == "gamestate":
+                    calls["gamestate_total"] += 1
+                    if calls["gamestate_total"] >= 2:
+                        calls["recovery_gamestate"] += 1
+                        raise mod.BalatroBotTransportError("timeout gamestate")
+                return real_call(client_self, method, params, **kwargs)
+
+            stack.enter_context(
+                mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                ["--hud-dir", str(Path(tmp) / "hud")],
+                max_steps=1,
+                timeout_s="30.0",
+                policy_cls=_PlayPolicy,
+                patch_cli=patch_call,
+            )
+        combined = out + err
+        self.assertEqual(code, 1, combined)
+        self.assertEqual(calls["play"], 1)
+        self.assertEqual(calls["recovery_gamestate"], 3)
+        self.assertIn("recovery failed after 3 attempt(s)", combined)
+
+    def test_ante8_to_endless_logs_single_win_across_repeats_and_game_won(self) -> None:
+        import balatro_fsd.bridge.live_log_rotator as rotator_mod
+        from tests.unit.test_balatrobot_adapter import _base_gamestate, _blinds
+
+        _load_cli_module()
+        ante8 = _base_gamestate(
+            state="SHOP",
+            ante_num=8,
+            round_num=1,
+            blinds=_blinds(small_status="DEFEATED"),
+        )
+        ante9 = _base_gamestate(
+            state="SHOP",
+            ante_num=9,
+            round_num=1,
+            blinds=_blinds(small_status="DEFEATED"),
+        )
+        game_won = _base_gamestate(
+            state="GAME_WON",
+            ante_num=9,
+            round_num=1,
+            blinds=_blinds(small_status="DEFEATED"),
+        )
+        game_won["won"] = True
+        states = [ante8, ante9, ante9, game_won]
+        calls = {"gamestate": 0}
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                idx = min(calls["gamestate"], len(states) - 1)
+                calls["gamestate"] += 1
+                return copy.deepcopy(states[idx])
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "live_logs"
+            with mock.patch.object(rotator_mod, "DEFAULT_LIVE_LOG_DIR", log_dir):
+                code, out, err = AgentPerfFixTest._run_agent(
+                    self,
+                    handler,
+                    ["--hud-dir", str(Path(tmp) / "hud")],
+                    max_steps=4,
+                )
+            files = sorted(log_dir.glob("live_run_*.jsonl"))
+            self.assertEqual(len(files), 1, out + err)
+            records = [
+                json.loads(line)
+                for line in files[0].read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        combined = out + err
+        self.assertEqual(code, 0, combined)
+        outcomes = [
+            r
+            for r in records
+            if r.get("event") == "game_over" and r.get("result") == "WIN"
+        ]
+        self.assertEqual(len(outcomes), 1, records)
+        win = outcomes[0]
+        self.assertEqual(win["wins"], 1)
+        self.assertIsNotNone(win.get("preceding_state"))
+        self.assertEqual(win["preceding_state"]["ante"], 8)
+        self.assertEqual(win["preceding_state"]["phase"], "shop")
+        self.assertIn("Ante 8 cleared -> Endless", combined)
+        self.assertIn("duplicate win terminal suppressed", combined)
+
+    def test_stale_lock_auto_reclaims_live_pid_rejects_and_exception_releases(self) -> None:
+        from tests.unit.test_balatrobot_adapter import _base_gamestate, _blinds
+
+        cli = _load_cli_module()
+        self.assertFalse(cli._is_pid_alive(99999999))
+        self.assertTrue(cli._is_pid_alive(os.getppid()))
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return _base_gamestate(
+                    state="SHOP", blinds=_blinds(small_status="DEFEATED")
+                )
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "fsd_agent.lock"
+            lock_path.write_text(
+                json.dumps({"pid": 99999999, "started_at": 1.0}),
+                encoding="utf-8",
+            )
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                [
+                    "--single-instance-lock",
+                    str(lock_path),
+                    "--dry-run",
+                    "--hud-dir",
+                    str(Path(tmp) / "hud"),
+                ],
+                max_steps=1,
+            )
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("reclaiming stale lock", err)
+            self.assertFalse(lock_path.exists())
+
+            # Live PID duplicate is still rejected without touching the owner lock.
+            live_pid = os.getppid()
+            lock_path.write_text(
+                json.dumps({"pid": live_pid, "started_at": 2.0}),
+                encoding="utf-8",
+            )
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                dup_code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        "dummy.pt",
+                        "--single-instance-lock",
+                        str(lock_path),
+                    ]
+                )
+            self.assertEqual(dup_code, 0)
+            self.assertIn("another instance holds lock", out_buf.getvalue())
+            self.assertEqual(
+                json.loads(lock_path.read_text(encoding="utf-8"))["pid"], live_pid
+            )
+            lock_path.unlink()
+
+            # Any exception path still releases the acquired lock via finally.
+            out_buf2 = io.StringIO()
+            err_buf2 = io.StringIO()
+            with (
+                mock.patch.object(
+                    cli, "_run_agent_locked", side_effect=RuntimeError("boom")
+                ),
+                contextlib.redirect_stdout(out_buf2),
+                contextlib.redirect_stderr(err_buf2),
+            ):
+                err_code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        "dummy.pt",
+                        "--single-instance-lock",
+                        str(lock_path),
+                    ]
+                )
+            self.assertEqual(err_code, 1)
+            self.assertFalse(lock_path.exists())
+
+
+class LauncherConsistencyFixTest(unittest.TestCase):
+    def test_start_ps1_default_single_run_and_hud_zero_shell_exporter_args(self) -> None:
+        import importlib.util
+
+        from tests.unit.test_win11_live_autolaunch import (
+            CONFIG_PATH,
+            REPO_A,
+            _extract_ps_function,
+            _run_hud_lua,
+            _script_path,
+        )
+
+        start_text = (
+            REPO / "scripts" / "win11" / "start_balatrobot_agent.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("$AutoRestartEnabled = $false", start_text)
+        self.assertIn(
+            'if ($PSBoundParameters.ContainsKey("AutoRestart") -and $AutoRestart)',
+            start_text,
+        )
+        self.assertIn("if ($NoAutoRestart)", start_text)
+        self.assertNotIn("$AutoRestartEnabled = -not $NoAutoRestart", start_text)
+
+        sync_text = (
+            REPO / "scripts" / "win11" / "sync_and_launch_live.ps1"
+        ).read_text(encoding="utf-8")
+        self.assertIn("[int]$ExporterPort = 47830", sync_text)
+        fn = _extract_ps_function(sync_text, "Build-AgentArguments")
+        self.assertIn("--exporter-port", fn)
+        self.assertIn("$script:ExporterPort", fn)
+
+        setup_path = REPO / "scripts" / "win11" / "setup_zero_shell.py"
+        spec = importlib.util.spec_from_file_location(
+            "setup_zero_shell_perf_fix", setup_path
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cfg = mod.build_hud_config(REPO)
+        self.assertEqual(cfg["state_source"], "exporter")
+        self.assertEqual(cfg["exporter_port"], 47830)
+        vbs = mod.build_launch_vbs(cfg, r"C:\BalatroData\Roaming\Balatro\Mods\HUD")
+        self.assertIn("--state-source exporter", vbs)
+        self.assertIn("--exporter-port 47830", vbs)
+        cfg_b = mod.build_hud_config(REPO, state_source="balatrobot")
+        vbs_b = mod.build_launch_vbs(cfg_b, r"C:\BalatroData\Roaming\Balatro\Mods\HUD")
+        self.assertIn("--state-source balatrobot", vbs_b)
+        self.assertNotIn("--exporter-port", vbs_b)
+
+        # HUD auto-sync forwards exporter state source/port to the sync launcher.
+        files = {
+            CONFIG_PATH: json.dumps(
+                {
+                    "repo_dir": REPO_A,
+                    "auto_launch": True,
+                    "state_source": "exporter",
+                    "exporter_port": 47831,
+                }
+            ),
+            _script_path(REPO_A): "-- launcher script",
+        }
+        res = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files=files,
+            windows=True,
+        )
+        self.assertEqual(len(res["launches"]), 1, res)
+        cmd = res["launches"][0]
+        self.assertIn('-StateSource "exporter"', cmd)
+        self.assertIn("-ExporterPort 47831", cmd)
+
+        files_b = {
+            CONFIG_PATH: json.dumps(
+                {
+                    "repo_dir": REPO_A,
+                    "auto_launch": True,
+                    "state_source": "balatrobot",
+                }
+            ),
+            _script_path(REPO_A): "-- launcher script",
+        }
+        res_b = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files=files_b,
+            windows=True,
+        )
+        self.assertEqual(len(res_b["launches"]), 1, res_b)
+        cmd_b = res_b["launches"][0]
+        self.assertIn('-StateSource "balatrobot"', cmd_b)
+        self.assertNotIn("-ExporterPort", cmd_b)
+
+        # HUD F10 fallback direct launcher passes exporter flags consistently.
+        fallback_cfg = {
+            "repo_dir": REPO_A,
+            "pythonw_exe": "pythonw.exe",
+            "checkpoint": "ckpt.pt",
+            "url": "http://127.0.0.1:12346",
+            "device": "cpu",
+            "delay_ms": 400,
+            "deck": "RED",
+            "stake": "WHITE",
+            "auto_launch": True,
+            "state_source": "exporter",
+            "exporter_port": 47832,
+        }
+        res_fb = _run_hud_lua(
+            env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
+            files={CONFIG_PATH: json.dumps(fallback_cfg)},
+            windows=True,
+        )
+        launch = res_fb["lua"].eval(
+            "function() return BalatroFSD_HUD.launch_agent(true) end"
+        )
+        launch()
+        fb_launches = res_fb["lua"].globals().MOCK_LAUNCHES
+        self.assertEqual(len(fb_launches), 1)
+        fb_cmd = str(fb_launches[1])
+        self.assertIn("--state-source exporter", fb_cmd)
+        self.assertIn("--exporter-port 47832", fb_cmd)
 
 
 if __name__ == "__main__":

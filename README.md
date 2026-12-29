@@ -195,7 +195,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 - 모든 설치 레이어는 이미 유효한 설치가 존재하면 건너뛰며, `git pull --ff-only`는 작업 트리가 깨끗할 때만 수행합니다.
 - 시작 순서: pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 → BalatroBot v1.5.2 → Lua Exporter/HUD) → Balatro 실행 → `scripts\win11\start_balatrobot_server.ps1`로 pinned `balatrobot==1.5.2` 서버 시작 및 JSON-RPC `health` 확인 → `scripts\win11\preflight_win11.py` 원클릭 사전 점검 → FSD 에이전트/HUD 실행.
 - 원클릭 사전 점검: `python scripts\win11\preflight_win11.py --json-out artifacts\preflight.json` (`_native.pyd`/체크포인트 SHA-256·로드/`obs_version`, torch/numpy/CUDA 보고, BalatroBot/Steamodded/Lovely/Exporter/HUD 버전 정렬, loopback TCP 포트; blocking 실패 시 exit 1, 진단용 `--allow-blocking-failures`만 exit 0).
-- 상태 소스: `scripts/run_balatrobot_agent.py --state-source exporter|balatrobot` (기본 `balatrobot`; exporter 실패 시 `--exporter-fallback-balatrobot` 기본 ON으로 BalatroBot RPC 상태 소스로 안전 fallback, 제어 RPC는 항상 pinned BalatroBot).
+- 상태 소스: `scripts/run_balatrobot_agent.py --state-source exporter|balatrobot` (CLI 기본 `balatrobot`; exporter 실패 시 `--exporter-fallback-balatrobot` 기본 ON으로 BalatroBot RPC 상태 소스로 안전 fallback, 제어 RPC는 항상 pinned BalatroBot). HUD/Zero-Shell 자동 실행(`launch_agent.vbs`, HUD `F10`/auto-sync)은 `fsd_hud_config.json`의 `state_source`(기본 `exporter`, `exporter_port` 기본 47830)를 일관되게 전달하며 `--state-source balatrobot`으로 명시 변경 가능합니다. `start_balatrobot_agent.ps1`은 기본 single-run(`auto_restart` 꺼짐)이며 자동 재시작은 `-AutoRestart` 명시 시에만 켜집니다(`-NoAutoRestart` 호환 유지).
 
 | 확인/설치 항목 | 동작 |
 |---|---|
