@@ -3018,7 +3018,8 @@ class StateTranslator:
         """Public starting-deck composition baseline for full-deck summary fields."""
         summary = StateTranslator._empty_deck_summary()
         if back == "b_abandoned":
-            summary["suit_counts"] = [9, 9, 9, 9]
+            # 40 cards: A + 2..10 in all four suits (J/Q/K removed) = 10 cards per suit.
+            summary["suit_counts"] = [10, 10, 10, 10]
             summary["full_deck_rank_counts"] = [4] * 9 + [0, 0, 0, 4]
             summary["face_cards"] = 0
             summary["aces"] = 4

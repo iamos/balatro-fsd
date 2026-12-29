@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import importlib
 import io
 import json
 import os
@@ -732,11 +733,25 @@ class LivePimcExporterWiringTest(unittest.TestCase):
             args = [*args, *extra_args]
         stack = contextlib.ExitStack()
         with stack:
-            stack.enter_context(
-                mock.patch.dict(
-                    sys.modules, {"balatro_fsd.strategy.rl_policy": fake_policy_module}
+            try:
+                rl_policy_module = importlib.import_module(
+                    "balatro_fsd.strategy.rl_policy"
                 )
-            )
+                stack.enter_context(
+                    mock.patch.object(
+                        rl_policy_module,
+                        "TokenTransformerPolicy",
+                        _LocalFakePolicy,
+                    )
+                )
+            except ImportError:
+                # Lightweight environments without torch still exercise the CLI wiring.
+                stack.enter_context(
+                    mock.patch.dict(
+                        sys.modules,
+                        {"balatro_fsd.strategy.rl_policy": fake_policy_module},
+                    )
+                )
             stack.enter_context(
                 mock.patch.object(cli, "BalatroBotRPCClient", lambda **_kw: client)
             )
@@ -1083,6 +1098,28 @@ class LiveObservationCollapseRegressionTest(unittest.TestCase):
         self.assertGreater(physics[4], 0.0)  # best_score_log1p_20
         self.assertGreater(physics[23], 0.0)  # joker_agg_mult
         self.assertGreater(physics[24], 0.0)  # joker_agg_xmult
+
+
+    def test_abandoned_deck_full_summary_matches_rust_no_face_40_card_deck(self) -> None:
+        snapshot, _mask = StateTranslator().translate(
+            {
+                "state": "SELECTING_HAND",
+                "deck": "ABANDONED",
+                "stake": "WHITE",
+            }
+        )
+        self.assertEqual(snapshot["back"], "b_abandoned")
+        ds = snapshot["deck_summary"]
+        # Rust run.rs no_faces removes only K/Q/J; A + 2..10 remain in all 4 suits.
+        self.assertEqual(ds["suit_counts"], [10, 10, 10, 10])
+        self.assertEqual(sum(ds["suit_counts"]), 40)
+        self.assertEqual(
+            ds["full_deck_rank_counts"],
+            [4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 4],  # 2..10, J/Q/K=0, A=4
+        )
+        self.assertEqual(sum(ds["full_deck_rank_counts"]), 40)
+        self.assertEqual(ds["aces"], 4)
+        self.assertEqual(ds["face_cards"], 0)
 
     def test_public_center_metadata_handles_white_stake_static_jokers(self) -> None:
         snapshot, _mask = StateTranslator().translate(
