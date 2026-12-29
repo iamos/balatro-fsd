@@ -66,8 +66,8 @@ flowchart TD
 | `crates/balatro-py` | PyO3 `cdylib` (`_native` → `src/balatro_fsd/_native.abi3.so`), Zero-Copy 버퍼 및 15개 표준 덱 `deck`/`back` 바인딩 |
 | `vendor/jackdaw-balatro/` | 고정 커밋(`8a26e59a9675eb4bb63a3ae94ca9cf43f1e6e975`) `jackdaw-balatro` 읽기 전용 스냅샷(`jackdaw-core`, `jackdaw-data` 및 tests/docs/third_party 포함, `UPSTREAM.md` 참조). 업스트림 바이트 수정 금지 |
 | `src/balatro_fsd/` | Python 미러 인코더(`token_encoder.py`), 모델(`token_model.py`), 온라인 PPO/체크포인트(`token_online.py`), 공용 수렴 드라이버(`segment_runner.py`), 2-slot 비동기 링 버퍼(`shared_ring.py`), 평가·전략 모듈 |
-| `scripts/` | 현행 22개 Python 스크립트: 학습/드라이버(`train_token_ppo.py`, `run_v32a_converge.py`, `run_v38_pipeline.py`, `run_v31c_converge.py` 레거시), GRVC/ExIt/Postmortem(`calibrate_pwin_grvc.py`, `review_lost_games.py`, `audit_exit_dataset.py`, `inspect_postmortem.py`, `probe_postmortem_solvability.py`, `eval_closed_loop_search.py`), 평가/감사(`eval_token_transformer.py`, `eval_shop_search.py`, `audit_gold_losses.py`, `audit_csell_value_gap.py`, `audit_score_ratio_tie_tau.py`, `audit_resolver_ceiling_pointer.py`, `bench_closed_loop_pool.py`), 검증(`verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`, `verify_bit_exact_256x128.py`), 운영(`run_balatrobot_agent.py`) |
-| `tests/unit/` | 58개 단위 테스트 모듈 (스키마·Lua 패리티·인코더·포인터·핫패스 동등성·fp32 boundary·R2 Lookahead·All-Deck·fighting-spirit 회귀 등) |
+| `scripts/` | 현행 28개 Python 스크립트: 학습/드라이버(`train_token_ppo.py`, `run_v32a_converge.py`, `run_v38_pipeline.py`, `run_v31c_converge.py` 레거시), GRVC/ExIt/Postmortem(`calibrate_pwin_grvc.py`, `review_lost_games.py`, `audit_exit_dataset.py`, `inspect_postmortem.py`, `probe_postmortem_solvability.py`, `eval_closed_loop_search.py`), 평가/감사(`eval_token_transformer.py`, `eval_shop_search.py`, `compare_checkpoints.py`, `audit_gold_losses.py`, `audit_csell_value_gap.py`, `audit_score_ratio_tie_tau.py`, `audit_resolver_ceiling_pointer.py`, `bench_closed_loop_pool.py`), 검증/CI(`verify_batch_a_physics.py`, `verify_r1_r2_audit.py`, `verify_solver_signoff.py`, `verify_bit_exact_256x128.py`, `verify_luajit_oracles.py`, `ci_lint_changed_lines.py`), 운영(`run_balatrobot_agent.py`) |
+| `tests/unit/` | 117개 단위 테스트 모듈 (스키마·Lua 패리티·인코더·포인터·Zero-Drop 계약·핫패스 동등성·fp32 boundary·R2 Lookahead·All-Deck·fighting-spirit·승격 게이트·Win11 duplex TCP/FSM 회귀 등) |
 | `configs/` | 보상·하이퍼파라미터 설정 JSON (`v15*`, `v16*` 등 보존) |
 | `mods/balatro_fsd_bridge/` | Windows Steamodded Lua 브릿지 (`advisor` / `autopilot` / `fsd`) |
 | `MASTER_PLAN.md` | 프로젝트 전체 로드맵(`Stage A–D`), 기준선, 불변 원칙 단일 진실 공급원(`v3.0`) |
@@ -79,6 +79,8 @@ flowchart TD
 | `v7` | `186` | `666` | 49토큰 기본 엔티티 레이아웃(레거시 호환) |
 | `v8_physics` | `190` | `825` | 물리 관측 v2 (`K=4` 덱 프로브, 보스·핸드레벨·덱요약 확장, key-visible context) |
 | `v9_all_deck` | `211` | `825` | `v8_physics` + 15개 표준 덱 one-hot(`[190..205]`) + 덱 물리 규칙 스칼라 6종(`[205..211]`) |
+| `v10_zero_drop` | `211` | `1497` | `v9_all_deck` + F2 조커 공개 어빌리티(28d, `jokers`/`shop`/`pack`), F3 팩 조커 기능 스탯(5d), F8 Orbital Tag `orbital_hand`(3d) |
+| `v11_zero_drop_p2` | `252` | `1497` | `v10_zero_drop` + F6 라운드/사용 스칼라(7d) + F10 `last_tarot_planet` one-hot(34d: 22 Tarot + 12 Planet) |
 
 - **모델 (`token_model.py`)**: `4L d=256 EntityTokenTransformer` (legacy v31/v32 기준 `state_dict` 기본 `165`키, `play_score_prior` 포함 시 `166`키; `aux_survival_head`/`p_win_calib_head`/physics-skip 등 선택 head는 활성화 시 키 추가, 상수 버퍼 `persistent=False`).
 - **정책 헤드**: **`pointer_v1`** (17-way Action Type + 49-token Entity Pointer + Autoregressive Hand-Card Target Pointer) + **`SubsetScorerHead`** (`10-dim` 순수 물리 Play/Discard 서브셋 선택 + `play_score_prior`). Calibrated win 확률은 `p_win_calib_head`(`--use-p-win-head`, `p_win_prob`)가 담당하고 `p_win_head`(`p_win_logit`)와 구분합니다.
@@ -195,7 +197,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\win11\install.ps1 -DryRun
 - 모든 설치 레이어는 이미 유효한 설치가 존재하면 건너뛰며, `git pull --ff-only`는 작업 트리가 깨끗할 때만 수행합니다.
 - 시작 순서: pinned 모드 설치(Lovely v0.10.0 → Steamodded 26.1223.0 → BalatroBot v1.5.2 → Lua Exporter/HUD) → Balatro 실행 → `scripts\win11\start_balatrobot_server.ps1`로 pinned `balatrobot==1.5.2` 서버 시작 및 JSON-RPC `health` 확인 → `scripts\win11\preflight_win11.py` 원클릭 사전 점검 → FSD 에이전트/HUD 실행.
 - 원클릭 사전 점검: `python scripts\win11\preflight_win11.py --json-out artifacts\preflight.json` (`_native.pyd`/체크포인트 SHA-256·로드/`obs_version`, torch/numpy/CUDA 보고, BalatroBot/Steamodded/Lovely/Exporter/HUD 버전 정렬, loopback TCP 포트; blocking 실패 시 exit 1, 진단용 `--allow-blocking-failures`만 exit 0).
-- 상태 소스: `scripts/run_balatrobot_agent.py --state-source exporter|balatrobot` (CLI 기본 `balatrobot`; exporter 실패 시 `--exporter-fallback-balatrobot` 기본 ON으로 BalatroBot RPC 상태 소스로 안전 fallback, 제어 RPC는 항상 pinned BalatroBot). HUD/Zero-Shell 자동 실행(`launch_agent.vbs`, HUD `F10`/auto-sync)은 `fsd_hud_config.json`의 `state_source`(기본 `exporter`, `exporter_port` 기본 47830)를 일관되게 전달하며 `--state-source balatrobot`으로 명시 변경 가능합니다. `start_balatrobot_agent.ps1`은 기본 single-run(`auto_restart` 꺼짐)이며 자동 재시작은 `-AutoRestart` 명시 시에만 켜집니다(`-NoAutoRestart` 호환 유지).
+- 상태 소스: `scripts/run_balatrobot_agent.py --state-source exporter|balatrobot` (CLI 기본 `balatrobot`; exporter 실패 시 `--exporter-fallback-balatrobot` 기본 ON으로 BalatroBot RPC 상태 소스로 안전 fallback, 제어 RPC는 항상 pinned BalatroBot). 양방향 TCP/Lua 버스(`_G.BALATRO_FSD_BUS` SPSC ring, duplex TCP pump)와 deadlock-free HUD/Agent FSM, Steam 잔존 프로세스/데드 소켓 정리 로직이 통합되어 있습니다(`2e2257c`). HUD/Zero-Shell 자동 실행(`launch_agent.vbs`, HUD `F10`/auto-sync)은 `fsd_hud_config.json`의 `state_source`(기본 `exporter`, `exporter_port` 기본 47830)를 일관되게 전달하며 `--state-source balatrobot`으로 명시 변경 가능합니다. `start_balatrobot_agent.ps1`은 기본 single-run(`auto_restart` 꺼짐)이며 자동 재시작은 `-AutoRestart` 명시 시에만 켜집니다(`-NoAutoRestart` 호환 유지).
 
 | 확인/설치 항목 | 동작 |
 |---|---|
