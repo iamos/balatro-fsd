@@ -54,6 +54,8 @@ NATIVE_VERSION_MARKER = "balatro_fsd._native"
 FORBIDDEN_NATIVE_MARKERS = ("heuristic-v3",)
 MOD_DIRS = ("BalatroFSD_Exporter", "BalatroFSD_HUD")
 RESTART_NOTICE = "Mod updated - applies on next restart"
+NATIVE_RESTART_NOTICE = "Native binary updated - applies on next restart"
+COMBINED_RESTART_NOTICE = "Native binary + mods updated - applies on next restart"
 OFFLINE_FALLBACK_NOTICE = "Offline/rate limit; local kept - retry or manual"
 MAX_STATUS_MESSAGE_LEN = 96
 PHASES = (
@@ -120,6 +122,17 @@ def _concise(text: Any, limit: int = MAX_STATUS_MESSAGE_LEN) -> str:
     if len(out) > limit:
         out = out[: max(0, limit - 3)].rstrip() + "..."
     return out
+
+
+def restart_notice_for(lua_changed: bool, native_updated: bool) -> str:
+    """Return the HUD restart-required notice for the files actually updated."""
+    if lua_changed and native_updated:
+        return COMBINED_RESTART_NOTICE
+    if lua_changed:
+        return RESTART_NOTICE
+    if native_updated:
+        return NATIVE_RESTART_NOTICE
+    return ""
 
 
 def _safe_filename(name: Any) -> str:
@@ -2005,8 +2018,9 @@ def run_update(
             state["native_ready"] = bool(local_initial.get("valid"))
 
         lua_changed = bool(state.get("lua_changed"))
-        state["restart_required"] = lua_changed
-        state["notice"] = RESTART_NOTICE if lua_changed else ""
+        restart_required = bool(lua_changed or native_updated)
+        state["restart_required"] = restart_required
+        state["notice"] = restart_notice_for(lua_changed, native_updated)
 
         if sync_native and not native_updated and not native_up_to_date and native_error:
             if mods_error:
@@ -2042,8 +2056,8 @@ def run_update(
                     message = "Mod sync failed; native ready"
                 else:
                     message = "Mod and native sync failed"
-            state["restart_required"] = lua_changed
-            state["notice"] = RESTART_NOTICE if lua_changed else ""
+            state["restart_required"] = bool(lua_changed or native_updated)
+            state["notice"] = restart_notice_for(lua_changed, native_updated)
             return emit("error", message)
 
         if native_updated or state["mods_changed_count"]:
@@ -2054,7 +2068,7 @@ def run_update(
                 parts.append(
                     "mod updated" if state["mods_changed_count"] == 1 else "mods updated"
                 )
-            if lua_changed:
+            if restart_required:
                 message = " + ".join(parts) + " - applies on next restart"
                 state["outcome"] = "updated_restart_required"
             else:

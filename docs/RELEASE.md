@@ -237,7 +237,9 @@ The target location inside the repository checkout is
     `9052d76f14723293f6c6b2cecaa791a5c4ae68f3`, PyPI/server pinned
     `balatrobot==1.5.2`) in `%APPDATA%\Balatro\Mods\balatrobot`;
   - repo Lua mods `mods/BalatroFSD_Exporter` and `mods/BalatroFSD_HUD`
-    copied to `%APPDATA%\Balatro\Mods\` with manifest id/version checks.
+    copied to `%APPDATA%\Balatro\Mods\` with manifest id/version checks and
+    per-file size/SHA-256 comparison so changed Lua files are refreshed even when
+    the manifest version is unchanged (identical files are skipped).
   The one-click launcher resolves mods into `%AppData%/Balatro/Mods/`; the
   release workflow only publishes the Python native extension and never bundles
   mods. Start order: install pinned mods -> start Balatro -> start pinned

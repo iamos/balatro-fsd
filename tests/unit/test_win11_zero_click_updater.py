@@ -353,6 +353,12 @@ class DetachmentVbsTest(unittest.TestCase):
         self.assertIn('env("PYTHONPATH") =', helper)
         self.assertNotIn("shell.Run", helper)
         self.assertNotIn("start /b", helper)
+        log_entries = res["lua"].globals().MOCK_LOGS[HUD_LOG_PATH]
+        log_text = "".join(
+            str(log_entries[i]) for i in range(1, len(log_entries) + 1)
+        )
+        self.assertIn("launcher script not found at repo-relative", log_text)
+        self.assertIn("using direct fallback", log_text)
 
 
 class LauncherRestReleaseStaticTest(unittest.TestCase):
@@ -474,6 +480,10 @@ class LauncherRestReleaseStaticTest(unittest.TestCase):
         self.assertIn("updated_at = $nowUnix", status_fn)
         self.assertIn("phase = $Phase", status_fn)
         self.assertIn("notice = $cleanNotice", status_fn)
+        self.assertIn("restart_required = $restartRequired", status_fn)
+        self.assertIn("$restartRequired = $false", status_fn)
+        # Fresh fallback/error notice must not inherit stale restart_required.
+        self.assertNotIn('prev.restart_required', status_fn)
         self.assertIn("ConvertTo-Json -Compress", status_fn)
         self.assertIn("Move-Item -LiteralPath $tmpPath -Destination $statusPath -Force", status_fn)
         self.assertIn("403", classifier_fn)
@@ -612,12 +622,16 @@ class LauncherRestReleaseStaticTest(unittest.TestCase):
             self.assertEqual(result["phase"], "error")
             self.assertEqual(result["message"], nu.OFFLINE_FALLBACK_NOTICE)
             self.assertIn("retry", result["message"].lower())
+            self.assertFalse(result["restart_required"])
+            self.assertEqual(result["notice"], "")
             self.assertTrue(result["native_ready"])
             self.assertEqual(native_path.read_bytes(), old_pe)
             saved = nu.read_status(repo / "artifacts" / nu.DEFAULT_STATUS_FILENAME)
             assert saved is not None
             self.assertEqual(saved["schema"], nu.STATUS_SCHEMA)
             self.assertEqual(saved["seq"], 2)
+            self.assertFalse(saved["restart_required"])
+            self.assertEqual(saved["notice"], "")
             self.assertEqual(saved["message"], nu.OFFLINE_FALLBACK_NOTICE)
 
 
