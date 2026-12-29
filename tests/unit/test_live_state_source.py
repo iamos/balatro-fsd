@@ -1033,5 +1033,543 @@ class LiveStateSourceTest(unittest.TestCase):
         self.assertEqual(client.calls, [("gamestate", None), ("gamestate", None)])
 
 
+def _seed_recent_rpc(source: LiveStateSource, gamestate: dict[str, Any]) -> None:
+    source._last_rpc_gamestate = copy.deepcopy(gamestate)
+    source._last_rpc_at = time.monotonic()
+
+
+def _make_pack_view(
+    *,
+    ante: int = 1,
+    round_num: int = 2,
+    cards: list[dict[str, Any]] | None = None,
+    return_phase: str | None = None,
+) -> dict[str, Any]:
+    view = _make_selecting_hand_view(ante=ante, round_num=round_num)
+    view["phase"] = "pack_opening"
+    source_card = _load_shop_view()["shop"]["jokers"][0]
+    view["pack"] = {
+        "kind": "Arcana",
+        "choices_remaining": 1,
+        "cards": [copy.deepcopy(source_card)] if cards is None else cards,
+    }
+    if return_phase is not None:
+        view["return_phase"] = return_phase
+    return view
+
+
+class LiveStatePhaseTransitionIntegrationTest(unittest.TestCase):
+    def test_shop_to_blind_select_same_round_and_boss_ante_plus_one_accepted(self) -> None:
+        cases = (
+            (1, 1, 1, 1),
+            (1, 3, 2, 3),
+        )
+        for prev_ante, prev_round, next_ante, next_round in cases:
+            with self.subTest(
+                prev_ante=prev_ante,
+                prev_round=prev_round,
+                next_ante=next_ante,
+                next_round=next_round,
+            ):
+                blind_view = _make_blind_select_view(
+                    ante=next_ante, round_num=next_round
+                )
+                receiver = _FakeLiveReceiver(
+                    [copy.deepcopy(blind_view)], alive=True
+                )
+                client = _FakeClient(
+                    {
+                        "state": "SHOP",
+                        "ante_num": prev_ante,
+                        "round_num": prev_round,
+                    }
+                )
+                source = LiveStateSource(
+                    state_source=STATE_SOURCE_EXPORTER,
+                    client=client,
+                    exporter_receive_timeout_s=0.05,
+                    fallback_to_balatrobot=True,
+                    receiver_factory=lambda _cfg, rx=receiver: rx,
+                )
+                self.addCleanup(source.close)
+                _seed_recent_rpc(source, client.gamestate_value)
+                sample = source.fetch()
+                self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+                self.assertFalse(sample.fallback_used)
+                self.assertEqual(sample.snapshot["phase"], "blind_select")
+                self.assertEqual(sample.snapshot["ante"], next_ante)
+                self.assertEqual(sample.snapshot["round"], next_round)
+                self.assertEqual(client.calls, [])
+                self.assertIsNone(source._last_rpc_gamestate)
+
+    def test_shop_to_blind_select_invalid_position_edges_rejected(self) -> None:
+        cases = (
+            ("round_changed", 1, 2, 1, 3),
+            ("ante_jump_two", 1, 2, 3, 2),
+            ("ante_backwards", 2, 2, 1, 2),
+        )
+        for label, prev_ante, prev_round, next_ante, next_round in cases:
+            with self.subTest(label=label):
+                blind_view = _make_blind_select_view(
+                    ante=next_ante, round_num=next_round
+                )
+                receiver = _FakeLiveReceiver(
+                    [copy.deepcopy(blind_view)], alive=True
+                )
+                client = _FakeClient(
+                    {
+                        "state": "SHOP",
+                        "ante_num": prev_ante,
+                        "round_num": prev_round,
+                    }
+                )
+                source = LiveStateSource(
+                    state_source=STATE_SOURCE_EXPORTER,
+                    client=client,
+                    exporter_receive_timeout_s=0.05,
+                    fallback_to_balatrobot=True,
+                    receiver_factory=lambda _cfg, rx=receiver: rx,
+                )
+                self.addCleanup(source.close)
+                _seed_recent_rpc(source, client.gamestate_value)
+                sample = source.fetch()
+                self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+                self.assertTrue(sample.fallback_used)
+                self.assertIn("exporter state stale", sample.fallback_reason or "")
+                self.assertIn("blind_select", sample.fallback_reason or "")
+                self.assertEqual(sample.gamestate["state"], "SHOP")
+                self.assertEqual(client.calls, [])
+
+    def test_pack_opening_return_phase_transitions_accepted_and_mismatch_rejected(self) -> None:
+        # shop -> pack_opening: return_phase inferred from origin.
+        pack_view = _make_pack_view(ante=1, round_num=2)
+        receiver = _FakeLiveReceiver([copy.deepcopy(pack_view)], alive=True)
+        client = _FakeClient({"state": "SHOP", "ante_num": 1, "round_num": 2})
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg, rx=receiver: rx,
+        )
+        self.addCleanup(source.close)
+        _seed_recent_rpc(source, client.gamestate_value)
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(sample.snapshot["phase"], "pack_opening")
+
+        # Explicit wrong return_phase is rejected by SM-1.
+        bad_pack = _make_pack_view(ante=1, round_num=2, return_phase="blind_select")
+        receiver_bad = _FakeLiveReceiver([copy.deepcopy(bad_pack)], alive=True)
+        source_bad = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg, rx=receiver_bad: rx,
+        )
+        self.addCleanup(source_bad.close)
+        _seed_recent_rpc(source_bad, {"state": "SHOP", "ante_num": 1, "round_num": 2})
+        rejected = source_bad.fetch()
+        self.assertEqual(rejected.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(rejected.fallback_used)
+        self.assertIn(
+            "shop_pack_requires_return_phase_shop",
+            rejected.fallback_reason or "",
+        )
+
+        # pack_opening -> blind_select same position is an allowed SM-1 wrap.
+        blind_view = _make_blind_select_view(ante=1, round_num=2)
+        receiver_blind = _FakeLiveReceiver([copy.deepcopy(blind_view)], alive=True)
+        client_pack = _FakeClient(
+            {"state": "PACK_OPENING", "ante_num": 1, "round_num": 2}
+        )
+        source_blind = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client_pack,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg, rx=receiver_blind: rx,
+        )
+        self.addCleanup(source_blind.close)
+        _seed_recent_rpc(source_blind, client_pack.gamestate_value)
+        accepted = source_blind.fetch()
+        self.assertEqual(accepted.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(accepted.snapshot["phase"], "blind_select")
+
+    def test_blind_select_to_selecting_hand_progress_and_transient_frame_skipped(self) -> None:
+        # Round advance satisfies the SM-1 blind_select -> selecting_hand edge.
+        selecting = _make_selecting_hand_view(ante=1, round_num=2, hands_left=4)
+        receiver = _FakeLiveReceiver([copy.deepcopy(selecting)], alive=True)
+        client = _FakeClient(
+            {"state": "BLIND_SELECT", "ante_num": 1, "round_num": 1}
+        )
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg, rx=receiver: rx,
+        )
+        self.addCleanup(source.close)
+        _seed_recent_rpc(source, client.gamestate_value)
+        progressed = source.fetch()
+        self.assertEqual(progressed.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(progressed.snapshot["phase"], "selecting_hand")
+
+        # Same round with a drawn hand card is also valid progress.
+        selecting_hand_card = _make_selecting_hand_view(
+            ante=1, round_num=1, hands_left=4
+        )
+        selecting_hand_card["hand"] = [
+            copy.deepcopy(_load_shop_view()["shop"]["jokers"][0])
+        ]
+        receiver_hand = _FakeLiveReceiver(
+            [copy.deepcopy(selecting_hand_card)], alive=True
+        )
+        source_hand = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=_FakeClient(
+                {"state": "BLIND_SELECT", "ante_num": 1, "round_num": 1}
+            ),
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg, rx=receiver_hand: rx,
+        )
+        self.addCleanup(source_hand.close)
+        _seed_recent_rpc(
+            source_hand,
+            {"state": "BLIND_SELECT", "ante_num": 1, "round_num": 1},
+        )
+        with_hand = source_hand.fetch()
+        self.assertEqual(with_hand.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(with_hand.snapshot["phase"], "selecting_hand")
+
+        # In-flight SelectBlind: stale blind_select frame is skipped, transient
+        # hand>0 blind_select frame resyncs to the next SELECTING_HAND frame.
+        initial = _make_blind_select_view(ante=1, round_num=1)
+        bad_blind = _make_blind_select_view(
+            ante=1, round_num=1, drawn_hand=True
+        )
+        good_selecting = _make_selecting_hand_view(
+            ante=1, round_num=2, hands_left=4
+        )
+        good_selecting["hand"] = [
+            copy.deepcopy(_load_shop_view()["shop"]["jokers"][0])
+        ]
+        receiver_flow = _FakeLiveReceiver(
+            [
+                copy.deepcopy(initial),
+                copy.deepcopy(initial),
+                copy.deepcopy(bad_blind),
+                copy.deepcopy(good_selecting),
+            ],
+            alive=True,
+        )
+        flow_source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=_FakeClient({"state": "BLIND_SELECT"}),
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            validate_exporter_freshness=False,
+            receiver_factory=lambda _cfg, rx=receiver_flow: rx,
+        )
+        self.addCleanup(flow_source.close)
+        first = flow_source.fetch()
+        self.assertEqual(first.snapshot["phase"], "blind_select")
+        flow_source.mark_in_flight(
+            "SelectBlind", "blind_select", ["selecting_hand"], ttl_s=1.0
+        )
+        resynced = flow_source.fetch()
+        self.assertEqual(resynced.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(resynced.snapshot["phase"], "selecting_hand")
+        self.assertFalse(flow_source.in_flight_active)
+        self.assertGreaterEqual(flow_source.in_flight_skipped_count, 1)
+        self.assertEqual(flow_source.in_flight_timeout_count, 0)
+
+    def test_true_regressive_stale_frames_blocked(self) -> None:
+        cases = (
+            (
+                "shop_to_selecting_hand",
+                {"state": "SHOP", "ante_num": 1, "round_num": 1},
+                _make_selecting_hand_view(ante=1, round_num=1),
+                "SHOP",
+            ),
+            (
+                "shop_to_round_eval",
+                {"state": "SHOP", "ante_num": 1, "round_num": 1},
+                _make_selecting_hand_view(ante=1, round_num=1),
+                "SHOP",
+            ),
+            (
+                "selecting_hand_to_blind_select",
+                {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1},
+                _make_blind_select_view(ante=1, round_num=1),
+                "SELECTING_HAND",
+            ),
+        )
+        for label, rpc_ref, view, expected_rpc_state in cases:
+            if label == "shop_to_round_eval":
+                view = copy.deepcopy(view)
+                view["phase"] = "round_eval"
+                view["shop"] = None
+            with self.subTest(label=label):
+                receiver = _FakeLiveReceiver([copy.deepcopy(view)], alive=True)
+                client = _FakeClient(rpc_ref)
+                source = LiveStateSource(
+                    state_source=STATE_SOURCE_EXPORTER,
+                    client=client,
+                    exporter_receive_timeout_s=0.05,
+                    fallback_to_balatrobot=True,
+                    receiver_factory=lambda _cfg, rx=receiver: rx,
+                )
+                self.addCleanup(source.close)
+                _seed_recent_rpc(source, rpc_ref)
+                sample = source.fetch()
+                self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+                self.assertTrue(sample.fallback_used)
+                self.assertIn("exporter state stale", sample.fallback_reason or "")
+                self.assertEqual(sample.gamestate["state"], expected_rpc_state)
+                self.assertEqual(client.calls, [])
+
+    def test_same_phase_same_position_reference_is_not_treated_as_regression(self) -> None:
+        for phase, view, rpc_state in (
+            ("shop", _load_shop_view(), "SHOP"),
+            (
+                "round_eval",
+                _make_selecting_hand_view(ante=1, round_num=1),
+                "ROUND_EVAL",
+            ),
+        ):
+            with self.subTest(phase=phase):
+                if phase == "round_eval":
+                    view = copy.deepcopy(view)
+                    view["phase"] = "round_eval"
+                    view["shop"] = None
+                receiver = _FakeLiveReceiver([copy.deepcopy(view)], alive=True)
+                client = _FakeClient(
+                    {"state": rpc_state, "ante_num": 1, "round_num": 1}
+                )
+                source = LiveStateSource(
+                    state_source=STATE_SOURCE_EXPORTER,
+                    client=client,
+                    exporter_receive_timeout_s=0.05,
+                    fallback_to_balatrobot=True,
+                    receiver_factory=lambda _cfg, rx=receiver: rx,
+                )
+                self.addCleanup(source.close)
+                _seed_recent_rpc(source, client.gamestate_value)
+                sample = source.fetch()
+                self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+                self.assertEqual(sample.snapshot["phase"], phase)
+
+    def test_file_fallback_strict_mismatch_preserved(self) -> None:
+        temp_dir = Path(tempfile.mkdtemp(prefix="fsd_sm2_file_"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(temp_dir, ignore_errors=True))
+        fallback = temp_dir / "fsd_player_view.json"
+        write_atomic_json(fallback, _make_blind_select_view(ante=1, round_num=1))
+        client = _FakeClient(
+            {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1}
+        )
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_port=0,
+            exporter_fallback_path=fallback,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+        )
+        self.addCleanup(source.close)
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(sample.fallback_used)
+        self.assertIn("does not match", sample.fallback_reason or "")
+        self.assertEqual(client.calls, [("gamestate", None)])
+
+
+class LiveStateInFlightHookTest(unittest.TestCase):
+    def test_mark_in_flight_skips_waiting_frames_then_matches(self) -> None:
+        old_shop = _load_shop_view()
+        blind_view = _make_blind_select_view(ante=1, round_num=1)
+        receiver = _FakeLiveReceiver(
+            [
+                copy.deepcopy(old_shop),
+                copy.deepcopy(blind_view),
+            ],
+            alive=True,
+            last_source="tcp",
+        )
+        client = _FakeClient({"state": "SHOP", "ante_num": 1, "round_num": 1})
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        source.mark_in_flight(
+            "NextRound", "shop", ["blind_select"], ttl_s=1.0
+        )
+        self.assertTrue(source.in_flight_active)
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(sample.fallback_used)
+        self.assertEqual(sample.snapshot["phase"], "blind_select")
+        self.assertFalse(source.in_flight_active)
+        self.assertGreaterEqual(source.in_flight_skipped_count, 1)
+        self.assertEqual(source.in_flight_timeout_count, 0)
+        self.assertEqual(source.exporter_count, 1)
+        self.assertEqual(client.calls, [])
+
+    def test_in_flight_timeout_forces_single_rpc_resync(self) -> None:
+        old_shop = _load_shop_view()
+        receiver = _FakeLiveReceiver([copy.deepcopy(old_shop)], alive=True)
+        client = _FakeClient(
+            {"state": "BLIND_SELECT", "ante_num": 1, "round_num": 1}
+        )
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        source.mark_in_flight(
+            "NextRound", "shop", ["blind_select"], ttl_s=0.04
+        )
+        started = time.monotonic()
+        sample = source.fetch()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(sample.fallback_used)
+        self.assertEqual(sample.gamestate["state"], "BLIND_SELECT")
+        self.assertIn("in-flight transition timed out", sample.fallback_reason or "")
+        self.assertIn("NextRound", sample.fallback_reason or "")
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertEqual(source.in_flight_timeout_count, 1)
+        self.assertEqual(source.in_flight_resync_count, 1)
+        self.assertEqual(source.exporter_count, 0)
+        self.assertIsNone(source.latest_player_view)
+        self.assertFalse(source.in_flight_active)
+        self.assertTrue(any("forcing balatrobot RPC resync" in entry for entry in logs))
+        # Recovery is one-shot; a subsequent normal fetch resumes the loop.
+        self.assertEqual(source.fetch().source, STATE_SOURCE_BALATROBOT)
+        self.assertEqual(client.calls, [("gamestate", None), ("gamestate", None)])
+
+    def test_in_flight_timeout_hard_bound_with_frozen_clock_is_finite(self) -> None:
+        class _FrozenClock:
+            def __call__(self) -> float:
+                return 100.0
+
+        old_shop = _load_shop_view()
+        receiver = _FakeLiveReceiver([copy.deepcopy(old_shop)], alive=True)
+        client = _FakeClient(
+            {"state": "BLIND_SELECT", "ante_num": 1, "round_num": 1}
+        )
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg: receiver,
+            clock=_FrozenClock(),
+        )
+        self.addCleanup(source.close)
+        source.mark_in_flight(
+            "NextRound", "shop", ["blind_select"], ttl_s=0.04
+        )
+        started = time.monotonic()
+        sample = source.fetch()
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertEqual(source.in_flight_timeout_count, 1)
+        self.assertEqual(source.in_flight_resync_count, 1)
+
+    def test_in_flight_timeout_without_rpc_fallback_is_bounded(self) -> None:
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(_load_shop_view())], alive=True
+        )
+        client = _FakeClient({"state": "BLIND_SELECT"})
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=False,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        source.mark_in_flight(
+            "NextRound", "shop", ["blind_select"], ttl_s=0.03
+        )
+        with self.assertRaises(LiveStateUnavailableError) as ctx:
+            source.fetch()
+        self.assertIn("fallback disabled", str(ctx.exception))
+        self.assertEqual(client.calls, [])
+        self.assertEqual(source.in_flight_timeout_count, 1)
+        self.assertFalse(source.in_flight_active)
+
+    def test_in_flight_timeout_rpc_error_propagates_once(self) -> None:
+        class _FailingClient:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def gamestate(self) -> dict[str, Any]:
+                self.calls += 1
+                raise RuntimeError("rpc unavailable")
+
+        client = _FailingClient()
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(_load_shop_view())], alive=True
+        )
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        source.mark_in_flight(
+            "NextRound", "shop", ["blind_select"], ttl_s=0.03
+        )
+        started = time.monotonic()
+        with self.assertRaises(RuntimeError):
+            source.fetch()
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertEqual(client.calls, 1)
+        self.assertEqual(source.in_flight_timeout_count, 1)
+        self.assertEqual(source.in_flight_resync_count, 0)
+        self.assertFalse(source.in_flight_active)
+
+    def test_mark_in_flight_validation_and_clear(self) -> None:
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_BALATROBOT, client=_FakeClient()
+        )
+        self.addCleanup(source.close)
+        with self.assertRaises(ValueError):
+            source.mark_in_flight("", "shop", ["blind_select"])
+        with self.assertRaises(ValueError):
+            source.mark_in_flight("NextRound", "UNKNOWN", ["blind_select"])
+        with self.assertRaises(ValueError):
+            source.mark_in_flight("NextRound", "shop", [])
+        with self.assertRaises(ValueError):
+            source.mark_in_flight("NextRound", "shop", ["blind_select"], ttl_s=0.0)
+        source.mark_in_flight("NextRound", "shop", ["blind_select"], ttl_s=1.0)
+        self.assertTrue(source.in_flight_active)
+        self.assertEqual(source.in_flight.action_name, "NextRound")
+        with self.assertRaises(RuntimeError):
+            source.mark_in_flight("Other", "shop", ["shop"], ttl_s=1.0)
+        self.assertTrue(source.clear_in_flight())
+        self.assertFalse(source.clear_in_flight())
+        self.assertFalse(source.in_flight_active)
+
+
 if __name__ == "__main__":
     unittest.main()
