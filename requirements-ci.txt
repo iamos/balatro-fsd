@@ -1,0 +1,7 @@
+# Pinned CPU-only CI Python dependencies (see .github/workflows/ci.yml).
+# torch CPU wheels are served from the PyTorch CPU index; all other packages
+# resolve from PyPI.
+--extra-index-url https://download.pytorch.org/whl/cpu
+gymnasium==1.4.0
+numpy==2.5.4
+torch==2.16.0+cpu
