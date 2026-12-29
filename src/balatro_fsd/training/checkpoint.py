@@ -1146,6 +1146,9 @@ _STRICT_BOOL_CONFIG_KEYS: tuple[str, ...] = (
     "use_mean_pool_readout_skip",
     "use_l2_readout_skip",
     "use_dual_privileged_critic",
+    "reset_critic_head",
+    "reset_calibration_heads",
+    "freeze_policy_encoder",
 )
 
 _STRICT_POSITIVE_INT_CONFIG_KEYS: tuple[str, ...] = (
@@ -1351,6 +1354,13 @@ def _validate_checkpoint_config(cfg: Mapping[str, Any], *, source: str) -> None:
                     )
 
     for key in ("token_groups", "cat_fields", "context_groups"):
+        if key not in cfg:
+            continue
+        value = cfg[key]
+        if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+            raise _checkpoint_field_error(source, f"config.{key}", "a list of strings", value)
+
+    for key in ("critic_heads_reset", "calibration_heads_reset"):
         if key not in cfg:
             continue
         value = cfg[key]
