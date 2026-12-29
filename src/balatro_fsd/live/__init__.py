@@ -1,7 +1,12 @@
-"""Live adaptive control utilities (public-state-only)."""
+"""Live adaptive control and public-state-only helpers."""
 
 from __future__ import annotations
 
+from balatro_fsd.live.amber_acorn_tracker import (
+    AMBER_ACORN_BOSS_KEY,
+    AMBER_ACORN_BOSS_NAME,
+    AmberAcornTracker,
+)
 from balatro_fsd.live.overlap_scheduler import (
     DEFAULT_DWELL_WINDOWS_S,
     NORMAL_DWELL_WINDOWS_S,
@@ -21,10 +26,13 @@ from balatro_fsd.live.overlap_scheduler import (
 )
 
 __all__ = [
+    "AMBER_ACORN_BOSS_KEY",
+    "AMBER_ACORN_BOSS_NAME",
     "DEFAULT_DWELL_WINDOWS_S",
     "NORMAL_DWELL_WINDOWS_S",
     "PACING_MODES",
     "TURBO_CRISIS_GRACE_CAP_MS",
+    "AmberAcornTracker",
     "ComputeEligibility",
     "LocalPimcCancelHandle",
     "OverlapPimcScheduler",

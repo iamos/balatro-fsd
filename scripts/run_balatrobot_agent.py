@@ -65,6 +65,7 @@ from balatro_fsd.bridge.player_view_adapter import (
     extract_fsd_meta,
     sanitize_public_player_view,
 )
+from balatro_fsd.live.amber_acorn_tracker import AmberAcornTracker
 from balatro_fsd.live.overlap_scheduler import (
     DEFAULT_DWELL_WINDOWS_S,
     OverlapPimcScheduler,
@@ -1738,6 +1739,7 @@ def _arithmetic_order_score(
 
 def compute_arithmetic_joker_reorder(
     snapshot: Mapping[str, Any],
+    tracker: Any | None = None,
 ) -> dict[str, Any]:
     """Pure public-arithmetic joker order plan (+Chips -> +Mult -> xMult).
 
@@ -1747,9 +1749,22 @@ def compute_arithmetic_joker_reorder(
     jokers, ``edition`` bonuses, and ``scaling_counter`` metadata. Jokers with
     no public arithmetic signal stay in a neutral bucket between +Mult and
     xMult; all ties preserve original index order (deterministic stable sort).
-    The function never raises and returns a plan with the same logging shape as
+    When an active public-State-Only Amber Acorn tracker is supplied, its
+    deduced hidden-Joker ordering plan takes precedence (never reads hidden
+    identity fields). The function never raises and returns a plan with the
+    same logging shape as
     :func:`balatro_fsd.strategy.joker_reorder.compute_joker_reorder`.
     """
+    if tracker is not None and bool(getattr(tracker, "is_active", False)):
+        try:
+            tracker_plan = tracker.propose_reorder(snapshot)
+            if (
+                isinstance(tracker_plan, Mapping)
+                and tracker_plan.get("planner") == "amber_acorn_belief"
+            ):
+                return dict(tracker_plan)
+        except Exception:  # noqa: BLE001 - fall back to public arithmetic plan
+            pass
     jokers_raw = snapshot.get("jokers") if isinstance(snapshot, Mapping) else None
     jokers = [j for j in (jokers_raw or []) if isinstance(j, Mapping)]
     n = len(jokers)
@@ -2518,6 +2533,7 @@ def _run_agent_locked(
 
     state_translator = StateTranslator()
     action_translator = ActionTranslator()
+    amber_acorn_tracker = AmberAcornTracker()
     step = 0
     hud_step = 0
     wins = 0
@@ -4275,6 +4291,14 @@ def _run_agent_locked(
                         ),
                     )
 
+            amber_acorn_tracker.observe(
+                snapshot,
+                player_view=(
+                    state_sample.player_view
+                    if state_sample is not None
+                    else None
+                ),
+            )
             run_active = True
             state_fp = _gamestate_fingerprint(snapshot)
             if state_fp != last_state_fp:
@@ -4519,6 +4543,14 @@ def _run_agent_locked(
                         probe_ms,
                         _safe_nonneg_ms(policy_timing.get("probe_ms", 0.0)),
                     )
+                if amber_acorn_tracker.is_active:
+                    guarded_est_score, _amber_est_info = (
+                        amber_acorn_tracker.guard_estimated_score(
+                            snapshot, decision.expected_score
+                        )
+                    )
+                    if guarded_est_score != decision.expected_score:
+                        decision.expected_score = guarded_est_score
                 inference_ms = (time.perf_counter() - t_inf0) * 1000.0
             except Exception as exc:
                 print(
@@ -4718,10 +4750,26 @@ def _run_agent_locked(
                 if bool(getattr(args, "auto_joker_reorder", True)) and is_play_hand:
                     if not reordered_this_state:
                         native_reorder_plan = compute_joker_reorder(snapshot)
-                        arithmetic_reorder_plan = compute_arithmetic_joker_reorder(snapshot)
-                        joker_reorder_plan = choose_joker_reorder_plan(
-                            native_reorder_plan, arithmetic_reorder_plan
+                        arithmetic_reorder_plan = compute_arithmetic_joker_reorder(
+                            snapshot,
+                            tracker=(
+                                amber_acorn_tracker
+                                if amber_acorn_tracker.is_active
+                                else None
+                            ),
                         )
+                        if (
+                            isinstance(arithmetic_reorder_plan, Mapping)
+                            and arithmetic_reorder_plan.get("planner")
+                            == "amber_acorn_belief"
+                        ):
+                            # Active Amber Acorn public deduction plan takes
+                            # precedence over native/public arithmetic plans.
+                            joker_reorder_plan = dict(arithmetic_reorder_plan)
+                        else:
+                            joker_reorder_plan = choose_joker_reorder_plan(
+                                native_reorder_plan, arithmetic_reorder_plan
+                            )
                         if not bool(joker_reorder_plan.get("available")):
                             joker_reorder_stats["joker_reorders_failed"] += 1
                             if joker_reorder_plan.get("error"):
@@ -5044,6 +5092,20 @@ def _run_agent_locked(
                         else:
                             if is_reorder_cmd:
                                 joker_reorder_stats["joker_reorders_succeeded"] += 1
+                                if (
+                                    isinstance(joker_reorder_plan, Mapping)
+                                    and joker_reorder_plan.get("planner")
+                                    == "amber_acorn_belief"
+                                ):
+                                    amber_acorn_tracker.apply_reorder(
+                                        [
+                                            int(i)
+                                            for i in (
+                                                joker_reorder_plan.get("target_order")
+                                                or []
+                                            )
+                                        ]
+                                    )
                             if ui_retry_retries_used > 0:
                                 success_event = {
                                     "attempt": call_attempt,
@@ -5258,6 +5320,7 @@ def _run_agent_locked(
                     transport_failed = True
                     break
 
+                amber_acorn_tracker.note_action(chosen_action, snapshot)
                 # Action succeeded: update diegetic HUD state.
                 hud_step += 1
                 last_p_win = decision.p_win
