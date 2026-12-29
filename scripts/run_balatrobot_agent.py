@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from balatro_fsd.bridge.action_barrier import ActionBarrierFSM, BarrierState
 from balatro_fsd.bridge.balatrobot_adapter import (
     JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
     JOKER_ARITHMETIC_CATEGORY_RANK,
@@ -4515,6 +4516,13 @@ def _run_agent_locked(
         ),
         log=lambda message: print(message, file=sys.stderr, flush=True),
     )
+    action_barrier = getattr(live_state_source, "action_barrier", None)
+    if not isinstance(action_barrier, ActionBarrierFSM):
+        action_barrier = ActionBarrierFSM(
+            log=lambda msg: print(msg, file=sys.stderr, flush=True)
+        )
+    if action_barrier._log is None:
+        action_barrier._log = lambda msg: print(msg, file=sys.stderr, flush=True)
     if live_state_source.state_source == "exporter":
         print(
             f"[balatrobot] state_source=exporter host={live_state_source.exporter_host} "
@@ -5545,6 +5553,54 @@ def _run_agent_locked(
                             state_fsd_meta = extracted_meta
             effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
             last_pacing_mode = effective_pacing
+            if terminal_outcome is not None:
+                action_barrier.force_reset()
+            elif action_barrier.is_blocking:
+                sample_src = str(
+                    getattr(state_sample, "source", STATE_SOURCE_BALATROBOT)
+                    if state_sample is not None
+                    else STATE_SOURCE_BALATROBOT
+                )
+                barrier_state = action_barrier.observe(
+                    snapshot, state_fsd_meta, source=sample_src
+                )
+                if barrier_state is BarrierState.RECOVERING:
+                    if action_barrier.begin_recovery_attempt(
+                        snapshot, state_fsd_meta, source=sample_src
+                    ):
+                        inv_fn = getattr(
+                            live_state_source, "invalidate_cached_view", None
+                        )
+                        if callable(inv_fn):
+                            try:
+                                inv_fn()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        try:
+                            resync_gs = client.gamestate()
+                            _note_rpc_success()
+                            resync_snap, _ = state_translator.translate(resync_gs)
+                            action_barrier.observe(
+                                resync_snap, None, source=STATE_SOURCE_BALATROBOT
+                            )
+                        except Exception as resync_exc:  # noqa: BLE001
+                            print(
+                                "[action-barrier] recovery gamestate() resync failed: "
+                                f"{type(resync_exc).__name__}: {resync_exc}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                    else:
+                        print(
+                            "[action-barrier] recovery attempts exhausted; "
+                            f"forcing reset ({action_barrier.last_diagnostic})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        action_barrier.force_reset()
+                if action_barrier.is_blocking:
+                    time.sleep(0.02)
+                    continue
             last_anim_overlap_ms = 0.0
             last_dwell_pad_ms = 0.0
             last_dwell_active = False
@@ -6919,6 +6975,10 @@ def _run_agent_locked(
                 )
                 ui_retry_max_attempts = ui_retry_max_retries + 1
                 _set_hud_busy_status("ANIMATING")
+                if chosen_action and action_barrier.is_ready:
+                    action_barrier.begin_dispatch(
+                        str(chosen_action[0]), snapshot, state_fsd_meta
+                    )
                 for cmd in exec_commands:
                     is_reorder_cmd = (
                         cmd.method == "rearrange"
@@ -7389,6 +7449,8 @@ def _run_agent_locked(
                     else:
                         live_log.write_step(**live_fields)
                 if refusal_error is not None:
+                    if action_barrier.state is BarrierState.DISPATCHING:
+                        action_barrier.abort_dispatch(reason=refusal_error)
                     if transition_wait_error is not None:
                         # Transient select/skip transition race: bounded backoff and
                         # re-poll next loop; never add to rejected_actions/deadlock.
@@ -7414,8 +7476,13 @@ def _run_agent_locked(
                         time.sleep(backoff_s)
                     continue
                 if transport_error is not None:
+                    if action_barrier.state is BarrierState.DISPATCHING:
+                        action_barrier.abort_dispatch(reason=transport_error)
                     transport_failed = True
                     break
+
+                if action_barrier.state is BarrierState.DISPATCHING:
+                    action_barrier.mark_dispatched()
 
                 _note_rpc_success()
                 _anomaly_call("observe_action_success", chosen_action)
