@@ -3583,6 +3583,9 @@ def _run_agent_locked(
             "digest": None,
             "public_id": None,
             "initialized": False,
+            "last_ante": None,
+            "last_round": None,
+            "last_phase": None,
         },
     }
     overlay_hold_last_log_at = 0.0
@@ -5129,6 +5132,18 @@ def _run_agent_locked(
         _apply_lifecycle_meta(meta, snapshot, player_view)
         lifecycle_state["seen_run_in_session"] = True
         ident = lifecycle_state["identity"]
+        raw_ante = snapshot.get("ante")
+        raw_round = snapshot.get("round")
+        cur_ante = (
+            int(raw_ante)
+            if isinstance(raw_ante, (int, float)) and not isinstance(raw_ante, bool)
+            else None
+        )
+        cur_round = (
+            int(raw_round)
+            if isinstance(raw_round, (int, float)) and not isinstance(raw_round, bool)
+            else None
+        )
         has_meta = isinstance(meta, Mapping) and any(
             key in meta
             for key in (
@@ -5146,6 +5161,11 @@ def _run_agent_locked(
             lifecycle_state["overlay_open"] = False
             lifecycle_state["settings_paused"] = False
             lifecycle_state["lifecycle"] = "run"
+            if cur_ante is not None:
+                ident["last_ante"] = cur_ante
+            if cur_round is not None:
+                ident["last_round"] = cur_round
+            ident["last_phase"] = phase_now
             return "legacy"
         assert isinstance(meta, Mapping)
         raw_gen = meta.get("run_generation")
@@ -5168,6 +5188,22 @@ def _run_agent_locked(
         prev_gen = ident.get("generation")
         prev_digest = ident.get("digest")
         prev_public = ident.get("public_id")
+        prev_ante = ident.get("last_ante")
+        prev_round = ident.get("last_round")
+        phase_regressed = False
+        if (
+            cur_ante is not None
+            and isinstance(prev_ante, int)
+            and cur_ante <= prev_ante
+        ):
+            if cur_ante < prev_ante:
+                phase_regressed = True
+            elif (
+                cur_round is not None
+                and isinstance(prev_round, int)
+                and cur_round < prev_round
+            ):
+                phase_regressed = True
         outcome = "preserve"
         if not ident.get("initialized"):
             ident.update(
@@ -5203,10 +5239,17 @@ def _run_agent_locked(
             elif (
                 digest is None
                 and prev_digest is None
-                and isinstance(prev_gen, int)
-                and gen != prev_gen
                 and kind != "continue"
+                and phase_regressed
+                and (
+                    public_id is None
+                    or prev_public is None
+                    or public_id == prev_public
+                )
             ):
+                # Digest-less legacy/mock fallback: a generation bump alone is
+                # not a new run (e.g. a replaced mock G.GAME table). Require a
+                # public identity change (above) or an ante/round regression.
                 is_new = True
             if is_new:
                 _on_new_run_boundary(snapshot, meta, player_view)
@@ -5233,6 +5276,11 @@ def _run_agent_locked(
                 if lifecycle_state["lifecycle"] in ("menu", "waiting"):
                     lifecycle_state["lifecycle"] = "run"
                 outcome = "preserve"
+        if cur_ante is not None:
+            ident["last_ante"] = cur_ante
+        if cur_round is not None:
+            ident["last_round"] = cur_round
+        ident["last_phase"] = phase_now
         lifecycle_state["run_generation"] = int(ident.get("generation") or 0)
         lifecycle_state["run_start_kind"] = str(ident.get("start_kind") or "unknown")
         return outcome

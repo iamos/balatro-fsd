@@ -90,6 +90,7 @@ HUD.state = HUD.state or {
     win_ante = 8,
     menu_reason = "",
     wait_reason = "",
+    lifecycle_fields_present = false,
 }
 
 HUD.control = HUD.control or {
@@ -3230,6 +3231,21 @@ local function maybe_record_sticky_from_state()
 end
 
 local function apply_lifecycle_fields(parsed, previous_generation)
+    local has_lifecycle_fields = parsed.lifecycle ~= nil
+        or parsed.run_generation ~= nil
+        or parsed.run_start_kind ~= nil
+        or parsed.run_deck ~= nil
+        or parsed.run_stake ~= nil
+        or parsed.run_challenge ~= nil
+        or parsed.run_won ~= nil
+        or parsed.run_endless ~= nil
+        or parsed.win_ante ~= nil
+        or parsed.overlay_open ~= nil
+        or parsed.overlay_kind ~= nil
+        or parsed.settings_paused ~= nil
+        or parsed.menu_reason ~= nil
+        or parsed.wait_reason ~= nil
+    HUD.state.lifecycle_fields_present = has_lifecycle_fields == true
     local lifecycle_raw = tostring(parsed.lifecycle or "waiting"):lower()
     local allowed_lifecycles = {
         run = true,
@@ -4610,27 +4626,29 @@ local function build_display_lines()
         infer_str
     )
     local lifecycle = tostring(HUD.state.lifecycle or ""):lower()
-    local deck_val = tostring(HUD.state.run_deck or HUD.state.last_deck or HUD.state.deck or "--")
-    local stake_val = tostring(HUD.state.run_stake or HUD.state.last_stake or HUD.state.stake or "--")
-    meta_line = meta_line .. "  ·  " .. deck_val .. "/" .. stake_val
-    local challenge_val = tostring(HUD.state.run_challenge or "")
-    if challenge_val ~= "" then
-        local ch_short = challenge_val
-        if #ch_short > 12 then
-            ch_short = ch_short:sub(1, 12)
+    if HUD.state.lifecycle_fields_present == true then
+        local deck_val = tostring(HUD.state.run_deck or HUD.state.last_deck or HUD.state.deck or "--")
+        local stake_val = tostring(HUD.state.run_stake or HUD.state.last_stake or HUD.state.stake or "--")
+        meta_line = meta_line .. "  ·  " .. deck_val .. "/" .. stake_val
+        local challenge_val = tostring(HUD.state.run_challenge or "")
+        if challenge_val ~= "" then
+            local ch_short = challenge_val
+            if #ch_short > 12 then
+                ch_short = ch_short:sub(1, 12)
+            end
+            meta_line = meta_line .. "  ·  Ch:" .. ch_short
         end
-        meta_line = meta_line .. "  ·  Ch:" .. ch_short
-    end
-    local lifecycle_labels = {
-        victory = "Victory",
-        endless = "Endless",
-        new_run = "New run",
-        overlay = "Overlay",
-        menu = "Menu",
-    }
-    local lifecycle_label = lifecycle_labels[lifecycle]
-    if lifecycle_label then
-        meta_line = meta_line .. "  ·  " .. lifecycle_label
+        local lifecycle_labels = {
+            victory = "Victory",
+            endless = "Endless",
+            new_run = "New run",
+            overlay = "Overlay",
+            menu = "Menu",
+        }
+        local lifecycle_label = lifecycle_labels[lifecycle]
+        if lifecycle_label then
+            meta_line = meta_line .. "  ·  " .. lifecycle_label
+        end
     end
     local source_line = string.format("Source %s  ·  %s", source_name, overlap_str)
     local shortcuts = "[F5] Mode  [F6] Pace  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
@@ -4892,24 +4910,26 @@ local function draw_hud()
         if review_label then
             meta_line = meta_line .. "  ·  " .. review_label
         end
-        meta_line = meta_line .. "  ·  " .. run_deck_disp .. "/" .. run_stake_disp
-        if run_challenge_str ~= "" then
-            local ch_short = run_challenge_str
-            if #ch_short > 12 then
-                ch_short = ch_short:sub(1, 12)
+        if HUD.state.lifecycle_fields_present == true then
+            meta_line = meta_line .. "  ·  " .. run_deck_disp .. "/" .. run_stake_disp
+            if run_challenge_str ~= "" then
+                local ch_short = run_challenge_str
+                if #ch_short > 12 then
+                    ch_short = ch_short:sub(1, 12)
+                end
+                meta_line = meta_line .. "  ·  Ch:" .. ch_short
             end
-            meta_line = meta_line .. "  ·  Ch:" .. ch_short
-        end
-        local life_labels = {
-            victory = "Victory",
-            endless = "Endless",
-            new_run = "New run",
-            overlay = "Overlay",
-            menu = "Menu",
-        }
-        local life_label = life_labels[lifecycle]
-        if life_label then
-            meta_line = meta_line .. "  ·  " .. life_label
+            local life_labels = {
+                victory = "Victory",
+                endless = "Endless",
+                new_run = "New run",
+                overlay = "Overlay",
+                menu = "Menu",
+            }
+            local life_label = life_labels[lifecycle]
+            if life_label then
+                meta_line = meta_line .. "  ·  " .. life_label
+            end
         end
 
         local w, h, x, y

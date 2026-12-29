@@ -651,6 +651,69 @@ class AgentLifecycleSignalTest(unittest.TestCase):
         self.assertEqual(hud_state.get("last_stake"), "GREEN")
         self.assertIn(1, preserved)
 
+    def test_no_digest_generation_bump_same_public_identity_does_not_reset(self) -> None:
+        base = _make_segment_view()
+        samples = []
+        for gen in range(4):
+            meta = _meta(gen=gen, kind="unknown", digest="", public_id="p" * 24)
+            meta["run_digest"] = None
+            samples.append(_sample(base, meta))
+        observed_lifecycles: list[str] = []
+        observed_refusals: list[int] = []
+
+        def observe(step: int, source: Any, box: dict[str, Any]) -> None:
+            path = box["hud_dir"] / "fsd_hud_state.json"
+            if path.exists():
+                observed_lifecycles.append(
+                    str(json.loads(path.read_text()).get("lifecycle"))
+                )
+            if step == 1:
+                source.action_barrier._same_epoch_refusals = 1
+            else:
+                observed_refusals.append(source.action_barrier.same_epoch_refusals)
+
+        code, rpc_calls, hud_state, _box = self._run(
+            samples,
+            extra_args=["--auto-restart", "--repeat-last-run"],
+            observe=observe,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(rpc_calls, [])
+        self.assertNotIn("new_run", observed_lifecycles)
+        self.assertTrue(observed_refusals)
+        self.assertIn(1, observed_refusals)
+        self.assertEqual(hud_state.get("run_deck"), "BLUE")
+        self.assertEqual(hud_state.get("run_stake"), "GREEN")
+        self.assertEqual(hud_state.get("last_deck"), "BLUE")
+        self.assertEqual(hud_state.get("last_stake"), "GREEN")
+
+    def test_no_digest_phase_regression_creates_new_run_boundary(self) -> None:
+        base = _make_segment_view()
+        later = copy.deepcopy(base)
+        later["game"]["ante"] = 3
+        later["game"]["round"] = 5
+        m0 = _meta(gen=0, kind="unknown", public_id="p" * 24)
+        m0["run_digest"] = None
+        m1 = _meta(gen=1, kind="unknown", public_id="p" * 24)
+        m1["run_digest"] = None
+        s0 = _sample(later, m0)
+        s1 = _sample(base, m1)  # ante/round regression while digest unavailable
+        observed: list[str] = []
+
+        def observe(step: int, source: Any, box: dict[str, Any]) -> None:
+            path = box["hud_dir"] / "fsd_hud_state.json"
+            if path.exists():
+                observed.append(str(json.loads(path.read_text()).get("lifecycle")))
+
+        code, rpc_calls, hud_state, _box = self._run(
+            [s0, s1, s1],
+            extra_args=["--auto-restart", "--repeat-last-run"],
+            observe=observe,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(rpc_calls, [])
+        self.assertIn("new_run", observed)
+
     def test_overlay_hold_skips_inference_and_resumes_immediately(self) -> None:
         from balatro_fsd.schema import ActionDecision, OperationMode
 
@@ -966,6 +1029,49 @@ class HudLifecycleSignalsTest(unittest.TestCase):
         self.assertIn("NEW RUN", text)
         self.assertIn("New run", text)
         self.assertIn("YELLOW/BLACK", text)
+
+    def test_legacy_payload_meta_line_unchanged_without_lifecycle_fields(self) -> None:
+        lua = self._load_hud()
+        from tests.unit.test_win11_hud_ux_v2 import (
+            WALL_NOW,
+            _base_state,
+            _draw,
+            _joined_text,
+            _poll,
+            _set_state,
+        )
+
+        payload = _base_state()
+        for key in (
+            "lifecycle",
+            "run_generation",
+            "run_start_kind",
+            "run_deck",
+            "run_stake",
+            "run_challenge",
+            "run_won",
+            "run_endless",
+            "win_ante",
+            "overlay_open",
+            "overlay_kind",
+            "settings_paused",
+            "menu_reason",
+            "wait_reason",
+        ):
+            payload.pop(key, None)
+        _set_state(lua, payload)
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertNotIn("--/--", text)
+        self.assertIn("W0/L45", text)
+        self.assertIn("A3 R7", text)
+        meta_line = str(lua.eval("BalatroFSD_HUD._build_display_lines().meta_line"))
+        self.assertNotIn("--/--", meta_line)
+        self.assertEqual(
+            meta_line,
+            "W0/L45  ·  A3 R7  ·  Pacing Normal  ·  Auto:ON  ·  41ms",
+        )
 
     def test_mini_center_anchors_fixed_across_lifecycle_variants(self) -> None:
         lua = self._load_hud()
