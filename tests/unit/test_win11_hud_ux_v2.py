@@ -397,7 +397,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertNotIn("W0/L45", text)
         self.assertNotIn("A3 R7", text)
         self.assertNotIn("Win 42%", text)
-        self.assertIn("Disconnected - waiting for agent", text)
+        self.assertIn("Agent offline", text)
         self.assertIn("W--/L--", text)
         self.assertIn("A-- R--", text)
         self.assertIn("DISCONNECTED", text)
@@ -410,13 +410,13 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertTrue(clear)
         self.assertEqual(reason, "disconnected")
         self.assertTrue(reset_run)
-        self.assertIn("Disconnected", str(guidance))
+        self.assertIn("Agent offline", str(guidance))
 
     def test_paused_and_waiting_clear_now_top_guidance(self) -> None:
         lua = _load_hud()
         for status, expected in (
-            ("PAUSED", "Paused - press F8 to resume"),
-            ("WAITING", "Waiting - no active run"),
+            ("PAUSED", "Paused (F8)"),
+            ("WAITING", "Start a run"),
         ):
             _reset_mock(lua)
             _set_state(lua, _base_state(status=status, updated_at=WALL_NOW))
@@ -537,9 +537,16 @@ class Win11HudUxV2Test(unittest.TestCase):
         )
         _draw(lua, now_s=100.2, wall=WALL_NOW)
         text = _joined_text(lua)
-        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
-        self.assertNotIn("Discard 5 low", text)
-        self.assertIn("State changed - waiting for next action", text)
+        # Sticky Decision retains prior decision dimmed (0.72) with live THINKING cue;
+        # banned dev/internal strings must NEVER be displayed verbatim.
+        self.assertIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertIn("Discard 5 low", text)
+        self.assertIn("THINKING", text)
+        self.assertNotIn("State changed - waiting for next action", text)
+        self.assertNotIn("state_changed", text)
+        act_entries = [t for t in _texts(lua) if "Discard AH 8H 6S 6H 4S" in t["text"]]
+        self.assertTrue(act_entries)
+        self.assertAlmostEqual(act_entries[0]["a"], 0.72, places=2)
 
         # Hand composition mismatch from live G (same fold/hands counts).
         lua.execute(
@@ -551,10 +558,11 @@ class Win11HudUxV2Test(unittest.TestCase):
         )
         _draw(lua, now_s=100.3, wall=WALL_NOW)
         text = _joined_text(lua)
-        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
-        self.assertIn("State changed - waiting for next action", text)
+        self.assertIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertIn("THINKING", text)
+        self.assertNotIn("State changed - waiting for next action", text)
 
-        # Matching live G restores fresh action rendering.
+        # Matching live G restores fresh action rendering at full opacity.
         lua.execute(
             """
             G.hand.cards[8].base.value = "5"
@@ -565,6 +573,9 @@ class Win11HudUxV2Test(unittest.TestCase):
         text = _joined_text(lua)
         self.assertIn("Discard AH 8H 6S 6H 4S", text)
         self.assertIn("Discard 5 low", text)
+        act_entries_fresh = [t for t in _texts(lua) if "Discard AH 8H 6S 6H 4S" in t["text"]]
+        self.assertTrue(act_entries_fresh)
+        self.assertAlmostEqual(act_entries_fresh[0]["a"], 1.0, places=2)
 
     def test_stale_age_threshold_and_optional_field_absent_fallback(self) -> None:
         lua = _load_hud()
@@ -589,7 +600,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertTrue(clear)
         self.assertEqual(reason, "stale")
         self.assertAlmostEqual(float(age), 2.6, places=3)
-        self.assertIn("Waiting for fresh agent state", str(guidance))
+        self.assertEqual(str(guidance), "Analyzing...")
 
     def test_stale_age_optional_action_timestamp_and_idle(self) -> None:
         lua = _load_hud()
@@ -652,7 +663,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         )
         self.assertTrue(clear)
         self.assertEqual(reason, "stale")
-        self.assertIn("Waiting for next action", str(guidance))
+        self.assertEqual(str(guidance), "Analyzing...")
 
         # Absent fields and no clocks: no crash, not stale (safe fallback).
         clear, reason, *_ = _eval_rows(lua, {"status": "RUNNING"}, {})
@@ -666,12 +677,14 @@ class Win11HudUxV2Test(unittest.TestCase):
         _draw(lua, now_s=100.5, wall=WALL_NOW)
         self.assertIn("Discard AH 8H 6S 6H 4S", _joined_text(lua))
 
-        # No new state received for 2.6s (heartbeat stale too).
+        # No new state received for 2.6s (still connected): Sticky Decision keeps
+        # prior decision dimmed with THINKING... cue and no banned internal string.
         _draw(lua, now_s=102.6, wall=WALL_NOW + 3)
         text = _joined_text(lua)
-        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
-        self.assertNotIn("Discard 5 low", text)
-        self.assertIn("Waiting for fresh agent state", text)
+        self.assertIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertIn("Discard 5 low", text)
+        self.assertIn("THINKING", text)
+        self.assertNotIn("Waiting for fresh agent state", text)
 
     def test_status_badge_labels_colors_and_auto_on_mapping(self) -> None:
         lua = _load_hud()
@@ -884,7 +897,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         _draw(lua, now_s=100.3, wall=WALL_NOW)
         text = _joined_text(lua)
         self.assertIn("[F8] Resume", text)
-        self.assertIn("Paused - press F8 to resume", text)
+        self.assertIn("Paused (F8)", text)
         self.assertTrue(_button_map(lua)["f8"]["active"])
         # Clicking again resumes.
         _reset_mock(lua)
@@ -1395,7 +1408,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertNotIn("PLAYING", text)
         self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
         self.assertNotIn("Discard 5 low", text)
-        self.assertIn("Disconnected - waiting for agent", text)
+        self.assertIn("Agent offline", text)
 
         # During the launch window a missing file shows LAUNCHING/WAITING.
         lua.execute("BalatroFSD_HUD._launching_until_t = 200.0")
@@ -1445,6 +1458,174 @@ class Win11HudUxV2Test(unittest.TestCase):
         text = _joined_text(lua)
         self.assertIn("THINKING", text)
         self.assertNotIn("DWELL", text)
+
+    def test_pwin_lerp_convergence_color_ramp_nil_and_delta_flash(self) -> None:
+        lua = _load_hud()
+        color_fn = lua.eval("function(p) return BalatroFSD_HUD._win_bar_color(p) end")
+
+        # Continuous 3-stop RGB ramp: 0.0 Coral, 0.5 Gold, 1.0 Emerald, nil Warm Gray.
+        r0, g0, b0 = color_fn(0.0)
+        self.assertAlmostEqual(float(r0), 1.000, places=3)
+        self.assertAlmostEqual(float(g0), 0.353, places=3)
+        self.assertAlmostEqual(float(b0), 0.373, places=3)
+
+        r5, g5, b5 = color_fn(0.5)
+        self.assertAlmostEqual(float(r5), 0.961, places=3)
+        self.assertAlmostEqual(float(g5), 0.773, places=3)
+        self.assertAlmostEqual(float(b5), 0.259, places=3)
+
+        r1, g1, b1 = color_fn(1.0)
+        self.assertAlmostEqual(float(r1), 0.290, places=3)
+        self.assertAlmostEqual(float(g1), 0.871, places=3)
+        self.assertAlmostEqual(float(b1), 0.502, places=3)
+
+        rn, gn, bn = color_fn(None)
+        self.assertAlmostEqual(float(rn), 0.612, places=3)
+        self.assertAlmostEqual(float(gn), 0.639, places=3)
+        self.assertAlmostEqual(float(bn), 0.686, places=3)
+
+        # Midpoint interpolation check at 0.25 and 0.75.
+        r25, g25, b25 = color_fn(0.25)
+        self.assertAlmostEqual(float(r25), (1.000 + 0.961) * 0.5, places=3)
+        self.assertAlmostEqual(float(g25), (0.353 + 0.773) * 0.5, places=3)
+        self.assertAlmostEqual(float(b25), (0.373 + 0.259) * 0.5, places=3)
+
+        # Exponential smoothing lerp convergence + |Δp_win| >= 0.05 flash.
+        lua.execute("BalatroFSD_HUD.state.p_win = 0.40")
+        lua.globals().love.update(0.016)
+        self.assertAlmostEqual(float(lua.eval("BalatroFSD_HUD._display_p_win")), 0.40, places=4)
+        self.assertAlmostEqual(float(lua.eval("BalatroFSD_HUD._anim.pwin_disp")), 0.40, places=4)
+        self.assertEqual(float(lua.eval("BalatroFSD_HUD._anim.delta_flash_t")), 0.0)
+
+        # Small change (< 0.05) does not trigger delta flash.
+        lua.execute("BalatroFSD_HUD.state.p_win = 0.43")
+        lua.globals().love.update(0.05)
+        mid_small = float(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
+        self.assertGreater(mid_small, 0.40)
+        self.assertLess(mid_small, 0.43)
+        self.assertEqual(float(lua.eval("BalatroFSD_HUD._anim.delta_flash_t")), 0.0)
+
+        # Jump >= 0.05 triggers delta flash (1.1s duration).
+        lua.execute("BalatroFSD_HUD.state.p_win = 0.53")
+        lua.globals().love.update(0.05)
+        self.assertAlmostEqual(float(lua.eval("BalatroFSD_HUD._anim.delta_flash_t")), 1.1, places=3)
+        self.assertAlmostEqual(float(lua.eval("BalatroFSD_HUD._anim.pwin_delta")), 0.10, places=3)
+        mid_big = float(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
+        self.assertGreater(mid_big, mid_small)
+        self.assertLess(mid_big, 0.53)
+
+        # Verify delta flash alpha: full opacity 0.0-0.25s elapsed (flash_t >= 0.85), fades after.
+        alpha_fn = lua.eval("function(t) return BalatroFSD_HUD._delta_flash_alpha(t) end")
+        self.assertAlmostEqual(float(alpha_fn(1.1)), 1.0, places=4)
+        self.assertAlmostEqual(float(alpha_fn(0.85)), 1.0, places=4)
+        self.assertLess(float(alpha_fn(0.425)), 1.0)
+        self.assertGreater(float(alpha_fn(0.425)), 0.0)
+        self.assertEqual(float(alpha_fn(0.0)), 0.0)
+
+        # Converges and snaps within SNAP_EPS (0.001) after enough clamped dt steps.
+        for _ in range(30):
+            lua.globals().love.update(0.1)
+        self.assertEqual(float(lua.eval("BalatroFSD_HUD._anim.pwin_disp")), 0.53)
+        self.assertEqual(float(lua.eval("BalatroFSD_HUD._anim.delta_flash_t")), 0.0)
+
+        # p_win == nil resets anim & renders Win --.
+        lua.execute("BalatroFSD_HUD.state.p_win = nil")
+        lua.globals().love.update(0.016)
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._display_p_win"))
+        _set_state(lua, _base_state(p_win=None))
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        self.assertIn("Win --", _joined_text(lua))
+
+    def test_sticky_decision_mini_mode_banned_filter_and_run_resets(self) -> None:
+        lua = _load_hud()
+        _write_file(
+            lua,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        _set_state(lua, _base_state(action_label="Play Flush", action_kind="play", p_win=0.65))
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        self.assertIn("Play Flush", _joined_text(lua))
+        self.assertEqual(str(lua.eval("BalatroFSD_HUD._sticky.action_label")), "Play Flush")
+
+        # Banned strings are sanitized and never stored in sticky or displayed verbatim.
+        for banned in (
+            "state_changed",
+            "waiting_for_run",
+            "State changed - waiting for next action",
+            "Waiting for fresh agent state...",
+            "Waiting - no active run",
+            "manual_wait",
+        ):
+            self.assertTrue(bool(lua.eval("BalatroFSD_HUD._is_banned_display_text")(banned)), banned)
+            _set_state(lua, _base_state(status="THINKING", action_label=banned, updated_at=WALL_NOW))
+            _poll(lua, now_s=100.2, wall=WALL_NOW)
+            _draw(lua, now_s=100.3, wall=WALL_NOW)
+            rendered = _joined_text(lua)
+            self.assertNotIn(banned, rendered)
+            self.assertIn("Play Flush", rendered)
+            self.assertIn("THINKING", rendered)
+
+        # Mini center text retains Play Flush dimmed at alpha 0.72 during THINKING.
+        center_hits = [t for t in _texts(lua) if "Play Flush" in t["text"]]
+        self.assertTrue(center_hits)
+        self.assertAlmostEqual(center_hits[0]["a"], 0.72, places=2)
+
+        # Reset check 1: game_over resets _sticky and _anim.
+        _set_state(lua, _base_state(phase="game_over", updated_at=WALL_NOW + 1))
+        _poll(lua, now_s=101.0, wall=WALL_NOW + 1)
+        _draw(lua, now_s=101.1, wall=WALL_NOW + 1)
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._sticky.action_label"))
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
+
+        # Re-populate sticky.
+        _set_state(lua, _base_state(ante=3, round=7, wins=0, losses=45, action_label="Buy Blueprint", action_kind="buy", p_win=0.72, updated_at=WALL_NOW + 2))
+        _poll(lua, now_s=102.0, wall=WALL_NOW + 2)
+        _draw(lua, now_s=102.1, wall=WALL_NOW + 2)
+        self.assertEqual(str(lua.eval("BalatroFSD_HUD._sticky.action_label")), "Buy Blueprint")
+
+        # Reset check 2: new run start (ante drops to 1) resets _sticky and _anim.
+        _set_state(lua, _base_state(ante=1, round=0, wins=0, losses=45, action_label="-", p_win=None, updated_at=WALL_NOW + 3))
+        _poll(lua, now_s=103.0, wall=WALL_NOW + 3)
+        _draw(lua, now_s=103.1, wall=WALL_NOW + 3)
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._sticky.action_label"))
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._anim.pwin_disp"))
+
+        # Re-populate sticky, then check wins+losses change resets it.
+        _set_state(lua, _base_state(ante=2, round=4, wins=0, losses=45, action_label="Open Arcana", action_kind="pack", p_win=0.55, updated_at=WALL_NOW + 4))
+        _poll(lua, now_s=104.0, wall=WALL_NOW + 4)
+        _draw(lua, now_s=104.1, wall=WALL_NOW + 4)
+        self.assertEqual(str(lua.eval("BalatroFSD_HUD._sticky.action_label")), "Open Arcana")
+        _set_state(lua, _base_state(ante=2, round=4, wins=0, losses=46, action_label="-", p_win=None, updated_at=WALL_NOW + 5))
+        _poll(lua, now_s=105.0, wall=WALL_NOW + 5)
+        _draw(lua, now_s=105.1, wall=WALL_NOW + 5)
+        self.assertIsNone(lua.eval("BalatroFSD_HUD._sticky.action_label"))
+
+    def test_balatro_action_kind_palette_colors(self) -> None:
+        lua = _load_hud()
+        fn = lua.eval("function(k) return BalatroFSD_HUD._action_kind_color(k) end")
+        cases = {
+            "play": (0.302, 0.651, 1.000),
+            "play_hand": (0.302, 0.651, 1.000),
+            "discard": (1.000, 0.353, 0.373),
+            "buy": (0.961, 0.773, 0.259),
+            "shop": (0.961, 0.773, 0.259),
+            "sell": (0.961, 0.773, 0.259),
+            "reroll": (0.961, 0.773, 0.259),
+            "pack": (0.753, 0.518, 0.988),
+            "tarot": (0.753, 0.518, 0.988),
+            "use_consumable": (0.753, 0.518, 0.988),
+            "select_blind": (0.953, 0.957, 0.965),
+            "other": (0.953, 0.957, 0.965),
+        }
+        for kind, expected in cases.items():
+            r, g, b = fn(kind)
+            self.assertAlmostEqual(float(r), expected[0], places=3, msg=kind)
+            self.assertAlmostEqual(float(g), expected[1], places=3, msg=kind)
+            self.assertAlmostEqual(float(b), expected[2], places=3, msg=kind)
 
 if __name__ == "__main__":
     unittest.main()

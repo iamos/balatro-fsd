@@ -162,6 +162,313 @@ HUD._bus_ctrl_seq = HUD._bus_ctrl_seq or 0
 HUD._last_bus_inbound_t = HUD._last_bus_inbound_t or 0
 HUD._last_bus_state_t = HUD._last_bus_state_t or 0
 
+-- Real-time Win-Rate animation state (exponential smoothing + delta flash)
+HUD._anim = HUD._anim or {
+    pwin_disp = nil,
+    pwin_prev = nil,
+    pwin_delta = 0,
+    delta_flash_t = 0,
+    _last_incoming_delta = nil,
+}
+HUD._display_p_win = HUD._display_p_win or nil
+
+-- Sticky Decision cache (retained dimmed during THINKING / state transitions)
+HUD._sticky = HUD._sticky or {
+    action_label = nil,
+    action_kind = "other",
+    top_candidates = {},
+    p_win = nil,
+    run_key = nil,
+}
+HUD._last_run_marker = HUD._last_run_marker or nil
+
+local K_PWIN = 8.0
+local SNAP_EPS = 0.001
+local DELTA_FLASH_MIN = 0.05
+local DELTA_FLASH_DURATION = 1.1
+local DELTA_FLASH_FADE = 0.85
+local STICKY_DIM_ALPHA = 0.72
+
+-- Balatro-native color palette (RGB in [0, 1])
+HUD.PALETTE = {
+    play = { 0.302, 0.651, 1.000 },       -- #4DA6FF Chips Blue
+    discard = { 1.000, 0.353, 0.373 },    -- #FF5A5F Mult Red
+    shop = { 0.961, 0.773, 0.259 },       -- #F5C542 Balatro Gold
+    pack = { 0.753, 0.518, 0.988 },       -- #C084FC Purple
+    general = { 0.953, 0.957, 0.965 },    -- #F3F4F6 Cream White
+    separator = { 0.420, 0.447, 0.502 },  -- #6B7280 Separator
+    muted = { 0.612, 0.639, 0.686 },      -- #9CA3AF Muted / Win --
+    emerald = { 0.290, 0.871, 0.502 },    -- #4ADE80 Win 1.0 / +delta
+    coral = { 1.000, 0.353, 0.373 },      -- #FF5A5F Win 0.0 / -delta
+    gold = { 0.961, 0.773, 0.259 },       -- #F5C542 Win 0.5
+}
+
+local ACTION_KIND_PALETTE_KEY = {
+    play = "play",
+    play_hand = "play",
+    discard = "discard",
+    buy = "shop",
+    shop = "shop",
+    sell = "shop",
+    reroll = "shop",
+    cash_out = "shop",
+    next_round = "shop",
+    use_voucher = "shop",
+    pack = "pack",
+    open_pack = "pack",
+    pick_pack = "pack",
+    use_consumable = "pack",
+    tarot = "pack",
+    planet = "pack",
+    spectral = "pack",
+    select_blind = "general",
+    skip_blind = "general",
+    other = "general",
+}
+
+local function action_kind_color(kind)
+    local k = tostring(kind or "other"):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    local pkey = ACTION_KIND_PALETTE_KEY[k] or "general"
+    local col = HUD.PALETTE[pkey] or HUD.PALETTE.general
+    return col[1], col[2], col[3]
+end
+HUD._action_kind_color = action_kind_color
+
+local BANNED_DISPLAY_PATTERNS = {
+    "state_changed",
+    "waiting_for_run",
+    "state changed - waiting for next action",
+    "waiting for fresh agent state",
+    "waiting - no active run",
+    "manual_wait",
+}
+
+local function is_banned_display_text(text)
+    if type(text) ~= "string" then
+        return true
+    end
+    local low = text:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if low == "" or low == "-" or low == "--" then
+        return false
+    end
+    for i = 1, #BANNED_DISPLAY_PATTERNS do
+        if low:find(BANNED_DISPLAY_PATTERNS[i], 1, true) ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+local function sanitize_display_text(text, fallback)
+    local fb = fallback or "Analyzing..."
+    if type(text) ~= "string" then
+        return fb
+    end
+    local trimmed = text:gsub("^%s+", ""):gsub("%s+$", "")
+    if trimmed == "" or is_banned_display_text(trimmed) then
+        return fb
+    end
+    return trimmed
+end
+HUD._is_banned_display_text = is_banned_display_text
+HUD._sanitize_display_text = sanitize_display_text
+
+local function reset_sticky_and_anim()
+    local s = HUD._sticky
+    if type(s) == "table" then
+        s.action_label = nil
+        s.action_kind = "other"
+        s.top_candidates = {}
+        s.p_win = nil
+        s.run_key = nil
+    else
+        HUD._sticky = {
+            action_label = nil,
+            action_kind = "other",
+            top_candidates = {},
+            p_win = nil,
+            run_key = nil,
+        }
+    end
+    local a = HUD._anim
+    if type(a) == "table" then
+        a.pwin_disp = nil
+        a.pwin_prev = nil
+        a.pwin_delta = 0
+        a.delta_flash_t = 0
+        a._last_incoming_delta = nil
+    else
+        HUD._anim = {
+            pwin_disp = nil,
+            pwin_prev = nil,
+            pwin_delta = 0,
+            delta_flash_t = 0,
+            _last_incoming_delta = nil,
+        }
+    end
+    HUD._display_p_win = nil
+end
+HUD._reset_sticky_and_anim = reset_sticky_and_anim
+
+local function thinking_dots_label(now_s)
+    local t = tonumber(now_s) or 0
+    local n = (math.floor(t * 3.0) % 3) + 1
+    return "THINKING" .. string.rep(".", n)
+end
+HUD._thinking_dots_label = thinking_dots_label
+
+local function delta_flash_alpha(flash_t)
+    local ft = tonumber(flash_t) or 0
+    if ft <= 0 then
+        return 0
+    end
+    if ft >= DELTA_FLASH_FADE then
+        return 1.0
+    end
+    local ratio = ft / DELTA_FLASH_FADE
+    return math.max(0.0, math.min(1.0, ratio ^ 1.5))
+end
+HUD._delta_flash_alpha = delta_flash_alpha
+
+local function update_pwin_anim(dt)
+    local a = HUD._anim
+    if type(a) ~= "table" then
+        a = {
+            pwin_disp = nil,
+            pwin_prev = nil,
+            pwin_delta = 0,
+            delta_flash_t = 0,
+            _last_incoming_delta = nil,
+        }
+        HUD._anim = a
+    end
+    local raw_dt = tonumber(dt) or 0
+    if raw_dt ~= raw_dt then
+        raw_dt = 0
+    end
+    local dt_clamped = math.max(0.0, math.min(0.1, raw_dt))
+
+    local target = HUD.state and HUD.state.p_win or nil
+    if type(target) ~= "number" or target ~= target then
+        a.pwin_disp = nil
+        a.pwin_prev = nil
+        a.pwin_delta = 0
+        a.delta_flash_t = 0
+        a._last_incoming_delta = nil
+        HUD._display_p_win = nil
+        return nil
+    end
+    if target < 0 then target = 0 end
+    if target > 1 then target = 1 end
+
+    local inc_delta = HUD.state and tonumber(HUD.state.p_win_delta) or nil
+    local triggered_flash = false
+    local delta = nil
+    if inc_delta ~= nil and inc_delta == inc_delta and inc_delta ~= a._last_incoming_delta then
+        delta = inc_delta
+        a._last_incoming_delta = inc_delta
+    elseif a.pwin_prev ~= nil and math.abs(target - a.pwin_prev) > 1e-9 then
+        delta = target - a.pwin_prev
+        if inc_delta ~= nil and inc_delta == inc_delta then
+            a._last_incoming_delta = inc_delta
+        end
+    end
+    if delta ~= nil and math.abs(delta) >= DELTA_FLASH_MIN then
+        a.pwin_delta = delta
+        a.delta_flash_t = DELTA_FLASH_DURATION
+        triggered_flash = true
+    end
+
+    if a.pwin_disp == nil then
+        a.pwin_disp = target
+    else
+        local alpha = 1.0 - math.exp(-K_PWIN * dt_clamped)
+        local next_disp = a.pwin_disp + (target - a.pwin_disp) * alpha
+        if math.abs(target - next_disp) < SNAP_EPS then
+            next_disp = target
+        end
+        a.pwin_disp = next_disp
+    end
+    a.pwin_prev = target
+
+    if not triggered_flash then
+        a.delta_flash_t = math.max(0.0, (tonumber(a.delta_flash_t) or 0) - dt_clamped)
+    end
+    HUD._display_p_win = a.pwin_disp
+    return a.pwin_disp
+end
+HUD._update_pwin_anim = update_pwin_anim
+
+local function copy_sanitized_candidates(cands)
+    local out = {}
+    if type(cands) ~= "table" then
+        return out
+    end
+    for i = 1, math.min(4, #cands) do
+        local c = cands[i]
+        if type(c) == "table" and type(c.label) == "string" then
+            local lbl = sanitize_display_text(c.label, "")
+            if lbl ~= "" and lbl ~= "-" then
+                out[#out + 1] = {
+                    label = lbl,
+                    prob = tonumber(c.prob) or 0,
+                }
+            end
+        end
+    end
+    return out
+end
+
+local function update_run_marker_and_maybe_reset(state, live, eval_res)
+    local st = type(state) == "table" and state or {}
+    local lv = type(live) == "table" and live or nil
+    local phase_raw = (lv and lv.phase ~= nil) and lv.phase or st.phase
+    local phase = tostring(phase_raw or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+
+    if eval_res and eval_res.reset_run then
+        reset_sticky_and_anim()
+        HUD._last_run_marker = nil
+        return true
+    end
+    if phase == "game_over" or phase == "menu" then
+        reset_sticky_and_anim()
+        HUD._last_run_marker = nil
+        return true
+    end
+
+    local ante = tonumber((lv and lv.ante ~= nil) and lv.ante or st.ante)
+    local round = tonumber((lv and lv.round ~= nil) and lv.round or st.round)
+    local wins = tonumber(st.wins)
+    local losses = tonumber(st.losses)
+    local wl_total = (wins ~= nil or losses ~= nil)
+        and ((wins or 0) + (losses or 0))
+        or nil
+
+    local prev = HUD._last_run_marker
+    local should_reset = false
+    if type(prev) == "table" then
+        if ante ~= nil and prev.ante ~= nil and prev.ante > 1 and ante == 1 then
+            should_reset = true
+        elseif round ~= nil and prev.round ~= nil and prev.round > 0 and round == 0 then
+            should_reset = true
+        elseif wl_total ~= nil and prev.wl_total ~= nil and wl_total ~= prev.wl_total then
+            should_reset = true
+        end
+    end
+
+    if ante ~= nil or round ~= nil or wl_total ~= nil then
+        HUD._last_run_marker = {
+            ante = ante,
+            round = round,
+            wl_total = wl_total,
+        }
+    end
+    if should_reset then
+        reset_sticky_and_anim()
+    end
+    return should_reset
+end
+
 local function resolve_mod_dir()
     if HUD._mod_dir then
         return HUD._mod_dir
@@ -941,8 +1248,9 @@ local function evaluate_action_rows(state, ctx)
             clear = true,
             reason = "disconnected",
             reset_run = true,
-            guidance = "Disconnected - waiting for agent",
+            guidance = "Agent offline",
             badge_key = "DISCONNECTED",
+            sticky_allowed = false,
         }
     end
     if paused then
@@ -950,8 +1258,9 @@ local function evaluate_action_rows(state, ctx)
             clear = true,
             reason = "paused",
             reset_run = false,
-            guidance = "Paused - press F8 to resume",
+            guidance = "Paused (F8)",
             badge_key = "PAUSED",
+            sticky_allowed = false,
         }
     end
     if raw == "LAUNCHING..." or raw == "LAUNCHING" then
@@ -959,8 +1268,9 @@ local function evaluate_action_rows(state, ctx)
             clear = true,
             reason = "launching",
             reset_run = false,
-            guidance = "Launching agent...",
+            guidance = "Starting AI...",
             badge_key = "WAITING",
+            sticky_allowed = false,
         }
     end
     if raw == "WAITING" or raw == "WAIT" or raw == "MENU" or raw == "MANUAL_WAIT"
@@ -970,8 +1280,9 @@ local function evaluate_action_rows(state, ctx)
             clear = true,
             reason = "waiting",
             reset_run = false,
-            guidance = "Waiting - no active run",
+            guidance = "Start a run",
             badge_key = "WAITING",
+            sticky_allowed = false,
         }
     end
     if raw == "AUTO:OFF" or raw == "AUTO_OFF" then
@@ -979,8 +1290,9 @@ local function evaluate_action_rows(state, ctx)
             clear = true,
             reason = "waiting",
             reset_run = false,
-            guidance = "Auto-restart off - press F9",
+            guidance = "Auto-restart off (F9)",
             badge_key = "WAITING",
+            sticky_allowed = false,
         }
     end
     if raw == "IDLE" and not (auto_on and active_run) then
@@ -988,8 +1300,9 @@ local function evaluate_action_rows(state, ctx)
             clear = true,
             reason = "waiting",
             reset_run = false,
-            guidance = "Waiting - start a run",
+            guidance = "Start a run",
             badge_key = "WAITING",
+            sticky_allowed = false,
         }
     end
     local target = c.target
@@ -1014,7 +1327,8 @@ local function evaluate_action_rows(state, ctx)
                 reason = "mismatch",
                 mismatch_field = field,
                 reset_run = false,
-                guidance = "State changed - waiting for next action",
+                guidance = "Analyzing...",
+                sticky_allowed = true,
             }
         end
     end
@@ -1025,7 +1339,8 @@ local function evaluate_action_rows(state, ctx)
             reason = "mismatch",
             mismatch_field = key_field,
             reset_run = false,
-            guidance = "State changed - waiting for next action",
+            guidance = "Analyzing...",
+            sticky_allowed = true,
         }
     end
     local age = nil
@@ -1038,16 +1353,13 @@ local function evaluate_action_rows(state, ctx)
         age = state_refresh_age(st, c, now_s, now_wall)
     end
     if age ~= nil and age >= HUD.ACTION_STALE_S then
-        local guidance = "Waiting for fresh agent state..."
-        if raw == "IDLE" then
-            guidance = "Waiting for next action..."
-        end
         return {
             clear = true,
             reason = "stale",
             reset_run = false,
             age = age,
-            guidance = guidance,
+            guidance = "Analyzing...",
+            sticky_allowed = true,
         }
     end
     return {
@@ -1055,6 +1367,7 @@ local function evaluate_action_rows(state, ctx)
         reason = "fresh",
         reset_run = false,
         age = age,
+        sticky_allowed = false,
     }
 end
 
@@ -2748,6 +3061,44 @@ local function trigger_diegetic_feedback(kind, area_name, indices)
     end)
 end
 
+local function maybe_record_sticky_from_state()
+    local st = HUD.state
+    if type(st) ~= "table" then
+        return
+    end
+    local raw_status = normalize_status_raw(st.status)
+    if raw_status == "DISCONNECTED"
+        or raw_status == "PAUSED"
+        or raw_status == "WAITING"
+        or raw_status == "WAIT"
+        or raw_status == "MENU"
+        or raw_status == "MANUAL_WAIT"
+        or raw_status == "LAUNCHING..."
+        or raw_status == "LAUNCHING"
+        or raw_status == "AUTO:OFF"
+        or raw_status == "AUTO_OFF"
+        or st.paused == true
+    then
+        return
+    end
+    local phase = tostring(st.phase or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if phase == "game_over" or phase == "menu" then
+        return
+    end
+    local raw_lbl = tostring(st.action_label or st.last_action or "")
+    local clean_lbl = sanitize_display_text(raw_lbl, "")
+    if clean_lbl == "" or clean_lbl == "-" or clean_lbl == "--" then
+        return
+    end
+    HUD._sticky.action_label = clean_lbl
+    HUD._sticky.action_kind = tostring(st.action_kind or "other")
+    HUD._sticky.top_candidates = copy_sanitized_candidates(st.top_candidates)
+    if type(st.p_win) == "number" then
+        HUD._sticky.p_win = st.p_win
+    end
+    HUD._sticky.run_key = tostring(st.ante or 1) .. ":" .. tostring(st.round or 0)
+end
+
 local function poll_state_file()
     local now = get_time_s()
     if HUD._last_poll_t >= 0 and (now - HUD._last_poll_t) < HUD.POLL_INTERVAL_S then
@@ -2851,6 +3202,7 @@ local function poll_state_file()
         HUD.state.status = status
         HUD.state.step = new_step
         HUD.state.p_win = finite_number(parsed.p_win, nil, 0, 1)
+        HUD.state.p_win_delta = finite_number(parsed.p_win_delta, nil, -1, 1)
         HUD.state.last_action = tostring(parsed.last_action or "-")
         HUD.state.action_kind = tostring(parsed.action_kind or "other")
         HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or "-")
@@ -2999,6 +3351,7 @@ local function poll_state_file()
                 HUD.state.target_indices
             )
         end
+        maybe_record_sticky_from_state()
     end)
     if not ok then
         HUD.state.status = "DISCONNECTED"
@@ -3169,6 +3522,7 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
     HUD.state.status = status
     HUD.state.step = new_step
     HUD.state.p_win = finite_number(parsed.p_win, nil, 0, 1)
+    HUD.state.p_win_delta = finite_number(parsed.p_win_delta, nil, -1, 1)
     HUD.state.last_action = tostring(parsed.last_action or HUD.state.last_action or "-")
     HUD.state.action_kind = tostring(parsed.action_kind or HUD.state.action_kind or "other")
     HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or HUD.state.action_label or "-")
@@ -3255,6 +3609,7 @@ local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui
             HUD.state.target_indices
         )
     end
+    maybe_record_sticky_from_state()
 end
 
 local function apply_confirm_ack_table(parsed, now, env_frame_id, env_board_fp)
@@ -3685,16 +4040,28 @@ local function truncate(s, max_len)
 end
 
 local function win_bar_color(p_win)
-    if type(p_win) ~= "number" then
-        return 0.45, 0.52, 0.62
+    if type(p_win) ~= "number" or p_win ~= p_win then
+        return 0.612, 0.639, 0.686 -- #9CA3AF Warm Gray (Win --)
     end
-    if p_win >= 0.65 then
-        return 0.25, 0.86, 0.50 -- emerald
-    elseif p_win >= 0.35 then
-        return 0.96, 0.76, 0.24 -- amber
+    local t = p_win
+    if t < 0 then t = 0 end
+    if t > 1 then t = 1 end
+    -- Continuous 3-stop RGB ramp:
+    --   0.0: #FF5A5F (1.000, 0.353, 0.373) Coral Red
+    --   0.5: #F5C542 (0.961, 0.773, 0.259) Balatro Gold
+    --   1.0: #4ADE80 (0.290, 0.871, 0.502) Emerald
+    if t <= 0.5 then
+        local u = t * 2.0
+        return 1.000 + (0.961 - 1.000) * u,
+            0.353 + (0.773 - 0.353) * u,
+            0.373 + (0.259 - 0.373) * u
     end
-    return 0.94, 0.34, 0.34 -- crimson
+    local u = (t - 0.5) * 2.0
+    return 0.961 + (0.290 - 0.961) * u,
+        0.773 + (0.871 - 0.773) * u,
+        0.259 + (0.502 - 0.259) * u
 end
+HUD._win_bar_color = win_bar_color
 
 local BUTTON_GAP = 6
 local BUTTON_PAD_X = 6
@@ -4103,11 +4470,77 @@ local function draw_hud()
 
         local status = badge.label
         local sr, sg, sb = badge.r, badge.g, badge.b
+
+        -- Run-reset / disconnect / game_over / menu check resets sticky & anim cleanly.
+        local did_reset = update_run_marker_and_maybe_reset(HUD.state, live, eval)
         local p_win = HUD.state.p_win
-        local pwin_str = (type(p_win) == "number") and string.format("%.0f%%", p_win * 100.0) or "--"
+        if eval.reset_run then
+            p_win = nil
+        end
+
+        -- Sync display p_win (use animated value when available, else immediate p_win).
+        local disp_p_win = nil
+        if (not eval.reset_run) and (not did_reset) then
+            if type(HUD._anim.pwin_disp) == "number" then
+                disp_p_win = HUD._anim.pwin_disp
+            elseif type(p_win) == "number" then
+                disp_p_win = math.max(0.0, math.min(1.0, p_win))
+                HUD._anim.pwin_disp = disp_p_win
+                HUD._anim.pwin_prev = disp_p_win
+                HUD._display_p_win = disp_p_win
+            end
+        end
+
+        local raw_act_label = current_action_display_label()
+        local raw_act_kind = tostring(HUD.state.action_kind or "other")
+        local clean_act_label = sanitize_display_text(raw_act_label, "")
+        local has_valid_fresh_decision = (not eval.clear)
+            and (not did_reset)
+            and clean_act_label ~= ""
+            and clean_act_label ~= "-"
+
+        if has_valid_fresh_decision then
+            HUD._sticky.action_label = clean_act_label
+            HUD._sticky.action_kind = raw_act_kind
+            HUD._sticky.top_candidates = copy_sanitized_candidates(HUD.state.top_candidates)
+            if type(p_win) == "number" then
+                HUD._sticky.p_win = p_win
+            end
+            HUD._sticky.run_key = tostring(HUD.state.ante or 1) .. ":" .. tostring(HUD.state.round or 0)
+        end
+
+        -- Sticky Decision Pattern: during THINKING / mismatch / stale (not reset/paused/waiting),
+        -- retain the last valid decision dimmed at 0.72 alpha with a compact THINKING... cue.
+        local is_thinking_state = (badge.key == "THINKING")
+        local sticky_eligible = (eval.sticky_allowed == true) or is_thinking_state
+        local use_sticky = (not eval.reset_run)
+            and (eval.reason ~= "paused")
+            and (eval.reason ~= "waiting")
+            and (eval.reason ~= "launching")
+            and sticky_eligible
+            and (type(HUD._sticky.action_label) == "string" and #HUD._sticky.action_label > 0)
+            and (eval.clear or is_thinking_state)
+
+        local eff_p_win = disp_p_win
+        if eff_p_win == nil and use_sticky and type(HUD._sticky.p_win) == "number" then
+            eff_p_win = HUD._sticky.p_win
+        end
+        local pwin_str = (type(eff_p_win) == "number")
+            and string.format("%.0f%%", eff_p_win * 100.0)
+            or "--"
         if eval.reset_run then
             pwin_str = "--"
         end
+        local delta_flash_t = (not eval.reset_run) and (tonumber(HUD._anim.delta_flash_t) or 0) or 0
+        local delta_val = tonumber(HUD._anim.pwin_delta) or 0
+        local delta_str = nil
+        local delta_alpha = 0
+        local delta_pos = (delta_val >= 0)
+        if delta_flash_t > 0 and math.abs(delta_val) >= DELTA_FLASH_MIN then
+            delta_str = string.format("%+.0f%%", delta_val * 100.0)
+            delta_alpha = delta_flash_alpha(delta_flash_t)
+        end
+
         local auto_flag = auto_on and "ON" or "OFF"
         local wl_str = string.format("W%d/L%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
         local ante_str = tostring(tonumber(HUD.state.ante) or 1)
@@ -4119,7 +4552,16 @@ local function draw_hud()
             round_str = "--"
             infer_str = "--"
         end
-        local act_label = truncate(current_action_display_label(), 32)
+        local eff_action_label = use_sticky and HUD._sticky.action_label or clean_act_label
+        local eff_action_kind = use_sticky and (HUD._sticky.action_kind or "other") or raw_act_kind
+        local eff_candidates = use_sticky
+            and (HUD._sticky.top_candidates or {})
+            or copy_sanitized_candidates(HUD.state.top_candidates)
+        local thinking_cue = thinking_dots_label(now_s)
+        local act_alpha = use_sticky and STICKY_DIM_ALPHA or 1.0
+        local act_r, act_g, act_b = action_kind_color(eff_action_kind)
+
+        local act_label = truncate(eff_action_label ~= "" and eff_action_label or "-", 32)
         local pacing = normalize_pacing(HUD.control.pacing) or "normal"
         local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
         local review_label = review_status_label(HUD.state.review_status)
@@ -4134,13 +4576,28 @@ local function draw_hud()
         local btn_h = lh + 2
         local act_line = "Now: " .. act_label
         local cand_line = "Top: -"
-        if eval.clear then
-            act_line = "Now: " .. (eval.guidance or "Waiting...")
+        if use_sticky then
+            act_line = "Now: " .. act_label .. "  " .. thinking_cue
+            local cand_parts = {}
+            for i = 1, math.min(2, #eff_candidates) do
+                local c = eff_candidates[i]
+                if type(c) == "table" and c.label then
+                    cand_parts[#cand_parts + 1] = string.format(
+                        "%s %.0f%%",
+                        truncate(c.label, 18),
+                        (tonumber(c.prob) or 0) * 100.0
+                    )
+                end
+            end
+            cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
+        elseif eval.clear then
+            local safe_guidance = sanitize_display_text(eval.guidance, "Analyzing...")
+            act_line = "Now: " .. safe_guidance
             cand_line = "Top: --"
         else
             local cand_parts = {}
-            for i = 1, math.min(2, #(HUD.state.top_candidates or {})) do
-                local c = HUD.state.top_candidates[i]
+            for i = 1, math.min(2, #eff_candidates) do
+                local c = eff_candidates[i]
                 if type(c) == "table" and c.label then
                     cand_parts[#cand_parts + 1] = string.format(
                         "%s %.0f%%",
@@ -4222,23 +4679,38 @@ local function draw_hud()
             local center_base
             local center_with_c2 = nil
             if eval.reset_run then
-                center_base = "Win -- | " .. (eval.guidance or "Disconnected")
-            elseif eval.clear then
-                center_base = "Win " .. pwin_str .. " | " .. (eval.guidance or "Waiting...")
-            else
-                local top1_label = current_action_display_label()
-                center_base = "Win " .. pwin_str .. " | " .. top1_label
-                local cands = HUD.state.top_candidates or {}
+                center_base = "Win -- | " .. sanitize_display_text(eval.guidance, "Agent offline")
+            elseif use_sticky then
+                local top1_label = eff_action_label
+                center_base = "Win " .. pwin_str .. " | " .. top1_label .. " " .. thinking_cue
                 local c2_label = nil
-                for i = 1, math.min(3, #cands) do
-                    local c = cands[i]
+                for i = 1, math.min(3, #eff_candidates) do
+                    local c = eff_candidates[i]
                     if type(c) == "table" and c.label then
                         local lbl = tostring(c.label)
-                        if i >= 2 or lbl ~= top1_label then
-                            if lbl ~= top1_label then
-                                c2_label = truncate(lbl, 16)
-                                break
-                            end
+                        if lbl ~= top1_label then
+                            c2_label = truncate(lbl, 16)
+                            break
+                        end
+                    end
+                end
+                if c2_label and #c2_label > 0 then
+                    center_with_c2 = "Win " .. pwin_str .. " | " .. top1_label
+                        .. " (2nd: " .. c2_label .. ") " .. thinking_cue
+                end
+            elseif eval.clear then
+                center_base = "Win " .. pwin_str .. " | " .. sanitize_display_text(eval.guidance, "Analyzing...")
+            else
+                local top1_label = eff_action_label ~= "" and eff_action_label or "-"
+                center_base = "Win " .. pwin_str .. " | " .. top1_label
+                local c2_label = nil
+                for i = 1, math.min(3, #eff_candidates) do
+                    local c = eff_candidates[i]
+                    if type(c) == "table" and c.label then
+                        local lbl = tostring(c.label)
+                        if lbl ~= top1_label then
+                            c2_label = truncate(lbl, 16)
+                            break
                         end
                     end
                 end
@@ -4310,7 +4782,7 @@ local function draw_hud()
         lg.setLineWidth(HUD.ui.compact and 1.2 or 2.0)
         lg.rectangle("line", x, y, w, h, radius, radius)
 
-        local bar_pwin = p_win
+        local bar_pwin = eff_p_win
         if eval.reset_run then
             bar_pwin = nil
         end
@@ -4387,27 +4859,86 @@ local function draw_hud()
                 mini_cfg.right_budget
             )
 
-            -- CENTER ZONE: flexible middle, center-aligned, ellipsize (...) only here first
+            -- CENTER ZONE: optional inline win-rate gauge + Win XX% | <action> + optional Δ flash
             local center_x = left_end + mini_cfg.z_gap
             local center_right = right_start - mini_cfg.z_gap
             local center_avail_w = center_right - center_x
             if center_avail_w > 12 then
+                local gauge_gap = 6
+                local delta_gap = 5
+                local base_text_w = text_width(prev_font, mini_cfg.center_base)
+                local c2_text_w = mini_cfg.center_with_c2
+                    and text_width(prev_font, mini_cfg.center_with_c2)
+                    or nil
+                local raw_delta_w = (delta_str and delta_alpha > 0)
+                    and text_width(prev_font, delta_str)
+                    or 0
+
+                -- Prefer keeping base text readable, then fit inline gauge (48..96px)
+                -- and optional delta flash; gracefully fall back to numeric-only
+                -- or ellipsized text when narrow.
+                local gauge_w = 0
+                local spare_for_gauge = center_avail_w - base_text_w - gauge_gap
+                if spare_for_gauge >= 48 then
+                    gauge_w = math.min(96, spare_for_gauge)
+                end
+
+                local text_avail_w = center_avail_w
+                    - ((gauge_w > 0) and (gauge_w + gauge_gap) or 0)
+
+                local delta_w = 0
+                if raw_delta_w > 0 and (text_avail_w - raw_delta_w - delta_gap) >= base_text_w then
+                    delta_w = raw_delta_w
+                    text_avail_w = text_avail_w - delta_w - delta_gap
+                end
+
                 local candidate = mini_cfg.center_base
-                if mini_cfg.center_with_c2
-                    and text_width(prev_font, mini_cfg.center_with_c2) <= center_avail_w
-                then
+                if c2_text_w and c2_text_w <= text_avail_w then
                     candidate = mini_cfg.center_with_c2
                 end
-                local center_text = ellipsize_text_to_width(prev_font, candidate, center_avail_w)
-                if #center_text > 0 then
-                    local draw_w = text_width(prev_font, center_text)
-                    local cx = center_x + math.max(0, (center_avail_w - draw_w) * 0.5)
-                    if eval.clear then
-                        lg.setColor(1.0, 0.84, 0.46, 0.96)
-                    else
-                        lg.setColor(0.92, 0.96, 1.0, 0.98)
+                local center_text = ellipsize_text_to_width(prev_font, candidate, text_avail_w)
+                local draw_w = (#center_text > 0) and text_width(prev_font, center_text) or 0
+                local total_content_w = draw_w
+                    + ((gauge_w > 0) and (gauge_w + gauge_gap) or 0)
+                    + ((delta_w > 0) and (delta_w + delta_gap) or 0)
+                local cursor_x = center_x + math.max(0, (center_avail_w - total_content_w) * 0.5)
+
+                if gauge_w > 0 then
+                    local gauge_h = math.min(16, math.max(10, h - 10))
+                    local gauge_y = y + (h - gauge_h) * 0.5
+                    lg.setColor(0.18, 0.23, 0.31, 0.95)
+                    lg.rectangle("fill", cursor_x, gauge_y, gauge_w, gauge_h, 3, 3)
+                    if type(bar_pwin) == "number" then
+                        local frac = math.max(0, math.min(1, bar_pwin))
+                        local fill_w = gauge_w * frac
+                        if fill_w > 0 then
+                            lg.setColor(wr, wg, wb, 0.95)
+                            lg.rectangle("fill", cursor_x, gauge_y, fill_w, gauge_h, 3, 3)
+                        end
                     end
-                    lg.print(center_text, cx, text_y)
+                    cursor_x = cursor_x + gauge_w + gauge_gap
+                end
+
+                if #center_text > 0 then
+                    if eval.reset_run then
+                        local mc = HUD.PALETTE.muted
+                        lg.setColor(mc[1], mc[2], mc[3], 0.96)
+                    elseif use_sticky then
+                        lg.setColor(act_r, act_g, act_b, STICKY_DIM_ALPHA)
+                    elseif eval.clear then
+                        local mc = HUD.PALETTE.muted
+                        lg.setColor(mc[1], mc[2], mc[3], 0.96)
+                    else
+                        lg.setColor(act_r, act_g, act_b, 0.98)
+                    end
+                    lg.print(center_text, cursor_x, text_y)
+                    cursor_x = cursor_x + draw_w
+                end
+
+                if delta_w > 0 and delta_str then
+                    local dc = delta_pos and HUD.PALETTE.emerald or HUD.PALETTE.coral
+                    lg.setColor(dc[1], dc[2], dc[3], delta_alpha)
+                    lg.print(delta_str, cursor_x + delta_gap, text_y)
                 end
             end
 
@@ -4434,33 +4965,48 @@ local function draw_hud()
             lg.print(status, x + pad_x + 9, cy)
 
             local win_txt = "Win " .. pwin_str
+            local win_x = x + w - text_width(prev_font, win_txt) - pad_x
+            if delta_str and delta_alpha > 0 then
+                local dw = text_width(prev_font, delta_str)
+                local dc = delta_pos and HUD.PALETTE.emerald or HUD.PALETTE.coral
+                lg.setColor(dc[1], dc[2], dc[3], delta_alpha)
+                lg.print(delta_str, x + w - dw - pad_x, cy)
+                win_x = win_x - dw - 6
+            end
             lg.setColor(wr, wg, wb, 1.0)
-            lg.print(win_txt, x + w - text_width(prev_font, win_txt) - pad_x, cy)
+            lg.print(win_txt, win_x, cy)
             cy = cy + lh + 2
 
-            -- Win% progress bar
+            -- Win% progress bar (continuous 3-stop RGB ramp + smooth lerp)
             local bar_w = w - pad_x * 2
             local bar_h = 6
             lg.setColor(0.18, 0.23, 0.31, 0.95)
             lg.rectangle("fill", x + pad_x, cy, bar_w, bar_h, 3, 3)
-            if type(p_win) == "number" and not eval.reset_run then
-                local frac = math.max(0, math.min(1, p_win))
+            if type(bar_pwin) == "number" then
+                local frac = math.max(0, math.min(1, bar_pwin))
                 lg.setColor(wr, wg, wb, 0.95)
                 lg.rectangle("fill", x + pad_x, cy, bar_w * frac, bar_h, 3, 3)
             end
             cy = cy + bar_h + 6
 
-            -- Current action / stale guidance
-            if eval.clear then
-                lg.setColor(1.0, 0.84, 0.46, 1.0)
+            -- Current action / sticky decision (dimmed 0.72) / guidance
+            if use_sticky then
+                lg.setColor(act_r, act_g, act_b, act_alpha)
+            elseif eval.clear then
+                local mc = HUD.PALETTE.muted
+                lg.setColor(mc[1], mc[2], mc[3], 1.0)
             else
-                lg.setColor(0.96, 0.98, 1.0, 1.0)
+                lg.setColor(act_r, act_g, act_b, 1.0)
             end
             lg.print(act_line, x + pad_x, cy)
             cy = cy + lh
 
-            -- Top-2 candidates / cleared
-            lg.setColor(0.74, 0.85, 0.98, 0.95)
+            -- Top-2 candidates / sticky candidates (dimmed 0.72) / cleared
+            if use_sticky then
+                lg.setColor(0.74, 0.85, 0.98, STICKY_DIM_ALPHA)
+            else
+                lg.setColor(0.74, 0.85, 0.98, 0.95)
+            end
             lg.print(cand_line, x + pad_x, cy)
             cy = cy + lh
 
@@ -4784,6 +5330,7 @@ local function install_hooks()
                 poll_state_file()
             end
             poll_update_status()
+            update_pwin_anim(dt)
             step_hud_fsm({ now_s = get_time_s() })
             maybe_auto_launch(dt)
             if prev_update then
