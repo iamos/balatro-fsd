@@ -6854,6 +6854,10 @@ def _run_agent_locked(
                         # phase_not_ready once overlap already timed out.
                         pre_dispatch_reason = None
                     if pre_dispatch_reason is None and not overlap_pending_timeout_fallback:
+                        # Speed-first tempo: general actions report 0ms debounce
+                        # and dispatch immediately on ready exporter snapshots.
+                        # Only blind-boundary actions (SelectBlind/SkipBlind)
+                        # may report a bounded <=80ms settle window.
                         debounce_rem_s = action_barrier.pre_dispatch_debounce_remaining_s(
                             snapshot,
                             state_fsd_meta,

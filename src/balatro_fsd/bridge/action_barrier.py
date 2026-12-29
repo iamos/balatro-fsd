@@ -36,19 +36,19 @@ from balatro_fsd.bridge.phase_state_machine import normalize_session_phase
 PRE_DISPATCH_BLIND_ACTIONS = frozenset({"SelectBlind", "SkipBlind"})
 PRE_DISPATCH_DIAG_INTERVAL_S = 0.5
 DEFAULT_PRE_DISPATCH_MAX_HOLD_S = 1.5
-TRANSITION_ACTION_KINDS: frozenset[str] = frozenset(
-    {
-        "SkipBlind",
-        "SelectBlind",
-        "NextRound",
-        "CashOut",
-        "PickPackCard",
-        "SkipPack",
-    }
-)
+# Artificial debounce is scoped to blind_boundary actions only (SelectBlind /
+# SkipBlind).  Every other action (PlayHand, Discard, shop/pack/cash-out/etc.)
+# must pass immediately on a structurally ready exporter snapshot so async
+# state_epoch + phase_ready + Overlap PIMC dispatch keeps full "casino tempo".
+BLIND_BOUNDARY_ACTION_KINDS: frozenset[str] = PRE_DISPATCH_BLIND_ACTIONS
+# Backward-compatible alias; transition debounce no longer applies to normal
+# actions such as NextRound/CashOut/PickPackCard/SkipPack.
+TRANSITION_ACTION_KINDS: frozenset[str] = BLIND_BOUNDARY_ACTION_KINDS
 VALID_BLIND_ON_DECK: frozenset[str] = frozenset({"Small", "Big", "Boss"})
-DEFAULT_DEBOUNCE_NORMAL_S = 0.06
-DEFAULT_DEBOUNCE_TRANSITION_S = 0.18
+DEFAULT_DEBOUNCE_NORMAL_S = 0.0
+DEFAULT_DEBOUNCE_BLIND_BOUNDARY_S = 0.06
+DEFAULT_DEBOUNCE_TRANSITION_S = DEFAULT_DEBOUNCE_BLIND_BOUNDARY_S
+MAX_BLIND_BOUNDARY_DEBOUNCE_S = 0.08
 DEFAULT_MAX_SAME_EPOCH_REFUSALS = 3
 REFUSAL_BREAKER_BACKOFF_S = 0.15
 _FLOAT_EPS_S = 1e-9
@@ -617,7 +617,12 @@ class ActionBarrierFSM:
         self.settle_timeout_s = float(settle_timeout_s)
         self.max_recovery_attempts = int(max_recovery_attempts)
         self.debounce_normal_s = float(debounce_normal_s)
-        self.debounce_transition_s = float(debounce_transition_s)
+        # Blind-boundary debounce is capped at 80ms (default 60ms) so a
+        # SkipBlind/SelectBlind settle check can never reintroduce a long
+        # transition stall.  Legacy constructor arg remains accepted.
+        self.debounce_transition_s = min(
+            float(debounce_transition_s), MAX_BLIND_BOUNDARY_DEBOUNCE_S
+        )
         self.max_same_epoch_refusals = int(max_same_epoch_refusals)
         self._clock: Callable[[], float] = clock or time.monotonic
         self._log = log
@@ -669,11 +674,16 @@ class ActionBarrierFSM:
         return _structural_block_reason(info, action_kind=action_kind)
 
     def _required_debounce_s(self, action_kind: str | None = None) -> float:
-        if self._pending_transition_kind is not None or (
-            action_kind is not None and action_kind in TRANSITION_ACTION_KINDS
-        ):
+        """Return readiness debounce for *action_kind* (speed-first scope).
+
+        Only blind-boundary actions (``SelectBlind`` / ``SkipBlind``) require a
+        bounded continuous-readiness debounce (<= 80ms, default 60ms).
+        General actions always report 0ms regardless of ``new_run`` or other
+        transition notifications, preserving async casino-tempo dispatch.
+        """
+        if str(action_kind or "") in BLIND_BOUNDARY_ACTION_KINDS:
             return self.debounce_transition_s
-        return self.debounce_normal_s
+        return 0.0
 
     def pre_dispatch_debounce_remaining_s(
         self,
@@ -684,8 +694,14 @@ class ActionBarrierFSM:
         action_kind: str | None = None,
         now: float | None = None,
     ) -> float:
-        """Return remaining continuous-readiness debounce seconds (0.0 if ready)."""
+        """Return remaining continuous-readiness debounce seconds (0.0 if ready).
+
+        General actions always return ``0.0``; blind-boundary actions return at
+        most ``MAX_BLIND_BOUNDARY_DEBOUNCE_S`` (80ms).
+        """
         if self.state is not BarrierState.IDLE_READY:
+            return 0.0
+        if str(action_kind or "") not in BLIND_BOUNDARY_ACTION_KINDS:
             return 0.0
         t_now = float(self._clock() if now is None else now)
         info = _extract_observation(obs, fsd_meta, source=source)
@@ -829,7 +845,11 @@ class ActionBarrierFSM:
     def notify_transition_start(
         self, kind: str = "new_run", *, now: float | None = None
     ) -> None:
-        """Mark the start of a transition requiring transition-length debounce."""
+        """Mark a run/transition reset for blind-boundary readiness debounce.
+
+        Only blind-boundary actions (``SelectBlind`` / ``SkipBlind``) observe
+        this reset; normal actions remain at 0ms artificial debounce.
+        """
         _ = now
         self.abort_dispatch(reason=f"transition:{kind}")
         self.reset_refusals()
@@ -852,11 +872,14 @@ class ActionBarrierFSM:
         action_kind: str | None = None,
         now: float | None = None,
     ) -> bool:
-        """Enforce structural readiness and continuous debounce before RPC dispatch.
+        """Enforce structural readiness and bounded debounce before RPC dispatch.
 
-        Even when in ``IDLE_READY`` (e.g. first frame or immediately after
-        ``auto_restart``), mutating RPC dispatch must wait for the continuous
-        readiness window on exporter-backed frames. When
+        General actions pass immediately (0ms debounce) on a structurally ready
+        exporter snapshot, even immediately after ``auto_restart`` /
+        ``notify_transition_start("new_run")`` or a ``state_epoch`` change.
+        Only blind-boundary actions (``SelectBlind`` / ``SkipBlind``) require
+        the bounded continuous-readiness window (<= 80ms, default 60ms) plus
+        the ``blind_on_deck`` / ``blind_select_ready`` structural guards. When
         ``source == "balatrobot"`` (no exporter ``fsd_meta``), debounce is
         bypassed (0 ms) for backward compatibility with RPC-only mode and
         static RPC mocks.
@@ -871,7 +894,8 @@ class ActionBarrierFSM:
             return False
 
         if source == "balatrobot" or not info["has_exporter_meta"]:
-            self._pending_transition_kind = None
+            if str(action_kind or "") in BLIND_BOUNDARY_ACTION_KINDS:
+                self._pending_transition_kind = None
             return True
 
         ready_key = (
@@ -888,7 +912,8 @@ class ActionBarrierFSM:
         if (t_now - self._ready_since) + _FLOAT_EPS_S < required_s:
             return False
 
-        self._pending_transition_kind = None
+        if str(action_kind or "") in BLIND_BOUNDARY_ACTION_KINDS:
+            self._pending_transition_kind = None
         return True
 
     def record_refusal(
