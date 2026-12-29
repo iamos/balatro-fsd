@@ -1674,6 +1674,14 @@ def main() -> None:
             "use --no-effort-metrics to opt out."
         ),
     )
+    parser.add_argument(
+        "--allow-sealed-holdout-stage-d",
+        action="store_true",
+        help=(
+            "Explicit opt-in permitting GOLD_HOLDOUT*/SEALED_HOLDOUT* seed prefixes "
+            "for final Stage D evaluation only. Never allowed with --save-postmortem."
+        ),
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -1682,6 +1690,15 @@ def main() -> None:
         int(args.seed_start),
         int(args.games),
     )
+    seed_prefix_str = str(getattr(args, "seed_prefix", ""))
+    if not bool(getattr(args, "allow_sealed_holdout_stage_d", False)):
+        try:
+            validate_postmortem_seed(seed_prefix_str)
+        except ValueError as exc:
+            raise ValueError(
+                f"--seed-prefix refused: {exc}; pass "
+                "--allow-sealed-holdout-stage-d only for final Stage D evaluation"
+            ) from exc
     if int(args.torch_threads) > 0:
         torch.set_num_threads(int(args.torch_threads))
     requested_version = normalize_obs_version(args.obs_version)

@@ -96,16 +96,36 @@ DECKS = [
 STAKES = list(range(1, 9))
 SOLVER_SRC = REPO / "crates" / "balatro-solver" / "src"
 INFER_SRC = REPO / "crates" / "balatro-infer" / "src"
+CORE_SRC = REPO / "crates" / "balatro-core" / "src"
 LOOKAHEAD = INFER_SRC / "lookahead.rs"
 RL_STATIC_GATE_FILES = (
     INFER_SRC / "live_order.rs",
     INFER_SRC / "closed_loop.rs",
     INFER_SRC / "closed_loop_pool.rs",
+    INFER_SRC / "anytime_pimc.rs",
+    INFER_SRC / "env_common.rs",
+    INFER_SRC / "discard_subsets.rs",
+    INFER_SRC / "engine.rs",
+    CORE_SRC / "action_map.rs",
+    CORE_SRC / "public_reseed.rs",
+)
+# Narrow, explicitly documented allowlist for legacy reward_mode_v2 tag bonus
+# literals inside hybrid_env/reward.rs::is_high_value_tag.
+_REWARD_V2_HIGH_VALUE_TAG_ALLOWLIST = frozenset(
+    {
+        '"tag_investment"',
+        '"tag_negative"',
+        '"tag_polychrome"',
+        '"tag_rare"',
+        '"tag_double"',
+        '"tag_coupon"',
+        '"tag_voucher"',
+    }
 )
 CAT_STRIDE = ENTITY_SLOTS * NUM_CAT_FIELDS
 HYBRID_OBS_DIM = hybrid_obs_dim()
 SOLVER_START = GLOBAL_DIM + MAX_ENTITIES * ENTITY_DIM
-KEY_RE = re.compile(r'"(j_|c_|v_|bl_)[^"]*"')
+KEY_RE = re.compile(r'"(j_|c_|v_|bl_|tag_)[^"]*"')
 JACKDAW_VENDOR = REPO / "vendor" / "jackdaw-balatro"
 JACKDAW_CORE = JACKDAW_VENDOR / "crates" / "jackdaw-core"
 JACKDAW_DATA = JACKDAW_VENDOR / "crates" / "jackdaw-data"
@@ -155,9 +175,18 @@ def _static_gate_files() -> list[Path]:
         for p in (INFER_SRC / "hybrid_env").rglob("*.rs")
         if p.name != "tests.rs"
     )
-    return list(sorted(SOLVER_SRC.glob("*.rs"))) + [LOOKAHEAD] + list(
-        RL_STATIC_GATE_FILES
-    ) + hybrid_files
+    eval_arena_files = sorted(
+        p
+        for p in (INFER_SRC / "eval_arena").rglob("*.rs")
+        if p.name != "tests.rs"
+    )
+    return (
+        list(sorted(SOLVER_SRC.glob("*.rs")))
+        + [LOOKAHEAD]
+        + list(RL_STATIC_GATE_FILES)
+        + hybrid_files
+        + eval_arena_files
+    )
 
 
 def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
@@ -167,7 +196,7 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
     total_hits = 0
     for path in files:
         prod = _production_lines(path)
-        by_prefix = {"j_": 0, "c_": 0, "v_": 0, "bl_": 0}
+        by_prefix = {"j_": 0, "c_": 0, "v_": 0, "bl_": 0, "tag_": 0}
         hits: list[tuple[int, str]] = []
         for lineno, text in prod:
             for m in KEY_RE.finditer(text):
@@ -176,6 +205,7 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
                 hits.append((lineno, m.group(0)))
                 total_hits += 1
         name = path.name
+        rel_posix = path.relative_to(REPO).as_posix()
         if name == "combat.rs":
             # j_ literals are allowed only inside has_order_sensitive_joker function body.
             body_start = None
@@ -212,10 +242,20 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
                     failures.append(f"boss.rs:{lineno} forbidden j_ literal: {lit}")
         else:
             for lineno, lit in hits:
-                if lit.startswith('"j_'):
+                if lit.startswith('"j_') and not (
+                    rel_posix
+                    in (
+                        "crates/balatro-infer/src/eval_arena/arena.rs",
+                        "crates/balatro-infer/src/eval_arena/metrics.rs",
+                    )
+                    and lit == '"j_"'
+                ):
                     failures.append(f"{name}:{lineno} forbidden j_ literal: {lit}")
         for lineno, lit in hits:
-            if lit.startswith(('"c_', '"v_')):
+            if lit.startswith(('"c_', '"v_')) and not (
+                rel_posix == "crates/balatro-infer/src/eval_arena/metrics.rs"
+                and lit == '"c_"'
+            ):
                 failures.append(f"{name}:{lineno} unexpected card/voucher literal: {lit}")
             if (
                 lit.startswith('"bl_')
@@ -224,6 +264,11 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
                 and not (name == "single.rs" and lit == '"bl_flint"')
             ):
                 failures.append(f"{name}:{lineno} unexpected boss literal: {lit}")
+            if lit.startswith('"tag_') and not (
+                rel_posix == "crates/balatro-infer/src/hybrid_env/reward.rs"
+                and lit in _REWARD_V2_HIGH_VALUE_TAG_ALLOWLIST
+            ):
+                failures.append(f"{name}:{lineno} unexpected tag literal: {lit}")
         rows.append(
             {
                 "file": str(path.relative_to(REPO)),
@@ -231,6 +276,7 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
                 "c_": by_prefix["c_"],
                 "v_": by_prefix["v_"],
                 "bl_": by_prefix["bl_"],
+                "tag_": by_prefix["tag_"],
                 "total": len(hits),
                 "hits": hits if len(hits) <= 8 else hits[:8] + [(-1, f"... +{len(hits)-8}")],
             }
@@ -255,6 +301,14 @@ def static_heuristic_gate() -> tuple[bool, dict[str, Any]]:
         "crates/balatro-infer/src/live_order.rs",
         "crates/balatro-infer/src/closed_loop.rs",
         "crates/balatro-infer/src/closed_loop_pool.rs",
+        "crates/balatro-infer/src/anytime_pimc.rs",
+        "crates/balatro-infer/src/env_common.rs",
+        "crates/balatro-infer/src/discard_subsets.rs",
+        "crates/balatro-infer/src/engine.rs",
+        "crates/balatro-core/src/action_map.rs",
+        "crates/balatro-core/src/public_reseed.rs",
+        "crates/balatro-infer/src/eval_arena/arena.rs",
+        "crates/balatro-infer/src/eval_arena/metrics.rs",
         "crates/balatro-infer/src/hybrid_env/single.rs",
         "crates/balatro-infer/src/hybrid_env/vec_pool.rs",
     ):
