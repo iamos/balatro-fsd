@@ -292,6 +292,7 @@ def build_pipeline_plan(
     preset: str = "v38c-auto",
     from_step: str = "grvc",
     gen_tag: str | None = None,
+    deck: str | None = None,
     parent_ckpt: str | Path | None = None,
     seeds_start: int | None = None,
     num_seeds: int | None = None,
@@ -350,6 +351,9 @@ def build_pipeline_plan(
     if ckpt_source is None or not str(ckpt_source).strip():
         raise ValueError("parent_ckpt/checkpoint must be non-empty")
     checkpoint_s = str(ckpt_source)
+    deck_s = str(deck if deck is not None else "b_red").strip()
+    if not deck_s:
+        raise ValueError("deck must be non-empty")
     device = _device_for_preset(preset_name, torch_module)
     if device not in ("mps", "cuda", "cpu"):
         raise ValueError(f"resolved unsupported device: {device!r}")
@@ -708,6 +712,7 @@ def build_pipeline_plan(
                 *direct_train_flags,
                 "--obs-version",
                 resolved_obs_version,
+                *(["--deck", deck_s] if deck is not None else []),
                 *warm_flags,
             ]
             train_cmd = _stage_cmd(
@@ -763,7 +768,7 @@ def build_pipeline_plan(
                 "--obs-version",
                 resolved_obs_version,
                 "--deck",
-                "b_red",
+                deck_s,
                 "--seed-prefix",
                 f"TOKEN_TRAIN_{rn.upper().replace('-', '_')}_",
                 "--device",
@@ -1122,6 +1127,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Entity-token observation layout propagated to training/converge stages.",
     )
     parser.add_argument(
+        "--deck",
+        default="b_red",
+        help="Deck/back key propagated to converge/training stages (default b_red).",
+    )
+    parser.add_argument(
         "--allow-v9-to-v10-warmstart",
         action="store_true",
         help=(
@@ -1317,6 +1327,7 @@ def main(argv: list[str] | None = None) -> int:
             parent_ckpt=args.parent_ckpt,
             run_name=args.run_name or "v38c",
             gen_tag=args.gen_tag,
+            deck=(args.deck if "deck" in explicit else None),
             preset=args.preset,
             from_step=args.from_step,
             seeds_start=(

@@ -159,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seeds-start", type=int, default=0)
     parser.add_argument("--num-seeds", type=int, default=50)
     parser.add_argument("--stake", type=int, default=8)
+    parser.add_argument(
+        "--deck",
+        default="b_red",
+        help="Deck/back key for both checkpoints (default b_red).",
+    )
     parser.add_argument("--max-steps", type=int, default=2000)
     parser.add_argument("--n-slots", type=int, default=8)
     parser.add_argument("--n-threads", type=int, default=4)
@@ -346,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
             seeds_start=int(args.seeds_start),
             num_seeds=int(args.num_seeds),
             stake=int(args.stake),
+            deck=str(args.deck),
             max_steps=int(args.max_steps),
             n_slots=int(args.n_slots),
             n_threads=int(args.n_threads),

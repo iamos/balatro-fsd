@@ -211,6 +211,8 @@ class TestCompareCheckpoints(unittest.TestCase):
         self.assertEqual(args.seed_prefix, "GOLD_BENCH_")
         self.assertEqual(args.seeds_start, 0)
         self.assertEqual(args.num_seeds, 50)
+        self.assertEqual(args.stake, 8)
+        self.assertEqual(args.deck, "b_red")
         self.assertEqual(args.device, "cpu")
         self.assertTrue(args.stop_on_win)
         self.assertFalse(args.promotion_gate)
@@ -222,6 +224,33 @@ class TestCompareCheckpoints(unittest.TestCase):
         self.assertEqual(args.two_stage_borderline_max_pp, 4.0)
         self.assertIsNone(args.exit_audit_json)
         self.assertIsNone(args.steering_report)
+
+    def test_deck_option_default_and_main_propagation(self) -> None:
+        parser = self.cmp.build_parser()
+        base = ["--baseline-ckpt", "a.pt", "--candidate-ckpt", "b.pt"]
+        self.assertEqual(parser.parse_args(base).deck, "b_red")
+        self.assertEqual(
+            parser.parse_args([*base, "--deck", "b_plasma"]).deck, "b_plasma"
+        )
+        for extra, expected in (([], "b_red"), (["--deck", "b_plasma"], "b_plasma")):
+            with mock.patch.object(
+                self.cmp, "evaluate_checkpoint", side_effect=RuntimeError("capture")
+            ) as eval_mock:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = self.cmp.main(
+                        [
+                            *base,
+                            "--seed-prefix",
+                            "TEST_CMP_",
+                            "--num-seeds",
+                            "2",
+                            *extra,
+                        ]
+                    )
+            self.assertEqual(rc, 2)
+            eval_mock.assert_called_once()
+            self.assertEqual(eval_mock.call_args.kwargs["deck"], expected)
 
     def test_diversity_four_metrics_and_tracker(self) -> None:
         summary = summarize_diversity({3: 3, 4: 1}, {1: 2, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1})
