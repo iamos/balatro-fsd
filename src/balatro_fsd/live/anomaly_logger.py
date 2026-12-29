@@ -190,7 +190,11 @@ def _summarize_public_jokers(jokers: Any) -> list[dict[str, Any]]:
     for index, item in enumerate(jokers):
         if isinstance(item, Mapping):
             raw_slot = item.get("slot", item.get("index", index))
-            slot = raw_slot if isinstance(raw_slot, int) and not isinstance(raw_slot, bool) else index
+            slot = (
+                raw_slot
+                if isinstance(raw_slot, int) and not isinstance(raw_slot, bool)
+                else index
+            )
             name = item.get("name") or item.get("key") or "unknown"
             entry: dict[str, Any] = {"slot": slot, "name": str(name)}
             if item.get("key") is not None and str(item.get("key")) != str(name):
@@ -569,7 +573,10 @@ class AsyncRunLogger:
                         try:
                             self._detector.start_new_run(str(deck), str(stake))
                         except Exception as exc:
-                            self._warn(f"detector start_new_run failed: {type(exc).__name__}: {exc}")
+                            self._warn(
+                                "detector start_new_run failed: "
+                                f"{type(exc).__name__}: {exc}"
+                            )
                     if self._enable_faulthandler:
                         self._ensure_faulthandler()
                 return path
@@ -663,7 +670,11 @@ class AsyncRunLogger:
                 return False
             payload = dict(record)
             if sync or str(payload.get("event") or "") in ("critical", "error", "session_end"):
-                if "event" in payload and str(payload.get("event")) in ("critical", "error", "session_end"):
+                if "event" in payload and str(payload.get("event")) in (
+                    "critical",
+                    "error",
+                    "session_end",
+                ):
                     return self._submit_sync("raw", payload)
                 if sync:
                     return self._submit_sync("raw", payload)
@@ -969,7 +980,9 @@ class AsyncRunLogger:
             if thread_name:
                 context["thread_name"] = thread_name
             text = message or (
-                f"unhandled exception: {exc_name}: {exc_msg}" if exc_msg else f"unhandled exception: {exc_name}"
+                f"unhandled exception: {exc_name}: {exc_msg}"
+                if exc_msg
+                else f"unhandled exception: {exc_name}"
             )
             return self.write_anomaly(
                 "critical",
@@ -1078,7 +1091,11 @@ class AsyncRunLogger:
             except Exception:
                 sig_name = str(signum)
             try:
-                stack_text = "".join(traceback.format_stack(frame)) if frame is not None else "".join(traceback.format_stack(limit=20))
+                stack_text = (
+                    "".join(traceback.format_stack(frame))
+                    if frame is not None
+                    else "".join(traceback.format_stack(limit=20))
+                )
             except Exception:
                 stack_text = ""
             self._clean_exit = False
@@ -1272,7 +1289,19 @@ class LiveAnomalyDetector:
     # ------------------------------------------------------------------
     # Dispatch helpers
     # ------------------------------------------------------------------
-    def _dispatch(self, event: str, severity: str, code: str, message: str, context: Mapping[str, Any], *, step: Any = None, ante: Any = None, round: Any = None, extra: Mapping[str, Any] | None = None) -> bool:
+    def _dispatch(
+        self,
+        event: str,
+        severity: str,
+        code: str,
+        message: str,
+        context: Mapping[str, Any],
+        *,
+        step: Any = None,
+        ante: Any = None,
+        round: Any = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> bool:
         fields: dict[str, Any] = {}
         if step is not None:
             fields["step"] = step
@@ -1519,7 +1548,9 @@ class LiveAnomalyDetector:
         if snapshot is not None or summary is not None:
             self.observe_public_state(snapshot, summary, step=step, ante=ante, round=round)
         step_val = _safe_int(step)
-        if step_val == SLOW_INFER_WARMUP_STEP or (step_val is None and step == SLOW_INFER_WARMUP_STEP):
+        if step_val == SLOW_INFER_WARMUP_STEP or (
+            step_val is None and step == SLOW_INFER_WARMUP_STEP
+        ):
             return False
         ms = _safe_float(infer_ms)
         if ms is None or ms <= SLOW_INFER_THRESHOLD_MS:
@@ -1639,7 +1670,9 @@ class LiveAnomalyDetector:
     # Sim2Live score drift
     # ------------------------------------------------------------------
     @staticmethod
-    def _snapshot_boss_info(snapshot: Mapping[str, Any] | None) -> tuple[str | None, str | None, bool]:
+    def _snapshot_boss_info(
+        snapshot: Mapping[str, Any] | None,
+    ) -> tuple[str | None, str | None, bool]:
         if not isinstance(snapshot, Mapping):
             return None, None, False
         key = snapshot.get("boss_key")
@@ -1957,7 +1990,12 @@ class LiveAnomalyDetector:
         if action is None:
             return "__none__"
         try:
-            return json.dumps(_json_safe(action), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return json.dumps(
+                _json_safe(action),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
         except Exception:
             return str(action)
 
@@ -2068,8 +2106,17 @@ class LiveAnomalyDetector:
     ) -> str | None:
         if snapshot is not None or summary is not None:
             self.observe_public_state(snapshot, summary, step=step, ante=ante, round=round)
-        error_text = str(error) if error is not None else (str(message) if message is not None else "")
-        class_text = str(error_class) if error_class is not None else type(error).__name__ if error is not None else "transport"
+        error_text = (
+            str(error)
+            if error is not None
+            else (str(message) if message is not None else "")
+        )
+        if error_class is not None:
+            class_text = str(error_class)
+        elif error is not None:
+            class_text = type(error).__name__
+        else:
+            class_text = "transport"
         is_timeout = (
             bool(timeout)
             if timeout is not None
@@ -2240,7 +2287,11 @@ class LiveAnomalyDetector:
                     traceback_text = ""
             else:
                 traceback_text = "".join(traceback.format_stack())
-        exc_name = getattr(exc_type, "__name__", str(exc_type)) if exc_type is not None else "Exception"
+        exc_name = (
+            getattr(exc_type, "__name__", str(exc_type))
+            if exc_type is not None
+            else "Exception"
+        )
         exc_msg = str(exc_value) if exc_value is not None else ""
         public_state = (
             dict(_json_safe(snapshot))
@@ -2284,7 +2335,11 @@ class LiveAnomalyDetector:
         if self._unclean_exit_recorded:
             return False
         self._unclean_exit_recorded = True
-        reason_text = str(reason) if reason is not None else "process exited without clean-exit flag"
+        reason_text = (
+            str(reason)
+            if reason is not None
+            else "process exited without clean-exit flag"
+        )
         public_state = (
             dict(_json_safe(snapshot))
             if isinstance(snapshot, Mapping)

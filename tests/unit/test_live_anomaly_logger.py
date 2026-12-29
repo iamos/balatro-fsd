@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from balatro_fsd.bridge.live_log_rotator import RECORD_FIELDS
 from balatro_fsd.live.anomaly_logger import (
     CODE_ACTION_DEADLOCK,
     CODE_CONSECUTIVE_TIMEOUT,
@@ -35,7 +36,6 @@ from balatro_fsd.live.anomaly_logger import (
     LiveAnomalyDetector,
     prepare_faulthandler_file,
 )
-from balatro_fsd.bridge.live_log_rotator import RECORD_FIELDS
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -168,7 +168,7 @@ class AsyncRunLoggerCoreTest(_TempLoggerCase):
                 )
                 try:
                     raise ValueError("kaboom")
-                except ValueError as exc:
+                except ValueError:
                     exc_info = sys.exc_info()
                     with contextlib.redirect_stderr(io.StringIO()):
                         sys.excepthook(*exc_info)
@@ -219,7 +219,14 @@ class AsyncRunLoggerCoreTest(_TempLoggerCase):
                 try:
                     raise RuntimeError("thread boom")
                 except RuntimeError as exc:
-                    args = threading.ExceptHookArgs((type(exc), exc, exc.__traceback__, threading.current_thread()))
+                    args = threading.ExceptHookArgs(
+                        (
+                            type(exc),
+                            exc,
+                            exc.__traceback__,
+                            threading.current_thread(),
+                        )
+                    )
                 threading.excepthook(args)
                 self.assertEqual(len(chained), 1)
                 records = _read_jsonl(path)
@@ -227,7 +234,10 @@ class AsyncRunLoggerCoreTest(_TempLoggerCase):
                 self.assertEqual(len(criticals), 1)
                 self.assertIn("RuntimeError: thread boom", criticals[0]["context"]["traceback"])
                 self.assertEqual(criticals[0]["context"]["last_public_state"]["ante"], 2)
-                self.assertEqual(criticals[0]["context"]["thread_name"], threading.current_thread().name)
+                self.assertEqual(
+                    criticals[0]["context"]["thread_name"],
+                    threading.current_thread().name,
+                )
             finally:
                 try:
                     logger.close()
@@ -318,7 +328,10 @@ class AsyncRunLoggerCoreTest(_TempLoggerCase):
                 self.assertIsNotNone(path)
                 self.assertTrue(fault_path.is_file())
                 self.assertTrue((log_dir / (FAULTHANDLER_LOG_NAME + ".1")).is_file())
-                self.assertEqual((log_dir / (FAULTHANDLER_LOG_NAME + ".1")).stat().st_size, FAULTHANDLER_MAX_BYTES + 1024)
+                self.assertEqual(
+                    (log_dir / (FAULTHANDLER_LOG_NAME + ".1")).stat().st_size,
+                    FAULTHANDLER_MAX_BYTES + 1024,
+                )
                 self.assertEqual(fault_path.stat().st_size, 0)
                 handle = logger._fault_handle
                 self.assertIsNotNone(handle)
@@ -672,7 +685,9 @@ class LiveAnomalyDetectorCodesTest(_TempLoggerCase):
         with tempfile.TemporaryDirectory() as tmp:
             logger, detector, path = self._make_logger(tmp)
             try:
-                detector.observe_public_state(snapshot={"ante": 3, "round": 4, "phase": "selecting_hand"})
+                detector.observe_public_state(
+                    snapshot={"ante": 3, "round": 4, "phase": "selecting_hand"}
+                )
                 # CONSECUTIVE_TIMEOUT: needs 2 consecutive timeouts; success resets.
                 self.assertIsNone(
                     detector.observe_transport_error(
@@ -707,7 +722,7 @@ class LiveAnomalyDetectorCodesTest(_TempLoggerCase):
                 # UNHANDLED_EXCEPTION
                 try:
                     raise RuntimeError("detector boom")
-                except RuntimeError as exc:
+                except RuntimeError:
                     exc_info = sys.exc_info()
                 self.assertTrue(detector.record_unhandled_exception(*exc_info))
                 # UNCLEAN_EXIT
