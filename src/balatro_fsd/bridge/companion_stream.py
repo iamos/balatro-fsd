@@ -349,6 +349,7 @@ class PlayerViewStreamReceiver:
         self._latest_source: str | None = None
         self._last_signature: bytes | None = None
         self._last_tcp_wall_ns: int | None = None
+        self._last_frame_monotonic: float | None = None
         self._fallback_reader: AtomicJsonFallbackReader | None = None
         if self.config.fallback_path is not None:
             self._fallback_reader = AtomicJsonFallbackReader(
@@ -385,6 +386,20 @@ class PlayerViewStreamReceiver:
     @property
     def fallback_reader(self) -> AtomicJsonFallbackReader | None:
         return self._fallback_reader
+
+    @property
+    def active_client_count(self) -> int:
+        return len(self._clients)
+
+    @property
+    def has_clients(self) -> bool:
+        return bool(self._clients)
+
+    def last_frame_age_s(self, now: float | None = None) -> float | None:
+        if self._last_frame_monotonic is None:
+            return None
+        current = time.monotonic() if now is None else float(now)
+        return max(0.0, current - self._last_frame_monotonic)
 
     def start(self) -> PlayerViewStreamReceiver:
         if self._started and not self._closed:
@@ -453,6 +468,7 @@ class PlayerViewStreamReceiver:
             self._stats.inc("frames_invalid")
             return False
         self._stats.inc("frames_received")
+        self._last_frame_monotonic = time.monotonic()
         self._reset_backoff()
         if signature == self._last_signature:
             return False

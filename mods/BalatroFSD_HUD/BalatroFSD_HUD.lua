@@ -21,6 +21,7 @@ HUD.VBS_FILE = "launch_agent.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
 HUD.MAX_JSON_BYTES = 131072
 HUD.POLL_INTERVAL_S = 0.20
+HUD.STATE_RELOAD_INTERVAL_S = 1.0
 HUD.STALE_TIMEOUT_S = 10.0
 HUD.HEARTBEAT_FRESH_S = 16.0
 HUD.LOCK_FRESH_S = 30.0
@@ -49,6 +50,10 @@ HUD.state = HUD.state or {
     paused = false,
     review_status = "idle",
     inference_ms = 0,
+    state_source = "exporter",
+    pacing_mode = "normal",
+    overlap_pimc_status = "off",
+    overlap_pimc_active = false,
     updated_at = 0,
 }
 
@@ -93,6 +98,7 @@ HUD._last_seen_step = -1
 HUD._mod_dir = nil
 HUD._state_file_sig = nil
 HUD._state_parsed_cache = nil
+HUD._state_last_reload_t = nil
 
 local function resolve_mod_dir()
     if HUD._mod_dir then
@@ -628,6 +634,7 @@ local function load_ui_prefs()
         local pacing = normalize_pacing(ctrl.pacing)
         if pacing ~= nil then
             HUD.control.pacing = pacing
+            HUD.state.pacing_mode = pacing
         elseif normalize_pacing(HUD.control.pacing) == nil then
             HUD.control.pacing = "normal"
         end
@@ -987,6 +994,13 @@ local function write_launch_vbs_from_config(
         "--exporter-port",
         string.format("%d", exporter_port),
     }
+    local live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
+    if live_overlap == nil then
+        live_overlap = true
+    end
+    if state_source == "exporter" and live_overlap then
+        args[#args + 1] = "--live-overlap-pimc"
+    end
     if auto_restart then
         args[#args + 1] = "--auto-restart"
         args[#args + 1] = "--repeat-last-run"
@@ -1152,6 +1166,13 @@ local function launch_agent(manual)
 
         local extra = " --state-source " .. state_source
             .. string.format(" --exporter-port %d", exporter_port)
+        local live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
+        if live_overlap == nil then
+            live_overlap = true
+        end
+        if state_source == "exporter" and live_overlap then
+            extra = extra .. " --live-overlap-pimc"
+        end
         if auto_restart then
             extra = extra .. " --auto-restart --repeat-last-run"
         else
@@ -1389,13 +1410,18 @@ local function poll_state_file()
     local ok = pcall(function()
         local state_path = file_path(HUD.STATE_FILE)
         local sig = file_signature(state_path, HUD.STATE_FILE)
+        local last_reload = HUD._state_last_reload_t
+        local force_reload = last_reload == nil
+            or (now - last_reload) > HUD.STATE_RELOAD_INTERVAL_S
         local parsed = nil
-        if sig ~= nil
+        if not force_reload
+            and sig ~= nil
             and HUD._state_file_sig == sig
             and type(HUD._state_parsed_cache) == "table"
         then
             parsed = HUD._state_parsed_cache
         else
+            HUD._state_last_reload_t = now
             parsed = read_json_file(HUD.STATE_FILE)
             if type(parsed) == "table" then
                 HUD._state_file_sig = sig
@@ -1438,6 +1464,26 @@ local function poll_state_file()
         HUD.state.wins = math.floor(finite_number(parsed.wins, 0, 0, 1000000000))
         HUD.state.losses = math.floor(finite_number(parsed.losses, 0, 0, 1000000000))
         HUD.state.inference_ms = finite_number(parsed.inference_ms, 0, 0, 10000000)
+        local source_raw = tostring(parsed.state_source or HUD.state.state_source or "exporter"):lower()
+        if source_raw ~= "exporter" and source_raw ~= "balatrobot" then
+            source_raw = "exporter"
+        end
+        HUD.state.state_source = source_raw
+        local parsed_pacing = normalize_pacing(parsed.pacing_mode)
+            or normalize_pacing(parsed.pacing)
+        if parsed_pacing ~= nil then
+            HUD.state.pacing_mode = parsed_pacing
+        else
+            HUD.state.pacing_mode = normalize_pacing(HUD.state.pacing_mode)
+                or normalize_pacing(HUD.control.pacing)
+                or "normal"
+        end
+        HUD.state.overlap_pimc_status = tostring(
+            parsed.overlap_pimc_status or HUD.state.overlap_pimc_status or "off"
+        )
+        if type(parsed.overlap_pimc_active) == "boolean" then
+            HUD.state.overlap_pimc_active = parsed.overlap_pimc_active
+        end
         HUD.state.updated_at = updated_at
         if type(parsed.auto_restart) == "boolean" then
             HUD.state.auto_restart = parsed.auto_restart
@@ -1565,6 +1611,85 @@ local function status_color(status)
     return 0.92, 0.32, 0.32
 end
 
+local function build_display_lines()
+    local status = tostring(HUD.state.status or "DISCONNECTED")
+    if HUD.control.paused and status == "RUNNING" then
+        status = "PAUSED"
+    end
+    local review_label = review_status_label(HUD.state.review_status)
+    local status_line = status
+    if review_label then
+        status_line = status_line .. "  ·  " .. review_label
+    end
+    local p_win = HUD.state.p_win
+    local pwin_value = (type(p_win) == "number")
+        and string.format("%.0f%%", p_win * 100.0)
+        or "--"
+    local pwin_str = "Win " .. pwin_value
+    local pacing = normalize_pacing(HUD.state.pacing_mode)
+        or normalize_pacing(HUD.control.pacing)
+        or "normal"
+    local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
+    local source_name = (HUD.state.state_source == "balatrobot") and "BalatroBot" or "Exporter"
+    local overlap_raw = tostring(HUD.state.overlap_pimc_status or "off"):lower()
+    local overlap_str = "Overlap PIMC OFF"
+    if HUD.state.overlap_pimc_active == true then
+        overlap_str = "Overlap PIMC ON"
+    elseif overlap_raw ~= "" and overlap_raw ~= "off" then
+        overlap_str = "Overlap PIMC " .. overlap_raw:upper()
+    end
+    local wl_str = string.format(
+        "W%d/L%d",
+        tonumber(HUD.state.wins) or 0,
+        tonumber(HUD.state.losses) or 0
+    )
+    local ante_round_str = string.format(
+        "A%d R%d",
+        tonumber(HUD.state.ante) or 1,
+        tonumber(HUD.state.round) or 0
+    )
+    local auto_flag = (HUD.control.auto_restart or HUD.state.auto_restart) and "ON" or "OFF"
+    local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
+    local meta_line = string.format(
+        "%s  ·  %s  ·  %s  ·  Auto:%s  ·  %s",
+        wl_str,
+        ante_round_str,
+        pacing_str,
+        auto_flag,
+        infer_str
+    )
+    local source_line = string.format("Source %s  ·  %s", source_name, overlap_str)
+    local shortcuts = "[F6] Mode  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
+    local overlap_short = tostring(overlap_str):gsub("Overlap PIMC ", "")
+    local compact_txt = string.format(
+        "%s  |  %s  |  %s  |  %s %s  |  %s %s",
+        status,
+        pwin_str,
+        pacing_str,
+        wl_str,
+        ante_round_str,
+        source_name,
+        overlap_short
+    )
+    if review_label then
+        compact_txt = compact_txt .. "  |  " .. review_label
+    end
+    return {
+        status = status,
+        status_line = status_line,
+        pwin_str = pwin_str,
+        pwin_value = pwin_value,
+        pacing_str = pacing_str,
+        source_line = source_line,
+        meta_line = meta_line,
+        shortcuts = shortcuts,
+        compact_txt = compact_txt,
+        wl_str = wl_str,
+        ante_round_str = ante_round_str,
+    }
+end
+HUD._build_display_lines = build_display_lines
+
 local function draw_hud()
     pcall(function()
         if not (love and love.graphics) then
@@ -1580,77 +1705,35 @@ local function draw_hud()
         local pad_x = 12
         local pad_y = 9
 
-        local status = tostring(HUD.state.status or "DISCONNECTED")
-        if HUD.control.paused and status == "RUNNING" then
-            status = "PAUSED"
-        end
+        local lines = build_display_lines()
+        local status = lines.status
         local sr, sg, sb = status_color(status)
         local p_win = HUD.state.p_win
-        local pwin_str = (type(p_win) == "number") and string.format("%.0f%%", p_win * 100.0) or "--"
-        local auto_flag = (HUD.control.auto_restart or HUD.state.auto_restart) and "ON" or "OFF"
-        local wl_str = string.format("W%d/L%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
-        local act_label = truncate(HUD.state.action_label or HUD.state.last_action, 32)
-        local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
-        local pacing = normalize_pacing(HUD.control.pacing) or "normal"
-        local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
-        local review_label = review_status_label(HUD.state.review_status)
-        local compact_txt = string.format(
-            "%s  |  %s  |  %s  |  %s",
-            status,
-            pwin_str,
-            pacing_str,
-            truncate(act_label, 24)
-        )
-        if review_label then
-            compact_txt = compact_txt .. "  |  " .. review_label
-        end
-        local meta_line = string.format(
-            "%s  ·  A%d R%d  ·  %s  ·  Auto:%s  ·  %s",
-            wl_str,
-            tonumber(HUD.state.ante) or 1,
-            tonumber(HUD.state.round) or 0,
-            infer_str,
-            auto_flag,
-            pacing_str
-        )
-        if review_label then
-            meta_line = meta_line .. "  ·  " .. review_label
-        end
-
+        local pwin_str = lines.pwin_str
+        local compact_txt = lines.compact_txt
+        local meta_line = lines.meta_line
+        local source_line = lines.source_line
+        local shortcuts = lines.shortcuts
         local w, h
         if HUD.ui.compact then
             local pill_w = text_width(prev_font, compact_txt) + pad_x * 2 + 12
             w = math.min(math.max(220, pill_w), math.max(220, sw - 20))
             h = lh + pad_y * 2
         else
-            local cand_parts = {}
-            for i = 1, math.min(2, #(HUD.state.top_candidates or {})) do
-                local c = HUD.state.top_candidates[i]
-                if type(c) == "table" and c.label then
-                    cand_parts[#cand_parts + 1] = string.format(
-                        "%s %.0f%%",
-                        truncate(c.label, 18),
-                        (tonumber(c.prob) or 0) * 100.0
-                    )
-                end
-            end
-            local cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
-            local footer_line = "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
-            local act_line = "Now: " .. act_label
-            local header_w = text_width(prev_font, status) + 28 + text_width(prev_font, "Win " .. pwin_str) + 18
-
+            local header_w = text_width(prev_font, lines.status_line)
+                + 28
+                + text_width(prev_font, pwin_str)
+                + 18
             local max_w = math.max(
                 header_w,
-                text_width(prev_font, act_line),
-                text_width(prev_font, cand_line),
                 text_width(prev_font, meta_line),
-                text_width(prev_font, footer_line)
+                text_width(prev_font, source_line),
+                text_width(prev_font, shortcuts)
             )
-
             w = math.min(math.max(300, max_w + pad_x * 2 + 8), math.max(300, sw - 20))
-            -- Minimal panel: header + bar + act + cand + meta + footer
-            -- (no recent-action ghost/residue feed).
-            h = pad_y * 2 + lh + 10 + lh + lh + lh + lh + 10
+            -- Modern minimal panel: status/p_win/bar, W-L/A-R/pacing meta,
+            -- source/overlap line, shortcut footer (no ghost/action feed).
+            h = pad_y * 2 + lh + 2 + 6 + 8 + lh + 2 + lh + 2 + lh
         end
 
         if type(HUD.ui.x) ~= "number" then
@@ -1679,24 +1762,24 @@ local function draw_hud()
         lg.rectangle("line", x, y, w, h, 10, 10)
 
         if HUD.ui.compact then
-            -- Slim single-line pill: status dot + status + Win% + Pacing + current action
+            -- Slim single-line pill: status/review, p_win, pacing, W/L A/R, source/overlap
             lg.setColor(sr, sg, sb, 1.0)
             lg.circle("fill", x + pad_x + 4, y + h * 0.5, 4.5)
             lg.setColor(0.95, 0.97, 1.0, 1.0)
             lg.print(compact_txt, x + pad_x + 14, y + pad_y)
         else
             local cy = y + pad_y
-            -- Header status pill
-            local pill_w = text_width(prev_font, status) + 18
+            -- Header status pill (includes minimal review_status label)
+            local pill_w = text_width(prev_font, lines.status_line) + 18
             local pill_h = lh
             lg.setColor(sr, sg, sb, 0.24)
             lg.rectangle("fill", x + pad_x, cy - 1, pill_w, pill_h, 6, 6)
             lg.setColor(sr, sg, sb, 0.95)
             lg.setLineWidth(1.2)
             lg.rectangle("line", x + pad_x, cy - 1, pill_w, pill_h, 6, 6)
-            lg.print(status, x + pad_x + 9, cy)
+            lg.print(lines.status_line, x + pad_x + 9, cy)
 
-            local win_txt = "Win " .. pwin_str
+            local win_txt = pwin_str
             local wr, wg, wb = win_bar_color(p_win)
             lg.setColor(wr, wg, wb, 1.0)
             lg.print(win_txt, x + w - text_width(prev_font, win_txt) - pad_x, cy)
@@ -1712,38 +1795,21 @@ local function draw_hud()
                 lg.setColor(wr, wg, wb, 0.95)
                 lg.rectangle("fill", x + pad_x, cy, bar_w * frac, bar_h, 3, 3)
             end
-            cy = cy + bar_h + 6
+            cy = cy + bar_h + 8
 
-            -- Current action
-            lg.setColor(0.96, 0.98, 1.0, 1.0)
-            lg.print("Now: " .. act_label, x + pad_x, cy)
-            cy = cy + lh
-
-            -- Top-2 candidates
-            local cand_parts = {}
-            for i = 1, math.min(2, #(HUD.state.top_candidates or {})) do
-                local c = HUD.state.top_candidates[i]
-                if type(c) == "table" and c.label then
-                    cand_parts[#cand_parts + 1] = string.format(
-                        "%s %.0f%%",
-                        truncate(c.label, 18),
-                        (tonumber(c.prob) or 0) * 100.0
-                    )
-                end
-            end
-            local cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
-            lg.setColor(0.74, 0.85, 0.98, 0.95)
-            lg.print(cand_line, x + pad_x, cy)
-            cy = cy + lh
-
-            -- Meta line (includes Pacing Normal/Turbo and minimal review_status)
-            lg.setColor(0.78, 0.84, 0.92, 0.88)
-            lg.print(meta_line, x + pad_x, cy + 2)
+            -- Meta line: accurate W/L, Ante/Round, Pacing, auto flag, latency
+            lg.setColor(0.78, 0.84, 0.92, 0.92)
+            lg.print(meta_line, x + pad_x, cy)
             cy = cy + lh + 2
 
-            -- Footer hint
+            -- Source/engine line: state source + overlap PIMC active state
+            lg.setColor(0.74, 0.85, 0.98, 0.95)
+            lg.print(source_line, x + pad_x, cy)
+            cy = cy + lh + 2
+
+            -- Footer shortcuts
             lg.setColor(0.60, 0.68, 0.78, 0.86)
-            lg.print("[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run", x + pad_x, cy)
+            lg.print(shortcuts, x + pad_x, cy)
         end
 
         if prev_font then
@@ -1761,6 +1827,7 @@ local function handle_keypressed(key)
             end
             local cur = normalize_pacing(HUD.control.pacing) or "normal"
             HUD.control.pacing = (cur == "turbo") and "normal" or "turbo"
+            HUD.state.pacing_mode = HUD.control.pacing
             write_control_file()
         elseif key == "f7" then
             HUD.ui.compact = not HUD.ui.compact

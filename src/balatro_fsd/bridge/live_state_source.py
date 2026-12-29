@@ -16,6 +16,7 @@ is read.
 
 from __future__ import annotations
 
+import copy
 import os
 import time
 from collections.abc import Callable, Mapping
@@ -36,6 +37,7 @@ STATE_SOURCE_EXPORTER = "exporter"
 STATE_SOURCES = (STATE_SOURCE_BALATROBOT, STATE_SOURCE_EXPORTER)
 EXPORTER_FALLBACK_FILENAME = "fsd_player_view.json"
 EXPORTER_FRESHNESS_CACHE_S = 2.0
+EXPORTER_ROUND_EVAL_FAST_POLL_S = 0.05
 
 # Public PlayerView phase -> raw gamestate-like uppercase state used by the
 # agent loop (MENU/UNKNOWN handling, packaging, and terminal detection).
@@ -61,6 +63,9 @@ _RAW_TO_EXPORTER_PHASE.update(
         "BUFFOON_PACK": "pack_opening",
         "GAME_WON": "game_over",
     }
+)
+_ACTIVE_EXPORTER_PHASES = frozenset(
+    {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
 )
 # Coarse public progression order inside one ante/round. pack_opening shares
 # rank with shop so a valid pack session is never rejected as regressing shop.
@@ -156,10 +161,70 @@ def _optional_state_int(value: Any) -> int | None:
     return None
 
 
+def _optional_state_hands_left(
+    view: Mapping[str, Any] | None, snapshot: Mapping[str, Any] | None = None
+) -> int | None:
+    if isinstance(snapshot, Mapping):
+        hands = _optional_state_int(snapshot.get("hands_left"))
+        if hands is not None:
+            return hands
+    if isinstance(view, Mapping):
+        for candidate in (
+            view.get("current_round"),
+            (view.get("game") or {}).get("current_round")
+            if isinstance(view.get("game"), Mapping)
+            else None,
+        ):
+            if isinstance(candidate, Mapping):
+                hands = _optional_state_int(candidate.get("hands_left"))
+                if hands is not None:
+                    return hands
+        hands = _optional_state_int(view.get("hands_left"))
+        if hands is not None:
+            return hands
+    return None
+
+
+def exporter_game_over_is_nonterminal(
+    view: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when a phase=game_over exporter view carries non-terminal evidence.
+
+    Rejects transient false game_over snapshots with hands_left > 0, an explicit
+    ``fsd_meta.terminal_state == false`` marker, or a raw state other than
+    GAME_OVER/GAME_WON. Missing fields preserve legacy/backwards compatibility.
+    """
+    if not isinstance(view, Mapping):
+        if isinstance(snapshot, Mapping):
+            if str(snapshot.get("phase") or "") != "game_over":
+                return False
+            hands = _optional_state_int(snapshot.get("hands_left"))
+            return hands is not None and hands > 0
+        return False
+    phase = str(view.get("phase") or "")
+    if not phase and isinstance(snapshot, Mapping):
+        phase = str(snapshot.get("phase") or "")
+    if phase != "game_over":
+        return False
+    hands = _optional_state_hands_left(view, snapshot)
+    if hands is not None and hands > 0:
+        return True
+    meta = view.get("fsd_meta")
+    if isinstance(meta, Mapping) and meta.get("terminal_state") is False:
+        return True
+    raw_state = str(view.get("state") or view.get("raw_state") or "").strip().upper()
+    if raw_state and raw_state not in ("GAME_OVER", "GAME_WON"):
+        return True
+    return False
+
+
 def _exporter_state_freshness(
     view: Mapping[str, Any], snapshot: Mapping[str, Any]
 ) -> tuple[int | None, int | None, int, str]:
-    phase = str(view.get("phase") or snapshot.get("phase") or "game_over")
+    phase = str(view.get("phase") or snapshot.get("phase") or "selecting_hand")
+    if phase == "game_over" and exporter_game_over_is_nonterminal(view, snapshot):
+        phase = "selecting_hand"
     game = view.get("game")
     game_map = game if isinstance(game, Mapping) else {}
     ante = _optional_state_int(snapshot.get("ante", game_map.get("ante")))
@@ -272,7 +337,9 @@ def exporter_view_to_gamestate(
     the current exporter) maps ``game_over`` to ``GAME_WON``; raw/legacy views
     without it are treated as ``GAME_OVER``.
     """
-    phase = str(view.get("phase") or snapshot.get("phase") or "game_over")
+    phase = str(view.get("phase") or snapshot.get("phase") or "selecting_hand")
+    if phase == "game_over" and exporter_game_over_is_nonterminal(view, snapshot):
+        phase = "selecting_hand"
     run = view.get("run")
     raw_won = bool(snapshot.get("won"))
     if isinstance(run, Mapping) and "won" in run:
@@ -341,6 +408,8 @@ class LiveStateSource:
         self._last_rpc_gamestate: dict[str, Any] | None = None
         self._last_rpc_at: float | None = None
         self._latest_player_view: dict[str, Any] | None = None
+        self._last_non_terminal_phase: str | None = None
+        self.suppressed_nonterminal_game_over_count = 0
         self.fallback_count = 0
         self.exporter_count = 0
         if self.state_source == STATE_SOURCE_EXPORTER:
@@ -387,15 +456,46 @@ class LiveStateSource:
     ) -> tuple[LiveStateSample | None, str | None, str | None]:
         if self._receiver is None:
             return None, self._receiver_error or "exporter receiver is not started", None
+        replay_cached_round_eval = False
+        cached_view = self._latest_player_view
+        cached_round_eval = (
+            isinstance(cached_view, Mapping)
+            and str(cached_view.get("phase") or "") == "round_eval"
+        )
         try:
-            view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
+            if cached_round_eval:
+                # Round-eval screen: avoid a blocking 1s receive timeout when the
+                # animation is playing. Poll briefly for fresh readiness edges and
+                # otherwise reuse the cached public round_eval view (cash_out is
+                # still gated by round_eval_ready / settle guards).
+                view = self._receiver.receive(timeout=0.0)
+                if view is None:
+                    grace = min(
+                        max(0.0, self.exporter_receive_timeout_s),
+                        EXPORTER_ROUND_EVAL_FAST_POLL_S,
+                    )
+                    if grace > 0.0:
+                        view = self._receiver.receive(timeout=grace)
+                if view is None:
+                    view = copy.deepcopy(dict(cached_view))
+                    replay_cached_round_eval = True
+            else:
+                view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
         except Exception as exc:  # noqa: BLE001
             return None, f"{type(exc).__name__}: {exc}", None
         if view is None:
             return None, "no new PlayerView received before timeout", None
         source_kind = getattr(self._receiver, "last_source", None)
+        if replay_cached_round_eval:
+            source_kind = "tcp"
         if source_kind not in ("tcp", "file"):
             source_kind = "unknown"
+        if isinstance(view, Mapping) and exporter_game_over_is_nonterminal(view):
+            fallback_phase = self._last_non_terminal_phase or "selecting_hand"
+            repaired_view = dict(view)
+            repaired_view["phase"] = fallback_phase
+            self.suppressed_nonterminal_game_over_count += 1
+            view = repaired_view
         try:
             snapshot, mask = self._adapter.translate(view)
         except Exception as exc:  # noqa: BLE001
@@ -403,6 +503,9 @@ class LiveStateSource:
         gamestate = exporter_view_to_gamestate(view, snapshot)
         view_copy = dict(view) if isinstance(view, Mapping) else {}
         fsd_meta = extract_fsd_meta(view_copy)
+        snapshot_phase = str(snapshot.get("phase") or "")
+        if snapshot_phase in _ACTIVE_EXPORTER_PHASES:
+            self._last_non_terminal_phase = snapshot_phase
         return (
             LiveStateSample(
                 gamestate=gamestate,

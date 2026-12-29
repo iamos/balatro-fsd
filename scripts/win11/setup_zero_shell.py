@@ -77,6 +77,7 @@ def build_hud_config(
     auto_log_rotate: bool = True,
     state_source: str = "exporter",
     exporter_port: int = 47830,
+    live_overlap_pimc: bool = True,
 ) -> dict[str, Any]:
     """Build the canonical ``fsd_hud_config.json`` dictionary."""
     repo = Path(repo_dir).resolve()
@@ -102,6 +103,7 @@ def build_hud_config(
         "auto_log_rotate": bool(auto_log_rotate),
         "state_source": normalized_state_source,
         "exporter_port": port,
+        "live_overlap_pimc": bool(live_overlap_pimc),
     }
 
 
@@ -193,6 +195,10 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
         "--exporter-port",
         str(exporter_port),
     ]
+    if state_source == "exporter" and _coerce_bool(
+        config.get("live_overlap_pimc"), True
+    ):
+        args.append("--live-overlap-pimc")
     if auto_restart:
         args.append("--auto-restart")
         args.append("--repeat-last-run")
@@ -328,6 +334,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=47830,
         help="Loopback TCP port for the exporter receiver when state-source=exporter.",
     )
+    parser.add_argument(
+        "--live-overlap-pimc",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Pass --live-overlap-pimc when state-source=exporter "
+            "(default: true; use --no-live-overlap-pimc to opt out)."
+        ),
+    )
     return parser
 
 
@@ -351,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
         auto_log_rotate=args.auto_log_rotate,
         state_source=args.state_source,
         exporter_port=args.exporter_port,
+        live_overlap_pimc=args.live_overlap_pimc,
     )
     config_path = install_zero_shell(repo_dir, target_dir, config)
     print(f"[zero-shell] Installed BalatroFSD_HUD to {target_dir}")

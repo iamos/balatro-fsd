@@ -118,6 +118,7 @@ E._phase_cache_states = nil
 E._phase_cache_state = nil
 E._phase_cache_phase = nil
 E._phase_cache_valid = false
+E._last_non_terminal_phase = nil
 E._deck_cache_key = nil
 E._deck_cache_value = nil
 E._hands_cache_key = nil
@@ -1438,19 +1439,58 @@ local PHASE_BY_STATE = {
     BUFFOON_PACK = "pack_opening",
     GAME_OVER = "game_over",
     GAME_WON = "game_over",
-    MENU = "game_over",
-    UNKNOWN = "game_over",
     blind_select = "blind_select",
     selecting_hand = "selecting_hand",
     round_eval = "round_eval",
     shop = "shop",
     pack_opening = "pack_opening",
-    game_over = "game_over",
 }
 
+local DEFAULT_ACTIVE_PHASE = "selecting_hand"
+E.DEFAULT_ACTIVE_PHASE = DEFAULT_ACTIVE_PHASE
+
+local TERMINAL_STATE_NAMES = {
+    GAME_OVER = true,
+    GAME_WON = true,
+}
+
+local function resolve_state_name(g)
+    local state_name = nil
+    if is_table(g) and is_table(g.STATES) then
+        for name, value in pairs(g.STATES) do
+            if value == g.STATE then
+                state_name = name
+                break
+            end
+        end
+    end
+    if state_name == nil and is_table(g) and type(g.STATE) == "string" then
+        state_name = g.STATE
+    end
+    return state_name
+end
+
+local function is_terminal_state(g, state_name)
+    if not is_table(g) or type(state_name) ~= "string" then
+        return false
+    end
+    local upper = state_name:upper()
+    if not TERMINAL_STATE_NAMES[upper] then
+        return false
+    end
+    if is_table(g.STATES) and g.STATES[upper] ~= nil then
+        return g.STATE == g.STATES[upper]
+    end
+    return type(g.STATE) == "string" and g.STATE:upper() == upper
+end
+
+-- Only the real terminal GoLatro states (GAME_OVER / GAME_WON) may ever emit
+-- phase="game_over". Transient hand/round/tarot states (HAND_PLAYED,
+-- DRAW_TO_HAND, NEW_ROUND, PLAY_TAROT, ...), MENU, UNKNOWN and any unrecognized
+-- state resolve to the last known active phase, falling back to selecting_hand.
 local function current_phase(g)
     if not is_table(g) then
-        return "game_over"
+        return E._last_non_terminal_phase or DEFAULT_ACTIVE_PHASE
     end
     if E._phase_cache_valid
         and E._phase_cache_states == g.STATES
@@ -1459,24 +1499,25 @@ local function current_phase(g)
     then
         return E._phase_cache_phase
     end
-    local state_name = nil
-    if is_table(g.STATES) then
-        for name, value in pairs(g.STATES) do
-            if value == g.STATE then
-                state_name = name
-                break
-            end
+    local state_name = resolve_state_name(g)
+    local phase = nil
+    if is_terminal_state(g, state_name) then
+        phase = "game_over"
+    else
+        local mapped = nil
+        if type(state_name) == "string" then
+            mapped = PHASE_BY_STATE[state_name]
+                or PHASE_BY_STATE[state_name:upper()]
+                or PHASE_BY_STATE[state_name:lower()]
+        end
+        if mapped ~= nil and mapped ~= "game_over" then
+            phase = mapped
+        else
+            phase = E._last_non_terminal_phase or DEFAULT_ACTIVE_PHASE
         end
     end
-    if state_name == nil and type(g.STATE) == "string" then
-        state_name = g.STATE
-    end
-    local phase = "game_over"
-    if type(state_name) == "string" then
-        phase = PHASE_BY_STATE[state_name]
-            or PHASE_BY_STATE[state_name:upper()]
-            or PHASE_BY_STATE[state_name:lower()]
-            or "game_over"
+    if phase ~= "game_over" then
+        E._last_non_terminal_phase = phase
     end
     E._phase_cache_states = g.STATES
     E._phase_cache_state = g.STATE
@@ -2910,6 +2951,7 @@ local function build_fsd_meta(g, phase, now)
     meta.hand_cards_n = finite_or(readiness.hand_cards_n, 0)
     meta.joker_cards_n = finite_or(readiness.joker_cards_n, 0)
     meta.round_eval_ready = readiness.round_eval_ready == true
+    meta.terminal_state = phase == "game_over"
     return meta
 end
 
@@ -3233,6 +3275,7 @@ function E.reset_transport()
     E._cached_state_key = nil
     E._cached_phase = nil
     E._phase_cache_valid = false
+    E._last_non_terminal_phase = nil
     E._prev_phase_ready = nil
     E._prev_anim_idle = nil
     E._pending_urgent_edge = false
@@ -3801,7 +3844,7 @@ end
 
 local function export_document(root, now)
     local view = E.serialize_player_view(root, now)
-    local phase = type(view.phase) == "string" and view.phase or "game_over"
+    local phase = type(view.phase) == "string" and view.phase or current_phase(root)
     local game = is_table(view.game) and view.game or {}
     local state_key = tostring(phase)
         .. "|" .. tostring(game.ante or 0)
@@ -4216,6 +4259,8 @@ function E.reset()
     E._pacing_last_read_at = nil
     E._pacing_io_opens = 0
     E._pacing_last_error = nil
+    E._phase_cache_valid = false
+    E._last_non_terminal_phase = nil
     E._prev_phase_ready = nil
     E._prev_anim_idle = nil
     E._pending_urgent_edge = false

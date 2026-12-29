@@ -170,6 +170,7 @@ FSD_META_KEYS = (
     "hand_cards_n",
     "joker_cards_n",
     "round_eval_ready",
+    "terminal_state",
 )
 
 
