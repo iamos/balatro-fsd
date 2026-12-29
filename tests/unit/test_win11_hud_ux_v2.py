@@ -68,6 +68,7 @@ MOCK_FILES = {{}}
 MOCK_WRITES = {{}}
 MOCK_TEXT = {{}}
 MOCK_RECTS = {{}}
+MOCK_CIRCLES = {{}}
 MOCK_UNDERLYING_PRESSES = {{}}
 MOCK_UNDERLYING_RELEASES = {{}}
 MOCK_UNDERLYING_KEYS = {{}}
@@ -183,7 +184,18 @@ love = {{
         a = CUR_A,
       }}
     end,
-    circle = function() end,
+    circle = function(mode, cx, cy, radius)
+      MOCK_CIRCLES[#MOCK_CIRCLES + 1] = {{
+        mode = tostring(mode),
+        x = cx,
+        y = cy,
+        r = radius,
+        red = CUR_R,
+        green = CUR_G,
+        blue = CUR_B,
+        alpha = CUR_A,
+      }}
+    end,
   }},
   update = function(dt) end,
   draw = function(...) end,
@@ -210,6 +222,7 @@ def _reset_mock(lua: Any) -> None:
     for name in (
         "MOCK_TEXT",
         "MOCK_RECTS",
+        "MOCK_CIRCLES",
         "MOCK_UNDERLYING_PRESSES",
         "MOCK_UNDERLYING_RELEASES",
         "MOCK_UNDERLYING_KEYS",
@@ -290,6 +303,41 @@ def _buttons(lua: Any) -> list[dict[str, Any]]:
 
 def _button_map(lua: Any) -> dict[str, dict[str, Any]]:
     return {button["key"]: button for button in _buttons(lua)}
+
+
+def _rects(lua: Any) -> list[dict[str, Any]]:
+    table = lua.globals().MOCK_RECTS
+    out: list[dict[str, Any]] = []
+    for index in range(1, len(table) + 1):
+        row = table[index]
+        out.append(
+            {
+                "mode": str(row["mode"]),
+                "x": float(row["x"]),
+                "y": float(row["y"]),
+                "w": float(row["w"]),
+                "h": float(row["h"]),
+                "a": float(row["a"]),
+            }
+        )
+    return out
+
+
+def _circles(lua: Any) -> list[dict[str, Any]]:
+    table = lua.globals().MOCK_CIRCLES
+    out: list[dict[str, Any]] = []
+    for index in range(1, len(table) + 1):
+        row = table[index]
+        out.append(
+            {
+                "mode": str(row["mode"]),
+                "x": float(row["x"]),
+                "y": float(row["y"]),
+                "r": float(row["r"]),
+                "alpha": float(row["alpha"]),
+            }
+        )
+    return out
 
 
 def _click(lua: Any, x: float, y: float, button: int = 1) -> None:
@@ -1211,6 +1259,253 @@ class Win11HudUxV2Test(unittest.TestCase):
                         button["x"] + 0.01,
                         f"sw={screen_w} overlap {prev['key']}->{button['key']}",
                     )
+
+    def test_topbar_center_x_pinned_across_status_win_variants_and_fixed_widths(self) -> None:
+        lua = _load_hud()
+        lua.globals().MOCK_SCREEN_W = 1280
+        _write_file(
+            lua,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        variants = [
+            ("THINKING", 0.42, "Play Flush", "play"),
+            ("PLAYING", 0.07, "Play Flush", "play"),
+            ("DWELL", 0.97, "Play Pair", "play"),
+            ("PAUSED", 0.65, "Play Flush", "play"),
+            ("WAITING", None, "-", "other"),
+            ("DISCONNECTED", 0.0, "Discard", "discard"),
+        ]
+        gauge_xs: set[float] = set()
+        win_xs: set[float] = set()
+        action_xs: set[float] = set()
+        f5_xs: set[float] = set()
+        badge_widths: set[float] = set()
+        for index, (status, p_win, action_label, action_kind) in enumerate(variants):
+            _set_state(
+                lua,
+                _base_state(
+                    status=status,
+                    p_win=p_win,
+                    action_label=action_label,
+                    action_kind=action_kind,
+                    top_candidates=[
+                        {"label": action_label, "prob": 0.7},
+                        {"label": "Other", "prob": 0.2},
+                    ],
+                    updated_at=WALL_NOW + index,
+                ),
+            )
+            _poll(lua, now_s=100.0 + index, wall=WALL_NOW + index)
+            _draw(lua, now_s=100.1 + index, wall=WALL_NOW + index)
+            rects = _rects(lua)
+            gauge = next(
+                r
+                for r in rects
+                if r["mode"] == "fill" and r["w"] == 40.0 and 10.0 <= r["h"] <= 16.0
+            )
+            gauge_xs.add(gauge["x"])
+            # Status pill rect is the leftmost component fill inside the bar.
+            pill = next(
+                r
+                for r in rects
+                if r["mode"] == "fill"
+                and r["w"] != 40.0
+                and abs(r["x"] - (float(lua.globals().BalatroFSD_HUD.ui.x) + 8.0)) <= 1e-6
+                and r["y"] > float(lua.globals().BalatroFSD_HUD.ui.y)
+            )
+            badge_widths.add(pill["w"])
+            f5 = _button_map(lua)["f5"]
+            f5_xs.add(f5["x"])
+            # Gap between left status badge and [F5] is 6px in default layout.
+            self.assertAlmostEqual(f5["x"] - (pill["x"] + pill["w"]), 6.0, places=3)
+            center = next(
+                t for t in _texts(lua) if t["text"].startswith("Win ")
+            )
+            win_xs.add(center["x"])
+            # Action text is pinned after the fixed-width Win field + "| ".
+            sep_idx = center["text"].find("|")
+            self.assertGreaterEqual(sep_idx, 8)
+            action_xs.add(center["x"] + (sep_idx + 2) * 8.0)
+        self.assertEqual(len(gauge_xs), 1, gauge_xs)
+        self.assertEqual(len(win_xs), 1, win_xs)
+        self.assertEqual(len(action_xs), 1, action_xs)
+        self.assertEqual(len(f5_xs), 1, f5_xs)
+        self.assertEqual(len(badge_widths), 1, badge_widths)
+        # Deterministic fixed-width Win field strings all reserve the same 8 chars.
+        padded = lua.eval(
+            """
+            function()
+              local a = BalatroFSD_HUD._format_fixed_win_label(nil, "42%")
+              local b = BalatroFSD_HUD._format_fixed_win_label(nil, "100%")
+              local c = BalatroFSD_HUD._format_fixed_win_label(nil, "--")
+              local d = BalatroFSD_HUD._format_fixed_win_label(nil, "7%")
+              return #a, #b, #c, #d
+            end
+            """
+        )()
+        self.assertEqual(list(padded), [8, 8, 8, 8])
+
+    def test_topbar_no_duplicate_thinking_dots_and_pulse_alpha(self) -> None:
+        lua = _load_hud()
+        lua.globals().MOCK_SCREEN_W = 1280
+        _write_file(
+            lua,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        _set_state(
+            lua,
+            _base_state(
+                status="THINKING",
+                action_label="Play Flush",
+                action_kind="play",
+                p_win=0.65,
+            ),
+        )
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        center_texts: list[str] = []
+        dot_alphas: list[float] = []
+        gauge_positions: set[tuple[float, float]] = set()
+        for offset in (0.1, 0.36, 0.9):
+            _draw(lua, now_s=100.0 + offset, wall=WALL_NOW)
+            texts = _texts(lua)
+            center = next(t for t in texts if t["text"].startswith("Win 65%"))
+            self.assertIn("Play Flush", center["text"])
+            self.assertNotIn("THINKING", center["text"])
+            self.assertNotIn("...", center["text"])
+            self.assertFalse(
+                any("THINKING." in t["text"] for t in texts),
+                [t["text"] for t in texts],
+            )
+            center_texts.append(center["text"])
+            circles = _circles(lua)
+            self.assertTrue(circles)
+            dot = circles[0]
+            expected = float(
+                lua.eval("BalatroFSD_HUD._thinking_dot_pulse_alpha")(100.0 + offset)
+            )
+            self.assertAlmostEqual(dot["alpha"], expected, places=4)
+            self.assertGreaterEqual(dot["alpha"], 0.35 - 1e-6)
+            self.assertLessEqual(dot["alpha"], 1.0 + 1e-6)
+            dot_alphas.append(dot["alpha"])
+            gauge = next(
+                r
+                for r in _rects(lua)
+                if r["mode"] == "fill" and r["w"] == 40.0 and 10.0 <= r["h"] <= 16.0
+            )
+            gauge_positions.add((gauge["x"], gauge["y"]))
+        # Text is identical across pulse frames and no duplicate dots appear.
+        self.assertEqual(len(set(center_texts)), 1, center_texts)
+        # Smooth sin pulse varies alpha while geometry stays pinned.
+        self.assertGreater(max(dot_alphas) - min(dot_alphas), 0.05)
+        self.assertEqual(len(gauge_positions), 1, gauge_positions)
+        # Exported pulse helper spans [0.35, 1.0] and is smooth/sin-based.
+        alpha_fn = lua.eval("BalatroFSD_HUD._thinking_dot_pulse_alpha")
+        low = float(alpha_fn(3.141592653589793 / 4.0))
+        high = float(alpha_fn(3.141592653589793 / 12.0))
+        self.assertAlmostEqual(low, 0.35, places=4)
+        self.assertAlmostEqual(high, 1.0, places=4)
+        self.assertEqual(float(alpha_fn(1.0, False)), 1.0)
+        # Non-THINKING states keep the dot fully opaque.
+        _set_state(
+            lua,
+            _base_state(
+                status="RUNNING",
+                action_label="Play Flush",
+                p_win=0.65,
+                updated_at=WALL_NOW + 1,
+            ),
+        )
+        _poll(lua, now_s=101.0, wall=WALL_NOW + 1)
+        _draw(lua, now_s=101.1, wall=WALL_NOW + 1)
+        self.assertEqual(len(_circles(lua)), 1)
+        self.assertAlmostEqual(_circles(lua)[0]["alpha"], 1.0, places=4)
+
+    def test_topbar_button_hitboxes_match_draw_geometry_and_spacing(self) -> None:
+        lua = _load_hud()
+        lua.globals().MOCK_SCREEN_W = 1280
+        _write_file(
+            lua,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        _set_state(lua, _base_state(status="RUNNING", p_win=0.42))
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        ui = lua.globals().BalatroFSD_HUD.ui
+        buttons = _buttons(lua)
+        self.assertEqual(
+            [b["key"] for b in buttons], ["f5", "f6", "f7", "f8", "f9", "f10"]
+        )
+        rects = _rects(lua)
+        # Every button hitbox matches its drawn fill+line rectangles exactly.
+        for button in buttons:
+            matches = [
+                r
+                for r in rects
+                if abs(r["x"] - button["x"]) <= 1e-6
+                and abs(r["y"] - button["y"]) <= 1e-6
+                and abs(r["w"] - button["w"]) <= 1e-6
+                and abs(r["h"] - button["h"]) <= 1e-6
+                and r["mode"] in ("fill", "line")
+            ]
+            self.assertGreaterEqual(len(matches), 2, button["key"])
+            # Button internal horizontal padding is MINI_BTN_PAD_X=7px (+2px extra).
+            label = next(t for t in _texts(lua) if t["text"] == button["label"])
+            self.assertAlmostEqual(label["x"] - button["x"], 7.0, places=3)
+        # Default top bar inner padding is 8px left/right and badge->[F5] gap is 6px.
+        pill = next(
+            r
+            for r in rects
+            if r["mode"] == "fill"
+            and r["w"] != 40.0
+            and abs(r["x"] - (float(ui.x) + 8.0)) <= 1e-6
+            and r["y"] > float(ui.y)
+        )
+        self.assertAlmostEqual(pill["x"] - float(ui.x), 8.0, places=3)
+        self.assertAlmostEqual(buttons[0]["x"] - (pill["x"] + pill["w"]), 6.0, places=3)
+        self.assertAlmostEqual(
+            buttons[-1]["x"] + buttons[-1]["w"], float(ui.x) + float(ui.w) - 8.0, places=3
+        )
+        # Right-side button gaps default to 6px.
+        for i in range(1, len(buttons) - 1):
+            gap = buttons[i + 1]["x"] - (buttons[i]["x"] + buttons[i]["w"])
+            self.assertAlmostEqual(gap, 6.0, places=3, msg=buttons[i]["key"])
+        # Hit-testing uses exact hitbox edges (corner inside triggers, just outside does not).
+        lua.globals().BalatroFSD_HUD.launch_agent = lua.eval(
+            "function(manual) MOCK_F10_EDGE = tostring(manual) end"
+        )
+        f10 = _button_map(lua)["f10"]
+        _reset_mock(lua)
+        love = lua.globals().love
+        love.mousepressed(f10["x"] - 0.5, f10["y"] + f10["h"] * 0.5, 1)
+        love.mousereleased(f10["x"] - 0.5, f10["y"] + f10["h"] * 0.5, 1)
+        self.assertIsNone(lua.eval("MOCK_F10_EDGE"))
+        love.mousepressed(f10["x"] + 0.01, f10["y"] + 0.01, 1)
+        love.mousereleased(f10["x"] + 0.01, f10["y"] + 0.01, 1)
+        self.assertEqual(str(lua.eval("MOCK_F10_EDGE")), "true")
+
+        # Narrow window tightens right button gap to the 3px clamp minimum.
+        lua_narrow = _load_hud()
+        lua_narrow.globals().MOCK_SCREEN_W = 1100
+        _write_file(
+            lua_narrow,
+            CONTROL_PATH,
+            json.dumps({"compact": True, "pacing": "normal", "seq": 1}),
+        )
+        _set_state(lua_narrow, _base_state(status="RUNNING", p_win=0.42))
+        _poll(lua_narrow, now_s=100.0, wall=WALL_NOW)
+        _draw(lua_narrow, now_s=100.1, wall=WALL_NOW)
+        narrow_buttons = _buttons(lua_narrow)
+        gaps = [
+            narrow_buttons[i + 1]["x"] - (narrow_buttons[i]["x"] + narrow_buttons[i]["w"])
+            for i in range(1, len(narrow_buttons) - 1)
+        ]
+        self.assertTrue(gaps)
+        for gap in gaps:
+            self.assertGreaterEqual(gap, 3.0 - 1e-6)
+            self.assertAlmostEqual(gap, 3.0, places=3)
 
     def test_mini_bar_dynamic_anchors_and_nil_fallback(self) -> None:
         # In-game with G.HUD, G.jokers, G.consumeables tile coords.
