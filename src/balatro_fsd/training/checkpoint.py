@@ -1145,6 +1145,7 @@ _STRICT_BOOL_CONFIG_KEYS: tuple[str, ...] = (
     "use_p_win_head",
     "use_mean_pool_readout_skip",
     "use_l2_readout_skip",
+    "use_phase_readout_adapter",
     "use_dual_privileged_critic",
     "reset_critic_head",
     "reset_calibration_heads",
@@ -1470,6 +1471,7 @@ def load_token_checkpoint(
     p_win_trunk_grad_scale: float | None = None,
     use_mean_pool_readout_skip: bool | None = None,
     use_l2_readout_skip: bool | None = None,
+    use_phase_readout_adapter: bool | None = None,
     use_dual_privileged_critic: bool | None = None,
     value_v_min: float | None = None,
     value_v_max: float | None = None,
@@ -1769,6 +1771,9 @@ def load_token_checkpoint(
     if use_l2_readout_skip is not None:
         kwargs["use_l2_readout_skip"] = bool(use_l2_readout_skip)
         cfg["use_l2_readout_skip"] = bool(use_l2_readout_skip)
+    if use_phase_readout_adapter is not None:
+        kwargs["use_phase_readout_adapter"] = bool(use_phase_readout_adapter)
+        cfg["use_phase_readout_adapter"] = bool(use_phase_readout_adapter)
     if use_dual_privileged_critic is not None:
         kwargs["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
         cfg["use_dual_privileged_critic"] = bool(use_dual_privileged_critic)
@@ -1883,6 +1888,12 @@ def load_token_checkpoint(
             if getattr(model, "use_l2_readout_skip", False)
             and k.startswith(("l2_pool_ln.", "l2_pool_pol_skip.", "l2_pool_val_skip."))
         ]
+        phase_ro_adapter_missing = [
+            k
+            for k in missing
+            if getattr(model, "use_phase_readout_adapter", False)
+            and k.startswith("phase_readout_")
+        ]
         subset_missing = [
             k
             for k in missing
@@ -1900,6 +1911,7 @@ def load_token_checkpoint(
             and k not in pwin_missing
             and k not in ro_skip_missing
             and k not in l2_ro_skip_missing
+            and k not in phase_ro_adapter_missing
         ]
         critic_missing = [k for k in other_missing if k.startswith("critic_mlp.")]
         if len(critic_missing) != len(other_missing):

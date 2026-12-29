@@ -4193,6 +4193,7 @@ def fresh_token_config(
     p_win_trunk_grad_scale: float = 1.0,
     use_mean_pool_readout_skip: bool = False,
     use_l2_readout_skip: bool = False,
+    use_phase_readout_adapter: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> dict[str, Any]:
     """Canonical fresh-init config for the current entity-token layout."""
@@ -4252,6 +4253,7 @@ def fresh_token_config(
         "p_win_trunk_grad_scale": float(p_win_trunk_grad_scale),
         "use_mean_pool_readout_skip": bool(use_mean_pool_readout_skip),
         "use_l2_readout_skip": bool(use_l2_readout_skip),
+        "use_phase_readout_adapter": bool(use_phase_readout_adapter),
         "use_dual_privileged_critic": bool(use_dual_privileged_critic),
     }
 
@@ -4285,6 +4287,7 @@ def init_fresh_token_model(
     p_win_trunk_grad_scale: float = 1.0,
     use_mean_pool_readout_skip: bool = False,
     use_l2_readout_skip: bool = False,
+    use_phase_readout_adapter: bool = False,
     use_dual_privileged_critic: bool = False,
 ) -> tuple[BalatroEntityTokenTransformer, dict[str, Any], dict[str, Any], float, float, dict[str, Any]]:
     """Create a fresh random-init 4L entity-token model (no teacher checkpoint)."""
@@ -4317,6 +4320,7 @@ def init_fresh_token_model(
         p_win_trunk_grad_scale=p_win_trunk_grad_scale,
         use_mean_pool_readout_skip=use_mean_pool_readout_skip,
         use_l2_readout_skip=use_l2_readout_skip,
+        use_phase_readout_adapter=use_phase_readout_adapter,
         use_dual_privileged_critic=use_dual_privileged_critic,
     )
     kwargs = model_kwargs_from_config(cfg, dropout=0.0)
@@ -4726,6 +4730,9 @@ def run_ppo(
     )
     want_mean_pool_skip = bool(getattr(args, "use_mean_pool_readout_skip", False))
     want_l2_skip = bool(getattr(args, "use_l2_readout_skip", False))
+    want_phase_readout_adapter = bool(
+        getattr(args, "use_phase_readout_adapter", False)
+    )
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
@@ -4776,6 +4783,7 @@ def run_ppo(
             p_win_trunk_grad_scale=want_p_win_grad_scale,
             use_mean_pool_readout_skip=want_mean_pool_skip,
             use_l2_readout_skip=want_l2_skip,
+            use_phase_readout_adapter=want_phase_readout_adapter,
             use_dual_privileged_critic=want_dual_priv,
         )
         print(
@@ -4833,6 +4841,9 @@ def run_ppo(
             ),
             use_mean_pool_readout_skip=True if want_mean_pool_skip else None,
             use_l2_readout_skip=True if want_l2_skip else None,
+            use_phase_readout_adapter=(
+                True if want_phase_readout_adapter else None
+            ),
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
             allow_value_support_transition=True,
@@ -4890,6 +4901,9 @@ def run_ppo(
     )
     cfg["use_l2_readout_skip"] = bool(
         getattr(model, "use_l2_readout_skip", False)
+    )
+    cfg["use_phase_readout_adapter"] = bool(
+        getattr(model, "use_phase_readout_adapter", False)
     )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
@@ -5838,6 +5852,9 @@ def run_ppo(
                 ),
                 "use_l2_readout_skip": bool(
                     getattr(model, "use_l2_readout_skip", False)
+                ),
+                "use_phase_readout_adapter": bool(
+                    getattr(model, "use_phase_readout_adapter", False)
                 ),
                 "use_dual_privileged_critic": bool(
                     getattr(model, "use_dual_privileged_critic", False)
