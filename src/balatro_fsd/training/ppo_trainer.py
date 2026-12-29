@@ -185,6 +185,20 @@ CRITIC_HEAD_PREFIXES: tuple[str, ...] = (
     "p_win_calib_head.",
     "critic_mlp.",
 )
+# Calibration heads that may be reinitialized independently of the critic.
+CALIBRATION_HEAD_PREFIXES: tuple[str, ...] = (
+    "p_win_calib_head.",
+    "aux_survival_head.",
+)
+# Allowed trainable prefixes when the policy/encoder is frozen for a whole run.
+# Kept separate from CRITIC_HEAD_PREFIXES so --critic-warmup-updates N semantics
+# (including aux_survival_head freeze behavior) remain unchanged when the new
+# --freeze-policy-encoder flag is False.
+FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES: tuple[str, ...] = tuple(
+    dict.fromkeys((*CRITIC_HEAD_PREFIXES, *CALIBRATION_HEAD_PREFIXES))
+)
+_CALIBRATION_RESET_SEED_PWIN = 40_101
+_CALIBRATION_RESET_SEED_AUX = 40_102
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
 MODULE_DIAG_GROUPS: tuple[str, ...] = (
     "encoder",
@@ -214,7 +228,7 @@ def build_ppo_optimizer(
     fused = device.type in ("mps", "cuda")
     if not use_split:
         return torch.optim.AdamW(
-            model.parameters(),
+            [param for param in model.parameters() if param.requires_grad],
             lr=float(lr),
             weight_decay=float(base_weight_decay),
             fused=fused,
@@ -704,6 +718,226 @@ def set_critic_only_trainable(model: Any, critic_only: bool) -> None:
             p.requires_grad_(name.startswith(CRITIC_HEAD_PREFIXES))
         else:
             p.requires_grad_(True)
+
+
+def _deterministic_sample_tensor(
+    shape: tuple[int, ...] | torch.Size,
+    *,
+    generator: torch.Generator,
+    low: float = 0.0,
+    high: float = 1.0,
+    mean: float = 0.0,
+    std: float = 1.0,
+    normal: bool = False,
+) -> torch.Tensor:
+    sample = torch.empty(tuple(shape), dtype=torch.float32, device="cpu")
+    if normal:
+        return sample.normal_(mean=float(mean), std=float(std), generator=generator)
+    return sample.uniform_(float(low), float(high), generator=generator)
+
+
+def _reset_p_win_calib_head_deterministic(head: Any) -> None:
+    """Reinitialize ``p_win_calib_head`` matching its fresh constructor.
+
+    Hidden Linear/LayerNorm layers get deterministic Kaiming-uniform/identity
+    initialization so gradients flow on the first update; the final Linear is
+    zeroed so the reset head emits a neutral ``p_win_prob == 0.5`` prior.
+    A CPU-local generator is used so the global RNG stream is untouched and
+    repeated resets are bit-identical.
+    """
+    leaves = [m for m in head.modules() if len(list(m.children())) == 0]
+    linear_leaves = [m for m in leaves if isinstance(m, nn.Linear)]
+    last_linear = linear_leaves[-1] if linear_leaves else None
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(_CALIBRATION_RESET_SEED_PWIN)
+    for module in leaves:
+        if isinstance(module, nn.LayerNorm):
+            if module.weight is not None:
+                module.weight.fill_(1.0)
+            if module.bias is not None:
+                module.bias.zero_()
+        elif isinstance(module, nn.Linear):
+            if module is last_linear:
+                nn.init.zeros_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
+                continue
+            bound = 1.0 / math.sqrt(max(1, int(module.in_features)))
+            sample_w = _deterministic_sample_tensor(
+                module.weight.shape,
+                generator=gen,
+                low=-bound,
+                high=bound,
+            )
+            module.weight.copy_(
+                sample_w.to(device=module.weight.device, dtype=module.weight.dtype)
+            )
+            if module.bias is not None:
+                sample_b = _deterministic_sample_tensor(
+                    module.bias.shape,
+                    generator=gen,
+                    low=-bound,
+                    high=bound,
+                )
+                module.bias.copy_(
+                    sample_b.to(device=module.bias.device, dtype=module.bias.dtype)
+                )
+
+
+def _reset_aux_survival_head_deterministic(head: Any) -> None:
+    """Reinitialize ``aux_survival_head`` with the constructor's N(0, 0.01) prior."""
+    leaves = [m for m in head.modules() if len(list(m.children())) == 0]
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(_CALIBRATION_RESET_SEED_AUX)
+    for module in leaves:
+        if isinstance(module, nn.LayerNorm):
+            if module.weight is not None:
+                module.weight.fill_(1.0)
+            if module.bias is not None:
+                module.bias.zero_()
+        elif isinstance(module, nn.Linear):
+            sample_w = _deterministic_sample_tensor(
+                module.weight.shape,
+                generator=gen,
+                mean=0.0,
+                std=0.01,
+                normal=True,
+            )
+            module.weight.copy_(
+                sample_w.to(device=module.weight.device, dtype=module.weight.dtype)
+            )
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+
+
+def reset_calibration_heads(model: Any) -> list[str]:
+    """Reinitialize only ``p_win_calib_head`` and ``aux_survival_head``.
+
+    Returns the list of head attribute names actually reset (empty if neither
+    calibration head exists on ``model``). Encoder, policy, readout, subset,
+    value/critic, production/auxiliary policy heads, and all buffers are left
+    bit-identical. Deterministic CPU-local RNG keeps global RNG untouched.
+    """
+    reset_heads: list[str] = []
+    with torch.no_grad():
+        p_win_head = getattr(model, "p_win_calib_head", None)
+        if p_win_head is not None:
+            _reset_p_win_calib_head_deterministic(p_win_head)
+            reset_heads.append("p_win_calib_head")
+        aux_head = getattr(model, "aux_survival_head", None)
+        if aux_head is not None:
+            _reset_aux_survival_head_deterministic(aux_head)
+            reset_heads.append("aux_survival_head")
+    return reset_heads
+
+
+def set_policy_encoder_frozen(model: Any) -> list[str]:
+    """Freeze all params except critic/calibration heads; return trainable names.
+
+    Allowed prefixes are ``FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES`` (the
+    existing critic/calibration prefix set plus ``aux_survival_head.``).
+    """
+    trainable: list[str] = []
+    for name, param in model.named_parameters():
+        allowed = name.startswith(FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES)
+        param.requires_grad_(allowed)
+        if allowed:
+            trainable.append(name)
+    return trainable
+
+
+def set_update_trainable(
+    model: Any,
+    *,
+    critic_only: bool,
+    freeze_policy_encoder: bool = False,
+) -> None:
+    """Apply the requires_grad mask for the current optimizer update phase.
+
+    When ``freeze_policy_encoder`` is True the policy/encoder stays frozen for
+    the entire run regardless of critic-warmup state. Otherwise this is an
+    exact pass-through to the legacy ``set_critic_only_trainable`` behavior.
+    """
+    if freeze_policy_encoder:
+        set_policy_encoder_frozen(model)
+    else:
+        set_critic_only_trainable(model, critic_only=critic_only)
+
+
+def apply_head_reset_flags(model: Any, args: Any) -> dict[str, Any]:
+    """Apply --reset-critic-head / --reset-calibration-heads before optimizer creation."""
+    reset_critic_head_requested = bool(getattr(args, "reset_critic_head", False))
+    reset_calibration_heads_requested = bool(
+        getattr(args, "reset_calibration_heads", False)
+    )
+    freeze_policy_encoder_requested = bool(
+        getattr(args, "freeze_policy_encoder", False)
+    )
+    critic_heads_reset: list[str] = []
+    if reset_critic_head_requested:
+        reset_critic_head(model)
+        critic_heads_reset.append("value_head")
+        if getattr(model, "critic_mlp", None) is not None:
+            critic_heads_reset.append("critic_mlp")
+        print(
+            "[critic-reset] reinitialized value_head"
+            + (
+                " + critic_mlp"
+                if getattr(model, "critic_mlp", None) is not None
+                else ""
+            )
+            + " only; encoder/policy/subset weights untouched",
+            flush=True,
+        )
+    calibration_heads_reset: list[str] = []
+    if reset_calibration_heads_requested:
+        calibration_heads_reset = reset_calibration_heads(model)
+        if calibration_heads_reset:
+            print(
+                "[calibration-reset] reinitialized "
+                + " + ".join(calibration_heads_reset)
+                + " only; encoder/policy/readout/subset/value weights untouched",
+                flush=True,
+            )
+        else:
+            print(
+                "[calibration-reset] requested but model has no "
+                "p_win_calib_head or aux_survival_head; nothing reset",
+                flush=True,
+            )
+    return {
+        "reset_critic_head": reset_critic_head_requested,
+        "reset_calibration_heads": reset_calibration_heads_requested,
+        "freeze_policy_encoder": freeze_policy_encoder_requested,
+        "critic_heads_reset": critic_heads_reset,
+        "calibration_heads_reset": calibration_heads_reset,
+    }
+
+
+def record_trainer_reset_metadata(
+    cfg: dict[str, Any] | None,
+    online_state: dict[str, Any] | None,
+    reset_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist reset/freeze audit flags into checkpoint config + online_state."""
+    payload = {
+        "reset_critic_head": bool(reset_meta.get("reset_critic_head", False)),
+        "reset_calibration_heads": bool(
+            reset_meta.get("reset_calibration_heads", False)
+        ),
+        "freeze_policy_encoder": bool(
+            reset_meta.get("freeze_policy_encoder", False)
+        ),
+        "critic_heads_reset": list(reset_meta.get("critic_heads_reset", [])),
+        "calibration_heads_reset": list(
+            reset_meta.get("calibration_heads_reset", [])
+        ),
+    }
+    if isinstance(cfg, dict):
+        cfg.update(payload)
+    if isinstance(online_state, dict):
+        online_state.update(payload)
+    return payload
 
 
 from balatro_fsd.training.policy_math import (
@@ -1737,6 +1971,7 @@ def ppo_update(
         ema_update_plan = _build_ema_update_plan(
             ema_state_dict, model, warmup_keys=ema_warmup_keys
         )
+    freeze_policy_encoder = bool(getattr(args, "freeze_policy_encoder", False))
     critic_warmup_remaining = max(0, int(critic_warmup_updates_remaining))
     critic_warmup_frozen_now = False
     ran_any_minibatch = False
@@ -1759,10 +1994,18 @@ def ppo_update(
                 continue
             warmup_active = bool(critic_warmup_remaining > 0)
             if warmup_active:
-                set_critic_only_trainable(model, critic_only=True)
+                set_update_trainable(
+                    model,
+                    critic_only=True,
+                    freeze_policy_encoder=freeze_policy_encoder,
+                )
                 critic_warmup_frozen_now = True
             elif critic_warmup_frozen_now:
-                set_critic_only_trainable(model, critic_only=False)
+                set_update_trainable(
+                    model,
+                    critic_only=False,
+                    freeze_policy_encoder=freeze_policy_encoder,
+                )
                 critic_warmup_frozen_now = False
             # Advantage normalization is defined over the full logical minibatch so
             # splitting it into gradient-accumulation microbatches keeps the same math.
@@ -2415,7 +2658,11 @@ def ppo_update(
                 critic_warmup_remaining -= 1
                 if critic_warmup_remaining <= 0:
                     if critic_warmup_frozen_now:
-                        set_critic_only_trainable(model, critic_only=False)
+                        set_update_trainable(
+                            model,
+                            critic_only=False,
+                            freeze_policy_encoder=freeze_policy_encoder,
+                        )
                         critic_warmup_frozen_now = False
             if ema_state_dict is not None and float(ema_decay) > 0.0:
                 update_ema_state_dict(
@@ -2563,7 +2810,11 @@ def ppo_update(
     del w_before
 
     if critic_warmup_frozen_now:
-        set_critic_only_trainable(model, critic_only=False)
+        set_update_trainable(
+            model,
+            critic_only=False,
+            freeze_policy_encoder=freeze_policy_encoder,
+        )
         critic_warmup_frozen_now = False
     result = {
         "epochs_run": epochs_run,
@@ -3502,6 +3753,9 @@ def run_critic(
         and getattr(model, "critic_mode", "scalar") == "hl_gauss"
     )
     warm_start_meta = online_state.get("warm_start")
+    reset_meta = apply_head_reset_flags(model, args)
+    reset_meta = record_trainer_reset_metadata(cfg, online_state, reset_meta)
+    freeze_policy_encoder_requested = bool(reset_meta["freeze_policy_encoder"])
     if getattr(args, "value_mean_override", None) is not None:
         value_mean = float(args.value_mean_override)
     if getattr(args, "value_std_override", None) is not None:
@@ -3541,8 +3795,16 @@ def run_critic(
     hard_seeds = load_hard_seeds(getattr(args, "hard_seeds", None))
     stake_mixture = parse_stake_mixture(getattr(args, "stake_mixture", None))
 
-    for name, p in model.named_parameters():
-        p.requires_grad_(name.startswith(CRITIC_HEAD_PREFIXES))
+    if freeze_policy_encoder_requested:
+        frozen_policy_trainable = set_policy_encoder_frozen(model)
+        print(
+            f"[freeze-policy-encoder] trainable_params={len(frozen_policy_trainable)} "
+            f"allowed_prefixes={list(FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES)}",
+            flush=True,
+        )
+    else:
+        for name, p in model.named_parameters():
+            p.requires_grad_(name.startswith(CRITIC_HEAD_PREFIXES))
     trainable = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(
         trainable,
@@ -3554,8 +3816,18 @@ def run_critic(
     if bool(getattr(args, "resume_partial", False)) and Path(args.checkpoint).exists():
         resume_meta = load_training_resume_state(args.checkpoint)
         if resume_meta.get("optimizer_state_dict") is not None:
-            optimizer.load_state_dict(resume_meta["optimizer_state_dict"])
-            print("[resume-partial] restored optimizer_state_dict (critic)", flush=True)
+            try:
+                optimizer.load_state_dict(resume_meta["optimizer_state_dict"])
+                print(
+                    "[resume-partial] restored optimizer_state_dict (critic)",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    f"[resume-partial] optimizer_state_dict ignored: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
         if restore_rng_state(resume_meta.get("rng_state")):
             print("[resume-partial] restored rng_state (critic)", flush=True)
         if resume_meta.get("cycle") is not None:
@@ -3822,6 +4094,7 @@ def run_critic(
                 "value_mse_norm": metrics_post["overall"]["value_mse_norm"],
                 "cell_weighted_ev": metrics_post["value_buckets"]["cell_weighted_ev"]["ev"],
             },
+            **reset_meta,
         }
         if warm_start_meta:
             online_state["warm_start"] = warm_start_meta
@@ -3878,6 +4151,11 @@ def run_critic(
         "value_mean_bits_after": scale_after[0],
         "value_std_bits_before": scale_before[1],
         "value_std_bits_after": scale_after[1],
+        "reset_critic_head": bool(reset_meta["reset_critic_head"]),
+        "reset_calibration_heads": bool(reset_meta["reset_calibration_heads"]),
+        "freeze_policy_encoder": bool(reset_meta["freeze_policy_encoder"]),
+        "critic_heads_reset": list(reset_meta["critic_heads_reset"]),
+        "calibration_heads_reset": list(reset_meta["calibration_heads_reset"]),
         "elapsed_s": round(time.monotonic() - t0, 2),
     }
     summary_path = args.summary_out or args.out.with_suffix(".summary.json")
@@ -4745,15 +5023,9 @@ def run_ppo(
     if bool(args.detach_value_trunk):
         model.detach_value_trunk = True
         cfg["detach_value_trunk"] = True
-    reset_critic_head_requested = bool(getattr(args, "reset_critic_head", False))
-    if reset_critic_head_requested:
-        reset_critic_head(model)
-        print(
-            "[critic-reset] reinitialized value_head"
-            + (" + critic_mlp" if model.critic_mlp is not None else "")
-            + " only; encoder/policy/subset weights untouched",
-            flush=True,
-        )
+    reset_meta = apply_head_reset_flags(model, args)
+    reset_meta = record_trainer_reset_metadata(cfg, online_state, reset_meta)
+    freeze_policy_encoder_requested = bool(reset_meta["freeze_policy_encoder"])
     critic_warmup_done = int(
         online_state.get("critic_warmup_updates_done", 0)
         if isinstance(online_state, dict)
@@ -4766,8 +5038,16 @@ def run_ppo(
             f"remaining={critic_warmup_remaining}",
             flush=True,
         )
-    for p in model.parameters():
-        p.requires_grad_(True)
+    if freeze_policy_encoder_requested:
+        frozen_policy_trainable = set_policy_encoder_frozen(model)
+        print(
+            f"[freeze-policy-encoder] trainable_params={len(frozen_policy_trainable)} "
+            f"allowed_prefixes={list(FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES)}",
+            flush=True,
+        )
+    else:
+        for p in model.parameters():
+            p.requires_grad_(True)
     optimizer = build_ppo_optimizer(
         model,
         lr=float(args.lr),
@@ -5234,6 +5514,15 @@ def run_ppo(
         async_producer_device = device.type
     else:
         async_producer_device = str(async_producer_device_arg)
+    runtime_cfg["reset_critic_head"] = bool(reset_meta["reset_critic_head"])
+    runtime_cfg["reset_calibration_heads"] = bool(
+        reset_meta["reset_calibration_heads"]
+    )
+    runtime_cfg["freeze_policy_encoder"] = bool(reset_meta["freeze_policy_encoder"])
+    runtime_cfg["critic_heads_reset"] = list(reset_meta["critic_heads_reset"])
+    runtime_cfg["calibration_heads_reset"] = list(
+        reset_meta["calibration_heads_reset"]
+    )
     runtime_cfg["amp_bf16_requested"] = bool(getattr(args, "amp_bf16", False))
     runtime_cfg["amp_bf16_active"] = bool(runtime_cfg.get("bf16_autocast", False))
     runtime_cfg["pipelined_rollout_requested"] = pipeline_requested
@@ -5749,7 +6038,11 @@ def run_ppo(
                 )
             else:
                 beta = schedule.beta(progress, approx_kl=prev_approx, explained_variance=prev_ev)
-            set_critic_only_trainable(model, critic_only=False)
+            set_update_trainable(
+                model,
+                critic_only=False,
+                freeze_policy_encoder=freeze_policy_encoder_requested,
+            )
             lr_factor = linear_lr_factor(
                 progress, float(getattr(args, "lr_min_frac", 1.0))
             )
@@ -6758,6 +7051,7 @@ def run_ppo(
                     online_state["prev_exit_acc"] = float(prev_exit_acc)
                 if prev_sub_ent is not None:
                     online_state["prev_sub_ent"] = float(prev_sub_ent)
+            online_state.update(reset_meta)
             _save_cycle_checkpoint(
                 args,
                 model,
@@ -6909,7 +7203,11 @@ def run_ppo(
             value_std_override_arg is not None or value_mean_override_arg is not None
         ),
         "stop_on_win": bool(args.stop_on_win),
-        "reset_critic_head": bool(reset_critic_head_requested),
+        "reset_critic_head": bool(reset_meta["reset_critic_head"]),
+        "reset_calibration_heads": bool(reset_meta["reset_calibration_heads"]),
+        "freeze_policy_encoder": bool(reset_meta["freeze_policy_encoder"]),
+        "critic_heads_reset": list(reset_meta["critic_heads_reset"]),
+        "calibration_heads_reset": list(reset_meta["calibration_heads_reset"]),
         "critic_warmup_updates": int(critic_warmup_total),
         "value_v_min": float(cfg.get("value_v_min", getattr(model, "critic_vmin", 0.0))),
         "value_v_max": float(cfg.get("value_v_max", getattr(model, "critic_vmax", 1.0))),

@@ -961,6 +961,27 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--reset-calibration-heads",
+        "--reset-p-win-calib-head",
+        dest="reset_calibration_heads",
+        action="store_true",
+        help=(
+            "After loading the checkpoint, deterministically reinitialize only "
+            "p_win_calib_head and aux_survival_head (when present); encoder, "
+            "policy, readout, subset, value/critic weights are left untouched."
+        ),
+    )
+    parser.add_argument(
+        "--freeze-policy-encoder",
+        dest="freeze_policy_encoder",
+        action="store_true",
+        help=(
+            "For the entire segment, freeze all parameters except the critic/"
+            "calibration heads (value/critic prefixes plus p_win_calib_head and "
+            "aux_survival_head). Never unfreezes after critic warmup updates."
+        ),
+    )
+    parser.add_argument(
         "--value-mean-override",
         type=float,
         default=None,
