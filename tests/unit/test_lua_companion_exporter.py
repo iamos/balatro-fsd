@@ -383,11 +383,19 @@ class LuaCompanionExporterTest(unittest.TestCase):
         self.assertIn("write_atomic", source)
         self.assertIn("os.rename", source)
         self.assertIn("socket.tcp", source)
-        # Seed/RNG may only be read to compute the irreversible run_digest
-        # side-channel hash; raw seed/pseudorandom values are never emitted.
+        # Seed/RNG may be read only inside the single run_digest digest
+        # helper; raw seed/pseudorandom values/keys are never emitted.
         self.assertIn("run_digest", source)
+        self.assertIn('stable_hash_hex("fsd_run|"', source)
+        pseudorandom_lines = [
+            line for line in source.splitlines() if "pseudorandom" in line
+        ]
+        self.assertEqual(len(pseudorandom_lines), 1, pseudorandom_lines)
+        self.assertIn("local pr = game.pseudorandom", pseudorandom_lines[0])
         self.assertNotIn('"pseudorandom"', source)
         self.assertNotIn('"seed"', source)
+        self.assertNotIn("out.seed", source)
+        self.assertNotIn("meta.seed", source)
         self.assertNotIn("sort_id", source)
         self.assertNotIn("vendor/", source)
         self.assertIn("NDJSON", source)
@@ -741,6 +749,19 @@ class LuaCompanionExporterTest(unittest.TestCase):
         self.assertNotIn('"pseudorandom"', raw)
         self.assertNotIn('"sort_id"', raw)
         self.assertNotIn("424242", raw)
+        forbidden_key_parts = ("seed", "pseudorandom", "rng")
+        stack: list[Any] = [view]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    low = str(key).lower()
+                    for part in forbidden_key_parts:
+                        self.assertNotIn(part, low, f"forbidden key {key!r}")
+                    stack.append(value)
+            elif isinstance(node, list):
+                stack.extend(node)
+        self.assertRegex(str(view["fsd_meta"].get("run_digest") or ""), r"^[0-9a-f]{24}$")
 
         # run/game/current_round/blinds/vouchers/tags/usage/phase
         self.assertEqual(view["phase"], "selecting_hand")
