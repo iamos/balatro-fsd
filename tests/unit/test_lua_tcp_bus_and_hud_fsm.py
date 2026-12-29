@@ -564,7 +564,7 @@ assert(S10 == "DISCONNECTED")
         lua = _load_exporter_and_hud()
         lua.execute(
             """
--- F5 cycle: fsd -> autopilot -> hint -> fsd
+-- F5 cycle: fsd -> advisor -> autopilot -> fsd
 assert(BalatroFSD_HUD.control.mode == "fsd")
 love.keypressed("f5")
 M1 = BalatroFSD_HUD.control.mode
@@ -572,7 +572,7 @@ love.keypressed("f5")
 M2 = BalatroFSD_HUD.control.mode
 love.keypressed("f5")
 M3 = BalatroFSD_HUD.control.mode
-assert(M1 == "autopilot" and M2 == "hint" and M3 == "fsd")
+assert(M1 == "advisor" and M2 == "autopilot" and M3 == "fsd")
 
 -- F6 label is [F6] Pace and F9 Auto preserved
 local specs = BalatroFSD_HUD._button_specs(false)

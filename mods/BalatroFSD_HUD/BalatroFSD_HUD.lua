@@ -1,7 +1,7 @@
 -- BalatroFSD_HUD: Balatro-native diegetic companion overlay & Zero-Shell launcher
 -- Works alongside coder/balatrobot with zero RPC/hook conflict.
 -- Controls:
---   F5  : Cycle mode fsd -> autopilot -> hint -> fsd
+--   F5  : Cycle mode FSD -> HINT -> AUTO-PILOT -> FSD (fsd -> advisor -> autopilot -> fsd)
 --   F6  : Toggle Normal / Turbo pacing (writes "pacing" to fsd_hud_control.json)
 --   F7  : Toggle Compact / Full panel (persisted in fsd_hud_control.json)
 --   F8  : Toggle AI pause/resume (writes fsd_hud_control.json)
@@ -240,7 +240,10 @@ local function normalize_mode(value)
         return nil
     end
     local v = value:gsub("^%s+", ""):gsub("%s+$", ""):lower()
-    if v == "fsd" or v == "autopilot" or v == "hint" then
+    if v == "hint" then
+        return "advisor"
+    end
+    if v == "fsd" or v == "advisor" or v == "autopilot" then
         return v
     end
     return nil
@@ -249,9 +252,9 @@ end
 local function cycle_mode(current)
     local cur = normalize_mode(current) or "fsd"
     if cur == "fsd" then
+        return "advisor"
+    elseif cur == "advisor" then
         return "autopilot"
-    elseif cur == "autopilot" then
-        return "hint"
     end
     return "fsd"
 end
@@ -260,8 +263,18 @@ local function mode_display_label(mode)
     local m = normalize_mode(mode) or "fsd"
     if m == "autopilot" then
         return "Auto"
-    elseif m == "hint" then
+    elseif m == "advisor" then
         return "Hint"
+    end
+    return "FSD"
+end
+
+local function mode_mini_label(mode)
+    local m = normalize_mode(mode) or "fsd"
+    if m == "autopilot" then
+        return "AUTO-PILOT"
+    elseif m == "advisor" then
+        return "HINT"
     end
     return "FSD"
 end
@@ -269,6 +282,7 @@ end
 HUD._normalize_mode = normalize_mode
 HUD._cycle_mode = cycle_mode
 HUD._mode_display_label = mode_display_label
+HUD._mode_mini_label = mode_mini_label
 
 -- ---------------------------------------------------------------------------
 -- Fixed-slot single-writer SPSC bus (_G.BALATRO_FSD_BUS) - HUD side
@@ -3451,7 +3465,7 @@ local function step_hud_fsm(ctx)
     end
     local has_top1 = (type(st.target_indices) == "table" and #st.target_indices > 0)
     local mode = normalize_mode(HUD.control.mode) or normalize_mode(st.mode) or "fsd"
-    local mode_ok = (mode == "fsd" or mode == "autopilot" or mode == "hint")
+    local mode_ok = (mode == "fsd" or mode == "autopilot" or mode == "advisor")
 
     -- CONFIRM_PENDING explicit ack & 1.5s timeout escape (prevents UI lock).
     if fsm.state == "CONFIRM_PENDING" then
@@ -3696,6 +3710,89 @@ local function clip_text_to_width(font, s, max_w)
     return str:sub(1, lo)
 end
 
+local function ellipsize_text_to_width(font, s, max_w)
+    local str = tostring(s or "")
+    if max_w <= 0 then
+        return ""
+    end
+    if text_width(font, str) <= max_w then
+        return str
+    end
+    local ell = "..."
+    local ell_w = text_width(font, ell)
+    if max_w < ell_w then
+        return clip_text_to_width(font, ell, max_w)
+    end
+    return clip_text_to_width(font, str, max_w - ell_w) .. ell
+end
+
+-- Convert Balatro tile-space UI anchors (G.HUD, G.jokers, G.consumeables) into
+-- screen-space pixel bounds for the Mini top bar.
+-- Fallback when G.HUD/G.jokers are nil (MENU/SPLASH):
+--   bar_x = screen_w * 0.26, bar_y = 2, bar_w = screen_w - bar_x - pad, bar_h = 26
+local function compute_mini_bar_bounds(sw, sh)
+    local pad = 4
+    local screen_w = tonumber(sw) or 1280
+    local screen_h = tonumber(sh) or 720
+    local sidebar_right_px = nil
+    local jokers_top_px = nil
+
+    pcall(function()
+        if type(G) ~= "table" then
+            return
+        end
+        local ts = tonumber(G.TILESIZE)
+        local tsc = tonumber(G.TILESCALE)
+        if not (ts and tsc and ts > 0 and tsc > 0) then
+            return
+        end
+        local scale = ts * tsc
+        local room_tx = 0
+        local room_ty = 0
+        if type(G.ROOM) == "table" and type(G.ROOM.T) == "table" then
+            room_tx = tonumber(G.ROOM.T.x) or 0
+            room_ty = tonumber(G.ROOM.T.y) or 0
+        end
+        if type(G.HUD) == "table" and type(G.HUD.T) == "table" then
+            local hx = tonumber(G.HUD.T.x)
+            local hw = tonumber(G.HUD.T.w)
+            if hx and hw and hw > 0 then
+                local right_px = (hx + hw + room_tx) * scale
+                if right_px >= 0 and right_px < screen_w - 60 then
+                    sidebar_right_px = right_px
+                end
+            end
+        end
+        local min_top = nil
+        local areas = { G.jokers, G.consumeables }
+        for i = 1, #areas do
+            local area = areas[i]
+            if type(area) == "table" and type(area.T) == "table" then
+                local ay = tonumber(area.T.y)
+                if ay then
+                    local top_px = (ay + room_ty) * scale
+                    if top_px > 0 and top_px < screen_h then
+                        if not min_top or top_px < min_top then
+                            min_top = top_px
+                        end
+                    end
+                end
+            end
+        end
+        jokers_top_px = min_top
+    end)
+
+    local bar_x = sidebar_right_px and (sidebar_right_px + pad) or (screen_w * 0.26)
+    bar_x = math.max(2, math.min(bar_x, math.max(2, screen_w - 104)))
+    local bar_w = math.max(100, screen_w - bar_x - pad)
+    local bar_y = MINI_BAR_Y
+    local bar_h = jokers_top_px
+        and math.min(28, math.max(20, jokers_top_px - 4))
+        or MINI_BAR_H
+    return bar_x, bar_y, bar_w, bar_h, sidebar_right_px, jokers_top_px
+end
+HUD._compute_mini_bar_bounds = compute_mini_bar_bounds
+
 local function status_color(status)
     local key = normalize_status_raw(status)
     if key == "RUNNING" then
@@ -3721,7 +3818,7 @@ local function button_specs(compact)
     local paused = HUD.control.paused == true or HUD.state.paused == true
     local auto_on = effective_auto_on()
     local f5_label = compact
-        and ("[F5] " .. mode_display_label(mode))
+        and ("[F5] " .. mode_mini_label(mode))
         or ("[F5] Mode:" .. mode_display_label(mode))
     local f6_label = compact
         and ("[F6] " .. (pacing == "turbo" and "Turbo" or "Normal"))
@@ -3730,10 +3827,10 @@ local function button_specs(compact)
         {
             key = "f5",
             label = f5_label,
-            active = mode ~= "hint",
+            active = true,
             mode = mode,
             color = mode == "fsd" and { 0.24, 0.84, 0.48 }
-                or (mode == "autopilot" and { 0.98, 0.72, 0.22 } or { 0.62, 0.72, 0.84 }),
+                or (mode == "autopilot" and { 0.98, 0.72, 0.22 } or { 0.34, 0.74, 0.98 }),
         },
         {
             key = "f6",
@@ -4051,80 +4148,103 @@ local function draw_hud()
         local w, h, x, y
         local mini_cfg = nil
         if HUD.ui.compact then
-            local avail_w = math.max(120, sw - 4)
+            local bar_x, bar_y, bar_w, bar_h = compute_mini_bar_bounds(sw, sh)
+            x, y, w, h = bar_x, bar_y, bar_w, bar_h
+
+            local left_specs = { specs[1] }
+            local right_specs = {}
+            for i = 2, #specs do
+                right_specs[#right_specs + 1] = specs[i]
+            end
+
             local m_pad_x = MINI_PAD_X
             local b_pad_x = MINI_BTN_PAD_X
             local b_gap = MINI_BTN_GAP
-            local s_gap = MINI_SEP_GAP
-            local win_txt = "Win " .. pwin_str
-            local sep_txt = "|"
+            local z_gap = 8
+            local dot_d = 8
+            local dot_gap = 5
             local badge_text = status
-            local badge_pad = 12
-            local status_w = text_width(prev_font, badge_text) + badge_pad
-            local win_w = text_width(prev_font, win_txt)
-            local sep_w = text_width(prev_font, sep_txt)
-            local btns_w = measure_button_specs(specs, prev_font, b_pad_x, b_gap)
-            local show_sep = true
-            local show_win = true
+            local badge_pad = 10
+            local status_w = dot_d + dot_gap + text_width(prev_font, badge_text) + badge_pad
+            local left_btn_w = measure_button_specs(left_specs, prev_font, b_pad_x, b_gap)
+            local right_btns_w = measure_button_specs(right_specs, prev_font, b_pad_x, b_gap)
+            local min_lr = m_pad_x * 2 + status_w + b_gap + left_btn_w + z_gap + right_btns_w
 
-            local function mini_left_w()
-                local lw = status_w + s_gap
-                if show_win then
-                    lw = lw + win_w + s_gap
-                end
-                if show_sep then
-                    lw = lw + sep_w + s_gap
-                end
-                return lw
-            end
-
-            local desired_w = m_pad_x * 2 + mini_left_w() + btns_w
-            if desired_w > avail_w then
+            if min_lr > w then
                 m_pad_x = MINI_TIGHT_PAD_X
                 b_pad_x = MINI_TIGHT_BTN_PAD_X
                 b_gap = MINI_TIGHT_BTN_GAP
-                s_gap = MINI_TIGHT_SEP_GAP
-                badge_pad = 8
-                status_w = text_width(prev_font, badge_text) + badge_pad
-                btns_w = measure_button_specs(specs, prev_font, b_pad_x, b_gap)
-                desired_w = m_pad_x * 2 + mini_left_w() + btns_w
+                z_gap = 4
+                badge_pad = 6
+                status_w = dot_d + dot_gap + text_width(prev_font, badge_text) + badge_pad
+                left_btn_w = measure_button_specs(left_specs, prev_font, b_pad_x, b_gap)
+                right_btns_w = measure_button_specs(right_specs, prev_font, b_pad_x, b_gap)
+                min_lr = m_pad_x * 2 + status_w + b_gap + left_btn_w + z_gap + right_btns_w
             end
-            if desired_w > avail_w then
-                show_sep = false
-                desired_w = m_pad_x * 2 + mini_left_w() + btns_w
-            end
-            if desired_w > avail_w then
-                show_win = false
-                desired_w = m_pad_x * 2 + mini_left_w() + btns_w
-            end
-            if desired_w > avail_w then
-                -- Keep status badge compact so buttons retain clickable width.
-                local max_status_w = math.max(32, math.floor(avail_w * 0.22))
-                if status_w > max_status_w then
-                    badge_text = clip_text_to_width(prev_font, status, math.max(8, max_status_w - badge_pad))
-                    status_w = math.min(max_status_w, text_width(prev_font, badge_text) + badge_pad)
+
+            local show_badge_text = true
+            local left_budget = left_btn_w
+            local right_budget = right_btns_w
+            if min_lr > w then
+                -- Extreme narrow fallback: collapse badge text to dot-only first,
+                -- then scale buttons proportionally so Left & Right never overlap.
+                show_badge_text = false
+                status_w = dot_d + 2
+                local avail_btns = math.max(0, w - m_pad_x * 2 - status_w - b_gap - z_gap)
+                local total_btns = left_btn_w + right_btns_w
+                if total_btns > 0 and avail_btns < total_btns then
+                    local ratio = avail_btns / total_btns
+                    left_budget = math.floor(left_btn_w * ratio)
+                    right_budget = math.max(0, avail_btns - left_budget)
                 end
             end
 
-            w = math.min(m_pad_x * 2 + mini_left_w() + btns_w, avail_w)
-            h = MINI_BAR_H
-            x = math.max(2, sw - w - 2)
-            y = MINI_BAR_Y
+            -- Build Center Live Info text: Win XX% | <top-1> [(2nd: <cand2>)]
+            local center_base
+            local center_with_c2 = nil
+            if eval.reset_run then
+                center_base = "Win -- | " .. (eval.guidance or "Disconnected")
+            elseif eval.clear then
+                center_base = "Win " .. pwin_str .. " | " .. (eval.guidance or "Waiting...")
+            else
+                local top1_label = current_action_display_label()
+                center_base = "Win " .. pwin_str .. " | " .. top1_label
+                local cands = HUD.state.top_candidates or {}
+                local c2_label = nil
+                for i = 1, math.min(3, #cands) do
+                    local c = cands[i]
+                    if type(c) == "table" and c.label then
+                        local lbl = tostring(c.label)
+                        if i >= 2 or lbl ~= top1_label then
+                            if lbl ~= top1_label then
+                                c2_label = truncate(lbl, 16)
+                                break
+                            end
+                        end
+                    end
+                end
+                if c2_label and #c2_label > 0 then
+                    center_with_c2 = center_base .. " (2nd: " .. c2_label .. ")"
+                end
+            end
+
             mini_cfg = {
                 m_pad_x = m_pad_x,
                 b_pad_x = b_pad_x,
                 b_gap = b_gap,
-                s_gap = s_gap,
+                z_gap = z_gap,
+                dot_d = dot_d,
+                dot_gap = dot_gap,
                 badge_text = badge_text,
                 badge_pad = badge_pad,
+                show_badge_text = show_badge_text,
                 status_w = status_w,
-                win_txt = win_txt,
-                win_w = win_w,
-                sep_txt = sep_txt,
-                sep_w = sep_w,
-                show_sep = show_sep,
-                show_win = show_win,
-                btn_budget = math.max(0, w - m_pad_x * 2 - mini_left_w()),
+                left_specs = left_specs,
+                right_specs = right_specs,
+                left_budget = left_budget,
+                right_budget = right_budget,
+                center_base = center_base,
+                center_with_c2 = center_with_c2,
             }
         else
             local header_w = text_width(prev_font, status) + 28
@@ -4180,43 +4300,107 @@ local function draw_hud()
         if HUD.ui.compact then
             local th = text_height(prev_font)
             local text_y = y + math.max(0, (h - th) * 0.5)
-            local pill_h = math.max(16, math.min(h - 4, th + 6))
-            local pill_y = y + (h - pill_h) * 0.5
-            local tx = x + mini_cfg.m_pad_x
-
-            lg.setColor(sr, sg, sb, 0.24)
-            lg.rectangle("fill", tx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
-            lg.setColor(sr, sg, sb, 0.95)
-            lg.setLineWidth(1.1)
-            lg.rectangle("line", tx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
-            lg.setColor(0.95, 0.97, 1.0, 1.0)
-            lg.print(mini_cfg.badge_text, tx + mini_cfg.badge_pad * 0.5, text_y)
-            tx = tx + mini_cfg.status_w + mini_cfg.s_gap
-
-            if mini_cfg.show_win then
-                lg.setColor(wr, wg, wb, 1.0)
-                lg.print(mini_cfg.win_txt, tx, text_y)
-                tx = tx + mini_cfg.win_w + mini_cfg.s_gap
-            end
-            if mini_cfg.show_sep then
-                lg.setColor(0.50, 0.60, 0.74, 0.75)
-                lg.print(mini_cfg.sep_txt, tx, text_y)
-                tx = tx + mini_cfg.sep_w + mini_cfg.s_gap
-            end
-
             local mini_btn_h = math.max(16, h - 4)
             local by = y + (h - mini_btn_h) * 0.5
-            HUD.ui.buttons = draw_button_row(
+            local lx = x + mini_cfg.m_pad_x
+
+            -- LEFT ZONE: status dot/badge + [F5] mode cycle button
+            if mini_cfg.show_badge_text then
+                local pill_h = math.max(16, math.min(h - 4, th + 6))
+                local pill_y = y + (h - pill_h) * 0.5
+                lg.setColor(sr, sg, sb, 0.22)
+                lg.rectangle("fill", lx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
+                lg.setColor(sr, sg, sb, 0.95)
+                lg.setLineWidth(1.1)
+                lg.rectangle("line", lx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
+                local dot_cx = lx + mini_cfg.badge_pad * 0.5 + mini_cfg.dot_d * 0.5
+                local dot_cy = y + h * 0.5
+                lg.setColor(sr, sg, sb, 1.0)
+                if type(lg.circle) == "function" then
+                    lg.circle("fill", dot_cx, dot_cy, mini_cfg.dot_d * 0.5)
+                end
+                lg.setColor(0.95, 0.97, 1.0, 1.0)
+                lg.print(
+                    mini_cfg.badge_text,
+                    lx + mini_cfg.badge_pad * 0.5 + mini_cfg.dot_d + mini_cfg.dot_gap,
+                    text_y
+                )
+            else
+                local dot_cx = lx + mini_cfg.dot_d * 0.5
+                local dot_cy = y + h * 0.5
+                lg.setColor(sr, sg, sb, 1.0)
+                if type(lg.circle) == "function" then
+                    lg.circle("fill", dot_cx, dot_cy, mini_cfg.dot_d * 0.5)
+                end
+            end
+            lx = lx + mini_cfg.status_w + mini_cfg.b_gap
+
+            local left_rects = draw_button_row(
                 lg,
                 prev_font,
-                tx,
+                lx,
                 by,
                 mini_btn_h,
-                specs,
+                mini_cfg.left_specs,
                 mini_cfg.b_pad_x,
                 mini_cfg.b_gap,
-                mini_cfg.btn_budget
+                mini_cfg.left_budget
             )
+            local left_end = lx + mini_cfg.left_budget
+            if #left_rects > 0 then
+                left_end = left_rects[#left_rects].x + left_rects[#left_rects].w
+            end
+
+            -- RIGHT ZONE: right-aligned [F6]..[F10] option buttons
+            local right_start = math.max(
+                left_end + mini_cfg.z_gap,
+                x + w - mini_cfg.m_pad_x - mini_cfg.right_budget
+            )
+            local right_rects = draw_button_row(
+                lg,
+                prev_font,
+                right_start,
+                by,
+                mini_btn_h,
+                mini_cfg.right_specs,
+                mini_cfg.b_pad_x,
+                mini_cfg.b_gap,
+                mini_cfg.right_budget
+            )
+
+            -- CENTER ZONE: flexible middle, center-aligned, ellipsize (...) only here first
+            local center_x = left_end + mini_cfg.z_gap
+            local center_right = right_start - mini_cfg.z_gap
+            local center_avail_w = center_right - center_x
+            if center_avail_w > 12 then
+                local candidate = mini_cfg.center_base
+                if mini_cfg.center_with_c2
+                    and text_width(prev_font, mini_cfg.center_with_c2) <= center_avail_w
+                then
+                    candidate = mini_cfg.center_with_c2
+                end
+                local center_text = ellipsize_text_to_width(prev_font, candidate, center_avail_w)
+                if #center_text > 0 then
+                    local draw_w = text_width(prev_font, center_text)
+                    local cx = center_x + math.max(0, (center_avail_w - draw_w) * 0.5)
+                    if eval.clear then
+                        lg.setColor(1.0, 0.84, 0.46, 0.96)
+                    else
+                        lg.setColor(0.92, 0.96, 1.0, 0.98)
+                    end
+                    lg.print(center_text, cx, text_y)
+                end
+            end
+
+            -- Combine button hitboxes in canonical order [f5, f6, f7, f8, f9, f10]
+            local combined = {}
+            for i = 1, #left_rects do
+                combined[#combined + 1] = left_rects[i]
+            end
+            for i = 1, #right_rects do
+                combined[#combined + 1] = right_rects[i]
+            end
+            HUD.ui.buttons = combined
         else
             local cy = y + pad_y
             -- Header status pill
