@@ -98,7 +98,8 @@ release-only native workflow (`.github/workflows/release-native.yml`).
 - **Jobs**:
   1. `build-windows-native` (`windows-latest`, `permissions: contents: read`):
      checks out the repository without persisted credentials, sets up Python
-     3.14 x64 and Rust stable (`x86_64-pc-windows-msvc`), enforces baseline
+     3.14 x64 and pinned Rust 1.101.0 (`rust-toolchain.toml`,
+     `x86_64-pc-windows-msvc`), enforces baseline
      x86-64 flags/config, runs `cargo fetch --locked`, builds `_native.pyd`
      offline, verifies the PE x86_64 machine, `PyInit__native` marker,
      `abi3-py312`, and `heuristic-v3` count == 0, copies the result to
@@ -106,7 +107,7 @@ release-only native workflow (`.github/workflows/release-native.yml`).
      `dist/windows-x86_64/SHA256SUMS.txt`, runs the Windows runner import smoke
      on the staged `_native.pyd`, and uploads both files as the
      `balatro-fsd-native-windows-x86_64` Actions artifact.
-  2. `attach-release-assets` (`ubuntu-latest`, only when
+  2. `attach-release-assets` (`ubuntu-24.04`, only when
      `github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')`):
      requests `permissions: contents: write` **only in this job**, re-checks the
      event/ref/tag pattern in a shell guard, downloads the artifact, verifies
