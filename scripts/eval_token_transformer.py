@@ -650,6 +650,162 @@ def _run_student_native(
 
 
 COUNTERFACTUAL_DYE_MAX_STATES = 64
+COUNTERFACTUAL_DYE_MAX_PER_PHASE = 16
+COUNTERFACTUAL_DYE_MAX_ZERO_PER_PHASE = 4
+
+
+class CounterfactualDyeCollector:
+    """Stratified collector for bounded counterfactual dye probe states.
+
+    Prevents step-0 all-zero states (e.g. ``SelectBlind``) from filling all
+    ``max_states`` slots before later nonzero ``Shop``/``Pack``/``SelectingHand``
+    states arrive:
+
+      - Nonzero states (any nonzero entry in v10/v11 appended columns or
+        ``physics_summary[:, 50:64]``) are prioritized and capped per phase
+        (``max_per_phase``) so diverse phases/steps are sampled.
+      - Zero-only rows are admitted only under a small per-phase fallback quota
+        (``max_zero_per_phase``) and are evicted whenever nonzero rows arrive
+        and the buffer is full.
+      - When finalizing batches, if at least one nonzero row was collected,
+        zero-only fallback rows are dropped so support-free rows do not mask
+        sensitivity on active features.
+    """
+
+    def __init__(
+        self,
+        model: BalatroEntityTokenTransformer,
+        *,
+        max_states: int = COUNTERFACTUAL_DYE_MAX_STATES,
+        max_per_phase: int = COUNTERFACTUAL_DYE_MAX_PER_PHASE,
+        max_zero_per_phase: int = COUNTERFACTUAL_DYE_MAX_ZERO_PER_PHASE,
+    ) -> None:
+        self.max_states = max(1, int(max_states))
+        self.max_per_phase = max(1, int(max_per_phase))
+        self.max_zero_per_phase = max(0, int(max_zero_per_phase))
+        self.specs = v41_new_feature_block_specs(model)
+        self.group_index = {
+            str(name): idx for idx, name in enumerate(getattr(model, "token_groups", ()))
+        }
+        ps_ver = int(
+            getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY)
+        )
+        self.probe_h3 = bool(ps_ver == PHYSICS_SUMMARY_VERSION_H3)
+        self._entries: list[tuple[bool, int, dict[str, Any]]] = []
+        self._nonzero_by_phase: dict[int, int] = {}
+        self._zero_by_phase: dict[int, int] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def _compute_nonzero_flags(
+        self,
+        g_t: torch.Tensor,
+        grp_t: list[torch.Tensor],
+        ps_t: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        n = int(g_t.shape[0])
+        nf_nz = torch.zeros(n, dtype=torch.bool, device=g_t.device)
+        for spec in self.specs:
+            start = int(spec["start"])
+            end = int(spec["end"])
+            if spec.get("kind") == "global":
+                if start < int(g_t.shape[1]):
+                    nf_nz |= (g_t[:, start : min(end, int(g_t.shape[1]))] != 0).any(dim=1)
+            elif spec.get("kind") == "group":
+                gi = self.group_index.get(str(spec.get("group")))
+                if gi is not None and gi < len(grp_t) and start < int(grp_t[gi].shape[2]):
+                    sl = grp_t[gi][:, :, start : min(end, int(grp_t[gi].shape[2]))]
+                    nf_nz |= (sl != 0).any(dim=2).any(dim=1)
+        h3_nz = torch.zeros(n, dtype=torch.bool, device=g_t.device)
+        if self.probe_h3 and ps_t is not None and int(ps_t.shape[1]) >= PHYSICS_SUMMARY_DIM:
+            h3_nz = (ps_t[:, 50:64] != 0).any(dim=1)
+        return nf_nz, h3_nz
+
+    def _extract_row(
+        self,
+        row_idx: int,
+        g_t: torch.Tensor,
+        grp_t: list[torch.Tensor],
+        cat_t: torch.Tensor,
+        pad_t: torch.Tensor,
+        action_type_mask_t: torch.Tensor,
+        ps_t: torch.Tensor | None,
+    ) -> dict[str, Any]:
+        return {
+            "global": g_t[row_idx : row_idx + 1].detach().cpu(),
+            "groups": [grp_item[row_idx : row_idx + 1].detach().cpu() for grp_item in grp_t],
+            "cat_ids": cat_t[row_idx : row_idx + 1].detach().cpu(),
+            "pad_mask": pad_t[row_idx : row_idx + 1].detach().cpu(),
+            "action_type_mask": action_type_mask_t[row_idx : row_idx + 1].detach().cpu(),
+            "physics_summary": (
+                ps_t[row_idx : row_idx + 1].detach().cpu() if ps_t is not None else None
+            ),
+        }
+
+    def _evict_one_zero(self) -> bool:
+        if not self._zero_by_phase:
+            return False
+        worst_phase = max(self._zero_by_phase, key=lambda p: self._zero_by_phase[p])
+        for idx, (is_nz, phase, _item) in enumerate(self._entries):
+            if (not is_nz) and phase == worst_phase:
+                self._entries.pop(idx)
+                rem = self._zero_by_phase[worst_phase] - 1
+                if rem <= 0:
+                    del self._zero_by_phase[worst_phase]
+                else:
+                    self._zero_by_phase[worst_phase] = rem
+                return True
+        return False
+
+    def record_batch(
+        self,
+        *,
+        g_t: torch.Tensor,
+        grp_t: list[torch.Tensor],
+        cat_t: torch.Tensor,
+        pad_t: torch.Tensor,
+        action_type_mask_t: torch.Tensor,
+        ps_t: torch.Tensor | None,
+        phases_np: np.ndarray | None = None,
+    ) -> None:
+        """Record eligible rows from one eval batch using stratified phase/support quotas."""
+        valid_mask = action_type_mask_t.any(dim=1)
+        if not bool(valid_mask.any().item()):
+            return
+        nf_nz, h3_nz = self._compute_nonzero_flags(g_t, grp_t, ps_t)
+        any_nz_cpu = (nf_nz | h3_nz).detach().cpu().numpy()
+        valid_rows = torch.nonzero(valid_mask, as_tuple=False).reshape(-1).detach().cpu().tolist()
+        for row_idx in valid_rows:
+            phase = int(phases_np[row_idx]) if phases_np is not None else 0
+            is_nz = bool(any_nz_cpu[row_idx])
+            if is_nz:
+                if self._nonzero_by_phase.get(phase, 0) >= self.max_per_phase:
+                    continue
+                if len(self._entries) >= self.max_states and not self._evict_one_zero():
+                    continue
+                item = self._extract_row(
+                    row_idx, g_t, grp_t, cat_t, pad_t, action_type_mask_t, ps_t
+                )
+                self._entries.append((True, phase, item))
+                self._nonzero_by_phase[phase] = self._nonzero_by_phase.get(phase, 0) + 1
+            else:
+                if len(self._entries) >= self.max_states:
+                    continue
+                if self._zero_by_phase.get(phase, 0) >= self.max_zero_per_phase:
+                    continue
+                item = self._extract_row(
+                    row_idx, g_t, grp_t, cat_t, pad_t, action_type_mask_t, ps_t
+                )
+                self._entries.append((False, phase, item))
+                self._zero_by_phase[phase] = self._zero_by_phase.get(phase, 0) + 1
+
+    def build_batches(self) -> list[dict[str, Any]]:
+        """Return collected dye batches, dropping zero-only fallbacks when nonzero rows exist."""
+        nz_items = [item for is_nz, _phase, item in self._entries if is_nz]
+        if nz_items:
+            return nz_items
+        return [item for _is_nz, _phase, item in self._entries]
 
 
 def run_counterfactual_dye_probe(
@@ -707,6 +863,8 @@ def run_counterfactual_dye_probe(
     n_states = int(g_all.shape[0])
 
     cf_tv: dict[str, Any] = {"n_states": n_states}
+    ablated_nonzero_frac: dict[str, float] = {}
+    nonzero_states: dict[str, int] = {}
     specs = v41_new_feature_block_specs(model)
     ps_ver = int(getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY))
     probe_h3 = (
@@ -730,6 +888,7 @@ def run_counterfactual_dye_probe(
             if specs:
                 g_abl = g_all.clone()
                 grp_abl = [t.clone() for t in grp_all]
+                nf_row_nz = torch.zeros(n_states, dtype=torch.bool, device=device)
                 group_index = {
                     str(name): idx for idx, name in enumerate(model.token_groups)
                 }
@@ -738,13 +897,26 @@ def run_counterfactual_dye_probe(
                     end = int(spec["end"])
                     if spec.get("kind") == "global":
                         if start < int(g_abl.shape[1]):
+                            sl = g_abl[:, start : min(end, int(g_abl.shape[1]))]
+                            nf_row_nz |= (sl != 0).any(dim=1)
                             g_abl[:, start : min(end, int(g_abl.shape[1]))] = 0.0
                     elif spec.get("kind") == "group":
                         gi = group_index.get(str(spec.get("group")))
                         if gi is not None and start < int(grp_abl[gi].shape[2]):
+                            sl = grp_abl[gi][
+                                :, :, start : min(end, int(grp_abl[gi].shape[2]))
+                            ]
+                            nf_row_nz |= (sl != 0).any(dim=2).any(dim=1)
                             grp_abl[gi][
                                 :, :, start : min(end, int(grp_abl[gi].shape[2]))
                             ] = 0.0
+                nf_nz_count = int(nf_row_nz.sum().item())
+                nonzero_states["new_features"] = nf_nz_count
+                ablated_nonzero_frac["new_features"] = (
+                    round(float(nf_nz_count) / float(n_states), 6)
+                    if n_states > 0
+                    else 0.0
+                )
                 abl_nf_logits = _model_out(
                     model,
                     g_abl,
@@ -761,6 +933,14 @@ def run_counterfactual_dye_probe(
             if probe_h3:
                 assert ps_all is not None
                 ps_abl = ps_all.clone()
+                h3_row_nz = (ps_abl[:, 50:64] != 0).any(dim=1)
+                h3_nz_count = int(h3_row_nz.sum().item())
+                nonzero_states["h3_slots"] = h3_nz_count
+                ablated_nonzero_frac["h3_slots"] = (
+                    round(float(h3_nz_count) / float(n_states), 6)
+                    if n_states > 0
+                    else 0.0
+                )
                 ps_abl[:, 50:64] = 0.0
                 abl_h3_logits = _model_out(
                     model,
@@ -774,6 +954,10 @@ def run_counterfactual_dye_probe(
                     base_np, abl_h3_logits.detach().cpu().numpy(), mask_np
                 )
                 cf_tv["h3_slots"] = float(tv_h3)
+
+    if ablated_nonzero_frac:
+        cf_tv["ablated_nonzero_frac"] = ablated_nonzero_frac
+        cf_tv["nonzero_states"] = nonzero_states
 
     primary_tv: float | None = None
     if "new_features" in cf_tv:
@@ -937,8 +1121,6 @@ def _run_student_pointer_native(
         if want_repr_health
         else None
     )
-    dye_batches: list[dict[str, Any]] = []
-    dye_collected = 0
     dye_needed = bool(
         v41_new_feature_block_specs(model)
         or (
@@ -947,6 +1129,11 @@ def _run_student_pointer_native(
             == PHYSICS_SUMMARY_VERSION_H3
             and physics_skip_dim >= PHYSICS_SUMMARY_DIM
         )
+    )
+    dye_collector = (
+        CounterfactualDyeCollector(model, max_states=COUNTERFACTUAL_DYE_MAX_STATES)
+        if dye_needed
+        else None
     )
     parity_model = parity_model if parity_model is not None else None
     if parity_model is not None:
@@ -1308,36 +1495,16 @@ def _run_student_pointer_native(
                 )
             if repr_collector is not None and not repr_collector.is_full():
                 repr_collector.record_batch(out, pad_t, phases_k)
-            if dye_needed and dye_collected < COUNTERFACTUAL_DYE_MAX_STATES:
-                valid_rows = torch.nonzero(
-                    action_type_mask_t.any(dim=1), as_tuple=False
-                ).reshape(-1)
-                if int(valid_rows.numel()) > 0:
-                    take = min(
-                        COUNTERFACTUAL_DYE_MAX_STATES - dye_collected,
-                        int(valid_rows.numel()),
-                    )
-                    sel = valid_rows[:take]
-                    dye_batches.append(
-                        {
-                            "global": g_t.index_select(0, sel).detach().cpu(),
-                            "groups": [
-                                grp_item.index_select(0, sel).detach().cpu()
-                                for grp_item in grp_t
-                            ],
-                            "cat_ids": cat_t.index_select(0, sel).detach().cpu(),
-                            "pad_mask": pad_t.index_select(0, sel).detach().cpu(),
-                            "action_type_mask": action_type_mask_t.index_select(0, sel)
-                            .detach()
-                            .cpu(),
-                            "physics_summary": (
-                                ps_t.index_select(0, sel).detach().cpu()
-                                if ps_t is not None
-                                else None
-                            ),
-                        }
-                    )
-                    dye_collected += take
+            if dye_collector is not None:
+                dye_collector.record_batch(
+                    g_t=g_t,
+                    grp_t=grp_t,
+                    cat_t=cat_t,
+                    pad_t=pad_t,
+                    action_type_mask_t=action_type_mask_t,
+                    ps_t=ps_t,
+                    phases_np=phases_k,
+                )
             if pm_fh is not None:
                 if "p_win_prob" in out:
                     pm_pwin = (
@@ -1457,6 +1624,7 @@ def _run_student_pointer_native(
         missed_oneshot_audit=missed_oneshot_audit,
         repr_health=repr_health,
     )
+    dye_batches = dye_collector.build_batches() if dye_collector is not None else []
     counterfactual_tv, neural_utilization_gate = run_counterfactual_dye_probe(
         model,
         device,

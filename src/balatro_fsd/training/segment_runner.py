@@ -908,7 +908,7 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
         "refused_actions": refused,
         "softlocks": softlocks,
         "sla": sla,
-        "sla_passed": bool(sla.get("passed", True)),
+        "sla_passed": bool(sla.get("passed", False)),
         "nan_count": nan_count,
         "inf_count": inf_count,
         "policy_head_mode": policy_head_mode,

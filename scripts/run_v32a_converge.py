@@ -2325,6 +2325,38 @@ def parse_converge_args(
     )
 
 
+def _dedupe_cli_flags(tokens: list[str]) -> list[str]:
+    """Deduplicate long ``--flag`` tokens keeping the last (highest-priority) value."""
+    groups: list[tuple[str | None, list[str]]] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = str(tokens[i])
+        if tok.startswith("--"):
+            if "=" in tok:
+                key = tok.split("=", 1)[0]
+                groups.append((key, [tok]))
+                i += 1
+            elif i + 1 < n and not str(tokens[i + 1]).startswith("--"):
+                groups.append((tok, [tok, str(tokens[i + 1])]))
+                i += 2
+            else:
+                groups.append((tok, [tok]))
+                i += 1
+        else:
+            groups.append((None, [tok]))
+            i += 1
+    last_idx: dict[str, int] = {}
+    for idx, (key, _vals) in enumerate(groups):
+        if key is not None:
+            last_idx[key] = idx
+    out: list[str] = []
+    for idx, (key, vals) in enumerate(groups):
+        if key is None or last_idx[key] == idx:
+            out.extend(vals)
+    return out
+
+
 def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     flags = [
         "--critic-mode",
@@ -2354,7 +2386,7 @@ def _extra_v32a_train_flags(args: argparse.Namespace) -> list[str]:
     if public_baseline_source not in (None, ""):
         flags.extend(["--public-baseline-source", str(public_baseline_source)])
     flags.extend(str(x) for x in (args.extra_train_flag or []))
-    return flags
+    return _dedupe_cli_flags(flags)
 
 
 def build_v32a_segment_spec(

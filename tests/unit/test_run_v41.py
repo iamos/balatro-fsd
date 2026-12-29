@@ -262,6 +262,60 @@ class TestRunV41ValidationAndMetrics(unittest.TestCase):
             self.assertEqual(res["verdict"], "HOLD", f"expected HOLD for {key}={bad_val}")
             self.assertIn(expected_gate, res["failed_gates"])
 
+    def test_build_eval_unseen_cmd_uses_ema_eval(self) -> None:
+        cmd = run_v41.build_eval_unseen_cmd(
+            checkpoint="artifacts/v41_test/main/ckpt.pt",
+            prefix="UNSEEN_V41_",
+            seed_start=21500,
+            games=500,
+            out_json="artifacts/v41_test/eval_unseen/s1.json",
+            python_exe="python3",
+        )
+        self.assertIn("--use-ema-eval", cmd)
+
+    def test_extract_sla_pass_fail_closed(self) -> None:
+        self.assertFalse(run_v41._extract_sla_pass({}))
+        self.assertFalse(run_v41._extract_sla_pass({"sla": {}}))
+        self.assertFalse(run_v41._extract_sla_pass({"sla": {"passed": False}}))
+        self.assertTrue(run_v41._extract_sla_pass({"sla": {"passed": True}}))
+        self.assertFalse(run_v41._extract_sla_pass({"sla_pass": True}))
+
+    def test_compute_mcnemar_p_vs_v39d(self) -> None:
+        self.assertIsNone(run_v41.compute_mcnemar_p_vs_v39d({}, {}))
+        cand = {f"UNSEEN_V41_{i}": (1 if i < 20 else 0) for i in range(100)}
+        base = {f"UNSEEN_V41_{i}": 0 for i in range(100)}
+        p_val = run_v41.compute_mcnemar_p_vs_v39d(cand, base)
+        self.assertIsNotNone(p_val)
+        assert p_val is not None
+        self.assertLess(p_val, 1e-4)
+
+        same_p = run_v41.compute_mcnemar_p_vs_v39d(base, base)
+        self.assertEqual(same_p, 1.0)
+
+    def test_dedupe_cli_flags_last_wins(self) -> None:
+        tokens = [
+            "--fdr-min-ante",
+            "2",
+            "--fdr-max-ante",
+            "5",
+            "--exit-coef",
+            "0.12",
+            "--pwin-calib-mask-fdr-replay",
+            "--fdr-min-ante",
+            "1",
+            "--fdr-max-ante",
+            "5",
+            "--exit-coef",
+            "0.0",
+        ]
+        deduped = run_v32a._dedupe_cli_flags(tokens)
+        self.assertEqual(deduped.count("--fdr-min-ante"), 1)
+        self.assertEqual(_flag_value(deduped, "--fdr-min-ante"), "1")
+        self.assertEqual(deduped.count("--fdr-max-ante"), 1)
+        self.assertEqual(deduped.count("--exit-coef"), 1)
+        self.assertEqual(_flag_value(deduped, "--exit-coef"), "0.0")
+        self.assertIn("--pwin-calib-mask-fdr-replay", deduped)
+
 
 if __name__ == "__main__":
     unittest.main()
