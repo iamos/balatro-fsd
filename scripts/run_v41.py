@@ -305,6 +305,11 @@ def _common_v41_converge_flags(
         repr(float(kl_beta0)),
         "--kl-kickstart-steps",
         str(int(kl_kickstart_steps)),
+        *(
+            ["--kl-anchor-checkpoint", str(base_checkpoint)]
+            if float(kl_beta0) > 0.0
+            else []
+        ),
         "--async-prefetch-mode",
         "lag1",
         "--public-baseline-source",
