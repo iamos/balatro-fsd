@@ -640,8 +640,11 @@ class Ps1LauncherDefaultsTest(unittest.TestCase):
         )
         self.assertGreaterEqual(len(res["launches"]), 1, res)
         cmd = str(res["launches"][0])
-        self.assertIn('-StateSource "exporter"', cmd)
-        self.assertIn("-NoLiveOverlapPimc", cmd)
+        self.assertIn("wscript.exe //B //Nologo", cmd)
+        self.assertIn("launch_auto_sync.vbs", cmd)
+        auto_log = res["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "exporter"', auto_log)
+        self.assertIn("-NoLiveOverlapPimc", auto_log)
 
 
 class SchedulerNativeLookupTest(unittest.TestCase):
