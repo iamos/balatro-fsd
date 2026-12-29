@@ -906,7 +906,19 @@ BalatroFSD_HUD.state.updated_at = {WALL_NOW}
 
             # Sync Lua mock wall clock near the real timestamp used in wire payload.
             self.node.lua.globals().MOCK_WALL_TIME = int(wire["updated_at"])
-            self.node.pump_inbound(100.0 + step * 0.01)
+            # Loopback write visibility can lag the sender's return by a
+            # scheduler tick; pump briefly until the HUD sees this update.
+            deadline = time.monotonic() + 1.0
+            while True:
+                self.node.pump_inbound(100.0 + step * 0.01)
+                if (
+                    self.node.hud.state.status == expected_status
+                    and int(self.node.hud.state.step) == step
+                ):
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.002)
             self.assertEqual(self.node.hud.state.status, expected_status)
             self.assertEqual(int(self.node.hud.state.step), step)
 

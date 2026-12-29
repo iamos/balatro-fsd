@@ -130,6 +130,7 @@ JSONL_TIMING_FIELDS = (
 GAME_CLOSED_WATCHDOG_S = 10.0
 GAME_CLOSED_PROBE_INTERVAL_S = 0.5
 GAME_CLOSED_PROBE_TIMEOUT_S = 0.25
+RPC_ONLY_DISCONNECT_GRACE_S = 5.0
 RESTART_START_ERROR_MAX_RETRIES = 3
 WAITING_FOR_RUN_STATE = "WAITING_FOR_RUN"
 _ACTIVE_SNAPSHOT_PHASES = frozenset(
@@ -3102,6 +3103,8 @@ def _run_agent_locked(
     log_prev_is_start: bool | None = None
     log_last_phase: str | None = None
     consecutive_action_recovery_failures = 0
+    rpc_only_down_since: float | None = None
+    disconnect_wait_log_key: str | None = None
     startup_transition_attempted = False
     repeat_last_run = bool(getattr(args, "repeat_last_run", False))
     cli_deck = normalize_deck_for_start(args.deck)
@@ -3168,21 +3171,34 @@ def _run_agent_locked(
         return bool(rx is not None and getattr(rx, "is_connected", False))
 
     def _push_hud_state_or_disk(payload: Mapping[str, Any]) -> None:
+        wire_payload = dict(payload)
+        wire_payload["updated_at"] = time.time()
         rx = _get_duplex_receiver()
+        if rx is not None:
+            prune_fn = getattr(rx, "prune_disconnected_clients", None)
+            if callable(prune_fn):
+                try:
+                    prune_fn()
+                except Exception:  # noqa: BLE001 - best-effort liveness probe
+                    pass
         if rx is not None and getattr(rx, "is_connected", False):
             send_fn = getattr(rx, "send_hud_state", None)
             if callable(send_fn):
-                wire_payload = dict(payload)
-                wire_payload["updated_at"] = time.time()
-                seq = send_fn(
-                    wire_payload,
-                    frame_id=int(wire_payload.get("frame_id") or 0),
-                    board_fingerprint=str(wire_payload.get("board_fingerprint") or ""),
-                    ui_fingerprint=str(wire_payload.get("ui_fingerprint") or ""),
-                )
-                if seq is not None:
+                seq = None
+                try:
+                    seq = send_fn(
+                        wire_payload,
+                        frame_id=int(wire_payload.get("frame_id") or 0),
+                        board_fingerprint=str(
+                            wire_payload.get("board_fingerprint") or ""
+                        ),
+                        ui_fingerprint=str(wire_payload.get("ui_fingerprint") or ""),
+                    )
+                except Exception:  # noqa: BLE001 - fall back to atomic disk state
+                    seq = None
+                if seq is not None and getattr(rx, "is_connected", False):
                     return
-        write_hud_state(hud_state_path, payload)
+        write_hud_state(hud_state_path, wire_payload)
 
     def _set_hud_busy_status(value: str | None) -> None:
         nonlocal hud_busy_status
@@ -3322,7 +3338,10 @@ def _run_agent_locked(
                 ):
                     payload["status"] = busy
                 payload["updated_at"] = time.time()
-                _push_hud_state_or_disk(payload)
+                try:
+                    _push_hud_state_or_disk(payload)
+                except Exception:  # noqa: BLE001 - keep heartbeat thread alive
+                    pass
                 last_hud_write_at = time.monotonic()
                 hud_last_written_status = str(payload.get("status") or current_status)
                 hud_latest_payload = dict(payload)
@@ -3966,6 +3985,87 @@ def _run_agent_locked(
     def _watchdog_mark_reachable() -> None:
         watchdog.mark_reachable()
 
+    def _rpc_only_disconnect_grace_s() -> float:
+        threshold_s = float(
+            getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
+        )
+        if threshold_s > 0.0:
+            return max(0.5, min(RPC_ONLY_DISCONNECT_GRACE_S, threshold_s))
+        return RPC_ONLY_DISCONNECT_GRACE_S
+
+    def _track_rpc_only_disconnect(
+        *, rpc_ok: bool, exporter_ok: bool, both_unreachable: bool
+    ) -> tuple[bool, float]:
+        nonlocal rpc_only_down_since
+        if not rpc_ok and exporter_ok and not both_unreachable:
+            now_mono = time.monotonic()
+            if rpc_only_down_since is None:
+                rpc_only_down_since = now_mono
+            elapsed = max(0.0, now_mono - rpc_only_down_since)
+            if (
+                exit_on_disconnect
+                and consecutive_disconnects >= disconnect_threshold
+                and elapsed >= _rpc_only_disconnect_grace_s()
+            ):
+                return True, elapsed
+            return False, elapsed
+        rpc_only_down_since = None
+        return False, 0.0
+
+    def _log_disconnect_wait_once(key: str, message: str) -> None:
+        nonlocal disconnect_wait_log_key
+        if disconnect_wait_log_key == key:
+            return
+        disconnect_wait_log_key = key
+        print(message, flush=True)
+
+    def _log_disconnect_wait_state(
+        *, rpc_ok: bool, exporter_ok: bool, both_unreachable: bool
+    ) -> None:
+        if both_unreachable:
+            key = "both_unreachable"
+            message = (
+                "[balatrobot] disconnected "
+                f"{consecutive_disconnects} consecutive times; waiting for game "
+                "watchdog recovery "
+                f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
+                f"both_unreachable={both_unreachable})."
+            )
+        elif not rpc_ok and exporter_ok:
+            key = "rpc_only"
+            message = (
+                "[balatrobot] disconnected "
+                f"{consecutive_disconnects} consecutive times; RPC unreachable "
+                "while exporter reachable "
+                f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
+                f"both_unreachable={both_unreachable}); waiting up to "
+                f"{_rpc_only_disconnect_grace_s():.1f}s for RPC recovery."
+            )
+        else:
+            key = f"probe:{rpc_ok}:{exporter_ok}:{both_unreachable}"
+            message = (
+                "[balatrobot] disconnected "
+                f"{consecutive_disconnects} consecutive times "
+                f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
+                f"both_unreachable={both_unreachable})."
+            )
+        _log_disconnect_wait_once(key, message)
+
+    def _exit_on_rpc_recovery_timeout(
+        *,
+        rpc_ok: bool,
+        exporter_ok: bool,
+        both_unreachable: bool,
+        elapsed_s: float,
+    ) -> None:
+        print(
+            f"[balatrobot] RPC recovery timeout after {elapsed_s:.2f}s "
+            f"(rpc_ok={rpc_ok} exporter_ok={exporter_ok} "
+            f"both_unreachable={both_unreachable}); exiting cleanly "
+            "(exit code 0).",
+            flush=True,
+        )
+
     fake_game_over_rejected_logged = False
     live_log: Any = None
     live_anomaly: Any = None
@@ -4228,6 +4328,8 @@ def _run_agent_locked(
                 pre_snapshot = state_sample.snapshot
                 pre_mask = state_sample.mask
                 consecutive_disconnects = 0
+                rpc_only_down_since = None
+                disconnect_wait_log_key = None
                 if not bool(getattr(state_sample, "cached_replay", False)):
                     _watchdog_mark_reachable()
                 elif _exporter_receiver_has_live_client(live_state_source):
@@ -4257,7 +4359,31 @@ def _run_agent_locked(
                 if has_exporter_feed and (
                     both_unreachable or (rpc_ok is False and exporter_ok)
                 ):
+                    consecutive_disconnects += 1
                     _emit_hud("DISCONNECTED")
+                    timed_out, rpc_only_elapsed = _track_rpc_only_disconnect(
+                        rpc_ok=rpc_ok,
+                        exporter_ok=exporter_ok,
+                        both_unreachable=both_unreachable,
+                    )
+                    if exit_on_disconnect and timed_out:
+                        _exit_on_rpc_recovery_timeout(
+                            rpc_ok=rpc_ok,
+                            exporter_ok=exporter_ok,
+                            both_unreachable=both_unreachable,
+                            elapsed_s=rpc_only_elapsed,
+                        )
+                        exit_code = 0
+                        break
+                    if (
+                        exit_on_disconnect
+                        and consecutive_disconnects >= disconnect_threshold
+                    ):
+                        _log_disconnect_wait_state(
+                            rpc_ok=rpc_ok,
+                            exporter_ok=exporter_ok,
+                            both_unreachable=both_unreachable,
+                        )
                     time.sleep(min(max(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.05), 0.5))
                     continue
                 exit_code = 1
@@ -4282,20 +4408,33 @@ def _run_agent_locked(
                 if not rpc_ok:
                     # Actual RPC connectivity is down: keep probing/waiting.
                     # The watchdog exits cleanly only after both endpoints stay
-                    # unreachable for >= threshold; an alive exporter also keeps
-                    # the agent waiting instead of exiting on transient RPC loss.
+                    # unreachable for >= threshold. If the exporter remains
+                    # reachable, exit-on-disconnect exits after a bounded RPC
+                    # recovery grace instead of holding the lock forever.
                     consecutive_disconnects += 1
                     _emit_hud("DISCONNECTED")
+                    timed_out, rpc_only_elapsed = _track_rpc_only_disconnect(
+                        rpc_ok=rpc_ok,
+                        exporter_ok=exporter_ok,
+                        both_unreachable=both_unreachable,
+                    )
+                    if exit_on_disconnect and timed_out:
+                        _exit_on_rpc_recovery_timeout(
+                            rpc_ok=rpc_ok,
+                            exporter_ok=exporter_ok,
+                            both_unreachable=both_unreachable,
+                            elapsed_s=rpc_only_elapsed,
+                        )
+                        exit_code = 0
+                        break
                     if (
                         exit_on_disconnect
                         and consecutive_disconnects >= disconnect_threshold
                     ):
-                        print(
-                            "[balatrobot] disconnected "
-                            f"{consecutive_disconnects} consecutive times; "
-                            "waiting for game watchdog recovery "
-                            "(both endpoints unreachable).",
-                            flush=True,
+                        _log_disconnect_wait_state(
+                            rpc_ok=rpc_ok,
+                            exporter_ok=exporter_ok,
+                            both_unreachable=both_unreachable,
                         )
                     retry_s = max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
                     if retry_s > 0:
