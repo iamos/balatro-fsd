@@ -424,7 +424,7 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                 # Heartbeats are intentionally ~1Hz; observe for >1s before exit.
                 if (
                     calls["gamestate"] >= 5
-                    and (time.monotonic() - started_at) >= 1.3
+                    and (time.monotonic() - started_at) >= 2.0
                 ):
                     raise _MockRPCError(-32000, "gone", "INTERNAL_ERROR")
                 return {"state": "MENU"}
@@ -447,6 +447,8 @@ class RepeatLastRunAgentTest(unittest.TestCase):
                     "--exit-on-disconnect",
                     "--disconnect-threshold",
                     "1",
+                    "--game-closed-watchdog-s",
+                    "0.0",
                     "--hud-dir",
                     str(hud_dir),
                     "--single-instance-lock",

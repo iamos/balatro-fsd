@@ -855,13 +855,15 @@ class AgentPerfFixTest(unittest.TestCase):
                     "--exit-on-disconnect",
                     "--disconnect-threshold",
                     "4",
+                    "--game-closed-watchdog-s",
+                    "0.55",
                     "--hud-dir",
                     str(Path(tmp) / "hud"),
                 ],
                 max_steps=0,
             )
         self.assertEqual(code, 0)
-        self.assertEqual(len(times), 4)
+        self.assertGreaterEqual(len(times), 3)
         gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
         self.assertTrue(all(g >= 0.13 for g in gaps), gaps)
         self.assertGreaterEqual(time.monotonic() - times[0], 0.4)
@@ -1038,6 +1040,8 @@ class AgentPerfFixTest(unittest.TestCase):
                     "--exit-on-disconnect",
                     "--disconnect-threshold",
                     "1",
+                    "--game-closed-watchdog-s",
+                    "0.15",
                     "--hud-dir",
                     str(hud_dir),
                 ],

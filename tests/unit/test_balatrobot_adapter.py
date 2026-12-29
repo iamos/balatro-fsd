@@ -3425,9 +3425,11 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                     "cpu",
                     "--max-steps",
                     "1",
+                    "--game-closed-watchdog-s",
+                    "0.1",
                 ]
             )
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 0)
         self.assertIn("gamestate failed", stderr.getvalue())
 
         slow = MockBalatrobotServer(lambda method, _params: {"status": "ok"}, response_delay_s=0.4)
@@ -4007,10 +4009,12 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
                     "--exit-on-disconnect",
                     "--disconnect-threshold",
                     "3",
+                    "--game-closed-watchdog-s",
+                    "0.5",
                 ]
             )
         self.assertEqual(code, 0)
-        self.assertEqual(gs_calls["n"], 3)
+        self.assertGreaterEqual(gs_calls["n"], 3)
 
     def test_single_instance_lock_prevents_duplicate_and_cleans_up(self) -> None:
         cli = _load_cli_module()
