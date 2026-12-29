@@ -315,6 +315,157 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
         self.assertEqual(gs_genuine["state"], "GAME_OVER")
         self.assertEqual(gs_genuine["phase"], "game_over")
 
+    def test_menu_and_splash_emit_explicit_inactive_phase_and_map_to_non_run(self) -> None:
+        from balatro_fsd.bridge.live_state_source import exporter_inactive_phase
+        from balatro_fsd.bridge.player_view_adapter import validate_player_view
+
+        lua, exporter = _load_exporter()
+        for name, expected in (("MENU", "menu"), ("SPLASH", "splash")):
+            exporter.reset()
+            g = _make_g("selecting_hand", current_round={"hands_left": 3}, deck=[])
+            g["STATES"] = dict(g["STATES"])
+            # Establish an active run phase first, then switch to menu/splash.
+            g["STATES"]["SHOP"] = 910
+            g["STATES"]["SELECTING_HAND"] = 2
+            g["STATE"] = 2
+            lua.globals().G = _lua_table(lua, g)
+            base_view = json.loads(exporter.export_json())
+            self.assertEqual(base_view["phase"], "selecting_hand")
+            g["STATES"][name] = 911
+            g["STATE"] = 911
+            lua.globals().G = _lua_table(lua, g)
+            view = json.loads(exporter.export_json())
+            self.assertEqual(validate_player_view(view), [], name)
+            self.assertEqual(view["phase"], "selecting_hand", name)
+            self.assertEqual(view["fsd_meta"]["inactive_phase"], expected, name)
+            self.assertIs(view["fsd_meta"]["terminal_state"], False, name)
+            self.assertIs(view["fsd_meta"]["phase_ready"], False, name)
+            self.assertIs(view["fsd_meta"]["anim_idle"], False, name)
+            snapshot = {
+                "phase": view["phase"],
+                "won": False,
+                "hands_left": 3,
+            }
+            gs = exporter_view_to_gamestate(view, snapshot)
+            self.assertEqual(gs["state"], name)
+            self.assertEqual(gs["phase"], expected)
+            self.assertFalse(gs["won"])
+
+        # Returning to an active phase clears inactive_phase.
+        g_back = _make_g("selecting_hand", current_round={"hands_left": 3}, deck=[])
+        lua.globals().G = _lua_table(lua, g_back)
+        view_back = json.loads(exporter.export_json())
+        self.assertEqual(view_back["phase"], "selecting_hand")
+        self.assertIsNone(view_back["fsd_meta"]["inactive_phase"])
+        self.assertIsNone(exporter_inactive_phase(view_back))
+
+        # Active phase before MENU keeps last active fallback but explicit marker wins.
+        exporter.reset()
+        g_shop = _make_g("shop", deck=[])
+        g_shop["STATES"] = dict(g_shop["STATES"])
+        lua.globals().G = _lua_table(lua, g_shop)
+        self.assertEqual(json.loads(exporter.export_json())["phase"], "shop")
+        g_menu = _make_g("shop", deck=[])
+        g_menu["STATES"] = dict(g_menu["STATES"])
+        g_menu["STATES"]["MENU"] = 912
+        g_menu["STATE"] = 912
+        lua.globals().G = _lua_table(lua, g_menu)
+        view_menu = json.loads(exporter.export_json())
+        self.assertEqual(view_menu["phase"], "shop")
+        self.assertEqual(view_menu["fsd_meta"]["inactive_phase"], "menu")
+        gs_menu = exporter_view_to_gamestate(
+            view_menu, {"phase": "shop", "won": False, "hands_left": 0}
+        )
+        self.assertEqual(gs_menu["state"], "MENU")
+        self.assertEqual(gs_menu["phase"], "menu")
+
+        # LiveStateSource preserves explicit inactive mapping.
+        view = copy.deepcopy(_load_player_view_fixture())
+        view["phase"] = "selecting_hand"
+        view["fsd_meta"] = {"terminal_state": False, "inactive_phase": "menu"}
+
+        class _MenuReceiver:
+            def __init__(self) -> None:
+                self.frames = [copy.deepcopy(view)]
+                self.port = 47830
+                self.last_source = "tcp"
+
+            def start(self) -> _MenuReceiver:
+                return self
+
+            def receive(self, timeout: float = 0.0) -> dict[str, Any] | None:
+                del timeout
+                return self.frames.pop(0) if self.frames else None
+
+            def close(self) -> None:
+                pass
+
+        live_source = LiveStateSource(
+            state_source="exporter",
+            exporter_port=0,
+            fallback_to_balatrobot=False,
+            validate_exporter_freshness=False,
+            receiver_factory=lambda _cfg: _MenuReceiver(),
+        )
+        self.addCleanup(live_source.close)
+        sample = live_source.fetch()
+        self.assertEqual(sample.gamestate["state"], "MENU")
+        self.assertEqual(sample.gamestate["phase"], "menu")
+        self.assertEqual(sample.snapshot["phase"], "selecting_hand")
+        self.assertEqual(sample.fsd_meta["inactive_phase"], "menu")
+        self.assertEqual(live_source._last_non_terminal_phase, None)
+
+        # Agent receiving exporter MENU enters WAITING_FOR_RUN without inference/action.
+        cli = _load_cli_module()
+
+        class _CountingPolicy(_StubPolicy):
+            calls = 0
+
+            def decide(self, snapshot: Any, mask: Any, **kwargs: Any) -> ActionDecision:
+                _CountingPolicy.calls += 1
+                return super().decide(snapshot, mask, **kwargs)
+
+        fake_client = _FakeRPCClient()
+        with tempfile.TemporaryDirectory():
+            def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
+                stack.enter_context(
+                    mock.patch.object(
+                        mod,
+                        "LiveStateSource",
+                        lambda *_a, **_k: _QueueStateSource([sample], "exporter"),
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        mod, "BalatroBotRPCClient", lambda *_a, **_k: fake_client
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(mod.time, "sleep", side_effect=lambda *_a: None)
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        mod, "_probe_game_reachability", return_value=(True, True)
+                    )
+                )
+
+            _CountingPolicy.calls = 0
+            code, combined, _ = _run_agent_with_cli(
+                cli,
+                client_factory=fake_client,
+                patch_cli=patch_cli,
+                extra_args=["--state-source", "exporter"],
+                max_steps=1,
+                policy_cls=_CountingPolicy,
+                auto_log=False,
+            )
+            self.assertEqual(code, 0, combined)
+            self.assertIn("WAITING_FOR_RUN state=MENU", combined)
+            self.assertEqual(_CountingPolicy.calls, 0)
+            methods = [method for method, _params in fake_client.calls]
+            self.assertNotIn("start", methods)
+            self.assertNotIn("menu", methods)
+
     def test_draw_to_hand_after_actions_in_agent_no_false_loss_split(self) -> None:
         lua, exporter = _load_exporter()
         small = _mock_card(
@@ -1046,6 +1197,240 @@ class HudBackgroundHeartbeatTest(unittest.TestCase):
                 "overlap_pimc_active",
             ):
                 self.assertIn(key, final)
+
+
+class AgentHudContractTest(unittest.TestCase):
+    def test_hud_payload_includes_public_hands_signature_and_state_key(self) -> None:
+        cli = _load_cli_module()
+        hand_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
+        )
+
+        class _CapturePolicy(_StubPolicy):
+            snapshot: dict[str, Any] | None = None
+
+            def decide(self, snapshot: Any, mask: Any, **kwargs: Any) -> ActionDecision:
+                _CapturePolicy.snapshot = copy.deepcopy(snapshot)
+                return super().decide(snapshot, mask, **kwargs)
+
+        writes: list[dict[str, Any]] = []
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(hand_gs)
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "hud"
+
+            def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
+                stack.enter_context(
+                    mock.patch.object(
+                        mod.time, "sleep", side_effect=lambda *_a: None
+                    )
+                )
+                real_write = mod.write_hud_state
+
+                def record(path: Any, payload: dict[str, Any]) -> None:
+                    writes.append(copy.deepcopy(payload))
+                    real_write(path, payload)
+
+                stack.enter_context(
+                    mock.patch.object(mod, "write_hud_state", side_effect=record)
+                )
+
+            _CapturePolicy.snapshot = None
+            code, combined, _ = _run_agent_with_cli(
+                cli,
+                handler=handler,
+                patch_cli=patch_cli,
+                extra_args=[
+                    "--hud-dir",
+                    str(hud_dir),
+                    "--dry-run",
+                ],
+                max_steps=1,
+                policy_cls=_CapturePolicy,
+                auto_log=False,
+            )
+            self.assertEqual(code, 0, combined)
+            self.assertIsNotNone(_CapturePolicy.snapshot)
+            snapshot = _CapturePolicy.snapshot or {}
+            final = writes[-1]
+            for key in ("hands_left", "hand_signature", "state_key"):
+                self.assertIn(key, final)
+            self.assertEqual(int(final["hands_left"]), int(snapshot["hands_left"]))
+            self.assertEqual(
+                final["hand_signature"], cli._hand_signature_from_snapshot(snapshot)
+            )
+            self.assertTrue(str(final["hand_signature"]))
+            self.assertEqual(
+                final["state_key"], cli._gamestate_fingerprint(snapshot)
+            )
+            # Existing backward-compatible fields stay present.
+            for key in (
+                "status",
+                "step",
+                "phase",
+                "ante",
+                "round",
+                "pacing_mode",
+                "pacing",
+                "updated_at",
+            ):
+                self.assertIn(key, final)
+
+    def test_thinking_status_emitted_during_inference_and_not_clobbered(self) -> None:
+        cli = _load_cli_module()
+        hand_gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=_hand_cards_from_fixture(),
+            blinds=_blinds(small_status="CURRENT"),
+        )
+
+        class _SlowPolicy(_StubPolicy):
+            def decide(self, snapshot: Any, mask: Any, **kwargs: Any) -> ActionDecision:
+                _REAL_SLEEP(0.22)
+                return super().decide(snapshot, mask, **kwargs)
+
+        writes: list[tuple[float, str]] = []
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(hand_gs)
+            if method == "play":
+                _REAL_SLEEP(0.12)
+                return {"ok": True}
+            return {"ok": True}
+
+        def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
+            stack.enter_context(mock.patch.object(mod, "HUD_BACKGROUND_HEARTBEAT_S", 0.04))
+            stack.enter_context(
+                mock.patch.object(
+                    mod.time,
+                    "sleep",
+                    side_effect=lambda s: _REAL_SLEEP(min(float(s), 0.002)),
+                )
+            )
+            real_write = mod.write_hud_state
+
+            def record(path: Any, payload: dict[str, Any]) -> None:
+                writes.append((time.monotonic(), str(payload.get("status"))))
+                real_write(path, payload)
+
+            stack.enter_context(
+                mock.patch.object(mod, "write_hud_state", side_effect=record)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "hud"
+            code, combined, _ = _run_agent_with_cli(
+                cli,
+                handler=handler,
+                patch_cli=patch_cli,
+                extra_args=["--hud-dir", str(hud_dir)],
+                max_steps=1,
+                policy_cls=_SlowPolicy,
+                auto_log=False,
+            )
+            self.assertEqual(code, 0, combined)
+            statuses = [status for _t, status in writes]
+            self.assertIn("THINKING", statuses, statuses)
+            self.assertIn("ANIMATING", statuses, statuses)
+            self.assertGreaterEqual(statuses.count("THINKING"), 2, statuses)
+            first_thinking = statuses.index("THINKING")
+            first_animating = statuses.index("ANIMATING")
+            self.assertLess(first_thinking, first_animating, statuses)
+            between = statuses[first_thinking:first_animating]
+            self.assertTrue(all(s == "THINKING" for s in between), statuses)
+            self.assertEqual(statuses[-1], "DISCONNECTED")
+            self.assertEqual(statuses.count("DISCONNECTED"), 1)
+            self.assertIn("RUNNING", statuses[first_animating:], statuses)
+            final = json.loads(
+                (hud_dir / "fsd_hud_state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(final["status"], "DISCONNECTED")
+
+    def test_write_hud_state_retries_logs_and_recovers_without_crashing(self) -> None:
+        cli = _load_cli_module()
+        cli._HUD_STATE_WRITE_STREAK = 0
+        cli._HUD_STATE_WRITE_SUPPRESSED = 0
+        cli._HUD_STATE_WRITE_LAST_ERROR = None
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fsd_hud_state.json"
+            real_replace = cli.os.replace
+            sleeps: list[float] = []
+
+            # Transient failures: third attempt succeeds within one call.
+            calls = {"n": 0}
+
+            def flaky_replace(src: Any, dst: Any) -> None:
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    raise OSError("transient lock")
+                real_replace(src, dst)
+
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(cli.os, "replace", side_effect=flaky_replace),
+                mock.patch.object(
+                    cli.time, "sleep", side_effect=lambda s: sleeps.append(float(s))
+                ),
+                contextlib.redirect_stderr(stderr),
+            ):
+                cli.write_hud_state(path, {"status": "RUNNING", "step": 1})
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(len(sleeps), 2)
+            self.assertGreater(sleeps[0], 0.0)
+            self.assertGreater(sleeps[1], sleeps[0])
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {"status": "RUNNING", "step": 1},
+            )
+            self.assertEqual(list(Path(tmp).glob(".*.tmp.*")), [])
+            self.assertEqual(stderr.getvalue(), "")
+
+            # Persistent failures: bounded attempts, concise non-spammy log.
+            calls["n"] = 0
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(
+                    cli.os, "replace", side_effect=OSError("still locked")
+                ),
+                mock.patch.object(cli.time, "sleep", side_effect=lambda _s: None),
+                contextlib.redirect_stderr(stderr),
+            ):
+                cli.write_hud_state(path, {"status": "RUNNING", "step": 2})
+                cli.write_hud_state(path, {"status": "RUNNING", "step": 2})
+                self.assertEqual(list(Path(tmp).glob(".*.tmp.*")), [])
+            first_log = stderr.getvalue()
+            self.assertEqual(
+                first_log.count("HUD state write failed after 3 attempt(s)"), 1
+            )
+            self.assertIn("still locked", first_log)
+
+            # Recovery after failures writes final state and logs once.
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(cli.os, "replace", side_effect=real_replace),
+                mock.patch.object(cli.time, "sleep", side_effect=lambda _s: None),
+                contextlib.redirect_stderr(stderr),
+            ):
+                cli.write_hud_state(path, {"status": "DISCONNECTED", "step": 2})
+            self.assertEqual(
+                json.loads(path.read_text(encoding="utf-8")),
+                {"status": "DISCONNECTED", "step": 2},
+            )
+            log = stderr.getvalue()
+            self.assertIn("HUD state write recovered after 2 failed write(s)", log)
+            self.assertIn("1 suppressed", log)
+            self.assertEqual(cli._HUD_STATE_WRITE_STREAK, 0)
 
 
 class RoundEvalCashOutFastPathTest(unittest.TestCase):

@@ -1175,6 +1175,55 @@ class HudPerfFixLuaTest(unittest.TestCase):
         self.assertTrue(state_recovered["paused"])
         self.assertFalse(Path(str(control) + ".bak").exists())
 
+    def test_hud_control_transient_install_retry_avoids_restore_gap(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="fsd_hud_retry_"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        lua, _hud = _load_hud_lua_real(tmp)
+        control = tmp / "fsd_hud_control.json"
+
+        lua.globals().love.keypressed("f8")
+        self.assertEqual(json.loads(control.read_text(encoding="utf-8"))["seq"], 1)
+        lua.globals().WIN_TMP_PATH = str(control) + ".tmp"
+        lua.globals().WIN_TARGET_PATH = str(control)
+        lua.globals().WIN_BACKUP_PATH = str(control) + ".bak"
+        lua.execute(
+            r"""
+            REAL_RENAME = os.rename
+            WIN_FAIL_INSTALL_ONCE = true
+            WIN_RESTORE_COUNT = 0
+            WIN_INSTALL_ATTEMPTS = 0
+            function WIN_EXISTS(p)
+              local fh = io.open(p, "rb")
+              if fh then fh:close(); return true end
+              return false
+            end
+            os.rename = function(a, b)
+              if WIN_EXISTS(b) then return nil, "File exists" end
+              if a == WIN_BACKUP_PATH and b == WIN_TARGET_PATH then
+                WIN_RESTORE_COUNT = WIN_RESTORE_COUNT + 1
+              end
+              if a == WIN_TMP_PATH and b == WIN_TARGET_PATH then
+                WIN_INSTALL_ATTEMPTS = WIN_INSTALL_ATTEMPTS + 1
+                if WIN_FAIL_INSTALL_ONCE then
+                  WIN_FAIL_INSTALL_ONCE = false
+                  return nil, "transient lock"
+                end
+              end
+              return REAL_RENAME(a, b)
+            end
+            """
+        )
+        lua.globals().love.keypressed("f8")
+        state = json.loads(control.read_text(encoding="utf-8"))
+        self.assertEqual(state["seq"], 2)
+        self.assertFalse(state["paused"])
+        # The transient tmp install failure retried immediately without
+        # restoring the old target first (minimized missing-target window).
+        self.assertEqual(int(lua.globals().WIN_INSTALL_ATTEMPTS), 2)
+        self.assertEqual(int(lua.globals().WIN_RESTORE_COUNT), 0)
+        self.assertFalse(Path(str(control) + ".bak").exists())
+        self.assertFalse(Path(str(control) + ".tmp").exists())
+
     def test_is_complete_json_object_byte_parser_and_direct_json_decode(self) -> None:
         source = HUD_LUA.read_text(encoding="utf-8")
         parser_block = source[

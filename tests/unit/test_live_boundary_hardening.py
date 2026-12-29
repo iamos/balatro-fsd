@@ -861,7 +861,8 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
         self.assertLessEqual(float(st3.ante), 1000)
         self.assertGreaterEqual(float(st3.round), 0)
 
-        # Malformed state JSON keeps last valid state; huge file returns nil.
+        # Malformed state JSON must not retain a stale badge (DISCONNECTED);
+        # huge file still returns nil.
         res4 = helpers["run"](
             env_vars={"APPDATA": r"C:\BalatroData\Roaming"},
             files={
@@ -877,7 +878,9 @@ class LuaBoundaryHardeningTest(unittest.TestCase):
         res4["lua"].execute(
             "BalatroFSD_HUD._last_poll_t = -1; BalatroFSD_HUD._poll_state_file()"
         )
-        self.assertEqual(res4["lua"].globals().BalatroFSD_HUD.state.status, "RUNNING")
+        self.assertEqual(
+            res4["lua"].globals().BalatroFSD_HUD.state.status, "DISCONNECTED"
+        )
         res4["lua"].globals().MOCK_FILES[state_path] = "{" + '"x":"' + ("a" * 200000) + '"}'
         parsed_fn = res4["lua"].eval(
             "function() return BalatroFSD_HUD._read_json_file('fsd_hud_state.json') end"
