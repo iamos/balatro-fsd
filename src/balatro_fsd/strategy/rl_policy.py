@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +87,70 @@ _POINTER_ACTION_LABELS: tuple[str, ...] = (
     "Use Consumable",
     "Reroll Boss ($10)",
 )
+
+_POINTER_ENTITY_ACTION_TYPES: tuple[int, ...] = (5, 6, 7, 8, 11, 13, 14, 15)
+_POINTER_STATIC_ACTION_TYPES: tuple[int, ...] = (0, 1, 2, 9, 10, 12, 16)
+_POINTER_CARD_TARGET_ACTION_TYPES: tuple[int, ...] = (11, 15)
+
+
+@dataclass(slots=True)
+class PimcCandidate:
+    """One legal pointer-v1 candidate emitted by the policy's single forward pass."""
+
+    action_type: int
+    entity_slot: int
+    card_mask: int
+    target_mask: int
+    logp: float | None
+    action: tuple[Any, ...]
+    label: str
+    is_baseline: bool = False
+
+
+def _masked_log_softmax_1d(logits: Any, valid_mask: Any) -> Any:
+    """Numpy fp64 masked log-softmax mirroring postgame_review candidate math."""
+    import numpy as np
+
+    x = np.asarray(logits, dtype=np.float64)
+    m = np.asarray(valid_mask, dtype=bool)
+    if x.shape != m.shape:
+        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
+    out = np.full(x.shape, -math.inf, dtype=np.float64)
+    if not bool(np.any(m)):
+        return out
+    valid = x[m]
+    vmax = float(np.max(valid))
+    if not math.isfinite(vmax):
+        out[m] = -math.inf
+        return out
+    exps = np.exp(valid - vmax)
+    lse = vmax + math.log(float(np.sum(exps)))
+    out[m] = valid - lse
+    return out
+
+
+def _masked_log_softmax_rows(logits: Any, mask: Any) -> Any:
+    import numpy as np
+
+    x = np.asarray(logits, dtype=np.float64)
+    m = np.asarray(mask, dtype=bool)
+    if x.shape != m.shape:
+        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
+    out = np.full(x.shape, -math.inf, dtype=np.float64)
+    for row in range(x.shape[0]):
+        xr = x[row]
+        mr = m[row]
+        if not bool(np.any(mr)):
+            continue
+        valid = xr[mr]
+        vmax = float(np.max(valid))
+        if not math.isfinite(vmax):
+            out[row, mr] = -math.inf
+            continue
+        exps = np.exp(valid - vmax)
+        lse = vmax + math.log(float(np.sum(exps)))
+        out[row, mr] = valid - lse
+    return out
 
 
 def _boss_impact_for_snapshot(snap: dict[str, Any]) -> dict[str, Any]:
@@ -750,6 +816,75 @@ class TokenTransformerPolicy:
         physics_hint: dict[str, Any] | None = None,
         probe_detail: dict[str, Any] | None = None,
     ) -> ActionDecision:
+        decision, _candidates = self._decide_impl(
+            snapshot,
+            mask,
+            mode=mode,
+            combat=combat,
+            play_subsets=play_subsets,
+            disc_subsets=disc_subsets,
+            physics_summary=physics_summary,
+            boss_impact=boss_impact,
+            physics_hint=physics_hint,
+            probe_detail=probe_detail,
+            collect_candidates=False,
+            max_candidates=0,
+        )
+        return decision
+
+    def decide_with_pimc_candidates(
+        self,
+        snapshot: dict[str, Any],
+        mask: dict[str, Any],
+        mode: OperationMode = OperationMode.FSD,
+        combat: dict[str, Any] | None = None,
+        *,
+        play_subsets: dict[str, Any] | None = None,
+        disc_subsets: dict[str, Any] | None = None,
+        physics_summary: list[float] | torch.Tensor | None = None,
+        boss_impact: dict[str, Any] | None = None,
+        physics_hint: dict[str, Any] | None = None,
+        probe_detail: dict[str, Any] | None = None,
+        max_candidates: int = 24,
+    ) -> tuple[ActionDecision, list[PimcCandidate]]:
+        """Return the normal decision plus top-M pointer candidates from one forward pass.
+
+        The baseline ``decide()`` model forward is reused (zero duplicate forward); the
+        candidate list always contains the baseline action first (``is_baseline=True``)
+        followed by legal pointer-v1 candidates ordered by factorized log-probability.
+        """
+        m = max(1, int(max_candidates))
+        return self._decide_impl(
+            snapshot,
+            mask,
+            mode=mode,
+            combat=combat,
+            play_subsets=play_subsets,
+            disc_subsets=disc_subsets,
+            physics_summary=physics_summary,
+            boss_impact=boss_impact,
+            physics_hint=physics_hint,
+            probe_detail=probe_detail,
+            collect_candidates=True,
+            max_candidates=m,
+        )
+
+    def _decide_impl(
+        self,
+        snapshot: dict[str, Any],
+        mask: dict[str, Any],
+        *,
+        mode: OperationMode = OperationMode.FSD,
+        combat: dict[str, Any] | None = None,
+        play_subsets: dict[str, Any] | None = None,
+        disc_subsets: dict[str, Any] | None = None,
+        physics_summary: list[float] | torch.Tensor | None = None,
+        boss_impact: dict[str, Any] | None = None,
+        physics_hint: dict[str, Any] | None = None,
+        probe_detail: dict[str, Any] | None = None,
+        collect_candidates: bool = False,
+        max_candidates: int = 0,
+    ) -> tuple[ActionDecision, list[PimcCandidate]]:
         t0 = time.perf_counter()
         self.last_card_target_info = {}
         self.last_reroll_guard_info = {}
@@ -757,6 +892,9 @@ class TokenTransformerPolicy:
         probe_ms = 0.0
         subset_ms = 0.0
         model_ms = 0.0
+        pimc_candidates: list[PimcCandidate] = []
+        play_logits_np: Any = None
+        disc_logits_np: Any = None
         phase = str(snapshot.get("phase") or "")
         is_selecting = phase == "selecting_hand"
         is_shop = phase == "shop"
@@ -912,10 +1050,22 @@ class TokenTransformerPolicy:
                     decoded = _bitmask_to_indices(d_mask)
                     if decoded:
                         chosen_disc_indices = decoded
+                if collect_candidates:
+                    if play_logits is not None:
+                        play_logits_np = (
+                            play_logits[0].detach().float().cpu().numpy()
+                        )
+                    if disc_logits is not None:
+                        disc_logits_np = (
+                            disc_logits[0].detach().float().cpu().numpy()
+                        )
         model_ms = (time.perf_counter() - t_model0) * 1000.0
 
         proposals: list[ActionProposal] = []
         chosen_action: list[Any] | None = None
+        baseline_pointer_key: tuple[int, int, int, int] | None = None
+        baseline_action: list[Any] | None = None
+        baseline_label = ""
         if is_pointer:
             ranked_types = sorted(
                 (i for i in range(POINTER_NUM_ACTION_TYPES) if at_mask_np[i]),
@@ -1000,6 +1150,24 @@ class TokenTransformerPolicy:
                         label = "Next Round (Reroll guard)"
                 if chosen_action is None:
                     chosen_action = act
+                    baseline_action = list(act)
+                    baseline_label = str(label)
+                    baseline_cm = 0
+                    if at == 3 and chosen_play_indices:
+                        for idx in chosen_play_indices:
+                            baseline_cm |= 1 << int(idx)
+                    elif at == 4 and chosen_disc_indices:
+                        for idx in chosen_disc_indices:
+                            baseline_cm |= 1 << int(idx)
+                    baseline_tm = (
+                        int(card_target_mask) & 0xFFFF if at in (11, 15) else 0
+                    )
+                    baseline_pointer_key = (
+                        int(at),
+                        int(slot),
+                        int(baseline_cm),
+                        int(baseline_tm),
+                    )
                     self.last_card_target_info = {
                         "action_type": int(at),
                         "entity_slot": int(slot),
@@ -1070,6 +1238,40 @@ class TokenTransformerPolicy:
                             label=label,
                         )
                     )
+        if (
+            collect_candidates
+            and is_pointer
+            and chosen_action is not None
+            and baseline_action is not None
+            and baseline_pointer_key is not None
+        ):
+            try:
+                with torch.no_grad():
+                    pimc_candidates = self._collect_pimc_candidates(
+                        snapshot=snapshot,
+                        mask=mask,
+                        max_candidates=int(max_candidates),
+                        at_mask_np=at_mask_np,
+                        ent_mask_np=ent_mask_np,
+                        card_meta=card_meta or {},
+                        card_meta_tensors=card_meta_tensors or {},
+                        type_probs=type_probs,
+                        ent_logits_f=ent_logits_f,
+                        out=out,
+                        pad_t=pad_t,
+                        play_count=play_count,
+                        disc_count=disc_count,
+                        play_bundle=play_bundle,
+                        disc_bundle=disc_bundle,
+                        play_logits_np=play_logits_np,
+                        disc_logits_np=disc_logits_np,
+                        baseline_key=baseline_pointer_key,
+                        baseline_action=list(baseline_action),
+                        baseline_label=baseline_label,
+                    )
+            except Exception:
+                # Candidate extraction is diagnostic/opt-in; never break baseline decide.
+                pimc_candidates = []
         if is_shop:
             if chosen_action and str(chosen_action[0]) == "Reroll":
                 self.rerolls_this_shop += 1
@@ -1107,4 +1309,310 @@ class TokenTransformerPolicy:
             latency_ms=latency_ms,
             source=self.name,
         )
-        return UXGuard.apply_mode_gate(decision, PhaseKind(snapshot["phase"]))
+        return (
+            UXGuard.apply_mode_gate(decision, PhaseKind(snapshot["phase"])),
+            pimc_candidates,
+        )
+
+    def _collect_pimc_candidates(
+        self,
+        *,
+        snapshot: dict[str, Any],
+        mask: dict[str, Any],
+        max_candidates: int,
+        at_mask_np: list[bool],
+        ent_mask_np: list[list[bool]],
+        card_meta: dict[str, Any],
+        card_meta_tensors: dict[str, torch.Tensor],
+        type_probs: list[float],
+        ent_logits_f: Any,
+        out: dict[str, torch.Tensor],
+        pad_t: torch.Tensor,
+        play_count: int,
+        disc_count: int,
+        play_bundle: dict[str, Any],
+        disc_bundle: dict[str, Any],
+        play_logits_np: Any,
+        disc_logits_np: Any,
+        baseline_key: tuple[int, int, int, int],
+        baseline_action: list[Any],
+        baseline_label: str,
+    ) -> list[PimcCandidate]:
+        """Build top-M legal pointer candidates using only the existing forward outputs."""
+        if max_candidates <= 0:
+            return []
+        import numpy as np
+
+        lp_type = np.full((POINTER_NUM_ACTION_TYPES,), -math.inf, dtype=np.float64)
+        for t, prob in enumerate(type_probs):
+            p = float(prob)
+            if t < lp_type.size and p > 0.0 and math.isfinite(p):
+                lp_type[t] = math.log(p)
+        ent_mask_bool = np.asarray(ent_mask_np, dtype=bool)
+        if ent_logits_f is not None:
+            lp_ent = _masked_log_softmax_rows(
+                np.asarray(ent_logits_f, dtype=np.float64), ent_mask_bool
+            )
+        else:
+            lp_ent = np.where(ent_mask_bool, 0.0, -math.inf)
+
+        p_count = max(0, min(int(play_count), SUBSET_MAX))
+        d_count = max(0, min(int(disc_count), SUBSET_MAX))
+        play_masks_arr = np.asarray(play_bundle.get("masks") or [], dtype=np.int64)
+        disc_masks_arr = np.asarray(disc_bundle.get("masks") or [], dtype=np.int64)
+        if play_logits_np is not None and p_count > 0:
+            play_lp = _masked_log_softmax_1d(
+                np.asarray(play_logits_np)[:p_count],
+                play_masks_arr[:p_count] != 0,
+            )
+        else:
+            play_lp = np.zeros((0,), dtype=np.float64)
+        if disc_logits_np is not None and d_count > 0:
+            disc_lp = _masked_log_softmax_1d(
+                np.asarray(disc_logits_np)[:d_count],
+                disc_masks_arr[:d_count] != 0,
+            )
+        else:
+            disc_lp = np.zeros((0,), dtype=np.float64)
+
+        card_lookup: dict[tuple[int, int], tuple[int, float]] = {}
+        encoded = out.get("pointer_encoded")
+        hand_out = out.get("pointer_hand_out")
+        if (
+            encoded is not None
+            and hand_out is not None
+            and card_meta_tensors
+            and hasattr(self.model, "sample_pointer_card_targets")
+        ):
+            pairs: list[tuple[int, int]] = []
+            card_active_list = list(card_meta.get("card_active") or [])
+            for at in _POINTER_CARD_TARGET_ACTION_TYPES:
+                if not bool(at_mask_np[at]):
+                    continue
+                for slot in np.flatnonzero(ent_mask_bool[at]).tolist():
+                    meta_idx = pointer_card_meta_index(int(slot))
+                    if (
+                        meta_idx is None
+                        or meta_idx >= len(card_active_list)
+                        or int(card_active_list[meta_idx]) == 0
+                    ):
+                        card_lookup[(int(at), int(slot))] = (0, 0.0)
+                    else:
+                        pairs.append((int(at), int(slot)))
+            if pairs:
+                try:
+                    k = len(pairs)
+
+                    def _rep(t: torch.Tensor) -> torch.Tensor:
+                        return t.repeat((k,) + (1,) * (t.ndim - 1))
+
+                    at_t = torch.tensor(
+                        [p[0] for p in pairs], dtype=torch.long, device=self.device
+                    )
+                    slot_t = torch.tensor(
+                        [p[1] for p in pairs], dtype=torch.long, device=self.device
+                    )
+                    targets, logps, _ent = self.model.sample_pointer_card_targets(
+                        _rep(encoded[0:1]),
+                        _rep(hand_out[0:1]),
+                        _rep(pad_t),
+                        at_t,
+                        slot_t,
+                        _rep(card_meta_tensors["card_active"]),
+                        _rep(card_meta_tensors["card_min"]),
+                        _rep(card_meta_tensors["card_max"]),
+                        _rep(card_meta_tensors["card_allowed"]),
+                        _rep(card_meta_tensors["card_forced"]),
+                        action_mode="argmax",
+                        need_entropy=False,
+                    )
+                    targets_np = targets.detach().to("cpu").numpy().reshape(-1)
+                    logps_np = logps.detach().float().to("cpu").numpy().reshape(-1)
+                    for i, pair in enumerate(pairs):
+                        card_lookup[pair] = (
+                            int(targets_np[i]) & 0xFFFF,
+                            float(logps_np[i]),
+                        )
+                except Exception:
+                    card_lookup = {}
+
+        ranked: list[tuple[float, tuple[int, int, int, int]]] = []
+        seen: set[tuple[int, int, int, int]] = set()
+
+        def _add(key: tuple[int, int, int, int], score: float) -> None:
+            if key in seen:
+                return
+            if key[0] < 0 or key[0] >= POINTER_NUM_ACTION_TYPES:
+                return
+            if not bool(at_mask_np[key[0]]):
+                return
+            if not math.isfinite(score):
+                return
+            seen.add(key)
+            ranked.append((float(score), key))
+
+        for t in _POINTER_STATIC_ACTION_TYPES:
+            if bool(at_mask_np[t]):
+                _add((t, 0, 0, 0), float(lp_type[t]))
+        if bool(at_mask_np[3]):
+            added = False
+            if play_logits_np is not None and p_count > 0 and play_lp.size:
+                base = float(lp_type[3])
+                for slot in range(p_count):
+                    cm = int(play_masks_arr[slot])
+                    if cm == 0:
+                        continue
+                    _add((3, 0, cm, 0), base + float(play_lp[slot]))
+                    added = True
+            if not added:
+                _add((3, 0, 0, 0), float(lp_type[3]))
+        if bool(at_mask_np[4]):
+            added = False
+            if disc_logits_np is not None and d_count > 0 and disc_lp.size:
+                base = float(lp_type[4])
+                for slot in range(d_count):
+                    cm = int(disc_masks_arr[slot])
+                    if cm == 0:
+                        continue
+                    _add((4, 0, cm, 0), base + float(disc_lp[slot]))
+                    added = True
+            if not added:
+                _add((4, 0, 0, 0), float(lp_type[4]))
+        for t in _POINTER_ENTITY_ACTION_TYPES:
+            if not bool(at_mask_np[t]):
+                continue
+            base = float(lp_type[t])
+            is_card_target = t in _POINTER_CARD_TARGET_ACTION_TYPES
+            for slot in np.flatnonzero(ent_mask_bool[t]).tolist():
+                target_mask = 0
+                card_lp = 0.0
+                if is_card_target:
+                    entry = card_lookup.get((int(t), int(slot)))
+                    if entry is not None:
+                        target_mask = int(entry[0]) & 0xFFFF
+                        card_lp = float(entry[1])
+                score = base + float(lp_ent[t, int(slot)]) + card_lp
+                _add((int(t), int(slot), 0, target_mask), score)
+
+        score_by_key = {key: score for score, key in ranked}
+        ranked.sort(key=lambda item: (-item[0], item[1]))
+
+        def _baseline_logp(key: tuple[int, int, int, int]) -> float | None:
+            if key in score_by_key:
+                return float(score_by_key[key])
+            t, slot, cm, tm = key
+            if t < 0 or t >= POINTER_NUM_ACTION_TYPES:
+                return None
+            base = float(lp_type[t])
+            if not math.isfinite(base):
+                return None
+            if t == 3:
+                if cm == 0 or play_lp.size == 0:
+                    return None
+                matches = np.flatnonzero(
+                    play_masks_arr[: play_lp.size] == int(cm)
+                )
+                if matches.size == 0:
+                    return None
+                sub = float(play_lp[int(matches[0])])
+                return base + sub if math.isfinite(sub) else None
+            if t == 4:
+                if cm == 0 or disc_lp.size == 0:
+                    return None
+                matches = np.flatnonzero(
+                    disc_masks_arr[: disc_lp.size] == int(cm)
+                )
+                if matches.size == 0:
+                    return None
+                sub = float(disc_lp[int(matches[0])])
+                return base + sub if math.isfinite(sub) else None
+            if t in _POINTER_ENTITY_ACTION_TYPES:
+                if slot < 0 or slot >= lp_ent.shape[1]:
+                    return None
+                ent = float(lp_ent[t, slot])
+                if not math.isfinite(ent):
+                    return None
+                card_lp = 0.0
+                if t in _POINTER_CARD_TARGET_ACTION_TYPES:
+                    entry = card_lookup.get((t, slot))
+                    if entry is not None and (int(entry[0]) & 0xFFFF) == int(tm):
+                        card_lp = float(entry[1])
+                if not math.isfinite(card_lp):
+                    return None
+                return base + ent + card_lp
+            return base
+
+        def _resolve_key(
+            key: tuple[int, int, int, int],
+        ) -> tuple[list[Any], str] | None:
+            t, slot, cm, tm = key
+            if not bool(at_mask_np[t]):
+                return None
+            play_indices = _bitmask_to_indices(cm) if (t == 3 and cm) else None
+            disc_indices = _bitmask_to_indices(cm) if (t == 4 and cm) else None
+            target_indices: list[int] | None = None
+            if t in _POINTER_CARD_TARGET_ACTION_TYPES:
+                meta_idx = pointer_card_meta_index(int(slot))
+                card_active_list = list(card_meta.get("card_active") or [])
+                if (
+                    meta_idx is not None
+                    and meta_idx < len(card_active_list)
+                    and int(card_active_list[meta_idx]) != 0
+                ):
+                    target_indices = decode_target_mask(int(tm))
+            return _resolve_pointer_action(
+                snapshot,
+                mask,
+                int(t),
+                int(slot),
+                play_indices=play_indices,
+                disc_indices=disc_indices,
+                target_indices=target_indices,
+            )
+
+        candidates: list[PimcCandidate] = []
+        seen_actions: set[str] = set()
+
+        def _action_dedupe_key(action: Any) -> str:
+            return json.dumps(action, sort_keys=True, separators=(",", ":"))
+
+        base_action_tuple = tuple(baseline_action)
+        candidates.append(
+            PimcCandidate(
+                action_type=int(baseline_key[0]),
+                entity_slot=int(baseline_key[1]),
+                card_mask=int(baseline_key[2]),
+                target_mask=int(baseline_key[3]),
+                logp=_baseline_logp(baseline_key),
+                action=base_action_tuple,
+                label=str(baseline_label),
+                is_baseline=True,
+            )
+        )
+        seen_actions.add(_action_dedupe_key(baseline_action))
+        for score, key in ranked:
+            if len(candidates) >= max_candidates:
+                break
+            if key == baseline_key:
+                continue
+            resolved = _resolve_key(key)
+            if resolved is None:
+                continue
+            act, label = resolved
+            dedupe_key = _action_dedupe_key(act)
+            if dedupe_key in seen_actions:
+                continue
+            seen_actions.add(dedupe_key)
+            candidates.append(
+                PimcCandidate(
+                    action_type=int(key[0]),
+                    entity_slot=int(key[1]),
+                    card_mask=int(key[2]),
+                    target_mask=int(key[3]),
+                    logp=float(score),
+                    action=tuple(act),
+                    label=str(label),
+                    is_baseline=False,
+                )
+            )
+        return candidates[:max_candidates]
