@@ -46,6 +46,7 @@ from tests.unit.test_win11_ante8_cashout_logging_fixes import (
 )
 from tests.unit.test_win11_live_autolaunch import (
     CONFIG_PATH,
+    HUD_LOG_PATH,
     MOD_DIR,
     REPO_A,
     _assert_ps_delimiters_balanced,
@@ -270,7 +271,15 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
             for i in range(1, len(res["lua"].globals().MOCK_LAUNCHES) + 1)
         ]
         self.assertEqual(len(launches), 1, res)
-        return res, launches[0]
+        self.assertIn("wscript.exe //B //Nologo", launches[0])
+        self.assertIn("launch_agent_direct.vbs", launches[0])
+        helper_path = MOD_DIR + r"\launch_agent_direct.vbs"
+        logs_table = res["lua"].globals().MOCK_LOGS
+        entries = logs_table[helper_path]
+        helper_text = "".join(str(entries[i]) for i in range(1, len(entries) + 1))
+        self.assertIn("Win32_Process", helper_text)
+        self.assertIn("ShowWindow = 0", helper_text)
+        return res, helper_text
 
     def test_hud_config_exporter_port_and_auto_restart_false_forwarded(self) -> None:
         auto_files = {
@@ -290,11 +299,13 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
             windows=True,
         )
         self.assertEqual(len(auto["launches"]), 1, auto)
-        auto_cmd = auto["launches"][0]
-        self.assertIn('-StateSource "exporter"', auto_cmd)
-        self.assertIn("-ExporterPort 47830", auto_cmd)
-        self.assertIn("-NoAutoRestart", auto_cmd)
-        self.assertNotIn("-AutoRestart", auto_cmd.replace("-NoAutoRestart", ""))
+        self.assertIn("wscript.exe //B //Nologo", auto["launches"][0])
+        self.assertIn("launch_auto_sync.vbs", auto["launches"][0])
+        auto_log = auto["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "exporter"', auto_log)
+        self.assertIn("-ExporterPort 47830", auto_log)
+        self.assertIn("-NoAutoRestart", auto_log)
+        self.assertNotIn("-AutoRestart", auto_log.replace("-NoAutoRestart", ""))
 
         _res, direct_cmd = self._direct_launch(
             self._config(
@@ -319,10 +330,11 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
             windows=True,
         )
         self.assertEqual(len(auto["launches"]), 1, auto)
-        auto_cmd = auto["launches"][0]
-        self.assertIn('-StateSource "exporter"', auto_cmd)
-        self.assertIn("-ExporterPort 47830", auto_cmd)
-        self.assertIn("-NoAutoRestart", auto_cmd)
+        self.assertIn("launch_auto_sync.vbs", auto["launches"][0])
+        auto_log = auto["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "exporter"', auto_log)
+        self.assertIn("-ExporterPort 47830", auto_log)
+        self.assertIn("-NoAutoRestart", auto_log)
 
         _res, direct_cmd = self._direct_launch(self._config())
         self.assertIn("--state-source exporter", direct_cmd)
@@ -362,10 +374,12 @@ class HudConfigLaunchForwardingTest(unittest.TestCase):
         )
         self.assertEqual(len(auto["launches"]), 1, auto)
         cmd = auto["launches"][0]
-        self.assertIn('-StateSource "balatrobot"', cmd)
-        self.assertIn("-ExporterPort 47899", cmd)
-        self.assertIn("-AutoRestart", cmd)
-        self.assertNotIn("-NoAutoRestart", cmd)
+        self.assertIn("launch_auto_sync.vbs", cmd)
+        auto_log = auto["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn('-StateSource "balatrobot"', auto_log)
+        self.assertIn("-ExporterPort 47899", auto_log)
+        self.assertIn("-AutoRestart", auto_log)
+        self.assertNotIn("-NoAutoRestart", auto_log)
 
     def test_hud_launch_regenerates_stale_vbs_from_current_config(self) -> None:
         vbs_path = MOD_DIR + r"\launch_agent.vbs"

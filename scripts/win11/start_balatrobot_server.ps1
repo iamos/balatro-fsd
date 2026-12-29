@@ -69,11 +69,18 @@ if ($null -eq (Get-Command uv -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-$versionOutput = @(& uv run --no-project --with $script:PinnedBalatroBotPackage python -c "import importlib.metadata as m; print(m.version('balatrobot'))" 2>&1)
+$versionOutput = @(& uv run --quiet --no-project --with $script:PinnedBalatroBotPackage python -c "import importlib.metadata as m; print(m.version('balatrobot'))" 2>$null)
 $versionExit = $LASTEXITCODE
-$versionText = (($versionOutput | Out-String).Trim())
-if ($versionExit -ne 0 -or ($versionText -ne "1.5.2")) {
-    Write-Error "Pinned BalatroBot package version check failed (expected 1.5.2, got $versionText)."
+$versionLine = ""
+foreach ($versionRawLine in @($versionOutput)) {
+    if ($null -eq $versionRawLine) { continue }
+    $versionTrimmed = ([string]$versionRawLine).Trim()
+    if ($versionTrimmed.Length -gt 0) {
+        $versionLine = $versionTrimmed
+    }
+}
+if ($versionExit -ne 0 -or ($versionLine -ne "1.5.2")) {
+    Write-Error "Pinned BalatroBot package version check failed (expected 1.5.2, got $versionLine)."
     exit 1
 }
 

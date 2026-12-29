@@ -561,13 +561,21 @@ class LauncherOverlapDefaultsTest(unittest.TestCase):
         ]
         self.assertEqual(len(launches), 1, res)
         direct = launches[0]
+        self.assertIn("wscript.exe //B //Nologo", direct)
+        self.assertIn("launch_agent_direct.vbs", direct)
+        helper_path = MOD_DIR + r"\launch_agent_direct.vbs"
+        logs_table = res["lua"].globals().MOCK_LOGS
+        entries = logs_table[helper_path]
+        helper_text = "".join(str(entries[i]) for i in range(1, len(entries) + 1))
+        self.assertIn("Win32_Process", helper_text)
+        self.assertIn("ShowWindow = 0", helper_text)
         for needle in (
             "--state-source exporter",
             "--exporter-port 47830",
             "--no-auto-restart",
             "--live-overlap-pimc",
         ):
-            self.assertIn(needle, direct)
+            self.assertIn(needle, helper_text)
         # VBS builder path too.
         vbs_path = MOD_DIR + r"\launch_agent.vbs"
         res_vbs = _run_hud_lua(

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -34,7 +35,7 @@ TORCH_VERSION = "2.16.0"
 NUMPY_VERSION = "2.5.4"
 CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu132"
 CPU_INDEX_URL = "https://download.pytorch.org/whl/cpu"
-CORE_TOOLS = ("git", "uv", "cargo", "rustc", "gh", "nvidia-smi")
+CORE_TOOLS = ("git", "uv", "cargo", "rustc", "nvidia-smi")
 SHA256_HEX_RE = re.compile(r"(?<![0-9a-fA-F])([0-9a-fA-F]{64})(?![0-9a-fA-F])")
 SHA256SUMS_LINE_RE = re.compile(r"^([0-9a-f]{64})  (.+)$")
 
@@ -586,10 +587,49 @@ def github_slug_from_remote(
     if completed.returncode != 0:
         return None
     url = completed.stdout.strip()
-    match = re.search(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", url)
+    match = re.search(
+        r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$", url
+    )
     if not match:
         return None
-    return f"{match.group(1)}/{match.group(2)}"
+    owner, repo_name = match.group(1), match.group(2)
+    if owner in (".", "..") or repo_name in (".", ".."):
+        return None
+    return f"{owner}/{repo_name}"
+
+
+def _validate_download_url(url: str, tag: str, asset_name: str) -> str:
+    parsed = urllib.parse.urlsplit(str(url))
+    if parsed.scheme != "https":
+        raise ValueError("GitHub release asset download URL must use https")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("GitHub release asset download URL must not contain credentials")
+    if parsed.port not in (None, 443):
+        raise ValueError("GitHub release asset download URL must not use a custom port")
+    if parsed.query or parsed.fragment:
+        raise ValueError("GitHub release asset download URL must not contain query/fragment")
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    if "//" in path or "\\" in path or ".." in path:
+        raise ValueError("Unsafe GitHub release asset download URL path")
+    if host == "github.com":
+        expected_prefix = f"/releases/download/{tag}/"
+        pattern = (
+            r"^/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+"
+            + re.escape(expected_prefix)
+            + re.escape(asset_name)
+        )
+        if not re.fullmatch(pattern, path):
+            raise ValueError("Unexpected GitHub release asset download URL path")
+    elif host == "api.github.com":
+        if not re.fullmatch(
+            r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/assets/[0-9]+$",
+            path,
+        ):
+            raise ValueError("Unexpected GitHub API asset URL path")
+    else:
+        raise ValueError("GitHub release asset download URL host not allowed")
+    return parsed.geturl()
 
 
 def fetch_release_json(
@@ -598,10 +638,37 @@ def fetch_release_json(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> dict[str, Any]:
-    """Fetch release metadata via ``gh release view`` with a GitHub API fallback."""
+    """Fetch release metadata via the GitHub REST API (``gh`` optional fallback)."""
     if tag is not None:
         tag = _validate_release_tag(tag)
+    slug = github_slug_from_remote(repo_dir, runner=runner)
+    if slug:
+        if tag:
+            api_url = f"https://api.github.com/repos/{slug}/releases/tags/{tag}"
+        else:
+            api_url = f"https://api.github.com/repos/{slug}/releases/latest"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "balatro-fsd-win11-bootstrap",
+        }
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            request = urllib.request.Request(api_url, headers=headers)
+            with urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            payload = _require_release_mapping(payload)
+            _require_release_assets(payload)
+            if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
+                payload["tagName"] = payload["tag_name"]
+            return payload
+        except (OSError, ValueError, RuntimeError):
+            # Offline/rate-limited/invalid REST response: optional gh fallback below.
+            pass
+
     gh = which("gh")
     if gh:
         command = [gh, "release", "view", "--json", "tagName,body,assets"]
@@ -618,31 +685,15 @@ def fetch_release_json(
                 payload["tagName"] = payload["tag_name"]
             return payload
 
-    slug = github_slug_from_remote(repo_dir, runner=runner)
     if not slug:
         raise RuntimeError(
             "Cannot resolve GitHub repository from git remote; pass --release-tag with a "
-            "valid origin remote or install gh and authenticate."
+            "valid origin remote or configure git origin."
         )
-    if tag:
-        api_url = f"https://api.github.com/repos/{slug}/releases/tags/{tag}"
-    else:
-        api_url = f"https://api.github.com/repos/{slug}/releases/latest"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "balatro-fsd-win11-bootstrap",
-    }
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(api_url, headers=headers)
-    with urllib.request.urlopen(request, timeout=30) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    payload = _require_release_mapping(payload)
-    _require_release_assets(payload)
-    if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
-        payload["tagName"] = payload["tag_name"]
-    return payload
+    raise RuntimeError(
+        f"GitHub Release REST lookup failed for {slug} (offline/rate-limit?); "
+        "check network connectivity or retry later."
+    )
 
 
 def download_release_asset(
@@ -653,8 +704,9 @@ def download_release_asset(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> None:
-    """Download a release asset using ``gh release download`` or direct HTTPS."""
+    """Download a release asset via validated HTTPS (``gh`` optional fallback)."""
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     if tag is not None:
@@ -663,34 +715,6 @@ def download_release_asset(
         raise ValueError("Release asset must be an object")
     asset_name = _validate_asset_name(asset.get("name"))
 
-    gh = which("gh")
-    if gh and tag:
-        with tempfile.TemporaryDirectory(prefix="balatro-fsd-gh-") as tmp_dir:
-            command = [
-                gh,
-                "release",
-                "download",
-                "--pattern",
-                asset_name,
-                "--dir",
-                tmp_dir,
-                "--clobber",
-                "--",
-                str(tag),
-            ]
-            completed = runner(
-                command,
-                cwd=str(repo_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if completed.returncode == 0:
-                downloaded = Path(tmp_dir) / asset_name
-                if downloaded.is_file():
-                    shutil.copyfile(downloaded, destination)
-                    return
-
     url = asset.get("browser_download_url") or asset.get("url")
     if not url:
         slug = github_slug_from_remote(repo_dir, runner=runner)
@@ -698,14 +722,54 @@ def download_release_asset(
             url = f"https://github.com/{slug}/releases/download/{tag}/{asset_name}"
     if not url:
         raise RuntimeError(f"Cannot determine download URL for release asset: {asset_name}")
-    headers = {"User-Agent": "balatro-fsd-win11-bootstrap"}
+    validated_url = _validate_download_url(str(url), tag, asset_name)
+    headers = {
+        "Accept": "application/octet-stream",
+        "User-Agent": "balatro-fsd-win11-bootstrap",
+    }
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(str(url), headers=headers)
-    with urllib.request.urlopen(request, timeout=120) as response:
-        with destination.open("wb") as handle:
-            shutil.copyfileobj(response, handle)
+    request = urllib.request.Request(validated_url, headers=headers)
+    try:
+        with urlopen(request, timeout=120) as response:
+            with destination.open("wb") as handle:
+                shutil.copyfileobj(response, handle)
+        return
+    except Exception as direct_exc:  # noqa: BLE001 - optional gh fallback
+        try:
+            if destination.exists():
+                destination.unlink()
+        except OSError:
+            pass
+        gh = which("gh")
+        if gh and tag:
+            with tempfile.TemporaryDirectory(prefix="balatro-fsd-gh-") as tmp_dir:
+                command = [
+                    gh,
+                    "release",
+                    "download",
+                    "--pattern",
+                    asset_name,
+                    "--dir",
+                    tmp_dir,
+                    "--clobber",
+                    "--",
+                    str(tag),
+                ]
+                completed = runner(
+                    command,
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if completed.returncode == 0:
+                    downloaded = Path(tmp_dir) / asset_name
+                    if downloaded.is_file():
+                        shutil.copyfile(downloaded, destination)
+                        return
+        raise direct_exc
 
 
 def fetch_release_asset_text(
@@ -715,6 +779,7 @@ def fetch_release_asset_text(
     *,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which: Callable[[str], str | None] = shutil.which,
+    urlopen: Callable[..., Any] = urllib.request.urlopen,
 ) -> str:
     """Download a small text release asset (for example ``<checkpoint>.sha256``)."""
     with tempfile.TemporaryDirectory(prefix="balatro-fsd-sha-") as tmp_dir:
@@ -726,6 +791,7 @@ def fetch_release_asset_text(
             destination,
             runner=runner,
             which=which,
+            urlopen=urlopen,
         )
         # Byte-strict decode: do NOT use Path.read_text()/universal newlines here,
         # because a lone CR terminator would be normalized to LF and accepted by
@@ -1253,8 +1319,9 @@ def _dry_run_plan(
         )
     tag = args.release_tag or "<latest>"
     log(
-        f"[dry-run] would query GitHub Release via: gh release view {tag} "
-        "--json tagName,body,assets (GitHub API fallback)"
+        f"[dry-run] would query GitHub Release via HTTPS REST API: "
+        f"https://api.github.com/repos/<owner>/<repo>/releases/latest (or tags/{tag}; "
+        "gh optional fallback only)"
     )
     asset_name = args.asset_name or "<checkpoint>.pt"
     log(

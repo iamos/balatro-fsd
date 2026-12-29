@@ -54,6 +54,7 @@ NATIVE_VERSION_MARKER = "balatro_fsd._native"
 FORBIDDEN_NATIVE_MARKERS = ("heuristic-v3",)
 MOD_DIRS = ("BalatroFSD_Exporter", "BalatroFSD_HUD")
 RESTART_NOTICE = "Mod updated - applies on next restart"
+OFFLINE_FALLBACK_NOTICE = "Offline/rate limit; local kept - retry or manual"
 MAX_STATUS_MESSAGE_LEN = 96
 PHASES = (
     "idle",
@@ -107,6 +108,10 @@ class UpdateError(RuntimeError):
 
 class ChecksumMismatchError(UpdateError):
     """Raised when a downloaded or local native binary fails SHA-256 verification."""
+
+
+class ReleaseLookupError(UpdateError):
+    """Raised when the GitHub release API lookup fails (offline/rate limit/etc.)."""
 
 
 def _concise(text: Any, limit: int = MAX_STATUS_MESSAGE_LEN) -> str:
@@ -271,6 +276,91 @@ def parse_sha256sums_text(text: str, asset_name: str = NATIVE_ASSET_NAME) -> str
             f"SHA256SUMS.txt entry is for {match.group(2)!r}, expected {asset_name!r}"
         )
     return match.group(1)
+
+
+def extract_asset_digest(asset: Mapping[str, Any]) -> str | None:
+    """Return a validated lowercase SHA-256 hex digest from GitHub asset metadata."""
+    if not isinstance(asset, Mapping):
+        return None
+    raw = asset.get("digest")
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.lower().startswith("sha256:"):
+        text = text[7:]
+    text = text.lower()
+    if not SHA256_HEX_RE.fullmatch(text):
+        return None
+    return text
+
+
+def cleanup_stale_native_temp_files(
+    repo_dir: Path | str,
+    *,
+    current_pid: int | None = None,
+    log: Callable[[str], None] | None = None,
+) -> list[str]:
+    """Best-effort removal of stale ``_native.pyd`` temp files.
+
+    Never raises and never removes temp files tagged with the current process
+    PID (which may be actively staging an atomic update).
+    """
+    repo = Path(repo_dir)
+    native_dir = repo / "src" / "balatro_fsd"
+    pid = os.getpid() if current_pid is None else int(current_pid)
+    skip_tokens = (f".{pid}.", f".tmp.{pid}", f".{pid}.tmp")
+    removed: list[str] = []
+    try:
+        if not native_dir.is_dir():
+            return removed
+        candidates = sorted(native_dir.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return removed
+    for path in candidates:
+        try:
+            name = path.name
+            if not path.is_file():
+                continue
+            if not (
+                name.startswith("_native.pyd.tmp.")
+                or (
+                    name.startswith("_native.pyd.download.")
+                    and name.endswith(".tmp")
+                )
+            ):
+                continue
+            if any(token in name for token in skip_tokens):
+                continue
+            path.unlink()
+            removed.append(name)
+            if log is not None:
+                log(f"[native] removed stale temp file: {name}")
+        except OSError:
+            continue
+        except Exception:  # noqa: BLE001 - cleanup must never break launch
+            continue
+    return removed
+
+
+def _looks_offline_or_rate_limit(text: Any) -> bool:
+    lowered = str(text or "").lower()
+    patterns = (
+        "offline",
+        "rate limit",
+        "rate-limit",
+        "403",
+        "429",
+        "timed out",
+        "timeout",
+        "name resolution",
+        "no such host",
+        "connection",
+        "network",
+        "unreachable",
+        "ssl",
+        "tls",
+    )
+    return any(token in lowered for token in patterns)
 
 
 def validate_native_binary(
@@ -1019,14 +1109,42 @@ def fetch_latest_release(
     runner: Callable[..., Any] | None = None,
     which: Callable[[str], str | None] | None = None,
     urlopen: Callable[..., Any] | None = None,
+    fail_on_error: bool = False,
 ) -> dict[str, Any] | None:
-    """Resolve release metadata via ``gh release view`` then GitHub API."""
+    """Resolve release metadata via GitHub REST API (``gh`` optional fallback)."""
     repo = Path(repo_dir)
     run = runner or subprocess.run
     find_tool = which or shutil.which
     opener = urlopen or urllib.request.urlopen
     if tag is not None:
         tag = _safe_tag(tag)
+
+    api_error: Exception | None = None
+    slug = _github_slug_from_remote(repo, runner=run)
+    if slug:
+        if tag:
+            api_url = f"https://api.github.com/repos/{slug}/releases/tags/{tag}"
+        else:
+            api_url = f"https://api.github.com/repos/{slug}/releases/latest"
+        try:
+            api_url = _validate_github_url(api_url, kind="api_release")
+            headers = _github_request_headers(
+                api_url,
+                kind="api_release",
+                accept="application/vnd.github+json",
+            )
+            request = urllib.request.Request(api_url, headers=headers)
+            with opener(request, timeout=15) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            if isinstance(payload, dict) and isinstance(payload.get("assets"), list):
+                if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
+                    payload["tagName"] = payload["tag_name"]
+                return payload
+            api_error = UpdateError("invalid GitHub release payload")
+        except Exception as exc:  # noqa: BLE001 - offline/network errors are safe fallback
+            api_error = exc
+
+    # Optional authenticated fallback when REST is unavailable and gh exists.
     gh = find_tool("gh")
     if gh:
         command = [gh, "release", "view", "--json", "tagName,publishedAt,assets"]
@@ -1039,35 +1157,20 @@ def fetch_latest_release(
         except (OSError, subprocess.SubprocessError):
             completed = None
         if completed is not None and completed.returncode == 0 and completed.stdout.strip():
-            payload = json.loads(completed.stdout)
+            try:
+                payload = json.loads(completed.stdout)
+            except ValueError:
+                payload = None
             if isinstance(payload, dict) and isinstance(payload.get("assets"), list):
                 if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
                     payload["tagName"] = payload["tag_name"]
                 return payload
-    slug = _github_slug_from_remote(repo, runner=run)
-    if not slug:
-        return None
-    if tag:
-        api_url = f"https://api.github.com/repos/{slug}/releases/tags/{tag}"
-    else:
-        api_url = f"https://api.github.com/repos/{slug}/releases/latest"
-    try:
-        api_url = _validate_github_url(api_url, kind="api_release")
-        headers = _github_request_headers(
-            api_url,
-            kind="api_release",
-            accept="application/vnd.github+json",
-        )
-        request = urllib.request.Request(api_url, headers=headers)
-        with opener(request, timeout=15) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except Exception:  # noqa: BLE001 - offline/network errors are safe fallback
-        return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("assets"), list):
-        return None
-    if "tagName" not in payload and isinstance(payload.get("tag_name"), str):
-        payload["tagName"] = payload["tag_name"]
-    return payload
+
+    if fail_on_error and api_error is not None:
+        raise ReleaseLookupError(
+            f"offline or rate limited: {_concise(api_error, 80)}"
+        ) from api_error
+    return None
 
 
 def _resolve_release_asset_url(
@@ -1117,7 +1220,7 @@ def download_release_asset(
     which: Callable[[str], str | None] | None = None,
     urlopen: Callable[..., Any] | None = None,
 ) -> None:
-    """Download one release asset via ``gh release download`` or safe HTTPS."""
+    """Download one release asset via validated HTTPS (``gh`` optional fallback)."""
     repo = Path(repo_dir)
     dest = Path(destination)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1128,32 +1231,7 @@ def download_release_asset(
     run = runner or subprocess.run
     find_tool = which or shutil.which
     opener = urlopen or urllib.request.urlopen
-    gh = find_tool("gh")
-    if gh:
-        with tempfile.TemporaryDirectory(prefix="balatro-fsd-gh-") as tmp_dir:
-            command = [
-                gh,
-                "release",
-                "download",
-                "--pattern",
-                name,
-                "--dir",
-                tmp_dir,
-                "--clobber",
-                "--",
-                tag,
-            ]
-            try:
-                completed = run(
-                    command, cwd=str(repo), capture_output=True, text=True, check=False
-                )
-            except (OSError, subprocess.SubprocessError):
-                completed = None
-            if completed is not None and completed.returncode == 0:
-                downloaded = Path(tmp_dir) / name
-                if downloaded.is_file():
-                    shutil.copyfile(downloaded, dest)
-                    return
+
     url, kind = _resolve_release_asset_url(repo, tag, asset, name, runner=run)
     accept = "application/octet-stream" if kind == "api_asset" else ""
     headers = _github_request_headers(
@@ -1163,9 +1241,44 @@ def download_release_asset(
         asset_name=name if kind == "download" else None,
     )
     request = urllib.request.Request(url, headers=headers)
-    with opener(request, timeout=60) as response:
-        with dest.open("wb") as handle:
-            shutil.copyfileobj(response, handle)
+    try:
+        with opener(request, timeout=60) as response:
+            with dest.open("wb") as handle:
+                shutil.copyfileobj(response, handle)
+        return
+    except Exception as direct_exc:  # noqa: BLE001 - optional gh fallback
+        try:
+            if dest.exists():
+                dest.unlink()
+        except OSError:
+            pass
+        gh = find_tool("gh")
+        if gh:
+            with tempfile.TemporaryDirectory(prefix="balatro-fsd-gh-") as tmp_dir:
+                command = [
+                    gh,
+                    "release",
+                    "download",
+                    "--pattern",
+                    name,
+                    "--dir",
+                    tmp_dir,
+                    "--clobber",
+                    "--",
+                    tag,
+                ]
+                try:
+                    completed = run(
+                        command, cwd=str(repo), capture_output=True, text=True, check=False
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    completed = None
+                if completed is not None and completed.returncode == 0:
+                    downloaded = Path(tmp_dir) / name
+                    if downloaded.is_file():
+                        shutil.copyfile(downloaded, dest)
+                        return
+        raise direct_exc
 
 
 def fetch_release_asset_text(
@@ -1175,6 +1288,7 @@ def fetch_release_asset_text(
     *,
     runner: Callable[..., Any] | None = None,
     which: Callable[[str], str | None] | None = None,
+    urlopen: Callable[..., Any] | None = None,
 ) -> str:
     asset_name = _safe_filename(asset_name)
     with tempfile.TemporaryDirectory(prefix="balatro-fsd-sha-") as tmp_dir:
@@ -1186,6 +1300,7 @@ def fetch_release_asset_text(
             destination,
             runner=runner,
             which=which,
+            urlopen=urlopen,
         )
         return destination.read_bytes().decode("utf-8")
 
@@ -1246,17 +1361,28 @@ def sync_release_native(
     assets = _release_assets(release)
     native_asset = _find_release_asset(assets, NATIVE_ASSET_NAME)
     sums_asset = _find_release_asset(assets, NATIVE_SUMS_ASSET_NAME)
-    if native_asset is None or sums_asset is None:
+    asset_digest = extract_asset_digest(native_asset) if native_asset else None
+    if native_asset is None or (sums_asset is None and not asset_digest):
         result["reason"] = "missing-release-native"
-        result["error"] = "release has no _native.pyd + SHA256SUMS.txt pair"
+        result["error"] = "release has no _native.pyd + SHA256SUMS.txt/digest"
         return result
-    try:
-        sums_text = fetch_asset_text(NATIVE_SUMS_ASSET_NAME)
-        expected = parse_sha256sums_text(sums_text, NATIVE_ASSET_NAME)
-    except Exception as exc:  # noqa: BLE001 - logged/safe fallback
-        result["reason"] = "bad-sums"
-        result["error"] = _concise(f"invalid SHA256SUMS.txt: {exc}", 80)
-        return result
+    expected = ""
+    if sums_asset is not None:
+        try:
+            sums_text = fetch_asset_text(NATIVE_SUMS_ASSET_NAME)
+            expected = parse_sha256sums_text(sums_text, NATIVE_ASSET_NAME)
+        except Exception as exc:  # noqa: BLE001 - logged/safe fallback
+            result["reason"] = "bad-sums"
+            result["error"] = _concise(f"invalid SHA256SUMS.txt: {exc}", 80)
+            return result
+        if asset_digest and asset_digest != expected:
+            result["reason"] = "bad-sums"
+            result["error"] = "release asset digest does not match SHA256SUMS.txt"
+            return result
+    else:
+        expected = asset_digest or ""
+        if log is not None:
+            log("[native] using verified release asset digest metadata")
 
     local = check_local_native(repo, binary_path=native_path, expected_sha256=expected)
     local_sha = local.get("sha256")
@@ -1586,6 +1712,11 @@ def run_update(
         return plan
 
     try:
+        cleanup_stale_native_temp_files(repo, log=log)
+    except Exception:  # noqa: BLE001 - cleanup must never block update
+        pass
+
+    try:
         emit("checking", "Checking updates")
 
         mods_result: dict[str, Any] | None = None
@@ -1642,6 +1773,7 @@ def run_update(
                             release_tag,
                             runner=git_runner or subprocess.run,
                             which=which,
+                            fail_on_error=True,
                         )
                     except Exception as exc:  # noqa: BLE001 - offline safe
                         release_lookup_error = _concise(
@@ -1808,7 +1940,9 @@ def run_update(
             if mods_error:
                 final_message = "Native/mod sync failed; existing files kept"
             elif native_ready:
-                if native_reason in (
+                if _looks_offline_or_rate_limit(release_lookup_error or native_error):
+                    final_message = OFFLINE_FALLBACK_NOTICE
+                elif native_reason in (
                     "build-failed",
                     "missing-artifact",
                     "copy-failed",
@@ -1867,6 +2001,11 @@ def run_update(
             "error",
             f"Update error: {type(exc).__name__}",
         )
+    finally:
+        try:
+            cleanup_stale_native_temp_files(repo, log=log)
+        except Exception:  # noqa: BLE001 - cleanup must never block update
+            pass
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -403,7 +403,7 @@ os = {
 }
 io = {
   open = function(path, mode)
-    if mode == "ab" then
+    if mode == "ab" or mode == "wb" then
       return make_file(path)
     end
     if files[path] ~= nil then
@@ -498,11 +498,18 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         write_log = _extract_ps_function(self.text, "Write-LiveLog")
         self.assertLess(write_log.index("if ($script:DryRun)"), write_log.index("AppendAllText"))
         git_fn = _extract_ps_function(self.text, "Sync-GitRepository")
-        self.assertLess(git_fn.index("if ($script:DryRun)"), git_fn.index("status --porcelain"))
+        self.assertLess(git_fn.index("if ($script:DryRun)"), git_fn.index("diff --quiet"))
+        self.assertLess(git_fn.index("if ($script:DryRun)"), git_fn.index("diff --cached --quiet"))
         release_fn = _extract_ps_function(self.text, "Get-LatestReleasePlan")
-        self.assertLess(release_fn.index("if ($script:DryRun)"), release_fn.index("gh release list"))
+        self.assertLess(
+            release_fn.index("if ($script:DryRun)"),
+            release_fn.index("Invoke-RestMethod"),
+        )
         checkpoint_fn = _extract_ps_function(self.text, "Sync-ReleaseCheckpoint")
-        self.assertLess(checkpoint_fn.index("if ($script:DryRun)"), checkpoint_fn.index("gh release download"))
+        self.assertLess(
+            checkpoint_fn.index("if ($script:DryRun)"),
+            checkpoint_fn.index("Invoke-GitHubReleaseAssetDownload"),
+        )
         rebuild_fn = _extract_ps_function(self.text, "Invoke-ConditionalNativeRebuild")
         self.assertLess(rebuild_fn.index("if ($script:DryRun)"), rebuild_fn.index("& cargo build"))
         self.assertIn("dry-run complete; no network, build, lock, or launch actions performed", main)
@@ -528,18 +535,64 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
 
     def test_release_lookup_download_tmp_atomic_rename_and_offline_fallback(self) -> None:
         release_fn = _extract_ps_function(self.text, "Get-LatestReleasePlan")
-        self.assertIn("gh release list --limit 1 --json tagName", release_fn)
-        self.assertIn("ConvertFrom-Json", release_fn)
-        self.assertIn("tagName", release_fn)
-        self.assertIn("gh release view --json assets -- $tag", release_fn)
+        self.assertIn("Get-GitHubRepoSlug", release_fn)
+        self.assertIn("Invoke-RestMethod", release_fn)
+        self.assertIn("/releases/latest", release_fn)
+        self.assertIn("/releases/tags/", release_fn)
+        self.assertIn("Get-GitHubApiHeaders", release_fn)
+        self.assertIn("tag_name", release_fn)
+        self.assertIn("Test-SafeGitHubApiUrl", release_fn)
         self.assertIn("Test-SafeReleaseTag", release_fn)
         self.assertIn("Test-SafeAssetName", release_fn)
+        self.assertIn("browser_download_url", release_fn)
         self.assertIn("digest", release_fn.lower())
         self.assertIn("size", release_fn.lower())
         self.assertIn('EndsWith(".pt")', release_fn)
         self.assertIn("return $null", release_fn)
         self.assertIn("falling back to newest local .pt", release_fn)
-        self.assertLess(release_fn.index("gh release list"), release_fn.index("gh release view"))
+        self.assertIn("Test-OfflineOrRateLimitError", release_fn)
+        self.assertIn("Write-UpdateFallbackNotice", release_fn)
+        self.assertLess(
+            release_fn.index("Get-GitHubRepoSlug"),
+            release_fn.index("Invoke-RestMethod"),
+        )
+        # gh CLI is no longer required anywhere in the launcher.
+        self.assertNotIn("gh release", self.text)
+        self.assertNotIn("Get-Command gh", self.text)
+
+        helpers = (
+            "Get-GitHubRepoSlug",
+            "Get-GitHubApiHeaders",
+            "Test-SafeGitHubApiUrl",
+            "Test-SafeGitHubDownloadUrl",
+            "Resolve-ReleaseAssetDownloadUrl",
+            "Invoke-GitHubReleaseAssetDownload",
+            "Test-OfflineOrRateLimitError",
+            "Write-UpdateFallbackNotice",
+            "Write-UpdateStatusNotice",
+        )
+        for helper in helpers:
+            self.assertIn(f"function {helper}", self.text)
+        headers_fn = _extract_ps_function(self.text, "Get-GitHubApiHeaders")
+        self.assertIn("GH_TOKEN", headers_fn)
+        self.assertIn("GITHUB_TOKEN", headers_fn)
+        self.assertIn("Authorization", headers_fn)
+        self.assertIn("Bearer ", headers_fn)
+        slug_fn = _extract_ps_function(self.text, "Get-GitHubRepoSlug")
+        self.assertIn("remote get-url", slug_fn)
+        self.assertIn("github\\.com", slug_fn)
+        notice_fn = _extract_ps_function(self.text, "Write-UpdateStatusNotice")
+        self.assertIn("fsd_update_status.json", self.text)
+        self.assertIn("win11_fsd_update_v1", notice_fn)
+        self.assertIn("seq = ($prevSeq + 1)", notice_fn)
+        self.assertIn("updated_at", notice_fn)
+        self.assertIn("ConvertTo-Json -Compress", notice_fn)
+        fallback_fn = _extract_ps_function(self.text, "Write-UpdateFallbackNotice")
+        self.assertIn("Offline/rate limit; local kept - retry or manual", fallback_fn)
+        self.assertIn("retry later or check network", fallback_fn)
+        download_fn = _extract_ps_function(self.text, "Invoke-GitHubReleaseAssetDownload")
+        self.assertIn("Invoke-WebRequest -UseBasicParsing", download_fn)
+        self.assertIn("Test-SafeGitHubDownloadUrl", self.text)
 
         newest_fn = _extract_ps_function(self.text, "Resolve-NewestLocalCheckpoint")
         self.assertIn('Get-ChildItem -LiteralPath $script:ArtifactsDir -File -Filter "*.pt"', newest_fn)
@@ -550,19 +603,42 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
 
         sync_fn = _extract_ps_function(self.text, "Sync-ReleaseCheckpoint")
         self.assertIn('if ($null -eq $ReleaseInfo)', sync_fn)
-        self.assertLess(sync_fn.index("if ($null -eq $ReleaseInfo)"), sync_fn.index("Resolve-NewestLocalCheckpoint"))
+        self.assertLess(
+            sync_fn.index("if ($null -eq $ReleaseInfo)"),
+            sync_fn.index("Resolve-NewestLocalCheckpoint"),
+        )
         self.assertIn('Join-Path $script:ArtifactsDir ".tmp"', sync_fn)
-        self.assertIn("gh release download --pattern $asset --dir $stagingDir --clobber -- $tag", sync_fn)
+        self.assertIn(
+            "Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $shaAsset",
+            sync_fn,
+        )
+        self.assertIn(
+            "Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $asset",
+            sync_fn,
+        )
+        self.assertNotIn("gh release", sync_fn)
         self.assertIn("Test-PathUnderRoot", sync_fn)
         self.assertIn("Test-CheckpointFile", sync_fn)
         self.assertIn("[System.IO.File]::Move($stagedPath, $final)", sync_fn)
         self.assertIn("return (Resolve-NewestLocalCheckpoint)", sync_fn)
         self.assertGreaterEqual(sync_fn.count("Resolve-NewestLocalCheckpoint"), 5)
         self.assertNotIn("throw ", sync_fn)
-        self.assertLess(sync_fn.index("gh release download"), sync_fn.index("[System.IO.File]::Move"))
-        # Download failure/empty/missing gh branches must fall back without crashing.
+        self.assertLess(
+            sync_fn.index(
+                "Invoke-GitHubReleaseAssetDownload -ReleaseInfo $ReleaseInfo -AssetName $asset"
+            ),
+            sync_fn.index("[System.IO.File]::Move($stagedPath, $final)"),
+        )
+        # Skip download when local verified file matches; mismatch/missing downloads.
+        self.assertIn(
+            "Test-CheckpointFile -Path $final -ExpectedSize $expectedSize "
+            "-ExpectedDigest $expectedDigest",
+            sync_fn,
+        )
+        self.assertIn("checkpoint already present locally and SHA-256 verified", sync_fn)
+        self.assertIn("existing local checkpoint failed verified size/SHA-256 validation", sync_fn)
+        # Download failure/empty branches must fall back without crashing.
         self.assertIn("checkpoint download failed safely", sync_fn)
-        self.assertIn("checkpoint already present locally", sync_fn)
         for helper in ("Test-SafeReleaseTag", "Test-SafeAssetName", "Test-PathUnderRoot", "Test-CheckpointFile"):
             self.assertIn(f"function {helper}", self.text)
         checkpoint_fn = _extract_ps_function(self.text, "Test-CheckpointFile")
@@ -642,13 +718,20 @@ class Win11LiveAutolaunchLauncherTest(unittest.TestCase):
         self.assertIn("$ProcessId -le 0", alive_fn)
 
         git_fn = _extract_ps_function(self.text, "Sync-GitRepository")
-        self.assertIn("git -C $script:RepoRoot status --porcelain", git_fn)
-        self.assertIn("$dirty.Count -gt 0", git_fn)
-        self.assertIn("working tree not clean; skipping git pull --ff-only", git_fn)
+        self.assertIn("git -C $script:RepoRoot diff --quiet", git_fn)
+        self.assertIn("git -C $script:RepoRoot diff --cached --quiet", git_fn)
+        self.assertIn("$unstagedExit -eq 1", git_fn)
+        self.assertIn("$stagedExit -eq 1", git_fn)
+        self.assertIn("tracked local changes present; skipping git pull --ff-only", git_fn)
+        self.assertNotIn("status --porcelain", git_fn)
+        self.assertNotIn("git status", git_fn)
         self.assertIn("& git -C $script:RepoRoot pull --ff-only $Remote $Branch", git_fn)
         self.assertIn("git pull --ff-only failed", git_fn)
         self.assertIn("continuing with local checkout", git_fn)
-        self.assertLess(git_fn.index("status --porcelain"), git_fn.index("pull --ff-only"))
+        self.assertIn("refused to overwrite conflicting untracked files", git_fn)
+        self.assertIn("preserving local files and continuing with local checkout", git_fn)
+        self.assertLess(git_fn.index("diff --quiet"), git_fn.index("pull --ff-only"))
+        self.assertLess(git_fn.index("diff --cached --quiet"), git_fn.index("pull --ff-only"))
 
         main = _ps_main(self.text)
         dry_index = main.index("if ($script:DryRun)")
@@ -813,6 +896,8 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
 
         for needle in (
             'HUD.AUTO_SYNC_SCRIPT_REL = "scripts\\\\win11\\\\sync_and_launch_live.ps1"',
+            'HUD.AUTO_SYNC_VBS_FILE = "launch_auto_sync.vbs"',
+            'HUD.DIRECT_LAUNCH_VBS_FILE = "launch_agent_direct.vbs"',
             'HUD.REPO_META_FILE = "fsd_repo_root.txt"',
             "BALATRO_FSD_REPO",
             "BALATRO_FSD_REPO_DIR",
@@ -821,14 +906,26 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             "auto_sync_launch == false",
             "auto_launch == false",
             "auto_sync skip: non-Windows environment",
-            'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
+            '"-NoProfile"',
+            '"-ExecutionPolicy"',
+            '"Bypass"',
+            '"-WindowStyle"',
+            '"Hidden"',
+            'write_detached_wmi_vbs',
+            'build_detached_wmi_vbs',
+            'Set wmi = GetObject("winmgmts:',
+            'wmi.Get("Win32_Process")',
+            "startup.ShowWindow = 0",
+            'inParams.EnvironmentVariables = envVars',
             'HUD._auto_sync_handled and cfg.auto_sync_launch ~= false',
             "auto_launch delegated to sync_and_launch_live.ps1",
             "pcall(maybe_launch_auto_sync)",
         ):
             self.assertIn(needle, source, needle)
+        self.assertNotIn("start /b", source)
+        self.assertNotIn("shell.Run", source)
         self.assertLess(source.index("install_hooks()"), source.rindex("pcall(maybe_launch_auto_sync)"))
-        # Existing HUD fallback launcher path is preserved.
+        # Existing HUD fallback launcher path is preserved (now detached via WMI).
         self.assertIn("wscript.exe //B //Nologo", source)
         self.assertIn("launch_agent.vbs", source)
         self.assertNotIn("/Users/", source)
@@ -847,13 +944,27 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
         result = _run_hud_lua(env_vars={"APPDATA": r"C:\BalatroData\Roaming"}, files=files, windows=True)
         self.assertEqual(len(result["launches"]), 1, result)
         cmd = result["launches"][0]
-        self.assertTrue(cmd.startswith('start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File '))
-        self.assertIn(_script_path(REPO_A), cmd)
-        self.assertIn("-RepoRoot \"C:\\repo\\balatro-fsd\"", cmd)
-        self.assertIn("-HudDir \"C:\\BalatroData\\Roaming\\Balatro\\Mods\\BalatroFSD_HUD\"", cmd)
+        self.assertTrue(cmd.startswith("wscript.exe //B //Nologo "))
+        self.assertIn("launch_auto_sync.vbs", cmd)
         log_text = result["logs"].get(HUD_LOG_PATH, "")
         self.assertIn("auto_sync launch:", log_text)
+        self.assertIn("auto_sync target:", log_text)
+        self.assertIn(
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ",
+            log_text,
+        )
+        self.assertIn(_script_path(REPO_A), log_text)
+        self.assertIn('-RepoRoot "C:\\repo\\balatro-fsd"', log_text)
+        self.assertIn('-HudDir "C:\\BalatroData\\Roaming\\Balatro\\Mods\\BalatroFSD_HUD"', log_text)
         self.assertIn("auto_sync return=0", log_text)
+        helper_path = MOD_DIR + r"\launch_auto_sync.vbs"
+        helper_text = result["logs"].get(helper_path, "")
+        self.assertIn("Win32_Process", helper_text)
+        self.assertIn("ShowWindow = 0", helper_text)
+        self.assertIn("inParams.CommandLine", helper_text)
+        self.assertNotIn("shell.Run", helper_text)
+        self.assertIn("powershell.exe", helper_text)
+        self.assertIn(_script_path(REPO_A), helper_text)
 
         # Calling the exposed hook again must be guarded (no duplicate launch on reload).
         call_again = result["lua"].eval("function() BalatroFSD_HUD.maybe_launch_auto_sync() end")
@@ -889,7 +1000,8 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             windows=True,
         )
         self.assertEqual(len(env_res["launches"]), 1, env_res)
-        self.assertIn(_script_path(REPO_B), env_res["launches"][0])
+        self.assertIn("launch_auto_sync.vbs", env_res["launches"][0])
+        self.assertIn(_script_path(REPO_B), env_res["logs"].get(HUD_LOG_PATH, ""))
 
     @unittest.skipIf(LuaRuntime is None, "lupa Lua runtime not available")
     def test_lua_repo_root_precedence_metadata_fallback_and_non_windows_guard(self) -> None:
@@ -905,8 +1017,9 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             windows=True,
         )
         self.assertEqual(len(env_res["launches"]), 1, env_res)
-        self.assertIn(_script_path(REPO_B), env_res["launches"][0])
-        self.assertNotIn(_script_path(REPO_A), env_res["launches"][0])
+        env_log = env_res["logs"].get(HUD_LOG_PATH, "")
+        self.assertIn(_script_path(REPO_B), env_log)
+        self.assertNotIn(_script_path(REPO_A), env_log)
 
         # Metadata file fallback when config/env repo_dir is absent.
         meta_files = {
@@ -917,7 +1030,7 @@ class Win11HudLuaAutoSyncTest(unittest.TestCase):
             env_vars={"APPDATA": r"C:\BalatroData\Roaming"}, files=meta_files, windows=True
         )
         self.assertEqual(len(meta_res["launches"]), 1, meta_res)
-        self.assertIn(_script_path(REPO_META), meta_res["launches"][0])
+        self.assertIn(_script_path(REPO_META), meta_res["logs"].get(HUD_LOG_PATH, ""))
 
         # Missing launcher script -> safe skip log, no launch.
         missing_res = _run_hud_lua(

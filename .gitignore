@@ -34,3 +34,12 @@ src/balatro_fsd/_native*.so
 .DS_Store
 .vscode/
 .idea/
+
+# Windows native runtime / updater temp artifacts
+src/balatro_fsd/_native*.pyd
+src/balatro_fsd/_native.pyd.tmp.*
+src/balatro_fsd/_native.pyd.download.*.tmp
+*.pyd.tmp.*
+*.pyd.download.*.tmp
+*.pyd.bak
+uv.lock

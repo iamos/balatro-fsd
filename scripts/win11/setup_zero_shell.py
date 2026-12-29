@@ -137,8 +137,10 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
 def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     """Generate a windowless VBScript launcher (``launch_agent.vbs``) for Windows 11.
 
-    Using ``WScript.Shell`` eliminates ``cmd.exe`` quote-stripping, console flashes,
-    and PowerShell ExecutionPolicy issues.
+    The launcher sets the process environment and delegates process creation to
+    WMI ``Win32_Process.Create`` with ``ShowWindow = 0`` so the agent is not a
+    child of Balatro/Steam's Job Object, avoiding console flashes and
+    ``cmd.exe`` quote-stripping.
     """
     repo_win = _to_win_path(config["repo_dir"])
     mod_win = _to_win_path(target_dir)
@@ -214,14 +216,46 @@ def build_launch_vbs(config: dict[str, Any], target_dir: Path | str) -> str:
     cmd_line = _vbs_escape(" ".join(args))
     lines = [
         "Option Explicit",
-        'Dim shell, env, cmd',
+        "Dim envVars(20)",
+        "Dim shell, env, wmi, startup, processClass, inParams, outParams, cmd",
         'Set shell = CreateObject("WScript.Shell")',
         f'shell.CurrentDirectory = "{_vbs_escape(repo_win)}"',
         'Set env = shell.Environment("PROCESS")',
         f'env("PYTHONPATH") = "{_vbs_escape(src_win)}"',
         'env("PYTHONUTF8") = "1"',
         f'cmd = "{cmd_line}"',
-        "shell.Run cmd, 0, False",
+        'Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
+        'Set startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()',
+        "startup.ShowWindow = 0",
+        'Set processClass = wmi.Get("Win32_Process")',
+        'Set inParams = processClass.Methods_("Create").InParameters.SpawnInstance_()',
+        "inParams.CommandLine = cmd",
+        f'inParams.CurrentDirectory = "{_vbs_escape(repo_win)}"',
+        'envVars(0) = "PYTHONPATH=" & env.Item("PYTHONPATH")',
+        'envVars(1) = "PYTHONUTF8=" & env.Item("PYTHONUTF8")',
+        'envVars(2) = "SystemRoot=" & env.Item("SystemRoot")',
+        'envVars(3) = "windir=" & env.Item("windir")',
+        'envVars(4) = "PATH=" & env.Item("PATH")',
+        'envVars(5) = "PATHEXT=" & env.Item("PATHEXT")',
+        'envVars(6) = "TEMP=" & env.Item("TEMP")',
+        'envVars(7) = "TMP=" & env.Item("TMP")',
+        'envVars(8) = "USERPROFILE=" & env.Item("USERPROFILE")',
+        'envVars(9) = "APPDATA=" & env.Item("APPDATA")',
+        'envVars(10) = "LOCALAPPDATA=" & env.Item("LOCALAPPDATA")',
+        'envVars(11) = "ProgramData=" & env.Item("ProgramData")',
+        'envVars(12) = "ProgramFiles=" & env.Item("ProgramFiles")',
+        'envVars(13) = "CommonProgramFiles=" & env.Item("CommonProgramFiles")',
+        'envVars(14) = "COMPUTERNAME=" & env.Item("COMPUTERNAME")',
+        'envVars(15) = "USERNAME=" & env.Item("USERNAME")',
+        'envVars(16) = "HOMEDRIVE=" & env.Item("HOMEDRIVE")',
+        'envVars(17) = "HOMEPATH=" & env.Item("HOMEPATH")',
+        'envVars(18) = "OS=" & env.Item("OS")',
+        'envVars(19) = "COMSPEC=" & env.Item("COMSPEC")',
+        'envVars(20) = "SYSTEMDRIVE=" & env.Item("SYSTEMDRIVE")',
+        "inParams.EnvironmentVariables = envVars",
+        "inParams.ProcessStartupInformation = startup",
+        'Set outParams = processClass.ExecMethod_("Create", inParams)',
+        "If outParams.ReturnValue <> 0 Then WScript.Quit 1",
     ]
     return "\r\n".join(lines) + "\r\n"
 

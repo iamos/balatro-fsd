@@ -18,6 +18,8 @@ HUD.REPO_META_FILE = "fsd_repo_root.txt"
 HUD.AUTO_SYNC_SCRIPT_REL = "scripts\\win11\\sync_and_launch_live.ps1"
 HUD.LOCK_FILE = "fsd_agent.lock"
 HUD.VBS_FILE = "launch_agent.vbs"
+HUD.AUTO_SYNC_VBS_FILE = "launch_auto_sync.vbs"
+HUD.DIRECT_LAUNCH_VBS_FILE = "launch_agent_direct.vbs"
 HUD.LAUNCH_LOG_FILE = "fsd_hud_launch.log"
 HUD.MAX_JSON_BYTES = 131072
 HUD.POLL_INTERVAL_S = 0.20
@@ -1488,6 +1490,75 @@ HUD._configured_state_source = configured_state_source
 HUD._configured_exporter_port = configured_exporter_port
 HUD._configured_auto_restart = configured_auto_restart
 
+local function vbs_escape(value)
+    return tostring(value or ""):gsub('"', '""')
+end
+
+-- Build a detached WMI Win32_Process.Create launcher VBS (ShowWindow=0).
+-- Keeps the same env/args/escaping contract as setup_zero_shell.py.
+local function build_detached_wmi_vbs(cmd_line, cwd, src_path)
+    local escaped_cwd = vbs_escape(cwd)
+    local lines = {
+        "Option Explicit",
+        "Dim envVars(20)",
+        "Dim shell, env, wmi, startup, processClass, inParams, outParams, cmd",
+        'Set shell = CreateObject("WScript.Shell")',
+        'shell.CurrentDirectory = "' .. escaped_cwd .. '"',
+        'Set env = shell.Environment("PROCESS")',
+        'env("PYTHONPATH") = "' .. vbs_escape(src_path) .. '"',
+        'env("PYTHONUTF8") = "1"',
+        'cmd = "' .. vbs_escape(cmd_line) .. '"',
+        'Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
+        'Set startup = wmi.Get("Win32_ProcessStartup").SpawnInstance_()',
+        "startup.ShowWindow = 0",
+        'Set processClass = wmi.Get("Win32_Process")',
+        'Set inParams = processClass.Methods_("Create").InParameters.SpawnInstance_()',
+        "inParams.CommandLine = cmd",
+        'inParams.CurrentDirectory = "' .. escaped_cwd .. '"',
+        'envVars(0) = "PYTHONPATH=" & env.Item("PYTHONPATH")',
+        'envVars(1) = "PYTHONUTF8=" & env.Item("PYTHONUTF8")',
+        'envVars(2) = "SystemRoot=" & env.Item("SystemRoot")',
+        'envVars(3) = "windir=" & env.Item("windir")',
+        'envVars(4) = "PATH=" & env.Item("PATH")',
+        'envVars(5) = "PATHEXT=" & env.Item("PATHEXT")',
+        'envVars(6) = "TEMP=" & env.Item("TEMP")',
+        'envVars(7) = "TMP=" & env.Item("TMP")',
+        'envVars(8) = "USERPROFILE=" & env.Item("USERPROFILE")',
+        'envVars(9) = "APPDATA=" & env.Item("APPDATA")',
+        'envVars(10) = "LOCALAPPDATA=" & env.Item("LOCALAPPDATA")',
+        'envVars(11) = "ProgramData=" & env.Item("ProgramData")',
+        'envVars(12) = "ProgramFiles=" & env.Item("ProgramFiles")',
+        'envVars(13) = "CommonProgramFiles=" & env.Item("CommonProgramFiles")',
+        'envVars(14) = "COMPUTERNAME=" & env.Item("COMPUTERNAME")',
+        'envVars(15) = "USERNAME=" & env.Item("USERNAME")',
+        'envVars(16) = "HOMEDRIVE=" & env.Item("HOMEDRIVE")',
+        'envVars(17) = "HOMEPATH=" & env.Item("HOMEPATH")',
+        'envVars(18) = "OS=" & env.Item("OS")',
+        'envVars(19) = "COMSPEC=" & env.Item("COMSPEC")',
+        'envVars(20) = "SYSTEMDRIVE=" & env.Item("SYSTEMDRIVE")',
+        "inParams.EnvironmentVariables = envVars",
+        "inParams.ProcessStartupInformation = startup",
+        'Set outParams = processClass.ExecMethod_("Create", inParams)',
+        "If outParams.ReturnValue <> 0 Then WScript.Quit 1",
+    }
+    return table.concat(lines, "\r\n") .. "\r\n"
+end
+
+local function write_detached_wmi_vbs(vbs_path, cmd_line, cwd, src_path)
+    local payload = build_detached_wmi_vbs(cmd_line, cwd, src_path)
+    local fh = io.open(vbs_path, "wb")
+    if not fh then
+        return false
+    end
+    local ok_write = pcall(function()
+        fh:write(payload)
+    end)
+    pcall(function()
+        fh:close()
+    end)
+    return ok_write == true
+end
+
 local function maybe_launch_auto_sync()
     if HUD._auto_sync_launched then
         return
@@ -1538,22 +1609,54 @@ local function maybe_launch_auto_sync()
         local state_source = configured_state_source(cfg)
         local exporter_port = configured_exporter_port(cfg)
         local auto_restart = configured_auto_restart(cfg)
-        local cmd = string.format(
-            'start /b "" powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File %s -RepoRoot %s',
+        local ps_args = {
+            "powershell.exe",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
             win_quote(script_path),
-            win_quote(repo_win)
-        )
+            "-RepoRoot",
+            win_quote(repo_win),
+        }
         if #mod_win > 0 then
-            cmd = cmd .. " -HudDir " .. win_quote(mod_win)
+            ps_args[#ps_args + 1] = "-HudDir"
+            ps_args[#ps_args + 1] = win_quote(mod_win)
         end
-        cmd = cmd .. " -StateSource " .. win_quote(state_source)
-        cmd = cmd .. string.format(" -ExporterPort %d", exporter_port)
+        ps_args[#ps_args + 1] = "-StateSource"
+        ps_args[#ps_args + 1] = win_quote(state_source)
+        ps_args[#ps_args + 1] = "-ExporterPort"
+        ps_args[#ps_args + 1] = string.format("%d", exporter_port)
         if auto_restart then
-            cmd = cmd .. " -AutoRestart"
+            ps_args[#ps_args + 1] = "-AutoRestart"
         else
-            cmd = cmd .. " -NoAutoRestart"
+            ps_args[#ps_args + 1] = "-NoAutoRestart"
         end
+        local target_cmd = table.concat(ps_args, " ")
+        local helper_dir = mod_win
+        if #helper_dir == 0 then
+            local temp_dir = nil
+            pcall(function()
+                temp_dir = os.getenv and os.getenv("TEMP") or nil
+            end)
+            if type(temp_dir) == "string" and #temp_dir > 0 then
+                helper_dir = normalize_win_dir(temp_dir)
+            end
+        end
+        if #helper_dir == 0 or not is_safe_win_arg(helper_dir) then
+            append_launch_log("auto_sync skip: no safe helper directory for detached VBS")
+            return
+        end
+        local helper_path = helper_dir .. "\\" .. HUD.AUTO_SYNC_VBS_FILE
+        if not write_detached_wmi_vbs(helper_path, target_cmd, repo_win, repo_win .. "\\src") then
+            append_launch_log("auto_sync error: failed to write detached helper " .. helper_path)
+            return
+        end
+        local cmd = "wscript.exe //B //Nologo " .. win_quote(helper_path)
         append_launch_log("auto_sync launch: " .. cmd)
+        append_launch_log("auto_sync target: " .. target_cmd)
         if os.execute then
             local rc = os.execute(cmd)
             append_launch_log("auto_sync return=" .. tostring(rc))
@@ -1637,32 +1740,7 @@ local function write_launch_vbs_from_config(
         args[#args + 1] = auto_log_rotate and "--auto-log-rotate" or "--no-auto-log-rotate"
     end
     local cmd_line = table.concat(args, " ")
-    local function vbs_escape(value)
-        return tostring(value or ""):gsub('"', '""')
-    end
-    local lines = {
-        "Option Explicit",
-        "Dim shell, env, cmd",
-        'Set shell = CreateObject("WScript.Shell")',
-        'shell.CurrentDirectory = "' .. vbs_escape(repo_win) .. '"',
-        'Set env = shell.Environment("PROCESS")',
-        'env("PYTHONPATH") = "' .. vbs_escape(repo_win .. "\\src") .. '"',
-        'env("PYTHONUTF8") = "1"',
-        'cmd = "' .. vbs_escape(cmd_line) .. '"',
-        "shell.Run cmd, 0, False",
-    }
-    local payload = table.concat(lines, "\r\n") .. "\r\n"
-    local fh = io.open(vbs_path, "wb")
-    if not fh then
-        return false
-    end
-    local ok_write = pcall(function()
-        fh:write(payload)
-    end)
-    pcall(function()
-        fh:close()
-    end)
-    return ok_write == true
+    return write_detached_wmi_vbs(vbs_path, cmd_line, repo_win, repo_win .. "\\src")
 end
 
 local function launch_agent(manual)
@@ -1804,8 +1882,8 @@ local function launch_agent(manual)
             extra = extra .. " --start-paused"
         end
 
-        local cmd = string.format(
-            'start "" /b /min %s -u %s'
+        local target_cmd = string.format(
+            '%s -u %s'
                 .. " --checkpoint %s --url %s --device %s --mode auto --delay-ms %d"
                 .. " --deck %s --stake %s --hud-dir %s --log-file %s"
                 .. " --wait-for-server --exit-on-disconnect --single-instance-lock %s%s",
@@ -1822,9 +1900,22 @@ local function launch_agent(manual)
             win_quote(lock_path),
             extra
         )
+        local helper_path = mod_win .. "\\" .. HUD.DIRECT_LAUNCH_VBS_FILE
+        if not write_detached_wmi_vbs(helper_path, target_cmd, repo_win, repo_win .. "\\src") then
+            append_launch_log(
+                string.format(
+                    "launch(%s) fallback error: could not write detached helper %s",
+                    manual and "manual" or "auto",
+                    helper_path
+                )
+            )
+            return
+        end
+        local cmd = "wscript.exe //B //Nologo " .. win_quote(helper_path)
         append_launch_log(
-            string.format("launch(%s) fallback start: %s", manual and "manual" or "auto", cmd)
+            string.format("launch(%s) fallback detached: %s", manual and "manual" or "auto", cmd)
         )
+        append_launch_log("fallback target: " .. target_cmd)
         if os.execute then
             local rc = os.execute(cmd)
             append_launch_log("fallback return=" .. tostring(rc))

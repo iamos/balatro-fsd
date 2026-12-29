@@ -1581,7 +1581,7 @@ class StatusAndUxTest(unittest.TestCase):
         self.assertEqual(result["phase"], "error")
         self.assertEqual(result["outcome"], "fallback_existing")
         self.assertTrue(result["native_ready"])
-        self.assertEqual(result["message"], "Native update failed; existing binary kept")
+        self.assertEqual(result["message"], nu.OFFLINE_FALLBACK_NOTICE)
         self.assertLessEqual(len(result["message"]), nu.MAX_STATUS_MESSAGE_LEN)
         self.assertNotIn("\n", result["message"])
         self.assertEqual(native_path.read_bytes(), old_pe)
