@@ -72,6 +72,11 @@ from balatro_fsd.bridge.player_view_adapter import (
     sanitize_public_player_view,
 )
 from balatro_fsd.bridge.protocol import parse_json_strict, reject_json_constant
+from balatro_fsd.live.agent_fsm import (
+    AgentFSM,
+    normalize_hud_mode,
+    policy_operation_mode,
+)
 from balatro_fsd.live.amber_acorn_tracker import AmberAcornTracker
 from balatro_fsd.live.overlap_scheduler import (
     DEFAULT_DWELL_WINDOWS_S,
@@ -3084,6 +3089,37 @@ def _run_agent_locked(
     last_lock_refresh_at = 0.0
     last_heartbeat_tick_at = 0.0
     last_gamestate_poll_at = 0.0
+    live_state_source: Any | None = None
+    agent_fsm = AgentFSM(hud_mode="fsd", paused=paused)
+    last_board_fingerprint = ""
+    last_ui_fingerprint = ""
+    last_frame_id = 0
+    last_confirm_ack_payload: dict[str, Any] | None = None
+
+    def _get_duplex_receiver() -> Any | None:
+        source = live_state_source
+        if source is None:
+            return None
+        return getattr(source, "_receiver", None)
+
+    def _duplex_connected() -> bool:
+        rx = _get_duplex_receiver()
+        return bool(rx is not None and getattr(rx, "is_connected", False))
+
+    def _push_hud_state_or_disk(payload: Mapping[str, Any]) -> None:
+        rx = _get_duplex_receiver()
+        if rx is not None and getattr(rx, "is_connected", False):
+            send_fn = getattr(rx, "send_hud_state", None)
+            if callable(send_fn):
+                seq = send_fn(
+                    payload,
+                    frame_id=int(payload.get("frame_id") or 0),
+                    board_fingerprint=str(payload.get("board_fingerprint") or ""),
+                    ui_fingerprint=str(payload.get("ui_fingerprint") or ""),
+                )
+                if seq is not None:
+                    return
+        write_hud_state(hud_state_path, payload)
 
     def _set_hud_busy_status(value: str | None) -> None:
         nonlocal hud_busy_status
@@ -3125,6 +3161,10 @@ def _run_agent_locked(
                 ),
                 "pacing_mode": last_pacing_mode,
                 "pacing": last_pacing_mode,
+                "mode": agent_fsm.hud_mode,
+                "board_fingerprint": last_board_fingerprint,
+                "ui_fingerprint": last_ui_fingerprint,
+                "frame_id": int(last_frame_id),
                 "overlap_pimc_status": last_overlap_pimc_status,
                 "overlap_pimc_active": bool(
                     live_overlap_scheduler is not None
@@ -3163,6 +3203,16 @@ def _run_agent_locked(
         if live_pimc_enabled:
             hud_payload["pimc_ms"] = round(float(last_pimc_ms), 2)
             hud_payload["pimc_status"] = str(last_pimc_status)
+        if last_confirm_ack_payload is not None:
+            hud_payload["confirm_ack_seq"] = int(
+                last_confirm_ack_payload.get("confirm_ack_seq", 0)
+            )
+            hud_payload["confirm_ack_fp"] = str(
+                last_confirm_ack_payload.get("confirm_ack_fp", "")
+            )
+            hud_payload["confirm_ack_result"] = str(
+                last_confirm_ack_payload.get("confirm_ack_result", "")
+            )
         compare_payload = dict(hud_payload)
         compare_payload.pop("updated_at", None)
         compare_payload.pop("restart_backoff_s", None)
@@ -3179,7 +3229,7 @@ def _run_agent_locked(
                 hud_latest_payload = dict(hud_payload)
                 return
             hud_payload["updated_at"] = time.time()
-            write_hud_state(hud_state_path, hud_payload)
+            _push_hud_state_or_disk(hud_payload)
             last_hud_compare_key = compare_key
             last_hud_write_at = now_mono
             hud_last_written_status = status
@@ -3209,26 +3259,64 @@ def _run_agent_locked(
                 ):
                     payload["status"] = busy
                 payload["updated_at"] = time.time()
-                write_hud_state(hud_state_path, payload)
+                _push_hud_state_or_disk(payload)
                 last_hud_write_at = time.monotonic()
                 hud_last_written_status = str(payload.get("status") or current_status)
                 hud_latest_payload = dict(payload)
 
-    def _sync_hud_control() -> None:
+    def _apply_hud_control_payload(ctrl: Mapping[str, Any]) -> None:
         nonlocal paused, auto_restart, last_control_token, hud_pacing_override
-        ctrl = read_hud_control_cached(hud_control_path, control_cache)
-        if not ctrl:
-            return
+        nonlocal last_confirm_ack_payload
         token = ctrl.get("seq", ctrl.get("updated_at"))
         if "paused" in ctrl and isinstance(ctrl["paused"], bool):
             paused = bool(ctrl["paused"])
+            agent_fsm.on_pause(paused, has_active_run=run_active)
         pacing = normalize_pacing_mode(ctrl.get("pacing"))
         if pacing is not None:
             hud_pacing_override = pacing
+        if "mode" in ctrl and isinstance(ctrl["mode"], str):
+            agent_fsm.set_hud_mode(normalize_hud_mode(ctrl["mode"], agent_fsm.hud_mode))
         if token is None or token != last_control_token:
             last_control_token = token
             if "auto_restart" in ctrl and isinstance(ctrl["auto_restart"], bool):
                 auto_restart = bool(ctrl["auto_restart"])
+        if "confirm_seq" in ctrl and not isinstance(ctrl["confirm_seq"], bool):
+            try:
+                c_seq = int(ctrl["confirm_seq"])
+            except (TypeError, ValueError):
+                c_seq = 0
+            if c_seq > 0:
+                c_fp = str(ctrl.get("confirm_board_fp") or "")
+                ack = agent_fsm.handle_confirm(c_seq, c_fp)
+                if ack is not None:
+                    ack_payload = ack.to_payload()
+                    last_confirm_ack_payload = ack_payload
+                    rx = _get_duplex_receiver()
+                    if rx is not None and getattr(rx, "is_connected", False):
+                        send_ack = getattr(rx, "send_confirm_ack", None)
+                        if callable(send_ack):
+                            send_ack(
+                                ack_payload,
+                                frame_id=ack.frame_id,
+                                board_fingerprint=ack.board_fingerprint,
+                                ui_fingerprint=last_ui_fingerprint,
+                            )
+
+    def _sync_hud_control() -> None:
+        rx = _get_duplex_receiver()
+        if rx is not None and getattr(rx, "is_connected", False):
+            # TCP connected: drain queued hud_control envelopes; skip 40ms disk os.stat.
+            drain_fn = getattr(rx, "drain_controls", None)
+            if callable(drain_fn):
+                for env in drain_fn():
+                    payload = env.get("payload") if isinstance(env, Mapping) else None
+                    if isinstance(payload, Mapping):
+                        _apply_hud_control_payload(payload)
+            return
+        ctrl = read_hud_control_cached(hud_control_path, control_cache)
+        if not ctrl:
+            return
+        _apply_hud_control_payload(ctrl)
 
     def _effective_pacing_for(
         fsd_meta: Mapping[str, Any] | None,
@@ -3346,7 +3434,18 @@ def _run_agent_locked(
             remaining = deadline - now_mono
             if remaining <= 0.0 or paused:
                 return
-            time.sleep(min(0.2, remaining))
+            slice_s = min(agent_fsm.poll_interval_s(0.2), remaining)
+            rx = _get_duplex_receiver()
+            wake_evt = getattr(rx, "wake_event", None) if rx is not None else None
+            if (
+                wake_evt is not None
+                and getattr(rx, "is_connected", False)
+                and hasattr(wake_evt, "wait")
+            ):
+                if wake_evt.wait(timeout=slice_s):
+                    wake_evt.clear()
+            else:
+                time.sleep(slice_s)
 
     def _restart_abort_reason() -> str | None:
         nonlocal restart_heartbeat_at
@@ -5178,6 +5277,27 @@ def _run_agent_locked(
             )
             run_active = True
             state_fp = _gamestate_fingerprint(snapshot)
+            if isinstance(state_fsd_meta, Mapping):
+                last_board_fingerprint = str(
+                    state_fsd_meta.get("board_fingerprint")
+                    or state_fsd_meta.get("state_fingerprint")
+                    or state_fp
+                )
+                last_ui_fingerprint = str(state_fsd_meta.get("ui_fingerprint") or "")
+                try:
+                    last_frame_id = int(state_fsd_meta.get("frame_id") or 0)
+                except (TypeError, ValueError):
+                    last_frame_id = 0
+            else:
+                last_board_fingerprint = state_fp
+                last_ui_fingerprint = ""
+            agent_fsm.observe_board(
+                last_board_fingerprint,
+                ui_fingerprint=last_ui_fingerprint,
+                frame_id=last_frame_id,
+                phase=phase_now,
+            )
+            active_op_mode = policy_operation_mode(agent_fsm.hud_mode)
             if state_fp != last_state_fp:
                 last_state_fp = state_fp
                 rejected_actions.clear()
@@ -5225,7 +5345,7 @@ def _run_agent_locked(
                                 candidate_raw = method(
                                     snapshot,
                                     mask,
-                                    mode=OperationMode.FSD,
+                                    mode=active_op_mode,
                                     combat=None,
                                     physics_hint=physics_hint,
                                     probe_detail=probe_detail,
@@ -5244,7 +5364,7 @@ def _run_agent_locked(
                             baseline = policy.decide(
                                 snapshot,
                                 mask,
-                                mode=OperationMode.FSD,
+                                mode=active_op_mode,
                                 combat=None,
                                 physics_hint=physics_hint,
                                 probe_detail=probe_detail,
@@ -5391,7 +5511,7 @@ def _run_agent_locked(
                         decision = live_pimc_controller.decide(
                             snapshot,
                             mask,
-                            mode=OperationMode.FSD,
+                            mode=active_op_mode,
                             combat=None,
                             physics_hint=physics_hint,
                             probe_detail=probe_detail,
@@ -5411,7 +5531,7 @@ def _run_agent_locked(
                         decision = live_pimc_controller.decide(
                             snapshot,
                             mask,
-                            mode=OperationMode.FSD,
+                            mode=active_op_mode,
                             combat=None,
                             physics_hint=physics_hint,
                             probe_detail=probe_detail,
@@ -5421,7 +5541,7 @@ def _run_agent_locked(
                         decision = live_pimc_controller.decide(
                             snapshot,
                             mask,
-                            mode=OperationMode.FSD,
+                            mode=active_op_mode,
                             combat=None,
                             physics_hint=physics_hint,
                             probe_detail=probe_detail,
@@ -5447,7 +5567,7 @@ def _run_agent_locked(
                     decision = policy.decide(
                         snapshot,
                         mask,
-                        mode=OperationMode.FSD,
+                        mode=active_op_mode,
                         combat=None,
                         physics_hint=physics_hint,
                         probe_detail=probe_detail,
@@ -5614,6 +5734,27 @@ def _run_agent_locked(
                 ),
             )
             pending_ui_retry: dict[str, Any] | None = None
+            _sync_hud_control()
+            if agent_fsm.needs_inference(last_board_fingerprint):
+                agent_fsm.record_inference(
+                    last_board_fingerprint,
+                    decision,
+                    phase=phase_now,
+                    frame_id=last_frame_id,
+                    ui_fingerprint=last_ui_fingerprint,
+                )
+            auth = agent_fsm.authorize_execution(
+                decision_should_execute=bool(getattr(decision, "should_execute", True)),
+                dwell_ready=not bool(overlap_pending),
+            )
+            if not auth.should_execute:
+                _emit_hud(agent_fsm.state.value)
+                if args.dry_run:
+                    break
+                _sleep_with_heartbeat(agent_fsm.poll_interval_s(IDLE_BACKOFF_MIN_S))
+                continue
+
+            agent_fsm.mark_executing()
             for _attempt in range(max_attempts):
                 chosen_action, commands, used_fallback, note = select_safe_plan(
                     decision,
