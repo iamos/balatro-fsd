@@ -69,6 +69,16 @@ from balatro_fsd.review.adaptive_rollout import (
     is_unsolvable_blind,
 )
 from balatro_fsd.review.exit_dataset_audit import ExitDatasetAuditThresholds
+from balatro_fsd.strategy.native_pool import (
+    NativeClosedLoopPoolAdapter,
+    _alloc_pool_array,  # noqa: F401 - backward-compatible re-export
+    _allocate_pool_action_buffers,  # noqa: F401 - backward-compatible re-export
+    _allocate_pool_obs_buffers,  # noqa: F401 - backward-compatible re-export
+    _pool_build_device_inputs,
+    _pool_dtype_to_torch,  # noqa: F401 - backward-compatible re-export
+    _pool_obs_args,
+    store_pool_actions,
+)
 from balatro_fsd.training.obs_versions import (
     DEFAULT_OBS_VERSION,
     ENTITY_SLOTS,
@@ -6224,21 +6234,18 @@ class _SubPoolState:
     ) -> None:
         self.idx = int(idx)
         self.capacity = int(capacity)
-        self.pool = pool_cls(
+        self._adapter = NativeClosedLoopPoolAdapter(
             capacity=self.capacity,
             obs_version=obs_version,
             rayon_threads=int(cfg.rayon_threads),
             seed_max_index=int(cfg.exit_seed_max_index),
+            pool_cls=pool_cls,
+            pin_memory=pin_memory,
         )
-        self.obs_buffers = _allocate_pool_obs_buffers(
-            self.capacity, obs_version, pin_memory=pin_memory
-        )
-        self.action_buffers = _allocate_pool_action_buffers(
-            self.capacity, pin_memory=pin_memory
-        )
-        self.p_win_buf = _alloc_pool_array(
-            (self.capacity,), np.float32, pin_memory=pin_memory
-        )
+        self.pool = self._adapter.pool
+        self.obs_buffers = self._adapter.obs_buffers
+        self.action_buffers = self._adapter.action_buffers
+        self.p_win_buf = self._adapter.p_win_buf
         self.task_records: dict[int, dict[str, Any]] = {}
         self.active_slots = 0
         self.outstanding_worlds = 0
@@ -6581,24 +6588,9 @@ class PooledClosedLoopBackend:
         self._record_occupancy()
 
     def _store_actions(self, sub: _SubPoolState, decoded: dict[str, Any]) -> None:
-        np.copyto(
-            sub.action_buffers["action_types"],
-            decoded["actions"].astype(np.uint8),
+        store_pool_actions(
+            sub.obs_buffers, sub.action_buffers, decoded, sub.p_win_buf
         )
-        np.copyto(
-            sub.action_buffers["entity_slots"],
-            decoded["entity_slots"].astype(np.uint8),
-        )
-        np.copyto(
-            sub.action_buffers["card_masks"],
-            decoded["card_masks"].astype(np.uint32),
-        )
-        np.copyto(
-            sub.action_buffers["target_masks"],
-            decoded["target_masks"].astype(np.uint32),
-        )
-        np.copyto(sub.action_buffers["action_gen"], sub.obs_buffers["slot_gen"])
-        np.copyto(sub.p_win_buf, decoded["p_win"])
 
     def _forward_subpool(self, pool_idx: int) -> None:
         sub = self.subpools[pool_idx]
@@ -6770,228 +6762,6 @@ class PooledClosedLoopBackend:
         out.sort(key=lambda item: item[0])
         self.ready.clear()
         return out
-
-
-def _pool_dtype_to_torch(dtype: Any) -> Any:
-    import torch
-
-    return {
-        np.dtype(np.uint8): torch.uint8,
-        np.dtype(np.uint32): torch.uint32,
-        np.dtype(np.int64): torch.int64,
-        np.dtype(np.float32): torch.float32,
-    }[np.dtype(dtype)]
-
-
-def _alloc_pool_array(
-    shape: tuple[int, ...], dtype: Any, *, pin_memory: bool = False
-) -> Any:
-    if pin_memory:
-        import torch
-
-        host = torch.empty(shape, dtype=_pool_dtype_to_torch(dtype), pin_memory=True)
-        arr = host.numpy()
-        arr.fill(0)
-        return arr
-    return np.zeros(shape, dtype=dtype)
-
-
-def _allocate_pool_obs_buffers(
-    capacity: int, obs_version: str, *, pin_memory: bool = False
-) -> dict[str, Any]:
-    version = normalize_obs_version(obs_version)
-    g_dim = global_token_dim_for_version(version)
-    grp_dim = group_flat_dim_for_version(version)
-    cat_stride = ENTITY_SLOTS * NUM_CAT_FIELDS
-    n_card = POINTER_NUM_CARD_ENTITIES
-    n_at = NUM_POINTER_ACTION_TYPES
-    entity_seq = POINTER_ENTITY_SEQ_LEN
-    spec: tuple[tuple[str, tuple[int, ...], Any], ...] = (
-        ("slot_state", (capacity,), np.uint8),
-        ("slot_gen", (capacity,), np.uint32),
-        ("global", (capacity, g_dim), np.float32),
-        ("group", (capacity, grp_dim), np.float32),
-        ("cat", (capacity, ENTITY_SLOTS, NUM_CAT_FIELDS), np.int64),
-        ("pad", (capacity, TOKEN_SEQ_LEN), np.uint8),
-        ("physics", (capacity, PHYSICS_SUMMARY_DIM), np.float32),
-        ("at_mask", (capacity, n_at), np.uint8),
-        ("entity_mask", (capacity, n_at, entity_seq), np.uint8),
-        ("card_active", (capacity, n_card), np.int64),
-        ("card_min", (capacity, n_card), np.int64),
-        ("card_max", (capacity, n_card), np.int64),
-        ("card_allowed", (capacity, n_card), np.int64),
-        ("card_forced", (capacity, n_card), np.int64),
-        ("play_masks", (capacity, SUBSET_MAX), np.int64),
-        ("play_feats", (capacity, SUBSET_MAX, SUBSET_FEAT_DIM), np.float32),
-        ("play_counts", (capacity,), np.int64),
-        ("disc_masks", (capacity, SUBSET_MAX), np.int64),
-        ("disc_feats", (capacity, SUBSET_MAX, SUBSET_FEAT_DIM), np.float32),
-        ("disc_counts", (capacity,), np.int64),
-    )
-    out: dict[str, Any] = {}
-    for name, shape, dtype in spec:
-        out[name] = _alloc_pool_array(shape, dtype, pin_memory=pin_memory)
-    # Dummy legal action type 0 on every row until Rust writes real rows.
-    out["at_mask"][:, 0] = 1
-    _ = cat_stride
-    return out
-
-
-def _allocate_pool_action_buffers(
-    capacity: int, *, pin_memory: bool = False
-) -> dict[str, Any]:
-    return {
-        name: _alloc_pool_array((capacity,), dtype, pin_memory=pin_memory)
-        for name, dtype in (
-            ("action_types", np.uint8),
-            ("entity_slots", np.uint8),
-            ("card_masks", np.uint32),
-            ("target_masks", np.uint32),
-            ("action_gen", np.uint32),
-        )
-    }
-
-
-def _pool_obs_args(buffers: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        buffers["slot_state"],
-        buffers["slot_gen"],
-        buffers["global"],
-        buffers["group"],
-        buffers["cat"],
-        buffers["pad"],
-        buffers["physics"],
-        buffers["at_mask"],
-        buffers["entity_mask"],
-        buffers["card_active"],
-        buffers["card_min"],
-        buffers["card_max"],
-        buffers["card_allowed"],
-        buffers["card_forced"],
-        buffers["play_masks"],
-        buffers["play_feats"],
-        buffers["play_counts"],
-        buffers["disc_masks"],
-        buffers["disc_feats"],
-        buffers["disc_counts"],
-    )
-
-
-def _pool_build_device_inputs(
-    buffers: dict[str, Any],
-    *,
-    version: str,
-    capacity: int,
-    device: Any,
-    physics_skip: bool,
-    physics_skip_dim: int,
-    non_blocking_h2d: bool,
-    copy_stream: Any | None = None,
-) -> dict[str, Any]:
-    """Build/transfer fixed-shape pool tensors, optionally on a CUDA copy stream."""
-    from contextlib import nullcontext
-
-    stream_ctx = (
-        torch.cuda.stream(copy_stream)
-        if copy_stream is not None
-        else nullcontext()
-    )
-    with stream_ctx:
-        g_t = torch.from_numpy(buffers["global"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        grp_t = torch.from_numpy(buffers["group"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        offsets = group_flat_offsets_for_version(version)
-        dims = group_dims_for_version(version)
-        split_sizes = [
-            offsets[i + 1] - offsets[i] for i in range(len(TOKEN_GROUPS))
-        ]
-        chunks = torch.split(grp_t, split_sizes, dim=1)
-        groups = [
-            chunks[i].reshape(
-                capacity,
-                GROUP_MAX_SLOTS[name],
-                dims[name],
-            )
-            for i, name in enumerate(TOKEN_GROUPS)
-        ]
-        cat_t = torch.from_numpy(buffers["cat"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        pad_t = torch.from_numpy(buffers["pad"].view(np.bool_)).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        ps_t = None
-        if physics_skip:
-            ps_t = torch.from_numpy(
-                buffers["physics"][:, :physics_skip_dim]
-            ).to(device, non_blocking=non_blocking_h2d)
-        at_mask_t = torch.from_numpy(buffers["at_mask"].view(np.bool_)).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        ent_mask_t = torch.from_numpy(
-            buffers["entity_mask"].view(np.bool_)
-        ).to(device, non_blocking=non_blocking_h2d)
-        card_active_t = torch.from_numpy(buffers["card_active"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        card_min_t = torch.from_numpy(buffers["card_min"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        card_max_t = torch.from_numpy(buffers["card_max"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        card_allowed_t = torch.from_numpy(buffers["card_allowed"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        card_forced_t = torch.from_numpy(buffers["card_forced"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        play_masks_t = torch.from_numpy(buffers["play_masks"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        play_feats_t = torch.from_numpy(buffers["play_feats"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        play_counts_t = torch.from_numpy(buffers["play_counts"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        disc_masks_t = torch.from_numpy(buffers["disc_masks"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        disc_feats_t = torch.from_numpy(buffers["disc_feats"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        disc_counts_t = torch.from_numpy(buffers["disc_counts"]).to(
-            device, non_blocking=non_blocking_h2d
-        )
-        if copy_stream is not None:
-            h2d_event = torch.cuda.Event()
-            h2d_event.record(copy_stream)
-    if copy_stream is not None:
-        torch.cuda.current_stream().wait_event(h2d_event)
-    return {
-        "g_t": g_t,
-        "groups": groups,
-        "cat_t": cat_t,
-        "pad_t": pad_t,
-        "ps_t": ps_t,
-        "at_mask_t": at_mask_t,
-        "ent_mask_t": ent_mask_t,
-        "card_active_t": card_active_t,
-        "card_min_t": card_min_t,
-        "card_max_t": card_max_t,
-        "card_allowed_t": card_allowed_t,
-        "card_forced_t": card_forced_t,
-        "play_masks_t": play_masks_t,
-        "play_feats_t": play_feats_t,
-        "play_counts_t": play_counts_t,
-        "disc_masks_t": disc_masks_t,
-        "disc_feats_t": disc_feats_t,
-        "disc_counts_t": disc_counts_t,
-    }
 
 
 def _pool_forward_decode(

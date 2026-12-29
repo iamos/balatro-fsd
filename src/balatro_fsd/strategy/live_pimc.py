@@ -195,6 +195,7 @@ class LivePimcController:
         self._decision_counter = 0
         self._needs_pool_rebuild = False
         self._pool: Any = None
+        self._pool_adapter: Any = None
         self._obs_buffers: dict[str, Any] | None = None
         self._action_buffers: dict[str, Any] | None = None
         self._p_win_buf: Any = None
@@ -275,22 +276,19 @@ class LivePimcController:
         self.disable_reason = ""
 
     def _build_pool(self) -> None:
-        from balatro_fsd.review.postgame_review import (
-            _allocate_pool_action_buffers,
-            _allocate_pool_obs_buffers,
-        )
+        from balatro_fsd.strategy.native_pool import NativeClosedLoopPoolAdapter
 
-        self._pool = self._native_pool_cls(
-            self._capacity,
-            self.obs_version,
-            int(self.config.rayon_threads),
-            int(self.config.seed_max_index),
+        self._pool_adapter = NativeClosedLoopPoolAdapter(
+            capacity=self._capacity,
+            obs_version=self.obs_version,
+            rayon_threads=int(self.config.rayon_threads),
+            seed_max_index=int(self.config.seed_max_index),
+            pool_cls=self._native_pool_cls,
         )
-        self._obs_buffers = _allocate_pool_obs_buffers(
-            self._capacity, self.obs_version
-        )
-        self._action_buffers = _allocate_pool_action_buffers(self._capacity)
-        self._p_win_buf = np.zeros((self._capacity,), dtype=np.float32)
+        self._pool = self._pool_adapter.pool
+        self._obs_buffers = self._pool_adapter.obs_buffers
+        self._action_buffers = self._pool_adapter.action_buffers
+        self._p_win_buf = self._pool_adapter.p_win_buf
         self._needs_pool_rebuild = False
 
     def _ensure_pool(self) -> None:
@@ -585,20 +583,17 @@ class LivePimcController:
             return baseline
         assert self._pool is not None
         assert self._obs_buffers is not None
-        assert self._action_buffers is not None
-        assert self._p_win_buf is not None
-        from balatro_fsd.review.postgame_review import _pool_obs_args
+        assert self._pool_adapter is not None
 
+        adapter = self._pool_adapter
         pool = self._pool
         obs_buffers = self._obs_buffers
-        action_buffers = self._action_buffers
-        p_win_buf = self._p_win_buf
         completed: list[Any] = []
         guard_overrides = 0
         steps = 0
         try:
             pool.enqueue_task(task)
-            report = pool.initial_fill(*_pool_obs_args(obs_buffers))
+            report = adapter.initial_fill()
         except Exception as exc:
             self._needs_pool_rebuild = True
             info["pimc_status"] = f"pool_error:{type(exc).__name__}"
@@ -620,7 +615,7 @@ class LivePimcController:
                 return baseline
             if active <= 0:
                 try:
-                    report = pool.initial_fill(*_pool_obs_args(obs_buffers))
+                    report = adapter.initial_fill()
                 except Exception as exc:
                     self._needs_pool_rebuild = True
                     info["pimc_status"] = f"pool_error:{type(exc).__name__}"
@@ -638,39 +633,14 @@ class LivePimcController:
                 info["pimc_error"] = f"{type(exc).__name__}: {exc}"
                 return baseline
             try:
-                np.copyto(
-                    action_buffers["action_types"],
-                    decoded["actions"].astype(np.uint8),
-                )
-                np.copyto(
-                    action_buffers["entity_slots"],
-                    decoded["entity_slots"].astype(np.uint8),
-                )
-                np.copyto(
-                    action_buffers["card_masks"],
-                    decoded["card_masks"].astype(np.uint32),
-                )
-                np.copyto(
-                    action_buffers["target_masks"],
-                    decoded["target_masks"].astype(np.uint32),
-                )
-                np.copyto(action_buffers["action_gen"], obs_buffers["slot_gen"])
-                np.copyto(p_win_buf, decoded["p_win"])
+                adapter.store_actions(decoded)
             except Exception as exc:
                 self._needs_pool_rebuild = True
                 info["pimc_status"] = f"decode_error:{type(exc).__name__}"
                 info["pimc_error"] = f"{type(exc).__name__}: {exc}"
                 return baseline
             try:
-                report = pool.step_and_refill(
-                    *_pool_obs_args(obs_buffers),
-                    action_buffers["action_types"],
-                    action_buffers["entity_slots"],
-                    action_buffers["card_masks"],
-                    action_buffers["target_masks"],
-                    action_buffers["action_gen"],
-                    p_win_buf,
-                )
+                report = adapter.step_and_refill()
             except Exception as exc:
                 self._needs_pool_rebuild = True
                 info["pimc_status"] = f"pool_error:{type(exc).__name__}"
@@ -791,7 +761,7 @@ class LivePimcController:
         """Fixed-shape public-only forward on pool rows (p_win leaf + argmax pointer)."""
         if np is None or torch is None:
             raise RuntimeError("numpy and torch are required for live PIMC")
-        from balatro_fsd.review.postgame_review import _pool_build_device_inputs
+        from balatro_fsd.strategy.native_pool import build_pool_device_inputs
         from balatro_fsd.training.obs_versions import normalize_obs_version
         from balatro_fsd.training.policy_math import (
             sample_pointer_policy,
@@ -800,7 +770,7 @@ class LivePimcController:
 
         version = normalize_obs_version(self.obs_version)
         capacity = int(self._capacity)
-        inputs = _pool_build_device_inputs(
+        inputs = build_pool_device_inputs(
             obs_buffers,
             version=version,
             capacity=capacity,
