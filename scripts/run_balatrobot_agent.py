@@ -180,6 +180,14 @@ class _GameClosedExit(Exception):
 
 
 def _is_start_viewed_back_error(exc: BaseException) -> bool:
+    """True for BalatroBot start.lua ``G.GAME.viewed_back`` nil failures.
+
+    Current Steamodded run-select can leave ``G.GAME.viewed_back`` nil after
+    ``setup_run()`` (coder/balatrobot#244); the repo-owned BalatroFSD_HUD mod
+    restores a compatible ``viewed_back`` via a setup_run wrapper. Matching this
+    error keeps bounded menu re-settle recovery/telemetry accurate if the shim
+    is stale or not yet loaded.
+    """
     text = str(exc).lower()
     if "viewed_back" in text or "viewed back" in text:
         return True
@@ -1954,12 +1962,16 @@ def _restart_run(
 ) -> bool:
     """Safely restart via ``menu()`` -> stable MENU polls + cooldown -> ``start()``.
 
-    Calling ``start()`` directly from ``GAME_OVER`` triggers a ``viewed_back`` nil
-    index error inside coder/balatrobot ``endpoints/start.lua``. Always route
-    through ``menu()`` and require consecutive ``MENU`` gamestate polls and a
-    minimum wall-clock cooldown after the menu response before calling start so
-    GAME_OVER/menu transitions cannot overlap start(). Returns ``False`` when
-    blocked by an in-progress or post-start cooldown transition (no RPC sent).
+    coder/balatrobot v1.5.2 ``endpoints/start.lua`` unconditionally calls
+    ``G.GAME.viewed_back:change_to()`` after ``setup_run()``. Current Steamodded
+    run-select can omit ``viewed_back`` on that path (coder/balatrobot#244), so
+    the repo-owned BalatroFSD_HUD mod wraps ``setup_run`` to restore a compatible
+    ``viewed_back`` before start executes. Always route through ``menu()`` and
+    require consecutive ``MENU`` gamestate polls + menu cooldown before calling
+    start so GAME_OVER/menu transitions cannot overlap start(); callers still
+    recover from a transient viewed_back failure via bounded menu re-settle
+    retries. Returns ``False`` when blocked by an in-progress or post-start
+    cooldown transition (no RPC sent).
     """
     deck_norm = normalize_deck_for_start(deck)
     stake_norm = normalize_stake_for_start(stake)
@@ -3701,8 +3713,10 @@ def _run_agent_locked(
                     print(
                         "[balatrobot] auto-restart suspended after "
                         f"{restart_start_error_count} start() viewed_back/nil "
-                        f"failure(s) (max={max_start_retries}); waiting without "
-                        "menu()/start() loop until a new run is observed.",
+                        f"failure(s) (max={max_start_retries}); ensure the "
+                        "BalatroFSD_HUD viewed_back compat shim is installed and "
+                        "loaded; waiting without menu()/start() loop until a new "
+                        "run is observed.",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -3710,8 +3724,9 @@ def _run_agent_locked(
                     print(
                         "[balatrobot] start() viewed_back/nil failure "
                         f"({restart_start_error_count}/{max_start_retries}); "
-                        "returning to menu and waiting for stable MENU before "
-                        "retrying start().",
+                        "ensure BalatroFSD_HUD compat shim is loaded, returning "
+                        "to menu and waiting for stable MENU before retrying "
+                        "start().",
                         file=sys.stderr,
                         flush=True,
                     )
@@ -4468,6 +4483,7 @@ def _run_agent_locked(
                             "last_stake": last_stake,
                             "repeat_last_run": repeat_last_run,
                             "restart_pending": bool(restart_pending),
+                            "restart_suspended_reason": restart_suspended_reason,
                             "auto_restart": auto_restart,
                             "paused": paused,
                             "transition_in_progress": bool(
@@ -4567,6 +4583,7 @@ def _run_agent_locked(
                         "last_stake": last_stake,
                         "repeat_last_run": repeat_last_run,
                         "restart_pending": bool(restart_pending),
+                        "restart_suspended_reason": restart_suspended_reason,
                         "auto_restart": auto_restart,
                         "paused": paused,
                         "transition_in_progress": bool(
