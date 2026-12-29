@@ -20,14 +20,17 @@ import importlib
 import json
 import math
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from balatro_fsd.bridge.balatrobot_adapter import (
     JOKER_ARITHMETIC_CATEGORY_NEUTRAL,
@@ -60,8 +63,10 @@ from balatro_fsd.bridge.live_state_source import (
     STATE_SOURCE_EXPORTER,
     LiveStateSource,
     LiveStateUnavailableError,
+    exporter_game_over_is_nonterminal,
 )
 from balatro_fsd.bridge.player_view_adapter import (
+    PlayerViewAdapter,
     extract_fsd_meta,
     sanitize_public_player_view,
 )
@@ -83,6 +88,8 @@ from balatro_fsd.strategy.joker_reorder import (
 HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 MAX_HUD_CONTROL_BYTES = 64 * 1024
+HUD_BACKGROUND_HEARTBEAT_S = 0.5
+_HUD_STATE_WRITE_LOCK = threading.Lock()
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
 MAX_DENIED_CONSUMABLE_ACTIONS = 16
@@ -101,6 +108,240 @@ JSONL_TIMING_FIELDS = (
     "action_rpc_ms",
     "step_total_ms",
 )
+GAME_CLOSED_WATCHDOG_S = 10.0
+GAME_CLOSED_PROBE_INTERVAL_S = 0.5
+GAME_CLOSED_PROBE_TIMEOUT_S = 0.25
+RESTART_START_ERROR_MAX_RETRIES = 3
+WAITING_FOR_RUN_STATE = "WAITING_FOR_RUN"
+_ACTIVE_SNAPSHOT_PHASES = frozenset(
+    {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
+)
+
+
+class _GameClosedExit(Exception):
+    """Internal clean-exit signal when both game endpoints stay unreachable."""
+
+
+def _is_start_viewed_back_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    if "viewed_back" in text or "viewed back" in text:
+        return True
+    if "start.lua" in text and ("nil" in text or "index" in text):
+        return True
+    return False
+
+
+def _parse_rpc_endpoint(url: str) -> tuple[str, int]:
+    text = str(url or "").strip()
+    if "://" not in text:
+        text = "http://" + text
+    try:
+        parts = urlsplit(text)
+        host = parts.hostname or "127.0.0.1"
+        port = parts.port
+    except ValueError:
+        return "127.0.0.1", 12346
+    if port is None:
+        port = 12346
+    return host, int(port)
+
+
+def _tcp_probe_host_port(host: str, port: int, timeout_s: float) -> bool:
+    try:
+        with socket.create_connection((str(host), int(port)), timeout=float(timeout_s)):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def _probe_game_reachability(
+    *,
+    url: str,
+    exporter_host: str = "127.0.0.1",
+    exporter_port: int = 47830,
+    state_source: str = "balatrobot",
+    live_state_source: Any | None = None,
+    connect_probe: Callable[[str, int, float], bool] = _tcp_probe_host_port,
+    timeout_s: float = GAME_CLOSED_PROBE_TIMEOUT_S,
+) -> tuple[bool, bool]:
+    """Cheaply probe whether BalatroBot RPC and the game exporter are alive.
+
+    For ``state_source=exporter`` this agent owns the loopback receiver bound on
+    the exporter port, so a TCP self-connect would always succeed. In that mode
+    exporter liveness is derived from active exporter clients or a recent
+    PlayerView frame instead.
+    """
+    rpc_host, rpc_port = _parse_rpc_endpoint(url)
+    rpc_ok = False
+    try:
+        rpc_ok = bool(connect_probe(rpc_host, rpc_port, timeout_s))
+    except Exception:  # noqa: BLE001
+        rpc_ok = False
+
+    exporter_ok = False
+    receiver = (
+        getattr(live_state_source, "_receiver", None)
+        if live_state_source is not None
+        else None
+    )
+    if str(state_source) == STATE_SOURCE_EXPORTER and receiver is not None:
+        try:
+            clients = getattr(receiver, "active_client_count", None)
+            if clients is None:
+                clients = len(getattr(receiver, "_clients", {}) or {})
+            if int(clients) > 0:
+                exporter_ok = True
+        except Exception:  # noqa: BLE001
+            clients = 0
+        if not exporter_ok:
+            age_fn = getattr(receiver, "last_frame_age_s", None)
+            if callable(age_fn):
+                try:
+                    age = age_fn()
+                    if age is not None and float(age) < GAME_CLOSED_WATCHDOG_S:
+                        exporter_ok = True
+                except Exception:  # noqa: BLE001
+                    pass
+    else:
+        try:
+            exporter_ok = bool(
+                connect_probe(str(exporter_host), int(exporter_port), timeout_s)
+            )
+        except Exception:  # noqa: BLE001
+            exporter_ok = False
+    return rpc_ok, exporter_ok
+
+
+class GameClosedWatchdog:
+    """Detect a closed Balatro game when both RPC and exporter stay unreachable."""
+
+    def __init__(
+        self,
+        *,
+        probe_fn: Callable[[], tuple[bool, bool]],
+        clock_fn: Callable[[], float] | None = None,
+        threshold_s: float = GAME_CLOSED_WATCHDOG_S,
+        probe_interval_s: float = GAME_CLOSED_PROBE_INTERVAL_S,
+    ) -> None:
+        self._probe_fn = probe_fn
+        self._clock = clock_fn or (lambda: time.monotonic())
+        self.threshold_s = max(0.0, float(threshold_s))
+        self.probe_interval_s = max(0.0, float(probe_interval_s))
+        self.last_reachable_at = float(self._clock())
+        self.last_probe_at: float | None = None
+        self.last_rpc_reachable: bool | None = None
+        self.last_exporter_reachable: bool | None = None
+        self.closed = False
+
+    def mark_reachable(self, now: float | None = None) -> None:
+        current = float(self._clock()) if now is None else float(now)
+        self.last_reachable_at = current
+
+    def probe(
+        self, *, now: float | None = None, force: bool = False
+    ) -> tuple[bool, bool, bool, bool]:
+        current = float(self._clock()) if now is None else float(now)
+        if (
+            not force
+            and self.last_probe_at is not None
+            and current >= self.last_probe_at
+            and (current - self.last_probe_at) < self.probe_interval_s
+        ):
+            both = (
+                self.last_rpc_reachable is False
+                and self.last_exporter_reachable is False
+            )
+            return False, bool(self.last_rpc_reachable), bool(self.last_exporter_reachable), both
+        try:
+            result = self._probe_fn()
+            rpc_ok = bool(result[0])
+            exporter_ok = bool(result[1])
+        except Exception:  # noqa: BLE001
+            rpc_ok = False
+            exporter_ok = False
+        current = float(self._clock()) if now is None else float(now)
+        self.last_probe_at = current
+        self.last_rpc_reachable = rpc_ok
+        self.last_exporter_reachable = exporter_ok
+        if rpc_ok or exporter_ok:
+            self.last_reachable_at = current
+        both_unreachable = not rpc_ok and not exporter_ok
+        if both_unreachable and (current - self.last_reachable_at) >= self.threshold_s:
+            self.closed = True
+        return True, rpc_ok, exporter_ok, both_unreachable
+
+    def is_closed(self, *, now: float | None = None, force: bool = False) -> bool:
+        _checked, _rpc_ok, _exporter_ok, both = self.probe(now=now, force=force)
+        if both and not self.closed:
+            current = float(self._clock()) if now is None else float(now)
+            if (current - self.last_reachable_at) >= self.threshold_s:
+                self.closed = True
+        return self.closed
+
+
+_ACTIVE_PHASE_TO_RAW_STATE = {
+    "blind_select": "BLIND_SELECT",
+    "selecting_hand": "SELECTING_HAND",
+    "round_eval": "ROUND_EVAL",
+    "shop": "SHOP",
+    "pack_opening": "SMODS_BOOSTER_OPENED",
+}
+
+
+def _repair_fake_exporter_game_over(
+    *,
+    state_sample: Any,
+    gamestate: Mapping[str, Any] | None,
+    snapshot: Mapping[str, Any] | None,
+    mask: Mapping[str, Any] | None,
+    fallback_phase: str,
+) -> tuple[
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    bool,
+]:
+    view = getattr(state_sample, "player_view", None)
+    if not exporter_game_over_is_nonterminal(view, snapshot):
+        return (
+            dict(gamestate) if isinstance(gamestate, Mapping) else None,
+            dict(snapshot) if isinstance(snapshot, Mapping) else None,
+            dict(mask) if isinstance(mask, Mapping) else None,
+            False,
+        )
+    fallback = (
+        fallback_phase
+        if fallback_phase in _ACTIVE_PHASE_TO_RAW_STATE
+        else "selecting_hand"
+    )
+    repaired_gamestate = dict(gamestate) if isinstance(gamestate, Mapping) else {}
+    repaired_gamestate["phase"] = fallback
+    if (
+        str(repaired_gamestate.get("state") or "").upper()
+        in ("", "GAME_OVER", "GAME_WON")
+        or repaired_gamestate.get("phase") == fallback
+    ):
+        repaired_gamestate["state"] = _ACTIVE_PHASE_TO_RAW_STATE.get(
+            fallback, "SELECTING_HAND"
+        )
+    repaired_snapshot = dict(snapshot) if isinstance(snapshot, Mapping) else None
+    repaired_mask = dict(mask) if isinstance(mask, Mapping) else None
+    if isinstance(view, Mapping):
+        repaired_view = dict(view)
+        repaired_view["phase"] = fallback
+        try:
+            new_snapshot, new_mask = PlayerViewAdapter(strict=False).translate(
+                repaired_view
+            )
+            repaired_snapshot = new_snapshot
+            repaired_mask = new_mask
+        except Exception:  # noqa: BLE001 - fall back to phase-only repair
+            pass
+    if isinstance(repaired_snapshot, dict):
+        repaired_snapshot["phase"] = fallback
+    if isinstance(repaired_mask, dict):
+        repaired_mask["phase"] = fallback
+    return repaired_gamestate, repaired_snapshot, repaired_mask, True
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -188,6 +429,24 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Repeat the last observed in-run deck+stake after GAME_OVER/GAME_WON; "
             "never starts an arbitrary run at MENU without a seen run identity."
+        ),
+    )
+    parser.add_argument(
+        "--restart-start-error-max-retries",
+        type=int,
+        default=RESTART_START_ERROR_MAX_RETRIES,
+        help=(
+            "Bounded retries after a BalatroBot start() viewed_back/nil error "
+            "before suspending auto-restart (default: 3)."
+        ),
+    )
+    parser.add_argument(
+        "--game-closed-watchdog-s",
+        type=float,
+        default=GAME_CLOSED_WATCHDOG_S,
+        help=(
+            "Exit cleanly when both BalatroBot RPC and exporter endpoints are "
+            "continuously unreachable for this many seconds (default: 10.0)."
         ),
     )
     parser.add_argument(
@@ -651,15 +910,18 @@ def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
     """Atomically write HUD state JSON; never crashes the agent loop on I/O errors."""
     if path is None:
         return
-    try:
-        if path.parent and not path.parent.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        tmp_path.write_text(data, encoding="utf-8")
-        os.replace(tmp_path, path)
-    except OSError:
-        return
+    with _HUD_STATE_WRITE_LOCK:
+        try:
+            if path.parent and not path.parent.exists():
+                path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_name(
+                f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            )
+            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            tmp_path.write_text(data, encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError:
+            return
 
 
 def read_hud_control(path: Path | None) -> dict[str, Any] | None:
@@ -1521,6 +1783,7 @@ def _restart_run(
     min_poll_interval_s: float = 0.0,
     transition_state: TransitionState | None = None,
     abort_check: Callable[[], str | None] | None = None,
+    skip_menu: bool = False,
 ) -> bool:
     """Safely restart via ``menu()`` -> stable MENU polls + cooldown -> ``start()``.
 
@@ -1551,12 +1814,13 @@ def _restart_run(
             if reason:
                 return _cancelled(reason)
         t_menu = time.monotonic()
-        try:
-            client.menu()
-        except BalatroBotRPCError as exc:
-            err_name = (exc.error_name or "").upper()
-            if "INVALID_STATE" not in err_name and exc.code != -32002:
-                raise
+        if not skip_menu:
+            try:
+                client.menu()
+            except BalatroBotRPCError as exc:
+                err_name = (exc.error_name or "").upper()
+                if "INVALID_STATE" not in err_name and exc.code != -32002:
+                    raise
 
         required_stable = max(1, int(menu_stable_polls))
         min_cooldown = max(0.0, float(menu_cooldown_s))
@@ -2331,6 +2595,11 @@ def run_agent(argv: list[str] | None = None) -> int:
         _validate_float_arg(
             "--wait-for-server-poll-s", args.wait_for_server_poll_s, positive=True
         )
+        if int(args.restart_start_error_max_retries) < 1:
+            parser.error("--restart-start-error-max-retries must be >= 1")
+        _validate_float_arg(
+            "--game-closed-watchdog-s", args.game_closed_watchdog_s, positive=False
+        )
         _validate_float_arg(
             "--restart-retry-base-s", args.restart_retry_base_s, positive=True
         )
@@ -2611,6 +2880,10 @@ def _run_agent_locked(
     restart_failure_count = 0
     restart_backoff_until = 0.0
     last_restart_error: str | None = None
+    restart_skip_menu = False
+    restart_start_error_count = 0
+    restart_suspended_reason: str | None = None
+    waiting_for_run_announced = False
     handled_terminal_fp: str | None = None
     terminal_wait_logged_fp: str | None = None
     restart_pending = False
@@ -2630,12 +2903,18 @@ def _run_agent_locked(
     control_cache: dict[str, Any] = {"sig": None, "data": None, "seq": None}
     last_hud_compare_key: str | None = None
     last_hud_write_at = 0.0
+    hud_last_written_status: str | None = None
+    hud_latest_payload: dict[str, Any] | None = None
+    hud_busy_status: str | None = None
+    hud_lock = threading.RLock()
+    hud_stop_event = threading.Event()
     last_lock_refresh_at = 0.0
     last_heartbeat_tick_at = 0.0
     last_gamestate_poll_at = 0.0
 
-    def _emit_hud(status: str) -> None:
+    def _emit_hud(status: str, *, force: bool = False) -> None:
         nonlocal last_hud_compare_key, last_hud_write_at
+        nonlocal hud_last_written_status, hud_latest_payload
         hud_payload = {
                 "status": status,
                 "step": hud_step,
@@ -2660,6 +2939,14 @@ def _run_agent_locked(
                 "auto_restart": auto_restart,
                 "paused": paused,
                 "repeat_last_run": repeat_last_run,
+                "state_source": str(
+                    getattr(args, "state_source", "balatrobot")
+                ),
+                "pacing_mode": last_pacing_mode,
+                "pacing": last_pacing_mode,
+                "overlap_pimc_status": last_overlap_pimc_status,
+                "overlap_pimc_active": live_overlap_scheduler is not None,
+                "restart_suspended_reason": restart_suspended_reason,
                 "last_deck": last_deck,
                 "last_stake": last_stake,
                 "restart_pending": bool(restart_pending),
@@ -2697,16 +2984,49 @@ def _run_agent_locked(
             compare_payload, sort_keys=True, separators=(",", ":"), default=str
         )
         now_mono = time.monotonic()
-        if (
-            compare_key == last_hud_compare_key
-            and last_hud_write_at > 0.0
-            and (now_mono - last_hud_write_at) < HUD_HEARTBEAT_INTERVAL_S
-        ):
-            return
-        hud_payload["updated_at"] = time.time()
-        write_hud_state(hud_state_path, hud_payload)
-        last_hud_compare_key = compare_key
-        last_hud_write_at = now_mono
+        with hud_lock:
+            if not force and (
+                compare_key == last_hud_compare_key
+                and last_hud_write_at > 0.0
+                and (now_mono - last_hud_write_at) < HUD_HEARTBEAT_INTERVAL_S
+            ):
+                hud_latest_payload = dict(hud_payload)
+                return
+            hud_payload["updated_at"] = time.time()
+            write_hud_state(hud_state_path, hud_payload)
+            last_hud_compare_key = compare_key
+            last_hud_write_at = now_mono
+            hud_last_written_status = status
+            hud_latest_payload = dict(hud_payload)
+
+    def _hud_heartbeat_loop() -> None:
+        nonlocal last_hud_write_at, hud_last_written_status, hud_latest_payload
+        while not hud_stop_event.wait(HUD_BACKGROUND_HEARTBEAT_S):
+            with hud_lock:
+                if hud_stop_event.is_set() or hud_latest_payload is None:
+                    continue
+                now_mono = time.monotonic()
+                busy = hud_busy_status
+                if (
+                    busy is None
+                    and last_hud_write_at > 0.0
+                    and (now_mono - last_hud_write_at)
+                    < (HUD_HEARTBEAT_INTERVAL_S - 0.05)
+                ):
+                    continue
+                payload = dict(hud_latest_payload)
+                current_status = str(payload.get("status") or "")
+                if busy and current_status not in (
+                    "PAUSED",
+                    "DISCONNECTED",
+                    "LAUNCHING...",
+                ):
+                    payload["status"] = busy
+                payload["updated_at"] = time.time()
+                write_hud_state(hud_state_path, payload)
+                last_hud_write_at = time.monotonic()
+                hud_last_written_status = str(payload.get("status") or current_status)
+                hud_latest_payload = dict(payload)
 
     def _sync_hud_control() -> None:
         nonlocal paused, auto_restart, last_control_token, hud_pacing_override
@@ -2769,6 +3089,7 @@ def _run_agent_locked(
 
     def _heartbeat_tick(now: float | None = None, *, force: bool = False) -> None:
         nonlocal last_heartbeat_tick_at
+        _watchdog_tick()
         now_mono = time.monotonic() if now is None else float(now)
         if not force and last_heartbeat_tick_at > 0.0 and (
             now_mono - last_heartbeat_tick_at
@@ -2847,6 +3168,12 @@ def _run_agent_locked(
     ) -> str:
         nonlocal restart_failure_count, restart_backoff_until, last_restart_error
         nonlocal startup_transition_attempted, last_state_fp, restart_pending
+        nonlocal restart_skip_menu, restart_start_error_count, restart_suspended_reason
+        nonlocal waiting_for_run_announced
+        if not auto_restart:
+            return "auto_restart_off"
+        if restart_suspended_reason is not None:
+            return "suspended"
         if not deck or not stake:
             _append_jsonl(
                 args.log_jsonl,
@@ -2985,6 +3312,7 @@ def _run_agent_locked(
                 ),
                 transition_state=transition_state,
                 abort_check=_restart_abort_reason,
+                skip_menu=bool(restart_skip_menu),
             )
         except (
             BalatroBotRPCError,
@@ -2992,6 +3320,29 @@ def _run_agent_locked(
             BalatroBotProtocolError,
             ValueError,
         ) as exc:
+            viewed_back_error = _is_start_viewed_back_error(exc)
+            if viewed_back_error:
+                restart_skip_menu = True
+                restart_start_error_count += 1
+                max_start_retries = max(
+                    1,
+                    int(
+                        getattr(
+                            args,
+                            "restart_start_error_max_retries",
+                            RESTART_START_ERROR_MAX_RETRIES,
+                        )
+                    ),
+                )
+                if restart_start_error_count >= max_start_retries:
+                    restart_suspended_reason = "start_viewed_back_nil"
+                    print(
+                        "[balatrobot] auto-restart suspended after "
+                        f"{restart_start_error_count} start() viewed_back/nil "
+                        "failure(s); waiting without menu()/start() loop.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             restart_failure_count += 1
             last_restart_error = f"{type(exc).__name__}: {exc}"
             base_s = max(0.001, float(getattr(args, "restart_retry_base_s", 1.0)))
@@ -3016,6 +3367,9 @@ def _run_agent_locked(
                     "error": last_restart_error,
                     "restart_failure_count": int(restart_failure_count),
                     "backoff_s": round(delay_s, 3),
+                    "viewed_back_error": bool(viewed_back_error),
+                    "start_error_retries": int(restart_start_error_count),
+                    "restart_suspended": restart_suspended_reason is not None,
                     "last_deck": last_deck,
                     "last_stake": last_stake,
                     "repeat_last_run": repeat_last_run,
@@ -3099,6 +3453,10 @@ def _run_agent_locked(
         restart_failure_count = 0
         restart_backoff_until = 0.0
         last_restart_error = None
+        restart_skip_menu = False
+        restart_start_error_count = 0
+        restart_suspended_reason = None
+        waiting_for_run_announced = False
         transition_state.last_cancel_reason = None
         startup_transition_attempted = True
         restart_pending = False
@@ -3118,6 +3476,8 @@ def _run_agent_locked(
         nonlocal last_deck, last_stake, handled_terminal_fp, terminal_wait_logged_fp
         nonlocal restart_pending, restart_failure_count, restart_backoff_until
         nonlocal last_restart_error, startup_transition_attempted, last_state_fp
+        nonlocal restart_skip_menu, restart_start_error_count, restart_suspended_reason
+        nonlocal waiting_for_run_announced
         phase_now = str(snapshot.get("phase") or "")
         if phase_now not in (
             "blind_select",
@@ -3180,6 +3540,10 @@ def _run_agent_locked(
             restart_failure_count = 0
             restart_backoff_until = 0.0
             last_restart_error = None
+            restart_skip_menu = False
+            restart_start_error_count = 0
+            restart_suspended_reason = None
+            waiting_for_run_announced = False
             transition_state.last_cancel_reason = None
             startup_transition_attempted = True
             last_state_fp = None
@@ -3204,6 +3568,39 @@ def _run_agent_locked(
             f"port={live_state_source.receiver_port or live_state_source.exporter_port} "
             f"fallback_to_balatrobot={live_state_source.fallback_to_balatrobot}"
         )
+
+    def _watchdog_probe_fn() -> tuple[bool, bool]:
+        return _probe_game_reachability(
+            url=str(getattr(args, "url", "")),
+            exporter_host=str(getattr(args, "exporter_host", "127.0.0.1")),
+            exporter_port=int(getattr(args, "exporter_port", 47830)),
+            state_source=str(getattr(args, "state_source", "balatrobot")),
+            live_state_source=live_state_source,
+            connect_probe=_tcp_probe_host_port,
+        )
+
+    watchdog = GameClosedWatchdog(
+        probe_fn=_watchdog_probe_fn,
+        clock_fn=lambda: time.monotonic(),
+        threshold_s=float(
+            getattr(args, "game_closed_watchdog_s", GAME_CLOSED_WATCHDOG_S)
+        ),
+        probe_interval_s=GAME_CLOSED_PROBE_INTERVAL_S,
+    )
+
+    def _watchdog_tick(*, force: bool = False) -> tuple[bool, bool, bool]:
+        _checked, rpc_ok, exporter_ok, both_unreachable = watchdog.probe(force=force)
+        if watchdog.closed:
+            raise _GameClosedExit(
+                "BalatroBot RPC and exporter endpoints unreachable for "
+                f">={watchdog.threshold_s:.1f}s"
+            )
+        return rpc_ok, exporter_ok, both_unreachable
+
+    def _watchdog_mark_reachable() -> None:
+        watchdog.mark_reachable()
+
+    fake_game_over_rejected_logged = False
     live_log: Any = None
     if args.log_jsonl is None and bool(getattr(args, "auto_log_rotate", True)):
         try:
@@ -3386,10 +3783,19 @@ def _run_agent_locked(
         if repeat_last_run
         else ("PAUSED" if paused else "RUNNING")
     )
+    hud_heartbeat_thread: threading.Thread | None = None
+    if hud_state_path is not None:
+        hud_heartbeat_thread = threading.Thread(
+            target=_hud_heartbeat_loop,
+            name="fsd-hud-heartbeat",
+            daemon=True,
+        )
+        hud_heartbeat_thread.start()
     state_sample: Any = None
     try:
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
+            _watchdog_tick()
             while paused:
                 now_loop = time.monotonic()
                 _heartbeat_tick(now_loop)
@@ -3412,6 +3818,7 @@ def _run_agent_locked(
                 pre_snapshot = state_sample.snapshot
                 pre_mask = state_sample.mask
                 consecutive_disconnects = 0
+                _watchdog_mark_reachable()
             except LiveStateUnavailableError as exc:
                 print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)
                 _append_jsonl(
@@ -3422,6 +3829,18 @@ def _run_agent_locked(
                         "error": f"state_source: {exc}",
                     },
                 )
+                rpc_ok, exporter_ok, both_unreachable = _watchdog_tick(force=True)
+                has_exporter_feed = (
+                    getattr(live_state_source, "_receiver", None) is not None
+                    or getattr(live_state_source, "_latest_player_view", None)
+                    is not None
+                )
+                if has_exporter_feed and (
+                    both_unreachable or (rpc_ok is False and exporter_ok)
+                ):
+                    _emit_hud("DISCONNECTED")
+                    time.sleep(min(max(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.05), 0.5))
+                    continue
                 exit_code = 1
                 break
             except (BalatroBotRPCError, BalatroBotTransportError, BalatroBotProtocolError) as exc:
@@ -3434,6 +3853,29 @@ def _run_agent_locked(
                         "error": f"{type(exc).__name__}: {exc}",
                     },
                 )
+                rpc_ok, exporter_ok, both_unreachable = _watchdog_tick(force=True)
+                if not rpc_ok:
+                    # Actual RPC connectivity is down: keep probing/waiting.
+                    # The watchdog exits cleanly only after both endpoints stay
+                    # unreachable for >= threshold; an alive exporter also keeps
+                    # the agent waiting instead of exiting on transient RPC loss.
+                    consecutive_disconnects += 1
+                    _emit_hud("DISCONNECTED")
+                    if (
+                        exit_on_disconnect
+                        and consecutive_disconnects >= disconnect_threshold
+                    ):
+                        print(
+                            "[balatrobot] disconnected "
+                            f"{consecutive_disconnects} consecutive times; "
+                            "waiting for game watchdog recovery "
+                            "(both endpoints unreachable).",
+                            flush=True,
+                        )
+                    retry_s = max(0.05, min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.5))
+                    if retry_s > 0:
+                        time.sleep(retry_s)
+                    continue
                 if exit_on_disconnect:
                     consecutive_disconnects += 1
                     _emit_hud("DISCONNECTED")
@@ -3451,9 +3893,41 @@ def _run_agent_locked(
                     continue
                 exit_code = 1
                 break
+            fallback_phase_for_fake = (
+                last_phase if last_phase in _ACTIVE_SNAPSHOT_PHASES else "selecting_hand"
+            )
+            repaired_gamestate, repaired_snapshot, repaired_mask, was_fake = (
+                _repair_fake_exporter_game_over(
+                    state_sample=state_sample,
+                    gamestate=gamestate,
+                    snapshot=pre_snapshot,
+                    mask=pre_mask,
+                    fallback_phase=fallback_phase_for_fake,
+                )
+            )
+            if was_fake:
+                if not fake_game_over_rejected_logged:
+                    fake_game_over_rejected_logged = True
+                    hands_left_dbg = (
+                        pre_snapshot.get("hands_left")
+                        if isinstance(pre_snapshot, Mapping)
+                        else "unknown"
+                    )
+                    print(
+                        "[balatrobot] rejected non-terminal exporter "
+                        "game_over snapshot "
+                        f"(hands_left={hands_left_dbg}); "
+                        f"treating as active phase {fallback_phase_for_fake}.",
+                        flush=True,
+                    )
+                if repaired_gamestate is not None:
+                    gamestate = repaired_gamestate
+                pre_snapshot = repaired_snapshot
+                pre_mask = repaired_mask
             gamestate_rpc_ms = (time.perf_counter() - t_gs0) * 1000.0
             raw_state = raw_gamestate_state(gamestate)
-            if raw_state in ("MENU", "UNKNOWN"):
+            non_run_states = ("MENU", "UNKNOWN", "SPLASH")
+            if raw_state in non_run_states:
                 _sync_hud_control()
                 in_cooldown = transition_state.in_post_start_cooldown()
                 now = time.monotonic()
@@ -3471,9 +3945,34 @@ def _run_agent_locked(
                     and now < restart_backoff_until
                 ):
                     wait_s = max(wait_s, max(0.0, restart_backoff_until - now))
+                if not auto_restart:
+                    wait_label = "waiting_for_run"
+                    if not paused and not waiting_for_run_announced:
+                        waiting_for_run_announced = True
+                        print(
+                            f"[balatrobot] {WAITING_FOR_RUN_STATE} state={raw_state} "
+                            "auto_restart=false (manual deck/stake selection; "
+                            "no start/menu RPC sent)",
+                            flush=True,
+                        )
+                elif (
+                    raw_state == "MENU"
+                    and repeat_last_run
+                    and not (last_deck and last_stake)
+                ):
+                    wait_label = "waiting_for_last_run_identity"
+                elif (
+                    raw_state == "MENU"
+                    and repeat_last_run
+                    and restart_pending
+                ):
+                    wait_label = "restart_pending_backoff"
+                else:
+                    wait_label = f"raw_state_{raw_state.lower()}"
                 can_transition = (
                     raw_state == "MENU"
                     and auto_restart
+                    and restart_suspended_reason is None
                     and not paused
                     and not args.dry_run
                     and not in_cooldown
@@ -3513,20 +4012,6 @@ def _run_agent_locked(
                         )
                         _sleep_with_heartbeat(max(wait_s, backoff_rem))
                         continue
-                    if (
-                        raw_state == "MENU"
-                        and auto_restart
-                        and not (last_deck and last_stake)
-                    ):
-                        wait_label = "waiting_for_last_run_identity"
-                    elif (
-                        raw_state == "MENU"
-                        and auto_restart
-                        and restart_pending
-                    ):
-                        wait_label = "restart_pending_backoff"
-                    else:
-                        wait_label = f"raw_state_{raw_state.lower()}"
                     _append_jsonl(
                         args.log_jsonl,
                         {
@@ -3535,6 +4020,11 @@ def _run_agent_locked(
                             "state": {"phase": raw_state.lower()},
                             "action": None,
                             "wait": wait_label,
+                            "run_state": (
+                                WAITING_FOR_RUN_STATE
+                                if not auto_restart
+                                else "AUTO_RESTART"
+                            ),
                             "last_deck": last_deck,
                             "last_stake": last_stake,
                             "repeat_last_run": repeat_last_run,
@@ -3559,6 +4049,7 @@ def _run_agent_locked(
                     and not run_active
                     and (restart_pending or not startup_transition_attempted)
                     and auto_restart
+                    and restart_suspended_reason is None
                     and not paused
                     and not args.dry_run
                     and not in_cooldown
@@ -3627,7 +4118,12 @@ def _run_agent_locked(
                         "step": step,
                         "state": {"phase": raw_state.lower()},
                         "action": None,
-                        "wait": f"raw_state_{raw_state.lower()}",
+                        "wait": wait_label,
+                        "run_state": (
+                            WAITING_FOR_RUN_STATE
+                            if not auto_restart
+                            else "AUTO_RESTART"
+                        ),
                         "last_deck": last_deck,
                         "last_stake": last_stake,
                         "repeat_last_run": repeat_last_run,
@@ -3691,6 +4187,38 @@ def _run_agent_locked(
                 exit_code = 1
                 break
 
+            if (
+                str(getattr(args, "state_source", "balatrobot"))
+                == STATE_SOURCE_EXPORTER
+                and str(snapshot.get("phase") or "") == "game_over"
+                and (
+                    exporter_game_over_is_nonterminal(
+                        getattr(state_sample, "player_view", None), snapshot
+                    )
+                    or int(snapshot.get("hands_left") or 0) > 0
+                )
+            ):
+                fallback_phase = (
+                    last_phase
+                    if last_phase in _ACTIVE_SNAPSHOT_PHASES
+                    else "selecting_hand"
+                )
+                repaired_gamestate, repaired_snapshot, repaired_mask, _was_fake = (
+                    _repair_fake_exporter_game_over(
+                        state_sample=state_sample,
+                        gamestate=gamestate,
+                        snapshot=snapshot,
+                        mask=mask,
+                        fallback_phase=fallback_phase,
+                    )
+                )
+                if repaired_snapshot is not None:
+                    snapshot = repaired_snapshot
+                if repaired_mask is not None:
+                    mask = repaired_mask
+                if repaired_gamestate is not None:
+                    gamestate = repaired_gamestate
+                    raw_state = raw_gamestate_state(gamestate)
             _observe_run_identity_and_cancel(snapshot, step=step, raw_state=raw_state)
             log_deck_norm, log_stake_norm = run_identity_from_snapshot(snapshot)
             _ensure_live_log_run(
@@ -4102,7 +4630,17 @@ def _run_agent_locked(
                     _emit_hud(_wait_status() if not auto_restart else "RUNNING")
                     break
                 if paused or not auto_restart:
-                    wait_label = "paused_no_restart" if paused else "auto_restart_off"
+                    wait_label = (
+                        "paused_no_restart" if paused else "waiting_for_run"
+                    )
+                    if not paused and not auto_restart and not waiting_for_run_announced:
+                        waiting_for_run_announced = True
+                        print(
+                            f"[balatrobot] {WAITING_FOR_RUN_STATE} state={raw_state} "
+                            "auto_restart=false (manual deck/stake selection; "
+                            "no start/menu RPC sent)",
+                            flush=True,
+                        )
                     if terminal_wait_logged_fp != terminal_fp:
                         terminal_wait_logged_fp = terminal_fp
                         _append_jsonl(
@@ -4113,6 +4651,13 @@ def _run_agent_locked(
                                 "state": summary,
                                 "action": None,
                                 "wait": wait_label,
+                                "run_state": (
+                                    WAITING_FOR_RUN_STATE
+                                    if not paused and not auto_restart
+                                    else "PAUSED"
+                                    if paused
+                                    else "AUTO_RESTART"
+                                ),
                                 "raw_state": raw_state,
                                 "last_deck": last_deck,
                                 "last_stake": last_stake,
@@ -4962,6 +5507,7 @@ def _run_agent_locked(
                     else None
                 )
                 ui_retry_max_attempts = ui_retry_max_retries + 1
+                hud_busy_status = "ANIMATING"
                 for cmd in exec_commands:
                     is_reorder_cmd = (
                         cmd.method == "rearrange"
@@ -5128,6 +5674,7 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                             break
+                hud_busy_status = None
                 action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
                 total_rpc_ms = gamestate_rpc_ms + action_rpc_ms
                 ui_retry_telemetry: dict[str, Any] | None = None
@@ -5494,10 +6041,20 @@ def _run_agent_locked(
                 will_poll_again = args.max_steps == 0 or step < args.max_steps
                 if will_poll_again or args.delay_ms > 0:
                     time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
+    except _GameClosedExit as exc:
+        print(
+            f"[balatrobot] game closed detected: {exc}; exiting cleanly.",
+            flush=True,
+        )
+        exit_code = 0
     except KeyboardInterrupt:
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130
     finally:
+        hud_busy_status = None
+        hud_stop_event.set()
+        if hud_heartbeat_thread is not None:
+            hud_heartbeat_thread.join(timeout=2.0)
         if live_overlap_scheduler is not None:
             try:
                 live_overlap_scheduler.close()
@@ -5506,7 +6063,10 @@ def _run_agent_locked(
         if live_log is not None:
             live_log.close()
         live_state_source.close()
-        _emit_hud("DISCONNECTED")
+        with hud_lock:
+            already_disconnected = hud_last_written_status == "DISCONNECTED"
+        if not already_disconnected:
+            _emit_hud("DISCONNECTED", force=True)
         print(
             "[JOKER_REORDER_SUMMARY] "
             + json.dumps(joker_reorder_stats, sort_keys=True, separators=(",", ":")),

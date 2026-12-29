@@ -1257,6 +1257,9 @@ function Build-AgentArguments {
         "--state-source", $script:StateSource,
         "--exporter-port", "$script:ExporterPort"
     )
+    if ($script:StateSource -eq "exporter") {
+        $agentArgs += "--live-overlap-pimc"
+    }
     $autoRestartEnabled = $true
     if ($script:AutoRestart) {
         $autoRestartEnabled = $true

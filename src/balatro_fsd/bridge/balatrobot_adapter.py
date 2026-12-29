@@ -203,13 +203,53 @@ def raw_gamestate_state(gamestate: Mapping[str, Any] | None) -> str:
     return str(gamestate.get("state") or gamestate.get("phase") or "").strip().upper()
 
 
+def _snapshot_rejects_terminal(
+    raw_state: str,
+    snapshot: Mapping[str, Any] | None,
+    gamestate: Mapping[str, Any] | None = None,
+) -> bool:
+    """True when a public snapshot contradicts a terminal raw state.
+
+    Exporter transient states (hands still left in the round) previously leaked
+    as phase=game_over; never treat such a minimal exporter snapshot as
+    terminal. Full BalatroBot RPC gamestates keep legacy behavior because many
+    fixtures report default hands_left on GAME_OVER. Missing fields preserve
+    compatibility.
+    """
+    if raw_state not in TERMINAL_RAW_STATES or not isinstance(snapshot, Mapping):
+        return False
+    snap_phase = snapshot.get("phase")
+    if isinstance(snap_phase, str) and snap_phase and snap_phase != "game_over":
+        return True
+    if raw_state == "GAME_OVER":
+        is_exporter_minimal = not (
+            isinstance(gamestate, Mapping)
+            and (
+                isinstance(gamestate.get("round"), Mapping)
+                or "round" in gamestate
+                or "blinds" in gamestate
+            )
+        )
+        if is_exporter_minimal:
+            hands_raw = snapshot.get("hands_left")
+            if hands_raw is not None and not isinstance(hands_raw, bool):
+                try:
+                    if int(hands_raw) > 0:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+    return False
+
+
 def is_terminal_gamestate(
     gamestate: Mapping[str, Any] | None,
     snapshot: Mapping[str, Any] | None = None,
 ) -> bool:
     """True only for actual terminal raw states (never MENU/UNKNOWN/stale won alone)."""
-    del snapshot
-    return raw_gamestate_state(gamestate) in TERMINAL_RAW_STATES
+    raw = raw_gamestate_state(gamestate)
+    if raw not in TERMINAL_RAW_STATES:
+        return False
+    return not _snapshot_rejects_terminal(raw, snapshot, gamestate)
 
 
 def terminal_outcome_for_gamestate(
@@ -227,6 +267,10 @@ def terminal_outcome_for_gamestate(
     ``'win'``.
     """
     raw = raw_gamestate_state(gamestate)
+    if raw not in TERMINAL_RAW_STATES:
+        return None
+    if _snapshot_rejects_terminal(raw, snapshot, gamestate):
+        return None
     if raw == "GAME_WON":
         return "win"
     if raw == "GAME_OVER":

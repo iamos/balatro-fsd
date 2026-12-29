@@ -73,6 +73,8 @@ param(
 
     [switch]$NoExporterFallbackBalatrobot,
 
+    [switch]$NoLiveOverlapPimc,
+
     [string]$Python = ""
 )
 
@@ -185,8 +187,13 @@ if ($StateSource -eq "exporter") {
     } else {
         $AgentArgs += "--exporter-fallback-balatrobot"
     }
+    # Exporter fsd_meta enables overlapped anytime PIMC by default on Win11;
+    # the agent degrades gracefully if the native AnytimePimcSession is absent.
+    if (-not $NoLiveOverlapPimc) {
+        $AgentArgs += "--live-overlap-pimc"
+    }
 }
 
-Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled state_source=$StateSource checkpoint=$Checkpoint"
+Write-Host "[win11] device=$ResolvedDevice url=$Url mode=$Mode timeout_s=$TimeoutS auto_restart=$AutoRestartEnabled repeat_last_run=$RepeatLastRunEnabled state_source=$StateSource live_overlap_pimc=$((($StateSource -eq 'exporter') -and (-not $NoLiveOverlapPimc))) checkpoint=$Checkpoint"
 & $Python -u @AgentArgs
 exit $LASTEXITCODE

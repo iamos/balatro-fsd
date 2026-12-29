@@ -381,11 +381,28 @@ class LiveLogRotator:
             self._size = 0
             self.deck = str(deck)
             self.stake = str(stake)
-            self._write_session_header()
+            if not self._write_session_header():
+                self._close_current_handle()
+                self.path = None
+                return None
             return path
+
+    def _remove_if_empty(self, path: Path | None) -> bool:
+        if path is None:
+            return False
+        try:
+            if path.parent != self.log_dir or not path.is_file():
+                return False
+            if path.stat().st_size != 0:
+                return False
+            path.unlink()
+            return True
+        except OSError:
+            return False
 
     def _close_current_handle(self) -> None:
         handle = self._handle
+        current_path = self.path
         self._handle = None
         self._size = 0
         self._session_started = False
@@ -398,6 +415,7 @@ class LiveLogRotator:
                 self._warn(
                     f"failed to close live log: {type(exc).__name__}: {exc}"
                 )
+        self._remove_if_empty(current_path)
 
     def end_run(self) -> None:
         """Finish the current run file (flush/close) while keeping usable."""
@@ -467,8 +485,18 @@ class LiveLogRotator:
             )
             return False
 
+    def _purge_zero_byte_entries(
+        self, entries: list[tuple[Path, int]]
+    ) -> list[tuple[Path, int]]:
+        kept: list[tuple[Path, int]] = []
+        for path, size in entries:
+            if size == 0 and self._safe_unlink(path):
+                continue
+            kept.append((path, size))
+        return kept
+
     def _cleanup_before_new_file(self) -> None:
-        remaining = self._list_managed_files(None)
+        remaining = self._purge_zero_byte_entries(self._list_managed_files(None))
         if not remaining:
             return
         # Reserve one slot for the new active file.
@@ -515,7 +543,7 @@ class LiveLogRotator:
 
     def _enforce_before_append(self, line_bytes: int) -> None:
         active = self.path
-        remaining = self._list_managed_files(active)
+        remaining = self._purge_zero_byte_entries(self._list_managed_files(active))
         while remaining and (1 + len(remaining)) > self.max_files:
             path, _size = remaining.pop(0)
             self._safe_unlink(path)
