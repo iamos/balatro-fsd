@@ -1282,18 +1282,18 @@ class PlayerViewAdapterTest(unittest.TestCase):
         _snap, mask = PlayerViewAdapter().translate(blind_view)
         self.assertTrue(mask["can_select_blind"])
         self.assertTrue(mask["can_skip_blind"])
-        self.assertTrue(mask["can_reroll_boss"])
+        # Retcon/Director's Cut canonical eligibility is not exposed live: BalatroBot
+        # v1.5.2 has no RerollBoss RPC endpoint, so the mask stays RPC-legal False.
+        self.assertFalse(mask["can_reroll_boss"])
         self.assertEqual(mask["sellable_joker_indices"], [])
-        self.assertEqual(mask["legal_action_count"], 3)
-        # Director's Cut one-time per ante.
+        self.assertEqual(mask["legal_action_count"], 2)
         blind_view["game"]["boss_rerolled"] = True
         _snap2, mask2 = PlayerViewAdapter().translate(blind_view)
         self.assertFalse(mask2["can_reroll_boss"])
         self.assertEqual(mask2["legal_action_count"], 2)
-        # Retcon allows unlimited rerolls; dollars below 10 blocks.
         blind_view["vouchers"] = ["v_retcon"]
         _snap3, mask3 = PlayerViewAdapter().translate(blind_view)
-        self.assertTrue(mask3["can_reroll_boss"])
+        self.assertFalse(mask3["can_reroll_boss"])
         blind_view["game"]["dollars"] = 9
         _snap4, mask4 = PlayerViewAdapter().translate(blind_view)
         self.assertFalse(mask4["can_reroll_boss"])
@@ -1301,7 +1301,9 @@ class PlayerViewAdapterTest(unittest.TestCase):
         blind_view["game"]["blind_on_deck"] = "Boss"
         _snap5, mask5 = PlayerViewAdapter().translate(blind_view)
         self.assertFalse(mask5["can_skip_blind"])
-        # Free rerolls permit Reroll without dollars; Negative joker buys at full slots.
+        self.assertEqual(mask5["legal_action_count"], 1)
+        # Free rerolls permit Reroll without dollars; Negative joker at full slots is
+        # vanilla-legal but balatrobot buy.lua rejects it, so the live mask excludes it.
         shop_view = copy.deepcopy(view)
         shop_view["game"]["dollars"] = 0
         shop_view["current_round"]["free_rerolls"] = 1
@@ -1323,7 +1325,7 @@ class PlayerViewAdapterTest(unittest.TestCase):
         neg_shop = copy.deepcopy(shop_view)
         neg_shop["shop"]["jokers"][1]["edition"] = "negative"
         _snap7, mask7 = PlayerViewAdapter().translate(neg_shop)
-        self.assertIn(1, mask7["buyable_shop_indices"])
+        self.assertNotIn(1, mask7["buyable_shop_indices"])
 
     @staticmethod
     def _pv_card(
@@ -1497,7 +1499,8 @@ class PlayerViewAdapterTest(unittest.TestCase):
             consumable_slots=4,
         )
         _s, mask = adapter.translate(view)
-        self.assertEqual(mask["usable_consumable_indices"], [3])
+        # Aura is excluded from live use (balatrobot use lacks max_highlighted).
+        self.assertEqual(mask["usable_consumable_indices"], [])
 
         hand_ed = self._pv_hand(3, edition="foil")
         view_ed = self._pv_view(
@@ -1537,7 +1540,8 @@ class PlayerViewAdapterTest(unittest.TestCase):
             _s, m = adapter.translate(v)
             self.assertEqual(m["usable_consumable_indices"], expected)
 
-        # Shop BuyAndUse: full 5/5 blocks Judgement; Ankh (check_use=false) and planets allowed.
+        # Shop BuyAndUse: full 5/5 blocks Judgement and Ankh (use.lua check_use);
+        # planets and Emperor stay legal.
         shop_view = self._pv_view(
             phase="shop",
             hand=[],
@@ -1558,7 +1562,7 @@ class PlayerViewAdapterTest(unittest.TestCase):
         self.assertEqual(validate_player_view(shop_view), [])
         _ss, shop_mask = adapter.translate(shop_view)
         self.assertEqual(
-            [c["index"] for c in shop_mask["buy_and_use_choices"]], [0, 2, 3]
+            [c["index"] for c in shop_mask["buy_and_use_choices"]], [2, 3]
         )
 
         # Pack picks: full slots block Ankh/Judgement; Aura needs an editionless target.

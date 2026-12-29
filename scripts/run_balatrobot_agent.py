@@ -6986,6 +6986,10 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                             break
+                    # Multi-command actions (BuyAndUse = [buy, use]) must stop
+                    # before executing any later RPC command once a command fails.
+                    if refusal_error is not None or transport_error is not None:
+                        break
                 _set_hud_busy_status(None)
                 action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
                 _anomaly_call(

@@ -1933,7 +1933,8 @@ class StateTranslatorUnitTest(unittest.TestCase):
             cons("c_aura", 4, "SPECTRAL"),
         ]
 
-        # All jokers editioned: Ectoplasm/Hex/Wheel illegal, Aura legal (editionless hand).
+        # All jokers editioned: Ectoplasm/Hex/Wheel illegal; Aura is also masked out
+        # because balatrobot `use` never highlights Aura's hand target.
         gs = _base_gamestate(
             state="SELECTING_HAND",
             hand=hand,
@@ -1943,7 +1944,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
             consumable_limit=4,
         )
         _snap, mask = self.translator.translate(gs)
-        self.assertEqual(mask["usable_consumable_indices"], [3])
+        self.assertEqual(mask["usable_consumable_indices"], [])
 
         # All hand cards editioned: Aura has no valid target either.
         gs_ed_hand = _base_gamestate(
@@ -1970,8 +1971,9 @@ class StateTranslatorUnitTest(unittest.TestCase):
         _snap, mask_mixed = self.translator.translate(gs_mixed)
         self.assertEqual(mask_mixed["usable_consumable_indices"], [0, 1, 2])
 
-        # Pointer card-target metadata stays inactive for forbidden/illegal slot 0 while
-        # legal Aura/Strength carry target metadata; Planets stay target-less.
+        # Pointer card-target metadata stays inactive for forbidden/illegal slots while
+        # legal Strength carries target metadata; Planets stay target-less and Aura is
+        # excluded from `use`.
         mixed_cons = [
             cons("c_judgement", 1, "TAROT"),
             cons("c_pluto", 2, "PLANET"),
@@ -1987,11 +1989,11 @@ class StateTranslatorUnitTest(unittest.TestCase):
             consumable_limit=4,
         )
         snap_meta, mask_meta = self.translator.translate(gs_meta)
-        self.assertEqual(mask_meta["usable_consumable_indices"], [1, 2, 3])
+        self.assertEqual(mask_meta["usable_consumable_indices"], [1, 3])
         meta = build_pointer_card_metadata(snap_meta, mask_meta)
-        self.assertEqual(meta["card_active"][:4], [0, 0, 1, 1])
-        self.assertEqual(meta["card_min"][2:4], [1, 1])
-        self.assertEqual(meta["card_max"][2:4], [1, 2])
+        self.assertEqual(meta["card_active"][:4], [0, 0, 0, 1])
+        self.assertEqual(meta["card_min"][3:4], [1])
+        self.assertEqual(meta["card_max"][3:4], [2])
 
         # Target-less spectral cards need hand size > 1 and are selecting_hand/pack only.
         familiar = [cons("c_familiar", 1, "SPECTRAL")]
@@ -2052,11 +2054,13 @@ class StateTranslatorUnitTest(unittest.TestCase):
             consumable_limit=2,
         )
         _snap, shop_mask = self.translator.translate(shop_gs)
+        # Ankh at 5/5 fails use.lua check_use; Judgement has no joker room.
         self.assertEqual(
-            [c["index"] for c in shop_mask["buy_and_use_choices"]], [0, 2, 3]
+            [c["index"] for c in shop_mask["buy_and_use_choices"]], [2, 3]
         )
 
-        # Negative shop Joker is buyable at 5/5 full slots.
+        # Negative shop Joker is vanilla-legal at 5/5, but balatrobot buy.lua rejects
+        # any Joker purchase at full slots (no Negative exception), so mask it out.
         neg_shop_joker = cons("j_joker", 1, "JOKER")
         neg_shop_joker["modifier"] = {"edition": "NEGATIVE"}
         neg_shop = _base_gamestate(
@@ -2070,7 +2074,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
             consumable_limit=2,
         )
         _ns, neg_shop_mask = self.translator.translate(neg_shop)
-        self.assertEqual(neg_shop_mask["buyable_shop_indices"], [0])
+        self.assertEqual(neg_shop_mask["buyable_shop_indices"], [])
 
         pack_cards = [
             cons("c_ankh", 1, "SPECTRAL"),
@@ -2316,7 +2320,7 @@ class ActionTranslatorUnitTest(unittest.TestCase):
             (["PlayHand", [0, 1, 2, 3, 4, 5]], mask, IllegalActionError),
             (["Discard", [-1]], mask, IllegalActionError),
             (["BuyCard", 0], mask, IllegalActionError),
-            (["RerollBoss"], mask, UnsupportedActionError),
+            (["RerollBoss"], mask, IllegalActionError),
             (["NotARealAction", 0], mask, UnsupportedActionError),
             ({"macro": "PlayHand", "subset_mask": -1}, mask, IllegalActionError),
         ):
@@ -3478,6 +3482,82 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         assert commands is not None
         self.assertEqual(commands[0].method, "next_round")
         self.assertIn("RerollBoss", note or "")
+
+    def test_buy_and_use_partial_failure_never_executes_second_command(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.schema import ActionDecision, OperationMode
+        from balatro_fsd.strategy import rl_policy as rl_policy_mod
+
+        cli = _load_cli_module()
+        shop_gs = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            jokers=[],
+            consumables=[],
+            shop=[_consumable_pluto(sort_id=941)],
+            money=10,
+        )
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            calls.append((method, dict(params)))
+            if method in ("health", "gamestate"):
+                return shop_gs if method == "gamestate" else {"status": "ok"}
+            if method == "buy":
+                raise _MockRPCError(-32003, "buy refused", "NOT_ALLOWED")
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+        orig_decide = rl_policy_mod.TokenTransformerPolicy.decide
+
+        def forced_decide(
+            self: Any, snapshot: dict[str, Any], mask: dict[str, Any], *args: Any, **kwargs: Any
+        ) -> ActionDecision:
+            if snapshot.get("phase") == "shop":
+                self.last_card_target_info = {}
+                self.last_reroll_guard_info = {}
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["BuyAndUse", 0, None],
+                    proposals=[],
+                )
+            return orig_decide(self, snapshot, mask, *args, **kwargs)
+
+        with (
+            mock.patch.object(
+                rl_policy_mod.TokenTransformerPolicy, "decide", forced_decide
+            ),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.run_agent(
+                [
+                    "--checkpoint",
+                    str(self.ckpt_path),
+                    "--url",
+                    server.url,
+                    "--device",
+                    "cpu",
+                    "--mode",
+                    "auto",
+                    "--delay-ms",
+                    "0",
+                    "--max-steps",
+                    "1",
+                    "--timeout-s",
+                    "2.0",
+                ]
+            )
+        self.assertEqual(code, 0)
+        methods = [method for method, _params in calls]
+        self.assertIn("buy", methods)
+        self.assertNotIn("use", methods, methods)
+        buy_params = [params for method, params in calls if method == "buy"]
+        self.assertEqual(buy_params, [{"card": 0}])
 
     def test_empty_pack_select_safe_plan_never_returns_skip_pack(self) -> None:
         from balatro_fsd.schema import ActionDecision, ActionProposal, OperationMode

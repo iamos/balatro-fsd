@@ -15,9 +15,13 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from balatro_fsd.bridge.balatrobot_adapter import (
+    REROLL_BOSS_RPC_SUPPORTED,
+    can_reroll_boss_public,
+    pack_skip_legal,
+)
 from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_NAME, CENTER_KEY_TO_SET
 from balatro_fsd.bridge.protocol import (
-    ACTIVE_PHASES,
     PLAYER_VIEW_FORMAT,
     PLAYER_VIEW_PHASES,
     as_list as _as_list,
@@ -1166,7 +1170,7 @@ def _consumable_usable(
     if for_pack:
         if phase != "pack_opening":
             return False
-    elif phase not in ACTIVE_PHASES:
+    elif phase not in ("selecting_hand", "shop"):
         return False
     if key in ALWAYS_USABLE_CONSUMABLES:
         return True
@@ -1179,17 +1183,13 @@ def _consumable_usable(
             return False
         return True
     if key == "c_aura":
-        if phase == "selecting_hand":
-            pass
-        elif for_pack:
-            if phase != "pack_opening" or not pack_allows_hand_targets:
-                return False
-        elif phase == "pack_opening":
-            if not pack_allows_hand_targets:
-                return False
-        else:
+        # balatrobot `use` never highlights a target for Aura (its config has no
+        # `max_highlighted`); only pack selection special-cases Aura.
+        if not for_pack:
             return False
-        return has_valid_target_selection(snapshot, item, for_pack=for_pack)
+        if phase != "pack_opening" or not pack_allows_hand_targets:
+            return False
+        return has_valid_target_selection(snapshot, item, for_pack=True)
     if key in ("c_ectoplasm", "c_hex"):
         return _joker_editionless(jokers)
     if key in ("c_emperor", "c_high_priestess"):
@@ -1598,17 +1598,13 @@ class PlayerViewAdapter:
             phase == "blind_select"
             and snapshot.get("blind_on_deck") != "Boss"
         )
-        can_reroll_boss = (
-            phase == "blind_select"
-            and spendable >= 10
-            and (
-                "v_retcon" in used_vouchers
-                or (
-                    "v_directors_cut" in used_vouchers
-                    and not _to_bool(game.get("boss_rerolled"), False)
-                )
-            )
-        )
+        can_reroll_boss = can_reroll_boss_public(
+            phase=phase,
+            dollars=dollars,
+            bankrupt_at=bankrupt_at,
+            used_vouchers=used_vouchers,
+            boss_rerolled=_to_bool(game.get("boss_rerolled"), False),
+        ) and REROLL_BOSS_RPC_SUPPORTED
         can_play_hand = phase == "selecting_hand" and len(hand) > 0 and snapshot["hands_left"] > 0
         can_discard = (
             phase == "selecting_hand"
@@ -1632,18 +1628,17 @@ class PlayerViewAdapter:
                 if not spend_ok(cost):
                     continue
                 set_name = _to_str(item.get("set"), "")
-                negative = _to_str(item.get("edition"), "").lower() == "negative"
-                extra = 1 if negative else 0
                 fits = False
                 if set_name in ("Voucher", "Enhanced", "Default"):
                     fits = True
                 elif set_name == "Joker":
-                    fits = len(jokers) < joker_limit + extra
+                    # balatrobot buy.lua has no Negative full-slot exception.
+                    fits = len(jokers) < joker_limit
                 elif set_name in CONSUMABLE_SETS:
-                    fits = len(consumables) < consumable_limit + extra
+                    fits = len(consumables) < consumable_limit
                 if fits:
                     buyable_shop_indices.append(int(item["index"]))
-                if set_name in CONSUMABLE_SETS:
+                if fits and set_name in CONSUMABLE_SETS:
                     raw_card = (
                         _as_mapping(raw_shop_items[pos])
                         if pos < len(raw_shop_items)
@@ -1656,7 +1651,7 @@ class PlayerViewAdapter:
                         view,
                         phase,
                         for_pack=False,
-                        check_use=False,
+                        check_use=True,
                         in_consumables=False,
                     ):
                         buy_and_use_choices.append(
@@ -1674,7 +1669,9 @@ class PlayerViewAdapter:
             if spend_ok(_to_int(item.get("cost"), 0))
         ]
 
-        if phase in ACTIVE_PHASES:
+        # balatrobot `sell`/`use` require SELECTING_HAND or SHOP; live masks follow
+        # the RPC gate so no mask-legal action becomes an Illegal/Unsupported drop.
+        if phase in ("selecting_hand", "shop"):
             sellable_joker_indices = []
             for pos, j in enumerate(jokers):
                 raw = _as_mapping(raw_jokers[pos]) if pos < len(raw_jokers) else {}
@@ -1703,7 +1700,7 @@ class PlayerViewAdapter:
 
         usable_consumable_indices: list[int] = []
         usable_consumable_choices: list[dict[str, Any]] = []
-        if phase in ACTIVE_PHASES:
+        if phase in ("selecting_hand", "shop"):
             for pos, cons in enumerate(consumables):
                 raw_card = (
                     _as_mapping(raw_consumables[pos])
@@ -1749,23 +1746,20 @@ class PlayerViewAdapter:
                     ):
                         continue
                 elif set_name == "Joker":
-                    negative = _to_str(card.get("edition"), "").lower() == "negative"
-                    if not negative and len(jokers) >= joker_limit:
+                    # balatrobot pack.lua refuses any Joker pick at full slots
+                    # (no Negative exception in v1.5.2).
+                    if len(jokers) >= joker_limit:
                         continue
                 idx = int(card["index"])
                 pickable_pack_indices.append(idx)
                 pickable_pack_choices.append({"index": idx, "targets": None})
 
         pack_kind = _to_str(raw_pack.get("kind"), "") if raw_pack else ""
-        if phase == "pack_opening" and pack_cards:
-            if pack_kind in ("Celestial", "Standard", "Buffoon") or len(hand) > 0:
-                can_skip_pack = True
-            elif pack_kind == "":
-                can_skip_pack = True
-            else:
-                can_skip_pack = _to_int(snapshot.get("hand_size"), 8) <= 0
-        else:
-            can_skip_pack = False
+        can_skip_pack = (
+            phase == "pack_opening"
+            and bool(pack_cards)
+            and pack_skip_legal(snapshot, pack_kind=pack_kind)
+        )
 
         legal_count = 0
         if can_select_blind:
@@ -1799,7 +1793,8 @@ class PlayerViewAdapter:
         legal_count += len(sellable_joker_indices)
         legal_count += len(sellable_consumable_indices)
         legal_count += len(usable_consumable_choices)
-        if phase in ACTIVE_PHASES:
+        # balatrobot `rearrange` (joker swaps) requires SELECTING_HAND/SHOP/BOOSTER.
+        if phase in ("selecting_hand", "shop", "pack_opening"):
             legal_count += self._joker_swap_count(view)
 
         return {
