@@ -2113,6 +2113,7 @@ local function build_game(g, phase)
         out.blind_on_deck = JSON_NULL
     end
     out.boss_rerolled = rr.boss_rerolled == true
+    out.shop_free = game.shop_free == true
     return out
 end
 
