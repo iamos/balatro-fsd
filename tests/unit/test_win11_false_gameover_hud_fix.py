@@ -506,7 +506,24 @@ class ExporterTransientPhaseFixTest(unittest.TestCase):
                 blind=blind if phase == "selecting_hand" else None,
                 deck=[],
             )
-            lua.globals().G = _lua_table(lua, g)
+            if phase == "blind_select":
+                game = g.setdefault("GAME", {})
+                game["blind_on_deck"] = "Small"
+                rr = game.setdefault("round_resets", {})
+                rr["blind_states"] = {"Small": "Select"}
+            g_tbl = _lua_table(lua, g)
+            if phase == "blind_select":
+                from tests.unit.test_action_barrier_fsm import _attach_blind_pane
+
+                _attach_blind_pane(
+                    lua,
+                    g_tbl,
+                    "Small",
+                    has_select_button=True,
+                    has_skip_button=True,
+                    has_tag_node=True,
+                )
+            lua.globals().G = g_tbl
             return json.loads(exporter.export_json())
 
         def false_transient(template: dict[str, Any], hands_left: int) -> dict[str, Any]:
