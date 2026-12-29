@@ -72,7 +72,7 @@ fn reset_queue_uses_explicit_seed_and_stake() {
     env.reset_queue
         .lock()
         .unwrap()
-        .push_back(("QUEUED_SEED".to_string(), 7));
+        .push_back(ResetTask::new("QUEUED_SEED", 7));
     env.reset(None).unwrap();
     assert_eq!(env.current_run_seed, "QUEUED_SEED");
     assert_eq!(env.current_stake, 7);
@@ -81,10 +81,215 @@ fn reset_queue_uses_explicit_seed_and_stake() {
     env.reset_queue
         .lock()
         .unwrap()
-        .push_back(("UNUSED".to_string(), 5));
+        .push_back(ResetTask::new("UNUSED", 5));
     env.reset(Some(4)).unwrap();
     assert_eq!(env.current_run_seed, "Q_4");
     assert_eq!(env.reset_queue.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn deck_mixture_sampling_is_deterministic_weighted_and_default_red_compatible() {
+    let mut env = HybridEnvCore::new_with_back_fdr_and_decks(
+        1,
+        Vec::new(),
+        "HYBRID_DECKMIX_".to_string(),
+        200,
+        "v2",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+        Some(centers::B_RED),
+        FdrConfig::default(),
+        vec![
+            (centers::B_RED, 0.30),
+            (centers::B_BLUE, 0.10),
+            (centers::B_PLASMA, 0.60),
+        ],
+    )
+    .expect("deck mixture env");
+    let mut counts = std::collections::BTreeMap::new();
+    for i in 0..1000 {
+        let seed = format!("DECKMIX_SEED_{i}");
+        let deck = env.sample_deck(&seed);
+        assert_eq!(
+            deck,
+            env.sample_deck(&seed),
+            "deck sampling must be deterministic"
+        );
+        *counts.entry(deck).or_insert(0usize) += 1;
+    }
+    assert_eq!(counts.len(), 3, "all decks in mixture must be sampled");
+    assert!(
+        *counts.get(&centers::B_PLASMA).unwrap_or(&0) > *counts.get(&centers::B_RED).unwrap_or(&0)
+    );
+    assert!(
+        *counts.get(&centers::B_RED).unwrap_or(&0) > *counts.get(&centers::B_BLUE).unwrap_or(&0)
+    );
+
+    // Reset uses the deterministic seed-hash deck selection.
+    env.reset(Some(123)).expect("reset with deck mixture");
+    let expected = env.sample_deck("HYBRID_DECKMIX_123");
+    assert_eq!(env.current_back, expected);
+    let game = env.game.as_ref().expect("game");
+    assert_eq!(game.gs.back, expected);
+    assert_eq!(env.snapshot.back, expected.key());
+
+    // Empty mixture is 100% identical to the legacy fixed `back` path.
+    let mut fixed = HybridEnvCore::new_with_back(
+        1,
+        Vec::new(),
+        "HYBRID_DECKFIX_".to_string(),
+        200,
+        "v2",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+        None,
+    )
+    .expect("fixed deck env");
+    assert_eq!(fixed.sample_deck("ANY"), centers::B_RED);
+    assert_eq!(fixed.sample_deck("ANY"), fixed.back);
+    fixed.reset(Some(7)).expect("fixed reset");
+    assert_eq!(fixed.current_back, centers::B_RED);
+    assert_eq!(fixed.snapshot.back, "b_red");
+    assert_eq!(fixed.deck_telemetry(), None);
+
+    // Parse helper rejects unknown/challenge decks and filters non-positive weights.
+    let parsed = parse_deck_mixture(vec![
+        ("b_red".to_string(), 0.25),
+        ("B_PLASMA".to_string(), 0.75),
+        ("b_blue".to_string(), 0.0),
+        ("b_magic".to_string(), f64::NAN),
+    ])
+    .expect("parse mixture");
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].0, centers::B_RED);
+    assert_eq!(parsed[1].0, centers::B_PLASMA);
+    assert!(parse_deck_mixture(vec![("b_challenge".to_string(), 1.0)]).is_err());
+    assert!(parse_deck_mixture(vec![("not_a_deck".to_string(), 1.0)]).is_err());
+}
+
+#[test]
+fn reset_queue_supports_optional_deck_and_preserves_seed_stake_semantics() {
+    let mut env = HybridEnvCore::new_with_back_fdr_and_decks(
+        1,
+        Vec::new(),
+        "Q_DECK_".to_string(),
+        100,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+        Some(centers::B_RED),
+        FdrConfig::default(),
+        vec![(centers::B_RED, 0.5), (centers::B_BLUE, 0.5)],
+    )
+    .expect("env");
+    env.reset_queue
+        .lock()
+        .unwrap()
+        .push_back(ResetTask::with_deck(
+            "QUEUED_DECK_SEED",
+            6,
+            Some(centers::B_PLASMA),
+        ));
+    env.reset(None).expect("queued reset with deck");
+    assert_eq!(env.current_run_seed, "QUEUED_DECK_SEED");
+    assert_eq!(env.current_stake, 6);
+    assert_eq!(env.current_back, centers::B_PLASMA);
+    assert_eq!(env.snapshot.back, "b_plasma");
+    assert_eq!(env.game.as_ref().unwrap().gs.back, centers::B_PLASMA);
+    assert!(env.reset_queue.lock().unwrap().is_empty());
+
+    // Deck None resolves deterministically from the run seed (mixture or fixed back).
+    env.reset_queue
+        .lock()
+        .unwrap()
+        .push_back(ResetTask::new("QUEUED_NODECK_SEED", 5));
+    env.reset(None).expect("queued reset without deck");
+    assert_eq!(env.current_run_seed, "QUEUED_NODECK_SEED");
+    assert_eq!(env.current_stake, 5);
+    assert_eq!(env.current_back, env.sample_deck("QUEUED_NODECK_SEED"));
+    assert_eq!(env.snapshot.back, env.current_back.key());
+    assert!(env.reset_queue.lock().unwrap().is_empty());
+}
+
+#[test]
+fn step_outcome_and_steering_emit_deck_by_deck_stake_only_when_non_legacy() {
+    // Non-default deck/mixture emits deck + by_deck_stake metadata.
+    let mut env = HybridEnvCore::new_with_back_fdr_and_decks(
+        1,
+        Vec::new(),
+        "OUT_DECK_".to_string(),
+        0,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+        Some(centers::B_RED),
+        FdrConfig::default(),
+        vec![(centers::B_PLASMA, 1.0)],
+    )
+    .expect("env");
+    env.reset(Some(0)).expect("reset");
+    let out = env.step(0, false).expect("step");
+    assert!(out.truncated, "max_steps=0 truncates after one step");
+    assert_eq!(out.episode_deck.as_deref(), Some("b_plasma"));
+    assert!(out.steering.is_some());
+
+    // Legacy default b_red single-deck run keeps metadata serialization unchanged.
+    let mut legacy = HybridEnvCore::new(
+        1,
+        Vec::new(),
+        "OUT_LEGACY_".to_string(),
+        0,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+    )
+    .expect("legacy env");
+    legacy.reset(Some(0)).expect("reset");
+    let legacy_out = legacy.step(0, false).expect("step");
+    assert!(legacy_out.truncated);
+    assert_eq!(legacy_out.episode_deck, None);
+    let legacy_ep = legacy_out.steering.as_ref().expect("steering");
+    assert_eq!(legacy_ep.deck, None);
+
+    let mut metrics = SteeringMetrics::default();
+    metrics.observe(legacy_ep);
+    let json_legacy = metrics.to_json();
+    assert!(
+        json_legacy.get("by_deck_stake").is_none(),
+        "legacy default steering JSON must not gain empty new keys"
+    );
+
+    let ep = out.steering.as_ref().expect("steering");
+    metrics.observe(ep);
+    let value = metrics.to_json();
+    let bucket = &value["by_deck_stake"]["b_plasma:s1"];
+    assert_eq!(bucket["deck"], "b_plasma");
+    assert_eq!(bucket["stake"], 1);
+    assert_eq!(bucket["episodes"], 1);
+    assert_eq!(bucket["wins"], 0);
+    assert_eq!(bucket["losses"], 0);
+    assert_eq!(bucket["truncated"], 1);
+    assert_eq!(bucket["death_ante_buckets"]["ante_1_3"], 0);
 }
 
 #[test]
@@ -628,6 +833,7 @@ fn ante8_boss_defeat_enqueues_fdr_snapshot_instead_of_discarding_as_win() {
         max_ante: 5,
         ring_cap: 8,
         max_replays: 2,
+        weighted_selection: false,
     };
     let mut env = fdr_test_env(cfg, false);
     let _ = env.step(0, false).expect("select blind");
@@ -2105,6 +2311,7 @@ fn fdr_captures_at_blind_start_enqueues_on_loss_restores_and_expires() {
         max_ante: 5,
         ring_cap: 8,
         max_replays: 2,
+        weighted_selection: false,
     };
     let mut env = fdr_test_env(cfg, false);
     assert_eq!(env.fdr_pending_ante(), None);
@@ -2175,6 +2382,7 @@ fn fdr_corrupt_snapshot_normal_reset_falls_back_fresh_without_retry_loop() {
         max_ante: 5,
         ring_cap: 4,
         max_replays: 4,
+        weighted_selection: false,
     };
     let mut env = fdr_test_env(cfg, false);
     inject_corrupt_fdr_snapshot(&mut env, 2);
@@ -2211,6 +2419,7 @@ fn fdr_corrupt_snapshot_step_auto_reset_falls_back_fresh_without_err() {
         max_ante: 5,
         ring_cap: 4,
         max_replays: 4,
+        weighted_selection: false,
     };
     let mut env = fdr_test_env(cfg, false);
     let out_select = env.step(0, false).expect("select blind");
@@ -2257,6 +2466,7 @@ fn fdr_corrupt_snapshot_queued_reset_path_completes_and_discards_next_eligible_r
         max_ante: 5,
         ring_cap: 4,
         max_replays: 4,
+        weighted_selection: false,
     };
     let mut env = fdr_test_env(cfg, false);
     inject_corrupt_fdr_snapshot(&mut env, 2);
@@ -2264,7 +2474,7 @@ fn fdr_corrupt_snapshot_queued_reset_path_completes_and_discards_next_eligible_r
     env.reset_queue
         .lock()
         .unwrap()
-        .push_back((queued_seed.clone(), 6));
+        .push_back(ResetTask::new(queued_seed.clone(), 6));
 
     // queued_before path through the vec-pool reset guard must not return Err/PyValueError.
     let panicked = vec_pool::reset_env_guarded(&mut env, true)
@@ -2331,6 +2541,7 @@ fn fdr_discards_pending_on_win_and_default_off_has_zero_state() {
         max_ante: 5,
         ring_cap: 8,
         max_replays: 2,
+        weighted_selection: false,
     };
     let mut env = fdr_test_env(cfg, true);
     let _ = env.step(0, false).expect("select blind");
@@ -2356,6 +2567,7 @@ fn vec_env_fdr_shares_config_and_ring_stats() {
         max_ante: 5,
         ring_cap: 4,
         max_replays: 2,
+        weighted_selection: false,
     };
     let mut core = HybridVecEnvCore::new_with_back_fdr(
         2,
@@ -2397,6 +2609,64 @@ fn vec_env_fdr_shares_config_and_ring_stats() {
     assert_eq!(stats["ring_cap"], 4);
     assert_eq!(stats["max_replays"], 2);
     assert!(stats["ring_len"].as_u64().unwrap() <= 4);
+}
+
+#[test]
+fn vec_env_fdr_set_priority_and_deck_mixture_metadata() {
+    let cfg = FdrConfig {
+        mix_ratio: 1.0,
+        min_ante: 1,
+        max_ante: 8,
+        ring_cap: 4,
+        max_replays: 4,
+        weighted_selection: true,
+    };
+    let mut core = HybridVecEnvCore::new_with_back_fdr_and_deck_mixture(
+        1,
+        1,
+        1,
+        Vec::new(),
+        "DECK_VEC_FDR_".to_string(),
+        200,
+        "pure_win",
+        RewardConfig::default(),
+        Vec::new(),
+        NUM_MACRO_ACTIONS,
+        false,
+        false,
+        TokenVersion::V9AllDeck,
+        Some(centers::B_RED),
+        cfg,
+        vec![(centers::B_RED, 0.5), (centers::B_BLUE, 0.5)],
+    )
+    .expect("vec core");
+    {
+        let ring = core.fdr_ring.as_ref().expect("fdr ring");
+        let mut g = Game::new_run(&RunSpec {
+            back: centers::B_BLUE,
+            stake: 1,
+            seed: "DECK_VEC_FDR_GAME".to_string(),
+            challenge: None,
+        })
+        .expect("game");
+        g.step(&Action::SelectBlind).expect("select blind");
+        let snap = balatro_core::public_reseed::PublicSnapshot::capture_default(&g);
+        lock_unpoisoned(ring).push_with_deck(snap, 2, Some(centers::B_BLUE));
+    }
+    assert_eq!(
+        core.set_fdr_priority(5.0, Some(centers::B_BLUE)).unwrap(),
+        1
+    );
+    assert_eq!(
+        core.set_fdr_priority(2.0, Some(centers::B_PLASMA)).unwrap(),
+        0
+    );
+    let stats: Value = serde_json::from_str(&core.fdr_stats_json()).expect("stats json");
+    assert_eq!(stats["weighted_selection"], true);
+    assert_eq!(stats["ring_by_deck"]["b_blue"], 1);
+    assert_eq!(stats["deck_priorities"]["b_blue"], 5.0);
+    assert_eq!(stats["deck_priorities"]["b_plasma"], 2.0);
+    assert!(core.set_fdr_priority(f64::NAN, None).is_err());
 }
 
 #[test]
@@ -2472,7 +2742,7 @@ fn test_step_env_guarded_consumes_pending_reset_queue_on_panic() {
     env.reset_queue
         .lock()
         .unwrap()
-        .push_back((queued_seed.clone(), 6));
+        .push_back(ResetTask::new(queued_seed.clone(), 6));
 
     let out = vec_pool::step_env_guarded(&mut env, |_| panic!("synthetic upstream panic"))
         .expect("guarded step must recover");
@@ -2924,7 +3194,7 @@ fn test_reset_queue_preserved_when_reset_panics_after_peek() {
     env.reset_queue
         .lock()
         .unwrap()
-        .push_back(("PLR_KEEP_ME".to_string(), 6));
+        .push_back(ResetTask::new("PLR_KEEP_ME", 6));
 
     env.panic_after_queue_peek = true;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.reset(None)));
@@ -2933,8 +3203,8 @@ fn test_reset_queue_preserved_when_reset_panics_after_peek() {
         let queue = env.reset_queue.lock().unwrap();
         assert_eq!(queue.len(), 1, "queued PLR task must survive reset panic");
         assert_eq!(
-            queue.front().map(|(seed, stake)| (seed.as_str(), *stake)),
-            Some(("PLR_KEEP_ME", 6))
+            queue.front().map(|t| (t.seed.as_str(), t.stake, t.deck)),
+            Some(("PLR_KEEP_ME", 6, None))
         );
     }
 
@@ -2964,7 +3234,7 @@ fn test_step_env_guarded_clears_state_and_preserves_queue_if_attempt0_reset_pani
     env.reset_queue
         .lock()
         .unwrap()
-        .push_back(("PLR_SURVIVES".to_string(), 5));
+        .push_back(ResetTask::new("PLR_SURVIVES", 5));
 
     env.panic_after_queue_peek = true;
     let result = vec_pool::step_env_guarded(&mut env, |_| panic!("synthetic step panic"));
@@ -2977,8 +3247,8 @@ fn test_step_env_guarded_clears_state_and_preserves_queue_if_attempt0_reset_pani
         let queue = env.reset_queue.lock().unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(
-            queue.front().map(|(seed, stake)| (seed.as_str(), *stake)),
-            Some(("PLR_SURVIVES", 5))
+            queue.front().map(|t| (t.seed.as_str(), t.stake, t.deck)),
+            Some(("PLR_SURVIVES", 5, None))
         );
     }
 

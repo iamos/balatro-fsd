@@ -223,6 +223,9 @@ pub struct StepOutcome {
     pub episode_seed: Option<String>,
     /// Exact stake of the episode that just ended (training infra telemetry only).
     pub episode_stake: u8,
+    /// Exact deck key of the episode that just ended (training infra telemetry only).
+    /// `None` for legacy default single-`b_red` runs to keep serialized metadata unchanged.
+    pub episode_deck: Option<String>,
     /// True when the current episode was started from an FDR snapshot restore.
     pub is_fdr_restart: bool,
     /// Ante of the restored FDR snapshot (0 when not an FDR restart).
@@ -257,12 +260,60 @@ pub fn parse_deck_back(key: &str) -> Result<CenterId, String> {
     Ok(id)
 }
 
+/// Parse a `(deck_key, weight)` mixture into `(CenterId, weight)` pairs.
+///
+/// Unknown or unsupported deck keys are rejected. Non-finite / non-positive weights are
+/// filtered out exactly like `stake_mixture`; an empty result preserves the fixed `back`.
+pub fn parse_deck_mixture(entries: Vec<(String, f64)>) -> Result<Vec<(CenterId, f64)>, String> {
+    let mut out = Vec::with_capacity(entries.len());
+    for (key, weight) in entries {
+        let id = parse_deck_back(&key)?;
+        if weight.is_finite() && weight > 0.0 {
+            out.push((id, weight));
+        }
+    }
+    Ok(out)
+}
+
+/// Pure training-infrastructure reset request queued for PLR-style replay.
+/// `deck = None` preserves legacy behavior (sample deterministically from the run seed,
+/// which resolves to `back` when `deck_mixture` is empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResetTask {
+    pub seed: String,
+    pub stake: u8,
+    pub deck: Option<CenterId>,
+}
+
+impl ResetTask {
+    pub fn new(seed: impl Into<String>, stake: u8) -> Self {
+        Self {
+            seed: seed.into(),
+            stake,
+            deck: None,
+        }
+    }
+
+    pub fn with_deck(seed: impl Into<String>, stake: u8, deck: Option<CenterId>) -> Self {
+        Self {
+            seed: seed.into(),
+            stake,
+            deck,
+        }
+    }
+}
+
 pub struct HybridEnvCore {
     pub(super) stake: u8,
     /// `(stake, weight)` mixture; empty = always use fixed `stake`.
     pub(super) stake_mixture: Vec<(u8, f64)>,
     pub(super) current_stake: u8,
+    /// Fixed/default deck back. Preserved bit-exact when `deck_mixture` is empty.
     pub(super) back: CenterId,
+    /// `(deck, weight)` mixture; empty = always use fixed `back`.
+    pub(super) deck_mixture: Vec<(CenterId, f64)>,
+    /// Deck sampled/selected for the current episode.
+    pub(super) current_back: CenterId,
     pub(super) seed_prefix: String,
     pub(super) max_steps: usize,
     pub(super) stop_on_win: bool,
@@ -276,8 +327,8 @@ pub struct HybridEnvCore {
     pub(super) reward_config: RewardConfig,
     pub(super) hard_seeds: Vec<String>,
     pub(super) hard_seed_offset: usize,
-    /// Pure training-infrastructure FIFO of explicit `(run_seed, stake)` reset requests.
-    pub(super) reset_queue: Arc<Mutex<VecDeque<(String, u8)>>>,
+    /// Pure training-infrastructure FIFO of explicit `(run_seed, stake, deck?)` reset requests.
+    pub(super) reset_queue: Arc<Mutex<VecDeque<ResetTask>>>,
     pub(super) current_run_seed: String,
     pub(super) num_macro_actions: usize,
     /// Rust-internal Failure-Driven Restart runtime (`None` = OFF, zero-allocation hot path).
@@ -418,6 +469,41 @@ impl HybridEnvCore {
         back: Option<CenterId>,
         fdr_config: FdrConfig,
     ) -> Result<Self, String> {
+        Self::new_with_back_fdr_and_decks(
+            stake,
+            stake_mixture,
+            seed_prefix,
+            max_steps,
+            reward_mode,
+            reward_config,
+            hard_seeds,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            back,
+            fdr_config,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_back_fdr_and_decks(
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+        fdr_config: FdrConfig,
+        deck_mixture: Vec<(CenterId, f64)>,
+    ) -> Result<Self, String> {
         Self::new_with_back_fdr_shared(
             stake,
             stake_mixture,
@@ -433,6 +519,7 @@ impl HybridEnvCore {
             back,
             fdr_config,
             None,
+            deck_mixture,
         )
     }
 
@@ -452,6 +539,7 @@ impl HybridEnvCore {
         back: Option<CenterId>,
         fdr_config: FdrConfig,
         fdr_ring: Option<Arc<Mutex<FdrSnapshotRing>>>,
+        deck_mixture: Vec<(CenterId, f64)>,
     ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
         if fdr_config.ring_cap > crate::MAX_FDR_RING_CAP {
@@ -466,6 +554,10 @@ impl HybridEnvCore {
             .into_iter()
             .filter(|&(_, weight)| weight.is_finite() && weight > 0.0)
             .map(|(stake, weight)| (stake.clamp(1, 8), weight))
+            .collect();
+        let deck_mixture: Vec<(CenterId, f64)> = deck_mixture
+            .into_iter()
+            .filter(|&(_, weight)| weight.is_finite() && weight > 0.0)
             .collect();
         let fdr = FdrRuntime::new(fdr_config, &seed_prefix, fdr_ring);
         let mut dummy_game = Game::new_run(&RunSpec {
@@ -502,6 +594,8 @@ impl HybridEnvCore {
             stake_mixture,
             current_stake: stake,
             back,
+            deck_mixture,
+            current_back: back,
             seed_prefix,
             max_steps,
             stop_on_win,
@@ -620,6 +714,46 @@ impl HybridEnvCore {
             .map_or(self.stake, |&(stake, _)| stake)
     }
 
+    /// Sample the episode deck from the configured mixture using a deterministic,
+    /// domain-separated hash of the episode's run seed. Empty mixture keeps `self.back`.
+    pub(super) fn sample_deck(&self, run_seed: &str) -> CenterId {
+        if self.deck_mixture.is_empty() {
+            return self.back;
+        }
+        let total: f64 = self.deck_mixture.iter().map(|&(_, weight)| weight).sum();
+        if total <= 0.0 {
+            return self.back;
+        }
+        // Domain separation ("unit separator" + "deck") keeps deck sampling independent
+        // from stake sampling for the same run seed.
+        let mut hash_input = String::with_capacity(run_seed.len() + 6);
+        hash_input.push_str(run_seed);
+        hash_input.push('\u{001f}');
+        hash_input.push_str("deck");
+        let unit = (stable_seed_u64(&hash_input) as f64) / (u64::MAX as f64 + 1.0);
+        let target = unit * total;
+        let mut acc = 0.0;
+        for &(deck, weight) in &self.deck_mixture {
+            acc += weight;
+            if target < acc {
+                return deck;
+            }
+        }
+        self.deck_mixture
+            .last()
+            .map_or(self.back, |&(deck, _)| deck)
+    }
+
+    /// Training-infrastructure telemetry: deck key emitted only for non-legacy deck runs.
+    /// Default single-`b_red` runs return `None` to keep serialized metadata byte-identical.
+    pub(super) fn deck_telemetry(&self) -> Option<String> {
+        if !self.deck_mixture.is_empty() || self.current_back != centers::B_RED {
+            Some(self.current_back.key().to_string())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn reset_run_telemetry(&mut self) {
         self.run_shop_exit_dollars_sum = 0.0;
         self.run_shop_exit_count = 0;
@@ -658,6 +792,7 @@ impl HybridEnvCore {
         self.boss_impact_detail_cache_val = BossImpactDetail::default();
         self.current_run_seed.clear();
         self.current_stake = self.stake;
+        self.current_back = self.back;
         self.steps = 0;
         self.blinds_beaten = 0;
         self.prev_blinds = 0;
@@ -700,16 +835,18 @@ impl HybridEnvCore {
             panic!("synthetic reset panic after queue peek");
         }
         let from_queue = queued.is_some();
-        let (run_seed, stake) = match queued {
-            Some((queued_seed, queued_stake)) => (queued_seed, queued_stake),
+        let (run_seed, stake, queued_deck) = match queued {
+            Some(task) => (task.seed, task.stake, task.deck),
             None => {
                 let run_seed = self.next_run_seed(seed);
                 let stake = self.sample_stake(&run_seed);
-                (run_seed, stake)
+                (run_seed, stake, None)
             }
         };
+        let deck = queued_deck.unwrap_or_else(|| self.sample_deck(&run_seed));
         self.current_run_seed = run_seed.clone();
         self.current_stake = stake;
+        self.current_back = deck;
         self.episode_counter += 1;
         self.steps = 0;
         self.blinds_beaten = 0;
@@ -744,10 +881,11 @@ impl HybridEnvCore {
                 self.episode_fdr_restart = true;
                 self.episode_fdr_source_ante = meta.source_ante;
                 self.current_stake = (game.gs.stake.round() as u8).clamp(1, 8);
+                self.current_back = game.gs.back;
                 game
             }
             None => match Game::new_run(&RunSpec {
-                back: self.back,
+                back: deck,
                 stake,
                 seed: run_seed,
                 challenge: None,
@@ -856,9 +994,12 @@ impl HybridEnvCore {
         if from_queue {
             let commit_seed = self.current_run_seed.clone();
             let commit_stake = self.current_stake;
+            let commit_deck = self.current_back;
             let mut queue = lock_unpoisoned(&self.reset_queue);
-            if queue.front().is_some_and(|(queued_seed, queued_stake)| {
-                queued_seed == &commit_seed && *queued_stake == commit_stake
+            if queue.front().is_some_and(|task| {
+                task.seed == commit_seed
+                    && task.stake == commit_stake
+                    && task.deck.is_none_or(|d| d == commit_deck)
             }) {
                 queue.pop_front();
             }
@@ -912,7 +1053,7 @@ impl HybridEnvCore {
         if should_capture_fdr_snapshot(prev_phase, next_phase, ante, hands_played, &fdr.config)
             && let Some(game) = self.game.as_ref()
         {
-            fdr.snapshot_game(game, ante);
+            fdr.snapshot_game_with_deck(game, ante, Some(self.current_back));
         }
     }
 
@@ -1650,6 +1791,7 @@ impl HybridEnvCore {
             };
             let ep = SteeringEpisode {
                 stake: self.current_stake,
+                deck: self.deck_telemetry(),
                 won,
                 truncated,
                 ante: new_ante,
@@ -1734,6 +1876,11 @@ impl HybridEnvCore {
             None
         };
         let ended_episode_stake = self.current_stake;
+        let ended_episode_deck = if done || truncated {
+            self.deck_telemetry()
+        } else {
+            None
+        };
 
         let terminal_obs = if (done || truncated) && auto_reset {
             let term = if compute_obs_v4 {
@@ -1765,6 +1912,7 @@ impl HybridEnvCore {
             card_mask_fallback,
             episode_seed: ended_episode_seed,
             episode_stake: ended_episode_stake,
+            episode_deck: ended_episode_deck,
             is_fdr_restart: outcome_is_fdr_restart,
             fdr_source_ante: outcome_fdr_source_ante,
             upstream_panic_reset: false,

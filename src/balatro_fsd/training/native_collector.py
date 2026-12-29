@@ -357,6 +357,8 @@ class NativeTokenRolloutState:
         fdr_max_ante: int = 5,
         fdr_ring_cap: int = 512,
         fdr_max_replays: int = 4,
+        deck_mixture: list[tuple[str, float]] | None = None,
+        fdr_weighted_selection: bool = False,
         use_physics_skip: bool = False,
         physics_skip_dim: int = PHYSICS_SUMMARY_DIM,
     ) -> None:
@@ -377,6 +379,10 @@ class NativeTokenRolloutState:
         self.fdr_max_ante = int(fdr_max_ante)
         self.fdr_ring_cap = int(fdr_ring_cap)
         self.fdr_max_replays = int(fdr_max_replays)
+        self.deck_mixture = (
+            [(str(k), float(w)) for k, w in deck_mixture] if deck_mixture else None
+        )
+        self.fdr_weighted_selection = bool(fdr_weighted_selection)
         self.global_token_dim = global_token_dim_for_version(self.obs_version)
         self.group_dims = group_dims_for_version(self.obs_version)
         self.group_flat_dim = group_flat_dim_for_version(self.obs_version)
@@ -459,6 +465,8 @@ class NativeTokenRolloutState:
             fdr_max_ante=self.fdr_max_ante,
             fdr_ring_cap=self.fdr_ring_cap,
             fdr_max_replays=self.fdr_max_replays,
+            deck_mixture=self.deck_mixture,
+            fdr_weighted_selection=self.fdr_weighted_selection,
         )
         if hasattr(self.env, "reset_all_priv_into"):
             reset_kwargs: dict[str, Any] = {}
@@ -661,6 +669,8 @@ def collect_rollout_native(
     fdr_max_ante: int = 5,
     fdr_ring_cap: int = 512,
     fdr_max_replays: int = 4,
+    deck_mixture: list[tuple[str, float]] | None = None,
+    fdr_weighted_selection: bool = False,
     use_physics_skip: bool | None = None,
     physics_skip_dim: int | None = None,
 ) -> tuple[TokenRolloutBuffer, np.ndarray, np.ndarray, dict[str, Any]]:
@@ -709,6 +719,8 @@ def collect_rollout_native(
             fdr_max_ante=fdr_max_ante,
             fdr_ring_cap=fdr_ring_cap,
             fdr_max_replays=fdr_max_replays,
+            deck_mixture=deck_mixture,
+            fdr_weighted_selection=fdr_weighted_selection,
             use_physics_skip=model_use_skip,
             physics_skip_dim=model_skip_dim or PHYSICS_SUMMARY_DIM,
         )

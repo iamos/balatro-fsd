@@ -575,6 +575,52 @@ mod tests {
     }
 
     #[test]
+    fn pointer_mask_shop_partial_overflow_drops_only_truncated_slots() {
+        let mut game = in_round("PTR_SHOP_PARTIAL");
+        game.gs.phase = Phase::Shop;
+        game.rt.state = LuaState::Shop;
+        game.rt.state_complete = true;
+        game.gs.dollars = 100.0;
+        for i in 0..2 {
+            game.gs
+                .areas
+                .push(AreaId::ShopJokers, card(9300 + i, centers::J_JOKER));
+        }
+        for i in 0..2 {
+            game.gs
+                .areas
+                .push(AreaId::ShopVouchers, card(9310 + i, centers::V_HONE));
+        }
+        for i in 0..8 {
+            game.gs.areas.push(
+                AreaId::ShopBooster,
+                card(9320 + i, centers::P_ARCANA_NORMAL_1),
+            );
+        }
+        let action_mask = extract_action_mask(&game);
+        assert_eq!(action_mask.redeemable_voucher_indices, vec![0, 1]);
+        assert_eq!(action_mask.openable_booster_indices.len(), 8);
+        let mask = extract_pointer_mask(&game);
+        let shop_start = POINTER_SHOP_TOKEN_START as u64;
+        let bit = |slot: usize| 1u64 << (shop_start + slot as u64);
+        // 2 items occupy 0..2; 2 vouchers 2..4; first 4 boosters 4..8; last 4 overflow.
+        assert_eq!(mask.entity_mask[POINTER_ACT_BUY_SHOP_ITEM], bit(0) | bit(1));
+        assert_eq!(mask.entity_mask[POINTER_ACT_BUY_VOUCHER], bit(2) | bit(3));
+        assert_eq!(
+            mask.entity_mask[POINTER_ACT_BUY_PACK],
+            bit(4) | bit(5) | bit(6) | bit(7)
+        );
+        assert!(mask.allows_action_type(POINTER_ACT_BUY_VOUCHER));
+        assert!(mask.allows_action_type(POINTER_ACT_BUY_PACK));
+        assert_eq!(
+            mask.entity_mask[POINTER_ACT_BUY_VOUCHER]
+                | mask.entity_mask[POINTER_ACT_BUY_PACK]
+                | mask.entity_mask[POINTER_ACT_BUY_SHOP_ITEM],
+            0xFFu64 << POINTER_SHOP_TOKEN_START
+        );
+    }
+
+    #[test]
     fn pointer_mask_pack_entities_and_card_metadata() {
         let mut game = in_round("PTR_PACK");
         game.gs.phase = Phase::PackOpening;

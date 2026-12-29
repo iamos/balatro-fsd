@@ -7,6 +7,8 @@ use super::*;
 #[derive(Clone, Debug, Default)]
 pub struct SteeringEpisode {
     pub(super) stake: u8,
+    /// Deck key metadata (Some only for non-legacy multi-deck or non-default deck runs).
+    pub(super) deck: Option<String>,
     pub(super) won: bool,
     pub(super) truncated: bool,
     pub(super) ante: u32,
@@ -105,6 +107,61 @@ impl StakeBucketMetrics {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct DeckStakeBucketMetrics {
+    pub(super) episodes: u64,
+    pub(super) wins: u64,
+    pub(super) losses: u64,
+    pub(super) truncated: u64,
+    pub(super) ante_sum: f64,
+    pub(super) deaths_ante_1_3: u64,
+    pub(super) deaths_ante_4_5: u64,
+    pub(super) deaths_ante_6_7: u64,
+    pub(super) deaths_ante_8plus: u64,
+}
+
+impl DeckStakeBucketMetrics {
+    pub(super) fn observe(&mut self, ep: &SteeringEpisode) {
+        self.episodes += 1;
+        self.ante_sum += f64::from(ep.ante);
+        if ep.won {
+            self.wins += 1;
+            return;
+        }
+        if ep.truncated {
+            self.truncated += 1;
+            return;
+        }
+        self.losses += 1;
+        match ep.ante {
+            1..=3 => self.deaths_ante_1_3 += 1,
+            4..=5 => self.deaths_ante_4_5 += 1,
+            6..=7 => self.deaths_ante_6_7 += 1,
+            _ => self.deaths_ante_8plus += 1,
+        }
+    }
+
+    pub(super) fn to_json(&self, deck: &str, stake: u8) -> Value {
+        let episodes_f = self.episodes.max(1) as f64;
+        json!({
+            "deck": deck,
+            "stake": stake,
+            "episodes": self.episodes,
+            "wins": self.wins,
+            "losses": self.losses,
+            "truncated": self.truncated,
+            "win_rate_pct": (self.wins as f64 / episodes_f) * 100.0,
+            "mean_ante": self.ante_sum / episodes_f,
+            "death_ante_buckets": {
+                "ante_1_3": self.deaths_ante_1_3,
+                "ante_4_5": self.deaths_ante_4_5,
+                "ante_6_7": self.deaths_ante_6_7,
+                "ante_8plus": self.deaths_ante_8plus,
+            },
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct SteeringMetrics {
     pub(super) episodes_finished: u64,
@@ -140,6 +197,7 @@ pub(super) struct SteeringMetrics {
     pub(super) stake_white: StakeBucketMetrics,
     pub(super) stake_mid: StakeBucketMetrics,
     pub(super) stake_gold: StakeBucketMetrics,
+    pub(super) by_deck_stake: BTreeMap<String, DeckStakeBucketMetrics>,
     pub(super) upstream_panic_resets: u64,
 }
 
@@ -149,6 +207,10 @@ impl SteeringMetrics {
             1 => self.stake_white.observe(ep),
             2..=7 => self.stake_mid.observe(ep),
             _ => self.stake_gold.observe(ep),
+        }
+        if let Some(deck) = ep.deck.as_deref() {
+            let key = format!("{deck}:s{}", ep.stake);
+            self.by_deck_stake.entry(key).or_default().observe(ep);
         }
         self.episodes_finished += 1;
         self.reroll_boss_available_decisions += ep.reroll_boss_available_decisions;
@@ -246,7 +308,7 @@ impl SteeringMetrics {
             .iter()
             .map(|(&k, &v)| (k.to_string(), v))
             .collect();
-        json!({
+        let mut value = json!({
             "scope": "episode_end_rollout_counters",
             "episodes_finished": self.episodes_finished,
             "wins": self.wins,
@@ -303,6 +365,20 @@ impl SteeringMetrics {
                 "mid_2_7": self.stake_mid.to_json(),
                 "gold_8": self.stake_gold.to_json(),
             },
-        })
+        });
+        if !self.by_deck_stake.is_empty() {
+            let mut by_deck = serde_json::Map::new();
+            for (key, bucket) in &self.by_deck_stake {
+                let (deck, stake) = key
+                    .rsplit_once(":s")
+                    .and_then(|(d, s)| s.parse::<u8>().ok().map(|st| (d, st)))
+                    .unwrap_or((key.as_str(), 0));
+                by_deck.insert(key.clone(), bucket.to_json(deck, stake));
+            }
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("by_deck_stake".to_string(), Value::Object(by_deck));
+            }
+        }
+        value
     }
 }

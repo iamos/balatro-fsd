@@ -158,7 +158,7 @@ pub(super) struct PoolShared {
 /// Persistent worker-pool batch environment executing `n_envs` `HybridEnvCore` instances in
 /// parallel across `n_threads - 1` background workers plus the calling thread using dynamic
 /// `AtomicUsize` work-stealing.
-pub(super) type ResetQueue = Arc<Mutex<VecDeque<(String, u8)>>>;
+pub(super) type ResetQueue = Arc<Mutex<VecDeque<ResetTask>>>;
 
 pub struct HybridVecEnvCore {
     pub(super) n_envs: usize,
@@ -270,6 +270,45 @@ impl HybridVecEnvCore {
         back: Option<CenterId>,
         fdr_config: FdrConfig,
     ) -> Result<Self, String> {
+        Self::new_with_back_fdr_and_deck_mixture(
+            n_envs,
+            n_threads,
+            stake,
+            stake_mixture,
+            seed_prefix,
+            max_steps,
+            reward_mode,
+            reward_config,
+            hard_seeds,
+            num_macro_actions,
+            stop_on_win,
+            optimize_order,
+            token_version,
+            back,
+            fdr_config,
+            Vec::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_back_fdr_and_deck_mixture(
+        n_envs: usize,
+        n_threads: usize,
+        stake: u8,
+        stake_mixture: Vec<(u8, f64)>,
+        seed_prefix: String,
+        max_steps: usize,
+        reward_mode: &str,
+        reward_config: RewardConfig,
+        hard_seeds: Vec<String>,
+        num_macro_actions: usize,
+        stop_on_win: bool,
+        optimize_order: bool,
+        token_version: TokenVersion,
+        back: Option<CenterId>,
+        fdr_config: FdrConfig,
+        deck_mixture: Vec<(CenterId, f64)>,
+    ) -> Result<Self, String> {
         let back = back.unwrap_or(centers::B_RED);
         if n_envs > crate::MAX_ENV_COUNT {
             return Err(format!(
@@ -329,6 +368,7 @@ impl HybridVecEnvCore {
                         Some(back),
                         fdr_config,
                         fdr_ring.clone(),
+                        deck_mixture.clone(),
                     )
                 })) {
                     Ok(Ok(mut e)) => {
@@ -536,11 +576,23 @@ impl HybridVecEnvCore {
     }
 
     /// Append one explicit `(seed, stake)` reset request to an env's FIFO queue.
+    /// Deck is sampled deterministically from the seed (or fixed `back` when no mixture).
     pub fn push_reset_seed(
         &mut self,
         env_idx: usize,
         seed: String,
         stake: u8,
+    ) -> Result<usize, String> {
+        self.push_reset_seed_with_deck(env_idx, seed, stake, None)
+    }
+
+    /// Append one explicit `(seed, stake, optional deck)` reset request.
+    pub fn push_reset_seed_with_deck(
+        &mut self,
+        env_idx: usize,
+        seed: String,
+        stake: u8,
+        deck: Option<CenterId>,
     ) -> Result<usize, String> {
         if env_idx >= self.n_envs {
             return Err(format!(
@@ -556,7 +608,7 @@ impl HybridVecEnvCore {
             return Err(format!("reset stake must be in 1..=8, got {stake}"));
         }
         let mut queue = lock_unpoisoned(&self.reset_queues[env_idx]);
-        queue.push_back((seed, stake));
+        queue.push_back(ResetTask::with_deck(seed, stake, deck));
         Ok(queue.len())
     }
 
@@ -626,6 +678,23 @@ impl HybridVecEnvCore {
                 .stats_json(self.fdr_config)
                 .to_string(),
             None => fdr_disabled_stats_json(self.fdr_config).to_string(),
+        }
+    }
+
+    /// Set PLR priority metadata for FDR snapshots. `deck = None` updates the default and
+    /// all existing snapshots; `deck = Some(id)` updates that deck's snapshots and future
+    /// captures. Returns the number of existing snapshots updated (0 when FDR is OFF).
+    pub fn set_fdr_priority(
+        &mut self,
+        priority: f64,
+        deck: Option<CenterId>,
+    ) -> Result<usize, String> {
+        if !priority.is_finite() {
+            return Err(format!("fdr priority must be finite, got {priority}"));
+        }
+        match self.fdr_ring.as_ref() {
+            Some(ring) => Ok(lock_unpoisoned(ring).set_priority(priority, deck)),
+            None => Ok(0),
         }
     }
 

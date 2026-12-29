@@ -664,6 +664,8 @@ def async_producer_process(conn: Any, config: dict[str, Any]) -> None:
             fdr_max_ante=int(config.get("fdr_max_ante", 5)),
             fdr_ring_cap=int(config.get("fdr_ring_cap", 512)),
             fdr_max_replays=int(config.get("fdr_max_replays", 4)),
+            deck_mixture=config.get("deck_mixture"),
+            fdr_weighted_selection=bool(config.get("fdr_weighted_selection", False)),
             use_physics_skip=bool(config.get("use_physics_skip", False)),
             physics_skip_dim=int(config.get("physics_skip_dim", 64)),
         )

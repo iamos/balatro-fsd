@@ -289,6 +289,9 @@ pub(super) fn build_infos<'py>(
             if ended {
                 info.set_item("TimeLimit.truncated", out.truncated && !out.done)?;
                 info.set_item("stake", out.episode_stake)?;
+                if let Some(ref deck) = out.episode_deck {
+                    info.set_item("deck", deck)?;
+                }
                 if let Some(ref run_seed) = out.episode_seed {
                     info.set_item("run_seed", run_seed)?;
                 }
@@ -340,6 +343,9 @@ pub(super) fn build_infos_zero_copy<'py>(
             if ended {
                 info.set_item("TimeLimit.truncated", out.truncated && !out.done)?;
                 info.set_item("stake", out.episode_stake)?;
+                if let Some(ref deck) = out.episode_deck {
+                    info.set_item("deck", deck)?;
+                }
                 if let Some(ref run_seed) = out.episode_seed {
                     info.set_item("run_seed", run_seed)?;
                 }
