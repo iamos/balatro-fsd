@@ -1,5 +1,6 @@
 //! Strategy policy abstraction, upgraded economy/shop heuristic, UXGuard, and HTTP sidecar.
 
+pub mod anytime_pimc;
 pub mod closed_loop;
 pub mod closed_loop_pool;
 pub mod eval_arena;

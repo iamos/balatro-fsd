@@ -833,8 +833,70 @@ pub(crate) fn init_rollout_world(
     leaf: &mut LookaheadLeafScratch,
 ) -> RolloutWorld {
     let mut world = RolloutWorld::empty(version, CL_STATUS_RUNNING);
+    init_rollout_world_into(
+        &mut world,
+        base,
+        version,
+        mode,
+        action_type,
+        entity_slot,
+        card_mask,
+        target_mask,
+        k,
+        world_seed,
+        max_play_actions,
+        max_steps,
+        deadline,
+        leaf,
+        true,
+    );
+    world
+}
+
+/// Reinitialize a reusable rollout world in place. When `prepare_obs` is false the engine
+/// still restores the paired-CRN public snapshot, resolves + applies the pointer action,
+/// advances auto steps, and computes terminal status; only the unused token/physics
+/// observation encoding is skipped (for lightweight anytime leaf evaluation).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn init_rollout_world_into(
+    world: &mut RolloutWorld,
+    base: &ClosedLoopBase,
+    version: TokenVersion,
+    mode: ClosedLoopMode,
+    action_type: u8,
+    entity_slot: u8,
+    card_mask: u32,
+    target_mask: u32,
+    k: usize,
+    world_seed: Option<&str>,
+    max_play_actions: u32,
+    max_steps: u32,
+    deadline: Instant,
+    leaf: &mut LookaheadLeafScratch,
+    prepare_obs: bool,
+) {
+    world.game = None;
+    world.snap = None;
+    world.mask = None;
+    world.pointer_mask = None;
+    world.combat = None;
+    world.play_subsets.clear();
+    world.disc_subsets.clear();
+    world.token = EntityTokens::zeroed_for(version);
+    world.physics_summary = PhysicsSummary::default();
+    world.status = CL_STATUS_RUNNING;
+    world.steps_done = 0;
+    world.plays_done = 0;
+    world.blinds_cleared = 0;
+    world.rerolls_this_shop = 0;
+    world.entered_target_blind = false;
+    world.in_blind_phase = false;
+    world.guard_overrides = 0;
+    world.last_guard_overridden = false;
     if let Some(cache) = base.physics_cache.as_ref() {
         world.physics_cache.reset_from_base(cache);
+    } else {
+        world.physics_cache = PhysicsProbeCache::default();
     }
     let mut game = match (&base.source, world_seed) {
         (ClosedLoopBaseSource::PublicSnapshot(snapshot), Some(seed)) => {
@@ -842,7 +904,7 @@ pub(crate) fn init_rollout_world(
                 Ok(game) => game,
                 Err(_) => {
                     world.status = CL_STATUS_INVALID;
-                    return world;
+                    return;
                 }
             }
         }
@@ -854,7 +916,7 @@ pub(crate) fn init_rollout_world(
         }
         (ClosedLoopBaseSource::PublicSnapshot(_), None) => {
             world.status = CL_STATUS_INVALID;
-            return world;
+            return;
         }
     };
     let snap0 = extract_snapshot(&game);
@@ -875,7 +937,7 @@ pub(crate) fn init_rollout_world(
     );
     let Ok(resolution) = resolution else {
         world.status = CL_STATUS_INVALID;
-        return world;
+        return;
     };
     let guard_overridden = resolution.guard_overridden;
     let prev_phase = game.gs.phase;
@@ -883,7 +945,7 @@ pub(crate) fn init_rollout_world(
     let is_play = matches!(action, Action::PlayHand(_));
     if game.step_in_place(&action).is_err() {
         world.status = CL_STATUS_INVALID;
-        return world;
+        return;
     }
     world.mask = Some(mask0);
     world.pointer_mask = Some(pm0);
@@ -895,15 +957,14 @@ pub(crate) fn init_rollout_world(
     }
     world.steps_done = 1;
     world.plays_done = u32::from(is_play);
-    advance_auto_steps(&mut world);
-    update_world_status(&mut world, mode, prev_phase, max_play_actions, max_steps);
+    advance_auto_steps(world);
+    update_world_status(world, mode, prev_phase, max_play_actions, max_steps);
     if world.status == CL_STATUS_RUNNING && Instant::now() >= deadline {
         world.status = CL_STATUS_ABORTED;
     }
-    if world.status == CL_STATUS_RUNNING || world.status == CL_STATUS_CLEARED {
-        prepare_observation(&mut world, version);
+    if prepare_obs && (world.status == CL_STATUS_RUNNING || world.status == CL_STATUS_CLEARED) {
+        prepare_observation(world, version);
     }
-    world
 }
 
 #[allow(clippy::too_many_arguments)]

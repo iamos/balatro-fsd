@@ -35,6 +35,7 @@ use pyo3::types::{PyByteArray, PyDict};
 use serde::Deserialize;
 use serde_json::json;
 
+mod anytime_pimc;
 mod buf;
 mod closed_loop;
 mod closed_loop_pool;
@@ -42,6 +43,7 @@ mod eval_arena;
 mod json_api;
 mod vec_env;
 
+pub(crate) use anytime_pimc::*;
 pub(crate) use buf::*;
 pub(crate) use closed_loop::*;
 pub(crate) use closed_loop_pool::*;
@@ -51,6 +53,9 @@ pub(crate) use vec_env::*;
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AnytimePimcSession>()?;
+    m.add_class::<AnytimePimcResult>()?;
+    m.add_class::<PimcCancelHandle>()?;
     m.add_class::<NativeHybridVecEnv>()?;
     m.add_class::<NativeEvalArena>()?;
     m.add_class::<NativeClosedLoopRollout>()?;
