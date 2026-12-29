@@ -50,6 +50,7 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     terminal_outcome_for_gamestate,
 )
 from balatro_fsd.bridge.live_state_source import (
+    STATE_SOURCE_EXPORTER,
     LiveStateSource,
     LiveStateUnavailableError,
 )
@@ -1113,16 +1114,57 @@ def _adjacent_swaps_for_target(target_order: list[int]) -> list[int]:
     return swaps
 
 
+def _arithmetic_base_hand_stats(
+    snapshot: Mapping[str, Any],
+) -> tuple[float, float]:
+    """Best playable hand's base (chips, mult) with jokers removed."""
+    try:
+        from balatro_fsd.strategy.combat_physics import build_play_subsets_py
+
+        base_snapshot = dict(snapshot)
+        base_snapshot["jokers"] = []
+        base_out = build_play_subsets_py(base_snapshot, {})
+        combat = base_out.get("combat")
+        if isinstance(combat, Mapping):
+            chips = float(combat.get("best_chips") or 0.0)
+            mult = float(combat.get("best_mult") or 0.0)
+            if chips > 0.0 and mult > 0.0:
+                return chips, mult
+    except Exception:
+        pass
+    rows = snapshot.get("poker_hands")
+    best_score = 0.0
+    best_chips = 0.0
+    best_mult = 0.0
+    if isinstance(rows, (list, tuple)):
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            chips = max(0.0, float(row.get("chips") or 0.0))
+            mult = max(0.0, float(row.get("mult") or 0.0))
+            score = chips * mult
+            if score > best_score:
+                best_score = score
+                best_chips = chips
+                best_mult = mult
+    if best_chips > 0.0 and best_mult > 0.0:
+        return best_chips, best_mult
+    return 1.0, 1.0
+
+
 def _arithmetic_order_score(
-    order: list[int], evaluations: list[dict[str, Any]]
+    order: list[int],
+    evaluations: list[dict[str, Any]],
+    base_hand: tuple[float, float] = (1.0, 1.0),
 ) -> float:
-    chips = 0.0
-    mult = 1.0
+    chips = max(0.0, float(base_hand[0]))
+    mult = max(0.0, float(base_hand[1]))
     for idx in order:
         ev = evaluations[idx]
-        chips += float(ev.get("chips", 0.0))
-        mult = (mult + float(ev.get("mult", 0.0))) * float(ev.get("x_mult", 1.0))
-    return (1.0 + chips) * mult
+        chips += max(0.0, float(ev.get("chips", 0.0)))
+        mult += max(0.0, float(ev.get("mult", 0.0)))
+        mult *= max(1.0, float(ev.get("x_mult", 1.0)))
+    return chips * mult
 
 
 def compute_arithmetic_joker_reorder(
@@ -1187,8 +1229,9 @@ def compute_arithmetic_joker_reorder(
     )
     swaps = _adjacent_swaps_for_target(target_order)
     should = bool(target_order != identity and swaps)
-    before_score = _arithmetic_order_score(identity, evaluations)
-    after_score = _arithmetic_order_score(target_order, evaluations)
+    base_hand = _arithmetic_base_hand_stats(snapshot)
+    before_score = _arithmetic_order_score(identity, evaluations, base_hand)
+    after_score = _arithmetic_order_score(target_order, evaluations, base_hand)
     score_improved = bool(should and after_score > before_score + 1e-9)
     return {
         "available": True,
@@ -2274,6 +2317,7 @@ def _run_agent_locked(
         if repeat_last_run
         else ("PAUSED" if paused else "RUNNING")
     )
+    state_sample: Any = None
     try:
         while args.max_steps == 0 or step < args.max_steps:
             _sync_hud_control()
@@ -2287,6 +2331,7 @@ def _run_agent_locked(
                 lock.refresh()
 
             step += 1
+            state_sample = None
             t_gs0 = time.perf_counter()
             pre_snapshot: dict[str, Any] | None = None
             pre_mask: dict[str, Any] | None = None
@@ -2607,6 +2652,7 @@ def _run_agent_locked(
                     pack_pre_mask: dict[str, Any] | None = None
                     try:
                         pack_sample = live_state_source.fetch()
+                        state_sample = pack_sample
                         gamestate = pack_sample.gamestate
                         pack_pre_snapshot = pack_sample.snapshot
                         pack_pre_mask = pack_sample.mask
@@ -2971,18 +3017,52 @@ def _run_agent_locked(
                 physics_hint, probe_detail = compute_physics_probe_py(snapshot, mask)
                 probe_ms = _safe_nonneg_ms((time.perf_counter() - t_probe0) * 1000.0)
                 if live_pimc_controller is not None:
-                    player_view_json = _read_live_pimc_player_view(
-                        getattr(args, "live_pimc_player_view_path", None)
+                    explicit_player_view_path = getattr(
+                        args, "live_pimc_player_view_path", None
                     )
-                    decision = live_pimc_controller.decide(
-                        snapshot,
-                        mask,
-                        mode=OperationMode.FSD,
-                        combat=None,
-                        physics_hint=physics_hint,
-                        probe_detail=probe_detail,
-                        player_view_json=player_view_json,
-                    )
+                    if explicit_player_view_path:
+                        # Explicit path keeps precedence over the exporter view.
+                        player_view_json = _read_live_pimc_player_view(
+                            explicit_player_view_path
+                        )
+                        decision = live_pimc_controller.decide(
+                            snapshot,
+                            mask,
+                            mode=OperationMode.FSD,
+                            combat=None,
+                            physics_hint=physics_hint,
+                            probe_detail=probe_detail,
+                            player_view_json=player_view_json,
+                        )
+                    elif (
+                        str(getattr(args, "state_source", "balatrobot"))
+                        == STATE_SOURCE_EXPORTER
+                    ):
+                        # Reuse the PlayerView already received by the exporter
+                        # state source (no duplicate file/network read or forward).
+                        exporter_player_view = (
+                            state_sample.player_view
+                            if state_sample is not None
+                            else None
+                        )
+                        decision = live_pimc_controller.decide(
+                            snapshot,
+                            mask,
+                            mode=OperationMode.FSD,
+                            combat=None,
+                            physics_hint=physics_hint,
+                            probe_detail=probe_detail,
+                            player_view=exporter_player_view,
+                        )
+                    else:
+                        decision = live_pimc_controller.decide(
+                            snapshot,
+                            mask,
+                            mode=OperationMode.FSD,
+                            combat=None,
+                            physics_hint=physics_hint,
+                            probe_detail=probe_detail,
+                        )
                     pimc_info = getattr(live_pimc_controller, "last_info", None)
                     if isinstance(pimc_info, Mapping):
                         pimc_ms = _safe_nonneg_ms(pimc_info.get("pimc_ms", 0.0))

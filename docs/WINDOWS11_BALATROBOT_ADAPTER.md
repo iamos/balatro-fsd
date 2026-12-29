@@ -525,7 +525,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `jokers` Area | `jokers`, `joker_limit` | `limit`→`joker_limit`. 카드 배열 순서대로 `index=0..`. |
 | `consumables` (별칭 `consumeables`) Area | `consumables`, `consumable_limit` | `limit`→`consumable_limit`(기본 2). |
 | `hand` Area | `hand`, `hand_size` | `limit`→`hand_size`(기본 8). `hand_size`(mask)는 실제 손패 카드 수. |
-| `cards` Area (별칭 `deck_area`, `draw_pile`, `deck` 객체) | `deck_remaining`, `deck_total`, `deck_summary.remaining_*` | `deck_remaining=len(cards.cards)`(없으면 `count`), `deck_total=cards.limit`(선택적 최상위 별칭 우선). 카드 순서는 저장하지 않고 **집계 카운트만** 사용해 `remaining_suit_counts[4]`, `remaining_rank_counts[13]`, `remaining_enhancement_counts[8]`, `remaining_seal_counts[4]`, `remaining_edition_counts[4]` 계산. |
+| `cards` Area (별칭 `deck_area`, `draw_pile`, `deck` 객체) | `deck_remaining`, `deck_total`, `deck_summary` | `deck_remaining=len(cards.cards)`(없으면 `count`), `deck_total=cards.limit`(선택적 최상위 별칭 우선). 카드 순서는 저장하지 않고 **집계 카운트만** 사용해 `remaining_*`를 계산. 표준 gamestate가 draw pile만 주므로 full-deck 집계는 공개 덱 시작 구성(Red/White 등 표준 52, Checkered 26S+26H, Abandoned no-face 40) 기준선 + 관측된 enhancement/edition/seal에서 복원한다(선택적 `deck_summary`/`full_deck_cards` 별칭 우선). |
 | `shop` Area | `shop_items` | 각 카드의 `cost.buy`→`cost`, `set`/`key`/`label`/`value.effect`/`modifier`/`state` 매핑. |
 | `vouchers` Area | `shop_vouchers` | 동일. |
 | `packs` Area | `shop_boosters` | 동일. |
@@ -547,7 +547,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `value.suit` (`H/D/C/S`) | `suit` | `Hearts/Diamonds/Clubs/Spades`; 키 `H_A` 형식도 fallback. |
 | `value.rank` (`2..9/T/J/Q/K/A`) | `rank` | `2..9`, `10`, `Jack`, `Queen`, `King`, `Ace`; 키 fallback. |
 | `set` (`JOKER/TAROT/PLANET/SPECTRAL/VOUCHER/BOOSTER/DEFAULT/ENHANCED`) | `set` | `Joker/Tarot/Planet/Spectral/Voucher/Booster/Default/Enhanced`; `key` 접두사 fallback. |
-| `modifier.enhancement` (`BONUS/MULT/WILD/GLASS/STEEL/STONE/GOLD/LUCKY`) | `enhancement` | 플레이 카드에서만 `m_bonus`..`m_lucky`로 변환(조커/소모품의 `enhancement` 문자열은 무시). `m_stone`이면 `rank`/`suit` `null`, `base_chips=0`(별칭 없으면). |
+| `modifier.enhancement` (`BONUS/MULT/WILD/GLASS/STEEL/STONE/GOLD/LUCKY`) | `enhancement` | 플레이 카드에서만 `m_bonus`..`m_lucky`로 변환(조커/소모품의 `enhancement` 문자열은 무시). `m_stone`이면 `rank`/`suit` `null`; 공개 센터 기준 `base_chips=50`(m_bonus는 명목 칩+30). |
 | `modifier.edition` (`FOIL/HOLO/POLYCHROME/NEGATIVE`) | `edition` | 소문자 `foil/holo/polychrome/negative`. |
 | `modifier.seal` (`RED/BLUE/PURPLE/GOLD`) | `seal` | 소문자 `red/blue/purple/gold`. |
 | `state.debuff` | `debuffed` | bool. |
@@ -555,9 +555,9 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `cost.sell` | `sell_cost` | 조커/소모품. |
 | `cost.buy` | `cost` | 상점/팩 아이템. |
 | `modifier.eternal`, `modifier.perishable`(정수 잔여 라운드), `modifier.rental` | `eternal`, `perishable`, `perish_tally`, `rental` | `perishable` 값이 숫자면 `perishable=true`, `perish_tally=값`. |
-| (없음) | `base_chips` | 플레이 카드는 랭크 명목 칩(Ace=11, Jack/Queen/King/10=10, 2..9=값)으로 근사; `bonus`/`perma_bonus`는 표준 gamestate에 없어 별칭 `base_chips` 없으면 무시. |
+| (없음) | `base_chips` | 플레이 카드는 랭크 명목 칩(Ace=11, Jack/Queen/King/10=10, 2..9=값) + 공개 enhancement 보너스(`m_bonus` +30, `m_stone` 50); `bonus`/`perma_bonus` 별칭 `base_chips`가 있으면 우선. |
 | (없음) | `forced_selection` | 표준 gamestate에 없음; 별칭 없으면 `false`. |
-| (없음) | `chips_val`, `mult_val`, `x_mult_val`, `is_scaling`, `scaling_counter` | 표준 gamestate에 없음(조커 기능 수치). 별칭 없으면 조커는 `0, 0, 1.0, false, 0`, 비조커 상점/팩 아이템은 `0, 0, 0, false, 0`. 가능하면 `fsd`/`extra` 확장 필드에서 읽음. |
+| `value.effect` + 공개 센터 메타 | `chips_val`, `mult_val`, `x_mult_val`, `is_scaling`, `scaling_counter`, ability 필드 | 표준 gamestate에는 `card.ability`가 없으므로 공개 바닐라 조커 센터 기본값(`mult`/`t_mult`/`t_chips`/`Xmult`/`extra` 등)과 `value.effect`의 공개 `Currently`/`현재` 수치(Hologram XMult, Green Joker Mult 등)를 사용해 Rust `extract_joker_functional_stats`와 동일하게 계산하고 edition arithmetic 보너스를 반영한다. `fsd`/`extra`/`ability` 명시 값이 있으면 항상 우선한다. |
 
 **선택적 확장 별칭**: 표준 balatrobot에 아직 없는 카드 필드는 카드 객체의 최상위,
 `fsd`, `extra`, `ability` 딕셔너리에 동일 이름이 있으면 자동으로 사용합니다

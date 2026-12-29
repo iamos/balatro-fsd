@@ -68,8 +68,8 @@ Global `BalatroFSD_Exporter` (also returned by the module):
 ```lua
 E = BalatroFSD_Exporter
 E.configure({ host = "127.0.0.1", port = 47830, fallback_path = "...",
-              min_push_interval_s = 0.10, tcp_timeout_s = 0.05,
-              reconnect_backoff_s = 0.50, enabled = true,
+              min_push_interval_s = 0.10, tcp_timeout_s = 0.0,
+              reconnect_backoff_s = 1.0, enabled = true,
               always_write_file = false })
 E.serialize_player_view(g)  -- PlayerView Lua table (g defaults to global G)
 E.export_json(g)            -- compact JSON string
@@ -82,7 +82,10 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
 - **Primary transport**: persistent loopback TCP (`127.0.0.1:47830` by default).
   Each public-state change sends one compact JSON line terminated by `\n`
   (NDJSON). Identical consecutive payloads are suppressed; `min_push_interval_s`
-  throttles polling of `G`.
+  throttles polling of `G`, but phase/state transitions bypass the throttle so
+  they are pushed immediately. Socket connect/send calls are non-blocking
+  (`settimeout(0)`), and a pending non-blocking connect is drained on later
+  ticks without blocking Balatro's main thread.
 - **Loopback-only host policy**: `E.configure({host=...})` accepts only
   `127.0.0.1` and `localhost` (case-insensitive). Any other host (for example
   `0.0.0.0`, LAN IPs, hostnames, or `::1`) is rejected with `E.last_error` and
@@ -95,10 +98,13 @@ E.encode_json(value)        -- deterministic encoder with explicit JSON null
   fails, the exporter writes `fsd_player_view.json` (or configured
   `fallback_path`) via a temp file `<path>.tmp` + `os.rename` (with a
   remove-then-rename retry if the destination already exists). The JSON file
-  contains the same PlayerView object with no trailing newline.
+  contains the same PlayerView object with no trailing newline. Once the
+  fallback file exists it is also refreshed on every subsequent state change
+  even while TCP is healthy, so it cannot remain stuck on an older phase such
+  as `blind_select`.
 - **Reconnect/backoff**: after a failed connect/send the socket is closed and
-  reconnect is suppressed for `reconnect_backoff_s`; state changes during the
-  backoff still use the atomic file fallback.
+  reconnect is suppressed for `reconnect_backoff_s` (default 1.0s); state
+  changes during the backoff still use the atomic file fallback.
 - **Config file location**: `SMODS.current_mod.path` when available; otherwise
   `%APPDATA%\Balatro\Mods\BalatroFSD_Exporter\` on Windows. On non-Windows test
   environments configure `fallback_path` explicitly.
@@ -163,6 +169,20 @@ python scripts\run_balatrobot_agent.py `
   fails translation, the default `--exporter-fallback-balatrobot` path logs a
   warning once and safely reads `gamestate` from BalatroBot RPC instead. When
   exporter frames resume, the agent returns to the exporter source.
+- Atomic JSON fallback samples are freshness-validated against the latest
+  BalatroBot `gamestate` (phase/ante/round); a stale global fallback file can
+  never overwrite a newer BalatroBot phase (for example `SELECTING_HAND`). On
+  mismatch/stale the agent logs a diagnostic and safely uses BalatroBot state
+  (or exits with `state source unavailable` when fallback is disabled). Live
+  TCP frames are not rejected by an older cached RPC reference.
+- When `--state-source exporter --live-pimc` are both enabled without an
+  explicit `--live-pimc-player-view-path`, the latest `PlayerView` received by
+  the exporter state source is passed directly to `LivePimcController` without
+  a duplicate file/network read. An explicit `--live-pimc-player-view-path`
+  keeps precedence, and `--live-pimc` remains default OFF.
+- On Windows, omitting `--exporter-fallback-path` auto-resolves to
+  `%APPDATA%\Balatro\Mods\BalatroFSD_Exporter\fsd_player_view.json`; an
+  explicit value overrides it.
 - `--no-exporter-fallback-balatrobot` disables that safety net and exits with
   code 1 (`state source unavailable`) instead of silently switching sources.
 - Other options: `--exporter-host` (loopback only), `--exporter-port`,
