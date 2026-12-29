@@ -460,19 +460,19 @@ def _selecting_hand_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, An
     expected["round_played_hands"] = [False] * 12
     expected["most_played_hand"] = "High Card"
     # Standard-deck-minus-hand remaining counts match the fixture; full-deck counts are
-    # not exposed by balatrobot gamestate and stay at canonical zeros.
+    # reconstructed from the public starting-deck composition (Red Deck = standard 52).
     ds = fixture["snapshot"]["deck_summary"]
     expected["deck_summary"] = {
-        "suit_counts": [0, 0, 0, 0],
-        "face_cards": 0,
-        "aces": 0,
+        "suit_counts": [13, 13, 13, 13],
+        "face_cards": 12,
+        "aces": 4,
         "enhanced_cards": 0,
         "steel_cards": 0,
         "glass_cards": 0,
         "gold_cards": 0,
         "edition_cards": 0,
         "seal_cards": 0,
-        "full_deck_rank_counts": [0] * 13,
+        "full_deck_rank_counts": [4] * 13,
         "remaining_suit_counts": copy.deepcopy(ds["remaining_suit_counts"]),
         "remaining_rank_counts": copy.deepcopy(ds["remaining_rank_counts"]),
         "full_enhancement_counts": [0] * 8,
@@ -596,6 +596,10 @@ def _shop_item_expected(
 
 def _full_standard_deck_summary() -> dict[str, Any]:
     ds = _canonical_defaults_snapshot()["deck_summary"]
+    ds["suit_counts"] = [13, 13, 13, 13]
+    ds["face_cards"] = 12
+    ds["aces"] = 4
+    ds["full_deck_rank_counts"] = [4] * 13
     ds["remaining_suit_counts"] = [13, 13, 13, 13]
     ds["remaining_rank_counts"] = [4] * 13
     return ds
@@ -1428,7 +1432,7 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(stone["enhancement"], "m_stone")
         self.assertIsNone(stone["rank"])
         self.assertIsNone(stone["suit"])
-        self.assertEqual(stone["base_chips"], 0.0)
+        self.assertEqual(stone["base_chips"], 50.0)
         hidden = snapshot["hand"][2]
         self.assertIsNone(hidden["rank"])
         self.assertIsNone(hidden["suit"])
@@ -1469,10 +1473,11 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(j["perish_tally"], 3.0)
         self.assertTrue(j["rental"])
         self.assertTrue(j["debuffed"])
-        self.assertEqual(j["chips_val"], 0.0)
+        self.assertEqual(j["chips_val"], 50.0)  # Foil edition public bonus
         self.assertEqual(j["mult_val"], 0.0)
         self.assertEqual(j["x_mult_val"], 1.0)
-        self.assertFalse(j["is_scaling"])
+        self.assertTrue(j["is_scaling"])
+        self.assertEqual(j["scaling_counter"], 0.25)
         self.assertEqual(snap2["consumables"][0]["set"], "Tarot")
         self.assertEqual(mask2["sellable_joker_indices"], [])
         self.assertEqual(mask2["sellable_consumable_indices"], [0])

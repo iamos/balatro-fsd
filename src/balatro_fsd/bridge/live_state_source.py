@@ -17,6 +17,7 @@ is read.
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,7 @@ STATE_SOURCE_BALATROBOT = "balatrobot"
 STATE_SOURCE_EXPORTER = "exporter"
 STATE_SOURCES = (STATE_SOURCE_BALATROBOT, STATE_SOURCE_EXPORTER)
 EXPORTER_FALLBACK_FILENAME = "fsd_player_view.json"
+EXPORTER_FRESHNESS_CACHE_S = 2.0
 
 # Public PlayerView phase -> raw gamestate-like uppercase state used by the
 # agent loop (MENU/UNKNOWN handling, packaging, and terminal detection).
@@ -44,6 +46,31 @@ _EXPORTER_RAW_STATES = {
     "shop": "SHOP",
     "pack_opening": "SMODS_BOOSTER_OPENED",
     "game_over": "GAME_OVER",
+}
+_RAW_TO_EXPORTER_PHASE = {
+    raw: phase for phase, raw in _EXPORTER_RAW_STATES.items()
+}
+_RAW_TO_EXPORTER_PHASE.update(
+    {
+        "BOOSTER_OPENED": "pack_opening",
+        "PACK_OPENING": "pack_opening",
+        "TAROT_PACK": "pack_opening",
+        "PLANET_PACK": "pack_opening",
+        "SPECTRAL_PACK": "pack_opening",
+        "STANDARD_PACK": "pack_opening",
+        "BUFFOON_PACK": "pack_opening",
+        "GAME_WON": "game_over",
+    }
+)
+# Coarse public progression order inside one ante/round. pack_opening shares
+# rank with shop so a valid pack session is never rejected as regressing shop.
+_PHASE_PROGRESS = {
+    "blind_select": 0,
+    "selecting_hand": 1,
+    "round_eval": 2,
+    "shop": 3,
+    "pack_opening": 3,
+    "game_over": 4,
 }
 
 
@@ -65,11 +92,32 @@ class LiveStateSample:
     source: str
     fallback_used: bool = False
     fallback_reason: str | None = None
+    player_view: dict[str, Any] | None = None
 
 
-def default_exporter_fallback_path() -> Path | None:
-    """Return the companion exporter's default atomic fallback path if known."""
-    appdata = os.environ.get("APPDATA")
+def default_exporter_fallback_path(
+    *,
+    env: Mapping[str, str] | None = None,
+    platform_name: str | None = None,
+) -> Path | None:
+    """Return the companion exporter's default atomic fallback path if known.
+
+    On Windows the exporter defaults to
+    ``%APPDATA%\\Balatro\\Mods\\BalatroFSD_Exporter\\fsd_player_view.json``.
+    Passing ``env`` and ``platform_name`` allows cross-platform tests to model
+    Windows explicitly; when ``platform_name`` is omitted the historical
+    APPDATA-only behavior is preserved (safe no-op when APPDATA is absent on
+    non-Windows hosts).
+    """
+    environment = os.environ if env is None else env
+    if platform_name is not None:
+        normalized = str(platform_name).strip().lower()
+        is_windows = normalized in ("nt", "win32", "windows") or normalized.startswith(
+            "win32"
+        )
+        if not is_windows:
+            return None
+    appdata = environment.get("APPDATA")
     if not appdata:
         return None
     return (
@@ -79,6 +127,133 @@ def default_exporter_fallback_path() -> Path | None:
         / "BalatroFSD_Exporter"
         / EXPORTER_FALLBACK_FILENAME
     )
+
+
+def _optional_state_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if not (value == value) or value in (float("inf"), float("-inf")):
+            return None
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text, 10)
+        except ValueError:
+            try:
+                numeric = float(text)
+            except ValueError:
+                return None
+            if not (numeric == numeric) or numeric in (float("inf"), float("-inf")):
+                return None
+            return int(numeric)
+    return None
+
+
+def _exporter_state_freshness(
+    view: Mapping[str, Any], snapshot: Mapping[str, Any]
+) -> tuple[int | None, int | None, int, str]:
+    phase = str(view.get("phase") or snapshot.get("phase") or "game_over")
+    game = view.get("game")
+    game_map = game if isinstance(game, Mapping) else {}
+    ante = _optional_state_int(snapshot.get("ante", game_map.get("ante")))
+    round_num = _optional_state_int(snapshot.get("round", game_map.get("round")))
+    rank = _PHASE_PROGRESS.get(phase, 0)
+    return ante, round_num, rank, phase
+
+
+def _rpc_state_freshness(
+    gamestate: Mapping[str, Any],
+) -> tuple[int | None, int | None, int, str] | None:
+    raw = str(gamestate.get("state") or gamestate.get("phase") or "").strip()
+    if not raw:
+        return None
+    upper = raw.upper()
+    if upper in ("MENU", "UNKNOWN"):
+        return None
+    phase = _RAW_TO_EXPORTER_PHASE.get(upper)
+    if phase is None:
+        low = raw.lower()
+        if low in _PHASE_PROGRESS:
+            phase = low
+        else:
+            return None
+    ante_raw = gamestate.get("ante_num")
+    if ante_raw is None:
+        ante_raw = gamestate.get("ante")
+    round_raw = gamestate.get("round_num")
+    if round_raw is None:
+        raw_round = gamestate.get("round")
+        if not isinstance(raw_round, Mapping):
+            round_raw = raw_round
+    ante = _optional_state_int(ante_raw)
+    round_num = _optional_state_int(round_raw)
+    rank = _PHASE_PROGRESS.get(phase, 0)
+    return ante, round_num, rank, phase
+
+
+def _stale_exporter_reason(
+    exporter_key: tuple[int | None, int | None, int, str],
+    rpc_key: tuple[int | None, int | None, int, str],
+) -> str | None:
+    ea, er, e_rank, e_phase = exporter_key
+    ra, rr, r_rank, r_phase = rpc_key
+    if ea is not None and ra is not None and ea != ra:
+        if ea > ra:
+            return None
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    if er is not None and rr is not None and er != rr:
+        if er > rr:
+            return None
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    # A stale terminal snapshot must not mask an active BalatroBot state.
+    if e_phase == "game_over" and r_phase != "game_over":
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    if e_rank < r_rank:
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    return None
+
+
+def _mismatched_exporter_reason(
+    exporter_key: tuple[int | None, int | None, int, str],
+    rpc_key: tuple[int | None, int | None, int, str],
+) -> str | None:
+    """Strict mismatch check for untrusted fallback files vs a fresh RPC state."""
+    ea, er, _e_rank, e_phase = exporter_key
+    ra, rr, _r_rank, r_phase = rpc_key
+    if ea is not None and ra is not None and ea != ra:
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} does not match "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    if er is not None and rr is not None and er != rr:
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} does not match "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    if e_phase != r_phase:
+        return (
+            f"exporter state stale: phase={e_phase} ante={ea} round={er} does not match "
+            f"balatrobot phase={r_phase} ante={ra} round={rr}"
+        )
+    return None
 
 
 def exporter_view_to_gamestate(
@@ -117,6 +292,7 @@ class LiveStateSource:
         log: Callable[[str], None] | None = None,
         adapter: PlayerViewAdapter | None = None,
         receiver_factory: Callable[[CompanionStreamConfig], Any] | None = None,
+        validate_exporter_freshness: bool = True,
     ) -> None:
         if state_source not in STATE_SOURCES:
             raise ValueError(f"unknown state_source {state_source!r}; expected {STATE_SOURCES}")
@@ -138,9 +314,14 @@ class LiveStateSource:
         self._receiver_factory = receiver_factory or (
             lambda config: PlayerViewStreamReceiver(config)
         )
+        self.validate_exporter_freshness = bool(validate_exporter_freshness)
         self._receiver: Any | None = None
         self._receiver_error: str | None = None
         self._fallback_logged = False
+        self._last_stale_reason: str | None = None
+        self._last_rpc_gamestate: dict[str, Any] | None = None
+        self._last_rpc_at: float | None = None
+        self._latest_player_view: dict[str, Any] | None = None
         self.fallback_count = 0
         self.exporter_count = 0
         if self.state_source == STATE_SOURCE_EXPORTER:
@@ -174,48 +355,108 @@ class LiveStateSource:
     def receiver_error(self) -> str | None:
         return self._receiver_error
 
-    def _exporter_sample(self) -> tuple[LiveStateSample | None, str | None]:
+    @property
+    def latest_player_view(self) -> dict[str, Any] | None:
+        """Latest accepted exporter PlayerView payload (no duplicate file read)."""
+        return self._latest_player_view
+
+    def _exporter_sample(
+        self,
+    ) -> tuple[LiveStateSample | None, str | None, str | None]:
         if self._receiver is None:
-            return None, self._receiver_error or "exporter receiver is not started"
+            return None, self._receiver_error or "exporter receiver is not started", None
         try:
             view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
         except Exception as exc:  # noqa: BLE001
-            return None, f"{type(exc).__name__}: {exc}"
+            return None, f"{type(exc).__name__}: {exc}", None
         if view is None:
-            return None, "no new PlayerView received before timeout"
+            return None, "no new PlayerView received before timeout", None
+        source_kind = getattr(self._receiver, "last_source", None)
+        if source_kind not in ("tcp", "file"):
+            source_kind = "unknown"
         try:
             snapshot, mask = self._adapter.translate(view)
         except Exception as exc:  # noqa: BLE001
-            return None, f"PlayerView translation failed: {type(exc).__name__}: {exc}"
+            return None, f"PlayerView translation failed: {type(exc).__name__}: {exc}", source_kind
         gamestate = exporter_view_to_gamestate(view, snapshot)
+        view_copy = dict(view) if isinstance(view, Mapping) else {}
         return (
             LiveStateSample(
                 gamestate=gamestate,
                 snapshot=snapshot,
                 mask=mask,
                 source=STATE_SOURCE_EXPORTER,
+                player_view=view_copy,
             ),
             None,
+            source_kind,
         )
 
     def _rpc_sample(
-        self, *, fallback_used: bool = False, fallback_reason: str | None = None
+        self,
+        *,
+        fallback_used: bool = False,
+        fallback_reason: str | None = None,
+        gamestate: Mapping[str, Any] | None = None,
     ) -> LiveStateSample:
-        if self.client is None:
-            raise LiveStateUnavailableError(
-                "balatrobot client is required for RPC state source/fallback"
-            )
-        gamestate = self.client.gamestate()
-        if not isinstance(gamestate, Mapping):
+        if gamestate is not None:
+            state_obj: Any = gamestate
+        else:
+            if self.client is None:
+                raise LiveStateUnavailableError(
+                    "balatrobot client is required for RPC state source/fallback"
+                )
+            state_obj = self.client.gamestate()
+        if not isinstance(state_obj, Mapping):
             raise LiveStateError("BalatroBot gamestate did not return a JSON object")
+        state_dict = dict(state_obj)
+        self._last_rpc_gamestate = state_dict
+        self._last_rpc_at = time.monotonic()
         return LiveStateSample(
-            gamestate=dict(gamestate),
+            gamestate=state_dict,
             snapshot=None,
             mask=None,
             source=STATE_SOURCE_BALATROBOT,
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
         )
+
+    def _validate_exporter_sample(
+        self, sample: LiveStateSample, source_kind: str
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if not self.validate_exporter_freshness or sample.player_view is None:
+            return None, None
+        reference: dict[str, Any] | None = None
+        fetched: dict[str, Any] | None = None
+        if source_kind == "file" and self.client is not None:
+            # Fallback files can survive across runs/phases; actively compare
+            # against the current BalatroBot public state before trusting them.
+            try:
+                candidate = self.client.gamestate()
+            except Exception:  # noqa: BLE001 - validation RPC failure is non-fatal
+                candidate = None
+            if isinstance(candidate, Mapping):
+                fetched = dict(candidate)
+                self._last_rpc_gamestate = fetched
+                self._last_rpc_at = time.monotonic()
+                reference = fetched
+        if reference is None and self._last_rpc_gamestate is not None:
+            recent = (
+                self._last_rpc_at is not None
+                and (time.monotonic() - self._last_rpc_at) <= EXPORTER_FRESHNESS_CACHE_S
+            )
+            if recent:
+                reference = self._last_rpc_gamestate
+        if reference is None:
+            return None, fetched
+        snapshot = sample.snapshot or {}
+        exporter_key = _exporter_state_freshness(sample.player_view, snapshot)
+        rpc_key = _rpc_state_freshness(reference)
+        if rpc_key is None:
+            return None, fetched
+        if fetched is not None:
+            return _mismatched_exporter_reason(exporter_key, rpc_key), fetched
+        return _stale_exporter_reason(exporter_key, rpc_key), fetched
 
     def fetch(self) -> LiveStateSample:
         """Fetch the next public state sample.
@@ -224,11 +465,34 @@ class LiveStateSource:
         agent's existing disconnect/retry handling is preserved.
         """
         if self.state_source == STATE_SOURCE_EXPORTER:
-            sample, reason = self._exporter_sample()
+            sample, reason, source_kind = self._exporter_sample()
             if sample is not None:
+                stale_reason, fetched_rpc = self._validate_exporter_sample(
+                    sample, source_kind or "unknown"
+                )
+                if stale_reason is not None:
+                    if self.fallback_to_balatrobot:
+                        if self._last_stale_reason != stale_reason and self.log is not None:
+                            self.log(
+                                f"[live-state] {stale_reason}; "
+                                "using balatrobot RPC state source"
+                            )
+                        self._last_stale_reason = stale_reason
+                        self._fallback_logged = True
+                        self.fallback_count += 1
+                        return self._rpc_sample(
+                            fallback_used=True,
+                            fallback_reason=stale_reason,
+                            gamestate=fetched_rpc,
+                        )
+                    raise LiveStateUnavailableError(
+                        f"exporter state source stale: {stale_reason}"
+                    )
                 if self._fallback_logged and self.log is not None:
                     self.log("[live-state] exporter state source recovered")
                 self._fallback_logged = False
+                self._last_stale_reason = None
+                self._latest_player_view = sample.player_view
                 self.exporter_count += 1
                 return sample
             reason = reason or "exporter unavailable"

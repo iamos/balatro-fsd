@@ -293,7 +293,9 @@ class LiveStateSourceTest(unittest.TestCase):
         self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
         self.assertEqual(sample.snapshot["phase"], "shop")
         self.assertEqual(sample.gamestate["state"], "SHOP")
-        self.assertEqual(client.calls, [])
+        self.assertIsNotNone(sample.player_view)
+        # File fallback is freshness-checked against the latest BalatroBot state.
+        self.assertEqual(client.calls, [("gamestate", None)])
         self.assertEqual(logs, [])
 
     def test_balatrobot_default_source_and_unknown_source(self) -> None:

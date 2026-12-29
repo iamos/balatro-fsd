@@ -25,8 +25,8 @@ E.DEFAULT_HOST = "127.0.0.1"
 E.DEFAULT_PORT = 47830
 E.DEFAULT_FALLBACK_FILE = "fsd_player_view.json"
 E.DEFAULT_MIN_PUSH_INTERVAL_S = 0.10
-E.DEFAULT_TCP_TIMEOUT_S = 0.05
-E.DEFAULT_RECONNECT_BACKOFF_S = 0.50
+E.DEFAULT_TCP_TIMEOUT_S = 0.0
+E.DEFAULT_RECONNECT_BACKOFF_S = 1.0
 E.MAX_PAYLOAD_BYTES = 1048576
 E.ALLOWED_LOOPBACK_HOSTS = {
     ["127.0.0.1"] = true,
@@ -67,8 +67,14 @@ E.stats = E.stats or {
 E._socket = nil
 E._socket_module = nil
 E._socket_checked = false
+E._socket_connecting = false
+E._send_buffer = ""
+E._last_buffered_payload = nil
 E._next_connect_at = 0
 E._last_payload = nil
+E._last_pushed_phase = nil
+E._last_fallback_state_key = nil
+E._last_fallback_payload = nil
 E._last_tick_t = nil
 E._card_ids = setmetatable({}, { __mode = "k" })
 E._card_id_next = nil
@@ -1803,8 +1809,14 @@ function E.reset_transport()
     E._socket = nil
     E._socket_module = nil
     E._socket_checked = false
+    E._socket_connecting = false
+    E._send_buffer = ""
+    E._last_buffered_payload = nil
     E._next_connect_at = 0
     E._last_payload = nil
+    E._last_pushed_phase = nil
+    E._last_fallback_state_key = nil
+    E._last_fallback_payload = nil
     E._last_tick_t = nil
     E.last_error = nil
 end
@@ -1878,6 +1890,19 @@ function E.write_atomic(payload)
     return true, nil
 end
 
+local function fallback_file_exists()
+    local path = E.fallback_path()
+    if type(path) ~= "string" or path == "" then
+        return false
+    end
+    local fh = io.open(path, "rb")
+    if fh then
+        fh:close()
+        return true
+    end
+    return false
+end
+
 local function get_socket_module()
     if E._socket_checked then
         return E._socket_module
@@ -1890,6 +1915,60 @@ local function get_socket_module()
         E._socket_module = nil
     end
     return E._socket_module
+end
+
+local function is_pending_socket_error(err)
+    local text = tostring(err or ""):lower()
+    if text == "" then
+        return false
+    end
+    local pending_markers = {
+        "timeout",
+        "would block",
+        "already in progress",
+        "einprogress",
+        "ewouldblock",
+        "try again",
+    }
+    for i = 1, #pending_markers do
+        if text:find(pending_markers[i], 1, true) ~= nil then
+            return true
+        end
+    end
+    return false
+end
+
+local function socket_writable(sock)
+    local mod = E._socket_module
+    if type(mod) ~= "table" or type(mod.select) ~= "function" then
+        return nil
+    end
+    local ok, _readable, writable = pcall(mod.select, {}, { sock }, 0)
+    if not ok or type(writable) ~= "table" then
+        return nil
+    end
+    if writable[sock] then
+        return true
+    end
+    for i = 1, #writable do
+        if writable[i] == sock then
+            return true
+        end
+    end
+    return false
+end
+
+local function close_socket(now)
+    if E._socket ~= nil then
+        pcall(function()
+            if E._socket.close then E._socket:close() end
+        end)
+    end
+    E._socket = nil
+    E._socket_connecting = false
+    E._send_buffer = ""
+    E._last_buffered_payload = nil
+    E._next_connect_at = (now or 0) + E.config.reconnect_backoff_s
 end
 
 local function ensure_socket(now)
@@ -1916,13 +1995,22 @@ local function ensure_socket(now)
         E.last_error = "socket.tcp unavailable"
         return nil
     end
+    -- Keep the balance/network update path non-blocking: all socket operations
+    -- use zero timeout and pending connects are resolved lazily on later ticks.
     pcall(function()
         if sock.settimeout then
-            sock:settimeout(E.config.tcp_timeout_s)
+            sock:settimeout(0)
         end
     end)
     local ok, err = sock:connect(E.config.host, E.config.port)
     if not ok then
+        if is_pending_socket_error(err) and type(socket_mod.select) == "function" then
+            E._socket = sock
+            E._socket_connecting = true
+            E._next_connect_at = 0
+            E.last_error = nil
+            return sock
+        end
         pcall(function()
             if sock.close then sock:close() end
         end)
@@ -1931,18 +2019,73 @@ local function ensure_socket(now)
         return nil
     end
     E._socket = sock
+    E._socket_connecting = false
     E._next_connect_at = 0
     return sock
 end
 
-local function close_socket(now)
-    if E._socket ~= nil then
-        pcall(function()
-            if E._socket.close then E._socket:close() end
-        end)
+local function count_newlines(text)
+    local count = 0
+    for _ in string.gmatch(text or "", "\n") do
+        count = count + 1
     end
-    E._socket = nil
-    E._next_connect_at = (now or 0) + E.config.reconnect_backoff_s
+    return count
+end
+
+-- Attempt to drain the non-blocking send buffer. Returns "sent", "pending",
+-- "no_socket", or "error" and updates stats/backoff on hard socket errors.
+local function flush_send_buffer(now)
+    local sock = E._socket
+    if sock == nil then
+        return "no_socket", "socket unavailable"
+    end
+    local was_connecting = E._socket_connecting == true
+    if was_connecting then
+        local writable = socket_writable(sock)
+        if writable == false then
+            return "pending", nil
+        end
+        if writable == true then
+            E._socket_connecting = false
+            was_connecting = false
+        end
+    end
+    local guard = 0
+    while #E._send_buffer > 0 and guard < 8 do
+        guard = guard + 1
+        local sent, err = sock:send(E._send_buffer)
+        if type(sent) == "number" then
+            if sent > 0 then
+                local sent_text = E._send_buffer:sub(1, sent)
+                E._send_buffer = E._send_buffer:sub(sent + 1)
+                local lines = count_newlines(sent_text)
+                if lines > 0 then
+                    E.stats.tcp_sends = E.stats.tcp_sends + lines
+                end
+                if #E._send_buffer == 0 then
+                    E._last_buffered_payload = nil
+                end
+                if E._socket_connecting then
+                    E._socket_connecting = false
+                end
+            else
+                return "pending", nil
+            end
+        elseif is_pending_socket_error(err) or (was_connecting and E._socket_connecting) then
+            return "pending", err
+        else
+            E.stats.tcp_errors = E.stats.tcp_errors + 1
+            E.last_error = "send: " .. tostring(err)
+            close_socket(now)
+            return "error", E.last_error
+        end
+    end
+    if #E._send_buffer > 0 then
+        return "pending", nil
+    end
+    E._socket_connecting = false
+    E.last_error = nil
+    return "sent", nil
 end
 
 function E.send_line(payload, now)
@@ -1951,63 +2094,71 @@ function E.send_line(payload, now)
     if #line > E.MAX_PAYLOAD_BYTES then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload exceeds max bytes"
-        return false, E.last_error
+        return false, E.last_error, "error"
     end
     local sock = ensure_socket(now)
     if sock == nil then
-        return false, E.last_error or "socket unavailable"
+        return false, E.last_error or "socket unavailable", "error"
     end
-    local sent, err = sock:send(line)
-    if not sent then
-        E.stats.tcp_errors = E.stats.tcp_errors + 1
-        E.last_error = "send: " .. tostring(err)
-        close_socket(now)
-        return false, E.last_error
+    if not (E._last_buffered_payload == payload and #E._send_buffer > 0) then
+        E._send_buffer = E._send_buffer .. line
+        E._last_buffered_payload = payload
     end
-    local offset = sent
-    local retries = 0
-    while type(offset) == "number" and offset < #line and retries < 4 do
-        local chunk = line:sub(offset + 1)
-        local next_sent, err2 = sock:send(chunk)
-        if not next_sent then
-            E.stats.tcp_errors = E.stats.tcp_errors + 1
-            E.last_error = "send: " .. tostring(err2)
-            close_socket(now)
-            return false, E.last_error
-        end
-        offset = offset + next_sent
-        retries = retries + 1
+    local status, err = flush_send_buffer(now)
+    if status == "sent" then
+        return true, nil, "sent"
     end
-    if type(offset) == "number" and offset < #line then
-        E.stats.tcp_errors = E.stats.tcp_errors + 1
-        E.last_error = "partial send"
-        close_socket(now)
-        return false, E.last_error
+    if status == "pending" then
+        return false, err or "socket write pending", "pending"
     end
-    E.stats.tcp_sends = E.stats.tcp_sends + 1
-    E.last_error = nil
-    return true, nil
+    if status == "no_socket" then
+        return false, err or "socket unavailable", "error"
+    end
+    return false, err or E.last_error or "send failed", "error"
 end
 
-function E.deliver(payload, now)
+function E.deliver(payload, now, state_key)
     now = now or 0
-    local tcp_ok, tcp_err = E.send_line(payload, now)
+    local tcp_ok, tcp_err, tcp_status = E.send_line(payload, now)
     if tcp_ok then
-        if E.config.always_write_file then
+        local need_file = E.config.always_write_file == true
+        local previous_key = E._last_fallback_state_key
+        if state_key ~= nil then
+            if previous_key == nil then
+                need_file = need_file or fallback_file_exists()
+            else
+                need_file = true
+            end
+        end
+        if need_file and E._last_fallback_payload == payload then
+            need_file = false
+        end
+        if need_file then
             local file_ok, file_err = E.write_atomic(payload)
             if file_ok then
                 E.stats.fallback_writes = E.stats.fallback_writes + 1
+                E._last_fallback_payload = payload
             else
                 E.stats.fallback_errors = E.stats.fallback_errors + 1
                 E.last_error = file_err
             end
         end
+        if state_key ~= nil then
+            E._last_fallback_state_key = state_key
+        end
         return true
+    end
+    if tcp_status ~= "pending" then
+        E.last_error = tcp_err or "tcp unavailable"
     end
     local file_ok, file_err = E.write_atomic(payload)
     if file_ok then
         E.stats.fallback_writes = E.stats.fallback_writes + 1
-        E.last_error = tcp_err
+        E._last_fallback_payload = payload
+        if state_key ~= nil then
+            E._last_fallback_state_key = state_key
+        end
+        E.last_error = (tcp_status == "pending") and nil or tcp_err
         return true
     end
     E.stats.fallback_errors = E.stats.fallback_errors + 1
@@ -2015,16 +2166,27 @@ function E.deliver(payload, now)
     return false
 end
 
+local function export_document(root)
+    local view = E.serialize_player_view(root)
+    local phase = type(view.phase) == "string" and view.phase or "game_over"
+    local game = is_table(view.game) and view.game or {}
+    local state_key = tostring(phase)
+        .. "|" .. tostring(game.ante or 0)
+        .. "|" .. tostring(game.round or 0)
+    return E.encode_json(view), state_key, phase
+end
+
 function E.push_once(g, now)
-    local ok_build, payload = pcall(E.export_json, g or G)
+    local ok_build, payload, state_key, phase = pcall(export_document, g or G)
     if not ok_build then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload: " .. tostring(payload)
         return false, nil
     end
-    local ok = E.deliver(payload, now or 0)
+    local ok = E.deliver(payload, now or 0, state_key)
     if ok then
         E._last_payload = payload
+        E._last_pushed_phase = phase
     end
     return ok, payload
 end
@@ -2051,12 +2213,20 @@ function E.tick(g, now)
         return false
     end
     now = now or now_seconds()
+    if E._socket ~= nil and #E._send_buffer > 0 then
+        flush_send_buffer(now)
+    end
     E.stats.ticks = E.stats.ticks + 1
-    if E._last_tick_t ~= nil and (now - E._last_tick_t) < E.config.min_push_interval_s then
+    local phase_now = current_phase(root)
+    local phase_urgent = E._last_pushed_phase ~= nil and phase_now ~= E._last_pushed_phase
+    if not phase_urgent
+        and E._last_tick_t ~= nil
+        and (now - E._last_tick_t) < E.config.min_push_interval_s
+    then
         return false
     end
     E._last_tick_t = now
-    local ok_build, payload = pcall(E.export_json, root)
+    local ok_build, payload, state_key, phase = pcall(export_document, root)
     if not ok_build then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload: " .. tostring(payload)
@@ -2065,9 +2235,10 @@ function E.tick(g, now)
     if payload == E._last_payload then
         return false
     end
-    local ok = E.deliver(payload, now)
+    local ok = E.deliver(payload, now, state_key)
     if ok then
         E._last_payload = payload
+        E._last_pushed_phase = phase
     end
     return ok
 end

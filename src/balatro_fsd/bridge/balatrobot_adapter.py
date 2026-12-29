@@ -17,6 +17,7 @@ so a future companion bridge can provide richer per-card data without changing t
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import math
@@ -392,6 +393,7 @@ _PUBLIC_JOKER_ARITHMETIC_HINTS: dict[str, tuple[str, float]] = {
     "j_wrathful_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 3.0),
     "j_gluttenous_joker": (JOKER_ARITHMETIC_CATEGORY_MULT, 3.0),
     "j_jolly": (JOKER_ARITHMETIC_CATEGORY_MULT, 8.0),
+    "j_half": (JOKER_ARITHMETIC_CATEGORY_MULT, 20.0),
     "j_zany": (JOKER_ARITHMETIC_CATEGORY_MULT, 12.0),
     "j_mad": (JOKER_ARITHMETIC_CATEGORY_MULT, 10.0),
     "j_crazy": (JOKER_ARITHMETIC_CATEGORY_MULT, 12.0),
@@ -440,6 +442,333 @@ _PUBLIC_JOKER_ARITHMETIC_HINTS: dict[str, tuple[str, float]] = {
     "j_baseball": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
     "j_bloodstone": (JOKER_ARITHMETIC_CATEGORY_XMULT, 1.5),
 }
+
+
+# Public vanilla joker center ability defaults (from the pinned jackdaw public
+# center table): deterministic physics metadata used only to reconstruct the
+# same public ability/functional fields as balatro-core::extract.rs when the
+# BalatroBot v1.5.2 gamestate omits card.ability. Dynamic scaling values that
+# the game stores in ability.* are refreshed from the public UI effect text.
+_PUBLIC_JOKER_ABILITY_CONFIG: dict[str, dict[str, Any]] = {'j_joker': {'mult': 4.0},
+ 'j_greedy_joker': {'extra': {'s_mult': 3.0, 'suit': 'Diamonds'}},
+ 'j_lusty_joker': {'extra': {'s_mult': 3.0, 'suit': 'Hearts'}},
+ 'j_wrathful_joker': {'extra': {'s_mult': 3.0, 'suit': 'Spades'}},
+ 'j_gluttenous_joker': {'extra': {'s_mult': 3.0, 'suit': 'Clubs'}},
+ 'j_jolly': {'t_mult': 8.0},
+ 'j_zany': {'t_mult': 12.0},
+ 'j_mad': {'t_mult': 10.0},
+ 'j_crazy': {'t_mult': 12.0},
+ 'j_droll': {'t_mult': 10.0},
+ 'j_sly': {'t_chips': 50.0},
+ 'j_wily': {'t_chips': 100.0},
+ 'j_clever': {'t_chips': 80.0},
+ 'j_devious': {'t_chips': 100.0},
+ 'j_crafty': {'t_chips': 80.0},
+ 'j_half': {'extra': {'mult': 20.0, 'size': 3.0}},
+ 'j_mime': {'extra': 1.0},
+ 'j_credit_card': {'extra': 20.0},
+ 'j_ceremonial': {'mult': 0.0},
+ 'j_banner': {'extra': 30.0},
+ 'j_mystic_summit': {'extra': {'d_remaining': 0.0, 'mult': 15.0}},
+ 'j_marble': {'extra': 1.0},
+ 'j_loyalty_card': {'extra': {'Xmult': 4.0, 'every': 5.0, 'remaining': '5 remaining'}},
+ 'j_8_ball': {'extra': 4.0},
+ 'j_misprint': {'extra': {'max': 23.0, 'min': 0.0}},
+ 'j_dusk': {'extra': 1.0},
+ 'j_chaos': {'extra': 1.0},
+ 'j_fibonacci': {'extra': 8.0},
+ 'j_steel_joker': {'extra': 0.2},
+ 'j_scary_face': {'extra': 30.0},
+ 'j_abstract': {'extra': 3.0},
+ 'j_delayed_grat': {'extra': 2.0},
+ 'j_hack': {'extra': 1.0},
+ 'j_gros_michel': {'extra': {'mult': 15.0, 'odds': 6.0}},
+ 'j_even_steven': {'extra': 4.0},
+ 'j_odd_todd': {'extra': 31.0},
+ 'j_scholar': {'extra': {'chips': 20.0, 'mult': 4.0}},
+ 'j_business': {'extra': 2.0},
+ 'j_supernova': {'extra': 1.0},
+ 'j_ride_the_bus': {'extra': 1.0},
+ 'j_space': {'extra': 4.0},
+ 'j_egg': {'extra': 3.0},
+ 'j_burglar': {'extra': 3.0},
+ 'j_blackboard': {'extra': 3.0},
+ 'j_runner': {'extra': {'chip_mod': 15.0, 'chips': 0.0}},
+ 'j_ice_cream': {'extra': {'chip_mod': 5.0, 'chips': 100.0}},
+ 'j_blue_joker': {'extra': 2.0},
+ 'j_constellation': {'Xmult': 1.0, 'extra': 0.1},
+ 'j_hiker': {'extra': 5.0},
+ 'j_faceless': {'extra': {'dollars': 5.0, 'faces': 3.0}},
+ 'j_green_joker': {'extra': {'discard_sub': 1.0, 'hand_add': 1.0}},
+ 'j_todo_list': {'extra': {'dollars': 4.0, 'poker_hand': 'High Card'}},
+ 'j_cavendish': {'extra': {'Xmult': 3.0, 'odds': 1000.0}},
+ 'j_card_sharp': {'extra': {'Xmult': 3.0}},
+ 'j_red_card': {'extra': 3.0},
+ 'j_madness': {'extra': 0.5},
+ 'j_square': {'extra': {'chip_mod': 4.0, 'chips': 0.0}},
+ 'j_seance': {'extra': {'poker_hand': 'Straight Flush'}},
+ 'j_riff_raff': {'extra': 2.0},
+ 'j_vampire': {'Xmult': 1.0, 'extra': 0.1},
+ 'j_hologram': {'Xmult': 1.0, 'extra': 0.25},
+ 'j_vagabond': {'extra': 4.0},
+ 'j_baron': {'extra': 1.5},
+ 'j_cloud_9': {'extra': 1.0},
+ 'j_rocket': {'extra': {'dollars': 1.0, 'increase': 2.0}},
+ 'j_obelisk': {'Xmult': 1.0, 'extra': 0.2},
+ 'j_photograph': {'extra': 2.0},
+ 'j_gift': {'extra': 1.0},
+ 'j_turtle_bean': {'extra': {'h_mod': 1.0, 'h_size': 5.0}},
+ 'j_erosion': {'extra': 4.0},
+ 'j_reserved_parking': {'extra': {'dollars': 1.0, 'odds': 2.0}},
+ 'j_mail': {'extra': 5.0},
+ 'j_to_the_moon': {'extra': 1.0},
+ 'j_hallucination': {'extra': 2.0},
+ 'j_fortune_teller': {'extra': 1.0},
+ 'j_juggler': {'h_size': 1.0},
+ 'j_drunkard': {'d_size': 1.0},
+ 'j_stone': {'extra': 25.0},
+ 'j_golden': {'extra': 4.0},
+ 'j_lucky_cat': {'Xmult': 1.0, 'extra': 0.25},
+ 'j_baseball': {'extra': 1.5},
+ 'j_bull': {'extra': 2.0},
+ 'j_trading': {'extra': 3.0},
+ 'j_flash': {'mult': 0.0, 'extra': 2.0},
+ 'j_popcorn': {'mult': 20.0, 'extra': 4.0},
+ 'j_trousers': {'extra': 2.0},
+ 'j_ancient': {'extra': 1.5},
+ 'j_ramen': {'Xmult': 2.0, 'extra': 0.01},
+ 'j_walkie_talkie': {'extra': {'chips': 10.0, 'mult': 4.0}},
+ 'j_selzer': {'extra': 10.0},
+ 'j_castle': {'extra': {'chip_mod': 3.0, 'chips': 0.0}},
+ 'j_smiley': {'extra': 5.0},
+ 'j_campfire': {'extra': 0.25},
+ 'j_ticket': {'extra': 4.0},
+ 'j_acrobat': {'extra': 3.0},
+ 'j_sock_and_buskin': {'extra': 1.0},
+ 'j_swashbuckler': {'mult': 1.0},
+ 'j_troubadour': {'extra': {'h_plays': -1.0, 'h_size': 2.0}},
+ 'j_throwback': {'extra': 0.25},
+ 'j_hanging_chad': {'extra': 2.0},
+ 'j_rough_gem': {'extra': 1.0},
+ 'j_bloodstone': {'extra': {'Xmult': 1.5, 'odds': 2.0}},
+ 'j_arrowhead': {'extra': 50.0},
+ 'j_onyx_agate': {'extra': 7.0},
+ 'j_glass': {'Xmult': 1.0, 'extra': 0.75},
+ 'j_flower_pot': {'extra': 3.0},
+ 'j_wee': {'extra': {'chip_mod': 8.0, 'chips': 0.0}},
+ 'j_merry_andy': {'h_size': -1.0, 'd_size': 3.0},
+ 'j_idol': {'extra': 2.0},
+ 'j_seeing_double': {'extra': 2.0},
+ 'j_matador': {'extra': 8.0},
+ 'j_hit_the_road': {'extra': 0.5},
+ 'j_duo': {'Xmult': 2.0},
+ 'j_trio': {'Xmult': 3.0},
+ 'j_family': {'Xmult': 4.0},
+ 'j_order': {'Xmult': 3.0},
+ 'j_tribe': {'Xmult': 2.0},
+ 'j_stuntman': {'extra': {'chip_mod': 250.0, 'h_size': 2.0}},
+ 'j_invisible': {'extra': 2.0},
+ 'j_satellite': {'extra': 1.0},
+ 'j_shoot_the_moon': {'extra': 13.0},
+ 'j_drivers_license': {'extra': 3.0},
+ 'j_burnt': {'h_size': 0.0, 'extra': 4.0},
+ 'j_bootstraps': {'extra': {'dollars': 5.0, 'mult': 2.0}},
+ 'j_caino': {'extra': 1.0},
+ 'j_triboulet': {'extra': 2.0},
+ 'j_yorick': {'extra': {'discards': 23.0, 'xmult': 1.0}}}
+
+_IS_SCALING_JOKER_KEYS: frozenset[str] = frozenset(
+    {
+        "j_green_joker",
+        "j_ride_the_bus",
+        "j_red_card",
+        "j_square",
+        "j_runner",
+        "j_ice_cream",
+        "j_constellation",
+        "j_hologram",
+        "j_vampire",
+        "j_obelisk",
+        "j_lucky_cat",
+        "j_campfire",
+        "j_madness",
+        "j_ceremonial",
+        "j_trousers",
+        "j_flash",
+        "j_fortune_teller",
+        "j_castle",
+        "j_wee",
+        "j_hiker",
+        "j_rocket",
+        "j_caino",
+        "j_yorick",
+        "j_glass",
+        "j_steel_joker",
+        "j_stone",
+        "j_bull",
+        "j_bootstraps",
+        "j_swashbuckler",
+        "j_erosion",
+        "j_throwback",
+        "j_hit_the_road",
+        "j_stencil",
+        "j_blue_joker",
+        "j_supernova",
+        "j_egg",
+    }
+)
+# Keys whose public "Currently ..." UI effect reflects a value mutated in
+# card.ability (and therefore visible to extract_joker_functional_stats).
+_PUBLIC_JOKER_EFFECT_CHANNELS: dict[str, str] = {
+    "j_hologram": "x_mult",
+    "j_constellation": "x_mult",
+    "j_vampire": "x_mult",
+    "j_obelisk": "x_mult",
+    "j_lucky_cat": "x_mult",
+    "j_glass": "x_mult",
+    "j_madness": "x_mult",
+    "j_hit_the_road": "x_mult",
+    "j_campfire": "x_mult",
+    "j_caino": "x_mult",
+    "j_yorick": "x_mult",
+    "j_green_joker": "mult",
+    "j_ride_the_bus": "mult",
+    "j_trousers": "mult",
+    "j_red_card": "mult",
+    "j_flash": "mult",
+    "j_ceremonial": "mult",
+    "j_swashbuckler": "mult",
+    "j_runner": "chips",
+    "j_square": "chips",
+    "j_ice_cream": "chips",
+    "j_castle": "chips",
+    "j_wee": "chips",
+}
+_ABILITY_NUMERIC_FIELDS: tuple[str, ...] = (
+    "mult",
+    "h_mult",
+    "h_x_mult",
+    "h_dollars",
+    "p_dollars",
+    "t_mult",
+    "t_chips",
+    "x_mult",
+    "h_size",
+    "d_size",
+    "extra_value",
+    "perma_bonus",
+    "bonus",
+    "hands_played_at_create",
+)
+_ABILITY_OPTIONAL_NUMERIC_FIELDS: tuple[str, ...] = (
+    "invis_rounds",
+    "caino_xmult",
+    "yorick_discards",
+    "burnt_hand",
+    "loyalty_remaining",
+)
+_ABILITY_BOOL_FIELDS: tuple[str, ...] = (
+    "forced_selection",
+    "couponed",
+    "played_this_ante",
+    "perma_debuff",
+    "queue_negative_removal",
+)
+_EFFECT_CURRENT_RE = re.compile(
+    r"(?i)(?:currently|current|현재)\s*([^)]*)"
+)
+_EFFECT_X_RE = re.compile(r"([xX\u00d7])\s*([0-9]+(?:\.[0-9]+)?)")
+_EFFECT_NUM_RE = re.compile(r"([+-]?)\s*([0-9]+(?:\.[0-9]+)?)")
+
+
+def _public_joker_ability_defaults(key: str) -> dict[str, Any]:
+    cfg = _PUBLIC_JOKER_ABILITY_CONFIG.get(key, {})
+    ability: dict[str, Any] = {
+        ability_field: 0.0 for ability_field in _ABILITY_NUMERIC_FIELDS
+    }
+    ability["x_mult"] = _to_float(cfg.get("Xmult"), 1.0)
+    for ability_field in _ABILITY_NUMERIC_FIELDS:
+        if ability_field == "x_mult":
+            continue
+        if ability_field in cfg:
+            ability[ability_field] = _to_float(cfg.get(ability_field), 0.0)
+    ability["extra"] = copy.deepcopy(cfg["extra"]) if "extra" in cfg else None
+    for ability_field in _ABILITY_OPTIONAL_NUMERIC_FIELDS:
+        ability[ability_field] = None
+    for ability_field in _ABILITY_BOOL_FIELDS:
+        ability[ability_field] = False
+    ability["to_do_poker_hand"] = None
+    if key == "j_invisible":
+        ability["invis_rounds"] = 0.0
+    elif key == "j_caino":
+        ability["caino_xmult"] = 1.0
+    elif key == "j_yorick":
+        extra = ability.get("extra")
+        if isinstance(extra, Mapping) and isinstance(extra.get("discards"), (int, float)):
+            ability["yorick_discards"] = float(extra["discards"])
+    elif key == "j_loyalty_card":
+        ability["burnt_hand"] = 0.0
+        extra = ability.get("extra")
+        if isinstance(extra, Mapping) and isinstance(extra.get("every"), (int, float)):
+            ability["loyalty_remaining"] = float(extra["every"])
+    return ability
+
+
+def _public_joker_effect_current(card: Mapping[str, Any]) -> tuple[str, float] | None:
+    value = _as_mapping(card.get("value"))
+    effect = value.get("effect")
+    if not isinstance(effect, str) or not effect.strip():
+        effect = card.get("effect")
+    if not isinstance(effect, str) or not effect.strip():
+        return None
+    text = effect
+    match = _EFFECT_CURRENT_RE.search(text)
+    if match is not None:
+        tail = match.group(1)
+        x_match = _EFFECT_X_RE.search(tail)
+        if x_match is not None:
+            return "x", float(x_match.group(2))
+        num_match = _EFFECT_NUM_RE.search(tail)
+        if num_match is not None:
+            val = float(num_match.group(2))
+            if num_match.group(1) == "-":
+                val = -val
+            return "plus", val
+    x_matches = list(_EFFECT_X_RE.finditer(text))
+    if x_matches:
+        return "x", float(x_matches[-1].group(2))
+    return None
+
+
+def _apply_public_joker_effect(
+    ability: dict[str, Any], key: str, card: Mapping[str, Any]
+) -> None:
+    channel = _PUBLIC_JOKER_EFFECT_CHANNELS.get(key)
+    if channel is None:
+        return
+    parsed = _public_joker_effect_current(card)
+    if parsed is None:
+        return
+    kind, value = parsed
+    if channel == "x_mult":
+        if kind != "x":
+            return
+        target = max(1.0, value)
+        if key == "j_caino":
+            ability["caino_xmult"] = target
+        else:
+            ability["x_mult"] = target
+    elif channel == "mult":
+        if kind != "plus":
+            return
+        ability["mult"] = max(0.0, value)
+    elif channel == "chips":
+        if kind != "plus":
+            return
+        extra = ability.get("extra")
+        if isinstance(extra, dict):
+            extra["chips"] = max(0.0, value)
+
 _EDITION_ALIASES: dict[str, str] = {
     "FOIL": "foil",
     "HOLO": "holo",
@@ -1619,21 +1948,29 @@ def evaluate_joker_arithmetic(
     if hint is not None:
         hint_category, hint_default = hint
         if hint_category == JOKER_ARITHMETIC_CATEGORY_CHIPS and chips_val <= 0.0:
-            if is_scaling and scaling_counter > 0.0:
-                chips_val = scaling_counter
-            elif key == "j_blue_joker" and isinstance(snapshot, Mapping):
+            if key == "j_blue_joker" and isinstance(snapshot, Mapping):
                 deck_remaining = _to_int(snapshot.get("deck_remaining"), 0)
                 chips_val = max(1.0, 2.0 * float(max(0, deck_remaining)))
+            elif is_scaling and scaling_counter > 1.0:
+                chips_val = scaling_counter
+            elif key == "j_banner" and isinstance(snapshot, Mapping):
+                discards_left = max(0, _to_int(snapshot.get("discards_left"), 0))
+                chips_val = hint_default * float(discards_left)
             elif hint_default > 0.0:
                 chips_val = hint_default
+            elif is_scaling and scaling_counter > 0.0:
+                chips_val = scaling_counter
             else:
                 chips_val = 1.0
             hint_channel = hint_category
         elif hint_category == JOKER_ARITHMETIC_CATEGORY_MULT and mult_val <= 0.0:
-            if is_scaling and scaling_counter > 0.0:
+            if key == "j_supernova":
+                if is_scaling and scaling_counter > 1.0:
+                    mult_val = scaling_counter
+                else:
+                    mult_val = _public_played_hand_count(snapshot) + 1.0
+            elif is_scaling and scaling_counter > 0.0:
                 mult_val = scaling_counter
-            elif key == "j_supernova":
-                mult_val = _public_played_hand_count(snapshot) + 1.0
             elif hint_default > 0.0:
                 mult_val = hint_default
             else:
@@ -2173,6 +2510,23 @@ class StateTranslator:
             return _to_int(sell, 0)
         return 0
 
+    @staticmethod
+    def _playing_card_base_chips(
+        enhancement: str | None,
+        rank: str | None,
+        extra_chips: Any,
+        *,
+        has_extra: bool = False,
+    ) -> float:
+        if has_extra:
+            return _to_float(extra_chips, 0.0)
+        if enhancement == "m_stone":
+            return 50.0
+        nominal = _RANK_NOMINAL_CHIPS.get(rank or "", 0.0)
+        if enhancement == "m_bonus":
+            nominal += 30.0
+        return nominal
+
     def _translate_hand_card(self, card: Any, index: int) -> dict[str, Any]:
         card_map = _as_mapping(card)
         state = _as_mapping(card_map.get("state"))
@@ -2198,13 +2552,13 @@ class StateTranslator:
         if enhancement == "m_stone":
             rank = None
             suit = None
-        extra_chips = _extra_lookup(card_map, "base_chips")
-        if extra_chips is not None:
-            base_chips = _to_float(extra_chips, 0.0)
-        elif enhancement == "m_stone":
-            base_chips = 0.0
-        else:
-            base_chips = _RANK_NOMINAL_CHIPS.get(rank or "", 0.0)
+        extra_chips = _extra_lookup(card_map, "base_chips", default=_SENTINEL)
+        base_chips = self._playing_card_base_chips(
+            enhancement,
+            rank,
+            None if extra_chips is _SENTINEL else extra_chips,
+            has_extra=extra_chips is not _SENTINEL,
+        )
         return {
             "index": self._index(card_map, index),
             "sort_id": self._sort_id(card_map, index),
@@ -2306,6 +2660,65 @@ class StateTranslator:
                 return found
         return default
 
+    def _resolved_joker_ability(
+        self, card: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Resolve public joker ability fields (explicit > legacy aliases > center/effect)."""
+        key = self._card_key(card)
+        ability = _public_joker_ability_defaults(key)
+        explicit = self._ability_source(card)
+        if not explicit:
+            _apply_public_joker_effect(ability, key, card)
+            return ability
+        for ability_field in _ABILITY_NUMERIC_FIELDS:
+            aliases = (
+                (ability_field, "Xmult", "xmult")
+                if ability_field == "x_mult"
+                else (ability_field,)
+            )
+            found: Any = _SENTINEL
+            for alias in aliases:
+                if alias in explicit:
+                    found = explicit[alias]
+                    break
+            if found is _SENTINEL:
+                found = _extra_lookup(card, *aliases, default=_SENTINEL)
+            if found is not _SENTINEL:
+                ability[ability_field] = _to_float(found, ability[ability_field])
+        if "extra" in explicit:
+            ability["extra"] = _public_json_value(explicit.get("extra"))
+        for ability_field in _ABILITY_OPTIONAL_NUMERIC_FIELDS:
+            raw = self._ability_lookup(
+                card, explicit, ability_field, default=_SENTINEL
+            )
+            if raw is _SENTINEL:
+                continue
+            if raw is None or isinstance(raw, bool):
+                ability[ability_field] = None
+            else:
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError, OverflowError):
+                    val = float("nan")
+                ability[ability_field] = val if math.isfinite(val) else None
+        todo_raw = self._ability_lookup(
+            card, explicit, "to_do_poker_hand", default=None
+        )
+        if isinstance(todo_raw, Mapping):
+            todo_raw = _lookup(todo_raw, "name", "key")
+        todo_text = _to_str(todo_raw).strip() if todo_raw is not None else ""
+        if todo_text:
+            ability["to_do_poker_hand"] = todo_text
+        for ability_field in _ABILITY_BOOL_FIELDS:
+            found = _SENTINEL
+            if ability_field in explicit:
+                found = explicit[ability_field]
+            else:
+                found = _extra_lookup(card, ability_field, default=_SENTINEL)
+            if found is not _SENTINEL:
+                ability[ability_field] = _to_bool(found, False)
+        return ability
+
     def _joker_ability_fields(
         self,
         card: Mapping[str, Any],
@@ -2313,25 +2726,12 @@ class StateTranslator:
         hidden: bool = False,
     ) -> dict[str, Any]:
         """Translate public PlayerView ability fields (F2 zero-drop) matching schema.rs."""
-        numeric_defaults: dict[str, float] = {
-            "mult": 0.0,
-            "h_mult": 0.0,
-            "h_x_mult": 0.0,
-            "h_dollars": 0.0,
-            "p_dollars": 0.0,
-            "t_mult": 0.0,
-            "t_chips": 0.0,
-            "x_mult": 1.0,
-            "h_size": 0.0,
-            "d_size": 0.0,
-            "extra_value": 0.0,
-            "perma_bonus": 0.0,
-            "bonus": 0.0,
-            "hands_played_at_create": 0.0,
-        }
         if hidden:
+            numeric_defaults = {
+                ability_field: 0.0 for ability_field in _ABILITY_NUMERIC_FIELDS
+            }
             return {
-                **{key: 0.0 for key in numeric_defaults},
+                **numeric_defaults,
                 "extra": None,
                 "forced_selection": False,
                 "invis_rounds": None,
@@ -2345,28 +2745,17 @@ class StateTranslator:
                 "perma_debuff": False,
                 "queue_negative_removal": False,
             }
-        ability = self._ability_source(card)
-        fields: dict[str, Any] = {}
-        for key, default in numeric_defaults.items():
-            aliases = (key, "Xmult", "xmult") if key == "x_mult" else (key,)
-            raw = self._ability_lookup(card, ability, *aliases, default=default)
-            fields[key] = _to_float(raw, default)
-        raw_extra = ability.get("extra") if "extra" in ability else None
-        fields["extra"] = _public_json_value(raw_extra)
+        ability = self._resolved_joker_ability(card)
+        fields: dict[str, Any] = {
+            ability_field: _to_float(ability.get(ability_field), 0.0)
+            for ability_field in _ABILITY_NUMERIC_FIELDS
+        }
+        fields["extra"] = _public_json_value(ability.get("extra"))
         fields["forced_selection"] = _to_bool(
-            self._ability_lookup(
-                card, ability, "forced_selection", default=False
-            ),
-            False,
+            ability.get("forced_selection"), False
         )
-        for option_key in (
-            "invis_rounds",
-            "caino_xmult",
-            "yorick_discards",
-            "burnt_hand",
-            "loyalty_remaining",
-        ):
-            raw = self._ability_lookup(card, ability, option_key, default=None)
+        for option_key in _ABILITY_OPTIONAL_NUMERIC_FIELDS:
+            raw = ability.get(option_key)
             if raw is None or isinstance(raw, bool):
                 fields[option_key] = None
             else:
@@ -2375,11 +2764,7 @@ class StateTranslator:
                 except (TypeError, ValueError, OverflowError):
                     value = float("nan")
                 fields[option_key] = value if math.isfinite(value) else None
-        todo_raw = self._ability_lookup(
-            card, ability, "to_do_poker_hand", default=None
-        )
-        if isinstance(todo_raw, Mapping):
-            todo_raw = _lookup(todo_raw, "name", "key")
+        todo_raw = ability.get("to_do_poker_hand")
         todo_text = _to_str(todo_raw).strip() if todo_raw is not None else ""
         fields["to_do_poker_hand"] = todo_text or None
         for flag_key in (
@@ -2388,22 +2773,16 @@ class StateTranslator:
             "perma_debuff",
             "queue_negative_removal",
         ):
-            fields[flag_key] = _to_bool(
-                self._ability_lookup(card, ability, flag_key, default=False),
-                False,
-            )
+            fields[flag_key] = _to_bool(ability.get(flag_key), False)
         return fields
 
     def _joker_functional_fields(self, card: Mapping[str, Any]) -> dict[str, Any]:
-        """Translate public joker arithmetic fields without name heuristics.
+        """Translate public joker functional stats mirroring balatro-core::extract.rs.
 
         Canonical aliases (top-level or ``fsd``/``extra``/``ability``) win when
-        present. When a bridge provides only the raw Balatro ``ability`` table,
-        derive the same public values as ``balatro-core::extract.rs``:
-        ``t_chips``/chips, ``mult``/``t_mult``, ``x_mult``/``Xmult``/``caino_xmult``,
-        table ``extra.{chips,mult,x_mult,Xmult}`` and public edition bonuses.
-        Cards without either representation keep the historical defaults
-        (0/0/1/false/0), preserving the existing public-state contract.
+        present. Otherwise the public center ability defaults plus any dynamic
+        value exposed by the public UI effect are used, followed by the same
+        edition arithmetic bonus extraction as the Rust core.
         """
         card_map = _as_mapping(card)
         direct_chips = _extra_lookup(card_map, "chips_val", default=_SENTINEL)
@@ -2412,94 +2791,64 @@ class StateTranslator:
         direct_scaling = _extra_lookup(card_map, "is_scaling", default=_SENTINEL)
         direct_counter = _extra_lookup(card_map, "scaling_counter", default=_SENTINEL)
 
-        ability: Mapping[str, Any] = {}
-        raw_markers = (
-            "t_chips",
-            "chips",
-            "mult",
-            "t_mult",
-            "x_mult",
-            "Xmult",
-            "caino_xmult",
-            "extra",
+        key = self._card_key(card_map)
+        ability = self._resolved_joker_ability(card_map)
+        raw_chips = max(0.0, _to_float(ability.get("t_chips"), 0.0))
+        raw_mult = max(
+            0.0,
+            _to_float(ability.get("mult"), 0.0)
+            + _to_float(ability.get("t_mult"), 0.0),
         )
-        for container_key in ("ability", "fsd", "extra"):
-            candidate = card_map.get(container_key)
-            if isinstance(candidate, Mapping) and any(
-                marker in candidate for marker in raw_markers
-            ):
-                ability = candidate
-                break
-        raw_chips = 0.0
-        raw_mult = 0.0
-        raw_x = 1.0
-        extra_num: float | None = None
-        if ability:
-            raw_chips += max(0.0, _to_float(ability.get("t_chips"), 0.0))
-            raw_chips += max(0.0, _to_float(ability.get("chips"), 0.0))
-            raw_mult += max(0.0, _to_float(ability.get("mult"), 0.0))
-            raw_mult += max(0.0, _to_float(ability.get("t_mult"), 0.0))
-            for key in ("x_mult", "Xmult", "caino_xmult"):
-                raw_x = max(raw_x, _to_float(ability.get(key), 1.0))
-            extra = ability.get("extra")
-            if isinstance(extra, Mapping):
-                raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
-                raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))
-                for key in ("x_mult", "Xmult", "xmult"):
-                    raw_x = max(raw_x, _to_float(extra.get(key), 1.0))
-            elif isinstance(extra, (int, float)) and not isinstance(extra, bool):
-                extra_num = max(0.0, _to_float(extra, 0.0))
+        raw_x = max(1.0, _to_float(ability.get("x_mult"), 1.0))
+        caino_raw = ability.get("caino_xmult")
+        if caino_raw is not None and not isinstance(caino_raw, bool):
+            raw_x = max(raw_x, _to_float(caino_raw, 0.0))
+        extra = ability.get("extra")
+        if isinstance(extra, Mapping):
+            raw_chips += max(0.0, _to_float(extra.get("chips"), 0.0))
+            raw_mult += max(0.0, _to_float(extra.get("mult"), 0.0))
+            for extra_key in ("x_mult", "Xmult", "xmult"):
+                if extra_key in extra:
+                    xm_val = _to_float(extra.get(extra_key), 0.0)
+                    if xm_val > 1.0:
+                        raw_x = max(raw_x, xm_val)
 
         edition = self._edition_from_card(card_map)
         ed_chips, ed_mult, ed_x = _EDITION_ARITHMETIC_BONUS.get(
             edition or "", (0.0, 0.0, 1.0)
         )
-
+        chips_val = max(0.0, raw_chips + ed_chips)
+        mult_val = max(0.0, raw_mult + ed_mult)
+        x_mult_val = max(1.0, raw_x) * (ed_x if ed_x > 1.0 else 1.0)
         if direct_chips is not _SENTINEL:
             chips_val = _to_float(direct_chips, 0.0)
-        elif ability:
-            chips_val = max(0.0, raw_chips + ed_chips)
-        else:
-            chips_val = 0.0
         if direct_mult is not _SENTINEL:
             mult_val = _to_float(direct_mult, 0.0)
-        elif ability:
-            mult_val = max(0.0, raw_mult + ed_mult)
-        else:
-            mult_val = 0.0
         if direct_x is not _SENTINEL:
             x_mult_val = _to_float(direct_x, 1.0)
-        elif ability:
-            x_mult_val = max(0.0, raw_x * ed_x)
-        else:
-            x_mult_val = 1.0
         if direct_scaling is not _SENTINEL:
             is_scaling = _to_bool(direct_scaling, False)
         else:
-            is_scaling = _to_bool(ability.get("is_scaling"), False) if ability else False
+            is_scaling = key in _IS_SCALING_JOKER_KEYS
         if direct_counter is not _SENTINEL:
             scaling_counter = _to_float(direct_counter, 0.0)
-        elif ability:
+        elif is_scaling:
             counter = 0.0
-            caino_val = _to_float(ability.get("caino_xmult"), 0.0)
-            if caino_val > 0.0:
-                counter = caino_val
-            elif raw_x > 1.0:
-                counter = raw_x
-            elif raw_mult > 0.0:
-                counter = raw_mult
-            elif raw_chips > 0.0:
-                counter = raw_chips
-            else:
-                extra = ability.get("extra")
-                if isinstance(extra, Mapping):
-                    for key in ("chips", "mult", "x_mult", "Xmult", "xmult", "dollars"):
-                        val = _to_float(extra.get(key), 0.0)
-                        if val > 0.0:
-                            counter = val
-                            break
-                elif extra_num is not None:
-                    counter = extra_num
+            if caino_raw is not None and not isinstance(caino_raw, bool):
+                counter = _to_float(caino_raw, 0.0)
+            elif _to_float(ability.get("x_mult"), 1.0) > 1.0:
+                counter = _to_float(ability.get("x_mult"), 0.0)
+            elif _to_float(ability.get("mult"), 0.0) > 0.0:
+                counter = _to_float(ability.get("mult"), 0.0)
+            elif _to_float(ability.get("t_chips"), 0.0) > 0.0:
+                counter = _to_float(ability.get("t_chips"), 0.0)
+            elif isinstance(extra, Mapping):
+                for extra_key in ("chips", "mult", "x_mult", "Xmult", "dollars"):
+                    if extra_key in extra and extra.get(extra_key) is not None:
+                        counter = _to_float(extra.get(extra_key), 0.0)
+                        break
+            elif isinstance(extra, (int, float)) and not isinstance(extra, bool):
+                counter = _to_float(extra, 0.0)
             scaling_counter = max(0.0, counter)
         else:
             scaling_counter = 0.0
@@ -2507,7 +2856,7 @@ class StateTranslator:
             "chips_val": chips_val,
             "mult_val": mult_val,
             "x_mult_val": x_mult_val,
-            "is_scaling": is_scaling,
+            "is_scaling": bool(is_scaling),
             "scaling_counter": scaling_counter,
         }
 
@@ -2594,11 +2943,14 @@ class StateTranslator:
             rank = None
             suit = None
             enhancement = None
-        extra_chips = _extra_lookup(card_map, "base_chips")
-        if extra_chips is not None:
-            base_chips = _to_float(extra_chips, 0.0)
-        elif is_playing_card and enhancement != "m_stone":
-            base_chips = _RANK_NOMINAL_CHIPS.get(rank or "", 0.0)
+        extra_chips = _extra_lookup(card_map, "base_chips", default=_SENTINEL)
+        if is_playing_card:
+            base_chips = self._playing_card_base_chips(
+                enhancement,
+                rank,
+                None if extra_chips is _SENTINEL else extra_chips,
+                has_extra=extra_chips is not _SENTINEL,
+            )
         else:
             base_chips = 0.0
         stickers = self._sticker_fields(card_map)
@@ -2661,6 +3013,29 @@ class StateTranslator:
             "remaining_edition_counts": [0] * 4,
         }
 
+    @staticmethod
+    def _starting_full_deck_summary(back: str) -> dict[str, Any]:
+        """Public starting-deck composition baseline for full-deck summary fields."""
+        summary = StateTranslator._empty_deck_summary()
+        if back == "b_abandoned":
+            summary["suit_counts"] = [9, 9, 9, 9]
+            summary["full_deck_rank_counts"] = [4] * 9 + [0, 0, 0, 4]
+            summary["face_cards"] = 0
+            summary["aces"] = 4
+            return summary
+        if back == "b_checkered":
+            # 26 Spades + 26 Hearts (two copies of every rank in each suit).
+            summary["suit_counts"] = [26, 0, 0, 26]
+            summary["full_deck_rank_counts"] = [4] * 13
+            summary["face_cards"] = 12
+            summary["aces"] = 4
+            return summary
+        summary["suit_counts"] = [13, 13, 13, 13]
+        summary["full_deck_rank_counts"] = [4] * 13
+        summary["face_cards"] = 12
+        summary["aces"] = 4
+        return summary
+
     def _card_deck_attributes(self, card: Any) -> dict[str, Any]:
         card_map = _as_mapping(card)
         key = self._card_key(card_map)
@@ -2721,24 +3096,82 @@ class StateTranslator:
                         elif rank == "Ace":
                             summary["aces"] = int(summary["aces"]) + 1
 
+    def _apply_full_special_counts(self, cards: list[Any], summary: dict[str, Any]) -> None:
+        """Add observed public enhancement/edition/seal counts to the starting deck baseline."""
+        for card in cards:
+            attrs = self._card_deck_attributes(card)
+            enhancement = attrs["enhancement"]
+            edition = attrs["edition"]
+            seal = attrs["seal"]
+            if enhancement is not None:
+                summary["enhanced_cards"] = int(summary["enhanced_cards"]) + 1
+                if enhancement == "m_steel":
+                    summary["steel_cards"] = int(summary["steel_cards"]) + 1
+                elif enhancement == "m_glass":
+                    summary["glass_cards"] = int(summary["glass_cards"]) + 1
+                elif enhancement == "m_gold":
+                    summary["gold_cards"] = int(summary["gold_cards"]) + 1
+            if edition is not None:
+                summary["edition_cards"] = int(summary["edition_cards"]) + 1
+            if seal is not None:
+                summary["seal_cards"] = int(summary["seal_cards"]) + 1
+            if enhancement in _ENHANCEMENT_FIELD_ORDER:
+                summary["full_enhancement_counts"][_ENHANCEMENT_FIELD_ORDER.index(enhancement)] += 1
+            if edition in _EDITION_ORDER:
+                summary["full_edition_counts"][_EDITION_ORDER.index(edition)] += 1
+            if seal in _SEAL_ORDER:
+                summary["full_seal_counts"][_SEAL_ORDER.index(seal)] += 1
+
     def _deck_summary(
         self,
         gamestate: Mapping[str, Any],
         cards: list[Any],
+        *,
+        hand_cards: list[Any] | None = None,
     ) -> dict[str, Any]:
         summary = self._empty_deck_summary()
         provided = _lookup(gamestate, "deck_summary")
+        full_keys = (
+            "suit_counts",
+            "face_cards",
+            "aces",
+            "enhanced_cards",
+            "steel_cards",
+            "glass_cards",
+            "gold_cards",
+            "edition_cards",
+            "seal_cards",
+            "full_deck_rank_counts",
+            "full_enhancement_counts",
+            "full_seal_counts",
+            "full_edition_counts",
+        )
+        has_explicit_full = False
         if isinstance(provided, Mapping):
             for key in summary:
                 if key in provided and isinstance(provided[key], (list, tuple)):
                     values = [int(_to_int(v, 0)) for v in provided[key]]
                     if len(values) >= len(summary[key]):
                         summary[key] = values[: len(summary[key])]
+                        if key in full_keys and any(values):
+                            has_explicit_full = True
                 elif key in provided and isinstance(provided[key], (int, float)):
                     summary[key] = int(_to_int(provided[key], 0))
+                    if key in full_keys and summary[key] != 0:
+                        has_explicit_full = True
         full_cards = _lookup(gamestate, "full_deck_cards", "playing_cards")
         if isinstance(full_cards, (list, tuple)) and full_cards:
-            self._apply_deck_counts(list(full_cards), summary, full=True)
+            full_cards_list = list(full_cards)
+            self._apply_deck_counts(full_cards_list, summary, full=True)
+            has_explicit_full = True
+        elif not has_explicit_full:
+            back = self._deck_key(gamestate)
+            baseline = self._starting_full_deck_summary(back)
+            for key in full_keys:
+                summary[key] = copy.deepcopy(baseline[key])
+            observed_full = list(cards) + list(hand_cards or [])
+            if observed_full:
+                self._apply_full_special_counts(observed_full, summary)
         if cards:
             summary["remaining_suit_counts"] = [0, 0, 0, 0]
             summary["remaining_rank_counts"] = [0] * 13
@@ -3179,7 +3612,7 @@ class StateTranslator:
                 deck_total = max(deck_remaining, 52)
             else:
                 deck_total = deck_remaining
-        deck_summary = self._deck_summary(gamestate, cards_raw)
+        deck_summary = self._deck_summary(gamestate, cards_raw, hand_cards=hand_raw)
 
         active_slot, blind_view = self._blind_slot_and_view(gamestate, phase)
         blind_on_deck_alias = _blind_on_deck_from_gamestate(gamestate)

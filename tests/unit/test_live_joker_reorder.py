@@ -203,12 +203,14 @@ class TestJokerArithmeticClassification(unittest.TestCase):
         translated = snapshot["jokers"]
         # Raw ability translation mirrors canonical public arithmetic values.
         self.assertEqual(translated[1]["mult_val"], 15.0)
-        self.assertEqual(translated[1]["is_scaling"], False)
+        self.assertTrue(translated[1]["is_scaling"])
+        self.assertEqual(translated[1]["scaling_counter"], 12.0)
         self.assertEqual(translated[2]["x_mult_val"], 2.5)
         self.assertEqual(translated[2]["scaling_counter"], 2.5)
-        # Adapter defaults remain intact for cards without ability data.
-        self.assertEqual(translated[3]["chips_val"], 0.0)
-        self.assertEqual(translated[5]["x_mult_val"], 1.0)
+        # Edition-only public arithmetic values match Rust extract/PlayerView.
+        self.assertEqual(translated[3]["chips_val"], 50.0)
+        self.assertEqual(translated[4]["mult_val"], 10.0)
+        self.assertEqual(translated[5]["x_mult_val"], 1.5)
 
         categories = [evaluate_joker_arithmetic(j)["category"] for j in translated]
         self.assertEqual(
