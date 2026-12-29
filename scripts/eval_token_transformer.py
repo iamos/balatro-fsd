@@ -72,6 +72,7 @@ from balatro_fsd.training.token_model import (
     BalatroEntityTokenTransformer,
     compute_skip_l2_ratios,
     model_kwargs_from_config,
+    v41_new_feature_block_specs,
 )
 from balatro_fsd.training.token_online import (
     POINTER_ENTITY_ACTION_TYPES,
@@ -648,12 +649,153 @@ def _run_student_native(
     return result
 
 
+COUNTERFACTUAL_DYE_MAX_STATES = 64
+
+
+def run_counterfactual_dye_probe(
+    model: BalatroEntityTokenTransformer,
+    device: torch.device,
+    dye_batches: list[dict[str, Any]],
+    *,
+    repr_health: dict[str, Any] | None = None,
+    checkpoint_online_state: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Run a bounded device-neutral counterfactual dye probe in ``no_grad`` mode.
+
+    Measures ``masked_decision_tv`` between base policy logits and:
+      (a) ``new_features``: v10/v11 appended feature columns zeroed
+      (b) ``h3_slots``: ``physics_summary[:, 50:64]`` zeroed when
+          ``physics_summary_version == 2``
+
+    Never calls ``compute_new_feature_block_utilization(model)`` in eval ``no_grad``
+    mode; instead passes ``utilization_report`` read from checkpoint
+    ``online_state`` (when available) or ``None``.
+    """
+    from balatro_fsd.diagnostics.repr_health import (
+        evaluate_neural_utilization_gate,
+        masked_decision_tv,
+    )
+
+    ckpt_util_report: dict[str, Any] | None = None
+    if isinstance(checkpoint_online_state, dict):
+        last_m = checkpoint_online_state.get("ppo_last_metrics")
+        if isinstance(last_m, dict) and isinstance(
+            last_m.get("new_feature_block_utilization"), dict
+        ):
+            ckpt_util_report = dict(last_m["new_feature_block_utilization"])
+
+    if not dye_batches:
+        gate = evaluate_neural_utilization_gate(
+            repr_health=repr_health,
+            utilization_report=ckpt_util_report,
+            counterfactual_tv=None,
+        )
+        return None, gate
+
+    g_all = torch.cat([b["global"] for b in dye_batches], dim=0).to(device)
+    n_groups = len(dye_batches[0]["groups"])
+    grp_all = [
+        torch.cat([b["groups"][i] for b in dye_batches], dim=0).to(device)
+        for i in range(n_groups)
+    ]
+    cat_all = torch.cat([b["cat_ids"] for b in dye_batches], dim=0).to(device)
+    pad_all = torch.cat([b["pad_mask"] for b in dye_batches], dim=0).to(device)
+    mask_all = torch.cat([b["action_type_mask"] for b in dye_batches], dim=0).to(device)
+    ps_all: torch.Tensor | None = None
+    if all(b.get("physics_summary") is not None for b in dye_batches):
+        ps_all = torch.cat([b["physics_summary"] for b in dye_batches], dim=0).to(device)
+    n_states = int(g_all.shape[0])
+
+    cf_tv: dict[str, Any] = {"n_states": n_states}
+    specs = v41_new_feature_block_specs(model)
+    ps_ver = int(getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY))
+    probe_h3 = (
+        ps_ver == PHYSICS_SUMMARY_VERSION_H3
+        and ps_all is not None
+        and int(ps_all.shape[1]) >= PHYSICS_SUMMARY_DIM
+    )
+    if specs or probe_h3:
+        with torch.no_grad():
+            base_logits = _model_out(
+                model,
+                g_all,
+                grp_all,
+                cat_all,
+                pad_all,
+                physics_summary=ps_all,
+            )["policy_logits"].float()
+            mask_np = mask_all.detach().cpu().numpy()
+            base_np = base_logits.detach().cpu().numpy()
+
+            if specs:
+                g_abl = g_all.clone()
+                grp_abl = [t.clone() for t in grp_all]
+                group_index = {
+                    str(name): idx for idx, name in enumerate(model.token_groups)
+                }
+                for spec in specs:
+                    start = int(spec["start"])
+                    end = int(spec["end"])
+                    if spec.get("kind") == "global":
+                        if start < int(g_abl.shape[1]):
+                            g_abl[:, start : min(end, int(g_abl.shape[1]))] = 0.0
+                    elif spec.get("kind") == "group":
+                        gi = group_index.get(str(spec.get("group")))
+                        if gi is not None and start < int(grp_abl[gi].shape[2]):
+                            grp_abl[gi][
+                                :, :, start : min(end, int(grp_abl[gi].shape[2]))
+                            ] = 0.0
+                abl_nf_logits = _model_out(
+                    model,
+                    g_abl,
+                    grp_abl,
+                    cat_all,
+                    pad_all,
+                    physics_summary=ps_all,
+                )["policy_logits"].float()
+                tv_nf = masked_decision_tv(
+                    base_np, abl_nf_logits.detach().cpu().numpy(), mask_np
+                )
+                cf_tv["new_features"] = float(tv_nf)
+
+            if probe_h3:
+                assert ps_all is not None
+                ps_abl = ps_all.clone()
+                ps_abl[:, 50:64] = 0.0
+                abl_h3_logits = _model_out(
+                    model,
+                    g_all,
+                    grp_all,
+                    cat_all,
+                    pad_all,
+                    physics_summary=ps_abl,
+                )["policy_logits"].float()
+                tv_h3 = masked_decision_tv(
+                    base_np, abl_h3_logits.detach().cpu().numpy(), mask_np
+                )
+                cf_tv["h3_slots"] = float(tv_h3)
+
+    primary_tv: float | None = None
+    if "new_features" in cf_tv:
+        primary_tv = float(cf_tv["new_features"])
+    elif "h3_slots" in cf_tv:
+        primary_tv = float(cf_tv["h3_slots"])
+
+    gate = evaluate_neural_utilization_gate(
+        repr_health=repr_health,
+        utilization_report=ckpt_util_report,
+        counterfactual_tv=primary_tv,
+    )
+    return (cf_tv if (len(cf_tv) > 1) else None), gate
+
+
 def _run_student_pointer_native(
     *,
     model: BalatroEntityTokenTransformer,
     device: torch.device,
     args: argparse.Namespace,
     parity_model: BalatroEntityTokenTransformer | None = None,
+    checkpoint_online_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a `pointer_v1` model through the native pointer arena path."""
     if not bool(getattr(model, "enable_subset_scorer", False)):
@@ -794,6 +936,17 @@ def _run_student_pointer_native(
         ReprHealthCollector(model, max_blind=512, max_shop=512)
         if want_repr_health
         else None
+    )
+    dye_batches: list[dict[str, Any]] = []
+    dye_collected = 0
+    dye_needed = bool(
+        v41_new_feature_block_specs(model)
+        or (
+            physics_skip
+            and int(getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY))
+            == PHYSICS_SUMMARY_VERSION_H3
+            and physics_skip_dim >= PHYSICS_SUMMARY_DIM
+        )
     )
     parity_model = parity_model if parity_model is not None else None
     if parity_model is not None:
@@ -1155,6 +1308,36 @@ def _run_student_pointer_native(
                 )
             if repr_collector is not None and not repr_collector.is_full():
                 repr_collector.record_batch(out, pad_t, phases_k)
+            if dye_needed and dye_collected < COUNTERFACTUAL_DYE_MAX_STATES:
+                valid_rows = torch.nonzero(
+                    action_type_mask_t.any(dim=1), as_tuple=False
+                ).reshape(-1)
+                if int(valid_rows.numel()) > 0:
+                    take = min(
+                        COUNTERFACTUAL_DYE_MAX_STATES - dye_collected,
+                        int(valid_rows.numel()),
+                    )
+                    sel = valid_rows[:take]
+                    dye_batches.append(
+                        {
+                            "global": g_t.index_select(0, sel).detach().cpu(),
+                            "groups": [
+                                grp_item.index_select(0, sel).detach().cpu()
+                                for grp_item in grp_t
+                            ],
+                            "cat_ids": cat_t.index_select(0, sel).detach().cpu(),
+                            "pad_mask": pad_t.index_select(0, sel).detach().cpu(),
+                            "action_type_mask": action_type_mask_t.index_select(0, sel)
+                            .detach()
+                            .cpu(),
+                            "physics_summary": (
+                                ps_t.index_select(0, sel).detach().cpu()
+                                if ps_t is not None
+                                else None
+                            ),
+                        }
+                    )
+                    dye_collected += take
             if pm_fh is not None:
                 if "p_win_prob" in out:
                     pm_pwin = (
@@ -1274,6 +1457,16 @@ def _run_student_pointer_native(
         missed_oneshot_audit=missed_oneshot_audit,
         repr_health=repr_health,
     )
+    counterfactual_tv, neural_utilization_gate = run_counterfactual_dye_probe(
+        model,
+        device,
+        dye_batches,
+        repr_health=repr_health,
+        checkpoint_online_state=checkpoint_online_state,
+    )
+    ps_version_out = int(
+        getattr(model, "physics_summary_version", PHYSICS_SUMMARY_VERSION_LEGACY)
+    )
     trunc, _trunc_delta, trunc_telemetry, _trunc_warning = (
         build_truncation_eval_telemetry(
             summary.get("token_truncation"),
@@ -1390,6 +1583,9 @@ def _run_student_pointer_native(
             else []
         ),
         "skip_l2_ratios": skip_l2_ratios or None,
+        "physics_summary_version": ps_version_out,
+        "counterfactual_tv": counterfactual_tv,
+        "neural_utilization_gate": neural_utilization_gate,
         "repr_health": repr_health,
         "diagnostic_flags": diagnostic_flags,
         "pointer_telemetry": {
@@ -1707,6 +1903,42 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--use-v41-cls-readout",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Optional override for v41-1 multi-level CLS+mean_pool readout head "
+            "(default None preserves checkpoint metadata)."
+        ),
+    )
+    parser.add_argument(
+        "--v41-cls-readout-init-std",
+        type=float,
+        default=None,
+        help=(
+            "Optional override for v41_cls_readout_init_std on load "
+            "(default None preserves checkpoint metadata)."
+        ),
+    )
+    parser.add_argument(
+        "--use-v41-new-feature-adapter",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Optional override for v41-1 direct new-feature residual adapters "
+            "(default None preserves checkpoint metadata)."
+        ),
+    )
+    parser.add_argument(
+        "--v41-new-feature-init-std",
+        type=float,
+        default=None,
+        help=(
+            "Optional override for v41_new_feature_init_std on load "
+            "(default None preserves checkpoint metadata)."
+        ),
+    )
+    parser.add_argument(
         "--save-postmortem",
         type=Path,
         default=None,
@@ -1788,9 +2020,14 @@ def main() -> None:
     allow_ps_upgrade = bool(
         getattr(args, "allow_physics_summary_v1_to_v2_warmstart", False)
     )
+    want_v41_cls_readout = getattr(args, "use_v41_cls_readout", None)
+    want_v41_cls_readout_init_std = getattr(args, "v41_cls_readout_init_std", None)
+    want_v41_new_feat_adapter = getattr(args, "use_v41_new_feature_adapter", None)
+    want_v41_new_feat_init_std = getattr(args, "v41_new_feature_init_std", None)
     if want_physics_skip:
         want_split_heads = True
     want_ema = bool(getattr(args, "use_ema_eval", False))
+    _online: dict[str, Any] | None = None
     if effective_head_mode == "pointer_v1":
         if args.subset_select_mode:
             print(
@@ -1815,6 +2052,10 @@ def main() -> None:
             ),
             physics_summary_version=want_ps_version,
             allow_physics_summary_v1_to_v2_warmstart=allow_ps_upgrade,
+            use_v41_cls_readout=want_v41_cls_readout,
+            v41_cls_readout_init_std=want_v41_cls_readout_init_std,
+            use_v41_new_feature_adapter=want_v41_new_feat_adapter,
+            v41_new_feature_init_std=want_v41_new_feat_init_std,
             use_ema=want_ema,
         )
         ensure_obs_version_match(cfg, requested_version, source=str(args.checkpoint))
@@ -1894,7 +2135,11 @@ def main() -> None:
     results: dict[str, Any] = {}
     if effective_head_mode == "pointer_v1":
         results["student"] = _run_student_pointer_native(
-            model=model, device=device, args=args, parity_model=parity_model
+            model=model,
+            device=device,
+            args=args,
+            parity_model=parity_model,
+            checkpoint_online_state=_online,
         )
     else:
         results["student"] = _run_student_native(

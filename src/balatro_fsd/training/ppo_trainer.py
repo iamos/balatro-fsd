@@ -362,10 +362,16 @@ def _classify_param_module(name: str) -> str:
             "mean_pool_",
             "l2_pool_",
             "phase_readout_",
+            "v41_cls_readout_ln.",
+            "v41_cls_readout_proj.",
             "norm.",
         )
     ):
         return "readout"
+    # Direct new-feature adapters belong to the input encoder path so they never
+    # mask a frozen readout group in module_update_ratios.
+    if name.startswith(("new_feat_group_projs.", "new_feat_global_proj.")):
+        return "encoder"
     if name.startswith(
         (
             "pointer_",
@@ -1740,9 +1746,13 @@ def pwin_replay_emitted_weights(
     n_envs_cache = int(getattr(pwin_replay_cache, "n_envs", 0) or 0)
     env_ids: list[int] = []
     raw_counts: list[int] = []
+    seen_envs: set[int] = set()
     if isinstance(pending, list):
         for e_raw in s_envs:
             e = int(e_raw)
+            if e in seen_envs:
+                continue
+            seen_envs.add(e)
             blocks = (
                 pending[e] if 0 <= e < min(n_envs_cache, len(pending)) else []
             )
@@ -1767,7 +1777,7 @@ def pwin_replay_emitted_weights(
             offset = next_offset
     else:
         emitted = list(raw_counts)
-    mask = np.zeros(total, dtype=bool)
+    mask = np.zeros(int(sum(emitted)), dtype=bool)
     pos = 0
     for e, count in zip(env_ids, emitted, strict=False):
         if count > 0 and bool(first_done_fdr_by_env.get(int(e), False)):
@@ -3139,9 +3149,39 @@ def ppo_update(
 
     # Only the last executed epoch's pre-step gradients are reported; compute once
     # after the loop (including target_kl early breaks) instead of every epoch.
+    new_feature_block_utilization: dict[str, Any] | None = None
     if ran_any_minibatch:
         with torch.no_grad():
             last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
+            from balatro_fsd.diagnostics.repr_health import (
+                compute_new_feature_block_utilization,
+            )
+            from balatro_fsd.training.token_model import (
+                v41_new_feature_block_specs,
+            )
+
+            if v41_new_feature_block_specs(model):
+                util_raw = compute_new_feature_block_utilization(model)
+                new_feature_block_utilization = {
+                    "status": util_raw.get("status", "not_applicable"),
+                    "num_blocks": int(util_raw.get("num_blocks", 0) or 0),
+                    "active_blocks": list(util_raw.get("active_blocks") or []),
+                    "dead_blocks": list(util_raw.get("dead_blocks") or []),
+                    "missing_blocks": list(util_raw.get("missing_blocks") or []),
+                    "min_utilization": float(util_raw.get("min_utilization", 0.0)),
+                    "blocks": {
+                        str(bname): {
+                            "status": binfo.get("status"),
+                            "weight_l2": round(float(binfo.get("weight_l2", 0.0)), 6),
+                            "grad_l2": round(float(binfo.get("grad_l2", 0.0)), 6),
+                            "weight_grad_mean_abs": float(
+                                f"{float(binfo.get('weight_grad_mean_abs', 0.0)):.6e}"
+                            ),
+                            "has_grad": bool(binfo.get("has_grad", False)),
+                        }
+                        for bname, binfo in (util_raw.get("blocks") or {}).items()
+                    },
+                }
 
     def _mean(xs: list[float]) -> float:
         return round(float(np.mean(xs)), 6) if xs else 0.0
@@ -3203,6 +3243,7 @@ def ppo_update(
         ),
         "module_grad_norms": module_grad_norms,
         "module_update_ratios": module_update_ratios,
+        "new_feature_block_utilization": new_feature_block_utilization,
         "teacher_kl_t1": _mean(teacher_kls_t1),
         "teacher_kl_temp": _mean(teacher_kls_temp),
         "teacher_kl_macro": _mean(teacher_kls_macro),
@@ -5099,6 +5140,12 @@ def run_ppo(
     want_phase_readout_adapter = bool(
         getattr(args, "use_phase_readout_adapter", False)
     )
+    want_v41_cls_readout = bool(getattr(args, "use_v41_cls_readout", False))
+    want_v41_cls_readout_init_std = getattr(args, "v41_cls_readout_init_std", None)
+    want_v41_new_feat_adapter = bool(
+        getattr(args, "use_v41_new_feature_adapter", False)
+    )
+    want_v41_new_feat_init_std = getattr(args, "v41_new_feature_init_std", None)
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
@@ -5150,6 +5197,18 @@ def run_ppo(
             use_mean_pool_readout_skip=want_mean_pool_skip,
             use_l2_readout_skip=want_l2_skip,
             use_phase_readout_adapter=want_phase_readout_adapter,
+            use_v41_cls_readout=want_v41_cls_readout,
+            **(
+                {"v41_cls_readout_init_std": float(want_v41_cls_readout_init_std)}
+                if want_v41_cls_readout_init_std is not None
+                else {}
+            ),
+            use_v41_new_feature_adapter=want_v41_new_feat_adapter,
+            **(
+                {"v41_new_feature_init_std": float(want_v41_new_feat_init_std)}
+                if want_v41_new_feat_init_std is not None
+                else {}
+            ),
             use_dual_privileged_critic=want_dual_priv,
         )
         print(
@@ -5209,6 +5268,20 @@ def run_ppo(
             use_l2_readout_skip=True if want_l2_skip else None,
             use_phase_readout_adapter=(
                 True if want_phase_readout_adapter else None
+            ),
+            use_v41_cls_readout=(True if want_v41_cls_readout else None),
+            v41_cls_readout_init_std=(
+                float(want_v41_cls_readout_init_std)
+                if want_v41_cls_readout_init_std is not None
+                else None
+            ),
+            use_v41_new_feature_adapter=(
+                True if want_v41_new_feat_adapter else None
+            ),
+            v41_new_feature_init_std=(
+                float(want_v41_new_feat_init_std)
+                if want_v41_new_feat_init_std is not None
+                else None
             ),
             use_dual_privileged_critic=True if want_dual_priv else None,
             value_v_min=value_v_min_arg,
@@ -5271,6 +5344,24 @@ def run_ppo(
     cfg["use_phase_readout_adapter"] = bool(
         getattr(model, "use_phase_readout_adapter", False)
     )
+    cfg["use_v41_cls_readout"] = bool(
+        getattr(model, "use_v41_cls_readout", False)
+    )
+    if want_v41_cls_readout_init_std is not None or bool(
+        getattr(model, "use_v41_cls_readout", False)
+    ):
+        cfg["v41_cls_readout_init_std"] = float(
+            getattr(model, "v41_cls_readout_init_std", 0.0)
+        )
+    cfg["use_v41_new_feature_adapter"] = bool(
+        getattr(model, "use_v41_new_feature_adapter", False)
+    )
+    if want_v41_new_feat_init_std is not None or bool(
+        getattr(model, "use_v41_new_feature_adapter", False)
+    ):
+        cfg["v41_new_feature_init_std"] = float(
+            getattr(model, "v41_new_feature_init_std", 0.0)
+        )
     cfg["use_dual_privileged_critic"] = bool(
         getattr(model, "use_dual_privileged_critic", False)
     )
@@ -7459,6 +7550,9 @@ def run_ppo(
                 "pack_entropy": ppo_stats.get("pack_entropy"),
                 "module_grad_norms": mod_gn_now,
                 "module_update_ratios": mod_upd_now,
+                "new_feature_block_utilization": ppo_stats.get(
+                    "new_feature_block_utilization"
+                ),
             }
             online_state = {
                 "stage": "ppo",

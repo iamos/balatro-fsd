@@ -520,6 +520,11 @@ class SegmentSpec:
     allow_v9_to_v10_warmstart: bool = False
     allow_v9_to_v11_warmstart: bool = False
     allow_v10_to_v11_warmstart: bool = False
+    use_v41_cls_readout: bool = False
+    use_v41_new_feature_adapter: bool = False
+    v41_cls_readout_init_std: float | None = None
+    v41_new_feature_init_std: float | None = None
+    physics_summary_version: int | None = None
     device: str | None = None
     torch_threads: int | None = None
     eval_device: str = "cpu"
@@ -604,6 +609,23 @@ def build_train_cmd(
         cmd.append("--enable-subset-scorer")
     if spec.optimize_order:
         cmd.append("--optimize-order")
+    if spec.physics_summary_version is not None:
+        cmd.extend(["--physics-summary-version", str(int(spec.physics_summary_version))])
+    if spec.use_v41_cls_readout:
+        cmd.append("--use-v41-cls-readout")
+    if spec.v41_cls_readout_init_std is not None:
+        cmd.extend(
+            ["--v41-cls-readout-init-std", repr(float(spec.v41_cls_readout_init_std))]
+        )
+    if spec.use_v41_new_feature_adapter:
+        cmd.append("--use-v41-new-feature-adapter")
+    if spec.v41_new_feature_init_std is not None:
+        cmd.extend(
+            [
+                "--v41-new-feature-init-std",
+                repr(float(spec.v41_new_feature_init_std)),
+            ]
+        )
     if spec.async_ring_buffer:
         cmd.append("--async-ring-buffer")
     if spec.auto_hw:
@@ -626,6 +648,23 @@ def build_train_cmd(
         cmd.append("--allow-v9-to-v11-warmstart")
     if spec.allow_v10_to_v11_warmstart:
         cmd.append("--allow-v10-to-v11-warmstart")
+    if spec.use_v41_cls_readout:
+        cmd.append("--use-v41-cls-readout")
+    if spec.v41_cls_readout_init_std is not None:
+        cmd.extend(
+            ["--v41-cls-readout-init-std", repr(float(spec.v41_cls_readout_init_std))]
+        )
+    if spec.use_v41_new_feature_adapter:
+        cmd.append("--use-v41-new-feature-adapter")
+    if spec.v41_new_feature_init_std is not None:
+        cmd.extend(
+            [
+                "--v41-new-feature-init-std",
+                repr(float(spec.v41_new_feature_init_std)),
+            ]
+        )
+    if spec.physics_summary_version is not None:
+        cmd.extend(["--physics-summary-version", str(int(spec.physics_summary_version))])
     if spec.play_score_prior_init is not None:
         cmd.extend(["--play-score-prior-init", repr(float(spec.play_score_prior_init))])
     if spec.checkpoint_in is not None:
@@ -691,6 +730,23 @@ def build_eval_cmd(
         cmd.append("--subset-select-mode")
     if spec.optimize_order:
         cmd.append("--optimize-order")
+    if spec.physics_summary_version is not None:
+        cmd.extend(["--physics-summary-version", str(int(spec.physics_summary_version))])
+    if spec.use_v41_cls_readout:
+        cmd.append("--use-v41-cls-readout")
+    if spec.v41_cls_readout_init_std is not None:
+        cmd.extend(
+            ["--v41-cls-readout-init-std", repr(float(spec.v41_cls_readout_init_std))]
+        )
+    if spec.use_v41_new_feature_adapter:
+        cmd.append("--use-v41-new-feature-adapter")
+    if spec.v41_new_feature_init_std is not None:
+        cmd.extend(
+            [
+                "--v41-new-feature-init-std",
+                repr(float(spec.v41_new_feature_init_std)),
+            ]
+        )
     # Eval JSON effort/dignity metrics are ON by default in eval_token_transformer
     # (pointer_v1); only the explicit opt-out needs a child CLI flag.
     if not bool(getattr(spec, "eval_effort_metrics", True)):
@@ -824,6 +880,26 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
             f"'results.student.effort_summary' must be a JSON object or null, got "
             f"{type(effort_summary).__name__}",
         )
+    token_trunc_total = student.get("token_truncation_total")
+    token_trunc_delta_total = student.get("token_truncation_delta_total")
+    token_trunc_telemetry = student.get("token_truncation_telemetry")
+    if token_trunc_telemetry is not None and not isinstance(token_trunc_telemetry, dict):
+        token_trunc_telemetry = None
+    ps_version = student.get("physics_summary_version")
+    val_ece_pwin_g = student.get("val_ece_pwin_g")
+    if val_ece_pwin_g is None:
+        val_ece_pwin_g = student.get("val_ece_pwin_game_weighted")
+    val_pwin_mean_pred_g = student.get("val_pwin_mean_pred_game_weighted")
+    val_pwin_mean_target_g = student.get("val_pwin_mean_target_game_weighted")
+    cf_tv = student.get("counterfactual_tv")
+    if cf_tv is not None and not isinstance(cf_tv, dict):
+        cf_tv = None
+    neural_gate = student.get("neural_utilization_gate")
+    if neural_gate is not None and not isinstance(neural_gate, dict):
+        neural_gate = None
+    diag_flags = student.get("diagnostic_flags")
+    if diag_flags is not None and not isinstance(diag_flags, list):
+        diag_flags = None
     return {
         "win_rate_pct": win_rate,
         "mean_ante": mean_ante,
@@ -839,6 +915,16 @@ def _summarize_eval_payload(raw: Any, name: str) -> dict[str, Any]:
         "obs_version": obs_version,
         "effort_metrics": effort_metrics,
         "effort_summary": effort_summary,
+        "token_truncation_total": token_trunc_total,
+        "token_truncation_delta_total": token_trunc_delta_total,
+        "token_truncation_telemetry": token_trunc_telemetry,
+        "physics_summary_version": ps_version,
+        "val_ece_pwin_g": val_ece_pwin_g,
+        "val_pwin_mean_pred_game_weighted": val_pwin_mean_pred_g,
+        "val_pwin_mean_target_game_weighted": val_pwin_mean_target_g,
+        "counterfactual_tv": cf_tv,
+        "neural_utilization_gate": neural_gate,
+        "diagnostic_flags": diag_flags,
     }
 
 
@@ -869,6 +955,18 @@ def summary_from_eval_json(path: Path | str) -> dict[str, Any]:
         "obs_version": summary["obs_version"],
         "effort_metrics": summary["effort_metrics"],
         "effort_summary": summary["effort_summary"],
+        "token_truncation_total": summary["token_truncation_total"],
+        "token_truncation_delta_total": summary["token_truncation_delta_total"],
+        "token_truncation_telemetry": summary["token_truncation_telemetry"],
+        "physics_summary_version": summary["physics_summary_version"],
+        "val_ece_pwin_g": summary["val_ece_pwin_g"],
+        "val_pwin_mean_pred_game_weighted": summary["val_pwin_mean_pred_game_weighted"],
+        "val_pwin_mean_target_game_weighted": summary[
+            "val_pwin_mean_target_game_weighted"
+        ],
+        "counterfactual_tv": summary["counterfactual_tv"],
+        "neural_utilization_gate": summary["neural_utilization_gate"],
+        "diagnostic_flags": summary["diagnostic_flags"],
     }
 
 

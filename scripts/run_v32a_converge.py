@@ -235,6 +235,19 @@ def _round_guard(value: Any) -> float | None:
     return round(float(num), 6)
 
 
+NEURAL_GATE_MODES: tuple[str, ...] = ("warn", "block", "off")
+NEURAL_GATE_BLOCK_FLAGS: frozenset[str] = frozenset(
+    {
+        "NEW_FEATURE_BLOCKS_DEAD",
+        "COUNTERFACTUAL_TV_ZERO",
+        "H3_MASKED_UNEXPECTED",
+        "CLS_COLLAPSE",
+        "DORMANT_HIGH",
+        "FREEZE_WARN",
+    }
+)
+
+
 def normalize_dignity_guard_mode(value: Any) -> str:
     """Validate/normalize a dignity guard mode string."""
     mode = str(value).strip().lower()
@@ -965,12 +978,16 @@ def initial_v32a_convergence_state(args: argparse.Namespace) -> dict[str, Any]:
         "dignity_guard_mode": dignity_mode,
         "dignity_guard_enabled": dignity_mode != "off",
         "dignity_thresholds": dignity_thresholds_from_args(args),
+        "neural_gate_mode": str(
+            getattr(args, "neural_gate_mode", "warn") or "warn"
+        ),
         "best_gold_win_pct": None,
         "best_gold_mean_ante": None,
         "best_segment": None,
         "best_checkpoint": None,
         "best_dignity_metrics": None,
         "dignity_blocked_candidates": [],
+        "neural_gate_blocked_candidates": [],
         "no_improve_streak": 0,
         "status": "running",
         "segments_evaluated": 0,
@@ -990,6 +1007,8 @@ def advance_v32a_convergence(
     improvement_eps: float = 0.0,
     dignity_metrics: dict[str, Any] | None = None,
     dignity_config: dict[str, Any] | None = None,
+    steering_flags: list[str] | None = None,
+    neural_gate_mode: str | None = None,
 ) -> dict[str, Any]:
     """Update v32a convergence state for one finished segment.
 
@@ -1010,6 +1029,20 @@ def advance_v32a_convergence(
     lr_min_frac = float(conv.get("lr_min_frac", DEFAULT_LR_MIN_FRAC))
     lr_floor = float(conv.get("lr_floor", DEFAULT_LR_FLOOR))
     guard_cfg = resolve_dignity_guard_config(conv, dignity_config)
+    eff_neural_gate_mode = str(
+        neural_gate_mode
+        if neural_gate_mode is not None
+        else conv.get("neural_gate_mode", "warn")
+    ).strip().lower()
+    if eff_neural_gate_mode not in NEURAL_GATE_MODES:
+        raise ValueError(
+            f"invalid neural_gate_mode {eff_neural_gate_mode!r}; expected one of "
+            f"{', '.join(NEURAL_GATE_MODES)}"
+        )
+    seg_flags_list = [str(f) for f in (steering_flags or [])]
+    neural_fail_flags = [
+        f for f in seg_flags_list if f in NEURAL_GATE_BLOCK_FLAGS
+    ]
 
     conv["segments_evaluated"] = int(conv.get("segments_evaluated", 0)) + 1
     events = conv.setdefault("events", [])
@@ -1034,6 +1067,10 @@ def advance_v32a_convergence(
             "dignity_blocked": False,
             "dignity_mode": str(guard_cfg["mode"]),
             "dignity_warned": False,
+            "neural_gate_mode": eff_neural_gate_mode,
+            "neural_gate_blocked": False,
+            "neural_gate_warned": False,
+            "neural_gate_fail_flags": [],
             "dignity_guard": {
                 "status": "warmup_deferred",
                 "raw_status": "warmup_deferred",
@@ -1078,7 +1115,13 @@ def advance_v32a_convergence(
         guard_mode == "warn" and guard.get("status") == "warn"
     )
     dignity_blocked = bool(win_improved and guard.get("blocked"))
-    improved = bool(win_improved and not dignity_blocked)
+    neural_gate_warned = bool(
+        eff_neural_gate_mode == "warn" and neural_fail_flags
+    )
+    neural_gate_blocked = bool(
+        win_improved and eff_neural_gate_mode == "block" and neural_fail_flags
+    )
+    improved = bool(win_improved and not dignity_blocked and not neural_gate_blocked)
 
     def _dignity_warn_message() -> str:
         details = list(guard.get("reasons") or []) + list(
@@ -1102,6 +1145,11 @@ def advance_v32a_convergence(
             warnings.append(
                 f"seg{seg_num}: DIGNITY_GUARD_{str(guard.get('status')).upper()} "
                 f"({'; '.join(guard['warnings'])})"
+            )
+        if neural_gate_warned:
+            warnings.append(
+                f"seg{seg_num}: NEURAL_GATE_WARN (mode=warn: "
+                f"{','.join(neural_fail_flags)})"
             )
         events.append(
             {
@@ -1146,6 +1194,34 @@ def advance_v32a_convergence(
             )
         elif dignity_warned:
             warnings.append(_dignity_warn_message())
+        if neural_gate_blocked:
+            warnings.append(
+                f"seg{seg_num}: NEURAL_GATE_BLOCKED "
+                f"({','.join(neural_fail_flags)})"
+            )
+            conv.setdefault("neural_gate_blocked_candidates", []).append(
+                {
+                    "segment": int(seg_num),
+                    "mode": eff_neural_gate_mode,
+                    "flags": list(neural_fail_flags),
+                }
+            )
+            events.append(
+                {
+                    "segment": int(seg_num),
+                    "action": "neural_gate_blocked",
+                    "gold_win_pct": float(gold_win_pct),
+                    "gold_mean_ante": float(gold_mean_ante),
+                    "white_win_pct": float(white_win_pct),
+                    "flags": list(neural_fail_flags),
+                    "neural_gate_mode": eff_neural_gate_mode,
+                }
+            )
+        elif neural_gate_warned:
+            warnings.append(
+                f"seg{seg_num}: NEURAL_GATE_WARN (mode=warn: "
+                f"{','.join(neural_fail_flags)})"
+            )
         streak = int(conv.get("no_improve_streak", 0)) + 1
         conv["no_improve_streak"] = streak
         if white_blocked:
@@ -1197,6 +1273,10 @@ def advance_v32a_convergence(
         "dignity_mode": guard_mode,
         "dignity_warned": bool(dignity_warned),
         "dignity_guard": guard,
+        "neural_gate_mode": eff_neural_gate_mode,
+        "neural_gate_blocked": bool(neural_gate_blocked),
+        "neural_gate_warned": bool(neural_gate_warned),
+        "neural_gate_fail_flags": list(neural_fail_flags),
     }
 
 
@@ -1528,6 +1608,20 @@ def read_checkpoint_online_state(ckpt_path: Path | str | None) -> dict[str, Any]
             if isinstance(last_metrics.get("module_update_ratios"), dict)
             else None
         ),
+        "new_feature_block_utilization": (
+            dict(last_metrics["new_feature_block_utilization"])
+            if isinstance(last_metrics.get("new_feature_block_utilization"), dict)
+            else None
+        ),
+        "physics_summary_version": (
+            int(payload["physics_summary_version"])
+            if payload.get("physics_summary_version") is not None
+            else (
+                int((config_raw or {})["physics_summary_version"])
+                if (config_raw or {}).get("physics_summary_version") is not None
+                else None
+            )
+        ),
         "kl_anchor_checkpoint": online.get("kl_anchor_checkpoint"),
         "obs_version": payload.get("obs_version")
         or (config_raw or {}).get("obs_version"),
@@ -1567,9 +1661,17 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         "val_ece_pwin_game_weighted": None,
         "val_pwin_mean_pred": None,
         "val_pwin_mean_pred_game_weighted": None,
+        "val_pwin_mean_target_game_weighted": None,
         "val_pwin_reliability": None,
         "val_pwin_reliability_game_weighted": None,
         "skip_l2_ratios": None,
+        "token_truncation_total": None,
+        "token_truncation_delta_total": None,
+        "token_truncation_telemetry": None,
+        "physics_summary_version": None,
+        "counterfactual_tv": None,
+        "neural_utilization_gate": None,
+        "diagnostic_flags": None,
     }
     if eval_gold_json is None:
         return out
@@ -1648,6 +1750,23 @@ def extract_gold_diag_metrics(eval_gold_json: Path | str | None) -> dict[str, An
         out["skip_l2_ratios"] = dict(student["skip_l2_ratios"])
     elif isinstance(rh.get("skip_l2_ratios"), dict):
         out["skip_l2_ratios"] = dict(rh["skip_l2_ratios"])
+    for key in (
+        "token_truncation_total",
+        "token_truncation_delta_total",
+        "physics_summary_version",
+        "val_pwin_mean_target_game_weighted",
+    ):
+        if student.get(key) is not None:
+            out[key] = student.get(key)
+    for key in (
+        "token_truncation_telemetry",
+        "counterfactual_tv",
+        "neural_utilization_gate",
+    ):
+        if isinstance(student.get(key), dict):
+            out[key] = dict(student[key])
+    if isinstance(student.get("diagnostic_flags"), list):
+        out["diagnostic_flags"] = [str(f) for f in student["diagnostic_flags"]]
     return out
 
 
@@ -1726,6 +1845,79 @@ def compute_steering_flags(
             if uv is not None and math.isfinite(float(uv)) and float(uv) < 1e-5:
                 flags.append("FREEZE_WARN")
                 break
+    # V41 neural utilization, counterfactual dye, truncation, and calibration flags.
+    nug = metrics.get("neural_utilization_gate")
+    if isinstance(nug, dict):
+        for raw_flag in nug.get("flags") or []:
+            fs = str(raw_flag)
+            if fs in (
+                "NEW_FEATURE_BLOCKS_DEAD",
+                "NEW_FEATURE_BLOCKS_PARTIAL",
+                "COUNTERFACTUAL_TV_ZERO",
+                "CLS_COLLAPSE",
+            ) and fs not in flags:
+                flags.append(fs)
+    nf_util = metrics.get("new_feature_block_utilization")
+    if isinstance(nf_util, dict):
+        nf_status = str(nf_util.get("status") or "").lower()
+        if nf_status == "fail" and "NEW_FEATURE_BLOCKS_DEAD" not in flags:
+            flags.append("NEW_FEATURE_BLOCKS_DEAD")
+        elif nf_status == "warn" and "NEW_FEATURE_BLOCKS_PARTIAL" not in flags:
+            flags.append("NEW_FEATURE_BLOCKS_PARTIAL")
+    cf_tv = metrics.get("counterfactual_tv")
+    if isinstance(cf_tv, dict):
+        nf_tv = cf_tv.get("new_features")
+        if nf_tv is not None:
+            try:
+                nf_tv_f = float(nf_tv)
+                if (
+                    (not math.isfinite(nf_tv_f) or nf_tv_f <= 0.0)
+                    and "COUNTERFACTUAL_TV_ZERO" not in flags
+                ):
+                    flags.append("COUNTERFACTUAL_TV_ZERO")
+            except (TypeError, ValueError):
+                if "COUNTERFACTUAL_TV_ZERO" not in flags:
+                    flags.append("COUNTERFACTUAL_TV_ZERO")
+        psv = metrics.get("physics_summary_version")
+        if psv is not None and int(psv) == 2 and "h3_slots" in cf_tv:
+            h3_tv = cf_tv.get("h3_slots")
+            try:
+                h3_tv_f = float(h3_tv) if h3_tv is not None else float("nan")
+            except (TypeError, ValueError):
+                h3_tv_f = float("nan")
+            if (
+                (not math.isfinite(h3_tv_f) or h3_tv_f <= 0.0)
+                and "H3_MASKED_UNEXPECTED" not in flags
+            ):
+                flags.append("H3_MASKED_UNEXPECTED")
+    trunc_delta = metrics.get("token_truncation_delta_total")
+    trunc_total = metrics.get("token_truncation_total")
+    trunc_val = trunc_delta if trunc_delta is not None else trunc_total
+    if trunc_val is not None:
+        try:
+            if int(trunc_val) > 0 and "TRUNCATION_SPIKE" not in flags:
+                flags.append("TRUNCATION_SPIKE")
+        except (TypeError, ValueError):
+            pass
+    pwin_ece = metrics.get("val_ece_pwin_g")
+    if pwin_ece is None:
+        pwin_ece = metrics.get("val_ece_pwin")
+    if pwin_ece is not None:
+        try:
+            pwin_ece_f = float(pwin_ece)
+            if (
+                math.isfinite(pwin_ece_f)
+                and pwin_ece_f > 0.08
+                and "PWIN_ECE_HIGH" not in flags
+            ):
+                flags.append("PWIN_ECE_HIGH")
+        except (TypeError, ValueError):
+            pass
+    if (
+        any(f in flags for f in ("DORMANT_HIGH", "CLS_COLLAPSE", "FREEZE_WARN"))
+        and "FAKE_CONVERGENCE" not in flags
+    ):
+        flags.append("FAKE_CONVERGENCE")
     return flags
 
 
@@ -1892,6 +2084,33 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             ev_d_txt = f" ev_priv=[B={bp} S={sp_}] ev_pub=[B={bq} S={sq}]"
         lines.append(
             f"  seg{int(s.get('segment', 0)):>2d}: L0..L3_e90={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
+        )
+    lines.append("")
+    lines.append("=== Neural Utilization Gate & V41 Diagnostics ===")
+    for seg_key in sorted(segs.keys(), key=lambda k: int(segs[k].get("segment", 0))):
+        s = segs[seg_key]
+        h = s.get("health") or {}
+        nug = h.get("neural_utilization_gate") or {}
+        cf = h.get("counterfactual_tv") or {}
+        nf_u = h.get("new_feature_block_utilization") or {}
+        psv = h.get("physics_summary_version")
+        trunc_v = h.get("token_truncation_delta_total")
+        if trunc_v is None:
+            trunc_v = h.get("token_truncation_total")
+        gate_st = str(nug.get("status") or "-")
+        nf_st = str(nf_u.get("status") or "-")
+        cf_nf = _fmt_num(cf.get("new_features"), ".4f")
+        cf_h3 = _fmt_num(cf.get("h3_slots"), ".4f")
+        ng_mode = s.get("neural_gate_mode", conv.get("neural_gate_mode", "warn"))
+        ng_blk = bool(s.get("neural_gate_blocked", False))
+        flags_txt = ",".join(s.get("steering_flags") or []) or "OK"
+        lines.append(
+            f"  seg{int(s.get('segment', 0)):>2d}: "
+            f"gate={gate_st}[{ng_mode}] blocked={ng_blk} "
+            f"psv={psv if psv is not None else '-'} "
+            f"nfUtil={nf_st} cfTV_nf={cf_nf} cfTV_h3={cf_h3} "
+            f"trunc={trunc_v if trunc_v is not None else '-'} "
+            f"flags=[{flags_txt}]"
         )
     lines.append("")
     atomic_write_text(target, "\n".join(lines), use_mkstemp=False, fsync_dir=False)
@@ -2213,6 +2432,13 @@ def build_v32a_segment_spec(
         allow_v10_to_v11_warmstart=bool(
             getattr(args, "allow_v10_to_v11_warmstart", False)
         ),
+        use_v41_cls_readout=bool(getattr(args, "use_v41_cls_readout", False)),
+        v41_cls_readout_init_std=getattr(args, "v41_cls_readout_init_std", None),
+        use_v41_new_feature_adapter=bool(
+            getattr(args, "use_v41_new_feature_adapter", False)
+        ),
+        v41_new_feature_init_std=getattr(args, "v41_new_feature_init_std", None),
+        physics_summary_version=getattr(args, "physics_summary_version", None),
         device=args.device,
         torch_threads=(
             int(args.torch_threads) if getattr(args, "torch_threads", None) is not None else None
@@ -2302,6 +2528,8 @@ def _collect_segment_diagnostics(
         "pre_ev_shop_pub": online.get("pre_ev_shop_pub"),
         "skip_l2_ratios": online.get("skip_l2_ratios"),
         "module_update_ratios": online.get("module_update_ratios"),
+        "new_feature_block_utilization": online.get("new_feature_block_utilization"),
+        "physics_summary_version": online.get("physics_summary_version"),
         "effective_shop_ent_mult": online.get("effective_shop_ent_mult"),
         "kl_kickstart_steps_done": online.get("kl_kickstart_steps_done"),
         "kl_beta": log_tail["kl_beta"],
@@ -2456,6 +2684,8 @@ def run_driver(
             white_win_pct=white_pct,
             dignity_metrics=dignity_metrics,
             dignity_config=_dignity_guard_config_from_args(args),
+            steering_flags=diag.get("steering_flags"),
+            neural_gate_mode=str(getattr(args, "neural_gate_mode", "warn") or "warn"),
         )
         dg = decision.get("dignity_guard") or {}
         if dg.get("mode") == "warn" and dg.get("status") == "warn":
@@ -2482,6 +2712,10 @@ def run_driver(
             "dignity_warned": bool(decision.get("dignity_warned", False)),
             "dignity_metrics": dignity_metrics,
             "dignity_guard": dg,
+            "neural_gate_mode": decision.get("neural_gate_mode", "warn"),
+            "neural_gate_blocked": bool(decision.get("neural_gate_blocked", False)),
+            "neural_gate_warned": bool(decision.get("neural_gate_warned", False)),
+            "neural_gate_fail_flags": list(decision.get("neural_gate_fail_flags") or []),
             **diag,
             "complete": True,
         }
@@ -2537,6 +2771,29 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-v9-to-v10-warmstart", action="store_true")
     p.add_argument("--allow-v9-to-v11-warmstart", action="store_true")
     p.add_argument("--allow-v10-to-v11-warmstart", action="store_true")
+    p.add_argument("--use-v41-cls-readout", action="store_true", default=False)
+    p.add_argument("--v41-cls-readout-init-std", type=float, default=None)
+    p.add_argument("--use-v41-new-feature-adapter", action="store_true", default=False)
+    p.add_argument("--v41-new-feature-init-std", type=float, default=None)
+    p.add_argument(
+        "--physics-summary-version",
+        type=int,
+        choices=[1, 2],
+        default=None,
+    )
+    p.add_argument(
+        "--neural-gate-mode",
+        choices=NEURAL_GATE_MODES,
+        default="warn",
+        help=(
+            "Neural utilization gate mode for BEST selection (default: warn). "
+            "warn=record warnings/flags without blocking promotion; "
+            "block=block promotion post-warmup on FAIL flags "
+            "(NEW_FEATURE_BLOCKS_DEAD, COUNTERFACTUAL_TV_ZERO, "
+            "H3_MASKED_UNEXPECTED, CLS_COLLAPSE, DORMANT_HIGH, FREEZE_WARN); "
+            "off=disable gate enforcement."
+        ),
+    )
     p.add_argument("--shop-ent-target", type=float, default=DEFAULT_SHOP_ENT_TARGET)
     p.add_argument("--shop-ent-mult", type=float, default=DEFAULT_SHOP_ENT_MULT)
     p.add_argument("--shop-ent-lr", type=float, default=DEFAULT_SHOP_ENT_LR)
