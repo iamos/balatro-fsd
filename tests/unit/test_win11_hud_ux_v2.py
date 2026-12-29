@@ -987,10 +987,11 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertIn("PLAYING", text)
         self.assertNotIn("DWELL", text)
         self.assertIn("Win 42%", text)
-        self.assertIn("Pacing Normal", text)
+        self.assertIn("|", text)
         self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
         for expected in (
-            "[F6] Pace:Normal",
+            "[F5] FSD",
+            "[F6] Normal",
             "[F7] Full",
             "[F8] Pause",
             "[F9] Auto:ON",
@@ -1001,16 +1002,33 @@ class Win11HudUxV2Test(unittest.TestCase):
         buttons = _buttons(lua)
         self.assertEqual([b["key"] for b in buttons], ["f5", "f6", "f7", "f8", "f9", "f10"])
         ui = lua.globals().BalatroFSD_HUD.ui
-        # Mini stays ultra-compact (2 lines) and hitboxes fit inside panel.
+        # Single-line top bar: y == 2, h == 26, fits inside screen width.
+        self.assertEqual(float(ui.y), 2.0)
+        self.assertAlmostEqual(float(ui.h), 26.0, delta=2.0)
+        self.assertGreaterEqual(float(ui.x), 2.0)
+        self.assertLessEqual(float(ui.x) + float(ui.w), 1280.0 - 2.0)
+        # All 6 buttons sit on one horizontal row inside bar bounds without overlap.
+        row_y = buttons[0]["y"]
+        row_h = buttons[0]["h"]
         for i, button in enumerate(buttons):
+            self.assertEqual(button["y"], row_y)
+            self.assertEqual(button["h"], row_h)
             self.assertGreaterEqual(button["x"], float(ui.x))
             self.assertLessEqual(button["x"] + button["w"], float(ui.x) + float(ui.w))
+            self.assertGreaterEqual(button["y"], float(ui.y))
             self.assertLessEqual(button["y"] + button["h"], float(ui.y) + float(ui.h))
             if i > 0:
                 previous = buttons[i - 1]
                 self.assertLessEqual(previous["x"] + previous["w"], button["x"])
-        # Printed button labels align inside their hitboxes.
+        # Left-to-right order: status badge -> Win -> | -> buttons.
         texts = _texts(lua)
+        t_status = next(t for t in texts if t["text"] == "PLAYING")
+        t_win = next(t for t in texts if t["text"] == "Win 42%")
+        t_sep = next(t for t in texts if t["text"] == "|")
+        self.assertLess(t_status["x"], t_win["x"])
+        self.assertLess(t_win["x"], t_sep["x"])
+        self.assertLess(t_sep["x"], buttons[0]["x"])
+        # Printed button labels align inside their hitboxes.
         for button in buttons:
             matches = [t for t in texts if t["text"] == button["label"]]
             self.assertTrue(matches, button["label"])
@@ -1020,14 +1038,26 @@ class Win11HudUxV2Test(unittest.TestCase):
             self.assertGreaterEqual(match["y"], button["y"])
             self.assertLessEqual(match["y"], button["y"] + button["h"])
 
+        # Mini click F5 cycles mode concisely: FSD -> Auto -> Hint -> FSD.
+        _reset_mock(lua)
+        _click_button(lua, "f5")
+        self.assertEqual(_control(lua)["mode"], "autopilot")
+        _draw(lua, now_s=100.15, wall=WALL_NOW)
+        self.assertIn("[F5] Auto", _joined_text(lua))
+        _click_button(lua, "f5")
+        self.assertEqual(_control(lua)["mode"], "hint")
+        _draw(lua, now_s=100.16, wall=WALL_NOW)
+        self.assertIn("[F5] Hint", _joined_text(lua))
+        _click_button(lua, "f5")
+        self.assertEqual(_control(lua)["mode"], "fsd")
+
         # Mini click F6 toggles pacing and updates compact rendering/control.
         _reset_mock(lua)
         _click_button(lua, "f6")
         self.assertEqual(_underlying_presses(lua), [])
         self.assertEqual(_control(lua)["pacing"], "turbo")
         _draw(lua, now_s=100.2, wall=WALL_NOW)
-        self.assertIn("[F6] Pace:Turbo", _joined_text(lua))
-        self.assertIn("Pacing Turbo", _joined_text(lua))
+        self.assertIn("[F6] Turbo", _joined_text(lua))
         # Mini click F8 pauses, F9 toggles auto, F10 launches.
         _reset_mock(lua)
         _click_button(lua, "f8")
@@ -1056,6 +1086,100 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertFalse(bool(lua.globals().BalatroFSD_HUD.ui.compact))
         _draw(lua, now_s=100.6, wall=WALL_NOW)
         self.assertIn("[F7] Mini", _joined_text(lua))
+
+    def test_mini_mode_narrow_width_clamping_and_non_overlap(self) -> None:
+        for screen_w in (800, 640, 480, 320):
+            lua = _load_hud()
+            lua.globals().MOCK_SCREEN_W = screen_w
+            _write_file(
+                lua,
+                CONTROL_PATH,
+                json.dumps({"compact": True, "pacing": "turbo", "seq": 1}),
+            )
+            _set_state(lua, _base_state(status="DISCONNECTED"))
+            _poll(lua, now_s=100.0, wall=WALL_NOW)
+            _draw(lua, now_s=100.1, wall=WALL_NOW)
+            ui = lua.globals().BalatroFSD_HUD.ui
+            self.assertEqual(float(ui.y), 2.0, f"sw={screen_w}")
+            self.assertAlmostEqual(float(ui.h), 26.0, delta=2.0, msg=f"sw={screen_w}")
+            self.assertGreaterEqual(float(ui.x), 2.0, f"sw={screen_w}")
+            self.assertLessEqual(
+                float(ui.x) + float(ui.w),
+                float(screen_w) - 2.0,
+                f"sw={screen_w}",
+            )
+            buttons = _buttons(lua)
+            self.assertEqual(
+                [b["key"] for b in buttons],
+                ["f5", "f6", "f7", "f8", "f9", "f10"],
+                f"sw={screen_w}",
+            )
+            for i, button in enumerate(buttons):
+                self.assertGreaterEqual(button["x"], float(ui.x), f"sw={screen_w} {button['key']}")
+                self.assertLessEqual(
+                    button["x"] + button["w"],
+                    float(ui.x) + float(ui.w) + 0.01,
+                    f"sw={screen_w} {button['key']}",
+                )
+                self.assertGreaterEqual(button["y"], float(ui.y), f"sw={screen_w}")
+                self.assertLessEqual(
+                    button["y"] + button["h"],
+                    float(ui.y) + float(ui.h),
+                    f"sw={screen_w}",
+                )
+                if i > 0:
+                    prev = buttons[i - 1]
+                    self.assertLessEqual(
+                        prev["x"] + prev["w"],
+                        button["x"] + 0.01,
+                        f"sw={screen_w} overlap {prev['key']}->{button['key']}",
+                    )
+
+    def test_f7_toggle_preserves_full_mode_position_and_mini_is_pinned(self) -> None:
+        lua = _load_hud()
+        _set_state(lua, _base_state())
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        ui = lua.globals().BalatroFSD_HUD.ui
+        start_x = float(ui.x)
+        start_y = float(ui.y)
+        # Drag Full mode panel to a custom position.
+        lua.globals().love.mousepressed(start_x + 14, start_y + 8, 1)
+        lua.globals().love.mousemoved(start_x - 200 + 14, start_y + 180 + 8)
+        lua.globals().love.mousereleased(start_x - 200 + 14, start_y + 180 + 8, 1)
+        _draw(lua, now_s=100.2, wall=WALL_NOW)
+        saved_x = float(ui.x)
+        saved_y = float(ui.y)
+        self.assertAlmostEqual(float(_control(lua)["hud_x"]), saved_x, delta=1.0)
+        self.assertAlmostEqual(float(_control(lua)["hud_y"]), saved_y, delta=1.0)
+
+        # Toggle Full -> Mini via F7: bar snaps to top y=2, h=26, control hud_x/hud_y unchanged.
+        _click_button(lua, "f7")
+        _draw(lua, now_s=100.3, wall=WALL_NOW)
+        self.assertTrue(bool(ui.compact))
+        self.assertEqual(float(ui.y), 2.0)
+        self.assertAlmostEqual(float(ui.h), 26.0, delta=2.0)
+        self.assertAlmostEqual(float(_control(lua)["hud_x"]), saved_x, delta=1.0)
+        self.assertAlmostEqual(float(_control(lua)["hud_y"]), saved_y, delta=1.0)
+
+        # Attempting to drag Mini bar non-button body does NOT move it or overwrite hud_x/hud_y.
+        _reset_mock(lua)
+        mini_x = float(ui.x)
+        lua.globals().love.mousepressed(mini_x + 4, 12, 1)
+        lua.globals().love.mousemoved(mini_x - 100, 120)
+        lua.globals().love.mousereleased(mini_x - 100, 120, 1)
+        self.assertEqual(_underlying_presses(lua), [])
+        _draw(lua, now_s=100.4, wall=WALL_NOW)
+        self.assertEqual(float(ui.y), 2.0)
+        self.assertAlmostEqual(float(_control(lua)["hud_x"]), saved_x, delta=1.0)
+        self.assertAlmostEqual(float(_control(lua)["hud_y"]), saved_y, delta=1.0)
+
+        # Toggle Mini -> Full via F7: exact Full-mode position is restored.
+        _click_button(lua, "f7")
+        _draw(lua, now_s=100.5, wall=WALL_NOW)
+        self.assertFalse(bool(ui.compact))
+        self.assertAlmostEqual(float(ui.x), saved_x, delta=1.0)
+        self.assertAlmostEqual(float(ui.y), saved_y, delta=1.0)
 
     def test_nil_safe_missing_optional_fields_and_review_labels(self) -> None:
         lua = _load_hud()

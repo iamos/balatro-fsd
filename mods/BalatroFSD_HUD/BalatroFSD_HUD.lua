@@ -3665,6 +3665,36 @@ end
 
 local BUTTON_GAP = 6
 local BUTTON_PAD_X = 6
+local MINI_BAR_H = 26
+local MINI_BAR_Y = 2
+local MINI_PAD_X = 8
+local MINI_BTN_PAD_X = 5
+local MINI_BTN_GAP = 4
+local MINI_SEP_GAP = 6
+local MINI_TIGHT_PAD_X = 4
+local MINI_TIGHT_BTN_PAD_X = 3
+local MINI_TIGHT_BTN_GAP = 2
+local MINI_TIGHT_SEP_GAP = 4
+
+local function clip_text_to_width(font, s, max_w)
+    local str = tostring(s or "")
+    if max_w <= 0 then
+        return ""
+    end
+    if text_width(font, str) <= max_w then
+        return str
+    end
+    local lo, hi = 0, #str
+    while lo < hi do
+        local mid = math.floor((lo + hi + 1) * 0.5)
+        if text_width(font, str:sub(1, mid)) <= max_w then
+            lo = mid
+        else
+            hi = mid - 1
+        end
+    end
+    return str:sub(1, lo)
+end
 
 local function status_color(status)
     local key = normalize_status_raw(status)
@@ -3690,10 +3720,16 @@ local function button_specs(compact)
     local pacing = normalize_pacing(HUD.control.pacing) or "normal"
     local paused = HUD.control.paused == true or HUD.state.paused == true
     local auto_on = effective_auto_on()
+    local f5_label = compact
+        and ("[F5] " .. mode_display_label(mode))
+        or ("[F5] Mode:" .. mode_display_label(mode))
+    local f6_label = compact
+        and ("[F6] " .. (pacing == "turbo" and "Turbo" or "Normal"))
+        or ("[F6] Pace:" .. (pacing == "turbo" and "Turbo" or "Normal"))
     return {
         {
             key = "f5",
-            label = "[F5] Mode:" .. mode_display_label(mode),
+            label = f5_label,
             active = mode ~= "hint",
             mode = mode,
             color = mode == "fsd" and { 0.24, 0.84, 0.48 }
@@ -3701,7 +3737,7 @@ local function button_specs(compact)
         },
         {
             key = "f6",
-            label = "[F6] Pace:" .. (pacing == "turbo" and "Turbo" or "Normal"),
+            label = f6_label,
             active = true,
             mode = pacing,
             color = pacing == "turbo" and { 0.98, 0.62, 0.20 } or { 0.26, 0.60, 0.95 },
@@ -3734,23 +3770,45 @@ local function button_specs(compact)
 end
 HUD._button_specs = button_specs
 
-local function measure_button_specs(specs, font)
+local function measure_button_specs(specs, font, pad_x, gap)
+    local px = pad_x or BUTTON_PAD_X
+    local gp = gap or BUTTON_GAP
     local total = 0
     for i = 1, #specs do
-        total = total + text_width(font, specs[i].label) + BUTTON_PAD_X * 2
+        total = total + text_width(font, specs[i].label) + px * 2
     end
     if #specs > 1 then
-        total = total + BUTTON_GAP * (#specs - 1)
+        total = total + gp * (#specs - 1)
     end
     return total
 end
 
-local function layout_button_specs(specs, font, start_x, start_y, row_h)
+local function layout_button_specs(specs, font, start_x, start_y, row_h, pad_x, gap, max_total_w)
+    local px = pad_x or BUTTON_PAD_X
+    local gp = gap or BUTTON_GAP
+    local n = #specs
+    local raw_widths = {}
+    local raw_sum = 0
+    for i = 1, n do
+        local bw = text_width(font, specs[i].label) + px * 2
+        raw_widths[i] = bw
+        raw_sum = raw_sum + bw
+    end
+    local gap_total = (n > 1) and (gp * (n - 1)) or 0
+    local scale = 1.0
+    local avail_for_btns = max_total_w and math.max(0, max_total_w - gap_total) or nil
+    if avail_for_btns and raw_sum > 0 and raw_sum > avail_for_btns then
+        scale = avail_for_btns / raw_sum
+    end
+
     local rects = {}
     local cx = start_x
-    for i = 1, #specs do
+    for i = 1, n do
         local spec = specs[i]
-        local bw = text_width(font, spec.label) + BUTTON_PAD_X * 2
+        local bw = raw_widths[i] * scale
+        if max_total_w and i == n and (cx + bw) > (start_x + max_total_w) then
+            bw = math.max(0, (start_x + max_total_w) - cx)
+        end
         rects[#rects + 1] = {
             key = spec.key,
             label = spec.label,
@@ -3761,8 +3819,9 @@ local function layout_button_specs(specs, font, start_x, start_y, row_h)
             y = start_y,
             w = bw,
             h = row_h,
+            pad_x = px * scale,
         }
-        cx = cx + bw + BUTTON_GAP
+        cx = cx + bw + gp
     end
     local total_w = 0
     if #rects > 0 then
@@ -3772,8 +3831,8 @@ local function layout_button_specs(specs, font, start_x, start_y, row_h)
 end
 HUD._layout_button_specs = layout_button_specs
 
-local function draw_button_row(lg, font, x, y, row_h, specs)
-    local rects = layout_button_specs(specs, font, x, y, row_h)
+local function draw_button_row(lg, font, x, y, row_h, specs, pad_x, gap, max_total_w)
+    local rects = layout_button_specs(specs, font, x, y, row_h, pad_x, gap, max_total_w)
     local th = text_height(font)
     for i = 1, #rects do
         local rect = rects[i]
@@ -3790,7 +3849,14 @@ local function draw_button_row(lg, font, x, y, row_h, specs)
         else
             lg.setColor(0.78, 0.84, 0.92, 0.92)
         end
-        lg.print(rect.label, rect.x + BUTTON_PAD_X, rect.y + math.max(0, (rect.h - th) * 0.5))
+        local pad_l = rect.pad_x or (pad_x or BUTTON_PAD_X)
+        local draw_label = rect.label
+        local label_x = rect.x + pad_l
+        if text_width(font, draw_label) + pad_l * 2 > rect.w + 0.5 then
+            label_x = rect.x + math.max(1, math.min(pad_l, rect.w * 0.1))
+            draw_label = clip_text_to_width(font, draw_label, math.max(0, rect.w - (label_x - rect.x) - 1))
+        end
+        lg.print(draw_label, label_x, rect.y + math.max(0, (rect.h - th) * 0.5))
     end
     return rects
 end
@@ -3982,21 +4048,84 @@ local function draw_hud()
             meta_line = meta_line .. "  ·  " .. review_label
         end
 
-        local w, h
+        local w, h, x, y
+        local mini_cfg = nil
         if HUD.ui.compact then
-            local status_w = text_width(prev_font, status) + 18
-            local line1_w = status_w + 10 + text_width(prev_font, "Win " .. pwin_str)
-                + 14 + text_width(prev_font, pacing_str)
-            if review_label then
-                line1_w = line1_w + 14 + text_width(prev_font, review_label)
+            local avail_w = math.max(120, sw - 4)
+            local m_pad_x = MINI_PAD_X
+            local b_pad_x = MINI_BTN_PAD_X
+            local b_gap = MINI_BTN_GAP
+            local s_gap = MINI_SEP_GAP
+            local win_txt = "Win " .. pwin_str
+            local sep_txt = "|"
+            local badge_text = status
+            local badge_pad = 12
+            local status_w = text_width(prev_font, badge_text) + badge_pad
+            local win_w = text_width(prev_font, win_txt)
+            local sep_w = text_width(prev_font, sep_txt)
+            local btns_w = measure_button_specs(specs, prev_font, b_pad_x, b_gap)
+            local show_sep = true
+            local show_win = true
+
+            local function mini_left_w()
+                local lw = status_w + s_gap
+                if show_win then
+                    lw = lw + win_w + s_gap
+                end
+                if show_sep then
+                    lw = lw + sep_w + s_gap
+                end
+                return lw
             end
-            if update_line then
-                line1_w = line1_w + 14
-                    + text_width(prev_font, truncate(update_line, HUD.UPDATE_STATUS_MAX_LEN))
+
+            local desired_w = m_pad_x * 2 + mini_left_w() + btns_w
+            if desired_w > avail_w then
+                m_pad_x = MINI_TIGHT_PAD_X
+                b_pad_x = MINI_TIGHT_BTN_PAD_X
+                b_gap = MINI_TIGHT_BTN_GAP
+                s_gap = MINI_TIGHT_SEP_GAP
+                badge_pad = 8
+                status_w = text_width(prev_font, badge_text) + badge_pad
+                btns_w = measure_button_specs(specs, prev_font, b_pad_x, b_gap)
+                desired_w = m_pad_x * 2 + mini_left_w() + btns_w
             end
-            local content_w = math.max(line1_w, row_w)
-            w = math.min(math.max(220, content_w + pad_x * 2 + 8), math.max(220, sw - 20))
-            h = pad_y * 2 + lh + 4 + btn_h
+            if desired_w > avail_w then
+                show_sep = false
+                desired_w = m_pad_x * 2 + mini_left_w() + btns_w
+            end
+            if desired_w > avail_w then
+                show_win = false
+                desired_w = m_pad_x * 2 + mini_left_w() + btns_w
+            end
+            if desired_w > avail_w then
+                -- Keep status badge compact so buttons retain clickable width.
+                local max_status_w = math.max(32, math.floor(avail_w * 0.22))
+                if status_w > max_status_w then
+                    badge_text = clip_text_to_width(prev_font, status, math.max(8, max_status_w - badge_pad))
+                    status_w = math.min(max_status_w, text_width(prev_font, badge_text) + badge_pad)
+                end
+            end
+
+            w = math.min(m_pad_x * 2 + mini_left_w() + btns_w, avail_w)
+            h = MINI_BAR_H
+            x = math.max(2, sw - w - 2)
+            y = MINI_BAR_Y
+            mini_cfg = {
+                m_pad_x = m_pad_x,
+                b_pad_x = b_pad_x,
+                b_gap = b_gap,
+                s_gap = s_gap,
+                badge_text = badge_text,
+                badge_pad = badge_pad,
+                status_w = status_w,
+                win_txt = win_txt,
+                win_w = win_w,
+                sep_txt = sep_txt,
+                sep_w = sep_w,
+                show_sep = show_sep,
+                show_win = show_win,
+                btn_budget = math.max(0, w - m_pad_x * 2 - mini_left_w()),
+            }
         else
             local header_w = text_width(prev_font, status) + 28
                 + text_width(prev_font, "Win " .. pwin_str) + 18
@@ -4014,32 +4143,33 @@ local function draw_hud()
             -- (no recent-action ghost/residue feed).
             h = pad_y * 2 + (lh + 2) + 12 + lh + lh + (lh + 2)
                 + (update_line and (lh + 2) or 0) + lh + btn_h
+            if type(HUD.ui.x) ~= "number" then
+                HUD.ui.x = math.max(10, sw - w - 14)
+            end
+            if type(HUD.ui.y) ~= "number" then
+                HUD.ui.y = 12
+            end
+            x = math.min(math.max(6, HUD.ui.x), math.max(6, sw - w - 6))
+            y = math.min(math.max(6, HUD.ui.y), math.max(6, sh - h - 6))
         end
 
-        if type(HUD.ui.x) ~= "number" then
-            HUD.ui.x = math.max(10, sw - w - 14)
-        end
-        if type(HUD.ui.y) ~= "number" then
-            HUD.ui.y = 12
-        end
-        local x = math.min(math.max(6, HUD.ui.x), math.max(6, sw - w - 6))
-        local y = math.min(math.max(6, HUD.ui.y), math.max(6, sh - h - 6))
         HUD.ui.x = x
         HUD.ui.y = y
         HUD.ui.w = w
         HUD.ui.h = h
-        HUD.ui.header_h = lh + pad_y
+        HUD.ui.header_h = HUD.ui.compact and h or (lh + pad_y)
 
         -- Drop shadow
+        local radius = HUD.ui.compact and 6 or 10
         lg.setColor(0.0, 0.0, 0.0, 0.42)
-        lg.rectangle("fill", x + 3, y + 4, w, h, 10, 10)
+        lg.rectangle("fill", x + (HUD.ui.compact and 1 or 3), y + (HUD.ui.compact and 2 or 4), w, h, radius, radius)
 
-        -- Balatro-native slate-navy card body + 2px rounded border
+        -- Balatro-native slate-navy card body + rounded border
         lg.setColor(0.10, 0.13, 0.19, 0.90)
-        lg.rectangle("fill", x, y, w, h, 10, 10)
+        lg.rectangle("fill", x, y, w, h, radius, radius)
         lg.setColor(0.34, 0.48, 0.66, 0.85)
-        lg.setLineWidth(2.0)
-        lg.rectangle("line", x, y, w, h, 10, 10)
+        lg.setLineWidth(HUD.ui.compact and 1.2 or 2.0)
+        lg.rectangle("line", x, y, w, h, radius, radius)
 
         local bar_pwin = p_win
         if eval.reset_run then
@@ -4048,35 +4178,45 @@ local function draw_hud()
         local wr, wg, wb = win_bar_color(bar_pwin)
 
         if HUD.ui.compact then
-            local cy = y + pad_y
-            local status_w = text_width(prev_font, status) + 18
-            local pill_h = lh
+            local th = text_height(prev_font)
+            local text_y = y + math.max(0, (h - th) * 0.5)
+            local pill_h = math.max(16, math.min(h - 4, th + 6))
+            local pill_y = y + (h - pill_h) * 0.5
+            local tx = x + mini_cfg.m_pad_x
+
             lg.setColor(sr, sg, sb, 0.24)
-            lg.rectangle("fill", x + pad_x, cy - 1, status_w, pill_h, 6, 6)
+            lg.rectangle("fill", tx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
             lg.setColor(sr, sg, sb, 0.95)
-            lg.setLineWidth(1.2)
-            lg.rectangle("line", x + pad_x, cy - 1, status_w, pill_h, 6, 6)
+            lg.setLineWidth(1.1)
+            lg.rectangle("line", tx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
             lg.setColor(0.95, 0.97, 1.0, 1.0)
-            lg.print(status, x + pad_x + 9, cy)
-            local tx = x + pad_x + status_w + 10
-            local win_txt = "Win " .. pwin_str
-            lg.setColor(wr, wg, wb, 1.0)
-            lg.print(win_txt, tx, cy)
-            tx = tx + text_width(prev_font, win_txt) + 14
-            lg.setColor(0.74, 0.85, 0.98, 0.95)
-            lg.print(pacing_str, tx, cy)
-            tx = tx + text_width(prev_font, pacing_str) + 14
-            if review_label then
-                lg.setColor(0.86, 0.80, 0.98, 0.95)
-                lg.print(review_label, tx, cy)
-                tx = tx + text_width(prev_font, review_label) + 14
+            lg.print(mini_cfg.badge_text, tx + mini_cfg.badge_pad * 0.5, text_y)
+            tx = tx + mini_cfg.status_w + mini_cfg.s_gap
+
+            if mini_cfg.show_win then
+                lg.setColor(wr, wg, wb, 1.0)
+                lg.print(mini_cfg.win_txt, tx, text_y)
+                tx = tx + mini_cfg.win_w + mini_cfg.s_gap
             end
-            if update_line then
-                lg.setColor(0.66, 0.84, 0.98, 0.95)
-                lg.print(truncate(update_line, HUD.UPDATE_STATUS_MAX_LEN), tx, cy)
+            if mini_cfg.show_sep then
+                lg.setColor(0.50, 0.60, 0.74, 0.75)
+                lg.print(mini_cfg.sep_txt, tx, text_y)
+                tx = tx + mini_cfg.sep_w + mini_cfg.s_gap
             end
-            local by = cy + lh + 4
-            HUD.ui.buttons = draw_button_row(lg, prev_font, x + pad_x, by, btn_h, specs)
+
+            local mini_btn_h = math.max(16, h - 4)
+            local by = y + (h - mini_btn_h) * 0.5
+            HUD.ui.buttons = draw_button_row(
+                lg,
+                prev_font,
+                tx,
+                by,
+                mini_btn_h,
+                specs,
+                mini_cfg.b_pad_x,
+                mini_cfg.b_gap,
+                mini_cfg.btn_budget
+            )
         else
             local cy = y + pad_y
             -- Header status pill
@@ -4179,8 +4319,20 @@ local function trigger_shortcut(key)
             HUD.control.pacing = (cur == "turbo") and "normal" or "turbo"
             write_control_file()
         elseif key == "f7" then
+            if not HUD.ui.compact then
+                if type(HUD.ui.x) == "number" then
+                    HUD._full_x = HUD.ui.x
+                end
+                if type(HUD.ui.y) == "number" then
+                    HUD._full_y = HUD.ui.y
+                end
+            end
             HUD.ui.compact = not HUD.ui.compact
             HUD.control.compact = HUD.ui.compact
+            if not HUD.ui.compact then
+                HUD.ui.x = (type(HUD.control.hud_x) == "number") and HUD.control.hud_x or HUD._full_x
+                HUD.ui.y = (type(HUD.control.hud_y) == "number") and HUD.control.hud_y or HUD._full_y
+            end
             write_control_file()
         elseif key == "f8" then
             HUD.control.paused = not HUD.control.paused
@@ -4259,8 +4411,7 @@ local function handle_mousepressed(mx, my, button)
                 trigger_shortcut(btn.key)
                 return
             end
-            local drag_h = HUD.ui.compact and (HUD.ui.h or 0) or (HUD.ui.header_h or 0)
-            if inside and my <= (HUD.ui.y + drag_h) then
+            if (not HUD.ui.compact) and inside and my <= (HUD.ui.y + (HUD.ui.header_h or 0)) then
                 HUD.ui.dragging = true
                 HUD.ui.drag_dx = mx - HUD.ui.x
                 HUD.ui.drag_dy = my - HUD.ui.y
