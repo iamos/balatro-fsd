@@ -3,6 +3,13 @@
 **Entity-Token Transformer**와 **순수 물리 기반 Rust 시뮬레이션·솔버·탐색(Lookahead) 엔진**으로 구축한 발라트로(Balatro) 강화학습 및 자율주행(FSD) 모노레포입니다.
 전체 로드맵·기준선·실험 규격은 [`MASTER_PLAN.md`](MASTER_PLAN.md) (`v3.0`)를 참조하세요.
 
+## Project Vision & Goals
+
+1. **Pure-RL Gold Stake 마스터리**: 사람의 전략 휴리스틱이나 숨겨진 정보 없이 **공개 상태(Public-State-Only) + 순수 강화학습**만으로 **15개 덱 × 8개 스테이크 단일 체크포인트 Gold Stake 마스터리**(`50%+ → 70~80%+ → 90%+`)를 달성합니다. 사전 고정된 봉인 평가 시드, 재현 가능한 단일 진입점, 그리고 `softlock 0 / refused 0 / p95 ≤ 100ms` 안전 게이트를 엄수합니다.
+2. **전략적 다양성의 즐거움**: 단일 메타 빌드에 고착되지 않고, 시드와 상황에 맞춰 **모든 조커 시너지 · 스펙트럴 · 행성 · 타로 카드**를 폭넓게 시도·구사해 매 판 새로운 빌드와 예상치 못한 콤보가 터지는 Balatro 본연의 로그라이크 재미를 추구합니다.
+3. **켜놓고 보기 좋고, 재미있고, 플레이에 영감을 주는 라이브 경험**: 조커·소모품을 가리지 않는 **동적 3-Zone 상단 바**, 실시간으로 부드럽게 출렁이는 **승률 Eval Bar**(레드→골드→에메랄드 연속 색상, `±5%p` 급변 시 `Δ` 강조), `[F5]` **`FSD ↔ HINT ↔ AUTO-PILOT`** 전환, Balatro 고유 팔레트와 **Sticky Decision**(1·2순위 추천 깜빡임 없음)으로 관전의 재미와 직접 플레이에 영감을 주는 AI 파트너 경험을 제공합니다.
+4. **투명한 과학적 자가 검증**: 입력(Zero-Drop) → 신경망 내부(Readout Collapse·신규 피처/H3 활용도 자동 염색) → 확률 보정(`val_ece_pwin_g`) → 라이브 실행(Real-Pipe E2E)까지 전 구간이 막히지 않고 실제로 학습·작동하는지 수치로 자동 검증합니다.
+
 ## Core Principles
 
 1. **Pure Physics (솔버·RL 순수 경로 전략 휴리스틱 0건)**: `crates/balatro-solver`, `lookahead.rs`, `live_order.rs`, `hybrid_env/*`, `closed_loop*`는 점수 계산, `218-subset` 피처 추출, 조커·카드 순서 최적화(`optimize_order`), 결정론적 `K=4` 덱 프로브, 1~2-ply Lookahead 등 순수 물리·인프라만 담당하며 모든 전략 의사결정은 신경망이 수행합니다 (`scripts/verify_solver_signoff.py` `STATIC_GATE=PASS`, 위 RL/순수 경로까지 스캔 확장). 레거시 HTTP sidecar/CLI의 `heuristic.rs`(`HeuristicStrategy`)는 Cargo feature `legacy-heuristic`(기본 OFF, `_native` 빌드 제외, `fixtures_parity`/레거시 테스트는 ON) 뒤에 격리되어 있고, pointer_v1 물리 관측·lookahead가 쓰는 `action_helpers.rs`의 discard/target 헬퍼는 bit-exact 보존을 위해 상시 컴파일됩니다.

@@ -9,6 +9,8 @@
 - **White Stake (Phase 1 — CLOSED)**: `v4` 4L Entity Token Transformer로 **Sealed Holdout `87.0%` (`870/1000`, `SEALED_HOLDOUT2`)** 달성. 이후 `v31b Seg 9`에서 `92.0%` (`DIAG_PROBE_W_0..99`) 확인.
 - **Gold Stake & All-Deck × All-Stake (활성 목표)**: **15개 표준 덱 × 8개 스테이크 단일 체크포인트**로 Gold Stake `50%+` → `70–80%+` → `90%+` (상위 인간 수준) 달성.
 - **Windows 라이브 게임 연동 (Stage D — 최종)**: Steam Balatro + Steamodded 얇은 Lua 브릿지 ↔ 로컬 실시간 추론 서버(`Combat + 2-ply/3-ply Shop Lookahead`, **3-Tier 추론 데드라인: Tier 1 `p95 <= 100ms` / Tier 2 `p95 <= 300~500ms` / Tier 3 `<= 1,000ms`**).
+- **전략적 다양성의 즐거움 (Playstyle Diversity)**: 단일 안전 메타에 고착되지 않고, 시드와 상황에 맞춰 **모든 조커 시너지 · 스펙트럴 · 행성 · 타로 카드**를 폭넓게 시도·구사하여 매 판 다른 빌드와 예상치 못한 콤보의 재미를 살린다 (탐험 엔트로피·덱/보스/조커 표현력 건강성으로 뒷받침).
+- **라이브 관전·영감 경험 (Live Spectator & Inspiration UX)**: 켜놓고 보기 좋고 재미있는 게임 내 AI 파트너를 지향한다. 조커·소모품을 가리지 않는 **동적 3-Zone 상단 바**, 부드럽게 출렁이는 **실시간 승률 Eval Bar**(레드→골드→에메랄드 연속 색상, `±5%p` 급변 시 `Δ` 강조), `[F5]` **`FSD ↔ HINT ↔ AUTO-PILOT`** 전환, Balatro 고유 팔레트와 **Sticky Decision**(1·2순위 추천 깜빡임 없음)으로 관전의 재미와 플레이 영감을 함께 제공한다.
 
 ### 실행 환경 및 디바이스 중립 원칙
 - **디바이스 중립(Device-Neutral) 설계**: 특정 하드웨어 전용 하드코딩(예: 전체 롤아웃 버퍼 VRAM 상주)을 금지하고 CPU/MPS/CUDA 공용 최적화를 유지한다.
