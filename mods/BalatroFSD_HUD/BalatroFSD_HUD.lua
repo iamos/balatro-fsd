@@ -30,6 +30,10 @@ HUD.AUTO_LAUNCH_DELAY_S = 1.5
 HUD.LAUNCHING_DISPLAY_S = 8.0
 HUD.CARD_HIGHLIGHT_S = 1.5
 HUD.ACTION_STALE_S = 2.5
+HUD.UPDATE_STATUS_FILE = "fsd_update_status.json"
+HUD.UPDATE_STATUS_TTL_S = 180.0
+HUD.UPDATE_RESTART_TTL_S = 900.0
+HUD.UPDATE_STATUS_MAX_LEN = 56
 HUD.FOOTER_TAIL = "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
 
 HUD.state = HUD.state or {
@@ -88,6 +92,17 @@ HUD.highlight = HUD.highlight or {
     kind = "other",
 }
 
+HUD.update = HUD.update or {
+    phase = "idle",
+    message = "",
+    notice = "",
+    restart_required = false,
+    seq = 0,
+    updated_at = 0,
+    line = nil,
+    color = "info",
+}
+
 HUD.config = HUD.config or nil
 HUD._last_poll_t = -1
 HUD._update_elapsed_s = 0
@@ -100,6 +115,10 @@ HUD._mod_dir = nil
 HUD._state_file_sig = nil
 HUD._state_parsed_cache = nil
 HUD._state_last_reload_t = nil
+HUD._update_status_sig = nil
+HUD._update_status_cache = nil
+HUD._update_logged_seq = -1
+HUD._update_last_poll_t = -1
 HUD._last_receive_t = 0
 HUD._last_action_t = 0
 HUD._idle_since_t = nil
@@ -1597,6 +1616,13 @@ local function write_launch_vbs_from_config(
         "--exporter-port",
         string.format("%d", exporter_port),
     }
+    local live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
+    if live_overlap == nil then
+        live_overlap = true
+    end
+    if state_source == "exporter" and live_overlap then
+        args[#args + 1] = "--live-overlap-pimc"
+    end
     if auto_restart then
         args[#args + 1] = "--auto-restart"
         args[#args + 1] = "--repeat-last-run"
@@ -1762,6 +1788,13 @@ local function launch_agent(manual)
 
         local extra = " --state-source " .. state_source
             .. string.format(" --exporter-port %d", exporter_port)
+        local live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
+        if live_overlap == nil then
+            live_overlap = true
+        end
+        if state_source == "exporter" and live_overlap then
+            extra = extra .. " --live-overlap-pimc"
+        end
         if auto_restart then
             extra = extra .. " --auto-restart --repeat-last-run"
         else
@@ -2195,6 +2228,131 @@ local function poll_state_file()
 end
 HUD._poll_state_file = poll_state_file
 
+local function normalize_update_text(value, max_len)
+    local s = tostring(value or "")
+    s = s:gsub("%s+", " ")
+    s = s:gsub("^%s+", ""):gsub("%s+$", "")
+    if #s > max_len then
+        s = s:sub(1, math.max(1, max_len - 3)) .. "..."
+    end
+    return s
+end
+
+local function clear_update_line()
+    HUD.update.phase = "idle"
+    HUD.update.message = ""
+    HUD.update.notice = ""
+    HUD.update.restart_required = false
+    HUD.update.line = nil
+    HUD.update.color = "info"
+end
+
+local function apply_update_status(parsed)
+    if type(parsed) ~= "table" then
+        clear_update_line()
+        return
+    end
+    local wall_now = 0
+    pcall(function()
+        wall_now = os.time and os.time() or 0
+    end)
+    local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
+    local phase = normalize_update_text(parsed.phase or "idle", 24):lower()
+    local message = normalize_update_text(parsed.message or "", HUD.UPDATE_STATUS_MAX_LEN)
+    local notice = normalize_update_text(parsed.notice or "", HUD.UPDATE_STATUS_MAX_LEN)
+    local restart_required = normalize_bool_value(parsed.restart_required) == true
+    local seq = math.floor(finite_number(parsed.seq, 0, 0, 1000000000))
+    local line = nil
+    local color = "info"
+    local ttl = HUD.UPDATE_STATUS_TTL_S
+    if restart_required and (notice ~= "" or message ~= "") then
+        line = notice ~= "" and notice or message
+        color = "restart"
+        ttl = HUD.UPDATE_RESTART_TTL_S
+    elseif phase == "updated" then
+        line = message ~= "" and message or "Update complete"
+        color = "ok"
+    elseif phase == "error" then
+        line = message ~= "" and message or "Update failed"
+        color = "error"
+    elseif phase == "checking" or phase == "downloading" or phase == "verifying"
+        or phase == "building" or phase == "copying" then
+        line = message ~= "" and message or ("Updating (" .. phase .. ")")
+        color = "busy"
+    end
+    if line ~= nil then
+        if updated_at <= 0 then
+            line = nil
+            color = "info"
+        elseif wall_now > 0 then
+            local age = wall_now - updated_at
+            if age < 0 then
+                age = 0
+            end
+            if age > ttl then
+                line = nil
+                color = "info"
+            end
+        end
+    end
+    HUD.update.phase = phase
+    HUD.update.message = message
+    HUD.update.notice = notice
+    HUD.update.restart_required = restart_required
+    HUD.update.seq = seq
+    HUD.update.updated_at = updated_at
+    HUD.update.line = line
+    HUD.update.color = color
+    if line ~= nil and seq ~= HUD._update_logged_seq then
+        HUD._update_logged_seq = seq
+        append_launch_log(string.format("update[%d] %s: %s", seq, phase, line))
+    end
+end
+
+local function poll_update_status()
+    local now = get_time_s()
+    if HUD._update_last_poll_t >= 0 and (now - HUD._update_last_poll_t) < HUD.POLL_INTERVAL_S then
+        return
+    end
+    HUD._update_last_poll_t = now
+    local ok = pcall(function()
+        local path = file_path(HUD.UPDATE_STATUS_FILE)
+        local sig = file_signature(path, HUD.UPDATE_STATUS_FILE)
+        if sig == nil then
+            HUD._update_status_sig = nil
+            HUD._update_status_cache = nil
+            clear_update_line()
+            return
+        end
+        local parsed = nil
+        if HUD._update_status_sig == sig and type(HUD._update_status_cache) == "table" then
+            parsed = HUD._update_status_cache
+        else
+            parsed = read_json_file(HUD.UPDATE_STATUS_FILE)
+            if type(parsed) == "table" then
+                HUD._update_status_sig = sig
+                HUD._update_status_cache = parsed
+            else
+                HUD._update_status_sig = nil
+                HUD._update_status_cache = nil
+            end
+        end
+        if type(parsed) == "table" then
+            apply_update_status(parsed)
+        end
+    end)
+    if not ok then
+        clear_update_line()
+    end
+end
+
+HUD._poll_update_status = poll_update_status
+HUD._update_status_line = function()
+    return HUD.update and HUD.update.line or nil
+end
+HUD._clear_update_line = clear_update_line
+
+
 local function maybe_auto_launch(dt)
     pcall(function()
         if HUD._auto_launched then
@@ -2552,6 +2710,10 @@ local function draw_hud()
         local review_label = review_status_label(HUD.state.review_status)
         local display_lines = build_display_lines()
         local source_line = display_lines.source_line
+        local update_line = (HUD.update and HUD.update.line) or nil
+        if type(update_line) ~= "string" or #update_line == 0 then
+            update_line = nil
+        end
         local specs = button_specs(HUD.ui.compact)
         local row_w = measure_button_specs(specs, prev_font)
         local btn_h = lh + 2
@@ -2595,6 +2757,10 @@ local function draw_hud()
             if review_label then
                 line1_w = line1_w + 14 + text_width(prev_font, review_label)
             end
+            if update_line then
+                line1_w = line1_w + 14
+                    + text_width(prev_font, truncate(update_line, HUD.UPDATE_STATUS_MAX_LEN))
+            end
             local content_w = math.max(line1_w, row_w)
             w = math.min(math.max(220, content_w + pad_x * 2 + 8), math.max(220, sw - 20))
             h = pad_y * 2 + lh + 4 + btn_h
@@ -2607,12 +2773,14 @@ local function draw_hud()
                 text_width(prev_font, cand_line),
                 text_width(prev_font, meta_line),
                 text_width(prev_font, source_line),
+                text_width(prev_font, update_line or ""),
                 row_w
             )
             w = math.min(math.max(300, max_w + pad_x * 2 + 8), math.max(300, sw - 20))
-            -- Minimal panel: header + bar + Now + Top + meta + source + button footer
+            -- Minimal panel: header + bar + Now + Top + meta + update + source + button footer
             -- (no recent-action ghost/residue feed).
-            h = pad_y * 2 + (lh + 2) + 12 + lh + lh + (lh + 2) + lh + btn_h
+            h = pad_y * 2 + (lh + 2) + 12 + lh + lh + (lh + 2)
+                + (update_line and (lh + 2) or 0) + lh + btn_h
         end
 
         if type(HUD.ui.x) ~= "number" then
@@ -2668,6 +2836,11 @@ local function draw_hud()
             if review_label then
                 lg.setColor(0.86, 0.80, 0.98, 0.95)
                 lg.print(review_label, tx, cy)
+                tx = tx + text_width(prev_font, review_label) + 14
+            end
+            if update_line then
+                lg.setColor(0.66, 0.84, 0.98, 0.95)
+                lg.print(truncate(update_line, HUD.UPDATE_STATUS_MAX_LEN), tx, cy)
             end
             local by = cy + lh + 4
             HUD.ui.buttons = draw_button_row(lg, prev_font, x + pad_x, by, btn_h, specs)
@@ -2719,6 +2892,22 @@ local function draw_hud()
             lg.setColor(0.78, 0.84, 0.92, 0.88)
             lg.print(meta_line, x + pad_x, cy + 2)
             cy = cy + lh + 2
+
+            -- Single-line update / restart notice (no scrolling feed)
+            if update_line then
+                local ur, ug, ub = 0.34, 0.78, 0.98
+                local ucolor = HUD.update and HUD.update.color or "info"
+                if ucolor == "ok" then
+                    ur, ug, ub = 0.24, 0.84, 0.48
+                elseif ucolor == "restart" then
+                    ur, ug, ub = 0.96, 0.76, 0.22
+                elseif ucolor == "error" then
+                    ur, ug, ub = 0.94, 0.34, 0.34
+                end
+                lg.setColor(ur, ug, ub, 0.95)
+                lg.print(update_line, x + pad_x, cy + 2)
+                cy = cy + lh + 2
+            end
 
             -- Source/engine line (Exporter/BalatroBot + Overlap PIMC state)
             lg.setColor(0.66, 0.78, 0.94, 0.88)
@@ -2892,6 +3081,7 @@ local function install_hooks()
         local prev_update = love.update
         love.update = function(dt, ...)
             poll_state_file()
+            poll_update_status()
             maybe_auto_launch(dt)
             if prev_update then
                 return prev_update(dt, ...)
