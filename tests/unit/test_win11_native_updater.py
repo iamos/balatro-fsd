@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import struct
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -1261,6 +1263,92 @@ class LocalNativeCheckTest(unittest.TestCase):
         self.assertFalse(result["sha_match"])
         self.assertIn("SHA-256 mismatch", " ".join(result["issues"]))
 
+    def test_check_only_cli_rejects_non_empty_invalid_binaries(self) -> None:
+        module_path = (
+            REPO / "src" / "balatro_fsd" / "live" / "native_updater.py"
+        )
+        cases: list[tuple[str, bytes, dict[str, Any]]] = [
+            ("non-empty-corrupt", b"NOT-A-PE-OR-NATIVE-BINARY" * 40, {}),
+            ("wrong-arch", _pe_bytes(machine=0xAA64), {}),
+            ("legacy-heuristic-v3", _pe_bytes(extra=b"heuristic-v3"), {}),
+            (
+                "missing-symbol",
+                _pe_bytes(symbols=(b"PyInit__native", b"AnytimePimcSession")),
+                {},
+            ),
+            (
+                "wrong-checksum",
+                _pe_bytes(extra=b"CHECKSUM"),
+                {"wrong_sums": True},
+            ),
+            (
+                "wrong-version-marker",
+                _pe_bytes(extra=b"MARKER"),
+                {"wrong_marker": True},
+            ),
+            (
+                "valid",
+                _pe_bytes(extra=b"VALID"),
+                {"valid_markers": True},
+            ),
+        ]
+        for name, data, flags in cases:
+            with self.subTest(name=name):
+                repo = self.tmp / f"cli-{name}"
+                native_path = _write_native(repo, data)
+                assert native_path.is_file()
+                if flags.get("wrong_sums") or flags.get("valid_markers"):
+                    digest = hashlib.sha256(data).hexdigest()
+                    expected = "f" * 64 if flags.get("wrong_sums") else digest
+                    artifacts = repo / "artifacts"
+                    artifacts.mkdir(parents=True, exist_ok=True)
+                    (artifacts / "SHA256SUMS.txt").write_text(
+                        f"{expected}  _native.pyd\n", encoding="ascii"
+                    )
+                if flags.get("wrong_marker") or flags.get("valid_markers"):
+                    digest = hashlib.sha256(data).hexdigest()
+                    artifacts = repo / "artifacts"
+                    artifacts.mkdir(parents=True, exist_ok=True)
+                    marker = artifacts / "native_update_state.json"
+                    marker.write_text(
+                        json.dumps(
+                            {
+                                "schema": (
+                                    nu.NATIVE_STATE_SCHEMA
+                                    if flags.get("valid_markers")
+                                    else "wrong-schema"
+                                ),
+                                "sha256": digest,
+                                "version_marker": nu.NATIVE_VERSION_MARKER,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                completed = subprocess.run(
+                    [
+                        sys.executable,
+                        str(module_path),
+                        "--repo-root",
+                        str(repo),
+                        "--check-only",
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                payload = json.loads(completed.stdout.strip())
+                if name == "valid":
+                    self.assertEqual(completed.returncode, 0, payload)
+                    self.assertTrue(payload["valid"], payload)
+                    self.assertTrue(payload["required_symbols_ok"])
+                    self.assertTrue(payload["sha_match"])
+                    self.assertTrue(payload["version_marker_ok"])
+                else:
+                    self.assertNotEqual(completed.returncode, 0, payload)
+                    self.assertFalse(payload["valid"], payload)
+                    self.assertTrue(payload["issues"], payload)
+
     def test_parse_sha256sums_strict_and_cli_check_only(self) -> None:
         digest = hashlib.sha256(b"x").hexdigest()
         self.assertEqual(
@@ -1721,10 +1809,69 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             bg_fn.index("Start-Process @startParams"),
         )
         main = _ps_main(text)
-        existing_block = _extract_ps_block(main, "if ($existingNativeUsable) {")
+        check_fn = _extract_ps_function(text, "Get-NativeLocalCheck")
+        for needle in (
+            "native_updater.py",
+            "--check-only",
+            "--json",
+            "ConvertFrom-Json",
+            "PSObject.Properties.Name -contains \"valid\"",
+            "[bool]$parsed.valid",
+            "$exitCode -eq 0",
+            "Valid = $false",
+            "Resolve-VenvPython",
+        ):
+            self.assertIn(needle, check_fn, needle)
+        self.assertLess(
+            check_fn.index("if ($script:DryRun)"),
+            check_fn.index("--check-only"),
+        )
+        exec_part = main[main.index("$launcherLockAcquired = $false") :]
+        self.assertNotIn("(Get-Item -LiteralPath $nativePath).Length -gt 0", exec_part)
+        self.assertIn(
+            "$nativeLocalCheck = Get-NativeLocalCheck -Repo $script:RepoRoot -PythonExe $Python",
+            exec_part,
+        )
+        self.assertLess(
+            exec_part.index("$existingNativeUsable = $false"),
+            exec_part.index("Get-NativeLocalCheck"),
+        )
+        valid_check_block = _extract_ps_block(
+            exec_part, "if ($nativeLocalCheck.Valid) {"
+        )
+        self.assertIn("$existingNativeUsable = $true", valid_check_block)
+        existing_block = _extract_ps_block(exec_part, "if ($existingNativeUsable) {")
         self.assertIn("Start-NativeModUpdaterBackground", existing_block)
         self.assertNotIn("Invoke-NativeModUpdater", existing_block)
-        self.assertIn("launching with existing native binary", existing_block)
+        started_block = _extract_ps_block(
+            existing_block, "if ($backgroundUpdater.Started) {"
+        )
+        self.assertIn("$backgroundUpdaterStarted = $true", started_block)
+        self.assertIn("$updaterInfo.Handled = $true", started_block)
+        self.assertIn("$updaterInfo.NativeReady = $true", started_block)
+        self.assertIn(
+            "launching with validated existing native binary", started_block
+        )
+        bg_fallback_block = existing_block[
+            existing_block.index(started_block) + len(started_block) :
+        ]
+        self.assertNotIn("$updaterInfo.Handled = $true", bg_fallback_block)
+        self.assertNotIn("$updaterInfo.NativeReady = $true", bg_fallback_block)
+        self.assertIn("background native/mod updater failed to start", bg_fallback_block)
+        self.assertEqual(exec_part.count("$updaterInfo.Handled = $true"), 1)
+        self.assertEqual(exec_part.count("$updaterInfo.NativeReady = $true"), 1)
+        sync_fallback = _extract_ps_block(
+            exec_part, "if (-not $backgroundUpdaterStarted) {"
+        )
+        self.assertIn(
+            "$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot", sync_fallback
+        )
+        legacy_if = exec_part[
+            exec_part.index("if ($updaterInfo.Handled -and $updaterInfo.NativeReady) {") :
+        ]
+        self.assertIn("$prebuiltNative = Sync-ReleaseNative -ReleaseInfo $releaseInfo", legacy_if)
+        self.assertIn("Invoke-ConditionalNativeRebuild", legacy_if)
+        self.assertEqual(sync_fallback.count("NativeReady = $true"), 0)
         self.assertLess(
             main.index("Start-NativeModUpdaterBackground -Repo"),
             main.index("Start-Process @startParams"),
@@ -1748,6 +1895,131 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         self.assertIn("Invoke-NativeModUpdater", dry_block)
         self.assertIn("NativeModUpdater", updater_fn)
         self.assertNotIn("/Users/", text)
+
+    def _ps_decision_parts(self) -> tuple[str, str, str, str]:
+        text = LAUNCHER_PATH.read_text(encoding="utf-8")
+        _assert_ps_delimiters_balanced(text)
+        main = _ps_main(text)
+        exec_part = main[main.index("$launcherLockAcquired = $false") :]
+        existing_block = _extract_ps_block(exec_part, "if ($existingNativeUsable) {")
+        started_block = _extract_ps_block(
+            existing_block, "if ($backgroundUpdater.Started) {"
+        )
+        sync_fallback = _extract_ps_block(
+            exec_part, "if (-not $backgroundUpdaterStarted) {"
+        )
+        return text, exec_part, existing_block, started_block + "\n---\n" + sync_fallback
+
+    def test_ps1_invalid_existing_native_uses_sync_fallback_and_legacy_gate(self) -> None:
+        text, exec_part, existing_block, _rest = self._ps_decision_parts()
+        check_fn = _extract_ps_function(text, "Get-NativeLocalCheck")
+        self.assertIn("--check-only", check_fn)
+        self.assertIn("--json", check_fn)
+        self.assertIn("[bool]$parsed.valid", check_fn)
+        self.assertIn("$exitCode -eq 0", check_fn)
+        # Length-only usability is gone; only the real local check sets usable.
+        self.assertNotIn("Length -gt 0", exec_part)
+        self.assertEqual(exec_part.count("$existingNativeUsable = $true"), 1)
+        valid_block = _extract_ps_block(
+            exec_part, "if ($nativeLocalCheck.Valid) {"
+        )
+        self.assertIn("$existingNativeUsable = $true", valid_block)
+        self.assertIn(
+            "existing _native.pyd failed fast local validation", exec_part
+        )
+        # Invalid existing -> existingNativeUsable stays false -> background is
+        # skipped -> backgroundUpdaterStarted stays false -> sync Invoke runs.
+        self.assertIn("Start-NativeModUpdaterBackground", existing_block)
+        self.assertIn("$backgroundUpdaterStarted = $false", exec_part)
+        sync_fallback = _extract_ps_block(
+            exec_part, "if (-not $backgroundUpdaterStarted) {"
+        )
+        self.assertIn(
+            "$updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot",
+            sync_fallback,
+        )
+        # Legacy Sync-ReleaseNative + rebuild gate sit in the else branch when
+        # updater did not prove Handled AND NativeReady.
+        legacy_anchor = "if ($updaterInfo.Handled -and $updaterInfo.NativeReady) {"
+        self.assertIn(legacy_anchor, exec_part)
+        legacy_tail = exec_part[exec_part.index(legacy_anchor) :]
+        self.assertIn(
+            "$prebuiltNative = Sync-ReleaseNative -ReleaseInfo $releaseInfo",
+            legacy_tail,
+        )
+        self.assertIn("Invoke-ConditionalNativeRebuild", legacy_tail)
+        self.assertIn(
+            "native extension missing and rebuild failed; skipping agent launch",
+            legacy_tail,
+        )
+
+    def test_ps1_background_start_failure_runs_sync_fallback_not_skipping_legacy(self) -> None:
+        _text, exec_part, existing_block, _rest = self._ps_decision_parts()
+        started_block = _extract_ps_block(
+            existing_block, "if ($backgroundUpdater.Started) {"
+        )
+        after_started = existing_block[
+            existing_block.index(started_block) + len(started_block) :
+        ]
+        # False Started path must not mark handled/nativeReady.
+        self.assertIn(
+            "background native/mod updater failed to start", after_started
+        )
+        self.assertNotIn("$backgroundUpdaterStarted = $true", after_started)
+        self.assertNotIn("$updaterInfo.Handled = $true", after_started)
+        self.assertNotIn("$updaterInfo.NativeReady = $true", after_started)
+        # Since backgroundUpdaterStarted remains false, sync fallback executes.
+        sync_fallback = _extract_ps_block(
+            exec_part, "if (-not $backgroundUpdaterStarted) {"
+        )
+        self.assertIn("Invoke-NativeModUpdater", sync_fallback)
+        self.assertIn(
+            "synchronous native/mod updater did not run; falling back to legacy native gate",
+            sync_fallback,
+        )
+        # Invoke-NativeModUpdater only reports Handled on refreshed status JSON.
+        check_fn = _extract_ps_function(
+            LAUNCHER_PATH.read_text(encoding="utf-8"), "Invoke-NativeModUpdater"
+        )
+        self.assertIn("$statusSeq -gt $previousSeq", check_fn)
+        self.assertIn("not marking native as handled", check_fn)
+        self.assertLess(
+            check_fn.index("$statusSeq -gt $previousSeq"),
+            check_fn.index("$result.Handled = $true"),
+        )
+        self.assertIn(
+            "if ($updaterInfo.Handled -and $updaterInfo.NativeReady) {",
+            exec_part,
+        )
+
+    def test_ps1_valid_existing_and_background_started_is_nonblocking_launch(self) -> None:
+        _text, exec_part, existing_block, _rest = self._ps_decision_parts()
+        started_block = _extract_ps_block(
+            existing_block, "if ($backgroundUpdater.Started) {"
+        )
+        self.assertIn("$backgroundUpdaterStarted = $true", started_block)
+        self.assertIn("$updaterInfo.Handled = $true", started_block)
+        self.assertIn("$updaterInfo.NativeReady = $true", started_block)
+        self.assertIn(
+            "launching with validated existing native binary", started_block
+        )
+        self.assertNotIn("WaitForExit", started_block)
+        bg_fn = _extract_ps_function(
+            LAUNCHER_PATH.read_text(encoding="utf-8"),
+            "Start-NativeModUpdaterBackground",
+        )
+        self.assertIn("Start-Process @startParams", bg_fn)
+        self.assertIn('WindowStyle = "Hidden"', bg_fn)
+        self.assertNotIn("WaitForExit", bg_fn)
+        # Background path skips sync Invoke and legacy gate; launch still runs.
+        self.assertNotIn(
+            "$updaterInfo = Invoke-NativeModUpdater", started_block
+        )
+        self.assertIn("Start-Process @startParams", exec_part)
+        self.assertLess(
+            exec_part.index("$backgroundUpdaterStarted = $true"),
+            exec_part.index("Start-Process @startParams"),
+        )
 
     def test_hud_lua_update_status_hook_preserves_controls_and_schema(self) -> None:
         source = HUD_LUA_PATH.read_text(encoding="utf-8")

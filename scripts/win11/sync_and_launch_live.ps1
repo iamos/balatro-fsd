@@ -1237,6 +1237,75 @@ function Invoke-ConditionalNativeRebuild {
     }
 }
 
+function Get-NativeLocalCheck {
+    param(
+        [string]$Repo,
+        [string]$PythonExe
+    )
+    $result = @{
+        Checked = $false
+        Valid = $false
+        ExitCode = -1
+        Message = ""
+    }
+    if ($script:DryRun) {
+        Write-LiveLog "DRYRUN" "would run native_updater.py --check-only --json to validate existing _native.pyd (PE x86_64, required symbols, checksum/version marker)"
+        return $result
+    }
+    $updaterScript = Join-Path (Join-Path (Join-Path (Join-Path $Repo "src") "balatro_fsd") "live") "native_updater.py"
+    if (-not (Test-Path -LiteralPath $updaterScript)) {
+        $result.Message = "native_updater.py missing"
+        return $result
+    }
+    $python = Resolve-VenvPython -Repo $Repo -Explicit $PythonExe
+    if (-not $python) {
+        $python = "python"
+    }
+    if ($null -eq (Get-Command $python -ErrorAction SilentlyContinue)) {
+        $result.Message = "updater python not found"
+        return $result
+    }
+    $checkArgs = @($updaterScript, "--repo-root", $Repo, "--check-only", "--json")
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $env:PYTHONDONTWRITEBYTECODE = "1"
+        $output = @(& $python @checkArgs 2>&1)
+        $exitCode = $LASTEXITCODE
+        $result.Checked = $true
+        $result.ExitCode = $exitCode
+        $jsonText = ""
+        foreach ($line in @($output)) {
+            if ($null -eq $line) { continue }
+            $text = ([string]$line).Trim()
+            if ($text.StartsWith("{") -and $text.EndsWith("}")) {
+                $jsonText = $text
+            }
+        }
+        if ($jsonText.Length -gt 0) {
+            try {
+                $parsed = $jsonText | ConvertFrom-Json
+                if (($null -ne $parsed) -and ($parsed.PSObject.Properties.Name -contains "valid")) {
+                    $result.Valid = ([bool]$parsed.valid) -and ($exitCode -eq 0)
+                }
+            } catch {
+                $result.Message = "invalid native check JSON"
+            }
+        }
+        if ($result.Valid) {
+            $result.Message = "native local validation passed"
+        } elseif (-not $result.Message) {
+            $result.Message = "native local validation failed (exit=" + $exitCode + ")"
+        }
+        return $result
+    } catch {
+        $result.Message = "native local check failed safely: " + $_.Exception.Message
+        return $result
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Invoke-NativeModUpdater {
     param(
         [string]$Repo,
@@ -1291,6 +1360,17 @@ function Invoke-NativeModUpdater {
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
+        $previousSeq = [long]-1
+        if (Test-Path -LiteralPath $statusFile) {
+            try {
+                $prevStatus = ([System.IO.File]::ReadAllText($statusFile) | ConvertFrom-Json)
+                if (($null -ne $prevStatus) -and ($prevStatus.PSObject.Properties.Name -contains "seq")) {
+                    $previousSeq = [long]$prevStatus.seq
+                }
+            } catch {
+                $previousSeq = [long]-1
+            }
+        }
         $env:PYTHONDONTWRITEBYTECODE = "1"
         $output = @(& $python @updaterArgs 2>&1)
         $exitCode = $LASTEXITCODE
@@ -1300,30 +1380,40 @@ function Invoke-NativeModUpdater {
                 Write-LiveLog "INFO" ("updater: " + ([string]$line).Trim())
             }
         }
-        $result.Handled = $true
-        if (Test-Path -LiteralPath $statusFile) {
+        if ($exitCode -ne 0) {
+            Write-LiveLog "WARN" ("native/mod updater exited with code " + $exitCode + "; launcher native fallback remains available")
+        }
+        if (($exitCode -eq 0) -and (Test-Path -LiteralPath $statusFile)) {
             try {
                 $status = ([System.IO.File]::ReadAllText($statusFile) | ConvertFrom-Json)
                 if ($null -ne $status) {
-                    if ($status.PSObject.Properties.Name -contains "message") {
-                        $result.Message = [string]$status.message
+                    $statusSeq = [long]-1
+                    if ($status.PSObject.Properties.Name -contains "seq") {
+                        $statusSeq = [long]$status.seq
                     }
-                    if ($status.PSObject.Properties.Name -contains "native_ready") {
-                        $result.NativeReady = [bool]$status.native_ready
-                    }
-                    if ($status.PSObject.Properties.Name -contains "restart_required") {
-                        $result.RestartRequired = [bool]$status.restart_required
-                    }
-                    if ($result.RestartRequired) {
-                        Write-LiveLog "INFO" "HUD mod files changed; update applies on next Balatro restart"
+                    if ($statusSeq -gt $previousSeq) {
+                        $result.Handled = $true
+                        if ($status.PSObject.Properties.Name -contains "message") {
+                            $result.Message = [string]$status.message
+                        }
+                        if ($status.PSObject.Properties.Name -contains "native_ready") {
+                            $result.NativeReady = [bool]$status.native_ready
+                        }
+                        if ($status.PSObject.Properties.Name -contains "restart_required") {
+                            $result.RestartRequired = [bool]$status.restart_required
+                        }
+                        if ($result.RestartRequired) {
+                            Write-LiveLog "INFO" "HUD mod files changed; update applies on next Balatro restart"
+                        }
+                    } else {
+                        Write-LiveLog "WARN" "updater status JSON was not refreshed by this run; not trusting it"
                     }
                 }
             } catch {
                 Write-LiveLog "WARN" ("could not parse updater status JSON: " + $_.Exception.Message)
             }
-        }
-        if ($exitCode -ne 0) {
-            Write-LiveLog "WARN" ("native/mod updater exited with code " + $exitCode + "; launcher native fallback remains available")
+        } elseif ($exitCode -eq 0) {
+            Write-LiveLog "WARN" "updater did not write status JSON; not marking native as handled"
         }
         return $result
     } catch {
@@ -1554,15 +1644,12 @@ try {
             Sync-GitRepository
             $releaseInfo = Get-LatestReleasePlan
             $existingNativeUsable = $false
-            $nativePath = Join-Path (Join-Path (Join-Path $script:RepoRoot "src") "balatro_fsd") "_native.pyd"
-            if (Test-Path -LiteralPath $nativePath) {
-                try {
-                    if ((Get-Item -LiteralPath $nativePath).Length -gt 0) {
-                        $existingNativeUsable = $true
-                    }
-                } catch {
-                    $existingNativeUsable = $false
-                }
+            $nativeLocalCheck = Get-NativeLocalCheck -Repo $script:RepoRoot -PythonExe $Python
+            if ($nativeLocalCheck.Valid) {
+                $existingNativeUsable = $true
+                Write-LiveLog "INFO" "existing _native.pyd passed fast local validation (PE/symbols/checksum/version)"
+            } else {
+                Write-LiveLog "WARN" ("existing _native.pyd failed fast local validation (" + $nativeLocalCheck.Message + "); using synchronous updater and legacy native fallback gate")
             }
             $updaterInfo = @{
                 Handled = $false
@@ -1571,18 +1658,24 @@ try {
                 Message = ""
                 ExitCode = 0
             }
+            $backgroundUpdaterStarted = $false
             if ($existingNativeUsable) {
                 $backgroundUpdater = Start-NativeModUpdaterBackground -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
                 if ($backgroundUpdater.Started) {
-                    Write-LiveLog "INFO" ("native/mod updater running in background pid=" + $backgroundUpdater.Pid + "; launching with existing native binary")
+                    $backgroundUpdaterStarted = $true
+                    $updaterInfo.Handled = $true
+                    $updaterInfo.NativeReady = $true
+                    $updaterInfo.Message = "existing native binary validated; updater background"
+                    Write-LiveLog "INFO" ("native/mod updater running in background pid=" + $backgroundUpdater.Pid + "; launching with validated existing native binary")
                 } else {
-                    Write-LiveLog "WARN" "background native/mod updater not started; launching with existing native binary"
+                    Write-LiveLog "WARN" "background native/mod updater failed to start; falling back to synchronous updater and legacy native gate"
                 }
-                $updaterInfo.Handled = $true
-                $updaterInfo.NativeReady = $true
-                $updaterInfo.Message = "existing native binary usable; updater background"
-            } else {
+            }
+            if (-not $backgroundUpdaterStarted) {
                 $updaterInfo = Invoke-NativeModUpdater -Repo $script:RepoRoot -HudDirectory $script:HudDir -PythonExe $Python -ReleaseInfo $releaseInfo
+                if (-not $updaterInfo.Handled) {
+                    Write-LiveLog "WARN" "synchronous native/mod updater did not run; falling back to legacy native gate"
+                }
             }
             $resolvedCheckpoint = Sync-ReleaseCheckpoint -ReleaseInfo $releaseInfo
             if (-not $resolvedCheckpoint) {
