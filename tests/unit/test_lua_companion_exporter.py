@@ -1095,6 +1095,62 @@ class LuaCompanionExporterTest(unittest.TestCase):
         # Clean up temp directory.
         shutil.rmtree(temp_dir, ignore_errors=True)
 
+    def test_idle_tcp_heartbeat_resends_unchanged_payload_without_fallback(self) -> None:
+        lua, exporter = _load_exporter(with_mock_socket=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="fsd_lua_heartbeat_"))
+        fallback = temp_dir / "player_view.json"
+        try:
+            _configure(
+                lua,
+                exporter,
+                {
+                    "host": "127.0.0.1",
+                    "port": 47830,
+                    "fallback_path": str(fallback),
+                    "min_push_interval_s": 0.0,
+                    "tcp_heartbeat_interval_s": 0.5,
+                    "reconnect_backoff_s": 0.0,
+                },
+            )
+            lua.execute("MOCK_SOCKET_CALLS = {}")
+            g = _make_g("shop", deck=[])
+            lua.globals().G = _lua_table(lua, g)
+            self.assertTrue(exporter.tick(None, 10.0))
+            sends = [c for c in _socket_calls(lua) if c[0] == "send"]
+            self.assertEqual(len(sends), 1)
+            first_line = sends[0][1]
+
+            # Unchanged state before heartbeat interval: no send.
+            self.assertFalse(exporter.tick(None, 10.2))
+            sends = [c for c in _socket_calls(lua) if c[0] == "send"]
+            self.assertEqual(len(sends), 1)
+
+            # Idle heartbeat resends the exact same public payload once due.
+            # tick() still reports False (no public state change).
+            self.assertFalse(exporter.tick(None, 10.6))
+            sends = [c for c in _socket_calls(lua) if c[0] == "send"]
+            self.assertEqual(len(sends), 2)
+            self.assertEqual(sends[1][1], first_line)
+            self.assertEqual(int(exporter.stats.tcp_heartbeats), 1)
+            self.assertFalse(fallback.exists())
+            heartbeat_view = json.loads(sends[1][1][:-1])
+            self.assertEqual(heartbeat_view["format"], "jackdaw.player_view/1")
+            self.assertNotIn("seed", heartbeat_view)
+
+            # Real public state change still sends immediately with new payload.
+            g["GAME"]["dollars"] = 42
+            lua.globals().G = _lua_table(lua, g)
+            self.assertTrue(exporter.tick(None, 10.8))
+            sends = [c for c in _socket_calls(lua) if c[0] == "send"]
+            self.assertEqual(len(sends), 3)
+            self.assertEqual(json.loads(sends[2][1][:-1])["game"]["dollars"], 42)
+            if fallback.exists():
+                self.assertEqual(json.loads(fallback.read_text())["game"]["dollars"], 42)
+            # Default heartbeat remains lightweight/positive and reset clears it.
+            self.assertGreater(float(exporter.DEFAULT_TCP_HEARTBEAT_INTERVAL_S), 0.0)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
     def test_configure_rejects_non_loopback_host_and_blocks_connect(self) -> None:
         lua, exporter = _load_exporter(with_mock_socket=True)
         temp_dir = Path(tempfile.mkdtemp(prefix="fsd_lua_host_"))

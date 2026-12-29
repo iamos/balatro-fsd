@@ -91,10 +91,12 @@ class _FakeLiveReceiver(_FakeReceiver):
         *,
         alive: bool = True,
         last_source: str = "tcp",
+        frame_age_s: float | None = None,
     ) -> None:
         super().__init__(frames)
         self.alive = alive
         self.last_source = last_source
+        self.frame_age_s = frame_age_s
         self.timeouts: list[float] = []
         self.prune_calls = 0
 
@@ -107,6 +109,24 @@ class _FakeLiveReceiver(_FakeReceiver):
     def prune_disconnected_clients(self) -> int:
         self.prune_calls += 1
         return 1 if self.alive else 0
+
+    def last_frame_age_s(self) -> float | None:
+        return self.frame_age_s
+
+
+def _make_blind_select_view(
+    *, ante: int = 1, round_num: int = 1, drawn_hand: bool = False
+) -> dict[str, Any]:
+    view = _make_selecting_hand_view(ante=ante, round_num=round_num)
+    view["phase"] = "blind_select"
+    view["shop"] = None
+    view["game"]["blind_on_deck"] = "Small"
+    view["blinds"]["Small"]["state"] = "Select"
+    view["blind"] = None
+    if drawn_hand:
+        source_view = _load_shop_view()
+        view["hand"] = [copy.deepcopy(source_view["shop"]["jokers"][0])]
+    return view
 
 
 def _make_selecting_hand_view(
@@ -733,6 +753,284 @@ class LiveStateSourceTest(unittest.TestCase):
             with self.assertRaises(LiveStateUnavailableError):
                 source.fetch()
             self.assertEqual(receiver.prune_calls, 0, f"label={label}")
+
+    def test_long_idle_reuse_all_active_phases_preserves_fsd_meta(self) -> None:
+        phase_views = {
+            "selecting_hand": _make_selecting_hand_view(hands_left=4),
+            "shop": _load_shop_view(),
+            "pack_opening": _make_selecting_hand_view(hands_left=4),
+            "blind_select": _make_blind_select_view(),
+            "round_eval": _make_selecting_hand_view(hands_left=4),
+        }
+        for phase, template in phase_views.items():
+            view = copy.deepcopy(template)
+            view["phase"] = phase
+            if phase == "shop":
+                view["game"]["ante"] = 1
+                view["game"]["round"] = 1
+            if phase in ("pack_opening", "round_eval"):
+                view["shop"] = None
+            if phase == "blind_select":
+                view["shop"] = None
+            view["fsd_meta"] = {
+                "phase_ready": True,
+                "anim_idle": True,
+                "state_fingerprint": f"fp-{phase}",
+                "frame_id": 7,
+                "round_eval_ready": phase == "round_eval",
+                "inactive_phase": None,
+            }
+            receiver = _FakeLiveReceiver(
+                [copy.deepcopy(view), None, None, None, None], alive=True
+            )
+            client = _FakeClient({"state": "SHOP", "ante_num": 1, "round_num": 1})
+            logs: list[str] = []
+            source = LiveStateSource(
+                state_source=STATE_SOURCE_EXPORTER,
+                client=client,
+                exporter_receive_timeout_s=1.0,
+                fallback_to_balatrobot=True,
+                log=logs.append,
+                receiver_factory=lambda _cfg, rx=receiver: rx,
+            )
+            self.addCleanup(source.close)
+            first = source.fetch()
+            self.assertEqual(first.source, STATE_SOURCE_EXPORTER, phase)
+            self.assertFalse(first.cached_replay, phase)
+            self.assertIsNotNone(first.fsd_meta, phase)
+            assert first.fsd_meta is not None
+            self.assertEqual(first.fsd_meta["state_fingerprint"], f"fp-{phase}")
+            for idx in range(4):
+                replayed = source.fetch()
+                self.assertEqual(replayed.source, STATE_SOURCE_EXPORTER, (phase, idx))
+                self.assertTrue(replayed.cached_replay, (phase, idx))
+                self.assertEqual(replayed.snapshot["phase"], phase)
+                self.assertIsNotNone(replayed.fsd_meta, (phase, idx))
+                assert replayed.fsd_meta is not None
+                self.assertEqual(
+                    replayed.fsd_meta["state_fingerprint"], f"fp-{phase}"
+                )
+                self.assertIn("fsd_meta", replayed.player_view or {})
+            self.assertEqual(client.calls, [], phase)
+            self.assertEqual(logs, [], phase)
+            self.assertEqual(source.fallback_count, 0, phase)
+            self.assertEqual(source.exporter_count, 5, phase)
+            # Idle reuse must never fall back to the blocking 1.0s receive.
+            self.assertNotIn(1.0, receiver.timeouts[1:], phase)
+            self.assertEqual(receiver.timeouts[1:], [0.0, 0.05] * 4, phase)
+
+    def test_cached_replay_client_disconnect_falls_back_to_rpc(self) -> None:
+        view = _make_selecting_hand_view(hands_left=4)
+        receiver = _FakeLiveReceiver([copy.deepcopy(view), None, None], alive=True)
+        client = _FakeClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        first = source.fetch()
+        self.assertEqual(first.source, STATE_SOURCE_EXPORTER)
+        receiver.alive = False
+        fallback = source.fetch()
+        self.assertEqual(fallback.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(fallback.fallback_used)
+        self.assertFalse(fallback.cached_replay)
+        self.assertIsNone(fallback.fsd_meta)
+        self.assertIn("no new PlayerView", fallback.fallback_reason or "")
+        self.assertEqual(fallback.gamestate["state"], "SELECTING_HAND")
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertEqual(source.fallback_count, 1)
+        self.assertGreaterEqual(receiver.prune_calls, 1)
+        self.assertTrue(
+            any("falling back to balatrobot RPC state source" in entry for entry in logs),
+            logs,
+        )
+
+    def test_cached_replay_rejected_when_cached_frame_age_is_stale(self) -> None:
+        view = _make_selecting_hand_view(hands_left=4)
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(view), None, None], alive=True, frame_age_s=0.2
+        )
+        client = _FakeClient({"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1})
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        first = source.fetch()
+        self.assertEqual(first.source, STATE_SOURCE_EXPORTER)
+        # Connected TCP socket with no fresh frames beyond the idle bound must
+        # not replay forever; fall back to RPC for a fresh reference.
+        receiver.frame_age_s = 60.0
+        stale = source.fetch()
+        self.assertEqual(stale.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(stale.fallback_used)
+        self.assertIsNone(stale.fsd_meta)
+        self.assertEqual(client.calls, [("gamestate", None)])
+        self.assertEqual(source.fallback_count, 1)
+        self.assertTrue(any("stale" in entry for entry in logs), logs)
+
+    def test_shop_to_blind_select_same_round_progress_is_accepted(self) -> None:
+        blind_view = _make_blind_select_view(ante=1, round_num=1)
+        blind_view["fsd_meta"] = {
+            "phase_ready": True,
+            "anim_idle": True,
+            "state_fingerprint": "fp-blind",
+            "frame_id": 9,
+        }
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(blind_view), None, None], alive=True
+        )
+        client = _FakeClient(
+            {"state": "SHOP", "ante_num": 1, "round_num": 1}
+        )
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        # Simulate an old <=2s RPC reference captured in shop before NextRound.
+        source._last_rpc_gamestate = {"state": "SHOP", "ante_num": 1, "round_num": 1}
+        source._last_rpc_at = time.monotonic()
+
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(sample.fallback_used)
+        self.assertFalse(sample.cached_replay)
+        self.assertEqual(sample.snapshot["phase"], "blind_select")
+        self.assertEqual(sample.fsd_meta["state_fingerprint"], "fp-blind")
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+        # Accepted transition must invalidate the stale pre-transition RPC cache.
+        self.assertIsNone(source._last_rpc_gamestate)
+        self.assertIsNone(source._last_rpc_at)
+
+        replayed = source.fetch()
+        self.assertEqual(replayed.source, STATE_SOURCE_EXPORTER)
+        self.assertTrue(replayed.cached_replay)
+        self.assertEqual(replayed.snapshot["phase"], "blind_select")
+        self.assertEqual(replayed.fsd_meta["state_fingerprint"], "fp-blind")
+        self.assertEqual(client.calls, [])
+
+    def test_still_stale_blind_select_vs_rpc_selecting_hand_is_rejected(self) -> None:
+        blind_view = _make_blind_select_view(ante=1, round_num=1)
+        receiver = _FakeLiveReceiver([copy.deepcopy(blind_view), None], alive=True)
+        client = _FakeClient(
+            {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 1}
+        )
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.2,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        source._last_rpc_gamestate = {
+            "state": "SELECTING_HAND",
+            "ante_num": 1,
+            "round_num": 1,
+        }
+        source._last_rpc_at = time.monotonic()
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(sample.fallback_used)
+        self.assertIn("exporter state stale", sample.fallback_reason or "")
+        self.assertIn("blind_select", sample.fallback_reason or "")
+        self.assertIn("selecting_hand", sample.fallback_reason or "")
+        self.assertEqual(sample.gamestate["state"], "SELECTING_HAND")
+        self.assertIsNone(source.latest_player_view)
+        # The recent cached RPC reference is reused without an extra RPC call.
+        self.assertEqual(client.calls, [])
+
+    def test_blind_select_with_drawn_hand_resyncs_via_next_frame(self) -> None:
+        bad_view = _make_blind_select_view(drawn_hand=True)
+        good_view = _make_selecting_hand_view(ante=1, round_num=2, hands_left=4)
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(bad_view), copy.deepcopy(good_view)], alive=True
+        )
+        client = _FakeClient(
+            {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 2}
+        )
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=1.0,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        sample = source.fetch()
+        self.assertEqual(sample.source, STATE_SOURCE_EXPORTER)
+        self.assertFalse(sample.fallback_used)
+        self.assertFalse(sample.cached_replay)
+        self.assertEqual(sample.snapshot["phase"], "selecting_hand")
+        self.assertEqual(sample.snapshot["ante"], 1)
+        self.assertEqual(sample.snapshot["round"], 2)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(logs, [])
+        self.assertEqual(source.latest_player_view["phase"], "selecting_hand")
+
+    def test_blind_select_with_drawn_hand_resyncs_via_rpc_and_clears_cache(self) -> None:
+        normal_blind = _make_blind_select_view(ante=1, round_num=1)
+        bad_blind = _make_blind_select_view(ante=1, round_num=1, drawn_hand=True)
+        receiver = _FakeLiveReceiver(
+            [copy.deepcopy(normal_blind), copy.deepcopy(bad_blind), None, None],
+            alive=True,
+        )
+        client = _FakeClient(
+            {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 2}
+        )
+        logs: list[str] = []
+        source = LiveStateSource(
+            state_source=STATE_SOURCE_EXPORTER,
+            client=client,
+            exporter_receive_timeout_s=0.05,
+            fallback_to_balatrobot=True,
+            log=logs.append,
+            receiver_factory=lambda _cfg: receiver,
+        )
+        self.addCleanup(source.close)
+        first = source.fetch()
+        self.assertEqual(first.source, STATE_SOURCE_EXPORTER)
+        self.assertEqual(first.snapshot["phase"], "blind_select")
+        self.assertIsNotNone(source.latest_player_view)
+
+        # Transition race: stale blind_select frame still has drawn hand cards.
+        resynced = source.fetch()
+        self.assertEqual(resynced.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(resynced.fallback_used)
+        self.assertIn("blind_select", resynced.fallback_reason or "")
+        self.assertIn("drawn hand", resynced.fallback_reason or "")
+        self.assertEqual(resynced.gamestate["state"], "SELECTING_HAND")
+        self.assertIsNone(source.latest_player_view)
+        self.assertEqual(client.calls, [("gamestate", None)])
+
+        # The stale cached blind_select must never be replayed again.
+        after = source.fetch()
+        self.assertEqual(after.source, STATE_SOURCE_BALATROBOT)
+        self.assertTrue(after.fallback_used)
+        self.assertNotEqual(after.gamestate["state"], "BLIND_SELECT")
+        self.assertEqual(client.calls, [("gamestate", None), ("gamestate", None)])
 
 
 if __name__ == "__main__":

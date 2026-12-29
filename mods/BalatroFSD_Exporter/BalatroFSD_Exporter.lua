@@ -39,6 +39,7 @@ E.MIN_FALLBACK_WRITE_INTERVAL_S = 0.5
 E.DEFAULT_FALLBACK_RETRY_BACKOFF_S = 0.25
 E.MAX_FALLBACK_RETRY_BACKOFF_S = 2.0
 E.DEFAULT_CONNECT_TIMEOUT_S = 2.0
+E.DEFAULT_TCP_HEARTBEAT_INTERVAL_S = 1.5
 E.RENAME_MAX_ATTEMPTS = 3
 E.DEFAULT_TCP_TIMEOUT_S = 0.0
 E.DEFAULT_RECONNECT_BACKOFF_S = 1.0
@@ -72,6 +73,7 @@ E.config = E.config or {
     fallback_path = nil,
     min_push_interval_s = E.DEFAULT_MIN_PUSH_INTERVAL_S,
     tcp_timeout_s = E.DEFAULT_TCP_TIMEOUT_S,
+    tcp_heartbeat_interval_s = E.DEFAULT_TCP_HEARTBEAT_INTERVAL_S,
     reconnect_backoff_s = E.DEFAULT_RECONNECT_BACKOFF_S,
     fallback_write_interval_s = E.DEFAULT_FALLBACK_WRITE_INTERVAL_S,
     fallback_retry_backoff_s = E.DEFAULT_FALLBACK_RETRY_BACKOFF_S,
@@ -86,6 +88,7 @@ E.stats = E.stats or {
     tcp_sends = 0,
     tcp_errors = 0,
     tcp_recvs = 0,
+    tcp_heartbeats = 0,
     ctrl_sends = 0,
     ctrl_dropped = 0,
     fallback_writes = 0,
@@ -125,6 +128,7 @@ E._pending_fallback_state_key = nil
 E._fallback_failure_count = 0
 E._fallback_next_retry_at = 0
 E._last_tick_t = nil
+E._last_tcp_heartbeat_t = nil
 E._cached_fp = nil
 E._cached_payload = nil
 E._cached_state_key = nil
@@ -3413,6 +3417,7 @@ function E.configure(opts)
     for _, key in ipairs({
         "min_push_interval_s",
         "tcp_timeout_s",
+        "tcp_heartbeat_interval_s",
         "reconnect_backoff_s",
         "fallback_write_interval_s",
         "fallback_retry_backoff_s",
@@ -3488,6 +3493,7 @@ function E.reset_transport()
     E._fallback_failure_count = 0
     E._fallback_next_retry_at = 0
     E._last_tick_t = nil
+    E._last_tcp_heartbeat_t = nil
     E._cached_fp = nil
     E._cached_payload = nil
     E._cached_state_key = nil
@@ -4117,6 +4123,10 @@ flush_send_buffer = function(now)
                         E.stats.ctrl_sends = (E.stats.ctrl_sends or 0) + lines
                     else
                         E.stats.tcp_sends = E.stats.tcp_sends + lines
+                        -- Any completed player_view transmission (including a
+                        -- buffered frame flushed on a pending connect) resets
+                        -- the idle-heartbeat clock.
+                        E._last_tcp_heartbeat_t = now
                     end
                 end
                 if #E._send_buffer > 0 then
@@ -4204,6 +4214,7 @@ function E.deliver(payload, now, state_key)
     now = now or 0
     local tcp_ok, tcp_err, tcp_status = E.send_line(payload, now)
     if tcp_ok then
+        E._last_tcp_heartbeat_t = now
         local need_file = E.config.always_write_file == true
         local previous_key = E._last_fallback_state_key
         if state_key ~= nil then
@@ -4648,6 +4659,29 @@ function E.tick(g, now)
         if E._pending_fallback_payload ~= nil then
             flush_pending_fallback(now)
         end
+        -- Lightweight idle heartbeat: while the loopback TCP peer is connected
+        -- and the public state is unchanged, resend the already-encoded public
+        -- payload periodically. Receivers use it as liveness/freshness proof
+        -- without changing the public-state document or forcing fallback writes.
+        local heartbeat_interval = number_or(
+            E.config.tcp_heartbeat_interval_s,
+            E.DEFAULT_TCP_HEARTBEAT_INTERVAL_S
+        )
+        if heartbeat_interval > 0
+            and E._socket ~= nil
+            and E._socket_connecting ~= true
+        then
+            local last_heartbeat = E._last_tcp_heartbeat_t
+            if last_heartbeat == nil or (now - last_heartbeat) >= heartbeat_interval then
+                local sent, _err, status = E.send_line(payload, now)
+                if sent then
+                    E._last_tcp_heartbeat_t = now
+                    E.stats.tcp_heartbeats = (E.stats.tcp_heartbeats or 0) + 1
+                elseif status == "pending" then
+                    E._last_tcp_heartbeat_t = now
+                end
+            end
+        end
         return false
     end
     local ok = E.deliver(payload, now, state_key)
@@ -4688,6 +4722,7 @@ function E.reset()
         tcp_sends = 0,
         tcp_errors = 0,
         tcp_recvs = 0,
+        tcp_heartbeats = 0,
         ctrl_sends = 0,
         ctrl_dropped = 0,
         fallback_writes = 0,
