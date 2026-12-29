@@ -117,6 +117,10 @@ E._card_id_next = nil
 E._run_ref = nil
 E._mod_dir = nil
 E._hooks_installed = false
+E._trigger_eval_hook_installed = false
+E._trigger_status_hook_installed = false
+E._scoring_capture_active = false
+E._last_hand_joker_triggers = {}
 E.last_error = nil
 
 -- ---------------------------------------------------------------------------
@@ -611,6 +615,7 @@ local function reset_card_ids(g)
         E._run_ref = game
         E._card_ids = setmetatable({}, { __mode = "k" })
         E._card_id_next = nil
+        E._last_hand_joker_triggers = {}
         clear_section_caches()
     end
 end
@@ -1950,6 +1955,24 @@ local AREA_FP_NAMES = {
     "discard",
 }
 
+local function triggers_fp()
+    local parts = {}
+    local list = E._last_hand_joker_triggers
+    if is_table(list) then
+        for i = 1, #list do
+            local entry = list[i]
+            if is_table(entry) then
+                parts[#parts + 1] = tostring(entry.slot)
+                    .. ":"
+                    .. tostring(entry.effect)
+                    .. ":"
+                    .. tostring(entry.text)
+            end
+        end
+    end
+    return table.concat(parts, "\1")
+end
+
 local function fingerprint_state(g)
     if not is_table(g) then
         return "nil"
@@ -2031,6 +2054,7 @@ local function fingerprint_state(g)
     add("g.booster", game.booster)
     add("g.last_score", game.last_score)
     add("g.last_play", game.last_play)
+    parts[#parts + 1] = "joker_triggers=" .. triggers_fp()
     add("g.pack_cards_n", #area_cards(g.pack_cards))
     add("p_blinds", tostring(g.P_BLINDS))
     add("cr.hands_left", cr.hands_left)
@@ -2287,11 +2311,146 @@ local function build_blinds_cached(g)
 end
 
 -- ---------------------------------------------------------------------------
+-- Public hand-scoring Joker trigger side-channel
+-- ---------------------------------------------------------------------------
+-- Captures only the public feedback the game itself shows during hand scoring:
+-- the Joker slot index (by table identity in G.jokers.cards), the displayed
+-- effect category, and the displayed text/extra.message. It never reads any
+-- field of the Card/Joker table (no config.center.key, ability, base, edition,
+-- key, name, stats, or hidden identity of a face-down Joker).
+
+local function build_last_hand_joker_triggers()
+    local out = new_array()
+    local raw = E._last_hand_joker_triggers
+    if not is_table(raw) then
+        return out
+    end
+    for i = 1, #raw do
+        local entry = raw[i]
+        if is_table(entry) then
+            local obj = new_object()
+            obj.slot = int_or(entry.slot, 0)
+            obj.effect = type(entry.effect) == "string" and entry.effect or "Other"
+            obj.text = type(entry.text) == "string" and entry.text or ""
+            out[#out + 1] = obj
+        end
+    end
+    return out
+end
+
+local function joker_trigger_effect(extra)
+    if type(extra) ~= "table" then
+        return "Other"
+    end
+    if extra.repetitions ~= nil then
+        return "Again"
+    elseif extra.Xmult_mod ~= nil or extra.x_mult_mod ~= nil then
+        return "XMult"
+    elseif extra.chip_mod ~= nil then
+        return "+Chips"
+    elseif extra.mult_mod ~= nil then
+        return "+Mult"
+    end
+    return "Other"
+end
+
+function E._capture_joker_trigger(card, eval_type, amt, percent, dir, extra)
+    if not is_table(card) then
+        return
+    end
+    local root = rawget(_G, "G")
+    if not is_table(root) then
+        root = G
+    end
+    if not is_table(root) or not is_table(root.jokers) then
+        return
+    end
+    local cards = root.jokers.cards
+    if type(cards) ~= "table" then
+        return
+    end
+    local slot = nil
+    for i = 1, #cards do
+        if cards[i] == card then
+            slot = i - 1
+            break
+        end
+    end
+    if slot == nil then
+        return
+    end
+    -- Edition bonuses (Foil/Holo/Polychrome) are public per-Joker metadata the
+    -- tracker remembers before entry; do not let them masquerade as identity
+    -- trigger feedback on an otherwise silent/conditional Joker.
+    if type(extra) == "table" and extra.edition == true then
+        return
+    end
+    local text = ""
+    if type(extra) == "table" and type(extra.message) == "string" then
+        text = extra.message
+        if #text > 64 then
+            text = text:sub(1, 64)
+        end
+    end
+    local effect = joker_trigger_effect(extra)
+    local list = E._last_hand_joker_triggers
+    if not is_table(list) then
+        list = {}
+        E._last_hand_joker_triggers = list
+    end
+    if #list < 64 then
+        list[#list + 1] = { slot = slot, effect = effect, text = text }
+    end
+end
+
+function E.install_game_hooks(g)
+    local root = is_table(g) and g or rawget(_G, "G")
+    if not is_table(root) then
+        root = G
+    end
+    if not is_table(root) then
+        return false
+    end
+    if not E._trigger_eval_hook_installed
+        and is_table(root.FUNCS)
+        and type(root.FUNCS.evaluate_play) == "function"
+    then
+        local orig_eval = root.FUNCS.evaluate_play
+        root.FUNCS.evaluate_play = function(...)
+            E._last_hand_joker_triggers = {}
+            E._scoring_capture_active = true
+            local ok, result = pcall(orig_eval, ...)
+            E._scoring_capture_active = false
+            if not ok then
+                error(result)
+            end
+            return result
+        end
+        E._trigger_eval_hook_installed = true
+    end
+    if not E._trigger_status_hook_installed
+        and type(rawget(_G, "card_eval_status_text")) == "function"
+    then
+        local orig_status = rawget(_G, "card_eval_status_text")
+        rawset(_G, "card_eval_status_text", function(...)
+            local card, eval_type, amt, percent, dir, extra = ...
+            if E._scoring_capture_active then
+                pcall(E._capture_joker_trigger, card, eval_type, amt, percent, dir, extra)
+            end
+            return orig_status(...)
+        end)
+        E._trigger_status_hook_installed = true
+    end
+    return E._trigger_eval_hook_installed and E._trigger_status_hook_installed
+end
+
+-- ---------------------------------------------------------------------------
 -- PlayerView assembly
 -- ---------------------------------------------------------------------------
 
 function E.serialize_player_view(g)
     g = g or G
+    pcall(E.install_game_hooks, g)
     reset_card_ids(g)
     local phase = current_phase(g)
     local game = is_table(g) and g.GAME or {}
@@ -2318,6 +2477,7 @@ function E.serialize_player_view(g)
     out.discard_size = #area_cards(g and g.discard)
     out.last_score = build_last_score(g)
     out.last_play = build_last_play(g)
+    out.last_hand_joker_triggers = build_last_hand_joker_triggers()
     return out
 end
 
@@ -3154,6 +3314,8 @@ function E.reset()
     E._card_ids = setmetatable({}, { __mode = "k" })
     E._card_id_next = nil
     E._run_ref = nil
+    E._last_hand_joker_triggers = {}
+    E._scoring_capture_active = false
     E.last_error = nil
 end
 
