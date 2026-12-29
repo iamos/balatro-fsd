@@ -4091,6 +4091,7 @@ flush_send_buffer = function(now)
             E._socket_connecting = false
             E._connect_deadline = nil
             was_connecting = false
+            set_bus_connected(true)
         end
     end
     local guard = 0
@@ -4160,6 +4161,7 @@ flush_send_buffer = function(now)
     end
     E._socket_connecting = false
     E._connect_deadline = nil
+    set_bus_connected(true)
     E.last_error = nil
     return "sent", nil
 end
@@ -4544,7 +4546,9 @@ function E.tick(g, now)
     end
     pcall(E.drain_bus_outbound, now)
     if E._socket ~= nil
-        and (#E._send_buffer > 0 or E._send_pending_line ~= nil
+        and (E._socket_connecting == true
+            or #E._send_buffer > 0
+            or E._send_pending_line ~= nil
             or (type(E._ctrl_outbound) == "table" and #E._ctrl_outbound > 0))
     then
         flush_send_buffer(now)
