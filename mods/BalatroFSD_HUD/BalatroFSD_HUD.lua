@@ -29,6 +29,8 @@ HUD.LOCK_HEARTBEAT_MARGIN_S = 12.0
 HUD.AUTO_LAUNCH_DELAY_S = 1.5
 HUD.LAUNCHING_DISPLAY_S = 8.0
 HUD.CARD_HIGHLIGHT_S = 1.5
+HUD.ACTION_STALE_S = 2.5
+HUD.FOOTER_TAIL = "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
 
 HUD.state = HUD.state or {
     status = "DISCONNECTED",
@@ -50,10 +52,6 @@ HUD.state = HUD.state or {
     paused = false,
     review_status = "idle",
     inference_ms = 0,
-    state_source = "exporter",
-    pacing_mode = "normal",
-    overlap_pimc_status = "off",
-    overlap_pimc_active = false,
     updated_at = 0,
 }
 
@@ -78,6 +76,9 @@ HUD.ui = HUD.ui or {
     drag_dx = 0,
     drag_dy = 0,
     prefs_loaded = false,
+    buttons = {},
+    pointer_captured = false,
+    pressed_button = nil,
 }
 
 HUD.highlight = HUD.highlight or {
@@ -99,6 +100,11 @@ HUD._mod_dir = nil
 HUD._state_file_sig = nil
 HUD._state_parsed_cache = nil
 HUD._state_last_reload_t = nil
+HUD._last_receive_t = 0
+HUD._last_action_t = 0
+HUD._idle_since_t = nil
+HUD._action_target = nil
+HUD._last_action_sig = nil
 
 local function resolve_mod_dir()
     if HUD._mod_dir then
@@ -209,6 +215,596 @@ end
 HUD._normalize_pacing = normalize_pacing
 HUD._normalize_review_status = normalize_review_status
 HUD._review_status_label = review_status_label
+
+-- ===== HUD UX v2: staleness / state mismatch / status badge helpers =====
+local SUIT_SHORT = { Spades = "S", Hearts = "H", Clubs = "C", Diamonds = "D" }
+local RANK_SHORT = {
+    Ace = "A",
+    King = "K",
+    Queen = "Q",
+    Jack = "J",
+    ["10"] = "T",
+    Ten = "T",
+    ["9"] = "9",
+    ["8"] = "8",
+    ["7"] = "7",
+    ["6"] = "6",
+    ["5"] = "5",
+    ["4"] = "4",
+    ["3"] = "3",
+    ["2"] = "2",
+}
+
+local function trim_str(value)
+    return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Canonical short card token (e.g. KS, QH, TS) from common card encodings.
+local function canonical_card_token(token)
+    local raw = tostring(token or "")
+    if #raw == 0 then return nil end
+    local low = raw:lower()
+    local suit_short = nil
+    for full, code in pairs({ spades = "S", hearts = "H", clubs = "C", diamonds = "D" }) do
+        if low:find(full, 1, true) then
+            suit_short = code
+            break
+        end
+    end
+    local rank_short = nil
+    for full, code in pairs({
+        ace = "A",
+        king = "K",
+        queen = "Q",
+        jack = "J",
+        ten = "T",
+        nine = "9",
+        eight = "8",
+        seven = "7",
+        six = "6",
+        five = "5",
+        four = "4",
+        three = "3",
+        two = "2",
+    }) do
+        if low:find(full, 1, true) then
+            rank_short = code
+            break
+        end
+    end
+    if not rank_short then
+        if raw:find("10", 1, true) then
+            rank_short = "T"
+        elseif raw:match("[2-9]") then
+            rank_short = raw:match("[2-9]")
+        end
+    end
+    if suit_short and rank_short then
+        return rank_short .. suit_short
+    end
+    local s = raw:upper():gsub("[^A-Z0-9]", "")
+    if #s == 0 then return nil end
+    s = s:gsub("10", "T")
+    local ranks = "[AKQJT2-9]"
+    local suits = "[SHCD]"
+    local r1, s1 = s:match("^(" .. ranks .. ")(" .. suits .. ")$")
+    if r1 then return r1 .. s1 end
+    local s2, r2 = s:match("^(" .. suits .. ")(" .. ranks .. ")$")
+    if r2 then return r2 .. s2 end
+    local r3, s3 = s:match("^(" .. ranks .. ")(" .. suits .. ")(.*)$")
+    if r3 and s3 then return r3 .. s3 end
+    return s
+end
+
+local function normalize_hand_signature(value)
+    if type(value) == "table" then
+        local out = {}
+        for i = 1, #value do
+            local tok = canonical_card_token(value[i])
+            if tok and #tok > 0 then
+                out[#out + 1] = tok
+            end
+        end
+        if #out == 0 then return nil end
+        table.sort(out)
+        return table.concat(out, ",")
+    end
+    if type(value) == "string" then
+        local trimmed = trim_str(value)
+        if #trimmed == 0 then return nil end
+        local tokens = {}
+        for part in trimmed:gmatch("[^,;|%s]+") do
+            local tok = canonical_card_token(part)
+            if tok and #tok > 0 then
+                tokens[#tokens + 1] = tok
+            end
+        end
+        if #tokens == 0 then return nil end
+        if #tokens == 1 then return tokens[1] end
+        table.sort(tokens)
+        return table.concat(tokens, ",")
+    end
+    return nil
+end
+
+local function build_state_key(snapshot)
+    if type(snapshot) ~= "table" then return nil end
+    local parts = {}
+    local function add(name, v)
+        if v ~= nil then
+            local s = trim_str(v)
+            if s ~= "" and s ~= "-" then
+                parts[#parts + 1] = name .. "=" .. s
+            end
+        end
+    end
+    add("ante", snapshot.ante)
+    add("round", snapshot.round)
+    add("phase", snapshot.phase)
+    add("h", snapshot.hands_left)
+    add("d", snapshot.discards_left)
+    local hand = normalize_hand_signature(snapshot.hand_signature)
+        or normalize_hand_signature(snapshot.hand_cards)
+    add("hand", hand)
+    if #parts == 0 then return nil end
+    return table.concat(parts, "|")
+end
+
+-- Returns (mismatch:boolean, field:string|nil). Nil-safe on both arguments.
+local function detect_action_mismatch(target, live)
+    if type(target) ~= "table" then return false, nil end
+    local lv = type(live) == "table" and live or nil
+    local action_key = target.action_state_key or target.action_key
+    local current_key = target.state_key
+    if action_key ~= nil and current_key ~= nil and tostring(action_key) ~= tostring(current_key) then
+        return true, "state_key"
+    end
+    if lv then
+        if action_key ~= nil and lv.state_key ~= nil
+            and tostring(action_key) ~= tostring(lv.state_key)
+        then
+            return true, "state_key"
+        end
+        local scalar_fields = { "ante", "round", "phase", "hands_left", "discards_left" }
+        for i = 1, #scalar_fields do
+            local f = scalar_fields[i]
+            local tv = target[f]
+            local lvv = lv[f]
+            if tv ~= nil and lvv ~= nil then
+                local tstr = trim_str(tv)
+                local lstr = trim_str(lvv)
+                if tstr ~= "" and tstr ~= "-" and lstr ~= "" and lstr ~= "-" then
+                    if f == "phase" then
+                        if tstr:lower() ~= lstr:lower() then
+                            return true, f
+                        end
+                    elseif tonumber(tstr) ~= nil and tonumber(lstr) ~= nil then
+                        if tonumber(tstr) ~= tonumber(lstr) then
+                            return true, f
+                        end
+                    elseif tstr ~= lstr then
+                        return true, f
+                    end
+                end
+            end
+        end
+        local target_hand = normalize_hand_signature(target.hand_signature)
+            or normalize_hand_signature(target.hand_cards)
+        local live_hand = normalize_hand_signature(lv.hand_signature)
+            or normalize_hand_signature(lv.hand_cards)
+        if target_hand and live_hand and target_hand ~= live_hand then
+            return true, "hand_cards"
+        end
+    end
+    return false, nil
+end
+
+local function live_card_short(card)
+    if type(card) ~= "table" then return nil end
+    local base = card.base
+    if type(base) == "table" then
+        if base.suit ~= nil and base.value ~= nil then
+            local sc = SUIT_SHORT[tostring(base.suit)]
+            if sc then
+                local rv = tostring(base.value)
+                local rc = RANK_SHORT[rv]
+                if not rc then
+                    rc = RANK_SHORT[rv:sub(1, 1):upper() .. rv:sub(2):lower()]
+                end
+                if not rc then
+                    local up = rv:upper()
+                    if up == "10" or up == "T" then rc = "T" end
+                end
+                if not rc and rv:match("^[2-9]$") then rc = rv end
+                if rc then return rc .. sc end
+            end
+        end
+        if base.id ~= nil then return canonical_card_token(base.id) end
+    end
+    if type(card.config) == "table" and type(card.config.card_key) == "string" then
+        return canonical_card_token(card.config.card_key)
+    end
+    if card.sort_id ~= nil then return tostring(card.sort_id) end
+    return nil
+end
+
+-- Best-effort read-only snapshot of live Balatro G (Public-State-Only fields only).
+local function read_live_game_snapshot()
+    local snap = nil
+    pcall(function()
+        if type(G) ~= "table" then return end
+        local s = {}
+        local game = G.GAME
+        if type(game) == "table" then
+            local ante = nil
+            if type(game.round_resets) == "table" then
+                ante = tonumber(game.round_resets.ante)
+            end
+            if ante == nil then ante = tonumber(game.ante) end
+            if ante ~= nil then s.ante = ante end
+            local round = tonumber(game.round)
+            if round ~= nil then s.round = round end
+            local hands = nil
+            local discards = nil
+            if type(game.current_round) == "table" then
+                hands = tonumber(game.current_round.hands_left)
+                discards = tonumber(game.current_round.discards_left)
+            end
+            if hands == nil then hands = tonumber(game.hands_left) end
+            if discards == nil then discards = tonumber(game.discards_left) end
+            if hands ~= nil then s.hands_left = hands end
+            if discards ~= nil then s.discards_left = discards end
+        end
+        local st = tonumber(G.STATE)
+        if st ~= nil and type(G.STATES) == "table" then
+            local names = {
+                { "BLIND_SELECT", "blind_select" },
+                { "SELECTING_HAND", "selecting_hand" },
+                { "ROUND_EVAL", "round_eval" },
+                { "SHOP", "shop" },
+                { "SMODS_BOOSTER_OPENED", "pack_opening" },
+                { "BOOSTER_OPENED", "pack_opening" },
+                { "GAME_OVER", "game_over" },
+            }
+            for i = 1, #names do
+                local code = tonumber(G.STATES[names[i][1]])
+                if code ~= nil and code == st then
+                    s.phase = names[i][2]
+                    break
+                end
+            end
+        end
+        local hand = G.hand
+        if type(hand) == "table" and type(hand.cards) == "table" and #hand.cards > 0 then
+            local tokens = {}
+            for i = 1, #hand.cards do
+                local tok = live_card_short(hand.cards[i])
+                if tok and #tok > 0 then
+                    tokens[#tokens + 1] = tok
+                end
+            end
+            if #tokens > 0 then
+                table.sort(tokens)
+                s.hand_signature = table.concat(tokens, ",")
+            end
+        end
+        if s.ante ~= nil or s.round ~= nil or s.phase ~= nil or s.hands_left ~= nil
+            or s.discards_left ~= nil or s.hand_signature ~= nil
+        then
+            snap = s
+        end
+    end)
+    return snap
+end
+
+local STATUS_COLORS = {
+    PLAYING = { 0.24, 0.84, 0.48 },
+    THINKING = { 0.34, 0.74, 0.98 },
+    DWELL = { 0.72, 0.55, 0.98 },
+    PAUSED = { 0.96, 0.76, 0.22 },
+    WAITING = { 0.62, 0.72, 0.84 },
+    DISCONNECTED = { 0.92, 0.32, 0.32 },
+}
+
+local function normalize_status_raw(status)
+    local s = trim_str(status or "DISCONNECTED"):upper()
+    if s == "" then return "DISCONNECTED" end
+    return s
+end
+
+local function is_active_phase_value(phase)
+    if phase == nil then return false end
+    local p = trim_str(phase):lower()
+    if p == "" or p == "-" or p == "game_over" or p == "menu" or p == "unknown" then
+        return false
+    end
+    return true
+end
+
+local function resolve_active_run(state, live)
+    if type(live) == "table" and is_active_phase_value(live.phase) then
+        return true
+    end
+    if type(state) == "table" and is_active_phase_value(state.phase) then
+        return true
+    end
+    return false
+end
+
+local function state_auto_on(state, control, ctx)
+    if type(ctx) == "table" and type(ctx.auto_on) == "boolean" then
+        return ctx.auto_on
+    end
+    if type(state) == "table" and type(state.auto_restart) == "boolean" then
+        return state.auto_restart
+    end
+    if type(control) == "table" and type(control.auto_restart) == "boolean" then
+        return control.auto_restart
+    end
+    return false
+end
+
+local function active_badge_key(state, pacing, busy)
+    if busy then return "THINKING" end
+    local dwell_flag = state.dwell_active == true or state.phase_dwell == true
+        or state.dwell == true or (tonumber(state.dwell_pad_ms) or 0) > 0
+    if dwell_flag then return "DWELL" end
+    if pacing == "normal" then return "DWELL" end
+    return "PLAYING"
+end
+
+local function resolve_status_badge(state, control, ctx)
+    local st = type(state) == "table" and state or {}
+    local ctl = type(control) == "table" and control or {}
+    local c = type(ctx) == "table" and ctx or {}
+    local raw = normalize_status_raw(st.status)
+    local paused = (ctl.paused == true) or (st.paused == true) or raw == "PAUSED"
+    local pacing = normalize_pacing(st.pacing_mode) or normalize_pacing(ctl.pacing) or "normal"
+    local busy = st.busy == true or st.thinking == true or st.inferring == true
+        or st.inference_active == true or raw == "THINKING" or raw == "ANIMATING"
+    local auto_on = state_auto_on(st, ctl, c)
+    local live = type(c.live) == "table" and c.live or nil
+    local active_run = resolve_active_run(st, live)
+    local key
+    if raw == "DISCONNECTED" then
+        key = "DISCONNECTED"
+    elseif paused then
+        key = "PAUSED"
+    elseif raw == "LAUNCHING..." or raw == "LAUNCHING" then
+        key = "WAITING"
+    elseif raw == "WAITING" or raw == "WAIT" or raw:find("WAITING", 1, true) ~= nil then
+        key = "WAITING"
+    elseif raw == "MENU" or raw == "MANUAL_WAIT" then
+        key = "WAITING"
+    elseif raw == "AUTO:OFF" or raw == "AUTO_OFF" then
+        key = "WAITING"
+    elseif raw == "IDLE" then
+        if auto_on and active_run then
+            key = active_badge_key(st, pacing, busy)
+        else
+            key = "WAITING"
+        end
+    elseif raw == "THINKING" or raw == "ANIMATING" then
+        key = "THINKING"
+    elseif raw == "DWELL" then
+        key = "DWELL"
+    elseif raw == "PLAYING" then
+        key = active_badge_key(st, pacing, busy)
+    elseif raw == "RUNNING" or raw == "ACTIVE" or raw == "INFER" then
+        key = active_badge_key(st, pacing, busy)
+    else
+        key = "WAITING"
+    end
+    local col = STATUS_COLORS[key] or STATUS_COLORS.WAITING
+    return {
+        key = key,
+        label = key,
+        color = col,
+        r = col[1],
+        g = col[2],
+        b = col[3],
+        pacing = pacing,
+        auto_on = auto_on,
+        active_run = active_run,
+        raw = raw,
+        paused = paused,
+    }
+end
+
+local function pair_age(now, ref)
+    if type(now) == "number" and now > 0 and type(ref) == "number" and ref > 0 then
+        local d = now - ref
+        if d < 0 then d = 0 end
+        return d
+    end
+    return nil
+end
+
+local function compute_min_age(ages)
+    local min_age = nil
+    for i = 1, #ages do
+        local a = ages[i]
+        if type(a) == "number" then
+            if a < 0 then a = 0 end
+            if min_age == nil or a < min_age then min_age = a end
+        end
+    end
+    return min_age
+end
+
+local function action_timestamp_age(st, now_s, now_wall)
+    local a_ts = tonumber(st.action_updated_at)
+    if a_ts == nil then a_ts = tonumber(st.received_at) end
+    if a_ts ~= nil and a_ts > 0 then
+        if a_ts >= 100000000 then
+            if now_wall > 0 then
+                return pair_age(now_wall, a_ts)
+            end
+            return nil
+        elseif now_s > 0 then
+            return pair_age(now_s, a_ts)
+        end
+    end
+    return nil
+end
+
+local function state_action_age(st, c, now_s, now_wall)
+    local ages = {}
+    ages[#ages + 1] = action_timestamp_age(st, now_s, now_wall)
+    ages[#ages + 1] = pair_age(now_s, tonumber(c.last_action_s))
+    ages[#ages + 1] = pair_age(now_s, tonumber(c.idle_since_s))
+    return compute_min_age(ages)
+end
+
+local function state_refresh_age(st, c, now_s, now_wall)
+    local ages = {}
+    ages[#ages + 1] = pair_age(now_s, tonumber(c.last_receive_s))
+    ages[#ages + 1] = pair_age(now_wall, tonumber(st.updated_at))
+    ages[#ages + 1] = action_timestamp_age(st, now_s, now_wall)
+    return compute_min_age(ages)
+end
+
+local function evaluate_action_rows(state, ctx)
+    local st = type(state) == "table" and state or {}
+    local c = type(ctx) == "table" and ctx or {}
+    local raw = normalize_status_raw(st.status)
+    local auto_on = state_auto_on(st, nil, { auto_on = c.auto_on })
+    local live = type(c.live) == "table" and c.live or nil
+    local active_run = resolve_active_run(st, live)
+    local paused = c.paused == true or st.paused == true or raw == "PAUSED"
+    local now_s = tonumber(c.now_s) or 0
+    local now_wall = tonumber(c.now_wall) or 0
+    if raw == "DISCONNECTED" then
+        return {
+            clear = true,
+            reason = "disconnected",
+            reset_run = true,
+            guidance = "Disconnected - waiting for agent",
+            badge_key = "DISCONNECTED",
+        }
+    end
+    if paused then
+        return {
+            clear = true,
+            reason = "paused",
+            reset_run = false,
+            guidance = "Paused - press F8 to resume",
+            badge_key = "PAUSED",
+        }
+    end
+    if raw == "LAUNCHING..." or raw == "LAUNCHING" then
+        return {
+            clear = true,
+            reason = "launching",
+            reset_run = false,
+            guidance = "Launching agent...",
+            badge_key = "WAITING",
+        }
+    end
+    if raw == "WAITING" or raw == "WAIT" or raw == "MENU" or raw == "MANUAL_WAIT"
+        or raw:find("WAITING", 1, true) ~= nil
+    then
+        return {
+            clear = true,
+            reason = "waiting",
+            reset_run = false,
+            guidance = "Waiting - no active run",
+            badge_key = "WAITING",
+        }
+    end
+    if raw == "AUTO:OFF" or raw == "AUTO_OFF" then
+        return {
+            clear = true,
+            reason = "waiting",
+            reset_run = false,
+            guidance = "Auto-restart off - press F9",
+            badge_key = "WAITING",
+        }
+    end
+    if raw == "IDLE" and not (auto_on and active_run) then
+        return {
+            clear = true,
+            reason = "waiting",
+            reset_run = false,
+            guidance = "Waiting - start a run",
+            badge_key = "WAITING",
+        }
+    end
+    local target = c.target
+    if type(target) ~= "table" then
+        target = {
+            phase = st.phase,
+            ante = st.ante,
+            round = st.round,
+            hands_left = st.hands_left,
+            discards_left = st.discards_left,
+            hand_cards = st.hand_cards,
+            hand_signature = st.hand_signature,
+            action_state_key = st.action_state_key or st.action_key,
+            state_key = st.state_key,
+        }
+    end
+    if live then
+        local mismatch, field = detect_action_mismatch(target, live)
+        if mismatch then
+            return {
+                clear = true,
+                reason = "mismatch",
+                mismatch_field = field,
+                reset_run = false,
+                guidance = "State changed - waiting for next action",
+            }
+        end
+    end
+    local key_mismatch, key_field = detect_action_mismatch(target, {})
+    if key_mismatch then
+        return {
+            clear = true,
+            reason = "mismatch",
+            mismatch_field = key_field,
+            reset_run = false,
+            guidance = "State changed - waiting for next action",
+        }
+    end
+    local age = nil
+    if raw == "IDLE" then
+        age = state_action_age(st, c, now_s, now_wall)
+        if age == nil then
+            age = state_refresh_age(st, c, now_s, now_wall)
+        end
+    else
+        age = state_refresh_age(st, c, now_s, now_wall)
+    end
+    if age ~= nil and age >= HUD.ACTION_STALE_S then
+        local guidance = "Waiting for fresh agent state..."
+        if raw == "IDLE" then
+            guidance = "Waiting for next action..."
+        end
+        return {
+            clear = true,
+            reason = "stale",
+            reset_run = false,
+            age = age,
+            guidance = guidance,
+        }
+    end
+    return {
+        clear = false,
+        reason = "fresh",
+        reset_run = false,
+        age = age,
+    }
+end
+
+HUD._canonical_card_token = canonical_card_token
+HUD._normalize_hand_signature = normalize_hand_signature
+HUD._build_state_key = build_state_key
+HUD._detect_action_mismatch = detect_action_mismatch
+HUD._read_live_game_snapshot = read_live_game_snapshot
+HUD._resolve_status_badge = resolve_status_badge
+HUD._evaluate_action_rows = evaluate_action_rows
+HUD._status_colors = STATUS_COLORS
+HUD._normalize_status_raw = normalize_status_raw
 
 local function append_launch_log(msg)
     pcall(function()
@@ -499,12 +1095,20 @@ local function parse_json_flat(text)
     end
     if next(out) == nil and not text:find('"target_indices"%s*:%s*%[')
         and not text:find('"top_candidates"%s*:%s*%[')
-        and not text:find('"recent_actions"%s*:%s*%[') then
+        and not text:find('"recent_actions"%s*:%s*%[')
+        and not text:find('"hand_cards"%s*:%s*%[')
+        and not text:find('"hand_signature"%s*:%s*%[') then
         return nil
     end
     out.target_indices = parse_int_array(text, "target_indices")
     out.recent_actions = parse_string_array(text, "recent_actions")
     out.top_candidates = parse_candidates_array(text)
+    if text:find('"hand_cards"%s*:%s*%[') then
+        out.hand_cards = parse_string_array(text, "hand_cards")
+    end
+    if text:find('"hand_signature"%s*:%s*%[') then
+        out.hand_signature = parse_string_array(text, "hand_signature")
+    end
     return out
 end
 HUD._parse_json_flat = parse_json_flat
@@ -634,7 +1238,6 @@ local function load_ui_prefs()
         local pacing = normalize_pacing(ctrl.pacing)
         if pacing ~= nil then
             HUD.control.pacing = pacing
-            HUD.state.pacing_mode = pacing
         elseif normalize_pacing(HUD.control.pacing) == nil then
             HUD.control.pacing = "normal"
         end
@@ -994,13 +1597,6 @@ local function write_launch_vbs_from_config(
         "--exporter-port",
         string.format("%d", exporter_port),
     }
-    local live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
-    if live_overlap == nil then
-        live_overlap = true
-    end
-    if state_source == "exporter" and live_overlap then
-        args[#args + 1] = "--live-overlap-pimc"
-    end
     if auto_restart then
         args[#args + 1] = "--auto-restart"
         args[#args + 1] = "--repeat-last-run"
@@ -1166,13 +1762,6 @@ local function launch_agent(manual)
 
         local extra = " --state-source " .. state_source
             .. string.format(" --exporter-port %d", exporter_port)
-        local live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
-        if live_overlap == nil then
-            live_overlap = true
-        end
-        if state_source == "exporter" and live_overlap then
-            extra = extra .. " --live-overlap-pimc"
-        end
         if auto_restart then
             extra = extra .. " --auto-restart --repeat-last-run"
         else
@@ -1414,6 +2003,7 @@ local function poll_state_file()
         local force_reload = last_reload == nil
             or (now - last_reload) > HUD.STATE_RELOAD_INTERVAL_S
         local parsed = nil
+        local fresh_read = false
         if not force_reload
             and sig ~= nil
             and HUD._state_file_sig == sig
@@ -1422,8 +2012,38 @@ local function poll_state_file()
             parsed = HUD._state_parsed_cache
         else
             HUD._state_last_reload_t = now
+            local previous = type(HUD._state_parsed_cache) == "table"
+                and HUD._state_parsed_cache or nil
             parsed = read_json_file(HUD.STATE_FILE)
             if type(parsed) == "table" then
+                if previous == nil
+                    or sig ~= HUD._state_file_sig
+                    or previous.updated_at ~= parsed.updated_at
+                    or previous.step ~= parsed.step
+                    or previous.status ~= parsed.status
+                    or previous.p_win ~= parsed.p_win
+                    or previous.action_label ~= parsed.action_label
+                    or previous.action_kind ~= parsed.action_kind
+                    or previous.target_area ~= parsed.target_area
+                    or previous.phase ~= parsed.phase
+                    or previous.ante ~= parsed.ante
+                    or previous.round ~= parsed.round
+                    or previous.wins ~= parsed.wins
+                    or previous.losses ~= parsed.losses
+                    or previous.paused ~= parsed.paused
+                    or previous.auto_restart ~= parsed.auto_restart
+                    or previous.review_status ~= parsed.review_status
+                    or previous.state_source ~= parsed.state_source
+                    or previous.pacing_mode ~= parsed.pacing_mode
+                    or previous.pacing ~= parsed.pacing
+                    or previous.overlap_pimc_status ~= parsed.overlap_pimc_status
+                    or previous.overlap_pimc_active ~= parsed.overlap_pimc_active
+                    or previous.hands_left ~= parsed.hands_left
+                    or previous.discards_left ~= parsed.discards_left
+                    or previous.hand_signature ~= parsed.hand_signature
+                then
+                    fresh_read = true
+                end
                 HUD._state_file_sig = sig
                 HUD._state_parsed_cache = parsed
             else
@@ -1437,6 +2057,9 @@ local function poll_state_file()
             end
             -- Keep last valid HUD state on missing/malformed/corrupt JSON.
             return
+        end
+        if fresh_read then
+            HUD._last_receive_t = now
         end
         local status = tostring(parsed.status or "DISCONNECTED")
         local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
@@ -1464,26 +2087,6 @@ local function poll_state_file()
         HUD.state.wins = math.floor(finite_number(parsed.wins, 0, 0, 1000000000))
         HUD.state.losses = math.floor(finite_number(parsed.losses, 0, 0, 1000000000))
         HUD.state.inference_ms = finite_number(parsed.inference_ms, 0, 0, 10000000)
-        local source_raw = tostring(parsed.state_source or HUD.state.state_source or "exporter"):lower()
-        if source_raw ~= "exporter" and source_raw ~= "balatrobot" then
-            source_raw = "exporter"
-        end
-        HUD.state.state_source = source_raw
-        local parsed_pacing = normalize_pacing(parsed.pacing_mode)
-            or normalize_pacing(parsed.pacing)
-        if parsed_pacing ~= nil then
-            HUD.state.pacing_mode = parsed_pacing
-        else
-            HUD.state.pacing_mode = normalize_pacing(HUD.state.pacing_mode)
-                or normalize_pacing(HUD.control.pacing)
-                or "normal"
-        end
-        HUD.state.overlap_pimc_status = tostring(
-            parsed.overlap_pimc_status or HUD.state.overlap_pimc_status or "off"
-        )
-        if type(parsed.overlap_pimc_active) == "boolean" then
-            HUD.state.overlap_pimc_active = parsed.overlap_pimc_active
-        end
         HUD.state.updated_at = updated_at
         if type(parsed.auto_restart) == "boolean" then
             HUD.state.auto_restart = parsed.auto_restart
@@ -1492,6 +2095,88 @@ local function poll_state_file()
             HUD.state.paused = parsed.paused
         end
         HUD.state.review_status = normalize_review_status(parsed.review_status)
+        -- Optional nil-safe UX v2 fields (absent fields reset to nil).
+        HUD.state.hands_left = finite_number(parsed.hands_left, nil, 0, 1000000)
+        HUD.state.discards_left = finite_number(parsed.discards_left, nil, 0, 1000000)
+        HUD.state.hand_cards = nil
+        if type(parsed.hand_cards) == "table" then
+            HUD.state.hand_cards = parsed.hand_cards
+        end
+        HUD.state.hand_signature = nil
+        if type(parsed.hand_signature) == "string" or type(parsed.hand_signature) == "table" then
+            HUD.state.hand_signature = parsed.hand_signature
+        end
+        HUD.state.action_state_key = nil
+        if type(parsed.action_state_key) == "string" then
+            HUD.state.action_state_key = parsed.action_state_key
+        end
+        HUD.state.state_key = nil
+        if type(parsed.state_key) == "string" then
+            HUD.state.state_key = parsed.state_key
+        end
+        HUD.state.received_at = finite_number(
+            parsed.received_at,
+            nil,
+            0,
+            1000000000000000
+        )
+        HUD.state.action_updated_at = finite_number(
+            parsed.action_updated_at,
+            nil,
+            0,
+            1000000000000000
+        )
+        HUD.state.busy = normalize_bool_value(parsed.busy)
+        HUD.state.thinking = normalize_bool_value(parsed.thinking)
+        HUD.state.pacing_mode = normalize_pacing(parsed.pacing_mode or parsed.pacing)
+        HUD.state.overlap_pimc_active = normalize_bool_value(parsed.overlap_pimc_active)
+        HUD.state.overlap_pimc_status = nil
+        if type(parsed.overlap_pimc_status) == "string" then
+            HUD.state.overlap_pimc_status = parsed.overlap_pimc_status
+        end
+        HUD.state.dwell_active = normalize_bool_value(
+            parsed.dwell_active or parsed.phase_dwell or parsed.dwell
+        )
+        HUD.state.dwell_pad_ms = finite_number(parsed.dwell_pad_ms, nil, 0, 1000000)
+        HUD.state.state_source = nil
+        if type(parsed.state_source) == "string" then
+            HUD.state.state_source = parsed.state_source
+        end
+
+        local action_sig = table.concat({
+            tostring(HUD.state.step),
+            tostring(HUD.state.last_action),
+            tostring(HUD.state.action_label),
+            tostring(HUD.state.target_area),
+            tostring(#(HUD.state.target_indices or {})),
+        }, "|")
+        if HUD._last_action_sig == nil or action_sig ~= HUD._last_action_sig then
+            HUD._last_action_sig = action_sig
+            HUD._action_target = {
+                phase = HUD.state.phase,
+                ante = HUD.state.ante,
+                round = HUD.state.round,
+                hands_left = HUD.state.hands_left,
+                discards_left = HUD.state.discards_left,
+                hand_cards = HUD.state.hand_cards,
+                hand_signature = HUD.state.hand_signature,
+                action_state_key = HUD.state.action_state_key,
+                state_key = HUD.state.state_key,
+            }
+            HUD._last_action_t = now
+        elseif HUD._action_target ~= nil
+            and HUD._action_target.action_state_key == nil
+            and HUD.state.action_state_key ~= nil
+        then
+            HUD._action_target.action_state_key = HUD.state.action_state_key
+        end
+        if HUD.state.status == "IDLE" then
+            if HUD._idle_since_t == nil then
+                HUD._idle_since_t = now
+            end
+        else
+            HUD._idle_since_t = nil
+        end
 
         if HUD._last_seen_step < 0 then
             HUD._last_seen_step = new_step
@@ -1596,19 +2281,131 @@ local function win_bar_color(p_win)
     return 0.94, 0.34, 0.34 -- crimson
 end
 
+local BUTTON_GAP = 6
+local BUTTON_PAD_X = 6
+
 local function status_color(status)
-    if status == "RUNNING" then
-        return 0.24, 0.84, 0.48
-    elseif status == "PAUSED" then
-        return 0.96, 0.76, 0.22
-    elseif status == "AUTO_OFF" or status == "AUTO:OFF" then
-        return 0.96, 0.56, 0.20
-    elseif status == "IDLE" or status == "WAITING" then
-        return 0.34, 0.78, 0.98
-    elseif status == "LAUNCHING..." then
-        return 0.34, 0.78, 0.98
+    local key = normalize_status_raw(status)
+    if key == "RUNNING" then
+        key = "PLAYING"
+    elseif key == "IDLE" or key == "AUTO_OFF" or key == "AUTO:OFF" then
+        key = "WAITING"
+    end
+    local col = STATUS_COLORS[key]
+    if col then
+        return col[1], col[2], col[3]
     end
     return 0.92, 0.32, 0.32
+end
+HUD._status_color = status_color
+
+local function effective_auto_on()
+    return HUD.control.auto_restart == true or HUD.state.auto_restart == true
+end
+
+local function button_specs(compact)
+    local pacing = normalize_pacing(HUD.control.pacing) or "normal"
+    local paused = HUD.control.paused == true or HUD.state.paused == true
+    local auto_on = effective_auto_on()
+    return {
+        {
+            key = "f6",
+            label = "[F6] " .. (pacing == "turbo" and "Turbo" or "Normal"),
+            active = true,
+            mode = pacing,
+            color = pacing == "turbo" and { 0.98, 0.62, 0.20 } or { 0.26, 0.60, 0.95 },
+        },
+        {
+            key = "f7",
+            label = compact and "[F7] Full" or "[F7] Mini",
+            active = compact,
+            color = { 0.34, 0.78, 0.98 },
+        },
+        {
+            key = "f8",
+            label = paused and "[F8] Resume" or "[F8] Pause",
+            active = paused,
+            color = { 0.96, 0.56, 0.20 },
+        },
+        {
+            key = "f9",
+            label = auto_on and "[F9] Auto:ON" or "[F9] Auto:OFF",
+            active = auto_on,
+            color = auto_on and { 0.24, 0.84, 0.48 } or { 0.62, 0.68, 0.78 },
+        },
+        {
+            key = "f10",
+            label = "[F10] Run",
+            active = false,
+            color = { 0.34, 0.78, 0.98 },
+        },
+    }
+end
+HUD._button_specs = button_specs
+
+local function measure_button_specs(specs, font)
+    local total = 0
+    for i = 1, #specs do
+        total = total + text_width(font, specs[i].label) + BUTTON_PAD_X * 2
+    end
+    if #specs > 1 then
+        total = total + BUTTON_GAP * (#specs - 1)
+    end
+    return total
+end
+
+local function layout_button_specs(specs, font, start_x, start_y, row_h)
+    local rects = {}
+    local cx = start_x
+    for i = 1, #specs do
+        local spec = specs[i]
+        local bw = text_width(font, spec.label) + BUTTON_PAD_X * 2
+        rects[#rects + 1] = {
+            key = spec.key,
+            label = spec.label,
+            active = spec.active == true,
+            mode = spec.mode,
+            color = spec.color,
+            x = cx,
+            y = start_y,
+            w = bw,
+            h = row_h,
+        }
+        cx = cx + bw + BUTTON_GAP
+    end
+    local total_w = 0
+    if #rects > 0 then
+        total_w = (rects[#rects].x + rects[#rects].w) - start_x
+    end
+    return rects, total_w
+end
+HUD._layout_button_specs = layout_button_specs
+
+local function draw_button_row(lg, font, x, y, row_h, specs)
+    local rects = layout_button_specs(specs, font, x, y, row_h)
+    local th = text_height(font)
+    for i = 1, #rects do
+        local rect = rects[i]
+        local col = rect.color or { 0.62, 0.68, 0.78 }
+        local fill_a = rect.active and 0.46 or 0.16
+        local border_a = rect.active and 0.98 or 0.55
+        lg.setColor(col[1], col[2], col[3], fill_a)
+        lg.rectangle("fill", rect.x, rect.y, rect.w, rect.h, 5, 5)
+        lg.setColor(col[1], col[2], col[3], border_a)
+        lg.setLineWidth(rect.active and 1.6 or 1.1)
+        lg.rectangle("line", rect.x, rect.y, rect.w, rect.h, 5, 5)
+        if rect.active then
+            lg.setColor(0.98, 0.99, 1.0, 1.0)
+        else
+            lg.setColor(0.78, 0.84, 0.92, 0.92)
+        end
+        lg.print(rect.label, rect.x + BUTTON_PAD_X, rect.y + math.max(0, (rect.h - th) * 0.5))
+    end
+    return rects
+end
+
+local function current_action_display_label()
+    return tostring(HUD.state.action_label or HUD.state.last_action or "-")
 end
 
 local function build_display_lines()
@@ -1630,7 +2427,8 @@ local function build_display_lines()
         or normalize_pacing(HUD.control.pacing)
         or "normal"
     local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
-    local source_name = (HUD.state.state_source == "balatrobot") and "BalatroBot" or "Exporter"
+    local source_name = (HUD.state.state_source == "balatrobot")
+        and "BalatroBot" or "Exporter"
     local overlap_raw = tostring(HUD.state.overlap_pimc_status or "off"):lower()
     local overlap_str = "Overlap PIMC OFF"
     if HUD.state.overlap_pimc_active == true then
@@ -1705,35 +2503,116 @@ local function draw_hud()
         local pad_x = 12
         local pad_y = 9
 
-        local lines = build_display_lines()
-        local status = lines.status
-        local sr, sg, sb = status_color(status)
+        local now_s = get_time_s()
+        local now_wall = 0
+        pcall(function()
+            now_wall = os.time and os.time() or 0
+        end)
+        local auto_on = effective_auto_on()
+        local live = read_live_game_snapshot()
+        local badge = resolve_status_badge(HUD.state, HUD.control, {
+            now_s = now_s,
+            now_wall = now_wall,
+            live = live,
+            auto_on = auto_on,
+        })
+        local eval = evaluate_action_rows(HUD.state, {
+            now_s = now_s,
+            now_wall = now_wall,
+            live = live,
+            target = HUD._action_target,
+            last_receive_s = HUD._last_receive_t,
+            last_action_s = HUD._last_action_t,
+            idle_since_s = HUD._idle_since_t,
+            paused = HUD.control.paused,
+            auto_on = auto_on,
+        })
+
+        local status = badge.label
+        local sr, sg, sb = badge.r, badge.g, badge.b
         local p_win = HUD.state.p_win
-        local pwin_str = lines.pwin_str
-        local compact_txt = lines.compact_txt
-        local meta_line = lines.meta_line
-        local source_line = lines.source_line
-        local shortcuts = lines.shortcuts
+        local pwin_str = (type(p_win) == "number") and string.format("%.0f%%", p_win * 100.0) or "--"
+        if eval.reset_run then
+            pwin_str = "--"
+        end
+        local auto_flag = auto_on and "ON" or "OFF"
+        local wl_str = string.format("W%d/L%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
+        local ante_str = tostring(tonumber(HUD.state.ante) or 1)
+        local round_str = tostring(math.floor(tonumber(HUD.state.round) or 0))
+        local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
+        if eval.reset_run then
+            wl_str = "W--/L--"
+            ante_str = "--"
+            round_str = "--"
+            infer_str = "--"
+        end
+        local act_label = truncate(current_action_display_label(), 32)
+        local pacing = normalize_pacing(HUD.control.pacing) or "normal"
+        local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
+        local review_label = review_status_label(HUD.state.review_status)
+        local display_lines = build_display_lines()
+        local source_line = display_lines.source_line
+        local specs = button_specs(HUD.ui.compact)
+        local row_w = measure_button_specs(specs, prev_font)
+        local btn_h = lh + 2
+        local act_line = "Now: " .. act_label
+        local cand_line = "Top: -"
+        if eval.clear then
+            act_line = "Now: " .. (eval.guidance or "Waiting...")
+            cand_line = "Top: --"
+        else
+            local cand_parts = {}
+            for i = 1, math.min(2, #(HUD.state.top_candidates or {})) do
+                local c = HUD.state.top_candidates[i]
+                if type(c) == "table" and c.label then
+                    cand_parts[#cand_parts + 1] = string.format(
+                        "%s %.0f%%",
+                        truncate(c.label, 18),
+                        (tonumber(c.prob) or 0) * 100.0
+                    )
+                end
+            end
+            cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
+        end
+        local meta_line = string.format(
+            "%s  ·  A%s R%s  ·  %s  ·  Auto:%s  ·  %s",
+            wl_str,
+            ante_str,
+            round_str,
+            infer_str,
+            auto_flag,
+            pacing_str
+        )
+        if review_label then
+            meta_line = meta_line .. "  ·  " .. review_label
+        end
+
         local w, h
         if HUD.ui.compact then
-            local pill_w = text_width(prev_font, compact_txt) + pad_x * 2 + 12
-            w = math.min(math.max(220, pill_w), math.max(220, sw - 20))
-            h = lh + pad_y * 2
+            local status_w = text_width(prev_font, status) + 18
+            local line1_w = status_w + 10 + text_width(prev_font, "Win " .. pwin_str)
+                + 14 + text_width(prev_font, pacing_str)
+            if review_label then
+                line1_w = line1_w + 14 + text_width(prev_font, review_label)
+            end
+            local content_w = math.max(line1_w, row_w)
+            w = math.min(math.max(220, content_w + pad_x * 2 + 8), math.max(220, sw - 20))
+            h = pad_y * 2 + lh + 4 + btn_h
         else
-            local header_w = text_width(prev_font, lines.status_line)
-                + 28
-                + text_width(prev_font, pwin_str)
-                + 18
+            local header_w = text_width(prev_font, status) + 28
+                + text_width(prev_font, "Win " .. pwin_str) + 18
             local max_w = math.max(
                 header_w,
+                text_width(prev_font, act_line),
+                text_width(prev_font, cand_line),
                 text_width(prev_font, meta_line),
                 text_width(prev_font, source_line),
-                text_width(prev_font, shortcuts)
+                row_w
             )
             w = math.min(math.max(300, max_w + pad_x * 2 + 8), math.max(300, sw - 20))
-            -- Modern minimal panel: status/p_win/bar, W-L/A-R/pacing meta,
-            -- source/overlap line, shortcut footer (no ghost/action feed).
-            h = pad_y * 2 + lh + 2 + 6 + 8 + lh + 2 + lh + 2 + lh
+            -- Minimal panel: header + bar + Now + Top + meta + source + button footer
+            -- (no recent-action ghost/residue feed).
+            h = pad_y * 2 + (lh + 2) + 12 + lh + lh + (lh + 2) + lh + btn_h
         end
 
         if type(HUD.ui.x) ~= "number" then
@@ -1761,26 +2640,51 @@ local function draw_hud()
         lg.setLineWidth(2.0)
         lg.rectangle("line", x, y, w, h, 10, 10)
 
+        local bar_pwin = p_win
+        if eval.reset_run then
+            bar_pwin = nil
+        end
+        local wr, wg, wb = win_bar_color(bar_pwin)
+
         if HUD.ui.compact then
-            -- Slim single-line pill: status/review, p_win, pacing, W/L A/R, source/overlap
-            lg.setColor(sr, sg, sb, 1.0)
-            lg.circle("fill", x + pad_x + 4, y + h * 0.5, 4.5)
+            local cy = y + pad_y
+            local status_w = text_width(prev_font, status) + 18
+            local pill_h = lh
+            lg.setColor(sr, sg, sb, 0.24)
+            lg.rectangle("fill", x + pad_x, cy - 1, status_w, pill_h, 6, 6)
+            lg.setColor(sr, sg, sb, 0.95)
+            lg.setLineWidth(1.2)
+            lg.rectangle("line", x + pad_x, cy - 1, status_w, pill_h, 6, 6)
             lg.setColor(0.95, 0.97, 1.0, 1.0)
-            lg.print(compact_txt, x + pad_x + 14, y + pad_y)
+            lg.print(status, x + pad_x + 9, cy)
+            local tx = x + pad_x + status_w + 10
+            local win_txt = "Win " .. pwin_str
+            lg.setColor(wr, wg, wb, 1.0)
+            lg.print(win_txt, tx, cy)
+            tx = tx + text_width(prev_font, win_txt) + 14
+            lg.setColor(0.74, 0.85, 0.98, 0.95)
+            lg.print(pacing_str, tx, cy)
+            tx = tx + text_width(prev_font, pacing_str) + 14
+            if review_label then
+                lg.setColor(0.86, 0.80, 0.98, 0.95)
+                lg.print(review_label, tx, cy)
+            end
+            local by = cy + lh + 4
+            HUD.ui.buttons = draw_button_row(lg, prev_font, x + pad_x, by, btn_h, specs)
         else
             local cy = y + pad_y
-            -- Header status pill (includes minimal review_status label)
-            local pill_w = text_width(prev_font, lines.status_line) + 18
+            -- Header status pill
+            local pill_w = text_width(prev_font, status) + 18
             local pill_h = lh
             lg.setColor(sr, sg, sb, 0.24)
             lg.rectangle("fill", x + pad_x, cy - 1, pill_w, pill_h, 6, 6)
             lg.setColor(sr, sg, sb, 0.95)
             lg.setLineWidth(1.2)
             lg.rectangle("line", x + pad_x, cy - 1, pill_w, pill_h, 6, 6)
-            lg.print(lines.status_line, x + pad_x + 9, cy)
+            lg.setColor(0.95, 0.97, 1.0, 1.0)
+            lg.print(status, x + pad_x + 9, cy)
 
-            local win_txt = pwin_str
-            local wr, wg, wb = win_bar_color(p_win)
+            local win_txt = "Win " .. pwin_str
             lg.setColor(wr, wg, wb, 1.0)
             lg.print(win_txt, x + w - text_width(prev_font, win_txt) - pad_x, cy)
             cy = cy + lh + 2
@@ -1790,26 +2694,39 @@ local function draw_hud()
             local bar_h = 6
             lg.setColor(0.18, 0.23, 0.31, 0.95)
             lg.rectangle("fill", x + pad_x, cy, bar_w, bar_h, 3, 3)
-            if type(p_win) == "number" then
+            if type(p_win) == "number" and not eval.reset_run then
                 local frac = math.max(0, math.min(1, p_win))
                 lg.setColor(wr, wg, wb, 0.95)
                 lg.rectangle("fill", x + pad_x, cy, bar_w * frac, bar_h, 3, 3)
             end
-            cy = cy + bar_h + 8
+            cy = cy + bar_h + 6
 
-            -- Meta line: accurate W/L, Ante/Round, Pacing, auto flag, latency
-            lg.setColor(0.78, 0.84, 0.92, 0.92)
-            lg.print(meta_line, x + pad_x, cy)
-            cy = cy + lh + 2
+            -- Current action / stale guidance
+            if eval.clear then
+                lg.setColor(1.0, 0.84, 0.46, 1.0)
+            else
+                lg.setColor(0.96, 0.98, 1.0, 1.0)
+            end
+            lg.print(act_line, x + pad_x, cy)
+            cy = cy + lh
 
-            -- Source/engine line: state source + overlap PIMC active state
+            -- Top-2 candidates / cleared
             lg.setColor(0.74, 0.85, 0.98, 0.95)
-            lg.print(source_line, x + pad_x, cy)
+            lg.print(cand_line, x + pad_x, cy)
+            cy = cy + lh
+
+            -- Meta line (includes Pacing Normal/Turbo and minimal review_status)
+            lg.setColor(0.78, 0.84, 0.92, 0.88)
+            lg.print(meta_line, x + pad_x, cy + 2)
             cy = cy + lh + 2
 
-            -- Footer shortcuts
-            lg.setColor(0.60, 0.68, 0.78, 0.86)
-            lg.print(shortcuts, x + pad_x, cy)
+            -- Source/engine line (Exporter/BalatroBot + Overlap PIMC state)
+            lg.setColor(0.66, 0.78, 0.94, 0.88)
+            lg.print(source_line, x + pad_x, cy)
+            cy = cy + lh
+
+            -- Interactive button footer (F6..F10)
+            HUD.ui.buttons = draw_button_row(lg, prev_font, x + pad_x, cy, btn_h, specs)
         end
 
         if prev_font then
@@ -1818,16 +2735,17 @@ local function draw_hud()
         lg.setColor(r, g, b, a)
     end)
 end
+HUD._draw_hud = draw_hud
 
-local function handle_keypressed(key)
+local function trigger_shortcut(key)
     pcall(function()
+        key = tostring(key or ""):lower()
         if key == "f6" then
             if not HUD.ui.prefs_loaded then
                 load_ui_prefs()
             end
             local cur = normalize_pacing(HUD.control.pacing) or "normal"
             HUD.control.pacing = (cur == "turbo") and "normal" or "turbo"
-            HUD.state.pacing_mode = HUD.control.pacing
             write_control_file()
         elseif key == "f7" then
             HUD.ui.compact = not HUD.ui.compact
@@ -1847,30 +2765,85 @@ local function handle_keypressed(key)
             write_control_file()
         elseif key == "f10" then
             HUD.config = nil
-            launch_agent(true)
+            if type(HUD.launch_agent) == "function" then
+                HUD.launch_agent(true)
+            else
+                launch_agent(true)
+            end
         end
     end)
+end
+HUD._trigger_shortcut = trigger_shortcut
+
+local function handle_keypressed(key)
+    trigger_shortcut(key)
+end
+HUD._handle_keypressed = handle_keypressed
+
+local function point_in_rect(px, py, rect)
+    return type(rect) == "table"
+        and px >= rect.x and px <= (rect.x + rect.w)
+        and py >= rect.y and py <= (rect.y + rect.h)
+end
+
+local function find_button_at(mx, my)
+    local buttons = HUD.ui.buttons or {}
+    for i = 1, #buttons do
+        if point_in_rect(mx, my, buttons[i]) then
+            return buttons[i]
+        end
+    end
+    return nil
+end
+
+local function point_in_hud(mx, my)
+    if type(HUD.ui.x) ~= "number" or type(HUD.ui.y) ~= "number" then
+        return false
+    end
+    local w = tonumber(HUD.ui.w) or 0
+    local h = tonumber(HUD.ui.h) or 0
+    if w <= 0 or h <= 0 then
+        return false
+    end
+    return mx >= HUD.ui.x and mx <= (HUD.ui.x + w)
+        and my >= HUD.ui.y and my <= (HUD.ui.y + h)
 end
 
 local function handle_mousepressed(mx, my, button)
     local consumed = false
     pcall(function()
-        if button ~= 1 then
-            return
-        end
         if type(HUD.ui.x) ~= "number" or type(HUD.ui.y) ~= "number" then
             return
         end
-        local drag_h = HUD.ui.compact and HUD.ui.h or HUD.ui.header_h
-        if mx >= HUD.ui.x and mx <= (HUD.ui.x + HUD.ui.w) and my >= HUD.ui.y and my <= (HUD.ui.y + drag_h) then
-            HUD.ui.dragging = true
-            HUD.ui.drag_dx = mx - HUD.ui.x
-            HUD.ui.drag_dy = my - HUD.ui.y
+        local inside = point_in_hud(mx, my)
+        if button == 1 then
+            local btn = find_button_at(mx, my)
+            if btn and inside then
+                HUD.ui.pressed_button = btn.key
+                HUD.ui.pointer_captured = true
+                consumed = true
+                trigger_shortcut(btn.key)
+                return
+            end
+            local drag_h = HUD.ui.compact and (HUD.ui.h or 0) or (HUD.ui.header_h or 0)
+            if inside and my <= (HUD.ui.y + drag_h) then
+                HUD.ui.dragging = true
+                HUD.ui.drag_dx = mx - HUD.ui.x
+                HUD.ui.drag_dy = my - HUD.ui.y
+                consumed = true
+                HUD.ui.pointer_captured = true
+            elseif inside then
+                consumed = true
+                HUD.ui.pointer_captured = true
+            end
+        elseif inside then
+            -- Consume non-left clicks over the HUD as well (no click-through).
             consumed = true
         end
     end)
     return consumed
 end
+HUD._handle_mousepressed = handle_mousepressed
 
 local function handle_mousemoved(mx, my)
     pcall(function()
@@ -1881,17 +2854,30 @@ local function handle_mousemoved(mx, my)
         HUD.ui.y = my - HUD.ui.drag_dy
     end)
 end
+HUD._handle_mousemoved = handle_mousemoved
 
-local function handle_mousereleased(_mx, _my, button)
+local function handle_mousereleased(mx, my, button)
+    local consumed = false
     pcall(function()
+        if HUD.ui.pointer_captured or HUD.ui.dragging then
+            consumed = true
+        elseif point_in_hud(mx, my) then
+            consumed = true
+        end
         if button == 1 and HUD.ui.dragging then
             HUD.ui.dragging = false
             HUD.control.hud_x = HUD.ui.x
             HUD.control.hud_y = HUD.ui.y
             write_control_file()
         end
+        if button == 1 then
+            HUD.ui.pressed_button = nil
+        end
+        HUD.ui.pointer_captured = false
     end)
+    return consumed
 end
+HUD._handle_mousereleased = handle_mousereleased
 
 -- Chain love callbacks safely without clobbering balatrobot or SMODS.
 local function install_hooks()
@@ -1948,7 +2934,9 @@ local function install_hooks()
 
         local prev_mousereleased = love.mousereleased
         love.mousereleased = function(mx, my, button, ...)
-            handle_mousereleased(mx, my, button)
+            if handle_mousereleased(mx, my, button) then
+                return
+            end
             if prev_mousereleased then
                 return prev_mousereleased(mx, my, button, ...)
             end
