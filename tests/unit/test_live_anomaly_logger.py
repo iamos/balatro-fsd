@@ -1098,7 +1098,9 @@ class AgentAnomalyWiringTest(unittest.TestCase):
             records = _read_jsonl(path)
             drift = _anomalies(records, CODE_SIM2LIVE_SCORE_DRIFT)
             self.assertGreaterEqual(len(drift), 1, records)
-            self.assertEqual(drift[0]["context"]["est_score"], 1000.0)
+            # Drift comparison uses the chosen PlayHand [0] physics score, not
+            # the policy's unrelated best-play expected_score (1000.0).
+            self.assertEqual(drift[0]["context"]["est_score"], 16.0)
             self.assertEqual(drift[0]["context"]["actual_score_gain"], 5000.0)
         finally:
             tmp_ctx.cleanup()

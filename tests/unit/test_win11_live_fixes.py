@@ -1058,7 +1058,9 @@ class LiveObservationCollapseRegressionTest(unittest.TestCase):
         self.assertTrue(jokers["j_hologram"]["is_scaling"])
         self.assertEqual(jokers["j_hologram"]["scaling_counter"], 1.5)
         self.assertEqual(jokers["j_hologram"]["extra"], 0.25)
-        self.assertEqual(jokers["j_half"]["mult_val"], 20.0)
+        # Half Joker (+20 Mult only when <=3 cards are played) is evaluated
+        # per PlayHand subset in combat_physics; snapshot aggregate stays neutral.
+        self.assertEqual(jokers["j_half"]["mult_val"], 0.0)
         self.assertEqual(jokers["j_half"]["extra"], {"mult": 20.0, "size": 3.0})
         self.assertFalse(jokers["j_half"]["is_scaling"])
         self.assertEqual(jokers["j_green_joker"]["mult_val"], 3.0)
@@ -1070,7 +1072,7 @@ class LiveObservationCollapseRegressionTest(unittest.TestCase):
 
         # Public xMult/mult aggregate features are populated for the model encoder.
         self.assertGreaterEqual(sum(1 for j in snapshot["jokers"] if j["x_mult_val"] > 1.0), 1)
-        self.assertGreaterEqual(sum(j["mult_val"] for j in snapshot["jokers"]), 23.0)
+        self.assertGreaterEqual(sum(j["mult_val"] for j in snapshot["jokers"]), 3.0)
 
         # Joker reorder plans now produce plausible non-tiny scores.
         native_plan = compute_joker_reorder(snapshot)

@@ -87,6 +87,7 @@ def build_hud_config(
     port = int(exporter_port)
     if port < 1 or port > 65535:
         port = 47830
+    normalized_overlap = bool(live_overlap_pimc) and normalized_state_source == "exporter"
     return {
         "repo_dir": str(repo),
         "pythonw_exe": str(pythonw_exe) if pythonw_exe else _detect_pythonw(repo),
@@ -103,7 +104,7 @@ def build_hud_config(
         "auto_log_rotate": bool(auto_log_rotate),
         "state_source": normalized_state_source,
         "exporter_port": port,
-        "live_overlap_pimc": bool(live_overlap_pimc),
+        "live_overlap_pimc": normalized_overlap,
     }
 
 

@@ -1558,6 +1558,16 @@ local function maybe_launch_auto_sync()
         end
         cmd = cmd .. " -StateSource " .. win_quote(state_source)
         cmd = cmd .. string.format(" -ExporterPort %d", exporter_port)
+        local live_overlap = nil
+        if type(cfg) == "table" then
+            live_overlap = normalize_bool_value(cfg.live_overlap_pimc)
+        end
+        if live_overlap == nil then
+            live_overlap = true
+        end
+        if not live_overlap then
+            cmd = cmd .. " -NoLiveOverlapPimc"
+        end
         if auto_restart then
             cmd = cmd .. " -AutoRestart"
         else
@@ -2088,6 +2098,8 @@ local function poll_state_file()
                     or previous.pacing ~= parsed.pacing
                     or previous.overlap_pimc_status ~= parsed.overlap_pimc_status
                     or previous.overlap_pimc_active ~= parsed.overlap_pimc_active
+                    or previous.dwell_active ~= parsed.dwell_active
+                    or previous.dwell_pad_ms ~= parsed.dwell_pad_ms
                     or previous.hands_left ~= parsed.hands_left
                     or previous.discards_left ~= parsed.discards_left
                     or previous.hand_signature ~= parsed.hand_signature

@@ -46,6 +46,7 @@ from balatro_fsd.bridge.balatrobot_adapter import (
     classify_rpc_error,
     classify_transient_ui_error,
     evaluate_joker_arithmetic,
+    is_blind_transition_error,
     is_active_run_raw_state,
     normalize_deck_for_start,
     normalize_stake_for_start,
@@ -80,7 +81,10 @@ from balatro_fsd.live.overlap_scheduler import (
     resolve_pacing_mode,
 )
 from balatro_fsd.schema import ActionDecision, OperationMode
-from balatro_fsd.strategy.combat_physics import compute_physics_probe_py
+from balatro_fsd.strategy.combat_physics import (
+    compute_physics_probe_py,
+    evaluate_hand_subset,
+)
 from balatro_fsd.strategy.joker_reorder import (
     compute_joker_reorder,
     format_joker_reorder_log,
@@ -103,6 +107,9 @@ IDLE_BACKOFF_MIN_S = 0.05
 AUTO_MIN_POLL_INTERVAL_S = 0.15
 HUD_HEARTBEAT_INTERVAL_S = 1.0
 PACK_SKIP_CALL_TIMEOUT_S = 5.0
+PACK_TIMEOUT_MAX_RETRIES = 2
+PACK_TIMEOUT_PROBE_ATTEMPTS = 2
+PACK_TIMEOUT_RETRY_WAIT_S = 0.2
 ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS = 3
 ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
@@ -1468,6 +1475,16 @@ def _overlap_decision_telemetry(
     return data
 
 
+def _overlap_pimc_active_status(status: Any) -> bool:
+    """True only while overlap scheduler is genuinely active (not fallback/off)."""
+    text = str(status or "").strip().lower()
+    if not text or text == "off":
+        return False
+    if text.startswith("fallback") or text in {"error", "closed", "disabled"}:
+        return False
+    return True
+
+
 def _safe_nonneg_ms(value: Any) -> float:
     try:
         out = float(value)
@@ -2435,6 +2452,50 @@ def _gamestate_fingerprint(snapshot: dict[str, Any]) -> str:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
+def _chosen_play_hand_estimate(
+    snapshot: Mapping[str, Any],
+    chosen_action: Any,
+    *,
+    fallback: Any,
+) -> Any:
+    """Return pure-physics predicted score for the chosen PlayHand action.
+
+    ``ActionDecision.expected_score`` carries the best-play max subset estimate
+    from ``combat_physics``; SIM2LIVE_SCORE_DRIFT must compare the actual chips
+    gained only against the *chosen* PlayHand's prediction (and never against a
+    non-PlayHand action).
+    """
+    if not (
+        isinstance(chosen_action, (list, tuple))
+        and chosen_action
+        and str(chosen_action[0]) == "PlayHand"
+    ):
+        return fallback
+    if len(chosen_action) < 2 or not isinstance(chosen_action[1], (list, tuple)):
+        return fallback
+    try:
+        indices = [int(index) for index in chosen_action[1]]
+    except (TypeError, ValueError):
+        return fallback
+    if not indices:
+        return fallback
+    try:
+        score = float(evaluate_hand_subset(dict(snapshot), indices)[0])
+    except Exception:  # noqa: BLE001 - diagnostics must never break the action
+        return fallback
+    if not math.isfinite(score) or score < 0.0:
+        return fallback
+    return score
+
+
+def _is_pack_timeout_transport_error(exc: BaseException, method: str) -> bool:
+    """True for bounded-retryable BalatroBot ``pack`` timeout transport errors."""
+    if method != "pack" or not isinstance(exc, BalatroBotTransportError):
+        return False
+    text = str(exc).lower()
+    return "timeout" in text or "timed out" in text
+
+
 def _enumerate_mask_fallbacks(
     snapshot: dict[str, Any], mask: dict[str, Any]
 ) -> list[list[Any]]:
@@ -2949,6 +3010,7 @@ def _run_agent_locked(
     last_pacing_mode = cli_pacing
     last_anim_overlap_ms = 0.0
     last_dwell_pad_ms = 0.0
+    last_dwell_active = False
     last_overlap_extra: dict[str, Any] = {}
     last_overlap_pimc_status = (
         "on"
@@ -3064,7 +3126,12 @@ def _run_agent_locked(
                 "pacing_mode": last_pacing_mode,
                 "pacing": last_pacing_mode,
                 "overlap_pimc_status": last_overlap_pimc_status,
-                "overlap_pimc_active": live_overlap_scheduler is not None,
+                "overlap_pimc_active": bool(
+                    live_overlap_scheduler is not None
+                    and _overlap_pimc_active_status(last_overlap_pimc_status)
+                ),
+                "dwell_pad_ms": round(_safe_nonneg_ms(last_dwell_pad_ms), 3),
+                "dwell_active": bool(last_dwell_active),
                 "restart_suspended_reason": restart_suspended_reason,
                 "last_deck": last_deck,
                 "last_stake": last_stake,
@@ -3219,20 +3286,38 @@ def _run_agent_locked(
         _refresh_lock(now_mono)
         _emit_hud(_wait_status())
 
+    def _is_turbo_pacing() -> bool:
+        return normalize_pacing_mode(last_pacing_mode) == "turbo"
+
     def _auto_poll_interval(configured_s: float = 0.0) -> float:
         value = max(0.0, float(configured_s))
+        if _is_turbo_pacing():
+            # Turbo bypasses the fixed --delay-ms action/state interval (400ms in
+            # Win11 launchers); safety backoffs/UI retry/refusal sleeps remain.
+            return 0.0
         if args.mode == "auto":
             return max(AUTO_MIN_POLL_INTERVAL_S, value)
         return value
 
+    def _sleep_auto_poll(configured_s: float = 0.0) -> None:
+        interval = _auto_poll_interval(configured_s)
+        if interval > 0.0:
+            time.sleep(interval)
+
     def _auto_wait_s(min_s: float = IDLE_BACKOFF_MIN_S) -> float:
-        delay_s = args.delay_ms / 1000.0 if args.mode == "auto" else 0.0
+        delay_s = (
+            args.delay_ms / 1000.0
+            if args.mode == "auto" and not _is_turbo_pacing()
+            else 0.0
+        )
         wait = max(min_s, delay_s)
-        if args.mode == "auto":
+        if args.mode == "auto" and not _is_turbo_pacing():
             wait = max(wait, AUTO_MIN_POLL_INTERVAL_S)
         return wait
 
     def _retry_delay_s() -> float:
+        if args.mode == "auto" and _is_turbo_pacing():
+            return AUTO_MIN_POLL_INTERVAL_S
         if args.delay_ms > 0:
             return _auto_poll_interval(min(1.0, max(0.05, args.delay_ms / 1000.0)))
         if args.mode == "auto":
@@ -3241,7 +3326,7 @@ def _run_agent_locked(
 
     def _pace_auto_state_poll() -> None:
         nonlocal last_gamestate_poll_at
-        if args.mode != "auto":
+        if args.mode != "auto" or _is_turbo_pacing():
             return
         now_mono = time.monotonic()
         if last_gamestate_poll_at > 0.0:
@@ -4506,11 +4591,19 @@ def _run_agent_locked(
                         break
                     if args.mode == "auto":
                         base_s = (
-                            args.delay_ms / 1000.0
-                            if args.delay_ms > 0
-                            else pack_poll_s
+                            pack_poll_s
+                            if _is_turbo_pacing()
+                            else (
+                                args.delay_ms / 1000.0
+                                if args.delay_ms > 0
+                                else pack_poll_s
+                            )
                         )
-                        time.sleep(min(_auto_poll_interval(base_s), 1.0))
+                        if _is_turbo_pacing():
+                            if base_s > 0.0:
+                                time.sleep(min(base_s, 1.0))
+                        else:
+                            time.sleep(min(_auto_poll_interval(base_s), 1.0))
                     elif pack_poll_s > 0:
                         time.sleep(min(pack_poll_s, 1.0))
                     continue
@@ -4583,6 +4676,17 @@ def _run_agent_locked(
             terminal_outcome = terminal_outcome_for_gamestate(
                 gamestate, snapshot, verified_win=verified_win_latched
             )
+            # Ante-8 boss win arrives as ROUND_EVAL with public won=true. Treat it
+            # as a terminal WIN *before* the CashOut guard so the agent never sends
+            # CashOut/PlayHand to advance into Ante 9 (Endless). The normal
+            # terminal handler below logs RUN_WIN/WIN once and follows the
+            # auto-restart/exit policy.
+            if (
+                terminal_outcome is None
+                and phase_now == "round_eval"
+                and (snapshot_won or verified_win_latched)
+            ):
+                terminal_outcome = "win"
 
             now_round_eval = time.monotonic()
             if phase_now == "round_eval":
@@ -4616,15 +4720,24 @@ def _run_agent_locked(
             last_pacing_mode = effective_pacing
             last_anim_overlap_ms = 0.0
             last_dwell_pad_ms = 0.0
+            last_dwell_active = False
             last_overlap_extra = {}
             if live_overlap_scheduler is not None:
-                if isinstance(state_fsd_meta, Mapping):
+                if isinstance(state_fsd_meta, Mapping) and isinstance(
+                    getattr(state_sample, "player_view", None), Mapping
+                ):
                     last_overlap_pimc_status = "on"
                 else:
-                    last_overlap_pimc_status = "fallback_no_fsd_meta"
-                    last_overlap_extra = {
-                        "overlap_pimc_fallback_reason": "no_fsd_meta"
-                    }
+                    if isinstance(state_fsd_meta, Mapping):
+                        last_overlap_pimc_status = "fallback_no_player_view"
+                        last_overlap_extra = {
+                            "overlap_pimc_fallback_reason": "no_player_view"
+                        }
+                    else:
+                        last_overlap_pimc_status = "fallback_no_fsd_meta"
+                        last_overlap_extra = {
+                            "overlap_pimc_fallback_reason": "no_fsd_meta"
+                        }
                     try:
                         if live_overlap_scheduler.has_active_job:
                             live_overlap_scheduler.reset()
@@ -4638,7 +4751,7 @@ def _run_agent_locked(
                 }
             else:
                 last_overlap_pimc_status = "off"
-            if phase_now == "round_eval":
+            if phase_now == "round_eval" and terminal_outcome is None:
                 cash_block_reason: str | None = None
                 cash_key = (last_ante, last_round)
                 if cash_key in cash_out_sent_keys:
@@ -4681,10 +4794,8 @@ def _run_agent_locked(
                     if args.dry_run:
                         break
                     if args.mode == "auto":
-                        time.sleep(
-                            _auto_poll_interval(args.delay_ms / 1000.0)
-                        )
-                    elif args.delay_ms > 0:
+                        _sleep_auto_poll(args.delay_ms / 1000.0)
+                    elif args.delay_ms > 0 and not _is_turbo_pacing():
                         time.sleep(args.delay_ms / 1000.0)
                     continue
             in_post_start_cooldown = transition_state.in_post_start_cooldown()
@@ -4716,12 +4827,15 @@ def _run_agent_locked(
                     break
                 if args.mode == "auto":
                     rem_cd = transition_state.post_start_cooldown_remaining_s()
-                    base_s = (
-                        args.delay_ms / 1000.0
-                        if args.delay_ms > 0
-                        else min(0.2, max(0.05, rem_cd))
-                    )
-                    time.sleep(_auto_poll_interval(base_s))
+                    if _is_turbo_pacing():
+                        time.sleep(min(0.2, max(0.05, rem_cd)))
+                    else:
+                        base_s = (
+                            args.delay_ms / 1000.0
+                            if args.delay_ms > 0
+                            else min(0.2, max(0.05, rem_cd))
+                        )
+                        time.sleep(_auto_poll_interval(base_s))
                 else:
                     time.sleep(
                         min(
@@ -4749,7 +4863,10 @@ def _run_agent_locked(
                 if args.dry_run:
                     break
                 if args.mode == "auto":
-                    time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
+                    if _is_turbo_pacing():
+                        time.sleep(AUTO_MIN_POLL_INTERVAL_S)
+                    else:
+                        time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
                 continue
 
             if terminal_outcome is not None:
@@ -5228,6 +5345,7 @@ def _run_agent_locked(
                             last_dwell_pad_ms = _safe_nonneg_ms(
                                 overlap_telemetry.get("dwell_pad_ms", 0.0)
                             )
+                            last_dwell_active = bool(last_dwell_pad_ms > 0.0)
                             last_overlap_pimc_status = str(
                                 overlap_telemetry.get("overlap_pimc_status") or "on"
                             )
@@ -5647,6 +5765,11 @@ def _run_agent_locked(
                 desc = describe_action(
                     chosen_action, snapshot, joker_reorder=joker_reorder_plan
                 )
+                action_est_score = _chosen_play_hand_estimate(
+                    snapshot,
+                    chosen_action,
+                    fallback=decision.expected_score,
+                )
                 action_desc = _format_commands(display_commands)
                 p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
                 line = (
@@ -5677,7 +5800,7 @@ def _run_agent_locked(
                 if args.dry_run:
                     hud_step += 1
                     last_p_win = decision.p_win
-                    last_est_score = decision.expected_score
+                    last_est_score = action_est_score
                     last_action = _action_label(chosen_action)
                     last_action_kind = desc["action_kind"]
                     last_action_label = desc["action_label"]
@@ -5766,7 +5889,7 @@ def _run_agent_locked(
                                 summary=summary,
                                 p_win=decision.p_win,
                                 action=chosen_action,
-                                est_score=decision.expected_score,
+                                est_score=action_est_score,
                                 pimc_ms=pimc_ms,
                                 pimc_status=pimc_status,
                                 infer_ms=inference_ms,
@@ -5793,6 +5916,8 @@ def _run_agent_locked(
                 refusal_error: str | None = None
                 transport_error: str | None = None
                 transport_recoverable = False
+                transition_wait_error: str | None = None
+                pack_timeout_retries_used = 0
                 ui_retry_retries_used = 0
                 ui_retry_events: list[dict[str, Any]] = []
                 ui_retry_error_class: str | None = None
@@ -5901,6 +6026,20 @@ def _run_agent_locked(
                                     denied_consumable_actions, chosen_action
                                 )
                             refusal_error = f"{type(exc).__name__}: {exc}"
+                            if ui_class is not None and is_blind_transition_error(exc):
+                                # Transition race (select/skip before blind is on
+                                # deck): do not mark the action permanently rejected
+                                # or promote to ACTION_DEADLOCK; bounded backoff then
+                                # re-poll the public state.
+                                transition_wait_error = refusal_error
+                                print(
+                                    "[balatrobot] transient transition error "
+                                    f"(retry next poll, no deadlock): "
+                                    f"{json.dumps(chosen_action)} -> {refusal_error}",
+                                    file=sys.stderr,
+                                    flush=True,
+                                )
+                                break
                             _anomaly_call(
                                 "observe_refusal",
                                 chosen_action,
@@ -5929,6 +6068,81 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                                 break
+                            if _is_pack_timeout_transport_error(exc, cmd.method):
+                                _anomaly_call(
+                                    "observe_transport_error",
+                                    exc,
+                                    error_class=transport_class,
+                                    step=step,
+                                    ante=last_ante,
+                                    round=last_round,
+                                    snapshot=snapshot,
+                                    summary=summary,
+                                )
+                                pack_recovered = False
+                                last_probe_phase = str(phase_now)
+                                for probe_idx in range(PACK_TIMEOUT_PROBE_ATTEMPTS):
+                                    if PACK_TIMEOUT_RETRY_WAIT_S > 0.0:
+                                        time.sleep(PACK_TIMEOUT_RETRY_WAIT_S)
+                                    _sync_hud_control()
+                                    _heartbeat_tick()
+                                    try:
+                                        probe_gs = client.gamestate()
+                                        _anomaly_call("observe_rpc_success")
+                                        probe_snapshot, _probe_mask = (
+                                            state_translator.translate(probe_gs)
+                                        )
+                                    except Exception as probe_exc:  # noqa: BLE001
+                                        last_probe_phase = "probe_error"
+                                        print(
+                                            "[balatrobot] pack timeout grace probe "
+                                            f"{probe_idx + 1}/{PACK_TIMEOUT_PROBE_ATTEMPTS} "
+                                            f"failed: {type(probe_exc).__name__}: {probe_exc}",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                        continue
+                                    last_probe_phase = str(
+                                        probe_snapshot.get("phase") or ""
+                                    )
+                                    probe_fp = _gamestate_fingerprint(probe_snapshot)
+                                    if (
+                                        probe_fp != state_fp
+                                        or last_probe_phase != str(phase_now)
+                                        or (
+                                            str(phase_now) == "pack_opening"
+                                            and last_probe_phase != "pack_opening"
+                                        )
+                                    ):
+                                        pack_recovered = True
+                                        print(
+                                            "[balatrobot] action transport timeout "
+                                            f"auto-recovered on pack timeout grace: "
+                                            f"{type(exc).__name__}: {exc} -> "
+                                            f"phase={last_probe_phase}; continuing",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                        break
+                                if pack_recovered:
+                                    transport_error = None
+                                    break
+                                if (
+                                    pack_timeout_retries_used
+                                    < PACK_TIMEOUT_MAX_RETRIES
+                                    and last_probe_phase == "pack_opening"
+                                    and str(phase_now) == "pack_opening"
+                                ):
+                                    pack_timeout_retries_used += 1
+                                    print(
+                                        "[balatrobot] pack timeout grace unchanged "
+                                        f"(phase={last_probe_phase}); bounded retry "
+                                        f"{pack_timeout_retries_used}/{PACK_TIMEOUT_MAX_RETRIES} "
+                                        f"for method={cmd.method}",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                    continue
                             transport_recoverable = isinstance(
                                 exc, BalatroBotTransportError
                             )
@@ -6164,7 +6378,7 @@ def _run_agent_locked(
                         summary=summary,
                         p_win=decision.p_win,
                         action=chosen_action,
-                        est_score=decision.expected_score,
+                        est_score=action_est_score,
                         pimc_ms=pimc_ms,
                         pimc_status=pimc_status,
                         infer_ms=inference_ms,
@@ -6180,6 +6394,20 @@ def _run_agent_locked(
                     else:
                         live_log.write_step(**live_fields)
                 if refusal_error is not None:
+                    if transition_wait_error is not None:
+                        # Transient select/skip transition race: bounded backoff and
+                        # re-poll next loop; never add to rejected_actions/deadlock.
+                        backoff_s = min(
+                            REFUSAL_BACKOFF_MAX_S,
+                            max(
+                                REFUSAL_BACKOFF_BASE_S * float(_attempt + 1),
+                                ui_retry_wait_ms / 1000.0,
+                            ),
+                        )
+                        if backoff_s > 0:
+                            time.sleep(backoff_s)
+                        action_succeeded = False
+                        break
                     # Non-fatal RPC refusal: remember for this state and try next legal
                     # action after a short bounded backoff to avoid a hot-loop.
                     rejected_actions.add(_action_key(chosen_action))
@@ -6202,7 +6430,7 @@ def _run_agent_locked(
                 ):
                     _anomaly_call(
                         "record_play_hand",
-                        est_score=decision.expected_score,
+                        est_score=action_est_score,
                         chips_before=snapshot.get("chips"),
                         action=chosen_action,
                         snapshot=snapshot,
@@ -6215,7 +6443,7 @@ def _run_agent_locked(
                 # Action succeeded: update diegetic HUD state.
                 hud_step += 1
                 last_p_win = decision.p_win
-                last_est_score = decision.expected_score
+                last_est_score = action_est_score
                 last_action = _action_label(chosen_action)
                 last_action_kind = desc["action_kind"]
                 last_action_label = desc["action_label"]
@@ -6395,7 +6623,7 @@ def _run_agent_locked(
             if args.mode == "auto":
                 will_poll_again = args.max_steps == 0 or step < args.max_steps
                 if will_poll_again or args.delay_ms > 0:
-                    time.sleep(_auto_poll_interval(args.delay_ms / 1000.0))
+                    _sleep_auto_poll(args.delay_ms / 1000.0)
     except _GameClosedExit as exc:
         print(
             f"[balatrobot] game closed detected: {exc}; exiting cleanly.",
@@ -6425,6 +6653,11 @@ def _run_agent_locked(
                 live_overlap_scheduler.close()
             except Exception:  # noqa: BLE001 - best-effort cleanup
                 pass
+            finally:
+                # Final HUD payload must not retain overlap_pimc_active=true after
+                # the background scheduler has been closed for process exit.
+                last_overlap_pimc_status = "closed"
+                last_dwell_active = False
         if live_log is not None:
             try:
                 if live_log_run_open:

@@ -1785,6 +1785,165 @@ class LiveRecoveryAndOutcomeFixTest(unittest.TestCase):
             self.assertEqual(err_code, 1)
             self.assertFalse(lock_path.exists())
 
+    def test_skip_pack_timeout_retries_bounded_when_state_unchanged(self) -> None:
+        from tests.unit.test_balatrobot_adapter import _pack_case
+
+        cli = _load_cli_module()
+        pack_gs = _pack_case()[0]
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                # Pack state stays pack_opening after the timed-out SkipPack.
+                return copy.deepcopy(pack_gs)
+            if method in ("pack", "select"):
+                return {"ok": True}
+            return {"ok": True}
+
+        class _PackPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, snapshot: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                action = (
+                    ["SkipPack"]
+                    if snapshot.get("phase") == "pack_opening"
+                    else ["SelectBlind"]
+                )
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=action,
+                    proposals=[],
+                    p_win=0.5,
+                )
+
+        observed = {"pack_timeouts": [], "pack_calls": 0}
+
+        def patch_call(stack: contextlib.ExitStack, mod: Any) -> None:
+            real_call = mod.BalatroBotRPCClient.call
+
+            def wrapped(
+                client_self: Any,
+                method: str,
+                params: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "pack":
+                    observed["pack_calls"] += 1
+                    observed["pack_timeouts"].append(kwargs.get("timeout"))
+                    if observed["pack_calls"] == 1:
+                        raise mod.BalatroBotTransportError(
+                            "timeout calling balatrobot method 'pack'"
+                        )
+                return real_call(client_self, method, params, **kwargs)
+
+            stack.enter_context(
+                mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                ["--hud-dir", str(Path(tmp) / "hud")],
+                max_steps=1,
+                timeout_s="30.0",
+                policy_cls=_PackPolicy,
+                patch_cli=patch_call,
+            )
+        combined = out + err
+        self.assertEqual(code, 0, combined)
+        self.assertEqual(observed["pack_calls"], 2)
+        self.assertEqual(observed["pack_timeouts"], [5.0, 5.0])
+        self.assertIn("bounded retry 1/2", combined)
+        self.assertNotIn("exiting safely", combined)
+        self.assertEqual(cli.PACK_TIMEOUT_MAX_RETRIES, 2)
+
+    def test_skip_pack_timeout_retry_exhaustion_is_bounded(self) -> None:
+        from tests.unit.test_balatrobot_adapter import _pack_case
+
+        cli = _load_cli_module()
+        pack_gs = _pack_case()[0]
+
+        def handler(method: str, _params: dict[str, Any]) -> Any:
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(pack_gs)
+            if method in ("pack", "select"):
+                return {"ok": True}
+            return {"ok": True}
+
+        class _PackPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                self.last_card_target_info: dict[str, Any] = {}
+                self.last_reroll_guard_info: dict[str, Any] = {}
+
+            def decide(self, snapshot: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["SkipPack"],
+                    proposals=[],
+                    p_win=0.5,
+                )
+
+        observed = {"pack_calls": 0, "pack_timeouts": []}
+
+        def patch_cli(stack: contextlib.ExitStack, mod: Any) -> None:
+            stack.enter_context(
+                mock.patch.object(mod.time, "sleep", side_effect=lambda _s: None)
+            )
+            real_call = mod.BalatroBotRPCClient.call
+
+            def wrapped(
+                client_self: Any,
+                method: str,
+                params: Any = None,
+                **kwargs: Any,
+            ) -> Any:
+                if method == "pack":
+                    observed["pack_calls"] += 1
+                    observed["pack_timeouts"].append(kwargs.get("timeout"))
+                    raise mod.BalatroBotTransportError(
+                        "timeout calling balatrobot method 'pack'"
+                    )
+                return real_call(client_self, method, params, **kwargs)
+
+            stack.enter_context(
+                mock.patch.object(mod.BalatroBotRPCClient, "call", wrapped)
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err = AgentPerfFixTest._run_agent(
+                self,
+                handler,
+                ["--hud-dir", str(Path(tmp) / "hud")],
+                max_steps=1,
+                timeout_s="30.0",
+                policy_cls=_PackPolicy,
+                patch_cli=patch_cli,
+            )
+        combined = out + err
+        self.assertEqual(code, 1, combined)
+        self.assertEqual(observed["pack_calls"], 1 + cli.PACK_TIMEOUT_MAX_RETRIES)
+        self.assertEqual(observed["pack_timeouts"], [5.0] * 3)
+        self.assertIn("bounded retry 1/2", combined)
+        self.assertIn("bounded retry 2/2", combined)
+        self.assertIn("action transport recovery failed", combined)
+        self.assertNotIn("bounded retry 3/2", combined)
+
 
 class LauncherConsistencyFixTest(unittest.TestCase):
     def test_start_ps1_default_single_run_and_hud_zero_shell_exporter_args(self) -> None:
