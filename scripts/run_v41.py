@@ -235,6 +235,10 @@ def _common_v41_converge_flags(
 ) -> list[str]:
     """Assemble ``scripts/run_v32a_converge.py`` flags verified against its parser."""
     if weight_decay is not None:
+        if isinstance(weight_decay, bool):
+            raise ValueError(
+                f"--weight-decay must be finite and >= 0, got {weight_decay!r}"
+            )
         wd = float(weight_decay)
         if not math.isfinite(wd) or wd < 0.0:
             raise ValueError(

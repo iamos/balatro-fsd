@@ -8,6 +8,7 @@ import inspect
 import io
 import sys
 import tempfile
+import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -27,11 +28,40 @@ if str(ROOT / "src") not in sys.path:
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
+def _ensure_native_stub() -> None:
+    """Allow torch-only unit checks in worktrees without compiled ``_native``."""
+    try:
+        import balatro_fsd._native  # noqa: F401
+        return
+    except ModuleNotFoundError as exc:
+        if exc.name != "balatro_fsd._native":
+            raise
+    mod = types.ModuleType("balatro_fsd._native")
+
+    class _Dummy:
+        pass
+
+    for name in ("NativeHybridVecEnv", "NativeEvalArena", "NativeClosedLoopRollout"):
+        setattr(mod, name, _Dummy)
+    for name in (
+        "encode_hybrid_obs_and_mask_json",
+        "encode_entity_tokens_json",
+        "estimate_boss_impact_json",
+        "physics_summary_json",
+        "load_warmstart_jsonl",
+    ):
+        setattr(mod, name, lambda *_a, **_k: "{}")
+    mod.hybrid_obs_dim = lambda: 1
+    mod.num_macro_actions = lambda: 36
+    sys.modules["balatro_fsd._native"] = mod
+
+
 try:
     import torch
 except Exception:  # pragma: no cover - lightweight interpreter
     torch = None  # type: ignore[assignment]
 
+_ensure_native_stub()
 try:
     from balatro_fsd.training import ppo_trainer
 except Exception:  # pragma: no cover - torch/numpy missing
@@ -373,7 +403,7 @@ class TestDeckPropagationAndWeightDecay(unittest.TestCase):
         self.assertEqual(
             float(main_opt[main_opt.index("--weight-decay") + 1]), 0.02
         )
-        for bad in (-0.01, float("nan"), float("inf")):
+        for bad in (-0.01, float("nan"), float("inf"), True, False):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     self.run_v41.build_main_cmd(
@@ -505,6 +535,23 @@ class TestDeckPropagationAndWeightDecay(unittest.TestCase):
                         ["--preset", "legacy", "--weight-decay", bad],
                         physical_cores=8,
                     )
+        for bad_bool in (True, False):
+            with self.subTest(bad_bool=bad_bool):
+                with self.assertRaises(ValueError):
+                    self.converge.validate_weight_decay_arg(
+                        SimpleNamespace(weight_decay=bad_bool)
+                    )
+        self.assertIsNone(
+            self.converge.validate_weight_decay_arg(
+                SimpleNamespace(weight_decay=None)
+            )
+        )
+        self.assertEqual(
+            self.converge.validate_weight_decay_arg(
+                SimpleNamespace(weight_decay=0.0)
+            ),
+            0.0,
+        )
 
     def test_train_parser_exposes_weight_decay_default_zero_ast(self) -> None:
         source = (ROOT / "scripts/train_token_ppo.py").read_text(encoding="utf-8")
@@ -556,9 +603,9 @@ class TestDeckPropagationAndWeightDecay(unittest.TestCase):
         torch.manual_seed(3)
         model = BalatroEntityTokenTransformer(
             num_layers=1,
-            d_model=16,
-            nhead=1,
-            dim_feedforward=32,
+            d_model=64,
+            nhead=2,
+            dim_feedforward=64,
             dropout=0.0,
             obs_version="v11_zero_drop_p2",
             policy_head_mode="pointer_v1",
@@ -582,7 +629,7 @@ class TestDeckPropagationAndWeightDecay(unittest.TestCase):
         )
         self.assertEqual(float(opt_wd.param_groups[0]["weight_decay"]), 0.01)
         self.assertEqual(list(model.state_dict().keys()), keys_before)
-        for bad in (-0.01, float("nan"), float("inf")):
+        for bad in (-0.01, float("nan"), float("inf"), True, False):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     ppo_trainer.build_ppo_optimizer(

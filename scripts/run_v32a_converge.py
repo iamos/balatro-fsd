@@ -2310,6 +2310,8 @@ def validate_weight_decay_arg(args: argparse.Namespace) -> float | None:
     raw = getattr(args, "weight_decay", None)
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise ValueError(f"--weight-decay must be finite and >= 0, got {raw!r}")
     wd = float(raw)
     if not math.isfinite(wd) or wd < 0.0:
         raise ValueError(f"--weight-decay must be finite and >= 0, got {raw!r}")
