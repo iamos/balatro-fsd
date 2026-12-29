@@ -685,8 +685,29 @@ class Win11HudUxV2Test(unittest.TestCase):
                 "PLAYING",
             ),
             (
-                "dwell",
+                "normal-pacing-is-playing",
                 {"status": "RUNNING", "busy": False},
+                {"pacing": "normal"},
+                {},
+                "PLAYING",
+            ),
+            (
+                "dwell-explicit",
+                {"status": "RUNNING", "busy": False, "dwell_active": True},
+                {"pacing": "normal"},
+                {},
+                "DWELL",
+            ),
+            (
+                "dwell-explicit-false-overrides-pad",
+                {"status": "RUNNING", "dwell_active": False, "dwell_pad_ms": 120},
+                {"pacing": "normal"},
+                {},
+                "PLAYING",
+            ),
+            (
+                "dwell-raw-status",
+                {"status": "DWELL"},
                 {"pacing": "normal"},
                 {},
                 "DWELL",
@@ -737,6 +758,18 @@ class Win11HudUxV2Test(unittest.TestCase):
                 "idle-auto-on-active-normal",
                 {"status": "IDLE", "auto_restart": True, "phase": "selecting_hand"},
                 {"pacing": "normal"},
+                {"auto_on": True, "live": {"phase": "selecting_hand"}},
+                "PLAYING",
+            ),
+            (
+                "idle-auto-on-active-dwell",
+                {
+                    "status": "IDLE",
+                    "auto_restart": True,
+                    "phase": "selecting_hand",
+                    "dwell_active": True,
+                },
+                {"pacing": "turbo"},
                 {"auto_on": True, "live": {"phase": "selecting_hand"}},
                 "DWELL",
             ),
@@ -789,7 +822,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         _draw(lua, now_s=100.1, wall=WALL_NOW)
         text = _joined_text(lua)
         for expected in (
-            "[F6] Normal",
+            "[F6] Pace:Normal",
             "[F7] Mini",
             "[F8] Pause",
             "[F9] Auto:ON",
@@ -801,6 +834,13 @@ class Win11HudUxV2Test(unittest.TestCase):
             str(lua.globals().BalatroFSD_HUD.FOOTER_TAIL),
             "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run",
         )
+        shortcuts = str(
+            lua.eval(
+                "function() return BalatroFSD_HUD._build_display_lines().shortcuts end"
+            )()
+        )
+        self.assertIn("[F6] Pace", shortcuts)
+        self.assertNotIn("[F6] Mode", shortcuts)
         buttons = _buttons(lua)
         self.assertEqual([b["key"] for b in buttons], ["f6", "f7", "f8", "f9", "f10"])
         ui = lua.globals().BalatroFSD_HUD.ui
@@ -831,9 +871,9 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertIn("updated_at", ctrl)
         _draw(lua, now_s=100.2, wall=WALL_NOW)
         text = _joined_text(lua)
-        self.assertIn("[F6] Turbo", text)
+        self.assertIn("[F6] Pace:Turbo", text)
         bmap = _button_map(lua)
-        self.assertEqual(bmap["f6"]["label"], "[F6] Turbo")
+        self.assertEqual(bmap["f6"]["label"], "[F6] Pace:Turbo")
         self.assertNotEqual(tuple(bmap["f6"]["color"]), normal_color)
 
         # F8 pause via click: label/highlight changes, control paused true.
@@ -944,12 +984,13 @@ class Win11HudUxV2Test(unittest.TestCase):
         _draw(lua, now_s=100.1, wall=WALL_NOW)
         self.assertTrue(bool(lua.globals().BalatroFSD_HUD.ui.compact))
         text = _joined_text(lua)
-        self.assertIn("DWELL", text)
+        self.assertIn("PLAYING", text)
+        self.assertNotIn("DWELL", text)
         self.assertIn("Win 42%", text)
         self.assertIn("Pacing Normal", text)
         self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
         for expected in (
-            "[F6] Normal",
+            "[F6] Pace:Normal",
             "[F7] Full",
             "[F8] Pause",
             "[F9] Auto:ON",
@@ -985,7 +1026,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertEqual(_underlying_presses(lua), [])
         self.assertEqual(_control(lua)["pacing"], "turbo")
         _draw(lua, now_s=100.2, wall=WALL_NOW)
-        self.assertIn("[F6] Turbo", _joined_text(lua))
+        self.assertIn("[F6] Pace:Turbo", _joined_text(lua))
         self.assertIn("Pacing Turbo", _joined_text(lua))
         # Mini click F8 pauses, F9 toggles auto, F10 launches.
         _reset_mock(lua)
@@ -1041,8 +1082,9 @@ class Win11HudUxV2Test(unittest.TestCase):
             self.assertIsNone(state[field], field)
         _draw(lua, now_s=100.1, wall=WALL_NOW)
         text = _joined_text(lua)
-        self.assertIn("DWELL", text)
-        self.assertIn("[F6] Normal", text)
+        self.assertIn("PLAYING", text)
+        self.assertNotIn("DWELL", text)
+        self.assertIn("[F6] Pace:Normal", text)
 
         # Partial optional fields parse cleanly (pure-Lua fallback parser).
         _set_state(
@@ -1087,9 +1129,87 @@ class Win11HudUxV2Test(unittest.TestCase):
         # Malformed / absent control file and malformed state keep safe defaults.
         _write_file(lua, STATE_PATH, '{"status": "RUNNING"')
         _poll(lua, now_s=100.6, wall=WALL_NOW)
-        self.assertEqual(str(lua.globals().BalatroFSD_HUD.state.status), "RUNNING")
+        self.assertEqual(
+            str(lua.globals().BalatroFSD_HUD.state.status), "DISCONNECTED"
+        )
         _draw(lua, now_s=100.7, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("DISCONNECTED", text)
+        self.assertNotIn("THINKING", text)
 
+
+    def test_missing_state_file_clears_previous_badge_and_rows(self) -> None:
+        lua = _load_hud()
+        _set_state(lua, _base_state(status="RUNNING", dwell_active=True))
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("DWELL", text)
+        self.assertIn("Discard AH 8H 6S 6H 4S", text)
+
+        # State file disappears: previous badge/action must not persist.
+        lua.execute(f"MOCK_FILES['{STATE_PATH}'] = nil")
+        _poll(lua, now_s=100.2, wall=WALL_NOW)
+        state = lua.globals().BalatroFSD_HUD.state
+        self.assertEqual(str(state.status), "DISCONNECTED")
+        self.assertEqual(int(state.updated_at), 0)
+        _draw(lua, now_s=100.3, wall=WALL_NOW)
+        text = _joined_text(lua)
+        self.assertIn("DISCONNECTED", text)
+        self.assertNotIn("DWELL", text)
+        self.assertNotIn("PLAYING", text)
+        self.assertNotIn("Discard AH 8H 6S 6H 4S", text)
+        self.assertNotIn("Discard 5 low", text)
+        self.assertIn("Disconnected - waiting for agent", text)
+
+        # During the launch window a missing file shows LAUNCHING/WAITING.
+        lua.execute("BalatroFSD_HUD._launching_until_t = 200.0")
+        _poll(lua, now_s=100.4, wall=WALL_NOW)
+        self.assertEqual(
+            str(lua.globals().BalatroFSD_HUD.state.status), "LAUNCHING..."
+        )
+        _draw(lua, now_s=100.5, wall=WALL_NOW)
+        self.assertIn("WAITING", _joined_text(lua))
+        self.assertNotIn("DISCONNECTED", _joined_text(lua))
+
+    def test_agent_payload_fields_parse_and_affect_status_view(self) -> None:
+        lua = _load_hud()
+        _set_state(
+            lua,
+            _base_state(
+                status="RUNNING",
+                hands_left=3,
+                discards_left=2,
+                hand_signature="KS,QH,10S",
+                state_key="key-abc",
+                dwell_active=True,
+            ),
+        )
+        _poll(lua, now_s=100.0, wall=WALL_NOW)
+        state = lua.globals().BalatroFSD_HUD.state
+        self.assertEqual(int(state.hands_left), 3)
+        self.assertEqual(int(state.discards_left), 2)
+        self.assertEqual(str(state.hand_signature), "KS,QH,10S")
+        self.assertEqual(str(state.state_key), "key-abc")
+        _draw(lua, now_s=100.1, wall=WALL_NOW)
+        self.assertIn("DWELL", _joined_text(lua))
+
+        # THINKING payload status from agent inference interval.
+        _set_state(
+            lua,
+            _base_state(
+                status="THINKING",
+                dwell_active=False,
+                hand_signature="KS,QH",
+                state_key="key-def",
+                updated_at=WALL_NOW + 1,
+            ),
+        )
+        _poll(lua, now_s=101.0, wall=WALL_NOW + 1)
+        _draw(lua, now_s=101.1, wall=WALL_NOW + 1)
+        text = _joined_text(lua)
+        self.assertIn("THINKING", text)
+        self.assertNotIn("DWELL", text)
 
 if __name__ == "__main__":
     unittest.main()

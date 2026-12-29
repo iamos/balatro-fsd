@@ -28,6 +28,7 @@ from balatro_fsd.bridge.live_state_source import (
     LiveStateSource,
     LiveStateUnavailableError,
     default_exporter_fallback_path,
+    exporter_inactive_phase,
     exporter_view_to_gamestate,
 )
 from balatro_fsd.bridge.player_view_adapter import (
@@ -63,6 +64,7 @@ __all__ = [
     "UnsupportedActionError",
     "decode_player_view_line",
     "default_exporter_fallback_path",
+    "exporter_inactive_phase",
     "exporter_view_to_gamestate",
     "normalize_mask_dict",
     "normalize_snapshot_dict",

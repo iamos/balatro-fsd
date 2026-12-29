@@ -165,6 +165,40 @@ class LiveStateSourceTest(unittest.TestCase):
             "GAME_OVER",
         )
 
+    def test_exporter_inactive_menu_splash_maps_to_non_run_gamestate(self) -> None:
+        from balatro_fsd.bridge.live_state_source import exporter_inactive_phase
+        from balatro_fsd.bridge.player_view_adapter import extract_fsd_meta
+
+        for inactive, expected_state in (("menu", "MENU"), ("splash", "SPLASH")):
+            view = _load_shop_view()
+            view["phase"] = "selecting_hand"
+            view["fsd_meta"] = {
+                "terminal_state": False,
+                "inactive_phase": inactive,
+            }
+            self.assertEqual(exporter_inactive_phase(view), inactive)
+            meta = extract_fsd_meta(view)
+            self.assertEqual(meta["inactive_phase"], inactive)
+            gs = exporter_view_to_gamestate(
+                view, {"phase": "selecting_hand", "won": False, "hands_left": 3}
+            )
+            self.assertEqual(set(gs), {"state", "phase", "won"})
+            self.assertEqual(gs["state"], expected_state)
+            self.assertEqual(gs["phase"], inactive)
+            self.assertFalse(gs["won"])
+
+        # Missing/invalid markers stay backward compatible (no behavior change).
+        view = _load_shop_view()
+        self.assertIsNone(exporter_inactive_phase(view))
+        view["fsd_meta"] = {"inactive_phase": "game_over"}
+        self.assertIsNone(exporter_inactive_phase(view))
+        self.assertEqual(
+            exporter_view_to_gamestate(view, {"phase": "shop", "won": False})[
+                "state"
+            ],
+            "SHOP",
+        )
+
     def test_exporter_tcp_receiver_translates_public_player_view(self) -> None:
         port = _free_port()
         view = _load_shop_view()

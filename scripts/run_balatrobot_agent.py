@@ -90,7 +90,12 @@ HUD_STATE_FILENAME = "fsd_hud_state.json"
 HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 MAX_HUD_CONTROL_BYTES = 64 * 1024
 HUD_BACKGROUND_HEARTBEAT_S = 0.5
+HUD_STATE_WRITE_MAX_ATTEMPTS = 3
+HUD_STATE_WRITE_RETRY_BACKOFF_S = 0.02
 _HUD_STATE_WRITE_LOCK = threading.Lock()
+_HUD_STATE_WRITE_STREAK = 0
+_HUD_STATE_WRITE_SUPPRESSED = 0
+_HUD_STATE_WRITE_LAST_ERROR: str | None = None
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
 MAX_DENIED_CONSUMABLE_ACTIONS = 16
@@ -945,21 +950,65 @@ def resolve_hud_paths(
 
 
 def write_hud_state(path: Path | None, payload: dict[str, Any]) -> None:
-    """Atomically write HUD state JSON; never crashes the agent loop on I/O errors."""
+    """Atomically write HUD state JSON with bounded retries; never crashes the loop."""
+    global _HUD_STATE_WRITE_STREAK, _HUD_STATE_WRITE_SUPPRESSED
+    global _HUD_STATE_WRITE_LAST_ERROR
     if path is None:
         return
     with _HUD_STATE_WRITE_LOCK:
-        try:
-            if path.parent and not path.parent.exists():
-                path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = path.with_name(
-                f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
-            )
-            data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-            tmp_path.write_text(data, encoding="utf-8")
-            os.replace(tmp_path, path)
-        except OSError:
+        tmp_path = path.with_name(
+            f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        last_exc: OSError | None = None
+        for attempt in range(1, HUD_STATE_WRITE_MAX_ATTEMPTS + 1):
+            try:
+                if path.parent and not path.parent.exists():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                tmp_path.write_text(data, encoding="utf-8")
+                os.replace(tmp_path, path)
+            except OSError as exc:
+                last_exc = exc
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                if attempt < HUD_STATE_WRITE_MAX_ATTEMPTS:
+                    time.sleep(HUD_STATE_WRITE_RETRY_BACKOFF_S * float(attempt))
+                continue
+            if _HUD_STATE_WRITE_STREAK > 0:
+                suppressed = _HUD_STATE_WRITE_SUPPRESSED
+                print(
+                    "[balatrobot] HUD state write recovered after "
+                    f"{_HUD_STATE_WRITE_STREAK} failed write(s)"
+                    + (f" ({suppressed} suppressed)" if suppressed else ""),
+                    file=sys.stderr,
+                    flush=True,
+                )
+            _HUD_STATE_WRITE_STREAK = 0
+            _HUD_STATE_WRITE_SUPPRESSED = 0
+            _HUD_STATE_WRITE_LAST_ERROR = None
             return
+        err_text = (
+            f"{type(last_exc).__name__}: {last_exc}"
+            if last_exc is not None
+            else "unknown OSError"
+        )
+        if _HUD_STATE_WRITE_STREAK == 0 or err_text != _HUD_STATE_WRITE_LAST_ERROR:
+            suppressed = _HUD_STATE_WRITE_SUPPRESSED
+            print(
+                "[balatrobot] HUD state write failed after "
+                f"{HUD_STATE_WRITE_MAX_ATTEMPTS} attempt(s): {err_text}"
+                + (f" (suppressed {suppressed} earlier)" if suppressed else ""),
+                file=sys.stderr,
+                flush=True,
+            )
+            _HUD_STATE_WRITE_SUPPRESSED = 0
+            _HUD_STATE_WRITE_LAST_ERROR = err_text
+        else:
+            _HUD_STATE_WRITE_SUPPRESSED += 1
+        _HUD_STATE_WRITE_STREAK += 1
 
 
 def read_hud_control(path: Path | None) -> dict[str, Any] | None:
@@ -1947,6 +1996,26 @@ def _short_card_label(card: dict[str, Any], fallback_idx: int) -> str:
     return name
 
 
+def _hand_signature_from_snapshot(snapshot: Mapping[str, Any] | None) -> str | None:
+    """Deterministic public hand signature (sorted short card tokens) for HUD."""
+    if not isinstance(snapshot, Mapping):
+        return None
+    hand = snapshot.get("hand")
+    if not isinstance(hand, (list, tuple)):
+        return ""
+    tokens: list[str] = []
+    for idx, card in enumerate(hand):
+        if not isinstance(card, Mapping):
+            continue
+        token = _short_card_label(dict(card), idx).strip()
+        if len(token) == 3 and token[:2] == "10":
+            token = "T" + token[2]
+        if token:
+            tokens.append(token)
+    tokens.sort()
+    return ",".join(tokens)
+
+
 def _item_display_name(items: list[dict[str, Any]], idx: int, fallback: str) -> str:
     if 0 <= idx < len(items):
         item = items[idx]
@@ -2891,6 +2960,9 @@ def _run_agent_locked(
     last_phase = "-"
     last_ante = 1
     last_round = 0
+    last_hands_left: int | None = None
+    last_hand_signature: str | None = None
+    last_state_key: str | None = None
     run_active = False
     run_win_logged = False
     verified_win_latched = False
@@ -2951,6 +3023,11 @@ def _run_agent_locked(
     last_heartbeat_tick_at = 0.0
     last_gamestate_poll_at = 0.0
 
+    def _set_hud_busy_status(value: str | None) -> None:
+        nonlocal hud_busy_status
+        with hud_lock:
+            hud_busy_status = value
+
     def _emit_hud(status: str, *, force: bool = False) -> None:
         nonlocal last_hud_compare_key, last_hud_write_at
         nonlocal hud_last_written_status, hud_latest_payload
@@ -2973,6 +3050,9 @@ def _run_agent_locked(
                 "phase": last_phase,
                 "ante": last_ante,
                 "round": last_round,
+                "hands_left": last_hands_left,
+                "hand_signature": last_hand_signature,
+                "state_key": last_state_key,
                 "wins": wins,
                 "losses": losses,
                 "auto_restart": auto_restart,
@@ -4452,6 +4532,15 @@ def _run_agent_locked(
             last_phase = str(summary.get("phase") or "-")
             last_ante = int(summary.get("ante") or 1)
             last_round = int(summary.get("round") or 0)
+            hands_left_raw = summary.get("hands_left")
+            if isinstance(hands_left_raw, (int, float)) and not isinstance(
+                hands_left_raw, bool
+            ):
+                last_hands_left = int(hands_left_raw)
+            else:
+                last_hands_left = None
+            last_hand_signature = _hand_signature_from_snapshot(snapshot)
+            last_state_key = _gamestate_fingerprint(snapshot)
             _anomaly_call(
                 "observe_public_state",
                 snapshot=snapshot,
@@ -4985,6 +5074,8 @@ def _run_agent_locked(
             pimc_ms = 0.0
             pimc_status = "-"
             overlap_pending = False
+            _set_hud_busy_status("THINKING")
+            _emit_hud("THINKING")
             try:
                 t_inf0 = time.perf_counter()
                 t_probe0 = time.perf_counter()
@@ -5338,6 +5429,7 @@ def _run_agent_locked(
                 exit_code = 1
                 break
 
+            _set_hud_busy_status(None)
             if overlap_pending:
                 _append_jsonl(
                     args.log_jsonl,
@@ -5712,7 +5804,7 @@ def _run_agent_locked(
                     else None
                 )
                 ui_retry_max_attempts = ui_retry_max_retries + 1
-                hud_busy_status = "ANIMATING"
+                _set_hud_busy_status("ANIMATING")
                 for cmd in exec_commands:
                     is_reorder_cmd = (
                         cmd.method == "rearrange"
@@ -5900,7 +5992,7 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                             break
-                hud_busy_status = None
+                _set_hud_busy_status(None)
                 action_rpc_ms = (time.perf_counter() - t_act0) * 1000.0
                 _anomaly_call(
                     "observe_step",
@@ -6324,7 +6416,7 @@ def _run_agent_locked(
                 pass
         raise
     finally:
-        hud_busy_status = None
+        _set_hud_busy_status(None)
         hud_stop_event.set()
         if hud_heartbeat_thread is not None:
             hud_heartbeat_thread.join(timeout=2.0)

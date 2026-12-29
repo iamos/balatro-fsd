@@ -563,12 +563,22 @@ local function state_auto_on(state, control, ctx)
     return false
 end
 
+local function has_explicit_dwell_flag(state)
+    if type(state) ~= "table" then return false end
+    if state.dwell_active == true or state.phase_dwell == true or state.dwell == true then
+        return true
+    end
+    if state.dwell_active == false or state.phase_dwell == false or state.dwell == false then
+        return false
+    end
+    return (tonumber(state.dwell_pad_ms) or 0) > 0
+end
+
 local function active_badge_key(state, pacing, busy)
     if busy then return "THINKING" end
-    local dwell_flag = state.dwell_active == true or state.phase_dwell == true
-        or state.dwell == true or (tonumber(state.dwell_pad_ms) or 0) > 0
-    if dwell_flag then return "DWELL" end
-    if pacing == "normal" then return "DWELL" end
+    -- DWELL reflects an explicit public dwell-wait signal only; pacing=normal
+    -- by itself is not a dwell wait and must not show the DWELL badge.
+    if has_explicit_dwell_flag(state) then return "DWELL" end
     return "PLAYING"
 end
 
@@ -1854,6 +1864,7 @@ end
 local function replace_file_atomic(tmp, target)
     local backup = target .. ".bak"
     local max_attempts = 3
+    local install_attempts = 3
     local last_err = nil
     for _ = 1, max_attempts do
         if not file_exists(target) and file_exists(backup) then
@@ -1862,6 +1873,8 @@ local function replace_file_atomic(tmp, target)
                 last_err = rerr
             end
         end
+        -- Direct rename succeeds on POSIX and on Windows Lua builds that allow
+        -- replacement; retry briefly without touching the destination first.
         local direct_ok, derr = safe_rename(tmp, target)
         if direct_ok then
             if file_exists(backup) then
@@ -1869,27 +1882,31 @@ local function replace_file_atomic(tmp, target)
             end
             return true, nil
         end
-        last_err = derr
+        last_err = derr or last_err
         if file_exists(target) then
             if file_exists(backup) then
                 pcall(os.remove, backup)
             end
-            if not file_exists(backup) then
-                local moved, merr = safe_rename(target, backup)
-                if moved then
-                    local placed, perr = safe_rename(tmp, target)
-                    if placed then
-                        pcall(os.remove, backup)
-                        return true, nil
-                    end
-                    last_err = perr or last_err
-                    local restored, rerr = safe_rename(backup, target)
-                    if not restored then
-                        last_err = rerr or last_err
-                    end
-                else
-                    last_err = merr or last_err
+            local moved, merr = safe_rename(target, backup)
+            if moved then
+                -- Minimize the missing-target window: retry installing tmp
+                -- immediately before considering a restore of the old target.
+                local placed, perr = false, nil
+                for _ = 1, install_attempts do
+                    placed, perr = safe_rename(tmp, target)
+                    if placed then break end
                 end
+                if placed then
+                    pcall(os.remove, backup)
+                    return true, nil
+                end
+                last_err = perr or last_err
+                local restored, rerr = safe_rename(backup, target)
+                if not restored then
+                    last_err = rerr or last_err
+                end
+            else
+                last_err = merr or last_err
             end
         end
     end
@@ -2085,10 +2102,16 @@ local function poll_state_file()
             end
         end
         if type(parsed) ~= "table" then
+            HUD._state_file_sig = nil
+            HUD._state_parsed_cache = nil
             if now < (HUD._launching_until_t or 0) then
                 HUD.state.status = "LAUNCHING..."
+            else
+                -- Missing/malformed state file must not retain the previous
+                -- badge/status; surface DISCONNECTED (or LAUNCHING) instead.
+                HUD.state.status = "DISCONNECTED"
             end
-            -- Keep last valid HUD state on missing/malformed/corrupt JSON.
+            HUD.state.updated_at = 0
             return
         end
         if fresh_read then
@@ -2167,9 +2190,15 @@ local function poll_state_file()
         if type(parsed.overlap_pimc_status) == "string" then
             HUD.state.overlap_pimc_status = parsed.overlap_pimc_status
         end
-        HUD.state.dwell_active = normalize_bool_value(
-            parsed.dwell_active or parsed.phase_dwell or parsed.dwell
-        )
+        local dwell_active_raw = parsed.dwell_active
+        if dwell_active_raw == nil then
+            if parsed.phase_dwell ~= nil then
+                dwell_active_raw = parsed.phase_dwell
+            elseif parsed.dwell ~= nil then
+                dwell_active_raw = parsed.dwell
+            end
+        end
+        HUD.state.dwell_active = normalize_bool_value(dwell_active_raw)
         HUD.state.dwell_pad_ms = finite_number(parsed.dwell_pad_ms, nil, 0, 1000000)
         HUD.state.state_source = nil
         if type(parsed.state_source) == "string" then
@@ -2468,7 +2497,7 @@ local function button_specs(compact)
     return {
         {
             key = "f6",
-            label = "[F6] " .. (pacing == "turbo" and "Turbo" or "Normal"),
+            label = "[F6] Pace:" .. (pacing == "turbo" and "Turbo" or "Normal"),
             active = true,
             mode = pacing,
             color = pacing == "turbo" and { 0.98, 0.62, 0.20 } or { 0.26, 0.60, 0.95 },
@@ -2615,7 +2644,7 @@ local function build_display_lines()
         infer_str
     )
     local source_line = string.format("Source %s  ·  %s", source_name, overlap_str)
-    local shortcuts = "[F6] Mode  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
+    local shortcuts = "[F6] Pace  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
     local overlap_short = tostring(overlap_str):gsub("Overlap PIMC ", "")
     local compact_txt = string.format(
         "%s  |  %s  |  %s  |  %s %s  |  %s %s",

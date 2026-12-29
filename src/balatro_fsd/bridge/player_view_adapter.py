@@ -188,6 +188,7 @@ FSD_META_KEYS = (
     "joker_cards_n",
     "round_eval_ready",
     "terminal_state",
+    "inactive_phase",
 )
 
 

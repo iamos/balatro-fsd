@@ -1454,6 +1454,15 @@ local TERMINAL_STATE_NAMES = {
     GAME_WON = true,
 }
 
+-- Public non-run states (main menu / splash) are not part of the canonical
+-- PhaseKind vocabulary, so the PlayerView `phase` field stays schema-safe
+-- (last active phase / default) while `fsd_meta.inactive_phase` carries the
+-- explicit menu/splash signal for LiveStateSource and the agent.
+local INACTIVE_PHASE_BY_STATE = {
+    MENU = "menu",
+    SPLASH = "splash",
+}
+
 local function resolve_state_name(g)
     local state_name = nil
     if is_table(g) and is_table(g.STATES) then
@@ -1484,6 +1493,22 @@ local function is_terminal_state(g, state_name)
     return type(g.STATE) == "string" and g.STATE:upper() == upper
 end
 
+local function resolve_inactive_phase(g)
+    if not is_table(g) then
+        return nil
+    end
+    local state_name = resolve_state_name(g)
+    if type(state_name) ~= "string" then
+        return nil
+    end
+    local upper = state_name:upper()
+    if TERMINAL_STATE_NAMES[upper] then
+        return nil
+    end
+    return INACTIVE_PHASE_BY_STATE[upper]
+end
+E._resolve_inactive_phase = resolve_inactive_phase
+
 -- Only the real terminal GoLatro states (GAME_OVER / GAME_WON) may ever emit
 -- phase="game_over". Transient hand/round/tarot states (HAND_PLAYED,
 -- DRAW_TO_HAND, NEW_ROUND, PLAY_TAROT, ...), MENU, UNKNOWN and any unrecognized
@@ -1501,6 +1526,7 @@ local function current_phase(g)
     end
     local state_name = resolve_state_name(g)
     local phase = nil
+    local inactive = resolve_inactive_phase(g)
     if is_terminal_state(g, state_name) then
         phase = "game_over"
     else
@@ -1516,7 +1542,9 @@ local function current_phase(g)
             phase = E._last_non_terminal_phase or DEFAULT_ACTIVE_PHASE
         end
     end
-    if phase ~= "game_over" then
+    -- Menu/splash are non-run states: keep the schema-safe phase field but do
+    -- not let them overwrite the last known active run phase.
+    if phase ~= "game_over" and inactive == nil then
         E._last_non_terminal_phase = phase
     end
     E._phase_cache_states = g.STATES
@@ -1757,6 +1785,11 @@ local function inspect_readiness(g, phase)
                 result[k] = v
             end
         end
+    end
+    if resolve_inactive_phase(g) ~= nil then
+        result.phase_ready = false
+        result.anim_idle = false
+        result.round_eval_ready = false
     end
     return result
 end
@@ -2952,6 +2985,11 @@ local function build_fsd_meta(g, phase, now)
     meta.joker_cards_n = finite_or(readiness.joker_cards_n, 0)
     meta.round_eval_ready = readiness.round_eval_ready == true
     meta.terminal_state = phase == "game_over"
+    local inactive = nil
+    if phase ~= "game_over" then
+        inactive = resolve_inactive_phase(g)
+    end
+    meta.inactive_phase = inactive ~= nil and inactive or JSON_NULL
     return meta
 end
 
