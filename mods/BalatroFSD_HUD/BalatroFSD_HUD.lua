@@ -317,6 +317,22 @@ local function thinking_dots_label(now_s)
 end
 HUD._thinking_dots_label = thinking_dots_label
 
+local THINKING_DOT_PULSE_MIN_ALPHA = 0.35
+local THINKING_DOT_PULSE_SPEED = 6.0
+
+-- Smooth sinusoidal alpha pulse for the left status dot during THINKING.
+-- Geometry is unaffected (alpha-only), so center text / Eval Bar never shift.
+local function thinking_dot_pulse_alpha(now_s, active)
+    if active == false then
+        return 1.0
+    end
+    local t = tonumber(now_s) or 0
+    local wave = 0.5 + 0.5 * math.sin(t * THINKING_DOT_PULSE_SPEED)
+    return THINKING_DOT_PULSE_MIN_ALPHA
+        + (1.0 - THINKING_DOT_PULSE_MIN_ALPHA) * wave
+end
+HUD._thinking_dot_pulse_alpha = thinking_dot_pulse_alpha
+
 local function delta_flash_alpha(flash_t)
     local ft = tonumber(flash_t) or 0
     if ft <= 0 then
@@ -4064,17 +4080,50 @@ end
 HUD._win_bar_color = win_bar_color
 
 local BUTTON_GAP = 6
-local BUTTON_PAD_X = 6
+local BUTTON_PAD_X = 8
 local MINI_BAR_H = 26
 local MINI_BAR_Y = 2
 local MINI_PAD_X = 8
-local MINI_BTN_PAD_X = 5
-local MINI_BTN_GAP = 4
+local MINI_BTN_PAD_X = 7
+local MINI_BTN_GAP = 6
+local MINI_BADGE_GAP = 6
 local MINI_SEP_GAP = 6
 local MINI_TIGHT_PAD_X = 4
-local MINI_TIGHT_BTN_PAD_X = 3
-local MINI_TIGHT_BTN_GAP = 2
+local MINI_TIGHT_BTN_PAD_X = 5
+local MINI_TIGHT_BTN_GAP = 3
 local MINI_TIGHT_SEP_GAP = 4
+local MINI_EVAL_W = 40
+local MINI_EVAL_GAP = 4
+local STATUS_BADGE_MAX_LABEL = "DISCONNECTED"
+local WIN_LABEL_MAX_STRING = "Win 100%"
+
+-- Deterministic fixed-width reservation for the left status pill text so
+-- status label changes (PLAYING/THINKING/DWELL/...) never shift [F5].
+local function status_badge_reserved_text_width(font)
+    return text_width(font, STATUS_BADGE_MAX_LABEL)
+end
+HUD._status_badge_reserved_text_width = status_badge_reserved_text_width
+HUD._STATUS_BADGE_MAX_LABEL = STATUS_BADGE_MAX_LABEL
+
+-- Deterministic fixed-width reservation for the center `Win XX%` numeric area
+-- based on the widest possible label (`Win 100%`) so digits/`--` never shift
+-- the separator `|` or the action text x coordinate.
+local function format_fixed_win_label(font, pwin_token)
+    local base = "Win " .. tostring(pwin_token or "--")
+    local max_w = text_width(font, WIN_LABEL_MAX_STRING)
+    local cur_w = text_width(font, base)
+    if cur_w >= max_w then
+        return base
+    end
+    local space_w = text_width(font, " ")
+    if space_w <= 0 then
+        return base
+    end
+    local pad_n = math.max(0, math.ceil((max_w - cur_w) / space_w))
+    return base .. string.rep(" ", pad_n)
+end
+HUD._format_fixed_win_label = format_fixed_win_label
+HUD._WIN_LABEL_MAX_STRING = WIN_LABEL_MAX_STRING
 
 local function clip_text_to_width(font, s, max_w)
     local str = tostring(s or "")
@@ -4641,32 +4690,35 @@ local function draw_hud()
             local dot_gap = 5
             local badge_text = status
             local badge_pad = 10
-            local status_w = dot_d + dot_gap + text_width(prev_font, badge_text) + badge_pad
+            local reserved_status_text_w = status_badge_reserved_text_width(prev_font)
+            local status_w = dot_d + dot_gap + reserved_status_text_w + badge_pad
             local left_btn_w = measure_button_specs(left_specs, prev_font, b_pad_x, b_gap)
             local right_btns_w = measure_button_specs(right_specs, prev_font, b_pad_x, b_gap)
-            local min_lr = m_pad_x * 2 + status_w + b_gap + left_btn_w + z_gap + right_btns_w
+            local badge_gap = MINI_BADGE_GAP
+            local min_lr = m_pad_x * 2 + status_w + badge_gap + left_btn_w + z_gap + right_btns_w
+            local min_center_w = MINI_EVAL_W + MINI_EVAL_GAP + 80
 
-            if min_lr > w then
+            if min_lr > w or (min_lr + min_center_w + z_gap) > w then
                 m_pad_x = MINI_TIGHT_PAD_X
                 b_pad_x = MINI_TIGHT_BTN_PAD_X
                 b_gap = MINI_TIGHT_BTN_GAP
                 z_gap = 4
                 badge_pad = 6
-                status_w = dot_d + dot_gap + text_width(prev_font, badge_text) + badge_pad
+                status_w = dot_d + dot_gap + reserved_status_text_w + badge_pad
                 left_btn_w = measure_button_specs(left_specs, prev_font, b_pad_x, b_gap)
                 right_btns_w = measure_button_specs(right_specs, prev_font, b_pad_x, b_gap)
-                min_lr = m_pad_x * 2 + status_w + b_gap + left_btn_w + z_gap + right_btns_w
+                min_lr = m_pad_x * 2 + status_w + badge_gap + left_btn_w + z_gap + right_btns_w
             end
 
             local show_badge_text = true
             local left_budget = left_btn_w
             local right_budget = right_btns_w
-            if min_lr > w then
+            if min_lr > w or (min_lr + min_center_w + z_gap) > w then
                 -- Extreme narrow fallback: collapse badge text to dot-only first,
                 -- then scale buttons proportionally so Left & Right never overlap.
                 show_badge_text = false
                 status_w = dot_d + 2
-                local avail_btns = math.max(0, w - m_pad_x * 2 - status_w - b_gap - z_gap)
+                local avail_btns = math.max(0, w - m_pad_x * 2 - status_w - badge_gap - z_gap)
                 local total_btns = left_btn_w + right_btns_w
                 if total_btns > 0 and avail_btns < total_btns then
                     local ratio = avail_btns / total_btns
@@ -4676,13 +4728,19 @@ local function draw_hud()
             end
 
             -- Build Center Live Info text: Win XX% | <top-1> [(2nd: <cand2>)]
+            -- Win numeric area is fixed-width (max string `Win 100%`) so digit
+            -- changes never shift separator `|` or action text x position.
+            -- THINKING progress is conveyed by the pulsing left status dot only;
+            -- no duplicate trailing THINKING dots are appended to center text.
+            local fixed_win_label = format_fixed_win_label(prev_font, pwin_str)
             local center_base
             local center_with_c2 = nil
             if eval.reset_run then
-                center_base = "Win -- | " .. sanitize_display_text(eval.guidance, "Agent offline")
+                center_base = format_fixed_win_label(prev_font, "--") .. "| "
+                    .. sanitize_display_text(eval.guidance, "Agent offline")
             elseif use_sticky then
                 local top1_label = eff_action_label
-                center_base = "Win " .. pwin_str .. " | " .. top1_label .. " " .. thinking_cue
+                center_base = fixed_win_label .. "| " .. top1_label
                 local c2_label = nil
                 for i = 1, math.min(3, #eff_candidates) do
                     local c = eff_candidates[i]
@@ -4695,14 +4753,15 @@ local function draw_hud()
                     end
                 end
                 if c2_label and #c2_label > 0 then
-                    center_with_c2 = "Win " .. pwin_str .. " | " .. top1_label
-                        .. " (2nd: " .. c2_label .. ") " .. thinking_cue
+                    center_with_c2 = fixed_win_label .. "| " .. top1_label
+                        .. " (2nd: " .. c2_label .. ")"
                 end
             elseif eval.clear then
-                center_base = "Win " .. pwin_str .. " | " .. sanitize_display_text(eval.guidance, "Analyzing...")
+                center_base = fixed_win_label .. "| "
+                    .. sanitize_display_text(eval.guidance, "Analyzing...")
             else
                 local top1_label = eff_action_label ~= "" and eff_action_label or "-"
-                center_base = "Win " .. pwin_str .. " | " .. top1_label
+                center_base = fixed_win_label .. "| " .. top1_label
                 local c2_label = nil
                 for i = 1, math.min(3, #eff_candidates) do
                     local c = eff_candidates[i]
@@ -4723,9 +4782,11 @@ local function draw_hud()
                 m_pad_x = m_pad_x,
                 b_pad_x = b_pad_x,
                 b_gap = b_gap,
+                badge_gap = badge_gap,
                 z_gap = z_gap,
                 dot_d = dot_d,
                 dot_gap = dot_gap,
+                dot_alpha = thinking_dot_pulse_alpha(now_s, badge.key == "THINKING"),
                 badge_text = badge_text,
                 badge_pad = badge_pad,
                 show_badge_text = show_badge_text,
@@ -4734,6 +4795,8 @@ local function draw_hud()
                 right_specs = right_specs,
                 left_budget = left_budget,
                 right_budget = right_budget,
+                eval_w = MINI_EVAL_W,
+                eval_gap = MINI_EVAL_GAP,
                 center_base = center_base,
                 center_with_c2 = center_with_c2,
             }
@@ -4806,7 +4869,7 @@ local function draw_hud()
                 lg.rectangle("line", lx, pill_y, mini_cfg.status_w, pill_h, 5, 5)
                 local dot_cx = lx + mini_cfg.badge_pad * 0.5 + mini_cfg.dot_d * 0.5
                 local dot_cy = y + h * 0.5
-                lg.setColor(sr, sg, sb, 1.0)
+                lg.setColor(sr, sg, sb, mini_cfg.dot_alpha or 1.0)
                 if type(lg.circle) == "function" then
                     lg.circle("fill", dot_cx, dot_cy, mini_cfg.dot_d * 0.5)
                 end
@@ -4819,12 +4882,12 @@ local function draw_hud()
             else
                 local dot_cx = lx + mini_cfg.dot_d * 0.5
                 local dot_cy = y + h * 0.5
-                lg.setColor(sr, sg, sb, 1.0)
+                lg.setColor(sr, sg, sb, mini_cfg.dot_alpha or 1.0)
                 if type(lg.circle) == "function" then
                     lg.circle("fill", dot_cx, dot_cy, mini_cfg.dot_d * 0.5)
                 end
             end
-            lx = lx + mini_cfg.status_w + mini_cfg.b_gap
+            lx = lx + mini_cfg.status_w + mini_cfg.badge_gap
 
             local left_rects = draw_button_row(
                 lg,
@@ -4859,12 +4922,16 @@ local function draw_hud()
                 mini_cfg.right_budget
             )
 
-            -- CENTER ZONE: optional inline win-rate gauge + Win XX% | <action> + optional Δ flash
+            -- CENTER ZONE: fixed-x inline win-rate gauge + Win XX% | <action> + optional Δ flash.
+            -- All x anchors are pinned to the fixed left layout (gauge at center_x,
+            -- text at center_x + eval_w + eval_gap); content width never re-centers
+            -- or shifts the Eval Bar / Win% / action text horizontally.
             local center_x = left_end + mini_cfg.z_gap
             local center_right = right_start - mini_cfg.z_gap
             local center_avail_w = center_right - center_x
-            if center_avail_w > 12 then
-                local gauge_gap = 6
+            local eval_w = mini_cfg.eval_w
+            local eval_gap = mini_cfg.eval_gap
+            if center_avail_w > eval_w + eval_gap then
                 local delta_gap = 5
                 local base_text_w = text_width(prev_font, mini_cfg.center_base)
                 local c2_text_w = mini_cfg.center_with_c2
@@ -4874,17 +4941,8 @@ local function draw_hud()
                     and text_width(prev_font, delta_str)
                     or 0
 
-                -- Prefer keeping base text readable, then fit inline gauge (48..96px)
-                -- and optional delta flash; gracefully fall back to numeric-only
-                -- or ellipsized text when narrow.
-                local gauge_w = 0
-                local spare_for_gauge = center_avail_w - base_text_w - gauge_gap
-                if spare_for_gauge >= 48 then
-                    gauge_w = math.min(96, spare_for_gauge)
-                end
-
-                local text_avail_w = center_avail_w
-                    - ((gauge_w > 0) and (gauge_w + gauge_gap) or 0)
+                local text_x = center_x + eval_w + eval_gap
+                local text_avail_w = center_right - text_x
 
                 local delta_w = 0
                 if raw_delta_w > 0 and (text_avail_w - raw_delta_w - delta_gap) >= base_text_w then
@@ -4898,25 +4956,19 @@ local function draw_hud()
                 end
                 local center_text = ellipsize_text_to_width(prev_font, candidate, text_avail_w)
                 local draw_w = (#center_text > 0) and text_width(prev_font, center_text) or 0
-                local total_content_w = draw_w
-                    + ((gauge_w > 0) and (gauge_w + gauge_gap) or 0)
-                    + ((delta_w > 0) and (delta_w + delta_gap) or 0)
-                local cursor_x = center_x + math.max(0, (center_avail_w - total_content_w) * 0.5)
+                local cursor_x = text_x
 
-                if gauge_w > 0 then
-                    local gauge_h = math.min(16, math.max(10, h - 10))
-                    local gauge_y = y + (h - gauge_h) * 0.5
-                    lg.setColor(0.18, 0.23, 0.31, 0.95)
-                    lg.rectangle("fill", cursor_x, gauge_y, gauge_w, gauge_h, 3, 3)
-                    if type(bar_pwin) == "number" then
-                        local frac = math.max(0, math.min(1, bar_pwin))
-                        local fill_w = gauge_w * frac
-                        if fill_w > 0 then
-                            lg.setColor(wr, wg, wb, 0.95)
-                            lg.rectangle("fill", cursor_x, gauge_y, fill_w, gauge_h, 3, 3)
-                        end
+                local gauge_h = math.min(16, math.max(10, h - 10))
+                local gauge_y = y + (h - gauge_h) * 0.5
+                lg.setColor(0.18, 0.23, 0.31, 0.95)
+                lg.rectangle("fill", center_x, gauge_y, eval_w, gauge_h, 3, 3)
+                if type(bar_pwin) == "number" then
+                    local frac = math.max(0, math.min(1, bar_pwin))
+                    local fill_w = eval_w * frac
+                    if fill_w > 0 then
+                        lg.setColor(wr, wg, wb, 0.95)
+                        lg.rectangle("fill", center_x, gauge_y, fill_w, gauge_h, 3, 3)
                     end
-                    cursor_x = cursor_x + gauge_w + gauge_gap
                 end
 
                 if #center_text > 0 then
