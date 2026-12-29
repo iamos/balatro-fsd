@@ -24,7 +24,6 @@ import argparse
 import importlib.util
 import json
 import math
-import os
 import re
 import statistics
 import sys
@@ -54,6 +53,7 @@ from balatro_fsd.training.segment_runner import (  # noqa: E402
     run_train_segment,
     summary_from_eval_json,
 )
+from balatro_fsd.util.atomic_io import atomic_write_text  # noqa: E402
 
 DEFAULT_START_SEGMENT = 2
 DEFAULT_END_SEGMENT = 10
@@ -1860,12 +1860,7 @@ def write_steering_report_txt(report_path: Path | str, progress: dict[str, Any])
             f"  seg{int(s.get('segment', 0)):>2d}: L0..L3_e90={le} qro_e90={qro_e90} mod_upd=[{mu_txt}]{sk_txt}{ev_d_txt}"
         )
     lines.append("")
-    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
-    with tmp.open("w", encoding="utf-8") as fh:
-        fh.write("\n".join(lines))
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, target)
+    atomic_write_text(target, "\n".join(lines), use_mkstemp=False, fsync_dir=False)
 
 
 _PRESET_HANDLED_KEYS: frozenset[str] = frozenset(

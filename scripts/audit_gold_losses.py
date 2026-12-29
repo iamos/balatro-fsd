@@ -84,6 +84,7 @@ from balatro_fsd.training.token_online import (
     sample_pointer_policy,
     slice_token_inputs_for_model,
 )
+from balatro_fsd.util.json_safe import json_safe_rounded
 
 NUM_MACRO_ACTIONS = 36
 # Mirror Rust action_map.rs::MAX_SHOP_REROLLS_SAFETY_BOUND (artificial 3-reroll cap removed).
@@ -199,21 +200,7 @@ def _round(value: Any, digits: int = 4) -> float | None:
 
 
 def _json_safe(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return _json_safe(value.tolist())
-    if isinstance(value, (np.bool_,)):
-        return bool(value)
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        return _round(value, 6)
-    if isinstance(value, float):
-        return _round(value, 6) if math.isfinite(value) else None
-    return value
+    return json_safe_rounded(value, digits=6, numpy=np)
 
 
 def load_token_model(

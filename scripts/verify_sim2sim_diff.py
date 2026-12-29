@@ -37,10 +37,12 @@ from balatro_fsd.bridge.player_view_adapter import (  # noqa: E402
     normalize_mask_dict,
     normalize_snapshot_dict,
 )
+from balatro_fsd.bridge.protocol import (  # noqa: E402
+    parse_json_strict,
+    reject_json_constant,
+)
 
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+_reject_json_constant = reject_json_constant
 
 
 def _display_path(path: str | Path) -> str:
@@ -58,12 +60,12 @@ def _load_json_payload(path: str | Path) -> Any:
     except UnicodeDecodeError as exc:
         raise ValueError(f"{_display_path(path)}: not valid UTF-8") from exc
     try:
-        return json.loads(text, parse_constant=_reject_json_constant)
+        return parse_json_strict(text)
     except (json.JSONDecodeError, ValueError) as first_exc:
         lines = [line.strip() for line in text.splitlines() if line.strip()]
         if lines:
             try:
-                return json.loads(lines[-1], parse_constant=_reject_json_constant)
+                return parse_json_strict(lines[-1])
             except (json.JSONDecodeError, ValueError) as exc:
                 raise ValueError(
                     f"{_display_path(path)}: invalid JSON: {exc}"

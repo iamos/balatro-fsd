@@ -45,6 +45,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from balatro_fsd.util.json_safe import json_safe_basic as _json_safe
+
 DEFAULT_LIVE_LOG_DIR = Path("artifacts") / "live_logs"
 LIVE_LOG_PREFIX = "live_run_"
 LIVE_LOG_SUFFIX = ".jsonl"
@@ -89,23 +91,6 @@ SESSION_START_FIELDS = (
 def utc_timestamp() -> str:
     """Return the canonical UTC ISO-8601 timestamp used by agent logs."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _json_safe(value: Any) -> Any:
-    """Convert *value* into a JSON-serializable structure without raising."""
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, Path):
-        return str(value)
-    if isinstance(value, Mapping):
-        return {str(key): _json_safe(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        return [_json_safe(item) for item in value]
-    return str(value)
 
 
 def summarize_jokers(jokers: Any) -> list[dict[str, Any]]:

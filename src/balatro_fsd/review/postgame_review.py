@@ -86,7 +86,12 @@ from balatro_fsd.training.token_encoder import (
     NUM_CAT_FIELDS,
     PHYSICS_SUMMARY_DIM,
 )
+from balatro_fsd.strategy.mask_math import (
+    masked_log_softmax_1d as _masked_log_softmax_1d,
+    masked_log_softmax_rows as _masked_log_softmax_rows,
+)
 from balatro_fsd.training.vocab import BOSS_BLIND_KEYS
+from balatro_fsd.util.json_safe import json_safe_rounded
 
 # ---------------------------------------------------------------------------
 # Strict benchmark isolation: EXIT_TRAIN_0..1999 only.
@@ -870,48 +875,6 @@ class CandidateSpec:
     action: PointerAction
     policy_logp: float | None = None
     is_original: bool = False
-
-
-def _masked_log_softmax_1d(logits: Any, mask: Any) -> Any:
-    x = np.asarray(logits, dtype=np.float64)
-    m = np.asarray(mask, dtype=bool)
-    if x.shape != m.shape:
-        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
-    out = np.full(x.shape, -math.inf, dtype=np.float64)
-    if not np.any(m):
-        return out
-    valid = x[m]
-    vmax = float(np.max(valid))
-    if not math.isfinite(vmax):
-        out[m] = -math.inf
-        return out
-    exps = np.exp(valid - vmax)
-    lse = vmax + math.log(float(np.sum(exps)))
-    out[m] = valid - lse
-    return out
-
-
-def _masked_log_softmax_rows(logits: Any, mask: Any) -> Any:
-    x = np.asarray(logits, dtype=np.float64)
-    m = np.asarray(mask, dtype=bool)
-    if x.shape != m.shape:
-        raise ValueError(f"logits/mask shape mismatch: {x.shape} vs {m.shape}")
-    out = np.full(x.shape, -math.inf, dtype=np.float64)
-    for row in range(x.shape[0]):
-        xr = x[row]
-        mr = m[row]
-        if not np.any(mr):
-            continue
-        valid = xr[mr]
-        vmax = float(np.max(valid))
-        if not math.isfinite(vmax):
-            # Preserve the exact all -inf safety behavior for NaN/Inf logits.
-            out[row, mr] = -math.inf
-            continue
-        exps = np.exp(valid - vmax)
-        lse = vmax + math.log(float(np.sum(exps)))
-        out[row, mr] = valid - lse
-    return out
 
 
 def _decode_action_type_mask(action_type_mask: int) -> Any:
@@ -9651,25 +9614,7 @@ def _round_or_none(value: Any, digits: int = 6) -> float | None:
 
 
 def _json_safe(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if np is not None and isinstance(value, np.ndarray):
-        return _json_safe(value.tolist())
-    if np is not None and isinstance(value, (np.bool_,)):
-        return bool(value)
-    if np is not None and isinstance(value, (np.integer,)):
-        return int(value)
-    if np is not None and isinstance(value, (np.floating,)):
-        value = float(value)
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            return None
-        return round(value, 6)
-    if isinstance(value, str):
-        return _scrub_text(value)
-    return value
+    return json_safe_rounded(value, digits=6, numpy=np, scrub_text=_scrub_text)
 
 
 def _empty_category_stats() -> dict[str, Any]:

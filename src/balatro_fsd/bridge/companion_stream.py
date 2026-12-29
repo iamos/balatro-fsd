@@ -17,10 +17,8 @@ import copy
 import dataclasses
 import ipaddress
 import json
-import os
 import select
 import socket
-import tempfile
 import time
 from collections import deque
 from collections.abc import Iterator, Mapping
@@ -28,10 +26,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-PLAYER_VIEW_FORMAT = "jackdaw.player_view/1"
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 47830
-DEFAULT_MAX_LINE_BYTES = 1024 * 1024
+from balatro_fsd.bridge.protocol import (
+    DEFAULT_EXPORTER_HOST,
+    DEFAULT_EXPORTER_PORT,
+    DEFAULT_MAX_LINE_BYTES,
+    PLAYER_VIEW_FORMAT,
+    parse_json_strict,
+    reject_json_constant,
+)
+from balatro_fsd.util.atomic_io import atomic_write_json
+
+DEFAULT_HOST = DEFAULT_EXPORTER_HOST
+DEFAULT_PORT = DEFAULT_EXPORTER_PORT
+_reject_json_constant = reject_json_constant
 
 
 class CompanionStreamError(RuntimeError):
@@ -40,10 +47,6 @@ class CompanionStreamError(RuntimeError):
 
 class CompanionStreamProtocolError(CompanionStreamError):
     """Malformed/oversized/non-PlayerView NDJSON line."""
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant not allowed: {token}")
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -140,7 +143,7 @@ def decode_player_view_line(
     if not text:
         raise CompanionStreamProtocolError("empty NDJSON line")
     try:
-        payload = json.loads(text, parse_constant=_reject_json_constant)
+        payload = parse_json_strict(text)
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise CompanionStreamProtocolError(f"invalid JSON: {exc}") from exc
     if not isinstance(payload, Mapping):
@@ -174,34 +177,17 @@ def write_atomic_json(
     indent: int | None = None,
 ) -> Path:
     """Write JSON atomically: temp file in same directory, fsync, os.replace."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(
+    return atomic_write_json(
+        path,
         payload,
         indent=indent,
         separators=(",", ":") if indent is None else None,
         ensure_ascii=False,
         allow_nan=False,
+        trailing_newline=indent is None,
+        use_mkstemp=True,
+        fsync_dir=False,
     )
-    if indent is None:
-        text += "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return target
 
 
 class AtomicJsonFallbackReader:
@@ -261,7 +247,7 @@ class AtomicJsonFallbackReader:
             return None
         try:
             text = raw.decode("utf-8")
-            payload = json.loads(text, parse_constant=_reject_json_constant)
+            payload = parse_json_strict(text)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
             self._clear_cache()
             self.last_error = f"fallback JSON error: {exc}"

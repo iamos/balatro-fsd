@@ -30,7 +30,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_SET
+from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_SET as CENTER_KEY_TO_SET
+from balatro_fsd.bridge.protocol import (
+    SCHEMA_VERSION,
+    parse_json_strict,
+    reject_json_constant,
+)
+from balatro_fsd.bridge.protocol import as_list as _as_list
+from balatro_fsd.bridge.protocol import as_mapping as _as_mapping
+from balatro_fsd.bridge.protocol import to_bool as _to_bool
+from balatro_fsd.bridge.protocol import to_float as _to_float
+from balatro_fsd.bridge.protocol import to_int as _to_int
+from balatro_fsd.bridge.protocol import to_str as _to_str
 from balatro_fsd.card_targets import (
     CONSUMABLE_CARD_TARGET_REQUIREMENTS,
     PACK_CARD_TARGET_REQUIREMENTS,
@@ -38,27 +49,31 @@ from balatro_fsd.card_targets import (
     card_target_requirement,
     has_valid_target_selection,
 )
+from balatro_fsd.strategy.mask_math import safe_choice_index_set as _safe_choice_index_set
+from balatro_fsd.strategy.mask_math import safe_mask_int_list as _safe_mask_int_list
+from balatro_fsd.strategy.mask_math import safe_mask_int_set as _safe_mask_int_set
+from balatro_fsd.strategy.physics_formulas import (
+    ALWAYS_USABLE_CONSUMABLES,
+    POKER_HAND_NAMES,
+    TARGET_LESS_HAND_CONSUMABLES,
+)
+from balatro_fsd.strategy.physics_formulas import (
+    EDITION_ARITHMETIC_BONUS as _EDITION_ARITHMETIC_BONUS,
+)
+from balatro_fsd.strategy.physics_formulas import EDITION_ORDER as _EDITION_ORDER
+from balatro_fsd.strategy.physics_formulas import ENHANCEMENT_ORDER as _ENHANCEMENT_FIELD_ORDER
+from balatro_fsd.strategy.physics_formulas import IS_SCALING_JOKER_KEYS as _IS_SCALING_JOKER_KEYS
+from balatro_fsd.strategy.physics_formulas import PLANET_CONSUMABLES as PLANET_CONSUMABLES
+from balatro_fsd.strategy.physics_formulas import RANK_NOMINAL_CHIPS as _RANK_NOMINAL_CHIPS
+from balatro_fsd.strategy.physics_formulas import SEAL_ORDER as _SEAL_ORDER
+from balatro_fsd.strategy.physics_formulas import joker_editionless as _joker_editionless
+from balatro_fsd.util.json_safe import json_safe_public as _public_json_value
 
-SCHEMA_VERSION = "1.0.0"
+_reject_json_constant = reject_json_constant
 
 # ---------------------------------------------------------------------------
 # Canonical public constants (mirrors src/balatro_fsd/schema.py / training vocab)
 # ---------------------------------------------------------------------------
-
-POKER_HAND_NAMES: tuple[str, ...] = (
-    "Flush Five",
-    "Flush House",
-    "Five of a Kind",
-    "Straight Flush",
-    "Four of a Kind",
-    "Full House",
-    "Flush",
-    "Straight",
-    "Three of a Kind",
-    "Two Pair",
-    "Pair",
-    "High Card",
-)
 
 DECK_NAME_TO_KEY: dict[str, str] = {
     "RED": "b_red",
@@ -341,21 +356,6 @@ _RANK_INDEX: dict[str, int] = {
     "King": 11,
     "Ace": 12,
 }
-_RANK_NOMINAL_CHIPS: dict[str, float] = {
-    "2": 2.0,
-    "3": 3.0,
-    "4": 4.0,
-    "5": 5.0,
-    "6": 6.0,
-    "7": 7.0,
-    "8": 8.0,
-    "9": 9.0,
-    "10": 10.0,
-    "Jack": 10.0,
-    "Queen": 10.0,
-    "King": 10.0,
-    "Ace": 11.0,
-}
 _SUIT_LETTER_TO_NAME: dict[str, str] = {
     "H": "Hearts",
     "D": "Diamonds",
@@ -372,16 +372,6 @@ _SUIT_NAME_TO_INDEX: dict[str, int] = {
     "Clubs": 2,
     "Spades": 3,
 }
-_ENHANCEMENT_FIELD_ORDER: tuple[str, ...] = (
-    "m_bonus",
-    "m_mult",
-    "m_wild",
-    "m_glass",
-    "m_steel",
-    "m_stone",
-    "m_gold",
-    "m_lucky",
-)
 _ENHANCEMENT_ALIASES: dict[str, str] = {
     "BONUS": "m_bonus",
     "MULT": "m_mult",
@@ -399,14 +389,6 @@ _ENHANCEMENT_ALIASES: dict[str, str] = {
     "m_stone": "m_stone",
     "m_gold": "m_gold",
     "m_lucky": "m_lucky",
-}
-_EDITION_ORDER: tuple[str, ...] = ("foil", "holo", "polychrome", "negative")
-# Public edition score effects (mirrors the game center table e_* config.extra).
-_EDITION_ARITHMETIC_BONUS: dict[str, tuple[float, float, float]] = {
-    "foil": (50.0, 0.0, 1.0),
-    "holo": (0.0, 10.0, 1.0),
-    "polychrome": (0.0, 0.0, 1.5),
-    "negative": (0.0, 0.0, 1.0),
 }
 JOKER_ARITHMETIC_CATEGORY_CHIPS = "chips"
 JOKER_ARITHMETIC_CATEGORY_MULT = "mult"
@@ -637,46 +619,6 @@ _PUBLIC_JOKER_ABILITY_CONFIG: dict[str, dict[str, Any]] = {'j_joker': {'mult': 4
  'j_triboulet': {'extra': 2.0},
  'j_yorick': {'extra': {'discards': 23.0, 'xmult': 1.0}}}
 
-_IS_SCALING_JOKER_KEYS: frozenset[str] = frozenset(
-    {
-        "j_green_joker",
-        "j_ride_the_bus",
-        "j_red_card",
-        "j_square",
-        "j_runner",
-        "j_ice_cream",
-        "j_constellation",
-        "j_hologram",
-        "j_vampire",
-        "j_obelisk",
-        "j_lucky_cat",
-        "j_campfire",
-        "j_madness",
-        "j_ceremonial",
-        "j_trousers",
-        "j_flash",
-        "j_fortune_teller",
-        "j_castle",
-        "j_wee",
-        "j_hiker",
-        "j_rocket",
-        "j_caino",
-        "j_yorick",
-        "j_glass",
-        "j_steel_joker",
-        "j_stone",
-        "j_bull",
-        "j_bootstraps",
-        "j_swashbuckler",
-        "j_erosion",
-        "j_throwback",
-        "j_hit_the_road",
-        "j_stencil",
-        "j_blue_joker",
-        "j_supernova",
-        "j_egg",
-    }
-)
 # Keys whose public "Currently ..." UI effect reflects a value mutated in
 # card.ability (and therefore visible to extract_joker_functional_stats).
 _PUBLIC_JOKER_EFFECT_CHANNELS: dict[str, str] = {
@@ -841,7 +783,6 @@ _EDITION_ALIASES: dict[str, str] = {
     "polychrome": "polychrome",
     "negative": "negative",
 }
-_SEAL_ORDER: tuple[str, ...] = ("red", "blue", "purple", "gold")
 _SEAL_ALIASES: dict[str, str] = {
     "RED": "red",
     "BLUE": "blue",
@@ -980,29 +921,6 @@ PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = PACK_CARD_TARGET_REQUIREM
 # Consumables with no max_highlighted that still fail `can_use_consumeable` without a
 # needed resource (mirrors pack.lua's `requires_joker` special case for Ankh).
 CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
-# Vanilla `Card:can_use_consumeable` unconditional branches: The Hermit, Temperance,
-# Black Hole and every Planet (hand_type config).
-PLANET_CONSUMABLES: frozenset[str] = frozenset(
-    key for key, center_set in CENTER_KEY_TO_SET.items() if center_set == "Planet"
-)
-ALWAYS_USABLE_CONSUMABLES: frozenset[str] = frozenset(
-    {"c_hermit", "c_temperance", "c_black_hole"}
-) | PLANET_CONSUMABLES
-# Spectral cards that need no highlighted targets but require hand size > 1.
-TARGET_LESS_HAND_CONSUMABLES: frozenset[str] = frozenset(
-    {"c_familiar", "c_grim", "c_incantation", "c_immolate", "c_sigil", "c_ouija"}
-)
-
-
-def _joker_editionless(jokers: list[Mapping[str, Any]]) -> bool:
-    return any(
-        isinstance(j, Mapping)
-        and (
-            not isinstance(j.get("edition"), str)
-            or not j.get("edition", "").strip()
-        )
-        for j in jokers
-    )
 # Mirror training/eval Rust `action_map.rs::MAX_SHOP_REROLLS_SAFETY_BOUND`: the
 # artificial 3-reroll cap is removed; only a high safety bound (64) guards runaway
 # Reroll loops into NextRound while existing max_steps/deadline guards remain.
@@ -1175,10 +1093,6 @@ class RPCCommand:
 
     def as_tuple(self) -> tuple[str, dict[str, Any]]:
         return self.method, self.params
-
-
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant not allowed: {token}")
 
 
 class BalatroBotRPCClient:
@@ -1361,7 +1275,7 @@ class BalatroBotRPCClient:
                 f"non-UTF-8 response from balatrobot method {method!r}"
             ) from exc
         try:
-            response = json.loads(text, parse_constant=_reject_json_constant)
+            response = parse_json_strict(text)
         except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             detail_msg = getattr(exc, "msg", str(exc))
             raise BalatroBotProtocolError(
@@ -1552,14 +1466,6 @@ class BalatroBotRPCClient:
 # ---------------------------------------------------------------------------
 
 
-def _as_mapping(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
-
-
-def _as_list(value: Any) -> list[Any]:
-    return list(value) if isinstance(value, (list, tuple)) else []
-
-
 def _raw_area_cards(value: Any) -> list[Mapping[str, Any]]:
     if isinstance(value, Mapping):
         raw = value.get("cards")
@@ -1615,71 +1521,6 @@ def _extra_lookup(obj: Any, *keys: str, default: Any = None) -> Any:
 
 
 _SENTINEL = object()
-
-
-def _to_float(value: Any, default: float = 0.0) -> float:
-    if value is None or isinstance(value, bool):
-        return float(default)
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return float(default)
-    return out if math.isfinite(out) else float(default)
-
-
-def _to_int(value: Any, default: int = 0) -> int:
-    if value is None or isinstance(value, bool):
-        return int(default)
-    try:
-        out = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return int(default)
-    if not math.isfinite(out) or abs(out) > 1.0e12:
-        return int(default)
-    try:
-        return int(round(out))
-    except (ValueError, OverflowError):
-        return int(default)
-
-
-def _to_bool(value: Any, default: bool = False) -> bool:
-    if value is None:
-        return bool(default)
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in ("true", "1", "yes", "on"):
-            return True
-        if norm in ("false", "0", "no", "off", "", "none", "null"):
-            return False
-    return bool(default)
-
-
-def _public_json_value(value: Any) -> Any:
-    """Normalize public JSON-compatible values (ability.extra) without mutating input."""
-    if value is None or isinstance(value, str):
-        return value
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        out = float(value)
-        return value if math.isfinite(out) else None
-    if isinstance(value, Mapping):
-        return {str(k): _public_json_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_public_json_value(v) for v in value]
-    return None
-
-
-def _to_str(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    if isinstance(value, str):
-        return value
-    return str(value)
 
 
 def _nested_public_lookup(
@@ -2265,54 +2106,6 @@ def _coerce_translation_int(value: Any, what: str) -> int:
     raise ActionTranslationError(
         f"{what} must be an integer, got {type(value).__name__}"
     )
-
-
-def _safe_mask_int_set(mask: Mapping[str, Any] | None, key: str) -> set[int]:
-    if not isinstance(mask, Mapping):
-        return set()
-    raw = mask.get(key)
-    if not isinstance(raw, (list, tuple, set, frozenset)):
-        return set()
-    out: set[int] = set()
-    for item in raw:
-        if isinstance(item, bool) or not isinstance(item, int):
-            continue
-        if item >= 0:
-            out.add(int(item))
-    return out
-
-
-def _safe_mask_int_list(mask: Mapping[str, Any] | None, key: str) -> list[int]:
-    if not isinstance(mask, Mapping):
-        return []
-    raw = mask.get(key)
-    if not isinstance(raw, (list, tuple)):
-        return []
-    out: list[int] = []
-    for item in raw:
-        if isinstance(item, bool) or not isinstance(item, int):
-            continue
-        if item >= 0:
-            out.append(int(item))
-    return out
-
-
-def _safe_choice_index_set(mask: Mapping[str, Any] | None, key: str) -> set[int]:
-    if not isinstance(mask, Mapping):
-        return set()
-    raw = mask.get(key)
-    if not isinstance(raw, (list, tuple)):
-        return set()
-    out: set[int] = set()
-    for choice in raw:
-        if not isinstance(choice, Mapping):
-            continue
-        idx = choice.get("index")
-        if isinstance(idx, bool) or not isinstance(idx, int):
-            continue
-        if idx >= 0:
-            out.add(int(idx))
-    return out
 
 
 def snapshot_pack_cards(snapshot: Mapping[str, Any] | None) -> list[Any]:
@@ -4601,7 +4394,7 @@ class ActionTranslator:
                 return []
             if text.startswith("["):
                 try:
-                    parsed = json.loads(text, parse_constant=_reject_json_constant)
+                    parsed = parse_json_strict(text)
                 except (json.JSONDecodeError, ValueError, RecursionError, OverflowError):
                     return None
                 if isinstance(parsed, list):

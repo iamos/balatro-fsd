@@ -19,25 +19,16 @@ import math
 import struct
 from typing import Any
 
+from balatro_fsd.strategy.mask_math import indices_to_bitmask as _subset_mask
+from balatro_fsd.strategy.physics_formulas import (
+    HAND_NAME_TO_ID as _HAND_NAME_TO_ID,
+    POKER_HAND_NAMES,
+    RANK_NOMINAL_CHIPS as _RANK_NOMINAL_CHIPS,
+)
+
 SUBSET_MAX: int = 256
 SUBSET_FEAT_DIM: int = 10
 PHYSICS_SUMMARY_DIM: int = 64
-
-POKER_HAND_NAMES: tuple[str, ...] = (
-    "Flush Five",
-    "Flush House",
-    "Five of a Kind",
-    "Straight Flush",
-    "Four of a Kind",
-    "Full House",
-    "Flush",
-    "Straight",
-    "Three of a Kind",
-    "Two Pair",
-    "Pair",
-    "High Card",
-)
-_HAND_NAME_TO_ID: dict[str, int] = {name: i for i, name in enumerate(POKER_HAND_NAMES)}
 
 _FALLBACK_CHIPS: tuple[float, ...] = (
     160.0,
@@ -82,21 +73,6 @@ _RANK_NUM: dict[str, int] = {
     "Queen": 12,
     "King": 13,
     "Ace": 14,
-}
-_RANK_NOMINAL_CHIPS: dict[str, float] = {
-    "2": 2.0,
-    "3": 3.0,
-    "4": 4.0,
-    "5": 5.0,
-    "6": 6.0,
-    "7": 7.0,
-    "8": 8.0,
-    "9": 9.0,
-    "10": 10.0,
-    "Jack": 10.0,
-    "Queen": 10.0,
-    "King": 10.0,
-    "Ace": 11.0,
 }
 _SUIT_CODE_0: dict[str, int] = {
     "Hearts": 0,
@@ -482,14 +458,6 @@ def _forced_indices(snapshot: dict[str, Any], mask: dict[str, Any]) -> list[int]
             forced.append(i)
     forced.sort()
     return forced
-
-
-def _subset_mask(indices: tuple[int, ...] | list[int]) -> int:
-    m = 0
-    for i in indices:
-        if 0 <= i < 16:
-            m |= 1 << i
-    return m
 
 
 def _pad_subset_output(
