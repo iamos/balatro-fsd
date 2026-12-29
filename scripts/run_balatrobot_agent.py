@@ -372,6 +372,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Append one JSON line per step (timestamp, state summary, action, timings).",
     )
     parser.add_argument(
+        "--auto-log-rotate",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "When --log-jsonl is not given, write compact rotated per-step JSONL logs "
+            "under artifacts/live_logs/ (<=20 files, <=50MB total; default: enabled; "
+            "use --no-auto-log-rotate to disable)."
+        ),
+    )
+    parser.add_argument(
         "--log-file",
         default=None,
         metavar="PATH",
@@ -1790,6 +1800,8 @@ def _run_agent_locked(
     rejected_actions: set[str] = set()
     last_control_token: Any = None
     last_p_win: float | None = None
+    last_est_score: float | None = None
+    last_live_state: dict[str, Any] | None = None
     last_action = "-"
     last_action_kind = "other"
     last_action_label = "-"
@@ -2312,6 +2324,58 @@ def _run_agent_locked(
             f"port={live_state_source.receiver_port or live_state_source.exporter_port} "
             f"fallback_to_balatrobot={live_state_source.fallback_to_balatrobot}"
         )
+    live_log: Any = None
+    if args.log_jsonl is None and bool(getattr(args, "auto_log_rotate", True)):
+        try:
+            from balatro_fsd.bridge.live_log_rotator import LiveLogRotator
+
+            live_log = LiveLogRotator()
+        except Exception as exc:
+            print(
+                f"[balatrobot] auto live log init failed (non-fatal): "
+                f"{type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            live_log = None
+
+    def _live_log_step_fields(
+        *,
+        step: int,
+        snapshot: Mapping[str, Any] | None,
+        summary: Mapping[str, Any] | None,
+        p_win: Any,
+        action: Any,
+        est_score: Any,
+        pimc_ms: Any,
+        pimc_status: Any,
+    ) -> dict[str, Any]:
+        snap = snapshot or {}
+        summ = summary or {}
+        return {
+            "step": step,
+            "state_source": str(
+                getattr(live_state_source, "state_source", "balatrobot")
+            ),
+            "phase": summ.get("phase"),
+            "ante": summ.get("ante"),
+            "round": summ.get("round"),
+            "stake": snap.get("stake", last_stake),
+            "dollars": summ.get("dollars"),
+            "p_win": p_win,
+            "action": action,
+            "est_score": est_score,
+            "pimc_ms": round(_safe_nonneg_ms(pimc_ms), 3)
+            if live_pimc_enabled
+            else 0.0,
+            "pimc_status": str(pimc_status) if live_pimc_enabled else "-",
+            "held_jokers": snap.get("jokers"),
+            "hands_left": summ.get("hands_left"),
+            "discards_left": summ.get("discards_left"),
+            "chips": snap.get("chips"),
+            "blind_chips": snap.get("blind_chips"),
+        }
+
     _emit_hud(
         _wait_status()
         if repeat_last_run
@@ -2846,6 +2910,23 @@ def _run_agent_locked(
                             "auto_restart_off": not auto_restart,
                         },
                     )
+                    if live_log is not None:
+                        live_log.write_outcome(
+                            run_outcome,
+                            wins=wins,
+                            losses=losses,
+                            preceding_state=last_live_state,
+                            **_live_log_step_fields(
+                                step=step,
+                                snapshot=snapshot,
+                                summary=summary,
+                                p_win=last_p_win,
+                                action=last_action,
+                                est_score=last_est_score,
+                                pimc_ms=last_pimc_ms,
+                                pimc_status=last_pimc_status,
+                            ),
+                        )
                 run_active = False
                 _sync_hud_control()
                 if args.dry_run:
@@ -3104,6 +3185,20 @@ def _run_agent_locked(
                     inference_error_record["pimc_ms"] = round(pimc_ms, 3)
                     inference_error_record["pimc_status"] = pimc_status
                 _append_jsonl(args.log_jsonl, inference_error_record)
+                if live_log is not None:
+                    live_log.write_error(
+                        inference_error_record["error"],
+                        **_live_log_step_fields(
+                            step=step,
+                            snapshot=snapshot,
+                            summary=summary,
+                            p_win=None,
+                            action=None,
+                            est_score=None,
+                            pimc_ms=pimc_ms,
+                            pimc_status=pimc_status,
+                        ),
+                    )
                 exit_code = 1
                 break
 
@@ -3194,6 +3289,20 @@ def _run_agent_locked(
                             ),
                         },
                     )
+                    if live_log is not None:
+                        live_log.write_refusal(
+                            note,
+                            **_live_log_step_fields(
+                                step=step,
+                                snapshot=snapshot,
+                                summary=summary,
+                                p_win=decision.p_win,
+                                action=None,
+                                est_score=decision.expected_score,
+                                pimc_ms=pimc_ms,
+                                pimc_status=pimc_status,
+                            ),
+                        )
                     pending_ui_retry = None
                     break
 
@@ -3281,6 +3390,7 @@ def _run_agent_locked(
                 if args.dry_run:
                     hud_step += 1
                     last_p_win = decision.p_win
+                    last_est_score = decision.expected_score
                     last_action = _action_label(chosen_action)
                     last_action_kind = desc["action_kind"]
                     last_action_label = desc["action_label"]
@@ -3354,6 +3464,19 @@ def _run_agent_locked(
                             ),
                         },
                     )
+                    if live_log is not None:
+                        live_log.write_step(
+                            **_live_log_step_fields(
+                                step=step,
+                                snapshot=snapshot,
+                                summary=summary,
+                                p_win=decision.p_win,
+                                action=chosen_action,
+                                est_score=decision.expected_score,
+                                pimc_ms=pimc_ms,
+                                pimc_status=pimc_status,
+                            )
+                        )
                     print("[balatrobot] dry-run complete; no action RPC sent.")
                     action_succeeded = True
                     break
@@ -3657,6 +3780,24 @@ def _run_agent_locked(
                 )
                 if ui_retry_telemetry is not None:
                     pending_ui_retry = dict(ui_retry_telemetry)
+                if live_log is not None:
+                    live_fields = _live_log_step_fields(
+                        step=step,
+                        snapshot=snapshot,
+                        summary=summary,
+                        p_win=decision.p_win,
+                        action=chosen_action,
+                        est_score=decision.expected_score,
+                        pimc_ms=pimc_ms,
+                        pimc_status=pimc_status,
+                    )
+                    last_live_state = live_fields
+                    if refusal_error is not None:
+                        live_log.write_refusal(refusal_error, **live_fields)
+                    elif transport_error is not None:
+                        live_log.write_error(transport_error, **live_fields)
+                    else:
+                        live_log.write_step(**live_fields)
                 if refusal_error is not None:
                     # Non-fatal RPC refusal: remember for this state and try next legal
                     # action after a short bounded backoff to avoid a hot-loop.
@@ -3675,6 +3816,7 @@ def _run_agent_locked(
                 # Action succeeded: update diegetic HUD state.
                 hud_step += 1
                 last_p_win = decision.p_win
+                last_est_score = decision.expected_score
                 last_action = _action_label(chosen_action)
                 last_action_kind = desc["action_kind"]
                 last_action_label = desc["action_label"]
@@ -3736,6 +3878,8 @@ def _run_agent_locked(
         print("\n[balatrobot] interrupted; exiting safely.")
         exit_code = 130
     finally:
+        if live_log is not None:
+            live_log.close()
         live_state_source.close()
         _emit_hud("DISCONNECTED")
         print(
