@@ -1,0 +1,767 @@
+"""Action-Barrier State Machine for live Balatro synchronization.
+
+Prevents racing consecutive mutating RPC commands (e.g. double ``SkipBlind``
+under ``pacing_mode=turbo``) while the game engine is still committing the
+previous action or running tag/pack/blind transition animations.
+
+State lifecycle::
+
+    IDLE_READY -> DISPATCHING -> AWAITING_COMMIT -> AWAITING_SETTLE -> IDLE_READY
+                                         |                   |
+                                         +---- timeout ------+-> RECOVERING -> IDLE_READY
+
+All readiness checks are strictly public-state-only and LIVE-2 safe (blocking
+events only via ``queues_pending_n`` / ``queue_summary.pending_blocking``).
+When optional exporter-only fields are absent (e.g. ``state_source=balatrobot``
+or simplified mock snapshots), the barrier degrades gracefully without falsely
+stalling.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from balatro_fsd.bridge.phase_state_machine import normalize_session_phase
+
+
+class BarrierState(StrEnum):
+    """Explicit Action-Barrier FSM state."""
+
+    IDLE_READY = "IDLE_READY"
+    DISPATCHING = "DISPATCHING"
+    AWAITING_COMMIT = "AWAITING_COMMIT"
+    AWAITING_SETTLE = "AWAITING_SETTLE"
+    RECOVERING = "RECOVERING"
+
+
+class ActionBarrierStallError(RuntimeError):
+    """Raised when bounded recovery attempts after a barrier stall are exhausted."""
+
+
+@dataclass(frozen=True, slots=True)
+class BarrierAnchor:
+    """Pre-action public snapshot captured at ``begin_dispatch``."""
+
+    action_seq: int
+    action_kind: str
+    started_at: float
+    pre_phase: str | None
+    pre_state_epoch: int | None
+    pre_ante: int | None
+    pre_round: int | None
+    pre_blind_on_deck: str | None
+    pre_skips: int
+    pre_dollars: int | None
+    pre_hands_left: int | None
+    pre_discards_left: int | None
+    pre_shop_fp: str | None
+    pre_joker_n: int | None
+    pre_consumable_n: int | None
+    pre_pack_choices: int | None
+    pre_state_fp: str | None = None
+
+
+def _opt_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text, 10)
+        except ValueError:
+            try:
+                num = float(text)
+            except ValueError:
+                return None
+            if num != num or num in (float("inf"), float("-inf")):
+                return None
+            return int(num)
+    return None
+
+
+def _opt_str(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text if text else None
+
+
+def _opt_bool(value: Any) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    return None
+
+
+def _norm_blind_name(value: Any) -> str | None:
+    raw = _opt_str(value)
+    if raw is None:
+        return None
+    low = raw.lower()
+    if low == "small":
+        return "Small"
+    if low == "big":
+        return "Big"
+    if low == "boss":
+        return "Boss"
+    return raw
+
+
+def _norm_phase(value: Any) -> str | None:
+    phase = normalize_session_phase(value)
+    return phase.value if phase is not None else _opt_str(value)
+
+
+def _mapping_len(mapping: Mapping[str, Any], key: str) -> int | None:
+    if key not in mapping:
+        return None
+    val = mapping.get(key)
+    if isinstance(val, (list, tuple)):
+        return len(val)
+    if isinstance(val, Mapping):
+        cards = val.get("cards")
+        if isinstance(cards, (list, tuple)):
+            return len(cards)
+        return _opt_int(val.get("count"))
+    return None
+
+
+def _compute_shop_fp(obs: Mapping[str, Any]) -> str | None:
+    shop = obs.get("shop")
+    if isinstance(shop, Mapping):
+        parts: list[str] = []
+        for key in ("jokers", "vouchers", "boosters", "cards", "shop_jokers", "shop_vouchers", "shop_booster"):
+            val = shop.get(key)
+            if isinstance(val, (list, tuple)):
+                tokens = [
+                    str(item.get("key") or item.get("id") or item.get("name") or item)
+                    if isinstance(item, Mapping)
+                    else str(item)
+                    for item in val
+                ]
+                parts.append(f"{key}:{','.join(tokens)}")
+        if parts:
+            return "|".join(parts)
+    if "shop_jokers" in obs or "shop_vouchers" in obs or "shop_booster" in obs:
+        parts = []
+        for key in ("shop_jokers", "shop_vouchers", "shop_booster"):
+            val = obs.get(key)
+            if isinstance(val, (list, tuple)):
+                tokens = [
+                    str(item.get("key") or item.get("id") or item.get("name") or item)
+                    if isinstance(item, Mapping)
+                    else str(item)
+                    for item in val
+                ]
+                parts.append(f"{key}:{','.join(tokens)}")
+        if parts:
+            return "|".join(parts)
+    return None
+
+
+def _extract_observation(
+    obs: Mapping[str, Any] | None,
+    fsd_meta: Mapping[str, Any] | None = None,
+    *,
+    source: str = "exporter",
+) -> dict[str, Any]:
+    obs_map = obs if isinstance(obs, Mapping) else {}
+    meta_map = fsd_meta if isinstance(fsd_meta, Mapping) else None
+    if meta_map is None and isinstance(obs_map.get("fsd_meta"), Mapping):
+        meta_map = obs_map["fsd_meta"]
+    meta = meta_map or {}
+    game = obs_map.get("game") if isinstance(obs_map.get("game"), Mapping) else {}
+    cr = obs_map.get("current_round") if isinstance(obs_map.get("current_round"), Mapping) else {}
+    if not cr and isinstance(game.get("current_round"), Mapping):
+        cr = game["current_round"]
+    pack = obs_map.get("pack") if isinstance(obs_map.get("pack"), Mapping) else {}
+
+    raw_phase = obs_map.get("phase")
+    if raw_phase is None:
+        raw_phase = obs_map.get("state")
+    phase = _norm_phase(raw_phase)
+
+    blind_on_deck = _norm_blind_name(
+        meta.get("blind_on_deck")
+        if meta.get("blind_on_deck") is not None
+        else (obs_map.get("blind_on_deck") or game.get("blind_on_deck"))
+    )
+    blind_status_on_deck = _opt_str(
+        meta.get("blind_status_on_deck")
+        if meta.get("blind_status_on_deck") is not None
+        else obs_map.get("blind_status_on_deck")
+    )
+
+    skips = _opt_int(meta.get("skips_count"))
+    if skips is None:
+        skips = _opt_int(obs_map.get("skips"))
+    if skips is None:
+        skips = _opt_int(game.get("skips"))
+
+    ante = _opt_int(obs_map.get("ante"))
+    if ante is None:
+        ante = _opt_int(obs_map.get("ante_num"))
+    if ante is None:
+        ante = _opt_int(game.get("ante"))
+
+    round_num = _opt_int(obs_map.get("round"))
+    if round_num is None:
+        round_num = _opt_int(obs_map.get("round_num"))
+    if round_num is None:
+        round_num = _opt_int(game.get("round"))
+
+    dollars = _opt_int(obs_map.get("dollars"))
+    if dollars is None:
+        dollars = _opt_int(game.get("dollars"))
+
+    hands_left = _opt_int(obs_map.get("hands_left"))
+    if hands_left is None:
+        hands_left = _opt_int(cr.get("hands_left"))
+
+    discards_left = _opt_int(obs_map.get("discards_left"))
+    if discards_left is None:
+        discards_left = _opt_int(cr.get("discards_left"))
+
+    hand_cards_n = _opt_int(meta.get("hand_cards_n"))
+    if hand_cards_n is None:
+        hand_cards_n = _mapping_len(obs_map, "hand")
+
+    pack_cards_n = _opt_int(meta.get("pack_cards_n"))
+    if pack_cards_n is None:
+        pack_cards_n = _mapping_len(obs_map, "pack_cards")
+    if pack_cards_n is None and isinstance(pack.get("cards"), (list, tuple)):
+        pack_cards_n = len(pack["cards"])
+
+    joker_n = _opt_int(meta.get("joker_cards_n"))
+    if joker_n is None:
+        joker_n = _mapping_len(obs_map, "jokers")
+
+    consumable_n = _mapping_len(obs_map, "consumables")
+    if consumable_n is None:
+        consumable_n = _mapping_len(obs_map, "consumeables")
+
+    pack_choices = _opt_int(obs_map.get("pack_choices_left"))
+    if pack_choices is None:
+        pack_choices = _opt_int(obs_map.get("pack_choose"))
+    if pack_choices is None:
+        pack_choices = _opt_int(pack.get("choose"))
+    if pack_choices is None:
+        pack_choices = _opt_int(pack.get("choices_left"))
+
+    state_epoch = _opt_int(meta.get("state_epoch"))
+    state_fp = _opt_str(meta.get("state_fingerprint") or meta.get("board_fingerprint"))
+    shop_fp = _compute_shop_fp(obs_map)
+
+    qsum_raw = meta.get("queue_summary")
+    queue_summary: dict[str, int] | None = None
+    if isinstance(qsum_raw, Mapping):
+        queue_summary = {
+            "base": _opt_int(qsum_raw.get("base")) or 0,
+            "main": _opt_int(qsum_raw.get("main")) or 0,
+            "other": _opt_int(qsum_raw.get("other")) or 0,
+            "pending_blocking": _opt_int(qsum_raw.get("pending_blocking")) or 0,
+        }
+    queues_pending_n = _opt_int(meta.get("queues_pending_n"))
+    if queues_pending_n is None and queue_summary is not None:
+        queues_pending_n = queue_summary["pending_blocking"]
+
+    return {
+        "source": source,
+        "has_exporter_meta": meta_map is not None,
+        "phase": phase,
+        "state_epoch": state_epoch,
+        "ante": ante,
+        "round": round_num,
+        "blind_on_deck": blind_on_deck,
+        "blind_status_on_deck": blind_status_on_deck,
+        "skips": skips,
+        "dollars": dollars,
+        "hands_left": hands_left,
+        "discards_left": discards_left,
+        "hand_cards_n": hand_cards_n,
+        "pack_cards_n": pack_cards_n,
+        "joker_n": joker_n,
+        "consumable_n": consumable_n,
+        "pack_choices": pack_choices,
+        "shop_fp": shop_fp,
+        "state_fp": state_fp,
+        "controller_locked": _opt_bool(meta.get("controller_locked")),
+        "state_complete": _opt_bool(meta.get("state_complete")),
+        "phase_ready": _opt_bool(meta.get("phase_ready")),
+        "blind_select_ready": _opt_bool(meta.get("blind_select_ready")),
+        "tag_transition_pending": _opt_bool(meta.get("tag_transition_pending")),
+        "pack_open": _opt_bool(meta.get("pack_open")),
+        "queues_pending_n": queues_pending_n,
+        "queue_summary": queue_summary,
+    }
+
+
+def _value_changed(pre: Any, cur: Any) -> bool:
+    return pre is not None and cur is not None and cur != pre
+
+
+def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
+    kind = anchor.action_kind
+    phase = info["phase"]
+    pre_phase = anchor.pre_phase
+    skips = info["skips"]
+    bod = info["blind_on_deck"]
+    pack_cards_n = info["pack_cards_n"]
+    hand_cards_n = info["hand_cards_n"]
+    hands_left = info["hands_left"]
+    discards_left = info["discards_left"]
+    dollars = info["dollars"]
+    joker_n = info["joker_n"]
+    consumable_n = info["consumable_n"]
+    pack_choices = info["pack_choices"]
+    shop_fp = info["shop_fp"]
+    state_fp = info["state_fp"]
+    state_epoch = info["state_epoch"]
+
+    if kind == "SkipBlind":
+        if phase == "pack_opening" and (pack_cards_n or 0) > 0:
+            return True
+        if phase == "blind_select":
+            if skips is not None and skips > anchor.pre_skips:
+                return True
+            if (
+                bod is not None
+                and anchor.pre_blind_on_deck is not None
+                and bod != anchor.pre_blind_on_deck
+            ):
+                return True
+        return False
+
+    if kind == "SelectBlind":
+        return phase == "selecting_hand" and (
+            hand_cards_n is None or hand_cards_n > 0
+        )
+
+    if kind == "PlayHand":
+        if phase in ("round_eval", "game_over"):
+            return True
+        return (
+            phase == "selecting_hand"
+            and hands_left is not None
+            and anchor.pre_hands_left is not None
+            and hands_left < anchor.pre_hands_left
+        )
+
+    if kind == "Discard":
+        return (
+            phase == "selecting_hand"
+            and discards_left is not None
+            and anchor.pre_discards_left is not None
+            and discards_left < anchor.pre_discards_left
+        )
+
+    if kind == "CashOut":
+        return phase == "shop"
+
+    if kind == "NextRound":
+        return phase == "blind_select"
+
+    if kind == "Buy":
+        if phase == "pack_opening" and (pack_cards_n or 0) > 0:
+            return True
+        return (
+            _value_changed(anchor.pre_dollars, dollars)
+            or _value_changed(anchor.pre_joker_n, joker_n)
+            or _value_changed(anchor.pre_consumable_n, consumable_n)
+            or _value_changed(anchor.pre_shop_fp, shop_fp)
+            or _value_changed(anchor.pre_state_fp, state_fp)
+        )
+
+    if kind == "Sell":
+        if (
+            joker_n is not None
+            and anchor.pre_joker_n is not None
+            and joker_n < anchor.pre_joker_n
+        ):
+            return True
+        if (
+            consumable_n is not None
+            and anchor.pre_consumable_n is not None
+            and consumable_n < anchor.pre_consumable_n
+        ):
+            return True
+        return (
+            dollars is not None
+            and anchor.pre_dollars is not None
+            and dollars > anchor.pre_dollars
+        )
+
+    if kind == "Use":
+        if (
+            consumable_n is not None
+            and anchor.pre_consumable_n is not None
+            and consumable_n < anchor.pre_consumable_n
+        ):
+            return True
+        return (
+            (phase is not None and pre_phase is not None and phase != pre_phase)
+            or _value_changed(anchor.pre_shop_fp, shop_fp)
+            or _value_changed(anchor.pre_state_fp, state_fp)
+        )
+
+    if kind == "Reroll":
+        return (
+            _value_changed(anchor.pre_shop_fp, shop_fp)
+            or (
+                dollars is not None
+                and anchor.pre_dollars is not None
+                and dollars < anchor.pre_dollars
+            )
+            or _value_changed(anchor.pre_state_fp, state_fp)
+        )
+
+    if kind == "PickPackCard":
+        if phase in ("shop", "blind_select"):
+            return True
+        if (
+            phase == "pack_opening"
+            and pack_choices is not None
+            and anchor.pre_pack_choices is not None
+            and pack_choices < anchor.pre_pack_choices
+        ):
+            return True
+        return (
+            _value_changed(anchor.pre_joker_n, joker_n)
+            or _value_changed(anchor.pre_consumable_n, consumable_n)
+            or _value_changed(anchor.pre_state_fp, state_fp)
+        )
+
+    if kind == "SkipPack":
+        return phase in ("shop", "blind_select")
+
+    if kind == "SwapJokers":
+        if _value_changed(anchor.pre_state_fp, state_fp):
+            return True
+        if (
+            state_epoch is not None
+            and anchor.pre_state_epoch is not None
+            and state_epoch > anchor.pre_state_epoch
+        ):
+            return True
+        return not info["has_exporter_meta"]
+
+    if phase is not None and pre_phase is not None and phase != pre_phase:
+        return True
+    if _value_changed(anchor.pre_state_fp, state_fp):
+        return True
+    return (
+        state_epoch is not None
+        and anchor.pre_state_epoch is not None
+        and state_epoch > anchor.pre_state_epoch
+    )
+
+
+def _settle_satisfied(anchor: BarrierAnchor | None, info: dict[str, Any]) -> bool:
+    if info["controller_locked"] is True:
+        return False
+    if info["state_complete"] is False:
+        return False
+    if info["phase_ready"] is False:
+        return False
+    if info["queues_pending_n"] is not None and info["queues_pending_n"] > 0:
+        return False
+
+    phase = info["phase"]
+    kind = anchor.action_kind if anchor is not None else ""
+
+    if kind == "SkipBlind":
+        if phase == "pack_opening":
+            return info["pack_cards_n"] is None or info["pack_cards_n"] > 0
+        if phase == "blind_select":
+            if info["blind_status_on_deck"] == "Skipped":
+                return False
+            if info["tag_transition_pending"] is True:
+                return False
+            if info["blind_select_ready"] is False:
+                return False
+        return True
+
+    if kind == "NextRound":
+        if phase == "blind_select":
+            if info["tag_transition_pending"] is True:
+                return False
+            if info["blind_select_ready"] is False:
+                return False
+        return True
+
+    if kind == "SelectBlind":
+        if phase == "selecting_hand" and info["hand_cards_n"] is not None:
+            return info["hand_cards_n"] > 0
+        return True
+
+    return True
+
+
+class ActionBarrierFSM:
+    """Bounded Action-Barrier FSM coordinating mutating RPC dispatch."""
+
+    def __init__(
+        self,
+        *,
+        commit_timeout_s: float = 3.0,
+        settle_timeout_s: float = 5.0,
+        max_recovery_attempts: int = 1,
+        clock: Callable[[], float] | None = None,
+        log: Callable[[str], None] | None = None,
+    ) -> None:
+        if commit_timeout_s <= 0.0:
+            raise ValueError("commit_timeout_s must be > 0")
+        if settle_timeout_s <= 0.0:
+            raise ValueError("settle_timeout_s must be > 0")
+        if max_recovery_attempts < 0:
+            raise ValueError("max_recovery_attempts must be >= 0")
+        self.commit_timeout_s = float(commit_timeout_s)
+        self.settle_timeout_s = float(settle_timeout_s)
+        self.max_recovery_attempts = int(max_recovery_attempts)
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._log = log
+
+        self.state: BarrierState = BarrierState.IDLE_READY
+        self.action_seq: int = 0
+        self.anchor: BarrierAnchor | None = None
+        self.recovery_attempts: int = 0
+        self.last_diagnostic: str | None = None
+        self._settle_started_at: float | None = None
+
+    @property
+    def is_ready(self) -> bool:
+        return self.state is BarrierState.IDLE_READY
+
+    @property
+    def is_blocking(self) -> bool:
+        return self.state is not BarrierState.IDLE_READY
+
+    def begin_dispatch(
+        self,
+        action_kind: str,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        now: float | None = None,
+    ) -> BarrierAnchor:
+        if self.state is not BarrierState.IDLE_READY:
+            raise RuntimeError(
+                f"cannot dispatch {action_kind!r} while barrier is {self.state.value}"
+            )
+        t_now = float(self._clock() if now is None else now)
+        info = _extract_observation(obs, fsd_meta)
+        self.action_seq += 1
+        anchor = BarrierAnchor(
+            action_seq=self.action_seq,
+            action_kind=str(action_kind or ""),
+            started_at=t_now,
+            pre_phase=info["phase"],
+            pre_state_epoch=info["state_epoch"],
+            pre_ante=info["ante"],
+            pre_round=info["round"],
+            pre_blind_on_deck=info["blind_on_deck"],
+            pre_skips=info["skips"] if info["skips"] is not None else 0,
+            pre_dollars=info["dollars"],
+            pre_hands_left=info["hands_left"],
+            pre_discards_left=info["discards_left"],
+            pre_shop_fp=info["shop_fp"],
+            pre_joker_n=info["joker_n"],
+            pre_consumable_n=info["consumable_n"],
+            pre_pack_choices=info["pack_choices"],
+            pre_state_fp=info["state_fp"],
+        )
+        self.anchor = anchor
+        self.recovery_attempts = 0
+        self._settle_started_at = None
+        self.state = BarrierState.DISPATCHING
+        return anchor
+
+    def mark_dispatched(self, *, now: float | None = None) -> None:
+        if self.state is not BarrierState.DISPATCHING:
+            raise RuntimeError(
+                f"mark_dispatched called from invalid state {self.state.value}"
+            )
+        if self.anchor is not None and now is not None:
+            self.anchor = BarrierAnchor(
+                **{**self.anchor.__dict__, "started_at": float(now)}
+            )
+        self.state = BarrierState.AWAITING_COMMIT
+
+    def abort_dispatch(self, *, reason: str | None = None) -> None:
+        """Clear an aborted/refused dispatch back to IDLE_READY."""
+        _ = reason
+        self.anchor = None
+        self.recovery_attempts = 0
+        self._settle_started_at = None
+        self.state = BarrierState.IDLE_READY
+
+    def force_reset(self) -> None:
+        """Hard reset on new run / terminal game_over."""
+        self.abort_dispatch()
+
+    def format_diagnostic(
+        self,
+        obs: Mapping[str, Any] | None = None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        now: float | None = None,
+        reason: str | None = None,
+    ) -> str:
+        t_now = float(self._clock() if now is None else now)
+        info = _extract_observation(obs, fsd_meta, source=source)
+        anchor = self.anchor
+        elapsed_ms = (
+            round(max(0.0, (t_now - anchor.started_at) * 1000.0), 1)
+            if anchor is not None
+            else 0.0
+        )
+        parts = [
+            f"action_seq={anchor.action_seq if anchor is not None else self.action_seq}",
+            f"last_action={anchor.action_kind if anchor is not None else 'none'}",
+            f"barrier_state={self.state.value}",
+            f"pre_state_epoch={anchor.pre_state_epoch if anchor is not None else None}",
+            f"state_epoch={info['state_epoch']}",
+            f"phase={info['phase']}",
+            f"blind_on_deck={info['blind_on_deck']}",
+            f"controller_locked={info['controller_locked']}",
+            f"state_complete={info['state_complete']}",
+            f"phase_ready={info['phase_ready']}",
+            f"queue_summary={json.dumps(info['queue_summary'], sort_keys=True)}",
+            f"elapsed_ms={elapsed_ms}",
+        ]
+        if reason:
+            parts.append(f"reason={reason}")
+        return "[action-barrier] " + " ".join(parts)
+
+    def _emit_diagnostic(
+        self,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None,
+        *,
+        source: str,
+        now: float,
+        reason: str,
+    ) -> str:
+        line = self.format_diagnostic(
+            obs, fsd_meta, source=source, now=now, reason=reason
+        )
+        self.last_diagnostic = line
+        if self._log is not None:
+            self._log(line)
+        return line
+
+    def observe(
+        self,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        now: float | None = None,
+    ) -> BarrierState:
+        if self.state in (BarrierState.IDLE_READY, BarrierState.DISPATCHING):
+            return self.state
+        t_now = float(self._clock() if now is None else now)
+        anchor = self.anchor
+        if anchor is None:
+            self.state = BarrierState.IDLE_READY
+            return self.state
+        info = _extract_observation(obs, fsd_meta, source=source)
+
+        if self.state is BarrierState.RECOVERING:
+            if _settle_satisfied(anchor, info):
+                self.anchor = None
+                self.recovery_attempts = 0
+                self._settle_started_at = None
+                self.state = BarrierState.IDLE_READY
+            return self.state
+
+        if self.state is BarrierState.AWAITING_COMMIT:
+            if (t_now - anchor.started_at) >= self.commit_timeout_s:
+                self.state = BarrierState.RECOVERING
+                self._emit_diagnostic(
+                    obs, fsd_meta, source=source, now=t_now, reason="commit_timeout"
+                )
+                return self.state
+
+            # Stale snapshot rejection: same or older state_epoch with no
+            # structural phase/blind/skips change cannot satisfy commit.
+            if (
+                info["state_epoch"] is not None
+                and anchor.pre_state_epoch is not None
+                and info["state_epoch"] <= anchor.pre_state_epoch
+            ):
+                structural_change = (
+                    (
+                        info["phase"] is not None
+                        and anchor.pre_phase is not None
+                        and info["phase"] != anchor.pre_phase
+                    )
+                    or (
+                        info["blind_on_deck"] is not None
+                        and anchor.pre_blind_on_deck is not None
+                        and info["blind_on_deck"] != anchor.pre_blind_on_deck
+                    )
+                    or (info["skips"] is not None and info["skips"] > anchor.pre_skips)
+                )
+                if not structural_change:
+                    return self.state
+
+            if not _commit_satisfied(anchor, info):
+                return self.state
+
+            self.state = BarrierState.AWAITING_SETTLE
+            self._settle_started_at = t_now
+
+        if self.state is BarrierState.AWAITING_SETTLE:
+            if _settle_satisfied(anchor, info):
+                self.anchor = None
+                self.recovery_attempts = 0
+                self._settle_started_at = None
+                self.state = BarrierState.IDLE_READY
+                return self.state
+            settle_start = (
+                self._settle_started_at
+                if self._settle_started_at is not None
+                else anchor.started_at
+            )
+            if (t_now - settle_start) >= self.settle_timeout_s:
+                self.state = BarrierState.RECOVERING
+                self._emit_diagnostic(
+                    obs, fsd_meta, source=source, now=t_now, reason="settle_timeout"
+                )
+            return self.state
+
+        return self.state
+
+    def begin_recovery_attempt(
+        self,
+        obs: Mapping[str, Any] | None = None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        now: float | None = None,
+    ) -> bool:
+        """Record one bounded recovery attempt; returns False when exhausted."""
+        t_now = float(self._clock() if now is None else now)
+        self.recovery_attempts += 1
+        self._emit_diagnostic(
+            obs,
+            fsd_meta,
+            source=source,
+            now=t_now,
+            reason=f"recovery_attempt_{self.recovery_attempts}",
+        )
+        return self.recovery_attempts <= self.max_recovery_attempts

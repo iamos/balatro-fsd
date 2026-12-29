@@ -194,6 +194,7 @@ LAST_PLAY_KEYS = ("hand", "level", "played", "scoring", "events")
 # documented readiness/pacing fields are propagated; hidden/unknown keys are
 # dropped.
 FSD_META_KEYS = (
+    "state_epoch",
     "phase_ready",
     "anim_idle",
     "state_fingerprint",
@@ -203,10 +204,17 @@ FSD_META_KEYS = (
     "pacing_mode_override",
     "state_complete",
     "controller_locked",
+    "blind_on_deck",
+    "blind_status_on_deck",
+    "skips_count",
+    "pack_open",
+    "tag_transition_pending",
+    "blind_select_ready",
     "queues_base_len",
     "queues_main_len",
     "queues_other_len",
     "queues_pending_n",
+    "queue_summary",
     "pack_cards_n",
     "shop_jokers_n",
     "shop_vouchers_n",
@@ -217,6 +225,7 @@ FSD_META_KEYS = (
     "terminal_state",
     "inactive_phase",
 )
+_QUEUE_SUMMARY_KEYS = ("base", "main", "other", "pending_blocking")
 
 
 def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
@@ -224,7 +233,8 @@ def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
 
     Missing or malformed side-channels return ``None`` so balatrobot-only and
     legacy exporter views remain backward compatible.  Only documented public
-    scalar fields are copied; nested/unknown keys are never propagated.
+    scalar fields (and the bounded ``queue_summary`` counts dict) are copied;
+    other nested/unknown keys are never propagated.
     """
     if not isinstance(view, Mapping):
         return None
@@ -236,6 +246,19 @@ def extract_fsd_meta(view: Any) -> dict[str, Any] | None:
         if key not in raw:
             continue
         value = raw[key]
+        if key == "queue_summary":
+            if isinstance(value, Mapping):
+                qsum: dict[str, int] = {}
+                for qkey in _QUEUE_SUMMARY_KEYS:
+                    qval = value.get(qkey)
+                    if (
+                        isinstance(qval, (int, float))
+                        and not isinstance(qval, bool)
+                        and math.isfinite(float(qval))
+                    ):
+                        qsum[qkey] = int(qval)
+                out[key] = qsum
+            continue
         if value is None:
             out[key] = None
         elif isinstance(value, bool):

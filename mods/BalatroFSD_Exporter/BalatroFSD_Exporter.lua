@@ -1818,6 +1818,106 @@ end
 -- Readiness inspection (fsd_meta): phase_ready / anim_idle / queue telemetry
 -- ---------------------------------------------------------------------------
 
+local function normalize_blind_on_deck(g)
+    local game = is_table(g) and g.GAME or nil
+    if not is_table(game) then
+        return nil
+    end
+    local bod = game.blind_on_deck
+    if is_table(bod) then
+        bod = bod.name or bod.slot
+    end
+    if type(bod) ~= "string" or bod == "" then
+        return nil
+    end
+    local low = bod:lower()
+    if low == "small" then
+        return "Small"
+    elseif low == "big" then
+        return "Big"
+    elseif low == "boss" then
+        return "Boss"
+    end
+    return bod
+end
+
+local function normalize_blind_status(raw)
+    if type(raw) ~= "string" or raw == "" then
+        return nil
+    end
+    local low = raw:lower()
+    if low == "select" then
+        return "Select"
+    elseif low == "skipped" then
+        return "Skipped"
+    elseif low == "defeated" then
+        return "Defeated"
+    elseif low == "current" then
+        return "Current"
+    end
+    return nil
+end
+
+local function inspect_blind_select_ready(g, cur_phase, bod, blind_status)
+    if cur_phase ~= "blind_select" then
+        return false
+    end
+    if type(bod) ~= "string" or bod == "" then
+        return false
+    end
+    if blind_status == "Skipped" or blind_status == "Defeated" then
+        return false
+    end
+    local opts = is_table(g) and g.blind_select_opts or nil
+    if not is_table(opts) then
+        return false
+    end
+    local low = bod:lower()
+    local blind_pane = opts[low]
+    if not is_table(blind_pane) then
+        return false
+    end
+    local get_uie = blind_pane.get_UIE_by_ID
+    if type(get_uie) ~= "function" then
+        return false
+    end
+    local ok_sel, sel_btn = pcall(get_uie, blind_pane, "select_blind_button")
+    if not ok_sel or sel_btn == nil then
+        return false
+    end
+    if low ~= "boss" then
+        local tag_id = "tag_" .. bod
+        local ok_tag, tag_el = pcall(get_uie, blind_pane, tag_id)
+        if not ok_tag or not is_table(tag_el) or not is_table(tag_el.children) or tag_el.children[2] == nil then
+            return false
+        end
+    end
+    return true
+end
+
+local function next_state_epoch(g, cur_phase, bod, skips_count, board_fp)
+    local game = is_table(g) and g.GAME or {}
+    local rr = is_table(game.round_resets) and game.round_resets or {}
+    local ante = math.floor(number_or(rr.ante, number_or(game.ante, 1)))
+    local round_num = math.floor(number_or(game.round, 0))
+    local key = table.concat({
+        tostring(cur_phase or ""),
+        tostring(bod or ""),
+        tostring(ante),
+        tostring(round_num),
+        tostring(math.floor(number_or(skips_count, 0))),
+        tostring(board_fp or ""),
+    }, "|")
+    if type(E._state_epoch) ~= "number" or E._state_epoch < 0 then
+        E._state_epoch = 0
+    end
+    if E._state_epoch_key ~= key then
+        E._state_epoch = E._state_epoch + 1
+        E._state_epoch_key = key
+    end
+    return math.floor(E._state_epoch)
+end
+
 -- Inspect public-only readiness state for speculative PIMC and safe action
 -- execution. Missing E_MANAGER/STATE_COMPLETE fields in simplified mocks are
 -- treated as settled; real game false/incomplete values always block.
@@ -1827,10 +1927,22 @@ local function inspect_readiness(g, phase)
         anim_idle = false,
         state_complete = false,
         controller_locked = false,
+        blind_on_deck = nil,
+        blind_status_on_deck = nil,
+        skips_count = 0,
+        pack_open = false,
+        tag_transition_pending = false,
+        blind_select_ready = false,
         queues_base_len = 0,
         queues_main_len = 0,
         queues_other_len = 0,
         queues_pending_n = 0,
+        queue_summary = {
+            base = 0,
+            main = 0,
+            other = 0,
+            pending_blocking = 0,
+        },
         pack_cards_n = 0,
         shop_jokers_n = 0,
         shop_vouchers_n = 0,
@@ -1846,14 +1958,33 @@ local function inspect_readiness(g, phase)
         local cur_phase = phase or current_phase(g)
         local em = g.E_MANAGER
         local queues = is_table(em) and em.queues or nil
+        local game = is_table(g.GAME) and g.GAME or {}
+        local rr = is_table(game.round_resets) and game.round_resets or {}
+        local blind_states = is_table(rr.blind_states) and rr.blind_states or {}
+        local bod = normalize_blind_on_deck(g)
+        local raw_status = bod ~= nil and blind_states[bod] or nil
+        if raw_status == nil and bod ~= nil then
+            raw_status = blind_states[bod:lower()]
+        end
+        local blind_status = normalize_blind_status(raw_status)
+        local skips_count = int_or(game.skips, 0)
+        local pack_cards_n = #area_cards(g.pack_cards)
+        local pack_open = cur_phase == "pack_opening"
+            or (is_table(g.pack_cards) and g.pack_cards.REMOVED ~= true and pack_cards_n > 0)
         local out = {
             state_complete = g.STATE_COMPLETE == true,
             controller_locked = is_table(g.CONTROLLER) and g.CONTROLLER.locked == true,
+            blind_on_deck = bod,
+            blind_status_on_deck = blind_status,
+            skips_count = skips_count,
+            pack_open = pack_open,
+            tag_transition_pending = false,
+            blind_select_ready = false,
             queues_base_len = 0,
             queues_main_len = 0,
             queues_other_len = 0,
             queues_pending_n = 0,
-            pack_cards_n = #area_cards(g.pack_cards),
+            pack_cards_n = pack_cards_n,
             shop_jokers_n = #area_cards(g.shop_jokers),
             shop_vouchers_n = #area_cards(g.shop_vouchers),
             shop_booster_n = #area_cards(g.shop_booster),
@@ -1903,6 +2034,22 @@ local function inspect_readiness(g, phase)
                 end
             end
         end
+        out.queue_summary = {
+            base = out.queues_base_len,
+            main = out.queues_main_len,
+            other = out.queues_other_len,
+            pending_blocking = out.queues_pending_n,
+        }
+        out.tag_transition_pending = (
+            cur_phase == "blind_select"
+            and (out.queues_pending_n > 0 or out.blind_status_on_deck == "Skipped")
+        )
+        out.blind_select_ready = inspect_blind_select_ready(
+            g,
+            cur_phase,
+            out.blind_on_deck,
+            out.blind_status_on_deck
+        )
         -- Logical readiness: public state settled enough to start speculative
         -- background PIMC after deterministic actions or at draw/shop entry.
         local phase_ready = false
@@ -1925,7 +2072,20 @@ local function inspect_readiness(g, phase)
             elseif cur_phase == "pack_opening" then
                 phase_ready = is_table(g.pack_cards) and out.pack_cards_n > 0
             elseif cur_phase == "blind_select" then
-                phase_ready = true
+                if g.E_MANAGER == nil and g.blind_select_opts == nil then
+                    -- Simplified mock compatibility only when neither queue nor
+                    -- blind_select UI metadata is present.
+                    phase_ready = (
+                        out.tag_transition_pending ~= true
+                        and out.pack_open ~= true
+                    )
+                else
+                    phase_ready = (
+                        out.blind_select_ready == true
+                        and out.tag_transition_pending ~= true
+                        and out.pack_open ~= true
+                    )
+                end
             end
         end
         out.phase_ready = phase_ready == true
@@ -1939,14 +2099,13 @@ local function inspect_readiness(g, phase)
     end)
     if ok and is_table(computed) then
         for k, v in pairs(computed) do
-            if result[k] ~= nil or k == nil then
-                result[k] = v
-            end
+            result[k] = v
         end
     end
     if resolve_inactive_phase(g) ~= nil then
         result.phase_ready = false
         result.anim_idle = false
+        result.blind_select_ready = false
         result.round_eval_ready = false
     end
     return result
@@ -3135,6 +3294,13 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     local readiness = inspect_readiness(g, phase)
     local meta = new_object()
     local board_fp = public_state_fingerprint(g)
+    meta.state_epoch = next_state_epoch(
+        g,
+        phase,
+        readiness.blind_on_deck,
+        readiness.skips_count,
+        board_fp
+    )
     meta.phase_ready = readiness.phase_ready == true
     meta.anim_idle = readiness.anim_idle == true
     meta.state_fingerprint = board_fp
@@ -3149,10 +3315,24 @@ local function build_fsd_meta(g, phase, now, frame_id_override)
     meta.pacing_mode_override = pacing ~= nil and pacing or JSON_NULL
     meta.state_complete = readiness.state_complete == true
     meta.controller_locked = readiness.controller_locked == true
+    meta.blind_on_deck = readiness.blind_on_deck ~= nil and readiness.blind_on_deck or JSON_NULL
+    meta.blind_status_on_deck = (
+        readiness.blind_status_on_deck ~= nil and readiness.blind_status_on_deck or JSON_NULL
+    )
+    meta.skips_count = finite_or(readiness.skips_count, 0)
+    meta.pack_open = readiness.pack_open == true
+    meta.tag_transition_pending = readiness.tag_transition_pending == true
+    meta.blind_select_ready = readiness.blind_select_ready == true
     meta.queues_base_len = finite_or(readiness.queues_base_len, 0)
     meta.queues_main_len = finite_or(readiness.queues_main_len, 0)
     meta.queues_other_len = finite_or(readiness.queues_other_len, 0)
     meta.queues_pending_n = finite_or(readiness.queues_pending_n, 0)
+    local qsum = new_object()
+    qsum.base = finite_or(readiness.queues_base_len, 0)
+    qsum.main = finite_or(readiness.queues_main_len, 0)
+    qsum.other = finite_or(readiness.queues_other_len, 0)
+    qsum.pending_blocking = finite_or(readiness.queues_pending_n, 0)
+    meta.queue_summary = qsum
     meta.pack_cards_n = finite_or(readiness.pack_cards_n, 0)
     meta.shop_jokers_n = finite_or(readiness.shop_jokers_n, 0)
     meta.shop_vouchers_n = finite_or(readiness.shop_vouchers_n, 0)

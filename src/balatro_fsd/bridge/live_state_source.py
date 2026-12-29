@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from balatro_fsd.bridge.action_barrier import ActionBarrierFSM, BarrierState
 from balatro_fsd.bridge.companion_stream import (
     DEFAULT_HOST,
     DEFAULT_PORT,
@@ -682,6 +683,7 @@ class LiveStateSource:
         self.validate_exporter_freshness = bool(validate_exporter_freshness)
         self._clock: Callable[[], float] = clock or time.monotonic
         self._in_flight = InFlightTransition(clock=self._clock)
+        self._action_barrier = ActionBarrierFSM(clock=self._clock, log=self.log)
         self.in_flight_skipped_count = 0
         self.in_flight_timeout_count = 0
         self.in_flight_resync_count = 0
@@ -746,6 +748,11 @@ class LiveStateSource:
     def in_flight(self) -> InFlightTransition:
         """Shared SM-1 in-flight transition tracker for explicit action hooks."""
         return self._in_flight
+
+    @property
+    def action_barrier(self) -> ActionBarrierFSM:
+        """Action-Barrier FSM guarding consecutive mutating RPC dispatch."""
+        return self._action_barrier
 
     @property
     def in_flight_active(self) -> bool:
@@ -1443,6 +1450,28 @@ class LiveStateSource:
         """
         if self._in_flight.active:
             return self._fetch_while_in_flight()
+        if self._action_barrier.is_blocking and self.state_source == STATE_SOURCE_EXPORTER:
+            # While the action barrier is awaiting commit/settle, use a short
+            # event-driven receive timeout and never replay the stale pre-action view.
+            sample, reason, source_kind = self._exporter_sample(
+                receive_timeout_s=min(max(self.exporter_receive_timeout_s, 0.0), 0.05),
+                allow_cached_replay=False,
+            )
+            if sample is not None:
+                kind = source_kind or "unknown"
+                obs = sample.snapshot if isinstance(sample.snapshot, Mapping) else sample.gamestate
+                self._action_barrier.observe(obs, sample.fsd_meta, source=kind)
+                if self._action_barrier.state is not BarrierState.RECOVERING:
+                    return self._commit_exporter_sample(sample, kind)
+                return sample
+            if self._action_barrier.state is BarrierState.AWAITING_COMMIT:
+                self._action_barrier.observe(None, None, source=STATE_SOURCE_EXPORTER)
+            if self.fallback_to_balatrobot and self._action_barrier.state is BarrierState.RECOVERING:
+                return self._rpc_sample(
+                    fallback_used=True,
+                    fallback_reason=reason or "action barrier recovering",
+                )
+            return self._fetch_once()
         return self._fetch_once()
 
     def close(self) -> None:
