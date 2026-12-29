@@ -177,8 +177,32 @@ _FORBIDDEN_HUD_ACTION_LABELS = frozenset(
         "state_changed",
         "waiting_for_run",
         "state changed - waiting for next action",
+        "overlay_hold",
+        "manual_menu_wait",
     }
 )
+
+
+def _overlay_hold_reason(
+    meta: Mapping[str, Any] | None,
+    phase: Any,
+    terminal_outcome: str | None,
+) -> str | None:
+    """Return the transient UI hold reason for overlay/settings pause.
+
+    Terminal outcomes (GAME_OVER / VICTORY) take precedence: G.SETTINGS.paused
+    is also true on the win/game-over screens and must not block terminal
+    handling. Missing metadata fails open (no hold) for RPC-only/legacy views.
+    """
+    if terminal_outcome is not None:
+        return None
+    if not isinstance(meta, Mapping):
+        return None
+    if meta.get("overlay_open") is True:
+        return "overlay_open"
+    if meta.get("settings_paused") is True and str(phase or "") in _ACTIVE_SNAPSHOT_PHASES:
+        return "settings_paused"
+    return None
 _TRANSITIONING_HUD_STATUSES = frozenset(
     {
         "THINKING",
@@ -3534,6 +3558,35 @@ def _run_agent_locked(
     last_ui_fingerprint = ""
     last_frame_id = 0
     last_confirm_ack_payload: dict[str, Any] | None = None
+    lifecycle_state: dict[str, Any] = {
+        "lifecycle": "waiting",
+        "overlay_open": False,
+        "overlay_kind": "",
+        "settings_paused": False,
+        "run_generation": 0,
+        "run_start_kind": "unknown",
+        "run_deck": "--",
+        "run_stake": "--",
+        "run_challenge": "",
+        "run_won": False,
+        "run_endless": False,
+        "win_ante": 8,
+        "run_seeded": False,
+        "menu_reason": "",
+        "wait_reason": "",
+        "manual_menu": False,
+        "seen_run_in_session": False,
+        "new_run": False,
+        "identity": {
+            "generation": None,
+            "start_kind": "unknown",
+            "digest": None,
+            "public_id": None,
+            "initialized": False,
+        },
+    }
+    overlay_hold_last_log_at = 0.0
+    manual_menu_last_log_at = 0.0
 
     def _get_duplex_receiver() -> Any | None:
         source = live_state_source
@@ -3721,10 +3774,25 @@ def _run_agent_locked(
         last_action_label = "-"
         top_candidates = []
 
+    def _effective_lifecycle_status(status: str) -> str:
+        status_upper = str(status or "").upper()
+        if status_upper == "DISCONNECTED":
+            return "disconnected"
+        if paused or status_upper == "PAUSED":
+            return "paused"
+        stored = str(lifecycle_state.get("lifecycle") or "waiting")
+        if stored == "overlay" or (
+            lifecycle_state.get("overlay_open") is True
+            and stored not in ("menu", "victory", "endless", "game_over", "new_run")
+        ):
+            return "overlay"
+        return stored
+
     def _emit_hud(status: str, *, force: bool = False) -> None:
         nonlocal last_hud_compare_key, last_hud_write_at
         nonlocal hud_last_written_status, hud_latest_payload
         nonlocal hud_pending_seq, hud_written_seq
+        effective_lifecycle = _effective_lifecycle_status(status)
         sticky_fields = sticky_hud.payload_fields(
             status=status,
             action_label=last_action_label,
@@ -3804,6 +3872,21 @@ def _run_agent_locked(
                     joker_reorder_stats["joker_reorders_failed"]
                 ),
                 "joker_reorders_noop": int(joker_reorder_stats["joker_reorders_noop"]),
+                "lifecycle": effective_lifecycle,
+                "overlay_open": bool(lifecycle_state.get("overlay_open")),
+                "overlay_kind": str(lifecycle_state.get("overlay_kind") or ""),
+                "settings_paused": bool(lifecycle_state.get("settings_paused")),
+                "run_generation": int(lifecycle_state.get("run_generation") or 0),
+                "run_start_kind": str(lifecycle_state.get("run_start_kind") or "unknown"),
+                "run_deck": str(lifecycle_state.get("run_deck") or "--"),
+                "run_stake": str(lifecycle_state.get("run_stake") or "--"),
+                "run_challenge": str(lifecycle_state.get("run_challenge") or ""),
+                "run_won": bool(lifecycle_state.get("run_won")),
+                "run_endless": bool(lifecycle_state.get("run_endless")),
+                "win_ante": int(lifecycle_state.get("win_ante") or 8),
+                "run_seeded": False,
+                "menu_reason": str(lifecycle_state.get("menu_reason") or ""),
+                "wait_reason": str(lifecycle_state.get("wait_reason") or ""),
                 "updated_at": time.time(),
             }
         if live_pimc_enabled:
@@ -4880,6 +4963,280 @@ def _run_agent_locked(
         log_prev_is_start = is_run_start
         log_last_phase = phase_now
 
+    def _apply_lifecycle_meta(
+        meta: Mapping[str, Any] | None,
+        snapshot: Mapping[str, Any] | None,
+        player_view: Mapping[str, Any] | None,
+    ) -> None:
+        if isinstance(meta, Mapping):
+            gen = meta.get("run_generation")
+            if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0:
+                lifecycle_state["run_generation"] = int(gen)
+            kind = meta.get("run_start_kind")
+            if isinstance(kind, str) and kind in ("new", "continue", "unknown"):
+                lifecycle_state["run_start_kind"] = kind
+            ov_open = meta.get("overlay_open")
+            if isinstance(ov_open, bool):
+                lifecycle_state["overlay_open"] = ov_open
+            ov_kind = meta.get("overlay_kind")
+            if isinstance(ov_kind, str):
+                lifecycle_state["overlay_kind"] = "" if ov_kind == "none" else ov_kind
+            paused_meta = meta.get("settings_paused")
+            if isinstance(paused_meta, bool):
+                lifecycle_state["settings_paused"] = paused_meta
+            endless_meta = meta.get("endless")
+            if isinstance(endless_meta, bool):
+                lifecycle_state["run_endless"] = endless_meta
+        if isinstance(player_view, Mapping):
+            run = player_view.get("run")
+            if isinstance(run, Mapping):
+                challenge = run.get("challenge")
+                if isinstance(challenge, str):
+                    lifecycle_state["run_challenge"] = challenge
+                else:
+                    lifecycle_state["run_challenge"] = ""
+                win_ante = run.get("win_ante")
+                if isinstance(win_ante, (int, float)) and not isinstance(win_ante, bool):
+                    lifecycle_state["win_ante"] = max(1, int(win_ante))
+        if isinstance(snapshot, Mapping):
+            deck_norm, stake_norm = run_identity_from_snapshot(snapshot)
+            if deck_norm is not None:
+                lifecycle_state["run_deck"] = deck_norm
+            if stake_norm is not None:
+                lifecycle_state["run_stake"] = stake_norm
+            run_won = bool(snapshot.get("won"))
+            lifecycle_state["run_won"] = run_won
+            if not isinstance(meta, Mapping) or "endless" not in meta:
+                try:
+                    ante_now = int(snapshot.get("ante") or 1)
+                except (TypeError, ValueError):
+                    ante_now = 1
+                lifecycle_state["run_endless"] = bool(
+                    run_won and ante_now > int(lifecycle_state.get("win_ante") or 8)
+                )
+
+    def _on_new_run_boundary(
+        snapshot: Mapping[str, Any],
+        meta: Mapping[str, Any] | None,
+        player_view: Mapping[str, Any] | None,
+    ) -> None:
+        nonlocal last_deck, last_stake, handled_terminal_fp, terminal_wait_logged_fp
+        nonlocal run_win_logged, verified_win_latched, restart_pending
+        nonlocal restart_failure_count, restart_backoff_until, last_restart_error
+        nonlocal restart_start_error_count, restart_suspended_reason
+        nonlocal waiting_for_run_announced, startup_transition_attempted
+        nonlocal last_state_fp, round_eval_key, round_eval_since
+        nonlocal last_board_fingerprint, last_ui_fingerprint, last_frame_id
+        nonlocal last_reorder_state_fp, reordered_this_state
+        nonlocal no_blind_refusal_cooldown_until, no_blind_refusal_cooldown_fp
+        nonlocal no_blind_refusal_last_log_at
+        nonlocal blind_precondition_cooldown_until, blind_precondition_cooldown_fp
+        nonlocal blind_precondition_last_log_at
+        nonlocal overlap_pending_key, overlap_pending_polls, last_overlap_extra
+        nonlocal run_active
+        try:
+            action_barrier.force_reset()
+        except Exception:  # noqa: BLE001 - boundary reset must stay best-effort
+            pass
+        rejected_actions.clear()
+        denied_consumable_actions.clear()
+        if live_overlap_scheduler is not None:
+            try:
+                live_overlap_scheduler.reset()
+            except Exception:  # noqa: BLE001
+                pass
+        overlap_payload_cache.clear()
+        last_overlap_extra = {}
+        state_fp_local = ""
+        if isinstance(snapshot, Mapping):
+            state_fp_local = _gamestate_fingerprint(dict(snapshot))
+        if isinstance(meta, Mapping):
+            last_board_fingerprint = str(
+                meta.get("board_fingerprint")
+                or meta.get("state_fingerprint")
+                or state_fp_local
+            )
+            last_ui_fingerprint = str(meta.get("ui_fingerprint") or "")
+            try:
+                last_frame_id = int(meta.get("frame_id") or 0)
+            except (TypeError, ValueError):
+                last_frame_id = 0
+        else:
+            last_board_fingerprint = state_fp_local
+            last_ui_fingerprint = ""
+            last_frame_id = 0
+        last_state_fp = None
+        last_reorder_state_fp = None
+        reordered_this_state = False
+        round_eval_key = None
+        round_eval_since = None
+        cash_out_sent_keys.clear()
+        handled_terminal_fp = None
+        terminal_wait_logged_fp = None
+        run_win_logged = False
+        verified_win_latched = False
+        restart_pending = False
+        restart_failure_count = 0
+        restart_backoff_until = 0.0
+        last_restart_error = None
+        restart_start_error_count = 0
+        restart_suspended_reason = None
+        waiting_for_run_announced = False
+        startup_transition_attempted = True
+        no_blind_refusal_cooldown_until = 0.0
+        no_blind_refusal_cooldown_fp = None
+        no_blind_refusal_last_log_at = 0.0
+        blind_precondition_cooldown_until = 0.0
+        blind_precondition_cooldown_fp = None
+        blind_precondition_last_log_at = 0.0
+        overlap_pending_key = None
+        overlap_pending_polls = 0
+        run_active = True
+        _reset_sticky_hud_decision()
+        if live_log_run_open:
+            _end_live_log_run(clean_exit=True, write_session_end=True)
+        deck_norm, stake_norm = run_identity_from_snapshot(
+            dict(snapshot) if isinstance(snapshot, Mapping) else None
+        )
+        if deck_norm is not None and stake_norm is not None:
+            if deck_norm != last_deck or stake_norm != last_stake:
+                print(
+                    f"[balatrobot] new run identity synced: "
+                    f"deck={deck_norm} stake={stake_norm}",
+                    flush=True,
+                )
+            last_deck, last_stake = deck_norm, stake_norm
+        lifecycle_state["manual_menu"] = False
+        lifecycle_state["overlay_open"] = False
+        lifecycle_state["overlay_kind"] = ""
+        lifecycle_state["settings_paused"] = False
+        lifecycle_state["menu_reason"] = ""
+        lifecycle_state["wait_reason"] = ""
+        lifecycle_state["new_run"] = True
+        lifecycle_state["lifecycle"] = "new_run"
+        lifecycle_state["run_won"] = False
+        lifecycle_state["run_endless"] = False
+        _apply_lifecycle_meta(meta, snapshot, player_view)
+
+    def _process_run_identity(
+        snapshot: Mapping[str, Any],
+        meta: Mapping[str, Any] | None,
+        player_view: Mapping[str, Any] | None,
+    ) -> str:
+        phase_now = str(snapshot.get("phase") or "")
+        if phase_now not in _ACTIVE_SNAPSHOT_PHASES:
+            return "inactive"
+        _apply_lifecycle_meta(meta, snapshot, player_view)
+        lifecycle_state["seen_run_in_session"] = True
+        ident = lifecycle_state["identity"]
+        has_meta = isinstance(meta, Mapping) and any(
+            key in meta
+            for key in (
+                "run_generation",
+                "run_start_kind",
+                "run_digest",
+                "run_public_id",
+            )
+        )
+        if not has_meta:
+            if lifecycle_state["manual_menu"]:
+                lifecycle_state["manual_menu"] = False
+                lifecycle_state["menu_reason"] = ""
+            lifecycle_state["wait_reason"] = ""
+            lifecycle_state["overlay_open"] = False
+            lifecycle_state["settings_paused"] = False
+            lifecycle_state["lifecycle"] = "run"
+            return "legacy"
+        assert isinstance(meta, Mapping)
+        raw_gen = meta.get("run_generation")
+        gen = (
+            int(raw_gen)
+            if isinstance(raw_gen, int) and not isinstance(raw_gen, bool) and raw_gen >= 0
+            else None
+        )
+        raw_kind = meta.get("run_start_kind")
+        kind = (
+            raw_kind
+            if isinstance(raw_kind, str)
+            and raw_kind in ("new", "continue", "unknown")
+            else "unknown"
+        )
+        raw_digest = meta.get("run_digest")
+        digest = raw_digest if isinstance(raw_digest, str) and raw_digest else None
+        raw_public = meta.get("run_public_id")
+        public_id = raw_public if isinstance(raw_public, str) and raw_public else None
+        prev_gen = ident.get("generation")
+        prev_digest = ident.get("digest")
+        prev_public = ident.get("public_id")
+        outcome = "preserve"
+        if not ident.get("initialized"):
+            ident.update(
+                generation=gen,
+                start_kind=kind,
+                digest=digest,
+                public_id=public_id,
+                initialized=True,
+            )
+            outcome = "baseline"
+        elif (
+            gen is None
+            or (isinstance(prev_gen, int) and gen < prev_gen)
+            or (gen == 0 and isinstance(prev_gen, int) and prev_gen > 0)
+        ):
+            # Exporter reload / generation regression: adopt baseline, never reset.
+            ident.update(
+                generation=gen,
+                start_kind=kind,
+                digest=digest,
+                public_id=public_id,
+                initialized=True,
+            )
+            outcome = "reload"
+        else:
+            is_new = False
+            if digest is not None and prev_digest is not None and digest != prev_digest:
+                is_new = True
+            elif public_id is not None and prev_public is not None and public_id != prev_public:
+                is_new = True
+            elif kind == "new" and isinstance(prev_gen, int) and gen != prev_gen:
+                is_new = True
+            elif (
+                digest is None
+                and prev_digest is None
+                and isinstance(prev_gen, int)
+                and gen != prev_gen
+                and kind != "continue"
+            ):
+                is_new = True
+            if is_new:
+                _on_new_run_boundary(snapshot, meta, player_view)
+                ident.update(
+                    generation=gen,
+                    start_kind=kind,
+                    digest=digest,
+                    public_id=public_id,
+                    initialized=True,
+                )
+                outcome = "new"
+            else:
+                ident.update(
+                    generation=gen if gen is not None else prev_gen,
+                    start_kind=kind,
+                    digest=digest if digest is not None else prev_digest,
+                    public_id=public_id if public_id is not None else prev_public,
+                    initialized=True,
+                )
+                if lifecycle_state["manual_menu"]:
+                    lifecycle_state["manual_menu"] = False
+                    lifecycle_state["menu_reason"] = ""
+                lifecycle_state["wait_reason"] = ""
+                if lifecycle_state["lifecycle"] in ("menu", "waiting"):
+                    lifecycle_state["lifecycle"] = "run"
+                outcome = "preserve"
+        lifecycle_state["run_generation"] = int(ident.get("generation") or 0)
+        lifecycle_state["run_start_kind"] = str(ident.get("start_kind") or "unknown")
+        return outcome
+
     def _live_log_step_fields(
         *,
         step: int,
@@ -5126,6 +5483,89 @@ def _run_agent_locked(
                     wait_label = "restart_pending_backoff"
                 else:
                     wait_label = f"raw_state_{raw_state.lower()}"
+                if (
+                    raw_state == "MENU"
+                    and lifecycle_state.get("seen_run_in_session")
+                    and not transition_state.transition_in_progress
+                    and handled_terminal_fp is None
+                    and not restart_pending
+                ):
+                    # Manual return to the main menu: never send menu()/start(),
+                    # even with --auto-restart ON. Preserve log/last identity
+                    # until the user starts a new run or continues this one.
+                    lifecycle_state["manual_menu"] = True
+                    lifecycle_state["menu_reason"] = "manual"
+                    lifecycle_state["wait_reason"] = "manual_menu_wait"
+                    last_phase = "menu"
+                    lifecycle_state["lifecycle"] = "menu"
+                    lifecycle_state["overlay_open"] = False
+                    lifecycle_state["overlay_kind"] = ""
+                    lifecycle_state["settings_paused"] = False
+                    restart_pending = False
+                    restart_backoff_until = 0.0
+                    restart_failure_count = 0
+                    _emit_hud(_wait_status())
+                    wait_s = _auto_wait_s(IDLE_BACKOFF_MIN_S)
+                    now_manual = time.monotonic()
+                    if (
+                        manual_menu_last_log_at <= 0.0
+                        or (now_manual - manual_menu_last_log_at) >= 1.0
+                    ):
+                        manual_menu_last_log_at = now_manual
+                        _append_jsonl(
+                            args.log_jsonl,
+                            {
+                                "timestamp": _utc_now(),
+                                "step": step,
+                                "state": {"phase": raw_state.lower()},
+                                "action": None,
+                                "wait": "manual_menu_wait",
+                                "run_state": WAITING_FOR_RUN_STATE,
+                                "raw_state": raw_state,
+                                "last_deck": last_deck,
+                                "last_stake": last_stake,
+                                "repeat_last_run": repeat_last_run,
+                                "auto_restart": auto_restart,
+                                "paused": paused,
+                                "run_generation": int(
+                                    lifecycle_state.get("run_generation") or 0
+                                ),
+                                "overlay_kind": "",
+                                "menu_reason": "manual",
+                                "dry_run": bool(args.dry_run),
+                            },
+                        )
+                    if args.dry_run:
+                        break
+                    _sleep_with_heartbeat(wait_s)
+                    continue
+                if raw_state == "MENU":
+                    last_phase = "menu"
+                    if (
+                        handled_terminal_fp is not None
+                        or restart_pending
+                        or transition_state.transition_in_progress
+                    ):
+                        lifecycle_state["menu_reason"] = "game_over"
+                    else:
+                        lifecycle_state["menu_reason"] = "startup"
+                    lifecycle_state["lifecycle"] = "menu"
+                    lifecycle_state["overlay_open"] = False
+                    lifecycle_state["overlay_kind"] = ""
+                    lifecycle_state["settings_paused"] = False
+                    lifecycle_state["wait_reason"] = (
+                        "waiting_for_run"
+                        if not auto_restart or wait_label in (
+                            "waiting_for_run",
+                            "waiting_for_last_run_identity",
+                            "restart_pending_backoff",
+                        )
+                        else ""
+                    )
+                else:
+                    lifecycle_state["lifecycle"] = "waiting"
+                    lifecycle_state["menu_reason"] = ""
+                    lifecycle_state["wait_reason"] = "waiting_for_run"
                 can_transition = (
                     raw_state == "MENU"
                     and auto_restart
@@ -5378,6 +5818,26 @@ def _run_agent_locked(
                 if repaired_gamestate is not None:
                     gamestate = repaired_gamestate
                     raw_state = raw_gamestate_state(gamestate)
+            state_fsd_meta: dict[str, Any] | None = None
+            if state_sample is not None:
+                sample_meta = getattr(state_sample, "fsd_meta", None)
+                if isinstance(sample_meta, Mapping):
+                    state_fsd_meta = dict(sample_meta)
+                else:
+                    sample_view_for_meta = getattr(state_sample, "player_view", None)
+                    if isinstance(sample_view_for_meta, Mapping):
+                        extracted_meta = extract_fsd_meta(sample_view_for_meta)
+                        if extracted_meta is not None:
+                            state_fsd_meta = extracted_meta
+            _process_run_identity(
+                snapshot,
+                state_fsd_meta,
+                (
+                    getattr(state_sample, "player_view", None)
+                    if state_sample is not None
+                    else None
+                ),
+            )
             _observe_run_identity_and_cancel(snapshot, step=step, raw_state=raw_state)
             log_deck_norm, log_stake_norm = run_identity_from_snapshot(snapshot)
             _ensure_live_log_run(
@@ -5623,17 +6083,6 @@ def _run_agent_locked(
                     exporter_round_eval_ready = bool(
                         sample_view.get("round_eval_ready")
                     )
-            state_fsd_meta: dict[str, Any] | None = None
-            if state_sample is not None:
-                sample_meta = getattr(state_sample, "fsd_meta", None)
-                if isinstance(sample_meta, Mapping):
-                    state_fsd_meta = dict(sample_meta)
-                else:
-                    sample_view_for_meta = getattr(state_sample, "player_view", None)
-                    if isinstance(sample_view_for_meta, Mapping):
-                        extracted_meta = extract_fsd_meta(sample_view_for_meta)
-                        if extracted_meta is not None:
-                            state_fsd_meta = extracted_meta
             effective_pacing, _pacing_override = _effective_pacing_for(state_fsd_meta)
             last_pacing_mode = effective_pacing
             sample_src = str(
@@ -5683,6 +6132,56 @@ def _run_agent_locked(
                     step = max(0, step - 1)
                     time.sleep(0.02)
                     continue
+            overlay_hold = _overlay_hold_reason(
+                state_fsd_meta, phase_now, terminal_outcome
+            )
+            if overlay_hold is not None:
+                lifecycle_state["overlay_open"] = True if overlay_hold == "overlay_open" else bool(
+                    lifecycle_state.get("overlay_open")
+                )
+                lifecycle_state["lifecycle"] = "overlay"
+                lifecycle_state["wait_reason"] = "overlay_hold"
+                lifecycle_state["new_run"] = False
+                _apply_lifecycle_meta(
+                    state_fsd_meta,
+                    snapshot,
+                    (
+                        getattr(state_sample, "player_view", None)
+                        if state_sample is not None
+                        else None
+                    ),
+                )
+                _emit_hud("RUNNING")
+                now_overlay = time.monotonic()
+                if (
+                    overlay_hold_last_log_at <= 0.0
+                    or (now_overlay - overlay_hold_last_log_at) >= 1.0
+                ):
+                    overlay_hold_last_log_at = now_overlay
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "action": None,
+                            "wait": "overlay_hold",
+                            "reason": overlay_hold,
+                            "overlay_kind": str(
+                                lifecycle_state.get("overlay_kind") or ""
+                            ),
+                            "run_generation": int(
+                                lifecycle_state.get("run_generation") or 0
+                            ),
+                            "dry_run": bool(args.dry_run),
+                        },
+                    )
+                if args.dry_run:
+                    break
+                _sleep_with_heartbeat(
+                    min(_auto_wait_s(IDLE_BACKOFF_MIN_S), 0.05)
+                )
+                continue
             last_anim_overlap_ms = 0.0
             last_dwell_pad_ms = 0.0
             last_dwell_active = False
@@ -5827,6 +6326,18 @@ def _run_agent_locked(
                 continue
 
             if terminal_outcome is not None:
+                lifecycle_state["lifecycle"] = (
+                    "victory" if terminal_outcome == "win" else "game_over"
+                )
+                lifecycle_state["overlay_open"] = False
+                lifecycle_state["overlay_kind"] = ""
+                lifecycle_state["settings_paused"] = False
+                lifecycle_state["new_run"] = False
+                lifecycle_state["wait_reason"] = (
+                    "waiting_for_run"
+                    if (not auto_restart or paused)
+                    else ""
+                )
                 terminal_fp = (
                     f"{raw_state}|{terminal_outcome}|"
                     f"{_gamestate_fingerprint(snapshot)}"
@@ -6093,6 +6604,8 @@ def _run_agent_locked(
                 run_win_logged = True
                 wins += 1
                 last_action = "RUN_WIN"
+                lifecycle_state["lifecycle"] = "endless"
+                lifecycle_state["run_endless"] = True
                 print(
                     "[balatrobot] win detected (Ante 8 cleared -> Endless "
                     f"ante={last_ante} phase={last_phase} step={step} "
@@ -6151,6 +6664,15 @@ def _run_agent_locked(
                         ),
                     )
 
+            if lifecycle_state.get("new_run"):
+                lifecycle_state["lifecycle"] = "new_run"
+            elif lifecycle_state.get("run_endless"):
+                lifecycle_state["lifecycle"] = "endless"
+            else:
+                lifecycle_state["lifecycle"] = "run"
+            lifecycle_state["wait_reason"] = ""
+            lifecycle_state["overlay_open"] = False
+            lifecycle_state["settings_paused"] = False
             amber_acorn_tracker.observe(
                 snapshot,
                 player_view=(
@@ -6649,6 +7171,11 @@ def _run_agent_locked(
                 break
 
             _set_hud_busy_status(None)
+            if lifecycle_state.get("new_run"):
+                lifecycle_state["new_run"] = False
+                lifecycle_state["lifecycle"] = (
+                    "endless" if lifecycle_state.get("run_endless") else "run"
+                )
             if overlap_pending:
                 _append_jsonl(
                     args.log_jsonl,
