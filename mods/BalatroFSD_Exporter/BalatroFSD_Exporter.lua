@@ -1693,8 +1693,8 @@ local function build_game(g, phase)
     local joker_limit = g and g.jokers and g.jokers.config and g.jokers.config.card_limit
     local cons_limit = g and g.consumeables and g.consumeables.config and g.consumeables.config.card_limit
     out.hand_size = finite_or(number_or(game.hand_size, hand_limit or 8), 8)
-    out.joker_slots = finite_or(number_or(game.joker_slots, joker_limit or 5), 5)
-    out.consumable_slots = finite_or(number_or(game.consumable_slots, cons_limit or 2), 2)
+    out.joker_slots = finite_or(number_or(joker_limit, number_or(game.joker_slots, 5)), 5)
+    out.consumable_slots = finite_or(number_or(cons_limit, number_or(game.consumable_slots, 2)), 2)
     out.interest_cap = finite_or(number_or(game.interest_cap, 25), 25)
     out.interest_amount = finite_or(number_or(game.interest_amount, 1), 1)
     out.discount_percent = finite_or(number_or(game.discount_percent, 0), 0)

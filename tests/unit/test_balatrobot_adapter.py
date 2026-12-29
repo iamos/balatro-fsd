@@ -1804,6 +1804,291 @@ class StateTranslatorUnitTest(unittest.TestCase):
         self.assertEqual(pop_mask["pickable_pack_indices"], [0, 1])
         self.assertEqual(pop_mask["legal_action_count"], 3)
 
+    def test_consumable_mask_respects_joker_slots_and_ankh_rules(self) -> None:
+        from balatro_fsd.card_targets import build_pointer_card_metadata
+
+        def cons(key: str, sort_id: int, set_name: str) -> dict[str, Any]:
+            return _bcard(key, sort_id=sort_id, set_name=set_name, label=key)
+
+        hand = _hand_cards_from_fixture()
+        slot_cons = [
+            cons("c_judgement", 1, "TAROT"),
+            cons("c_wraith", 2, "SPECTRAL"),
+            cons("c_soul", 3, "SPECTRAL"),
+            cons("c_ankh", 4, "SPECTRAL"),
+        ]
+        jokers5 = [_joker_blueprint(sort_id=101 + i) for i in range(5)]
+
+        # 5/5 full: Judgement/Wraith/The Soul and Ankh (check_use) are illegal.
+        gs_full = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=jokers5,
+            consumables=slot_cons,
+            joker_limit=5,
+            consumable_limit=4,
+        )
+        snap, mask = self.translator.translate(gs_full)
+        self.assertEqual(snap["joker_limit"], 5)
+        self.assertEqual(len(snap["jokers"]), 5)
+        self.assertEqual(mask["usable_consumable_indices"], [])
+        self.assertEqual(mask["usable_consumable_choices"], [])
+        translator = ActionTranslator()
+        for idx in range(4):
+            with self.assertRaises(IllegalActionError):
+                translator.translate(
+                    ["UseConsumable", idx, None], snapshot=snap, mask=mask
+                )
+        meta = build_pointer_card_metadata(snap, mask)
+        self.assertEqual(meta["card_active"], [0] * 9)
+        if HAS_TORCH and HAS_NUMPY:
+            from balatro_fsd.strategy.rl_policy import _pointer_legal_masks
+
+            at_mask, ent_mask = _pointer_legal_masks(snap, [False] * 36, mask)
+            self.assertFalse(at_mask[15])
+            self.assertFalse(any(ent_mask[15]))
+
+        # 4/5: one free slot makes all four legal.
+        gs_free = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=jokers5[:4],
+            consumables=slot_cons,
+            joker_limit=5,
+            consumable_limit=4,
+        )
+        free_snap, free_mask = self.translator.translate(gs_free)
+        self.assertEqual(free_snap["joker_limit"], 5)
+        self.assertEqual(len(free_snap["jokers"]), 4)
+        self.assertEqual(free_mask["usable_consumable_indices"], [0, 1, 2, 3])
+
+        # Ankh exact rules: needs >=1 Joker and joker_slots > 1 and free slot (check_use).
+        ankh = [cons("c_ankh", 1, "SPECTRAL")]
+        one_joker = [_joker_blueprint(sort_id=150)]
+        cases = [
+            ([], 5, []),
+            (one_joker, 5, [0]),
+            (one_joker, 1, []),
+        ]
+        for jokers, limit, expected in cases:
+            gs = _base_gamestate(
+                state="SELECTING_HAND",
+                hand=hand,
+                jokers=jokers,
+                consumables=ankh,
+                joker_limit=limit,
+                consumable_limit=2,
+            )
+            _s, m = self.translator.translate(gs)
+            self.assertEqual(m["usable_consumable_indices"], expected)
+
+        # Negative edition expands slots: 6/6 blocks, 5/6 allows.
+        neg = _joker_blueprint(sort_id=200)
+        neg["modifier"] = {"edition": "NEGATIVE"}
+        plains = [_joker_blueprint(sort_id=201 + i) for i in range(5)]
+        gs_6 = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=[neg, *plains],
+            consumables=slot_cons,
+            joker_limit=6,
+            consumable_limit=4,
+        )
+        snap_6, mask_6 = self.translator.translate(gs_6)
+        self.assertEqual(snap_6["joker_limit"], 6)
+        self.assertEqual(len(snap_6["jokers"]), 6)
+        self.assertEqual(mask_6["usable_consumable_indices"], [])
+
+        gs_5of6 = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=[neg, *plains[:4]],
+            consumables=slot_cons,
+            joker_limit=6,
+            consumable_limit=4,
+        )
+        snap_5, mask_5 = self.translator.translate(gs_5of6)
+        self.assertEqual(snap_5["joker_limit"], 6)
+        self.assertEqual(len(snap_5["jokers"]), 5)
+        self.assertEqual(mask_5["usable_consumable_indices"], [0, 1, 2, 3])
+
+    def test_consumable_mask_editions_aura_and_targetless_rules(self) -> None:
+        from balatro_fsd.card_targets import build_pointer_card_metadata
+
+        def cons(key: str, sort_id: int, set_name: str) -> dict[str, Any]:
+            return _bcard(key, sort_id=sort_id, set_name=set_name, label=key)
+
+        hand = _hand_cards_from_fixture()
+        hand_ed = copy.deepcopy(hand)
+        for card in hand_ed:
+            card["modifier"] = {"edition": "FOIL"}
+        jokers5 = [_joker_blueprint(sort_id=300 + i) for i in range(5)]
+        foil_jokers = copy.deepcopy(jokers5)
+        for joker in foil_jokers:
+            joker["modifier"] = {"edition": "FOIL"}
+        ed_cons = [
+            cons("c_ectoplasm", 1, "SPECTRAL"),
+            cons("c_hex", 2, "SPECTRAL"),
+            cons("c_wheel_of_fortune", 3, "TAROT"),
+            cons("c_aura", 4, "SPECTRAL"),
+        ]
+
+        # All jokers editioned: Ectoplasm/Hex/Wheel illegal, Aura legal (editionless hand).
+        gs = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=foil_jokers,
+            consumables=ed_cons,
+            joker_limit=5,
+            consumable_limit=4,
+        )
+        _snap, mask = self.translator.translate(gs)
+        self.assertEqual(mask["usable_consumable_indices"], [3])
+
+        # All hand cards editioned: Aura has no valid target either.
+        gs_ed_hand = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand_ed,
+            jokers=foil_jokers,
+            consumables=ed_cons,
+            joker_limit=5,
+            consumable_limit=4,
+        )
+        _snap, mask_ed_hand = self.translator.translate(gs_ed_hand)
+        self.assertEqual(mask_ed_hand["usable_consumable_indices"], [])
+
+        # One editionless Joker makes Ectoplasm/Hex/Wheel legal even at 5/5 full slots.
+        jokers_mixed = [_joker_blueprint(sort_id=350), *foil_jokers[1:]]
+        gs_mixed = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand_ed,
+            jokers=jokers_mixed,
+            consumables=ed_cons,
+            joker_limit=5,
+            consumable_limit=4,
+        )
+        _snap, mask_mixed = self.translator.translate(gs_mixed)
+        self.assertEqual(mask_mixed["usable_consumable_indices"], [0, 1, 2])
+
+        # Pointer card-target metadata stays inactive for forbidden/illegal slot 0 while
+        # legal Aura/Strength carry target metadata; Planets stay target-less.
+        mixed_cons = [
+            cons("c_judgement", 1, "TAROT"),
+            cons("c_pluto", 2, "PLANET"),
+            cons("c_aura", 3, "SPECTRAL"),
+            cons("c_strength", 4, "TAROT"),
+        ]
+        gs_meta = _base_gamestate(
+            state="SELECTING_HAND",
+            hand=hand,
+            jokers=jokers5,
+            consumables=mixed_cons,
+            joker_limit=5,
+            consumable_limit=4,
+        )
+        snap_meta, mask_meta = self.translator.translate(gs_meta)
+        self.assertEqual(mask_meta["usable_consumable_indices"], [1, 2, 3])
+        meta = build_pointer_card_metadata(snap_meta, mask_meta)
+        self.assertEqual(meta["card_active"][:4], [0, 0, 1, 1])
+        self.assertEqual(meta["card_min"][2:4], [1, 1])
+        self.assertEqual(meta["card_max"][2:4], [1, 2])
+
+        # Target-less spectral cards need hand size > 1 and are selecting_hand/pack only.
+        familiar = [cons("c_familiar", 1, "SPECTRAL")]
+        for hand_cards, state, expected in [
+            (hand[:1], "SELECTING_HAND", []),
+            (hand[:2], "SELECTING_HAND", [0]),
+            (hand[:2], "SHOP", []),
+        ]:
+            gs = _base_gamestate(
+                state=state,
+                hand=hand_cards,
+                consumables=familiar,
+                joker_limit=5,
+                consumable_limit=2,
+            )
+            _s, m = self.translator.translate(gs)
+            self.assertEqual(m["usable_consumable_indices"], expected)
+        pack_gs = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED",
+            hand=hand[:2],
+            jokers=[],
+            pack=[cons("c_familiar", 1, "SPECTRAL")],
+            joker_limit=5,
+            consumable_limit=2,
+        )
+        _ps, pack_mask = self.translator.translate(pack_gs)
+        self.assertEqual(pack_mask["pickable_pack_indices"], [0])
+        pack_gs_one = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED",
+            hand=hand[:1],
+            jokers=[],
+            pack=[cons("c_familiar", 1, "SPECTRAL")],
+            joker_limit=5,
+            consumable_limit=2,
+        )
+        _ps1, pack_mask_one = self.translator.translate(pack_gs_one)
+        self.assertEqual(pack_mask_one["pickable_pack_indices"], [])
+
+    def test_consumable_shop_and_pack_slot_gates(self) -> None:
+        def cons(key: str, sort_id: int, set_name: str) -> dict[str, Any]:
+            return _bcard(key, sort_id=sort_id, set_name=set_name, label=key)
+
+        jokers5 = [_joker_blueprint(sort_id=400 + i) for i in range(5)]
+        shop_cons = [
+            cons("c_ankh", 1, "SPECTRAL"),
+            cons("c_judgement", 2, "TAROT"),
+            cons("c_pluto", 3, "PLANET"),
+            cons("c_emperor", 4, "TAROT"),
+        ]
+        shop_gs = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            jokers=jokers5,
+            consumables=[],
+            shop=shop_cons,
+            money=50,
+            joker_limit=5,
+            consumable_limit=2,
+        )
+        _snap, shop_mask = self.translator.translate(shop_gs)
+        self.assertEqual(
+            [c["index"] for c in shop_mask["buy_and_use_choices"]], [0, 2, 3]
+        )
+
+        # Negative shop Joker is buyable at 5/5 full slots.
+        neg_shop_joker = cons("j_joker", 1, "JOKER")
+        neg_shop_joker["modifier"] = {"edition": "NEGATIVE"}
+        neg_shop = _base_gamestate(
+            state="SHOP",
+            hand=[],
+            jokers=jokers5,
+            consumables=[],
+            shop=[neg_shop_joker],
+            money=50,
+            joker_limit=5,
+            consumable_limit=2,
+        )
+        _ns, neg_shop_mask = self.translator.translate(neg_shop)
+        self.assertEqual(neg_shop_mask["buyable_shop_indices"], [0])
+
+        pack_cards = [
+            cons("c_ankh", 1, "SPECTRAL"),
+            cons("c_judgement", 2, "TAROT"),
+            cons("c_pluto", 3, "PLANET"),
+        ]
+        pack_gs = _base_gamestate(
+            state="SMODS_BOOSTER_OPENED",
+            hand=_hand_cards_from_fixture()[:2],
+            jokers=jokers5,
+            consumables=[],
+            pack=pack_cards,
+            joker_limit=5,
+            consumable_limit=2,
+        )
+        _ps, pack_mask = self.translator.translate(pack_gs)
+        self.assertEqual(pack_mask["pickable_pack_indices"], [2])
+
 
 class BalatroBotRPCClientTest(unittest.TestCase):
     def test_health_gamestate_id_increment_and_action_params(self) -> None:
@@ -4231,6 +4516,120 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         self.assertEqual(tel_other["hand_targets"], [3])
         self.assertEqual(tel_other["target_source"], "fallback")
         self.assertEqual(tel_other["target_mask"], 0b1000)
+
+    def test_not_allowed_consumable_refusal_blocks_same_state_retries(self) -> None:
+        from unittest import mock
+
+        from balatro_fsd.schema import ActionDecision, ActionProposal, OperationMode
+
+        cli = _load_cli_module()
+        denied: set[str] = set()
+        for idx in range(cli.MAX_DENIED_CONSUMABLE_ACTIONS + 5):
+            cli._record_denied_consumable_action(
+                denied, ["UseConsumable", idx, [0]]
+            )
+        self.assertEqual(len(denied), cli.MAX_DENIED_CONSUMABLE_ACTIONS)
+
+        hand = _hand_cards_from_fixture()[:3]
+        strength = _bcard(
+            "c_strength", sort_id=701, set_name="TAROT", label="Strength"
+        )
+        gs = _base_gamestate(
+            state="SELECTING_HAND", hand=hand, consumables=[strength]
+        )
+        rpc_calls: list[str] = []
+        use_calls: list[dict[str, Any]] = []
+
+        def handler(method: str, params: dict[str, Any]) -> Any:
+            rpc_calls.append(method)
+            if method == "health":
+                return {"status": "ok"}
+            if method == "gamestate":
+                return copy.deepcopy(gs)
+            if method == "use":
+                use_calls.append(dict(params))
+                raise _MockRPCError(
+                    -32003,
+                    "Consumable 'Strength' cannot be used at this time",
+                    "NOT_ALLOWED",
+                )
+            return {"ok": True}
+
+        server = MockBalatrobotServer(handler)
+        self.addCleanup(server.close)
+
+        class _StubPolicy:
+            obs_version = "v9_all_deck"
+            used_ema = True
+
+            def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def decide(self, _snap: Any, _mask: Any, **_kw: Any) -> ActionDecision:
+                return ActionDecision(
+                    schema_version="1.0.0",
+                    mode=OperationMode.FSD,
+                    should_execute=True,
+                    action=["UseConsumable", 0, [1, 2]],
+                    proposals=[
+                        ActionProposal(
+                            action=["UseConsumable", 0, [0]],
+                            score=0.4,
+                            prob=0.2,
+                            label="Use variant",
+                        )
+                    ],
+                    p_win=0.5,
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hud_dir = Path(tmp) / "BalatroFSD_HUD"
+            hud_dir.mkdir()
+            log_path = Path(tmp) / "refusal.jsonl"
+            with (
+                mock.patch(
+                    "balatro_fsd.strategy.rl_policy.TokenTransformerPolicy",
+                    _StubPolicy,
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                code = cli.run_agent(
+                    [
+                        "--checkpoint",
+                        str(self.ckpt_path),
+                        "--url",
+                        server.url,
+                        "--device",
+                        "cpu",
+                        "--mode",
+                        "auto",
+                        "--delay-ms",
+                        "0",
+                        "--hud-dir",
+                        str(hud_dir),
+                        "--log-jsonl",
+                        str(log_path),
+                        "--max-steps",
+                        "1",
+                    ]
+                )
+            records = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        self.assertEqual(code, 0)
+        # The same consumable is attempted once; the alternative target proposal is also
+        # blocked at the same state, and a safe fallback action executes.
+        self.assertEqual(len(use_calls), 1)
+        self.assertEqual(rpc_calls.count("use"), 1)
+        self.assertIn("play", rpc_calls)
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["action"], ["UseConsumable", 0, [1, 2]])
+        self.assertIn("-32003", str(records[0]["error"]))
+        self.assertEqual(records[1]["action"], ["PlayHand", [0]])
+        self.assertIsNone(records[1]["error"])
 
     def test_hud_lua_diegetic_ui_autolaunch_and_f7_compact(self) -> None:
         lua_path = REPO / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"

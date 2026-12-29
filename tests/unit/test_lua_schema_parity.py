@@ -31,6 +31,8 @@ class LuaBridgeSchemaParityTest(unittest.TestCase):
                 re.compile(rf"\b{re.escape(key)}\s*="),
                 f"BalatroFSD.lua missing action mask key: {key}",
             )
+        # Consumable legality must include Card:check_use (Ankh at full joker slots).
+        self.assertIn("c:check_use()", source)
 
 
 if __name__ == "__main__":

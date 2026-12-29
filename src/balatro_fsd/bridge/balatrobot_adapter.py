@@ -30,6 +30,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from balatro_fsd.bridge.player_view_centers import CENTER_KEY_TO_SET
 from balatro_fsd.card_targets import (
     CONSUMABLE_CARD_TARGET_REQUIREMENTS,
     PACK_CARD_TARGET_REQUIREMENTS,
@@ -935,6 +936,29 @@ PACK_TARGET_REQUIREMENTS: dict[str, tuple[int, int]] = PACK_CARD_TARGET_REQUIREM
 # Consumables with no max_highlighted that still fail `can_use_consumeable` without a
 # needed resource (mirrors pack.lua's `requires_joker` special case for Ankh).
 CONSUMABLE_REQUIRES_JOKER: frozenset[str] = frozenset({"c_ankh"})
+# Vanilla `Card:can_use_consumeable` unconditional branches: The Hermit, Temperance,
+# Black Hole and every Planet (hand_type config).
+PLANET_CONSUMABLES: frozenset[str] = frozenset(
+    key for key, center_set in CENTER_KEY_TO_SET.items() if center_set == "Planet"
+)
+ALWAYS_USABLE_CONSUMABLES: frozenset[str] = frozenset(
+    {"c_hermit", "c_temperance", "c_black_hole"}
+) | PLANET_CONSUMABLES
+# Spectral cards that need no highlighted targets but require hand size > 1.
+TARGET_LESS_HAND_CONSUMABLES: frozenset[str] = frozenset(
+    {"c_familiar", "c_grim", "c_incantation", "c_immolate", "c_sigil", "c_ouija"}
+)
+
+
+def _joker_editionless(jokers: list[Mapping[str, Any]]) -> bool:
+    return any(
+        isinstance(j, Mapping)
+        and (
+            not isinstance(j.get("edition"), str)
+            or not j.get("edition", "").strip()
+        )
+        for j in jokers
+    )
 # Mirror training/eval Rust `action_map.rs::MAX_SHOP_REROLLS_SAFETY_BOUND`: the
 # artificial 3-reroll cap is removed; only a high safety bound (64) guards runaway
 # Reroll loops into NextRound while existing max_steps/deadline guards remain.
@@ -4060,8 +4084,14 @@ class StateTranslator:
         *,
         for_pack: bool = False,
         raw_card: Mapping[str, Any] | None = None,
+        check_use: bool = True,
+        in_consumables: bool = True,
     ) -> bool:
-        """Return whether the card is usable; never prefills leading target cards."""
+        """Return whether the card is usable; never prefills leading target cards.
+
+        Mirrors vanilla ``Card:can_use_consumeable`` and ``Card:check_use``
+        (jackdaw ``Game::can_use_consumeable_with`` / ``Game::check_use``).
+        """
         if (
             cons.get("debuffed") is True
             or cons.get("usable") is False
@@ -4081,27 +4111,59 @@ class StateTranslator:
             ):
                 return False
         key = _to_str(cons.get("key", ""))
-        jokers = snapshot.get("jokers") or []
-        if key == "c_fool":
-            last_tp = _to_str(snapshot.get("last_tarot_planet") or "")
-            if not last_tp or last_tp == "c_fool":
+        if not key or key == "hidden":
+            return False
+        jokers = list(snapshot.get("jokers") or [])
+        consumables = list(snapshot.get("consumables") or [])
+        joker_limit = max(0, _to_int(snapshot.get("joker_limit"), 5))
+        consumable_limit = max(0, _to_int(snapshot.get("consumable_limit"), 2))
+        consumable_room = len(consumables) < consumable_limit or in_consumables
+        if for_pack:
+            if phase != "pack_opening":
                 return False
-        if key in ("c_ankh", "c_hex") or key in CONSUMABLE_REQUIRES_JOKER:
-            if len(jokers) < 1:
+        elif phase not in ("selecting_hand", "shop"):
+            return False
+        if key in ALWAYS_USABLE_CONSUMABLES:
+            return True
+        if key == "c_wheel_of_fortune":
+            return _joker_editionless(jokers)
+        if key == "c_ankh":
+            if not jokers or joker_limit <= 1:
                 return False
-        if key in ("c_wheel_of_fortune", "c_ectoplasm"):
-            if not any(not j.get("edition") for j in jokers):
+            if check_use and len(jokers) >= joker_limit:
                 return False
-        if card_target_requirement(cons, for_pack=for_pack) is not None:
-            if not for_pack and phase != "selecting_hand":
-                return False
-            if for_pack and phase != "pack_opening":
+            return True
+        if key == "c_aura":
+            if for_pack:
+                if phase != "pack_opening":
+                    return False
+            elif phase != "selecting_hand":
                 return False
             return has_valid_target_selection(snapshot, cons, for_pack=for_pack)
-        if for_pack:
-            return True
-        # Non-targeted consumables are only usable through balatrobot in use-allowed states.
-        return phase in ("selecting_hand", "shop")
+        if key in ("c_ectoplasm", "c_hex"):
+            return _joker_editionless(jokers)
+        if key in ("c_emperor", "c_high_priestess"):
+            return consumable_room
+        if key == "c_fool":
+            last_tp = _to_str(snapshot.get("last_tarot_planet") or "")
+            return consumable_room and bool(last_tp) and last_tp != "c_fool"
+        if key in ("c_judgement", "c_soul", "c_wraith"):
+            return len(jokers) < joker_limit
+        if card_target_requirement(cons, for_pack=for_pack) is not None:
+            if for_pack:
+                if phase != "pack_opening":
+                    return False
+            elif phase != "selecting_hand":
+                return False
+            return has_valid_target_selection(snapshot, cons, for_pack=for_pack)
+        if key in TARGET_LESS_HAND_CONSUMABLES:
+            if for_pack:
+                if phase != "pack_opening":
+                    return False
+            elif phase != "selecting_hand":
+                return False
+            return len(list(snapshot.get("hand") or [])) > 1
+        return False
 
     def _action_mask(
         self,
@@ -4125,21 +4187,38 @@ class StateTranslator:
         buyable_shop_indices: list[int] = []
         buy_and_use_choices: list[dict[str, Any]] = []
         if phase == "shop":
-            for item in shop_items:
+            raw_shop_list = _raw_area_cards(
+                _lookup(gamestate, "shop", "shop_jokers", "shop_cards")
+            )
+            for pos, item in enumerate(shop_items):
                 idx = int(item["index"])
                 if int(item["cost"]) > spendable:
                     continue
                 item_set = item.get("set")
-                if item_set == "Joker" and len(jokers) >= joker_limit:
+                negative = _to_str(item.get("edition"), "").lower() == "negative"
+                extra = 1 if negative else 0
+                if item_set == "Joker" and len(jokers) >= joker_limit + extra:
                     continue
                 if (
                     item_set in ("Tarot", "Planet", "Spectral")
-                    and len(consumables) >= consumable_limit
+                    and len(consumables) >= consumable_limit + extra
                 ):
                     continue
                 buyable_shop_indices.append(idx)
                 if item_set in ("Tarot", "Planet", "Spectral"):
-                    if self._consumable_usable(item, snapshot, "shop"):
+                    raw_shop_c = (
+                        _as_mapping(raw_shop_list[pos])
+                        if pos < len(raw_shop_list)
+                        else None
+                    )
+                    if self._consumable_usable(
+                        item,
+                        snapshot,
+                        "shop",
+                        raw_card=raw_shop_c,
+                        check_use=False,
+                        in_consumables=False,
+                    ):
                         buy_and_use_choices.append({"index": idx, "targets": None})
 
         redeemable_voucher_indices: list[int] = []
@@ -4172,7 +4251,14 @@ class StateTranslator:
             for pos, cons in enumerate(consumables):
                 idx = int(cons["index"])
                 raw_c = _as_mapping(raw_cons_list[pos]) if pos < len(raw_cons_list) else None
-                if not self._consumable_usable(cons, snapshot, phase, raw_card=raw_c):
+                if not self._consumable_usable(
+                    cons,
+                    snapshot,
+                    phase,
+                    raw_card=raw_c,
+                    check_use=True,
+                    in_consumables=True,
+                ):
                     continue
                 # Metadata-only: hand targets come exclusively from the model card-target
                 # head (or explicit caller targets), never from adapter-prefilled defaults.
@@ -4184,14 +4270,30 @@ class StateTranslator:
         pack_cards = snapshot_pack_cards(snapshot)
         has_pack_cards = bool(pack_cards)
         if phase == "pack_opening" and has_pack_cards:
-            for card in pack_cards:
+            raw_pack_list = _raw_area_cards(_lookup(gamestate, "pack", "pack_cards"))
+            for pos, card in enumerate(pack_cards):
                 idx = int(card["index"])
+                card_set = card.get("set")
                 # balatrobot's pack endpoint refuses any Joker pick at full slots
                 # (no Negative exception in v1.5.2).
-                if card.get("set") == "Joker" and len(jokers) >= joker_limit:
+                if card_set == "Joker" and len(jokers) >= joker_limit:
                     continue
-                if not self._consumable_usable(card, snapshot, phase, for_pack=True):
-                    continue
+                if card_set in ("Tarot", "Planet", "Spectral"):
+                    raw_pc = (
+                        _as_mapping(raw_pack_list[pos])
+                        if pos < len(raw_pack_list)
+                        else None
+                    )
+                    if not self._consumable_usable(
+                        card,
+                        snapshot,
+                        phase,
+                        for_pack=True,
+                        raw_card=raw_pc,
+                        check_use=True,
+                        in_consumables=False,
+                    ):
+                        continue
                 pickable_pack_indices.append(idx)
                 pickable_pack_choices.append({"index": idx, "targets": None})
 

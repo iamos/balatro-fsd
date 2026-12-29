@@ -301,7 +301,9 @@ function BalatroFSD.serialize_action_mask(snapshot)
     local usable_consumable_choices = {}
     if G.consumeables and G.consumeables.cards then
         for i, c in ipairs(G.consumeables.cards) do
-            if c.can_use_consumeable and c:can_use_consumeable() then
+            local can_use = c.can_use_consumeable and c:can_use_consumeable()
+            local check_use = c.check_use and c:check_use and c:check_use()
+            if can_use and not check_use then
                 usable_consumable_indices[#usable_consumable_indices + 1] = i - 1
                 usable_consumable_choices[#usable_consumable_choices + 1] = { index = i - 1, targets = nil }
             end

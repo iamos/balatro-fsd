@@ -1266,6 +1266,340 @@ class PlayerViewAdapterTest(unittest.TestCase):
         _snap7, mask7 = PlayerViewAdapter().translate(neg_shop)
         self.assertIn(1, mask7["buyable_shop_indices"])
 
+    @staticmethod
+    def _pv_card(
+        key: str,
+        *,
+        card_id: int,
+        edition: str | None = None,
+        rank: str | None = None,
+        suit: str | None = None,
+        front: str | None = None,
+        forced: bool = False,
+    ) -> dict[str, Any]:
+        template = copy.deepcopy(_load_player_view_fixture()["shop"]["jokers"][0])
+        template.update(
+            {
+                "id": card_id,
+                "key": key,
+                "edition": edition,
+                "front": front,
+                "rank": rank,
+                "suit": suit,
+                "face_down": False,
+                "forced": forced,
+                "debuff": False,
+                "cost": 3,
+                "sell_cost": 1,
+                "sellable": False,
+            }
+        )
+        return template
+
+    @classmethod
+    def _pv_view(
+        cls,
+        *,
+        phase: str = "selecting_hand",
+        hand: list[dict[str, Any]] | None = None,
+        jokers: list[dict[str, Any]] | None = None,
+        consumables: list[dict[str, Any]] | None = None,
+        shop: dict[str, Any] | None = None,
+        pack: dict[str, Any] | None = None,
+        joker_slots: int = 5,
+        consumable_slots: int = 4,
+        dollars: int = 50,
+        last_tarot_planet: str | None = None,
+    ) -> dict[str, Any]:
+        view = copy.deepcopy(_load_player_view_fixture())
+        view["phase"] = phase
+        view["hand"] = list(hand or [])
+        view["jokers"] = list(jokers or [])
+        view["consumables"] = list(consumables or [])
+        view["shop"] = shop
+        view["pack"] = pack
+        view["game"]["joker_slots"] = joker_slots
+        view["game"]["consumable_slots"] = consumable_slots
+        view["game"]["dollars"] = dollars
+        view["game"]["last_tarot_planet"] = last_tarot_planet
+        return view
+
+    def _pv_hand(self, count: int, *, edition: str | None = None) -> list[dict[str, Any]]:
+        return [
+            self._pv_card(
+                "c_base",
+                card_id=1000 + i,
+                edition=edition,
+                rank="Ace" if i == 0 else "2",
+                suit="Hearts",
+                front="H_A" if i == 0 else "H_2",
+            )
+            for i in range(count)
+        ]
+
+    def test_consumable_mask_respects_full_slots_negative_slots_and_ankh(self) -> None:
+        adapter = PlayerViewAdapter()
+        hand = self._pv_hand(3)
+        jokers5 = [
+            self._pv_card("j_joker", card_id=2000 + i) for i in range(5)
+        ]
+        slot_cons = [
+            self._pv_card("c_judgement", card_id=2100),
+            self._pv_card("c_wraith", card_id=2101),
+            self._pv_card("c_soul", card_id=2102),
+            self._pv_card("c_ankh", card_id=2103),
+        ]
+        view = self._pv_view(
+            hand=hand,
+            jokers=jokers5,
+            consumables=slot_cons,
+            joker_slots=5,
+            consumable_slots=4,
+        )
+        self.assertEqual(validate_player_view(view), [])
+        snap, mask = adapter.translate(view)
+        self.assertEqual(snap["joker_limit"], 5)
+        self.assertEqual(len(snap["jokers"]), 5)
+        self.assertEqual(mask["usable_consumable_indices"], [])
+
+        free_view = self._pv_view(
+            hand=hand,
+            jokers=jokers5[:4],
+            consumables=slot_cons,
+            joker_slots=5,
+            consumable_slots=4,
+        )
+        _s, free_mask = adapter.translate(free_view)
+        self.assertEqual(free_mask["usable_consumable_indices"], [0, 1, 2, 3])
+
+        # Ankh exact rules: needs >=1 Joker and joker_slots > 1 and a free slot (check_use).
+        one_joker = [self._pv_card("j_joker", card_id=2200)]
+        for jokers, limit, expected in [
+            ([], 5, []),
+            (one_joker, 5, [0]),
+            (one_joker, 1, []),
+        ]:
+            v = self._pv_view(
+                hand=hand,
+                jokers=jokers,
+                consumables=[self._pv_card("c_ankh", card_id=2210)],
+                joker_slots=limit,
+                consumable_slots=2,
+            )
+            _s, m = adapter.translate(v)
+            self.assertEqual(m["usable_consumable_indices"], expected)
+
+        # Negative joker expands slots: 6/6 full blocks, 5/6 allows.
+        neg = self._pv_card("j_joker", card_id=2300, edition="negative")
+        plains = [
+            self._pv_card("j_joker", card_id=2301 + i) for i in range(5)
+        ]
+        full6 = self._pv_view(
+            hand=hand,
+            jokers=[neg, *plains],
+            consumables=slot_cons,
+            joker_slots=6,
+            consumable_slots=4,
+        )
+        snap6, mask6 = adapter.translate(full6)
+        self.assertEqual(snap6["joker_limit"], 6)
+        self.assertEqual(len(snap6["jokers"]), 6)
+        self.assertEqual(mask6["usable_consumable_indices"], [])
+        free56 = self._pv_view(
+            hand=hand,
+            jokers=[neg, *plains[:4]],
+            consumables=slot_cons,
+            joker_slots=6,
+            consumable_slots=4,
+        )
+        snap56, mask56 = adapter.translate(free56)
+        self.assertEqual(snap56["joker_limit"], 6)
+        self.assertEqual(len(snap56["jokers"]), 5)
+        self.assertEqual(mask56["usable_consumable_indices"], [0, 1, 2, 3])
+
+    def test_consumable_mask_editions_aura_and_shop_pack_rules(self) -> None:
+        adapter = PlayerViewAdapter()
+        hand = self._pv_hand(3)
+        foil_jokers = [
+            self._pv_card("j_joker", card_id=2400 + i, edition="foil")
+            for i in range(5)
+        ]
+        ed_cons = [
+            self._pv_card("c_ectoplasm", card_id=2500),
+            self._pv_card("c_hex", card_id=2501),
+            self._pv_card("c_wheel_of_fortune", card_id=2502),
+            self._pv_card("c_aura", card_id=2503),
+        ]
+        view = self._pv_view(
+            hand=hand,
+            jokers=foil_jokers,
+            consumables=ed_cons,
+            joker_slots=5,
+            consumable_slots=4,
+        )
+        _s, mask = adapter.translate(view)
+        self.assertEqual(mask["usable_consumable_indices"], [3])
+
+        hand_ed = self._pv_hand(3, edition="foil")
+        view_ed = self._pv_view(
+            hand=hand_ed,
+            jokers=foil_jokers,
+            consumables=ed_cons,
+            joker_slots=5,
+            consumable_slots=4,
+        )
+        _s, mask_ed = adapter.translate(view_ed)
+        self.assertEqual(mask_ed["usable_consumable_indices"], [])
+
+        mixed_jokers = [self._pv_card("j_joker", card_id=2600), *foil_jokers[1:]]
+        view_mixed = self._pv_view(
+            hand=hand_ed,
+            jokers=mixed_jokers,
+            consumables=ed_cons,
+            joker_slots=5,
+            consumable_slots=4,
+        )
+        _s, mask_mixed = adapter.translate(view_mixed)
+        self.assertEqual(mask_mixed["usable_consumable_indices"], [0, 1, 2])
+
+        # Target-less spectral cards need hand size > 1 in selecting_hand/pack only.
+        familiar = [self._pv_card("c_familiar", card_id=2700)]
+        for hand_cards, phase, expected in [
+            (hand[:1], "selecting_hand", []),
+            (hand[:2], "selecting_hand", [0]),
+            (hand[:2], "shop", []),
+        ]:
+            v = self._pv_view(
+                phase=phase,
+                hand=hand_cards,
+                consumables=familiar,
+                consumable_slots=2,
+            )
+            _s, m = adapter.translate(v)
+            self.assertEqual(m["usable_consumable_indices"], expected)
+
+        # Shop BuyAndUse: full 5/5 blocks Judgement; Ankh (check_use=false) and planets allowed.
+        shop_view = self._pv_view(
+            phase="shop",
+            hand=[],
+            jokers=[self._pv_card("j_joker", card_id=2800 + i) for i in range(5)],
+            shop={
+                "jokers": [
+                    self._pv_card("c_ankh", card_id=2801),
+                    self._pv_card("c_judgement", card_id=2802),
+                    self._pv_card("c_pluto", card_id=2803),
+                    self._pv_card("c_emperor", card_id=2804),
+                ],
+                "vouchers": [],
+                "boosters": [],
+            },
+            joker_slots=5,
+            consumable_slots=2,
+        )
+        self.assertEqual(validate_player_view(shop_view), [])
+        _ss, shop_mask = adapter.translate(shop_view)
+        self.assertEqual(
+            [c["index"] for c in shop_mask["buy_and_use_choices"]], [0, 2, 3]
+        )
+
+        # Pack picks: full slots block Ankh/Judgement; Aura needs an editionless target.
+        pack_cards = [
+            self._pv_card("c_ankh", card_id=2900),
+            self._pv_card("c_judgement", card_id=2901),
+            self._pv_card("c_pluto", card_id=2902),
+            self._pv_card("c_aura", card_id=2903),
+        ]
+        pack_view = self._pv_view(
+            phase="pack_opening",
+            hand=self._pv_hand(2),
+            jokers=[self._pv_card("j_joker", card_id=2910 + i) for i in range(5)],
+            pack={"kind": "Spectral", "choices_remaining": 1, "cards": pack_cards},
+            joker_slots=5,
+            consumable_slots=2,
+        )
+        self.assertEqual(validate_player_view(pack_view), [])
+        _ps, pack_mask = adapter.translate(pack_view)
+        self.assertEqual(pack_mask["pickable_pack_indices"], [2, 3])
+        pack_ed = copy.deepcopy(pack_view)
+        pack_ed["hand"] = self._pv_hand(2, edition="foil")
+        _ps2, pack_mask_ed = adapter.translate(pack_ed)
+        self.assertEqual(pack_mask_ed["pickable_pack_indices"], [2])
+
+    def test_full_slot_consumable_mask_matches_raw_adapter(self) -> None:
+        from balatro_fsd.bridge.balatrobot_adapter import StateTranslator
+        from tests.unit.test_balatrobot_adapter import (
+            _base_gamestate,
+            _bcard,
+            _hand_cards_from_fixture,
+            _joker_blueprint,
+        )
+
+        slot_keys = ["c_judgement", "c_wraith", "c_soul", "c_ankh"]
+        sets = ["TAROT", "SPECTRAL", "SPECTRAL", "SPECTRAL"]
+        for count in (5, 4):
+            jokers5 = [_joker_blueprint(sort_id=3100 + i) for i in range(5)]
+            raw_cons = [
+                _bcard(key, sort_id=3200 + i, set_name=st, label=key)
+                for i, (key, st) in enumerate(zip(slot_keys, sets, strict=True))
+            ]
+            gs = _base_gamestate(
+                state="SELECTING_HAND",
+                hand=_hand_cards_from_fixture(),
+                jokers=jokers5[:count],
+                consumables=raw_cons,
+                joker_limit=5,
+                consumable_limit=4,
+            )
+            raw_snap, raw_mask = StateTranslator().translate(gs)
+            view = self._pv_view(
+                hand=self._pv_hand(3),
+                jokers=[
+                    self._pv_card("j_joker", card_id=3300 + i)
+                    for i in range(count)
+                ],
+                consumables=[
+                    self._pv_card(key, card_id=3400 + i)
+                    for i, key in enumerate(slot_keys)
+                ],
+                joker_slots=5,
+                consumable_slots=4,
+            )
+            pv_snap, pv_mask = PlayerViewAdapter().translate(view)
+            self.assertEqual(raw_snap["joker_limit"], pv_snap["joker_limit"])
+            self.assertEqual(
+                raw_mask["usable_consumable_indices"],
+                pv_mask["usable_consumable_indices"],
+            )
+            self.assertEqual(
+                raw_mask["usable_consumable_indices"],
+                [] if count == 5 else [0, 1, 2, 3],
+            )
+
+    def test_exporter_prefers_area_card_limit_for_negative_slots(self) -> None:
+        lua, exporter = _load_exporter()
+        mock_g = _make_g(
+            "selecting_hand",
+            game_overrides={"joker_slots": 5, "consumable_slots": 2},
+            hand=[
+                _mock_card(
+                    "c_base",
+                    sort_id=3500,
+                    set_name="Default",
+                    suit="Hearts",
+                    rank="Ace",
+                    card_key="H_A",
+                )
+            ],
+            jokers=[_mock_card("j_joker", sort_id=3501)],
+            consumables=[_mock_card("c_pluto", sort_id=3502, set_name="Planet")],
+        )
+        mock_g["jokers"]["config"] = {"card_limit": 6}
+        mock_g["consumeables"]["config"] = {"card_limit": 3}
+        lua.globals().G = _lua_table(lua, mock_g)
+        view = json.loads(exporter.export_json())
+        self.assertEqual(view["game"]["joker_slots"], 6)
+        self.assertEqual(view["game"]["consumable_slots"], 3)
+
     def test_adapter_ignores_unknown_fields_and_hidden_cards(self) -> None:
         view = _load_player_view_fixture()
         with_extra = copy.deepcopy(view)

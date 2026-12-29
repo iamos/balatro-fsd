@@ -68,6 +68,7 @@ HUD_CONTROL_FILENAME = "fsd_hud_control.json"
 MAX_HUD_CONTROL_BYTES = 64 * 1024
 REFUSAL_BACKOFF_BASE_S = 0.02
 REFUSAL_BACKOFF_MAX_S = 0.25
+MAX_DENIED_CONSUMABLE_ACTIONS = 16
 IDLE_BACKOFF_MIN_S = 0.05
 AUTO_MIN_POLL_INTERVAL_S = 0.15
 HUD_HEARTBEAT_INTERVAL_S = 1.0
@@ -1595,6 +1596,45 @@ def _action_key(action: list[Any]) -> str:
     return json.dumps(action, ensure_ascii=False, separators=(",", ":"))
 
 
+def _is_not_allowed_refusal(exc: BaseException | None) -> bool:
+    """True for BalatroBot ``-32003`` / ``NOT_ALLOWED`` action refusals."""
+    if not isinstance(exc, BalatroBotRPCError):
+        return False
+    if int(exc.code) == -32003:
+        return True
+    return (exc.error_name or "").strip().upper() == "NOT_ALLOWED"
+
+
+def _consumable_action_token(action: list[Any] | None) -> str | None:
+    """Stable token for a consumable-use-like action and its target index."""
+    if not action:
+        return None
+    op = str(action[0])
+    if op not in ("UseConsumable", "BuyAndUse", "PickPackCard"):
+        return None
+    if len(action) < 2 or isinstance(action[1], bool):
+        return None
+    try:
+        idx = int(action[1])
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if idx < 0:
+        return None
+    return f"{op}:{idx}"
+
+
+def _record_denied_consumable_action(
+    denied: set[str], action: list[Any] | None
+) -> None:
+    """Remember a refused consumable action for the current state (bounded)."""
+    token = _consumable_action_token(action)
+    if token is None:
+        return
+    if len(denied) >= MAX_DENIED_CONSUMABLE_ACTIONS and token not in denied:
+        return
+    denied.add(token)
+
+
 def _gamestate_fingerprint(snapshot: dict[str, Any]) -> str:
     payload = {
         "phase": snapshot.get("phase"),
@@ -1665,6 +1705,7 @@ def select_safe_plan(
     translator: ActionTranslator,
     *,
     rejected_actions: set[str] | None = None,
+    denied_consumable_actions: set[str] | None = None,
 ) -> tuple[list[Any] | None, list[RPCCommand] | None, bool, str | None]:
     """Pick the model action if valid & not rejected, else next legal non-rejected action.
 
@@ -1672,6 +1713,7 @@ def select_safe_plan(
     candidate before any RPC command can be returned; illegal candidates are never sent.
     """
     rejected = rejected_actions or set()
+    denied_consumables = denied_consumable_actions or set()
     notes: list[str] = []
     candidates: list[list[Any]] = []
     if decision.action is not None:
@@ -1683,6 +1725,10 @@ def select_safe_plan(
     for idx, candidate in enumerate(candidates):
         if _action_key(candidate) in rejected:
             notes.append(f"candidate[{idx}] previously refused")
+            continue
+        consumable_token = _consumable_action_token(candidate)
+        if consumable_token is not None and consumable_token in denied_consumables:
+            notes.append(f"candidate[{idx}] consumable previously refused at state")
             continue
         try:
             commands = translator.translate(candidate, snapshot=snapshot, mask=mask)
@@ -1702,6 +1748,9 @@ def select_safe_plan(
             fallback_pool.append(act)
     for candidate in fallback_pool:
         if _action_key(candidate) in rejected:
+            continue
+        consumable_token = _consumable_action_token(candidate)
+        if consumable_token is not None and consumable_token in denied_consumables:
             continue
         try:
             commands = translator.translate(candidate, snapshot=snapshot, mask=mask)
@@ -1986,6 +2035,7 @@ def _run_agent_locked(
     exit_on_disconnect = bool(args.exit_on_disconnect)
     last_state_fp: str | None = None
     rejected_actions: set[str] = set()
+    denied_consumable_actions: set[str] = set()
     last_control_token: Any = None
     last_p_win: float | None = None
     last_est_score: float | None = None
@@ -2506,6 +2556,7 @@ def _run_agent_locked(
         restart_pending = False
         last_state_fp = None
         rejected_actions.clear()
+        denied_consumable_actions.clear()
         print(
             f"[balatrobot] auto-restarted run deck={deck} stake={stake} "
             f"(W={wins}/L={losses}).",
@@ -3551,6 +3602,7 @@ def _run_agent_locked(
                     startup_transition_attempted = True
                     last_state_fp = None
                     rejected_actions.clear()
+                    denied_consumable_actions.clear()
                     if args.mode == "auto":
                         time.sleep(AUTO_MIN_POLL_INTERVAL_S)
                     continue
@@ -3654,6 +3706,7 @@ def _run_agent_locked(
             if state_fp != last_state_fp:
                 last_state_fp = state_fp
                 rejected_actions.clear()
+                denied_consumable_actions.clear()
                 reordered_this_state = False
                 last_reorder_state_fp = None
 
@@ -3830,6 +3883,7 @@ def _run_agent_locked(
                     mask,
                     action_translator,
                     rejected_actions=rejected_actions,
+                    denied_consumable_actions=denied_consumable_actions,
                 )
                 if chosen_action is None or commands is None:
                     print(
@@ -4193,6 +4247,10 @@ def _run_agent_locked(
                                     flush=True,
                                 )
                                 break
+                            if _is_not_allowed_refusal(exc):
+                                _record_denied_consumable_action(
+                                    denied_consumable_actions, chosen_action
+                                )
                             refusal_error = f"{type(exc).__name__}: {exc}"
                             print(
                                 f"[balatrobot] action refused (non-fatal): "
@@ -4563,6 +4621,7 @@ def _run_agent_locked(
                         consecutive_disconnects = 0
                         last_state_fp = None
                         rejected_actions.clear()
+                        denied_consumable_actions.clear()
                         _emit_hud("PAUSED" if paused else "RUNNING")
                         continue
                     consecutive_action_recovery_failures += 1
