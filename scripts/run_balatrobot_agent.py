@@ -120,6 +120,7 @@ ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
 ROUND_EVAL_CASH_OUT_SETTLE_S = 0.8
+ROUND_EVAL_READY_MAX_WAIT_S = 4.0
 JSONL_TIMING_FIELDS = (
     "infer_ms",
     "gamestate_rpc_ms",
@@ -272,6 +273,58 @@ def _probe_game_reachability(
         except Exception:  # noqa: BLE001
             exporter_ok = False
     return rpc_ok, exporter_ok
+
+
+def _exporter_receiver_has_live_client(live_state_source: Any | None) -> bool:
+    """Return True when the exporter duplex receiver still has a live TCP client."""
+    if live_state_source is None:
+        return False
+    receiver = (
+        getattr(live_state_source, "receiver", None)
+        if hasattr(live_state_source, "receiver")
+        else getattr(live_state_source, "_receiver", None)
+    )
+    if receiver is None:
+        return False
+    prune_fn = getattr(receiver, "prune_disconnected_clients", None)
+    if callable(prune_fn):
+        try:
+            return int(prune_fn()) > 0
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        clients = getattr(receiver, "active_client_count", None)
+        if clients is None:
+            clients = len(getattr(receiver, "_clients", {}) or {})
+        return int(clients) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _round_eval_cash_block_reason(
+    *,
+    cash_key: Any,
+    cash_out_sent_keys: Any,
+    exporter_round_eval_ready: bool | None,
+    now_round_eval: float,
+    round_eval_since: float | None,
+) -> str | None:
+    """Decide whether round_eval CashOut must still wait or can proceed."""
+    if cash_key in cash_out_sent_keys:
+        return "cash_out_already_sent"
+    settle_elapsed = (
+        now_round_eval - round_eval_since if round_eval_since is not None else 0.0
+    )
+    if exporter_round_eval_ready is not None:
+        if (
+            not exporter_round_eval_ready
+            and settle_elapsed < ROUND_EVAL_READY_MAX_WAIT_S
+        ):
+            return "round_eval_not_ready"
+        return None
+    if settle_elapsed < ROUND_EVAL_CASH_OUT_SETTLE_S:
+        return "round_eval_settle_wait"
+    return None
 
 
 class GameClosedWatchdog:
@@ -4175,6 +4228,8 @@ def _run_agent_locked(
                 consecutive_disconnects = 0
                 if not bool(getattr(state_sample, "cached_replay", False)):
                     _watchdog_mark_reachable()
+                elif _exporter_receiver_has_live_client(live_state_source):
+                    _watchdog_mark_reachable()
                 _anomaly_call("observe_rpc_success")
             except LiveStateUnavailableError as exc:
                 print(f"[balatrobot] state source unavailable: {exc}", file=sys.stderr)
@@ -4865,21 +4920,13 @@ def _run_agent_locked(
             else:
                 last_overlap_pimc_status = "off"
             if phase_now == "round_eval" and terminal_outcome is None:
-                cash_block_reason: str | None = None
-                cash_key = (last_ante, last_round)
-                if cash_key in cash_out_sent_keys:
-                    cash_block_reason = "cash_out_already_sent"
-                elif exporter_round_eval_ready is not None:
-                    if not exporter_round_eval_ready:
-                        cash_block_reason = "round_eval_not_ready"
-                else:
-                    settle_elapsed = (
-                        now_round_eval - round_eval_since
-                        if round_eval_since is not None
-                        else 0.0
-                    )
-                    if settle_elapsed < ROUND_EVAL_CASH_OUT_SETTLE_S:
-                        cash_block_reason = "round_eval_settle_wait"
+                cash_block_reason = _round_eval_cash_block_reason(
+                    cash_key=(last_ante, last_round),
+                    cash_out_sent_keys=cash_out_sent_keys,
+                    exporter_round_eval_ready=exporter_round_eval_ready,
+                    now_round_eval=now_round_eval,
+                    round_eval_since=round_eval_since,
+                )
                 if cash_block_reason is not None:
                     _append_jsonl(
                         args.log_jsonl,

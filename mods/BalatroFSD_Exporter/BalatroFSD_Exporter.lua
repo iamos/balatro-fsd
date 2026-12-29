@@ -1711,7 +1711,9 @@ local function event_queue_settled(queue)
     for i = 1, #queue do
         local event = queue[i]
         if event ~= nil then
-            if not (is_table(event) and event.complete == true) then
+            -- Non-blocking background/animation events (blocking == false)
+            -- must not keep round_eval_ready pinned false indefinitely.
+            if not (is_table(event) and (event.complete == true or event.blocking == false)) then
                 return false
             end
         end

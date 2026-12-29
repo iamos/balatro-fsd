@@ -30,6 +30,7 @@ from tests.unit.test_win11_live_autolaunch import (
 
 ROOT = Path(__file__).resolve().parents[2]
 LUA_PATH = ROOT / "mods" / "BalatroFSD_HUD" / "BalatroFSD_HUD.lua"
+EXPORTER_LUA_PATH = ROOT / "mods" / "BalatroFSD_Exporter" / "BalatroFSD_Exporter.lua"
 SYNC_PS1_PATH = ROOT / "scripts" / "win11" / "sync_and_launch_live.ps1"
 AGENT_PATH = ROOT / "scripts" / "run_balatrobot_agent.py"
 PLAYER_VIEW_SHOP = ROOT / "tests" / "fixtures" / "player_view" / "player_view_shop.json"
@@ -351,6 +352,158 @@ class Win11ProcessCleanupAndWatchdogTest(unittest.TestCase):
         wmi_harness.hud.launch_agent(True)
         self.assertEqual(len(wmi_harness.executed), 1)
         self.assertIn("launch_agent.vbs", wmi_harness.executed[0])
+
+    def test_round_eval_event_queue_settled_ignores_non_blocking_events(self) -> None:
+        if LuaRuntime is None:
+            self.skipTest("lupa not installed")
+        lua_src = EXPORTER_LUA_PATH.read_text(encoding="utf-8")
+        start_marker = "local function event_queue_settled(queue)"
+        end_marker = "\nlocal function ui_has_cash_out_button(g)"
+        start_idx = lua_src.index(start_marker)
+        end_idx = lua_src.index(end_marker, start_idx)
+        fn_src = lua_src[start_idx:end_idx]
+
+        lua = LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(
+            "local function is_table(v) return type(v) == 'table' end\n"
+            + fn_src
+            + "\n_event_queue_settled = event_queue_settled\n"
+        )
+        settled = lua.globals()._event_queue_settled
+
+        # Non-blocking incomplete background/animation event must NOT block readiness.
+        self.assertTrue(
+            settled(lua.table(lua.table(complete=False, blocking=False)))
+        )
+        # Blocking incomplete event and default-blocking (nil) must still block.
+        self.assertFalse(
+            settled(lua.table(lua.table(complete=False, blocking=True)))
+        )
+        self.assertFalse(settled(lua.table(lua.table(complete=False))))
+        # Mixed non-blocking + blocking must still block.
+        self.assertFalse(
+            settled(
+                lua.table(
+                    lua.table(complete=False, blocking=False),
+                    lua.table(complete=False, blocking=True),
+                )
+            )
+        )
+        # Completed events and empty queues are settled.
+        self.assertTrue(settled(lua.table(lua.table(complete=True))))
+        self.assertTrue(settled(lua.table()))
+        # Non-table queue or non-table event entry remains unsettled.
+        self.assertFalse(settled(None))
+        self.assertFalse(settled(lua.table("not-a-table")))
+
+    def test_round_eval_not_ready_times_out_to_cash_out(self) -> None:
+        cli = _load_cli_module()
+        self.assertGreater(cli.ROUND_EVAL_READY_MAX_WAIT_S, 0.0)
+        # Before timeout, round_eval_not_ready waits.
+        self.assertEqual(
+            cli._round_eval_cash_block_reason(
+                cash_key=(1, 1),
+                cash_out_sent_keys=set(),
+                exporter_round_eval_ready=False,
+                now_round_eval=10.0 + cli.ROUND_EVAL_READY_MAX_WAIT_S - 0.1,
+                round_eval_since=10.0,
+            ),
+            "round_eval_not_ready",
+        )
+        # At/after timeout, fall through to attempt CashOut.
+        self.assertIsNone(
+            cli._round_eval_cash_block_reason(
+                cash_key=(1, 1),
+                cash_out_sent_keys=set(),
+                exporter_round_eval_ready=False,
+                now_round_eval=10.0 + cli.ROUND_EVAL_READY_MAX_WAIT_S,
+                round_eval_since=10.0,
+            )
+        )
+        # Already-sent guard still blocks duplicate CashOut after timeout.
+        self.assertEqual(
+            cli._round_eval_cash_block_reason(
+                cash_key=(1, 1),
+                cash_out_sent_keys={(1, 1)},
+                exporter_round_eval_ready=False,
+                now_round_eval=10.0 + cli.ROUND_EVAL_READY_MAX_WAIT_S + 5.0,
+                round_eval_since=10.0,
+            ),
+            "cash_out_already_sent",
+        )
+        # When exporter reports ready=True, proceed immediately.
+        self.assertIsNone(
+            cli._round_eval_cash_block_reason(
+                cash_key=(1, 1),
+                cash_out_sent_keys=set(),
+                exporter_round_eval_ready=True,
+                now_round_eval=10.0,
+                round_eval_since=10.0,
+            )
+        )
+        # When exporter_round_eval_ready is None, preserve existing settle window.
+        self.assertEqual(
+            cli._round_eval_cash_block_reason(
+                cash_key=(1, 1),
+                cash_out_sent_keys=set(),
+                exporter_round_eval_ready=None,
+                now_round_eval=10.0 + cli.ROUND_EVAL_CASH_OUT_SETTLE_S - 0.1,
+                round_eval_since=10.0,
+            ),
+            "round_eval_settle_wait",
+        )
+        self.assertIsNone(
+            cli._round_eval_cash_block_reason(
+                cash_key=(1, 1),
+                cash_out_sent_keys=set(),
+                exporter_round_eval_ready=None,
+                now_round_eval=10.0 + cli.ROUND_EVAL_CASH_OUT_SETTLE_S,
+                round_eval_since=10.0,
+            )
+        )
+
+    def test_cached_replay_watchdog_marks_reachable_only_when_client_alive(
+        self,
+    ) -> None:
+        cli = _load_cli_module()
+        now = [0.0]
+
+        def _make_watchdog(rx: _FakeRoundEvalReceiver) -> Any:
+            return cli.GameClosedWatchdog(
+                probe_fn=lambda: (False, rx.alive),
+                clock_fn=lambda: now[0],
+                threshold_s=10.0,
+                probe_interval_s=0.5,
+            )
+
+        # Alive exporter client: cached_replay=True marks reachable and prevents
+        # false DISCONNECTED even when no fresh frame arrives past threshold_s.
+        alive_rx = _FakeRoundEvalReceiver([], alive=True)
+        alive_src = _DummyLiveSource(alive_rx)
+        wd_alive = _make_watchdog(alive_rx)
+        self.assertTrue(cli._exporter_receiver_has_live_client(alive_src))
+        for t in (0.0, 4.0, 8.0, 12.0, 16.0):
+            now[0] = t
+            wd_alive.probe()
+            if cli._exporter_receiver_has_live_client(alive_src):
+                wd_alive.mark_reachable()
+        self.assertFalse(wd_alive.closed)
+        self.assertGreaterEqual(alive_rx.prune_calls, 1)
+
+        # Disconnected exporter client: cached_replay=True must NOT mark reachable,
+        # preserving game-closed exit when Balatro exits on round_eval.
+        now[0] = 0.0
+        dead_rx = _FakeRoundEvalReceiver([], alive=False)
+        dead_src = _DummyLiveSource(dead_rx)
+        wd_dead = _make_watchdog(dead_rx)
+        self.assertFalse(cli._exporter_receiver_has_live_client(dead_src))
+        for t in (0.0, 4.0, 8.0, 12.0):
+            now[0] = t
+            wd_dead.probe()
+            if cli._exporter_receiver_has_live_client(dead_src):
+                wd_dead.mark_reachable()
+        self.assertTrue(wd_dead.closed)
+        self.assertGreaterEqual(dead_rx.prune_calls, 1)
 
 
 if __name__ == "__main__":
