@@ -159,6 +159,152 @@ WAITING_FOR_RUN_STATE = "WAITING_FOR_RUN"
 _ACTIVE_SNAPSHOT_PHASES = frozenset(
     {"blind_select", "selecting_hand", "round_eval", "shop", "pack_opening"}
 )
+_FORBIDDEN_HUD_ACTION_LABELS = frozenset(
+    {
+        "state_changed",
+        "waiting_for_run",
+        "state changed - waiting for next action",
+    }
+)
+_TRANSITIONING_HUD_STATUSES = frozenset(
+    {
+        "THINKING",
+        "IDLE",
+        "AUTO:OFF",
+        "LAUNCHING...",
+    }
+)
+
+
+def _sanitize_hud_action_label(label: Any) -> str:
+    """Return a clean HUD action label, never leaking internal wait/mismatch strings."""
+    if label is None:
+        return "-"
+    text = str(label).strip()
+    if not text or text.lower() in _FORBIDDEN_HUD_ACTION_LABELS:
+        return "-"
+    return text
+
+
+def _compute_p_win_fields(
+    current_p_win: float | None,
+    prev_p_win: float | None,
+) -> tuple[float | None, float | None]:
+    """Return ``(p_win, p_win_delta)`` rounded to 4 decimals without coercing None to 0.0."""
+    cur = round(float(current_p_win), 4) if current_p_win is not None else None
+    if cur is None or prev_p_win is None:
+        return cur, None
+    return cur, round(cur - round(float(prev_p_win), 4), 4)
+
+
+class HudStickyDecisionState:
+    """Preserves the last valid HUD decision across THINKING/transition emits.
+
+    Resets cleanly on new run start, terminal game over/win, or explicit
+    disconnect so stale recommendations and p_win deltas never bleed across runs.
+    """
+
+    def __init__(self) -> None:
+        self.action_label: str = "-"
+        self.action_kind: str = "other"
+        self.top_candidates: list[dict[str, Any]] = []
+        self.p_win: float | None = None
+        self.prev_p_win: float | None = None
+        self.p_win_delta: float | None = None
+        self._last_valid_p_win: float | None = None
+
+    def reset(self) -> None:
+        self.action_label = "-"
+        self.action_kind = "other"
+        self.top_candidates = []
+        self.p_win = None
+        self.prev_p_win = None
+        self.p_win_delta = None
+        self._last_valid_p_win = None
+
+    def update(
+        self,
+        *,
+        action_label: Any,
+        action_kind: Any,
+        top_candidates: list[Mapping[str, Any]] | None,
+        p_win: float | None,
+    ) -> None:
+        clean_label = _sanitize_hud_action_label(action_label)
+        if clean_label != "-":
+            self.action_label = clean_label
+            self.action_kind = str(action_kind or "other")
+            if top_candidates is not None:
+                sanitized_candidates: list[dict[str, Any]] = []
+                for cand in top_candidates:
+                    entry = dict(cand)
+                    if "label" in entry:
+                        entry["label"] = _sanitize_hud_action_label(entry["label"])
+                    sanitized_candidates.append(entry)
+                self.top_candidates = sanitized_candidates
+        cur_p_win, delta = _compute_p_win_fields(p_win, self._last_valid_p_win)
+        if cur_p_win is not None:
+            self.prev_p_win = self._last_valid_p_win
+            self._last_valid_p_win = cur_p_win
+            self.p_win = cur_p_win
+            self.p_win_delta = delta
+        else:
+            # p_win unavailable: never coerce to 0.0 and do not emit a bogus delta.
+            self.p_win = None
+            self.p_win_delta = None
+
+    def payload_fields(
+        self,
+        *,
+        status: str,
+        action_label: Any = None,
+        action_kind: Any = None,
+        top_candidates: list[Mapping[str, Any]] | None = None,
+        p_win: float | None = None,
+    ) -> dict[str, Any]:
+        transitioning = str(status or "").upper() in _TRANSITIONING_HUD_STATUSES
+        clean_label = _sanitize_hud_action_label(action_label)
+        if (transitioning or clean_label == "-") and self.action_label != "-":
+            resolved_label = self.action_label
+            resolved_kind = self.action_kind
+            resolved_candidates = [dict(c) for c in self.top_candidates]
+        else:
+            resolved_label = clean_label
+            resolved_kind = str(action_kind or "other")
+            if top_candidates:
+                resolved_candidates = []
+                for cand in top_candidates:
+                    entry = dict(cand)
+                    if "label" in entry:
+                        entry["label"] = _sanitize_hud_action_label(entry["label"])
+                    resolved_candidates.append(entry)
+            elif transitioning and self.top_candidates:
+                resolved_candidates = [dict(c) for c in self.top_candidates]
+            else:
+                resolved_candidates = []
+
+        if p_win is not None:
+            cur_p_win = round(float(p_win), 4)
+            if cur_p_win == self.p_win:
+                p_win_delta = self.p_win_delta
+            elif self._last_valid_p_win is not None:
+                p_win_delta = round(cur_p_win - self._last_valid_p_win, 4)
+            else:
+                p_win_delta = None
+        else:
+            cur_p_win = self.p_win if transitioning else None
+            p_win_delta = self.p_win_delta if transitioning else None
+
+        has_sticky = resolved_label != "-"
+        return {
+            "action_label": resolved_label,
+            "action_kind": resolved_kind,
+            "top_candidates": resolved_candidates,
+            "p_win": cur_p_win,
+            "p_win_delta": p_win_delta,
+            "transitioning": bool(transitioning),
+            "is_stale_decision": bool(transitioning and has_sticky),
+        }
 
 _active_live_logger: Any = None
 
@@ -3258,6 +3404,7 @@ def _run_agent_locked(
     last_action = "-"
     last_action_kind = "other"
     last_action_label = "-"
+    sticky_hud = HudStickyDecisionState()
     last_target_area = "none"
     last_target_indices: list[int] = []
     last_hand_targets: list[int] = []
@@ -3546,17 +3693,35 @@ def _run_agent_locked(
         with hud_lock:
             hud_busy_status = value
 
+    def _reset_sticky_hud_decision() -> None:
+        nonlocal last_p_win, last_action_kind, last_action_label, top_candidates
+        sticky_hud.reset()
+        last_p_win = None
+        last_action_kind = "other"
+        last_action_label = "-"
+        top_candidates = []
+
     def _emit_hud(status: str, *, force: bool = False) -> None:
         nonlocal last_hud_compare_key, last_hud_write_at
         nonlocal hud_last_written_status, hud_latest_payload
         nonlocal hud_pending_seq, hud_written_seq
+        sticky_fields = sticky_hud.payload_fields(
+            status=status,
+            action_label=last_action_label,
+            action_kind=last_action_kind,
+            top_candidates=top_candidates,
+            p_win=last_p_win,
+        )
         hud_payload = {
                 "status": status,
                 "step": hud_step,
-                "p_win": round(float(last_p_win), 4) if last_p_win is not None else None,
+                "p_win": sticky_fields["p_win"],
+                "p_win_delta": sticky_fields["p_win_delta"],
                 "last_action": last_action,
-                "action_kind": last_action_kind,
-                "action_label": last_action_label,
+                "action_kind": sticky_fields["action_kind"],
+                "action_label": sticky_fields["action_label"],
+                "transitioning": sticky_fields["transitioning"],
+                "is_stale_decision": sticky_fields["is_stale_decision"],
                 "target_area": last_target_area,
                 "target_indices": list(last_target_indices),
                 "hand_targets": list(last_hand_targets),
@@ -3564,7 +3729,7 @@ def _run_agent_locked(
                 "target_mask": int(last_target_mask),
                 "rerolls_this_shop": int(last_rerolls_this_shop),
                 "reroll_guard_overridden": bool(last_reroll_guard_overridden),
-                "top_candidates": list(top_candidates),
+                "top_candidates": sticky_fields["top_candidates"],
                 "recent_actions": list(recent_actions),
                 "phase": last_phase,
                 "ante": last_ante,
@@ -3709,6 +3874,15 @@ def _run_agent_locked(
                     "LAUNCHING...",
                 ):
                     payload["status"] = busy
+                    busy_transitioning = (
+                        str(busy).upper() in _TRANSITIONING_HUD_STATUSES
+                    )
+                    payload["transitioning"] = busy_transitioning
+                    payload["is_stale_decision"] = bool(
+                        busy_transitioning
+                        and _sanitize_hud_action_label(payload.get("action_label"))
+                        != "-"
+                    )
                 payload["updated_at"] = time.time()
             try:
                 _bounded_hud_push(payload)
@@ -4239,6 +4413,7 @@ def _run_agent_locked(
         startup_transition_attempted = True
         restart_pending = False
         last_state_fp = None
+        _reset_sticky_hud_decision()
         rejected_actions.clear()
         denied_consumable_actions.clear()
         _note_rpc_success()
@@ -4394,6 +4569,7 @@ def _run_agent_locked(
             _log_health_once(snapshot)
         else:
             _log_health_once(snapshot)
+            _reset_sticky_hud_decision()
             _emit_hud("DISCONNECTED")
         if snapshot.action is HealthAction.EXIT_RPC_DEAD:
             raise _RpcDeadExit(snapshot)
@@ -5600,6 +5776,7 @@ def _run_agent_locked(
                             )
                 _end_live_log_run()
                 run_active = False
+                _reset_sticky_hud_decision()
                 _sync_hud_control()
                 if args.dry_run:
                     _emit_hud(_wait_status() if not auto_restart else "RUNNING")
@@ -6363,7 +6540,9 @@ def _run_agent_locked(
                 reroll_guard_info = {}
             top_candidates = [
                 {
-                    "label": describe_action(list(prop.action), snapshot)["action_label"],
+                    "label": _sanitize_hud_action_label(
+                        describe_action(list(prop.action), snapshot)["action_label"]
+                    ),
                     "prob": round(float(prop.prob), 4),
                 }
                 for prop in (decision.proposals or [])[:2]
@@ -6571,11 +6750,15 @@ def _run_agent_locked(
                     fallback=decision.expected_score,
                 )
                 action_desc = _format_commands(display_commands)
-                p_win_pct = (decision.p_win * 100.0) if decision.p_win is not None else 0.0
+                p_win_txt = (
+                    f"{decision.p_win * 100.0:.1f}%"
+                    if decision.p_win is not None
+                    else "n/a"
+                )
                 line = (
                     f"[step {step}] {summary['phase']} ante={summary['ante']} "
                     f"round={summary['round']} $={summary['dollars']} "
-                    f"hand={summary['hand_size']} p_win={p_win_pct:.1f}% "
+                    f"hand={summary['hand_size']} p_win={p_win_txt} "
                     f"action={json.dumps(chosen_action)} label={desc['action_label']!r} "
                     f"rpc={action_desc} infer={inference_ms:.1f}ms "
                     f"gamestate_rpc={gamestate_rpc_ms:.1f}ms"
@@ -6603,7 +6786,13 @@ def _run_agent_locked(
                     last_est_score = action_est_score
                     last_action = _action_label(chosen_action)
                     last_action_kind = desc["action_kind"]
-                    last_action_label = desc["action_label"]
+                    last_action_label = _sanitize_hud_action_label(desc["action_label"])
+                    sticky_hud.update(
+                        action_label=last_action_label,
+                        action_kind=last_action_kind,
+                        top_candidates=top_candidates,
+                        p_win=decision.p_win,
+                    )
                     last_target_area = desc["target_area"]
                     last_target_indices = desc["target_indices"]
                     last_hand_targets = list(target_telemetry["hand_targets"])
@@ -7253,7 +7442,13 @@ def _run_agent_locked(
                 last_est_score = action_est_score
                 last_action = _action_label(chosen_action)
                 last_action_kind = desc["action_kind"]
-                last_action_label = desc["action_label"]
+                last_action_label = _sanitize_hud_action_label(desc["action_label"])
+                sticky_hud.update(
+                    action_label=last_action_label,
+                    action_kind=last_action_kind,
+                    top_candidates=top_candidates,
+                    p_win=decision.p_win,
+                )
                 last_target_area = desc["target_area"]
                 last_target_indices = desc["target_indices"]
                 last_hand_targets = list(target_telemetry["hand_targets"])
@@ -7543,6 +7738,7 @@ def _run_agent_locked(
         with hud_lock:
             already_disconnected = hud_last_written_status == "DISCONNECTED"
         if not already_disconnected:
+            _reset_sticky_hud_decision()
             _emit_hud("DISCONNECTED", force=True)
         print(
             "[JOKER_REORDER_SUMMARY] "
