@@ -7738,8 +7738,8 @@ def _run_agent_locked(
         with hud_lock:
             already_disconnected = hud_last_written_status == "DISCONNECTED"
         if not already_disconnected:
-            _reset_sticky_hud_decision()
             _emit_hud("DISCONNECTED", force=True)
+            _reset_sticky_hud_decision()
         print(
             "[JOKER_REORDER_SUMMARY] "
             + json.dumps(joker_reorder_stats, sort_keys=True, separators=(",", ":")),

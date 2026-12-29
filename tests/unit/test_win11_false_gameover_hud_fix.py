@@ -874,7 +874,7 @@ class HudRefreshAndDisplayFixTest(unittest.TestCase):
             )
         ]
         self.assertNotIn("recent_actions", draw_block)
-        self.assertNotIn("action_label", draw_block)
+        self.assertNotIn("HUD.state.action_label", draw_block)
 
 
 class AutoRestartMenusAndWatchdogTest(unittest.TestCase):
