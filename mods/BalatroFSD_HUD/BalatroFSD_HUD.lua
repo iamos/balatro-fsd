@@ -1,11 +1,13 @@
 -- BalatroFSD_HUD: Balatro-native diegetic companion overlay & Zero-Shell launcher
 -- Works alongside coder/balatrobot with zero RPC/hook conflict.
 -- Controls:
+--   F5  : Cycle mode fsd -> autopilot -> hint -> fsd
 --   F6  : Toggle Normal / Turbo pacing (writes "pacing" to fsd_hud_control.json)
 --   F7  : Toggle Compact / Full panel (persisted in fsd_hud_control.json)
 --   F8  : Toggle AI pause/resume (writes fsd_hud_control.json)
 --   F9  : Toggle Auto-Restart ON/OFF (writes fsd_hud_control.json)
 --   F10 : Manual relaunch Zero-Shell background agent (Windows only)
+--   Space : Confirm Top-1 action in Auto Pilot mode (HIGHLIGHT_OWNED only)
 --   Drag panel header with mouse to reposition (persisted in fsd_hud_control.json)
 
 BalatroFSD_HUD = BalatroFSD_HUD or {}
@@ -32,6 +34,10 @@ HUD.AUTO_LAUNCH_DELAY_S = 1.5
 HUD.LAUNCHING_DISPLAY_S = 8.0
 HUD.CARD_HIGHLIGHT_S = 1.5
 HUD.ACTION_STALE_S = 2.5
+HUD.CONFIRM_ACK_TIMEOUT_S = 1.5
+HUD.BUS_VERSION = 1
+HUD.BUS_SLOT_COUNT = 32
+HUD.MAX_DRAIN_PER_FRAME = 16
 HUD.UPDATE_STATUS_FILE = "fsd_update_status.json"
 HUD.UPDATE_STATUS_TTL_S = 180.0
 HUD.UPDATE_RESTART_TTL_S = 900.0
@@ -40,6 +46,7 @@ HUD.FOOTER_TAIL = "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
 
 HUD.state = HUD.state or {
     status = "DISCONNECTED",
+    mode = "fsd",
     step = 0,
     p_win = nil,
     last_action = "-",
@@ -59,6 +66,14 @@ HUD.state = HUD.state or {
     review_status = "idle",
     inference_ms = 0,
     updated_at = 0,
+    board_fingerprint = nil,
+    ui_fingerprint = nil,
+    frame_id = 0,
+    confirm_ack_seq = 0,
+    confirm_ack_fp = nil,
+    confirm_ack_result = nil,
+    dwell_active = nil,
+    dwell_pad_ms = nil,
 }
 
 HUD.control = HUD.control or {
@@ -66,9 +81,24 @@ HUD.control = HUD.control or {
     auto_restart = false,
     compact = false,
     pacing = "normal",
+    mode = "fsd",
+    mode_seq = 0,
+    confirm_seq = 0,
+    confirm_board_fp = "",
     hud_x = nil,
     hud_y = nil,
     seq = 0,
+}
+
+HUD.fsm = HUD.fsm or {
+    state = "DISCONNECTED",
+    bound_frame_id = nil,
+    bound_board_fp = nil,
+    expected_ui_fp = nil,
+    confirm_seq = 0,
+    confirm_board_fp = nil,
+    confirm_sent_at = nil,
+    last_transition_reason = "init",
 }
 
 HUD.ui = HUD.ui or {
@@ -126,6 +156,9 @@ HUD._last_action_t = 0
 HUD._idle_since_t = nil
 HUD._action_target = nil
 HUD._last_action_sig = nil
+HUD._bus_ctrl_seq = HUD._bus_ctrl_seq or 0
+HUD._last_bus_inbound_t = HUD._last_bus_inbound_t or 0
+HUD._last_bus_state_t = HUD._last_bus_state_t or 0
 
 local function resolve_mod_dir()
     if HUD._mod_dir then
@@ -200,6 +233,180 @@ local function normalize_pacing(value)
     end
     return nil
 end
+
+local function normalize_mode(value)
+    if type(value) ~= "string" then
+        return nil
+    end
+    local v = value:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if v == "fsd" or v == "autopilot" or v == "hint" then
+        return v
+    end
+    return nil
+end
+
+local function cycle_mode(current)
+    local cur = normalize_mode(current) or "fsd"
+    if cur == "fsd" then
+        return "autopilot"
+    elseif cur == "autopilot" then
+        return "hint"
+    end
+    return "fsd"
+end
+
+local function mode_display_label(mode)
+    local m = normalize_mode(mode) or "fsd"
+    if m == "autopilot" then
+        return "Auto"
+    elseif m == "hint" then
+        return "Hint"
+    end
+    return "FSD"
+end
+
+HUD._normalize_mode = normalize_mode
+HUD._cycle_mode = cycle_mode
+HUD._mode_display_label = mode_display_label
+
+-- ---------------------------------------------------------------------------
+-- Fixed-slot single-writer SPSC bus (_G.BALATRO_FSD_BUS) - HUD side
+-- ---------------------------------------------------------------------------
+-- hud_to_exporter: HUD writes, Exporter reads/drains.
+-- exporter_to_hud: Exporter writes, HUD reads/drains.
+
+local function make_bus_ring(slot_count)
+    local slots = {}
+    for i = 1, slot_count do
+        slots[i] = {
+            seq = 0,
+            msg_type = "",
+            frame_id = 0,
+            board_fp = "",
+            ui_fp = "",
+            json = "",
+        }
+    end
+    return {
+        slot_count = slot_count,
+        head = 1,
+        tail = 1,
+        count = 0,
+        dropped = 0,
+        slots = slots,
+    }
+end
+
+local function ensure_bus()
+    local g = _G
+    local bus = g.BALATRO_FSD_BUS
+    if type(bus) ~= "table" or bus.version ~= HUD.BUS_VERSION then
+        bus = {
+            version = HUD.BUS_VERSION,
+            tcp_connected = false,
+            last_inbound_t = 0,
+            exporter_to_hud = make_bus_ring(HUD.BUS_SLOT_COUNT),
+            hud_to_exporter = make_bus_ring(HUD.BUS_SLOT_COUNT),
+        }
+        g.BALATRO_FSD_BUS = bus
+    else
+        if type(bus.exporter_to_hud) ~= "table"
+            or type(bus.exporter_to_hud.slots) ~= "table"
+            or bus.exporter_to_hud.slot_count ~= HUD.BUS_SLOT_COUNT
+        then
+            bus.exporter_to_hud = make_bus_ring(HUD.BUS_SLOT_COUNT)
+        end
+        if type(bus.hud_to_exporter) ~= "table"
+            or type(bus.hud_to_exporter.slots) ~= "table"
+            or bus.hud_to_exporter.slot_count ~= HUD.BUS_SLOT_COUNT
+        then
+            bus.hud_to_exporter = make_bus_ring(HUD.BUS_SLOT_COUNT)
+        end
+    end
+    return bus
+end
+
+local function bus_is_connected()
+    local bus = _G.BALATRO_FSD_BUS
+    return type(bus) == "table" and bus.tcp_connected == true
+end
+
+local function bus_copy_slot(dst, src)
+    dst.seq = src.seq
+    dst.msg_type = src.msg_type
+    dst.frame_id = src.frame_id
+    dst.board_fp = src.board_fp
+    dst.ui_fp = src.ui_fp
+    dst.json = src.json
+end
+
+local function bus_slot_index(ring, offset)
+    local sc = ring.slot_count
+    return ((ring.head - 1 + offset) % sc) + 1
+end
+
+local function is_priority_outbound_json(json_str)
+    if type(json_str) ~= "string" then
+        return false
+    end
+    return json_str:find('"confirm_seq"', 1, true) ~= nil
+end
+
+-- In-place SPSC write into hud_to_exporter (HUD-only writer).
+-- When full, drop oldest non-confirm_seq slot to prioritize confirm_seq.
+local function bus_push_control(raw_json, frame_id, board_fp, ui_fp, seq_override)
+    local bus = ensure_bus()
+    local ring = bus.hud_to_exporter
+    local sc = ring.slot_count
+    local slots = ring.slots
+    local target = nil
+    if ring.count >= sc then
+        ring.dropped = (ring.dropped or 0) + 1
+        local drop_offset = 0
+        for off = 0, ring.count - 1 do
+            local idx = bus_slot_index(ring, off)
+            if not is_priority_outbound_json(slots[idx].json) then
+                drop_offset = off
+                break
+            end
+        end
+        if drop_offset == 0 then
+            target = slots[ring.head]
+            ring.head = (ring.head % sc) + 1
+            ring.count = ring.count - 1
+        else
+            for off = drop_offset, ring.count - 2 do
+                local dst = slots[bus_slot_index(ring, off)]
+                local src = slots[bus_slot_index(ring, off + 1)]
+                bus_copy_slot(dst, src)
+            end
+            ring.tail = bus_slot_index(ring, ring.count - 1)
+            target = slots[ring.tail]
+            ring.count = ring.count - 1
+        end
+    else
+        target = slots[ring.tail]
+    end
+    local seq = tonumber(seq_override)
+    if seq == nil or seq <= 0 then
+        HUD._bus_ctrl_seq = (HUD._bus_ctrl_seq or 0) + 1
+        seq = HUD._bus_ctrl_seq
+    end
+    target.seq = math.floor(seq)
+    target.msg_type = "hud_control"
+    target.frame_id = math.floor(tonumber(frame_id) or 0)
+    target.board_fp = type(board_fp) == "string" and board_fp or ""
+    target.ui_fp = type(ui_fp) == "string" and ui_fp or ""
+    target.json = type(raw_json) == "string" and raw_json or ""
+    ring.tail = (ring.tail % sc) + 1
+    ring.count = ring.count + 1
+    return true
+end
+
+HUD._ensure_bus = ensure_bus
+HUD._bus_is_connected = bus_is_connected
+HUD._bus_push_control = bus_push_control
+ensure_bus()
 
 -- Minimal review_status state (from fsd_hud_state.json, default "idle"):
 --   idle | reviewing ("검토 중") | confirmed ("확정")
@@ -1144,6 +1351,52 @@ local function parse_json_flat(text)
 end
 HUD._parse_json_flat = parse_json_flat
 
+-- Extract the flat payload JSON object from an envelope NDJSON line without
+-- breaking parse_json_flat's flat-object contract.
+local function extract_envelope(text)
+    if type(text) ~= "string" or #text == 0 then
+        return nil, nil, 0, nil, nil
+    end
+    local msg_type = text:match('"type"%s*:%s*"([^"]*)"')
+    local frame_id = tonumber(text:match('"frame_id"%s*:%s*([%-0-9%.eE]+)')) or 0
+    local board_fp = text:match('"board_fingerprint"%s*:%s*"([^"]*)"')
+    local ui_fp = text:match('"ui_fingerprint"%s*:%s*"([^"]*)"')
+    local ps, pe = text:find('"payload"%s*:%s*{')
+    if not pe then
+        return msg_type, text, frame_id, board_fp, ui_fp
+    end
+    local start_i = pe
+    local depth = 0
+    local in_str = false
+    local escaped = false
+    local n = #text
+    for i = start_i, n do
+        local b = string.byte(text, i)
+        if in_str then
+            if escaped then
+                escaped = false
+            elseif b == 92 then
+                escaped = true
+            elseif b == 34 then
+                in_str = false
+            end
+        else
+            if b == 34 then
+                in_str = true
+            elseif b == 123 then
+                depth = depth + 1
+            elseif b == 125 then
+                depth = depth - 1
+                if depth == 0 then
+                    return msg_type, text:sub(start_i, i), frame_id, board_fp, ui_fp
+                end
+            end
+        end
+    end
+    return msg_type, nil, frame_id, board_fp, ui_fp
+end
+HUD._extract_envelope = extract_envelope
+
 local function file_signature(path, name)
     local mtime = nil
     local size = nil
@@ -1271,6 +1524,27 @@ local function load_ui_prefs()
             HUD.control.pacing = pacing
         elseif normalize_pacing(HUD.control.pacing) == nil then
             HUD.control.pacing = "normal"
+        end
+        local mode = normalize_mode(ctrl.mode)
+        if mode ~= nil then
+            HUD.control.mode = mode
+        elseif normalize_mode(HUD.control.mode) == nil then
+            HUD.control.mode = "fsd"
+        end
+        if type(ctrl.mode_seq) == "number" then
+            local mv = finite_number(ctrl.mode_seq, nil, 0, 1000000000)
+            if mv ~= nil then
+                HUD.control.mode_seq = math.floor(mv)
+            end
+        end
+        if type(ctrl.confirm_seq) == "number" then
+            local cv = finite_number(ctrl.confirm_seq, nil, 0, 1000000000)
+            if cv ~= nil then
+                HUD.control.confirm_seq = math.floor(cv)
+            end
+        end
+        if type(ctrl.confirm_board_fp) == "string" then
+            HUD.control.confirm_board_fp = ctrl.confirm_board_fp
         end
         if type(ctrl.seq) == "number" then
             local v = finite_number(ctrl.seq, nil, 0, 1000000000)
@@ -2123,28 +2397,67 @@ local function replace_file_atomic(tmp, target)
 end
 HUD._replace_file_atomic = replace_file_atomic
 
+local function json_escape_str(s)
+    local str = tostring(s or "")
+    str = str:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n"):gsub("\r", "\\r")
+    return '"' .. str .. '"'
+end
+
+local function build_control_payload_json()
+    local ts = math.floor(finite_number(os.time and os.time() or 0, 0, 0, 1000000000000))
+    local x_val = finite_number(HUD.ui.x, nil, -10000, 10000)
+    local y_val = finite_number(HUD.ui.y, nil, -10000, 10000)
+    local x_str = (x_val ~= nil) and tostring(math.floor(x_val)) or "null"
+    local y_str = (y_val ~= nil) and tostring(math.floor(y_val)) or "null"
+    local pacing = normalize_pacing(HUD.control.pacing) or "normal"
+    local mode = normalize_mode(HUD.control.mode) or "fsd"
+    local mode_seq = math.floor(finite_number(HUD.control.mode_seq, 0, 0, 1000000000))
+    local confirm_seq = math.floor(finite_number(HUD.control.confirm_seq, 0, 0, 1000000000))
+    local confirm_board_fp = type(HUD.control.confirm_board_fp) == "string"
+        and HUD.control.confirm_board_fp or ""
+    HUD.control.pacing = pacing
+    HUD.control.mode = mode
+    HUD.control.mode_seq = mode_seq
+    HUD.control.confirm_seq = confirm_seq
+    HUD.control.confirm_board_fp = confirm_board_fp
+    return string.format(
+        '{"paused":%s,"auto_restart":%s,"compact":%s,"hud_x":%s,"hud_y":%s,"pacing":"%s","mode":"%s","mode_seq":%d,"confirm_seq":%d,"confirm_board_fp":%s,"seq":%d,"updated_at":%d}',
+        HUD.control.paused and "true" or "false",
+        HUD.control.auto_restart and "true" or "false",
+        HUD.ui.compact and "true" or "false",
+        x_str,
+        y_str,
+        pacing,
+        mode,
+        mode_seq,
+        confirm_seq,
+        json_escape_str(confirm_board_fp),
+        HUD.control.seq,
+        ts
+    )
+end
+
+local function emit_control_bus(payload)
+    if bus_is_connected() then
+        local fid = math.floor(tonumber(HUD.state.frame_id) or 0)
+        local bfp = type(HUD.state.board_fingerprint) == "string"
+            and HUD.state.board_fingerprint or ""
+        local ufp = type(HUD.state.ui_fingerprint) == "string"
+            and HUD.state.ui_fingerprint or ""
+        bus_push_control(payload, fid, bfp, ufp, HUD.control.seq)
+        return true
+    end
+    return false
+end
+
 local function write_control_file()
     local ok = pcall(function()
         local next_seq = finite_number((HUD.control.seq or 0) + 1, 1, 0, 1000000000)
         HUD.control.seq = math.floor(next_seq)
-        local ts = math.floor(finite_number(os.time and os.time() or 0, 0, 0, 1000000000000))
-        local x_val = finite_number(HUD.ui.x, nil, -10000, 10000)
-        local y_val = finite_number(HUD.ui.y, nil, -10000, 10000)
-        local x_str = (x_val ~= nil) and tostring(math.floor(x_val)) or "null"
-        local y_str = (y_val ~= nil) and tostring(math.floor(y_val)) or "null"
-        local pacing = normalize_pacing(HUD.control.pacing) or "normal"
-        HUD.control.pacing = pacing
-        local payload = string.format(
-            '{"paused":%s,"auto_restart":%s,"compact":%s,"hud_x":%s,"hud_y":%s,"pacing":"%s","seq":%d,"updated_at":%d}',
-            HUD.control.paused and "true" or "false",
-            HUD.control.auto_restart and "true" or "false",
-            HUD.ui.compact and "true" or "false",
-            x_str,
-            y_str,
-            pacing,
-            HUD.control.seq,
-            ts
-        )
+        local payload = build_control_payload_json()
+        -- Push immediately over in-memory SPSC bus when TCP is connected.
+        emit_control_bus(payload)
+        -- Persist cold-start prefs to disk (also serves as TCP-disconnected fallback).
         local target = file_path(HUD.CONTROL_FILE)
         local tmp = target .. ".tmp"
         local fh = io.open(tmp, "wb")
@@ -2398,6 +2711,34 @@ local function poll_state_file()
         if type(parsed.overlap_pimc_status) == "string" then
             HUD.state.overlap_pimc_status = parsed.overlap_pimc_status
         end
+        local parsed_mode = normalize_mode(parsed.mode)
+        if parsed_mode ~= nil then
+            HUD.state.mode = parsed_mode
+        end
+        if type(parsed.board_fingerprint) == "string" and #parsed.board_fingerprint > 0 then
+            HUD.state.board_fingerprint = parsed.board_fingerprint
+        else
+            HUD.state.board_fingerprint = nil
+        end
+        if type(parsed.ui_fingerprint) == "string" and #parsed.ui_fingerprint > 0 then
+            HUD.state.ui_fingerprint = parsed.ui_fingerprint
+        else
+            HUD.state.ui_fingerprint = nil
+        end
+        if parsed.frame_id ~= nil then
+            HUD.state.frame_id = math.floor(finite_number(parsed.frame_id, 0, 0, 1000000000))
+        end
+        if parsed.confirm_ack_seq ~= nil then
+            HUD.state.confirm_ack_seq = math.floor(finite_number(parsed.confirm_ack_seq, 0, 0, 1000000000))
+        end
+        if type(parsed.confirm_ack_fp) == "string" then
+            HUD.state.confirm_ack_fp = parsed.confirm_ack_fp
+        end
+        if type(parsed.confirm_ack_result) == "string" then
+            HUD.state.confirm_ack_result = parsed.confirm_ack_result
+        end
+        HUD.state.dwell_active = normalize_bool_value(parsed.dwell_active)
+        HUD.state.dwell_pad_ms = finite_number(parsed.dwell_pad_ms, nil, 0, 1000000)
         local dwell_active_raw = parsed.dwell_active
         if dwell_active_raw == nil then
             if parsed.phase_dwell ~= nil then
@@ -2589,6 +2930,469 @@ HUD._update_status_line = function()
 end
 HUD._clear_update_line = clear_update_line
 
+-- ---------------------------------------------------------------------------
+-- Bus inbound drain (0ms path when TCP connected; disk fallback otherwise)
+-- ---------------------------------------------------------------------------
+
+local function apply_state_table(parsed, now, env_frame_id, env_board_fp, env_ui_fp)
+    if type(parsed) ~= "table" then
+        return
+    end
+    HUD._last_receive_t = now
+    HUD._last_bus_state_t = now
+    local status = tostring(parsed.status or "DISCONNECTED")
+    local updated_at = finite_number(parsed.updated_at, 0, 0, 1000000000000)
+    local wall_now = os.time and os.time() or 0
+    if updated_at <= 0 or (wall_now > 0 and (wall_now - updated_at) > HUD.STALE_TIMEOUT_S) then
+        status = "DISCONNECTED"
+    end
+    if status == "DISCONNECTED" and now < (HUD._launching_until_t or 0) then
+        status = "LAUNCHING..."
+    end
+    local new_step = math.floor(finite_number(parsed.step, 0, 0, 1000000000))
+    HUD.state.status = status
+    HUD.state.step = new_step
+    HUD.state.p_win = finite_number(parsed.p_win, nil, 0, 1)
+    HUD.state.last_action = tostring(parsed.last_action or HUD.state.last_action or "-")
+    HUD.state.action_kind = tostring(parsed.action_kind or HUD.state.action_kind or "other")
+    HUD.state.action_label = tostring(parsed.action_label or parsed.last_action or HUD.state.action_label or "-")
+    HUD.state.target_area = tostring(parsed.target_area or "none")
+    if type(parsed.target_indices) == "table" then
+        HUD.state.target_indices = parsed.target_indices
+    end
+    if type(parsed.top_candidates) == "table" then
+        HUD.state.top_candidates = parsed.top_candidates
+    end
+    if type(parsed.recent_actions) == "table" then
+        HUD.state.recent_actions = parsed.recent_actions
+    end
+    HUD.state.phase = tostring(parsed.phase or "-")
+    HUD.state.ante = finite_number(parsed.ante, HUD.state.ante, 1, 1000)
+    HUD.state.round = finite_number(parsed.round, HUD.state.round, 0, 10000)
+    HUD.state.wins = math.floor(finite_number(parsed.wins, HUD.state.wins or 0, 0, 1000000000))
+    HUD.state.losses = math.floor(finite_number(parsed.losses, HUD.state.losses or 0, 0, 1000000000))
+    HUD.state.inference_ms = finite_number(parsed.inference_ms, 0, 0, 10000000)
+    HUD.state.updated_at = updated_at
+    if type(parsed.auto_restart) == "boolean" then
+        HUD.state.auto_restart = parsed.auto_restart
+    end
+    if type(parsed.paused) == "boolean" then
+        HUD.state.paused = parsed.paused
+    end
+    HUD.state.review_status = normalize_review_status(parsed.review_status)
+    HUD.state.hands_left = finite_number(parsed.hands_left, nil, 0, 1000000)
+    HUD.state.discards_left = finite_number(parsed.discards_left, nil, 0, 1000000)
+    if type(parsed.hand_cards) == "table" then
+        HUD.state.hand_cards = parsed.hand_cards
+    else
+        HUD.state.hand_cards = nil
+    end
+    if type(parsed.hand_signature) == "string" or type(parsed.hand_signature) == "table" then
+        HUD.state.hand_signature = parsed.hand_signature
+    else
+        HUD.state.hand_signature = nil
+    end
+    HUD.state.action_state_key = type(parsed.action_state_key) == "string" and parsed.action_state_key or nil
+    HUD.state.state_key = type(parsed.state_key) == "string" and parsed.state_key or nil
+    HUD.state.received_at = finite_number(parsed.received_at, nil, 0, 1000000000000000)
+    HUD.state.action_updated_at = finite_number(parsed.action_updated_at, nil, 0, 1000000000000000)
+    HUD.state.busy = normalize_bool_value(parsed.busy)
+    HUD.state.thinking = normalize_bool_value(parsed.thinking)
+    HUD.state.pacing_mode = normalize_pacing(parsed.pacing_mode or parsed.pacing)
+    HUD.state.overlap_pimc_active = normalize_bool_value(parsed.overlap_pimc_active)
+    HUD.state.overlap_pimc_status = type(parsed.overlap_pimc_status) == "string" and parsed.overlap_pimc_status or nil
+    local parsed_mode = normalize_mode(parsed.mode)
+    if parsed_mode ~= nil then
+        HUD.state.mode = parsed_mode
+    end
+    local bfp = (type(parsed.board_fingerprint) == "string" and #parsed.board_fingerprint > 0)
+        and parsed.board_fingerprint
+        or (type(env_board_fp) == "string" and #env_board_fp > 0 and env_board_fp or nil)
+    HUD.state.board_fingerprint = bfp
+    local ufp = (type(parsed.ui_fingerprint) == "string" and #parsed.ui_fingerprint > 0)
+        and parsed.ui_fingerprint
+        or (type(env_ui_fp) == "string" and #env_ui_fp > 0 and env_ui_fp or nil)
+    HUD.state.ui_fingerprint = ufp
+    local fid = parsed.frame_id ~= nil and tonumber(parsed.frame_id) or tonumber(env_frame_id)
+    if fid ~= nil then
+        HUD.state.frame_id = math.floor(finite_number(fid, 0, 0, 1000000000))
+    end
+    if parsed.confirm_ack_seq ~= nil then
+        HUD.state.confirm_ack_seq = math.floor(finite_number(parsed.confirm_ack_seq, 0, 0, 1000000000))
+    end
+    if type(parsed.confirm_ack_fp) == "string" then
+        HUD.state.confirm_ack_fp = parsed.confirm_ack_fp
+    end
+    if type(parsed.confirm_ack_result) == "string" then
+        HUD.state.confirm_ack_result = parsed.confirm_ack_result
+    end
+    HUD.state.dwell_active = normalize_bool_value(parsed.dwell_active)
+    HUD.state.dwell_pad_ms = finite_number(parsed.dwell_pad_ms, nil, 0, 1000000)
+
+    if HUD._last_seen_step < 0 then
+        HUD._last_seen_step = new_step
+    elseif new_step > HUD._last_seen_step then
+        HUD._last_seen_step = new_step
+        trigger_diegetic_feedback(
+            HUD.state.action_kind,
+            HUD.state.target_area,
+            HUD.state.target_indices
+        )
+    end
+end
+
+local function apply_confirm_ack_table(parsed, now, env_frame_id, env_board_fp)
+    if type(parsed) ~= "table" then
+        return
+    end
+    HUD._last_bus_inbound_t = now
+    local ack_seq = math.floor(finite_number(parsed.confirm_ack_seq, 0, 0, 1000000000))
+    if ack_seq > 0 then
+        HUD.state.confirm_ack_seq = ack_seq
+    end
+    if type(parsed.confirm_ack_fp) == "string" then
+        HUD.state.confirm_ack_fp = parsed.confirm_ack_fp
+    elseif type(env_board_fp) == "string" and #env_board_fp > 0 then
+        HUD.state.confirm_ack_fp = env_board_fp
+    end
+    if type(parsed.confirm_ack_result) == "string" then
+        HUD.state.confirm_ack_result = parsed.confirm_ack_result
+    end
+    if type(parsed.board_fingerprint) == "string" and #parsed.board_fingerprint > 0 then
+        HUD.state.board_fingerprint = parsed.board_fingerprint
+    end
+    local fid = parsed.frame_id ~= nil and tonumber(parsed.frame_id) or tonumber(env_frame_id)
+    if fid ~= nil and fid > 0 then
+        HUD.state.frame_id = math.floor(finite_number(fid, 0, 0, 1000000000))
+    end
+end
+
+-- Drain up to MAX_DRAIN_PER_FRAME messages from exporter_to_hud at 0ms.
+local function poll_bus_inbound()
+    local bus = _G.BALATRO_FSD_BUS
+    if type(bus) ~= "table" or type(bus.exporter_to_hud) ~= "table" then
+        return 0
+    end
+    local ring = bus.exporter_to_hud
+    local slots = ring.slots
+    local sc = ring.slot_count
+    if type(slots) ~= "table" or type(sc) ~= "number" or sc <= 0 then
+        return 0
+    end
+    local now = get_time_s()
+    local drained = 0
+    while ring.count > 0 and drained < HUD.MAX_DRAIN_PER_FRAME do
+        local slot = slots[ring.head]
+        local msg_type = slot.msg_type
+        local env_fid = slot.frame_id
+        local env_bfp = slot.board_fp
+        local env_ufp = slot.ui_fp
+        local raw_json = slot.json
+        ring.head = (ring.head % sc) + 1
+        ring.count = ring.count - 1
+        drained = drained + 1
+        if #raw_json > 0 then
+            local ex_type, payload_json, ex_fid, ex_bfp, ex_ufp = extract_envelope(raw_json)
+            local eff_type = (type(msg_type) == "string" and #msg_type > 0) and msg_type or ex_type
+            local eff_fid = (env_fid and env_fid > 0) and env_fid or ex_fid
+            local eff_bfp = (type(env_bfp) == "string" and #env_bfp > 0) and env_bfp or ex_bfp
+            local eff_ufp = (type(env_ufp) == "string" and #env_ufp > 0) and env_ufp or ex_ufp
+            if type(payload_json) == "string" and #payload_json > 0 then
+                local parsed = parse_json_flat(payload_json)
+                if type(parsed) == "table" then
+                    HUD._last_bus_inbound_t = now
+                    if eff_type == "hud_state" then
+                        apply_state_table(parsed, now, eff_fid, eff_bfp, eff_ufp)
+                    elseif eff_type == "confirm_ack" then
+                        apply_confirm_ack_table(parsed, now, eff_fid, eff_bfp)
+                    elseif eff_type == "update_status" then
+                        apply_update_status(parsed)
+                    end
+                end
+            end
+        end
+    end
+    return drained
+end
+HUD._poll_bus_inbound = poll_bus_inbound
+
+-- ---------------------------------------------------------------------------
+-- HUD Overlay FSM (deadlock-free)
+-- States: DISCONNECTED | HIDDEN | RENDER_OVERLAY | HIGHLIGHT_OWNED |
+--         HIGHLIGHT_YIELDED | CONFIRM_PENDING
+-- ---------------------------------------------------------------------------
+
+local TRANSITION_STATUSES = {
+    TRANSITIONING = true,
+    WAITING_FOR_RUN = true,
+    PAUSED = true,
+    DISCONNECTED = true,
+    ["LAUNCHING..."] = true,
+    LAUNCHING = true,
+    WAITING = true,
+    WAIT = true,
+    MENU = true,
+    MANUAL_WAIT = true,
+    ["AUTO:OFF"] = true,
+    AUTO_OFF = true,
+}
+
+local function is_overlay_menu_open()
+    local open = false
+    pcall(function()
+        if type(G) == "table" and G.OVERLAY_MENU then
+            open = true
+        end
+    end)
+    return open
+end
+
+-- Returns true if live G.hand.highlighted matches recommended target_indices
+-- (0-based) or is empty/neutral. Returns false if user explicitly selected a
+-- different combination.
+local function highlight_matches_target(target_indices)
+    local matches = true
+    pcall(function()
+        if type(G) ~= "table" or type(G.hand) ~= "table" then
+            return
+        end
+        local hl = G.hand.highlighted
+        if type(hl) ~= "table" or #hl == 0 then
+            matches = true
+            return
+        end
+        local cards = G.hand.cards
+        if type(cards) ~= "table" then
+            matches = false
+            return
+        end
+        local wanted = {}
+        local wanted_n = 0
+        if type(target_indices) == "table" then
+            for i = 1, #target_indices do
+                local idx1 = (tonumber(target_indices[i]) or -1) + 1
+                if idx1 >= 1 and cards[idx1] ~= nil then
+                    wanted[cards[idx1]] = true
+                    wanted_n = wanted_n + 1
+                end
+            end
+        end
+        if #hl ~= wanted_n then
+            matches = false
+            return
+        end
+        for i = 1, #hl do
+            if not wanted[hl[i]] then
+                matches = false
+                return
+            end
+        end
+    end)
+    return matches
+end
+
+local function clear_pending_confirm(fsm)
+    fsm.confirm_seq = 0
+    fsm.confirm_board_fp = nil
+    fsm.confirm_sent_at = nil
+end
+
+local function set_fsm_state(fsm, next_state, reason)
+    if fsm.state ~= next_state then
+        fsm.state = next_state
+        fsm.last_transition_reason = reason or ""
+    end
+end
+
+local function step_hud_fsm(ctx)
+    local fsm = HUD.fsm
+    local c = type(ctx) == "table" and ctx or {}
+    local st = HUD.state
+    local now_s = tonumber(c.now_s) or get_time_s()
+    local now_wall = tonumber(c.now_wall)
+    if now_wall == nil then
+        now_wall = 0
+        pcall(function()
+            now_wall = os.time and os.time() or 0
+        end)
+    end
+    local raw_status = normalize_status_raw(st.status)
+    local updated_at = finite_number(st.updated_at, 0, 0, 1000000000000)
+    local disconnected = (raw_status == "DISCONNECTED")
+        or (updated_at <= 0)
+        or (now_wall > 0 and (now_wall - updated_at) > HUD.STALE_TIMEOUT_S)
+    if disconnected then
+        clear_pending_confirm(fsm)
+        fsm.bound_frame_id = nil
+        fsm.bound_board_fp = nil
+        fsm.expected_ui_fp = nil
+        set_fsm_state(fsm, "DISCONNECTED", "disconnected_or_stale_10s")
+        return fsm.state
+    end
+
+    -- Refresh age for ACTION_STALE_S (2.5s) hide guard.
+    local refresh_age = state_refresh_age(st, {
+        last_receive_s = tonumber(c.last_receive_s) or HUD._last_receive_t,
+    }, now_s, now_wall)
+    local is_action_stale = (refresh_age ~= nil and refresh_age >= HUD.ACTION_STALE_S)
+    local overlay_menu = (c.overlay_menu ~= nil) and (c.overlay_menu == true) or is_overlay_menu_open()
+    local phase = trim_str(st.phase or ""):lower()
+    local paused = (HUD.control.paused == true) or (st.paused == true)
+    local transition_state = paused
+        or (phase ~= "selecting_hand")
+        or (TRANSITION_STATUSES[raw_status] == true)
+    local live_frame_id = tonumber(c.live_frame_id)
+    local state_frame_id = tonumber(st.frame_id) or 0
+    local frame_mismatch = false
+    if live_frame_id ~= nil and live_frame_id > 0 and state_frame_id > 0 and live_frame_id ~= state_frame_id then
+        frame_mismatch = true
+    elseif fsm.bound_frame_id ~= nil and fsm.bound_frame_id > 0 and state_frame_id > 0 and fsm.bound_frame_id ~= state_frame_id then
+        frame_mismatch = true
+    end
+    local live_board_fp = type(c.live_board_fp) == "string" and #c.live_board_fp > 0 and c.live_board_fp or nil
+    local state_board_fp = type(st.board_fingerprint) == "string" and #st.board_fingerprint > 0 and st.board_fingerprint or nil
+    local board_mismatch = false
+    if live_board_fp ~= nil and state_board_fp ~= nil and live_board_fp ~= state_board_fp then
+        board_mismatch = true
+    elseif fsm.bound_board_fp ~= nil and state_board_fp ~= nil and fsm.bound_board_fp ~= state_board_fp then
+        board_mismatch = true
+    end
+
+    local ui_fp = type(c.ui_fingerprint) == "string" and #c.ui_fingerprint > 0
+        and c.ui_fingerprint
+        or (type(st.ui_fingerprint) == "string" and #st.ui_fingerprint > 0 and st.ui_fingerprint or nil)
+    local ui_changed = (fsm.expected_ui_fp ~= nil and ui_fp ~= nil and ui_fp ~= fsm.expected_ui_fp)
+    local hl_match = highlight_matches_target(st.target_indices)
+    if c.highlight_match ~= nil then
+        hl_match = (c.highlight_match == true)
+    end
+    local has_top1 = (type(st.target_indices) == "table" and #st.target_indices > 0)
+    local mode = normalize_mode(HUD.control.mode) or normalize_mode(st.mode) or "fsd"
+    local mode_ok = (mode == "fsd" or mode == "autopilot" or mode == "hint")
+
+    -- CONFIRM_PENDING explicit ack & 1.5s timeout escape (prevents UI lock).
+    if fsm.state == "CONFIRM_PENDING" then
+        local ack_seq = tonumber(st.confirm_ack_seq) or 0
+        if fsm.confirm_seq > 0 and ack_seq == fsm.confirm_seq then
+            clear_pending_confirm(fsm)
+            fsm.bound_frame_id = nil
+            fsm.bound_board_fp = nil
+            set_fsm_state(fsm, "HIDDEN", "confirm_ack_" .. tostring(st.confirm_ack_result or "done"))
+            return fsm.state
+        end
+        if fsm.confirm_sent_at ~= nil and (now_s - fsm.confirm_sent_at) >= HUD.CONFIRM_ACK_TIMEOUT_S then
+            clear_pending_confirm(fsm)
+            fsm.bound_frame_id = nil
+            fsm.bound_board_fp = nil
+            set_fsm_state(fsm, "HIDDEN", "confirm_ack_timeout")
+            return fsm.state
+        end
+        if overlay_menu or is_action_stale or transition_state or frame_mismatch or board_mismatch then
+            clear_pending_confirm(fsm)
+            fsm.bound_frame_id = nil
+            fsm.bound_board_fp = nil
+            set_fsm_state(fsm, "HIDDEN", "confirm_pending_hide_guard")
+            return fsm.state
+        end
+        if ui_changed or not hl_match then
+            set_fsm_state(fsm, "HIGHLIGHT_YIELDED", "user_highlight_during_confirm")
+            return fsm.state
+        end
+        return fsm.state
+    end
+
+    if fsm.state == "DISCONNECTED" then
+        set_fsm_state(fsm, "HIDDEN", "reconnected")
+        return fsm.state
+    end
+
+    if overlay_menu or is_action_stale or transition_state or frame_mismatch or board_mismatch then
+        clear_pending_confirm(fsm)
+        fsm.bound_frame_id = nil
+        fsm.bound_board_fp = nil
+        fsm.expected_ui_fp = nil
+        local reason = overlay_menu and "overlay_menu"
+            or (is_action_stale and "action_stale")
+            or (transition_state and "transition_state")
+            or (frame_mismatch and "frame_id_mismatch")
+            or "board_fingerprint_mismatch"
+        set_fsm_state(fsm, "HIDDEN", reason)
+        return fsm.state
+    end
+
+    if fsm.state == "HIDDEN" then
+        if has_top1 and mode_ok then
+            fsm.bound_frame_id = (state_frame_id > 0) and state_frame_id or nil
+            fsm.bound_board_fp = state_board_fp
+            fsm.expected_ui_fp = ui_fp
+            set_fsm_state(fsm, "RENDER_OVERLAY", "top1_ready")
+        end
+        return fsm.state
+    end
+
+    if fsm.state == "RENDER_OVERLAY" then
+        if hl_match and not ui_changed then
+            set_fsm_state(fsm, "HIGHLIGHT_OWNED", "highlight_owned")
+        else
+            set_fsm_state(fsm, "HIGHLIGHT_YIELDED", "highlight_yielded")
+        end
+        return fsm.state
+    end
+
+    if fsm.state == "HIGHLIGHT_OWNED" then
+        if ui_changed or not hl_match then
+            set_fsm_state(fsm, "HIGHLIGHT_YIELDED", "user_selected_cards")
+        end
+        return fsm.state
+    end
+
+    if fsm.state == "HIGHLIGHT_YIELDED" then
+        if hl_match and not ui_changed then
+            set_fsm_state(fsm, "HIGHLIGHT_OWNED", "highlight_restored")
+        end
+        return fsm.state
+    end
+
+    return fsm.state
+end
+
+local function handle_space_confirm(now_s)
+    local mode = normalize_mode(HUD.control.mode) or normalize_mode(HUD.state.mode) or "fsd"
+    if mode ~= "autopilot" then
+        return false
+    end
+    local fsm = HUD.fsm
+    -- In Auto Pilot, HIGHLIGHT_YIELDED MUST block Space confirm (protect manual
+    -- selection) while still consuming Space so it does not leak to Balatro.
+    if fsm.state == "HIGHLIGHT_YIELDED" then
+        return true
+    end
+    if fsm.state == "HIGHLIGHT_OWNED" then
+        local board_fp = type(HUD.state.board_fingerprint) == "string" and HUD.state.board_fingerprint or ""
+        if #board_fp > 0 and (fsm.bound_board_fp == nil or fsm.bound_board_fp == board_fp) then
+            local next_confirm = math.floor(finite_number((HUD.control.confirm_seq or 0) + 1, 1, 0, 1000000000))
+            HUD.control.confirm_seq = next_confirm
+            HUD.control.confirm_board_fp = board_fp
+            fsm.confirm_seq = next_confirm
+            fsm.confirm_board_fp = board_fp
+            fsm.confirm_sent_at = tonumber(now_s) or get_time_s()
+            set_fsm_state(fsm, "CONFIRM_PENDING", "space_confirm")
+            local next_seq = finite_number((HUD.control.seq or 0) + 1, 1, 0, 1000000000)
+            HUD.control.seq = math.floor(next_seq)
+            local payload = build_control_payload_json()
+            if not emit_control_bus(payload) then
+                write_control_file()
+            end
+        end
+        return true
+    end
+    -- Consume Space in Auto Pilot mode so it never leaks to Balatro UI.
+    return true
+end
+
+HUD._step_hud_fsm = step_hud_fsm
+HUD._handle_space_confirm = handle_space_confirm
+
 
 local function maybe_auto_launch(dt)
     pcall(function()
@@ -2699,10 +3503,19 @@ local function effective_auto_on()
 end
 
 local function button_specs(compact)
+    local mode = normalize_mode(HUD.control.mode) or "fsd"
     local pacing = normalize_pacing(HUD.control.pacing) or "normal"
     local paused = HUD.control.paused == true or HUD.state.paused == true
     local auto_on = effective_auto_on()
     return {
+        {
+            key = "f5",
+            label = "[F5] Mode:" .. mode_display_label(mode),
+            active = mode ~= "hint",
+            mode = mode,
+            color = mode == "fsd" and { 0.24, 0.84, 0.48 }
+                or (mode == "autopilot" and { 0.98, 0.72, 0.22 } or { 0.62, 0.72, 0.84 }),
+        },
         {
             key = "f6",
             label = "[F6] Pace:" .. (pacing == "turbo" and "Turbo" or "Normal"),
@@ -2852,7 +3665,7 @@ local function build_display_lines()
         infer_str
     )
     local source_line = string.format("Source %s  ·  %s", source_name, overlap_str)
-    local shortcuts = "[F6] Pace  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
+    local shortcuts = "[F5] Mode  [F6] Pace  [F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
     local overlap_short = tostring(overlap_str):gsub("Overlap PIMC ", "")
     local compact_txt = string.format(
         "%s  |  %s  |  %s  |  %s %s  |  %s %s",
@@ -3164,9 +3977,18 @@ end
 HUD._draw_hud = draw_hud
 
 local function trigger_shortcut(key)
+    local consumed = false
     pcall(function()
         key = tostring(key or ""):lower()
-        if key == "f6" then
+        if key == "f5" then
+            if not HUD.ui.prefs_loaded then
+                load_ui_prefs()
+            end
+            HUD.control.mode = cycle_mode(HUD.control.mode)
+            HUD.control.mode_seq = math.floor(finite_number((HUD.control.mode_seq or 0) + 1, 1, 0, 1000000000))
+            HUD.state.mode = HUD.control.mode
+            write_control_file()
+        elseif key == "f6" then
             if not HUD.ui.prefs_loaded then
                 load_ui_prefs()
             end
@@ -3196,13 +4018,16 @@ local function trigger_shortcut(key)
             else
                 launch_agent(true)
             end
+        elseif key == "space" or key == " " then
+            consumed = handle_space_confirm(get_time_s()) == true
         end
     end)
+    return consumed
 end
 HUD._trigger_shortcut = trigger_shortcut
 
 local function handle_keypressed(key)
-    trigger_shortcut(key)
+    return trigger_shortcut(key)
 end
 HUD._handle_keypressed = handle_keypressed
 
@@ -3317,8 +4142,13 @@ local function install_hooks()
         end
         local prev_update = love.update
         love.update = function(dt, ...)
-            poll_state_file()
-            poll_update_status()
+            if bus_is_connected() then
+                poll_bus_inbound()
+            else
+                poll_state_file()
+                poll_update_status()
+            end
+            step_hud_fsm({ now_s = get_time_s() })
             maybe_auto_launch(dt)
             if prev_update then
                 return prev_update(dt, ...)
@@ -3335,7 +4165,9 @@ local function install_hooks()
 
         local prev_keypressed = love.keypressed
         love.keypressed = function(key, ...)
-            handle_keypressed(key)
+            if handle_keypressed(key) then
+                return
+            end
             if prev_keypressed then
                 return prev_keypressed(key, ...)
             end

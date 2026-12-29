@@ -842,7 +842,7 @@ class Win11HudUxV2Test(unittest.TestCase):
         self.assertIn("[F6] Pace", shortcuts)
         self.assertNotIn("[F6] Mode", shortcuts)
         buttons = _buttons(lua)
-        self.assertEqual([b["key"] for b in buttons], ["f6", "f7", "f8", "f9", "f10"])
+        self.assertEqual([b["key"] for b in buttons], ["f5", "f6", "f7", "f8", "f9", "f10"])
         ui = lua.globals().BalatroFSD_HUD.ui
         # Buttons live inside panel bounds and do not overlap each other.
         for i, button in enumerate(buttons):
@@ -999,7 +999,7 @@ class Win11HudUxV2Test(unittest.TestCase):
             self.assertIn(expected, text)
 
         buttons = _buttons(lua)
-        self.assertEqual([b["key"] for b in buttons], ["f6", "f7", "f8", "f9", "f10"])
+        self.assertEqual([b["key"] for b in buttons], ["f5", "f6", "f7", "f8", "f9", "f10"])
         ui = lua.globals().BalatroFSD_HUD.ui
         # Mini stays ultra-compact (2 lines) and hitboxes fit inside panel.
         for i, button in enumerate(buttons):
