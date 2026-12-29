@@ -31,6 +31,9 @@ from balatro_fsd._native import (
 from balatro_fsd.diagnostics.repr_health import (
     build_truncation_eval_telemetry,
 )
+from balatro_fsd.diagnostics.strategic_diversity import (
+    compute_strategic_diversity_scorecard,
+)
 from balatro_fsd.review.postmortem import (
     build_postmortem_record,
     validate_postmortem_seed,
@@ -646,6 +649,7 @@ def _run_student_native(
         "card_telemetry": summary.get("card_telemetry"),
         "outcomes": summary.get("outcomes", []),
     }
+    result["strategic_diversity"] = compute_strategic_diversity_scorecard(result)
     return result
 
 
@@ -1822,6 +1826,7 @@ def _run_student_pointer_native(
             "file": Path(str(save_postmortem)).name,
             "lost_records": int(pm_written),
         }
+    result["strategic_diversity"] = compute_strategic_diversity_scorecard(result)
     return result
 
 
