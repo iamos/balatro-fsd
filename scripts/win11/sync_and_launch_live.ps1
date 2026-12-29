@@ -16,7 +16,7 @@
          files are clean (untracked temp files allowed); conflicting untracked
          files are preserved and offline/failures are logged as warnings.
       3. Resolve the latest GitHub Release over HTTPS REST API (``gh`` CLI not
-         required; optional ``GH_TOKEN``/``GITHUB_TOKEN``), locate a ``.pt``
+         required; optional ``GH_TOKEN``/``GITHUB_TOKEN`` or ``gh auth token``), locate a ``.pt``
          asset, and download it via HTTPS into ``artifacts\.tmp`` when missing
          or mismatched locally, then atomically rename it into
          ``artifacts\<asset>``. A verified SHA-256 (release digest or strict
@@ -83,6 +83,8 @@ $script:PinnedBalatroBotCommit = "9052d76f14723293f6c6b2cecaa791a5c4ae68f3"
 $script:BalatroBotUrl = "http://127.0.0.1:12346"
 $script:PinnedTorchVersion = "2.16.0"
 $script:PinnedNumpyVersion = "2.5.4"
+$script:GitHubAuthTokenResolved = $false
+$script:GitHubAuthToken = ""
 
 function Write-LiveLog {
     param(
@@ -248,6 +250,58 @@ function Get-GitHubRepoSlug {
     }
 }
 
+function Get-GitHubAuthToken {
+    $envToken = [Environment]::GetEnvironmentVariable("GH_TOKEN")
+    if ($envToken) {
+        $trimmed = $envToken.Trim()
+        if ($trimmed) { return $trimmed }
+    }
+    $envToken = [Environment]::GetEnvironmentVariable("GITHUB_TOKEN")
+    if ($envToken) {
+        $trimmed = $envToken.Trim()
+        if ($trimmed) { return $trimmed }
+    }
+    if ((Test-Path Variable:script:GitHubAuthTokenResolved) -and $script:GitHubAuthTokenResolved) {
+        return $script:GitHubAuthToken
+    }
+    $token = ""
+    $proc = $null
+    try {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = "gh"
+        $psi.Arguments = "auth token"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -ne $proc) {
+            if ($proc.WaitForExit(3000)) {
+                if ($proc.ExitCode -eq 0) {
+                    $stdout = $proc.StandardOutput.ReadToEnd()
+                    if ($stdout) {
+                        $candidate = $stdout.Trim()
+                        if ($candidate -and ($candidate -notmatch '[\r\n]')) {
+                            $token = $candidate
+                        }
+                    }
+                }
+            } else {
+                try { $proc.Kill() } catch { }
+            }
+        }
+    } catch {
+        $token = ""
+    } finally {
+        if ($null -ne $proc) {
+            try { $proc.Dispose() } catch { }
+        }
+    }
+    $script:GitHubAuthTokenResolved = $true
+    $script:GitHubAuthToken = $token
+    return $token
+}
+
 function Get-GitHubApiHeaders {
     param([string]$Kind = "json")
     $headers = @{
@@ -262,6 +316,9 @@ function Get-GitHubApiHeaders {
     $token = [Environment]::GetEnvironmentVariable("GH_TOKEN")
     if (-not $token) {
         $token = [Environment]::GetEnvironmentVariable("GITHUB_TOKEN")
+    }
+    if (-not $token) {
+        $token = Get-GitHubAuthToken
     }
     if ($token) {
         $headers["Authorization"] = "Bearer " + $token
@@ -338,6 +395,9 @@ function Resolve-ReleaseAssetDownloadUrl {
             $api = ""
             if ($entry.ContainsKey("BrowserUrl")) { $browser = [string]$entry.BrowserUrl }
             if ($entry.ContainsKey("ApiUrl")) { $api = [string]$entry.ApiUrl }
+            if ($api -and (Get-GitHubAuthToken) -and (Test-SafeGitHubDownloadUrl -Url $api)) {
+                return @{ Url = $api; Kind = "api_asset" }
+            }
             if ($browser -and (Test-SafeGitHubDownloadUrl -Url $browser)) {
                 return @{ Url = $browser; Kind = "download" }
             }
@@ -1067,7 +1127,7 @@ function Sync-ReleaseCheckpoint {
 
 function Get-LatestReleasePlan {
     if ($script:DryRun) {
-        Write-LiveLog "DRYRUN" "would resolve owner/repo from git remote origin and query GitHub Release REST API over HTTPS: https://api.github.com/repos/<owner>/<repo>/releases/latest (or /releases/tags/<tag> when -ReleaseTag is set); optional GH_TOKEN/GITHUB_TOKEN Authorization header"
+        Write-LiveLog "DRYRUN" "would resolve owner/repo from git remote origin and query GitHub Release REST API over HTTPS: https://api.github.com/repos/<owner>/<repo>/releases/latest (or /releases/tags/<tag> when -ReleaseTag is set); optional GH_TOKEN/GITHUB_TOKEN/gh auth token Authorization header"
         Write-LiveLog "DRYRUN" "would select .pt model asset (size/digest/.sha256 companion) plus _native.pyd + SHA256SUMS.txt and download assets via HTTPS into artifacts\.tmp then atomic rename; gh CLI not required"
         return $null
     }

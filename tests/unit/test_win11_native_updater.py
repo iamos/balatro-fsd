@@ -2068,5 +2068,136 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
         )
 
 
+class GitHubAuthTokenFallbackTest(unittest.TestCase):
+    def setUp(self) -> None:
+        nu._reset_github_auth_token_cache()
+        self.addCleanup(nu._reset_github_auth_token_cache)
+
+    def test_token_priority_env_over_gh_auth_token(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kwargs: Any) -> _Completed:
+            calls.append(list(cmd))
+            return _Completed(0, "gh-cli-token\n", "")
+
+        tok = nu._get_github_auth_token(
+            env={"GH_TOKEN": "gh-env", "GITHUB_TOKEN": "github-env"},
+            runner=fake_run,
+            which=lambda name: "/usr/bin/gh" if name == "gh" else None,
+        )
+        self.assertEqual(tok, "gh-env")
+        self.assertEqual(calls, [])
+
+        tok = nu._get_github_auth_token(
+            env={"GITHUB_TOKEN": "github-env"},
+            runner=fake_run,
+            which=lambda name: "/usr/bin/gh" if name == "gh" else None,
+        )
+        self.assertEqual(tok, "github-env")
+        self.assertEqual(calls, [])
+
+        tok = nu._get_github_auth_token(
+            env={},
+            runner=fake_run,
+            which=lambda name: "/usr/bin/gh" if name == "gh" else None,
+        )
+        self.assertEqual(tok, "gh-cli-token")
+        self.assertEqual(calls, [["/usr/bin/gh", "auth", "token"]])
+
+    def test_gh_auth_token_cached_once_when_env_unset(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> _Completed:
+            calls.append(list(cmd))
+            self.assertEqual(kwargs.get("timeout"), 3.0)
+            self.assertFalse(kwargs.get("check", True))
+            return _Completed(0, "cached-secret-token\n", "")
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(nu.shutil, "which", return_value="/fake/gh"),
+            mock.patch.object(nu.subprocess, "run", side_effect=fake_run),
+        ):
+            self.assertEqual(nu._get_github_auth_token(), "cached-secret-token")
+            self.assertEqual(nu._get_github_auth_token(), "cached-secret-token")
+        self.assertEqual(len(calls), 1)
+
+    def test_gh_auth_token_missing_failure_timeout_and_multiline_fallback_none(self) -> None:
+        tok = nu._get_github_auth_token(
+            env={},
+            runner=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no run")),
+            which=lambda _name: None,
+        )
+        self.assertIsNone(tok)
+
+        tok = nu._get_github_auth_token(
+            env={},
+            runner=lambda *_a, **_k: _Completed(1, "not logged in\n", "err"),
+            which=lambda _name: "/fake/gh",
+        )
+        self.assertIsNone(tok)
+
+        def timeout_run(*_a: Any, **_k: Any) -> _Completed:
+            raise subprocess.TimeoutExpired(cmd=["gh", "auth", "token"], timeout=3.0)
+
+        tok = nu._get_github_auth_token(
+            env={},
+            runner=timeout_run,
+            which=lambda _name: "/fake/gh",
+        )
+        self.assertIsNone(tok)
+
+        tok = nu._get_github_auth_token(
+            env={},
+            runner=lambda *_a, **_k: _Completed(0, "line1\nline2\n", ""),
+            which=lambda _name: "/fake/gh",
+        )
+        self.assertIsNone(tok)
+
+    def test_api_asset_download_uses_bearer_and_octet_stream_without_leaking_token(self) -> None:
+        secret = "ghp_super_secret_test_value_12345"
+        captured: list[Any] = []
+
+        def fake_open(request: Any, timeout: float | None = None) -> _FakeResponse:
+            captured.append(request)
+            return _FakeResponse(b"private-asset-bytes")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "_native.pyd"
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(nu.shutil, "which", return_value="/fake/gh"),
+                mock.patch.object(
+                    nu.subprocess,
+                    "run",
+                    return_value=_Completed(0, f"{secret}\n", ""),
+                ),
+            ):
+                with mock.patch("builtins.print") as mock_print:
+                    nu.download_release_asset(
+                        tmp,
+                        "v1",
+                        {
+                            "name": "_native.pyd",
+                            "browser_download_url": (
+                                "https://github.com/owner/repo/releases/download/v1/_native.pyd"
+                            ),
+                            "url": "https://api.github.com/repos/owner/repo/releases/assets/987654",
+                        },
+                        dest,
+                        urlopen=fake_open,
+                    )
+                    self.assertEqual(mock_print.call_count, 0)
+            self.assertEqual(dest.read_bytes(), b"private-asset-bytes")
+            self.assertEqual(len(captured), 1)
+            req = captured[0]
+            self.assertEqual(
+                req.full_url,
+                "https://api.github.com/repos/owner/repo/releases/assets/987654",
+            )
+            self.assertEqual(req.get_header("Authorization"), f"Bearer {secret}")
+            self.assertEqual(req.get_header("Accept"), "application/octet-stream")
+
+
 if __name__ == "__main__":
     unittest.main()

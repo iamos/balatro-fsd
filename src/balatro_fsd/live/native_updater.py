@@ -227,22 +227,76 @@ def _validate_github_url(
     return parsed.geturl()
 
 
+_GH_TOKEN_CACHE: dict[str, Any] = {"resolved": False, "token": None}
+
+
+def _reset_github_auth_token_cache() -> None:
+    _GH_TOKEN_CACHE["resolved"] = False
+    _GH_TOKEN_CACHE["token"] = None
+
+
+def _get_github_auth_token(
+    *,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] | None = None,
+    which: Callable[[str], str | None] | None = None,
+    use_cache: bool = True,
+) -> str | None:
+    """Resolve optional GitHub token: GH_TOKEN > GITHUB_TOKEN > gh auth token > None."""
+    environ = os.environ if env is None else env
+    gh_token = (environ.get("GH_TOKEN") or "").strip()
+    if gh_token:
+        return gh_token
+    github_token = (environ.get("GITHUB_TOKEN") or "").strip()
+    if github_token:
+        return github_token
+    should_cache = use_cache and env is None and runner is None and which is None
+    if should_cache and _GH_TOKEN_CACHE["resolved"]:
+        cached = _GH_TOKEN_CACHE["token"]
+        return cached if isinstance(cached, str) and cached else None
+    find_tool = which or shutil.which
+    run = runner or subprocess.run
+    token: str | None = None
+    try:
+        gh = find_tool("gh")
+        if gh:
+            completed = run(
+                [gh, "auth", "token"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if getattr(completed, "returncode", 1) == 0:
+                raw = str(getattr(completed, "stdout", "") or "").strip()
+                if raw and "\n" not in raw and "\r" not in raw:
+                    token = raw
+    except Exception:  # noqa: BLE001 - optional gh auth fallback must never crash
+        token = None
+    if should_cache:
+        _GH_TOKEN_CACHE["resolved"] = True
+        _GH_TOKEN_CACHE["token"] = token
+    return token
+
+
 def _github_request_headers(
     url: str,
     *,
     kind: str,
     accept: str = "",
     asset_name: str | None = None,
+    token: str | None = None,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, str]:
     _validate_github_url(url, kind=kind, asset_name=asset_name)
     headers = {"User-Agent": "balatro-fsd-win11-native-updater"}
     if accept:
         headers["Accept"] = accept
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
+    resolved_token = _get_github_auth_token(which=which) if token is None else token
+    if resolved_token:
         host = (urllib.parse.urlsplit(url).hostname or "").lower()
         if host in (_GITHUB_API_HOST, _GITHUB_DOWNLOAD_HOST):
-            headers["Authorization"] = f"Bearer {token}"
+            headers["Authorization"] = f"Bearer {resolved_token}"
     return headers
 
 
@@ -1135,6 +1189,7 @@ def fetch_latest_release(
                 api_url,
                 kind="api_release",
                 accept="application/vnd.github+json",
+                which=which,
             )
             request = urllib.request.Request(api_url, headers=headers)
             with opener(request, timeout=15) as response:
@@ -1183,9 +1238,14 @@ def _resolve_release_asset_url(
     name: str,
     *,
     runner: Callable[..., Any],
+    prefer_api_asset: bool = False,
 ) -> tuple[str, str]:
     browser = asset.get("browser_download_url")
     api_asset = asset.get("url")
+    if prefer_api_asset and api_asset is not None and api_asset != "":
+        if not isinstance(api_asset, str):
+            raise UpdateError(f"Invalid API URL for release asset: {name}")
+        return _validate_github_url(api_asset, kind="api_asset"), "api_asset"
     if browser is not None and browser != "":
         if not isinstance(browser, str):
             raise UpdateError(f"Invalid download URL for release asset: {name}")
@@ -1235,13 +1295,22 @@ def download_release_asset(
     find_tool = which or shutil.which
     opener = urlopen or urllib.request.urlopen
 
-    url, kind = _resolve_release_asset_url(repo, tag, asset, name, runner=run)
+    token = _get_github_auth_token(which=which)
+    url, kind = _resolve_release_asset_url(
+        repo,
+        tag,
+        asset,
+        name,
+        runner=run,
+        prefer_api_asset=bool(token),
+    )
     accept = "application/octet-stream" if kind == "api_asset" else ""
     headers = _github_request_headers(
         url,
         kind=kind,
         accept=accept,
         asset_name=name if kind == "download" else None,
+        token=token or "",
     )
     request = urllib.request.Request(url, headers=headers)
     try:
