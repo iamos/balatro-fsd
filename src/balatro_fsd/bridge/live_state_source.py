@@ -38,6 +38,15 @@ STATE_SOURCES = (STATE_SOURCE_BALATROBOT, STATE_SOURCE_EXPORTER)
 EXPORTER_FALLBACK_FILENAME = "fsd_player_view.json"
 EXPORTER_FRESHNESS_CACHE_S = 2.0
 EXPORTER_ROUND_EVAL_FAST_POLL_S = 0.05
+# Idle cached-view replay is only trusted while the exporter TCP peer is alive
+# and the receiver has observed a recent frame (the Lua exporter sends a
+# lightweight unchanged-payload heartbeat while connected). This keeps truly
+# stalled/disconnected exporters bounded instead of replaying forever.
+EXPORTER_IDLE_REPLAY_MAX_AGE_S = 5.0
+# Bounded post-action/transition resync when an inconsistent frame is observed
+# (for example blind_select with already-drawn hand cards).
+EXPORTER_TRANSITION_RESYNC_MAX_S = 0.25
+EXPORTER_TRANSITION_RESYNC_MAX_FRAMES = 4
 
 # Public PlayerView phase -> raw gamestate-like uppercase state used by the
 # agent loop (MENU/UNKNOWN handling, packaging, and terminal detection).
@@ -74,6 +83,10 @@ _INACTIVE_EXPORTER_PHASE_TO_STATE = {
 }
 # Coarse public progression order inside one ante/round. pack_opening shares
 # rank with shop so a valid pack session is never rejected as regressing shop.
+# shop/pack_opening -> blind_select is a legitimate same-(ante,round) wrap
+# when NextRound is executed (Balatro increments round only at SelectBlind);
+# that wrap is handled explicitly in _stale_exporter_reason instead of a
+# simple rank comparison.
 _PHASE_PROGRESS = {
     "blind_select": 0,
     "selecting_hand": 1,
@@ -82,6 +95,7 @@ _PHASE_PROGRESS = {
     "pack_opening": 3,
     "game_over": 4,
 }
+_SAME_ROUND_WRAP_TO_BLIND_SELECT = frozenset({"shop", "pack_opening"})
 
 
 class LiveStateError(RuntimeError):
@@ -225,6 +239,36 @@ def exporter_game_over_is_nonterminal(
     return False
 
 
+def exporter_view_transition_inconsistency(
+    view: Mapping[str, Any] | None,
+) -> str | None:
+    """Return a reason when an exporter view mixes two adjacent phases.
+
+    During the SelectBlind transition Balatro can briefly expose
+    ``phase=blind_select`` after the next round's hand cards have already been
+    drawn. Acting on that stale phase would issue SelectBlind/SkipBlind while
+    the game is already in SELECTING_HAND. The view must be resynchronized
+    rather than trusted or cached.
+    """
+    if not isinstance(view, Mapping):
+        return None
+    phase = str(view.get("phase") or "").strip()
+    if phase != "blind_select":
+        return None
+    hand = view.get("hand")
+    if isinstance(hand, (list, tuple)) and len(hand) > 0:
+        return f"blind_select phase with {len(hand)} drawn hand card(s)"
+    meta = view.get("fsd_meta")
+    if isinstance(meta, Mapping):
+        hand_cards_n = _optional_state_int(meta.get("hand_cards_n"))
+        if hand_cards_n is not None and hand_cards_n > 0:
+            return (
+                "blind_select phase with "
+                f"fsd_meta.hand_cards_n={hand_cards_n}"
+            )
+    return None
+
+
 def _exporter_state_freshness(
     view: Mapping[str, Any], snapshot: Mapping[str, Any]
 ) -> tuple[int | None, int | None, int, str]:
@@ -296,6 +340,12 @@ def _stale_exporter_reason(
             f"balatrobot phase={r_phase} ante={ra} round={rr}"
         )
     if e_rank < r_rank:
+        # NextRound in shop/pack transitions to blind_select without yet
+        # incrementing (ante, round); this is forward progress, not regression.
+        # Genuine regressions (e.g. selecting_hand vs shop, or blind_select vs
+        # selecting_hand) still fall through to the stale reason below.
+        if e_phase == "blind_select" and r_phase in _SAME_ROUND_WRAP_TO_BLIND_SELECT:
+            return None
         return (
             f"exporter state stale: phase={e_phase} ante={ea} round={er} is older than "
             f"balatrobot phase={r_phase} ante={ra} round={rr}"
@@ -435,6 +485,7 @@ class LiveStateSource:
         self._last_rpc_gamestate: dict[str, Any] | None = None
         self._last_rpc_at: float | None = None
         self._latest_player_view: dict[str, Any] | None = None
+        self._latest_view_source: str | None = None
         self._last_non_terminal_phase: str | None = None
         self.suppressed_nonterminal_game_over_count = 0
         self.fallback_count = 0
@@ -483,6 +534,124 @@ class LiveStateSource:
         """Latest accepted exporter PlayerView payload (no duplicate file read)."""
         return self._latest_player_view
 
+    def _receiver_client_alive(self) -> bool:
+        """Return True when the receiver reports an active TCP exporter peer."""
+        receiver = self._receiver
+        if receiver is None:
+            return False
+        prune_fn = getattr(receiver, "prune_disconnected_clients", None)
+        if callable(prune_fn):
+            try:
+                return int(prune_fn()) > 0
+            except Exception:  # noqa: BLE001
+                return False
+        active_count = getattr(receiver, "active_client_count", None)
+        if active_count is not None:
+            try:
+                return int(active_count) > 0
+            except Exception:  # noqa: BLE001
+                return False
+        is_connected = getattr(receiver, "is_connected", None)
+        if is_connected is not None:
+            try:
+                return bool(
+                    is_connected() if callable(is_connected) else is_connected
+                )
+            except Exception:  # noqa: BLE001
+                return False
+        has_clients = getattr(receiver, "has_clients", None)
+        if has_clients is not None:
+            try:
+                return bool(has_clients() if callable(has_clients) else has_clients)
+            except Exception:  # noqa: BLE001
+                return False
+        return False
+
+    def _receiver_cached_frame_age_s(self) -> float | None:
+        """Return receiver-observed age of the latest frame when available."""
+        receiver = self._receiver
+        if receiver is None:
+            return None
+        age_fn = getattr(receiver, "last_frame_age_s", None)
+        if not callable(age_fn):
+            return None
+        try:
+            age = age_fn()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(age, bool) or not isinstance(age, (int, float)):
+            return None
+        if age != age or age in (float("inf"), float("-inf")):
+            return None
+        return max(0.0, float(age))
+
+    def _cached_view_idle_replayable(self, cached_view: Any) -> bool:
+        """True when the cached exporter view is eligible for idle reuse.
+
+        Idle reuse applies only to active, consistent, TCP-backed public views.
+        Terminal/inactive views, file-fallback views, and inconsistent
+        transition views must wait for a fresh frame or resync instead.
+        """
+        if not isinstance(cached_view, Mapping):
+            return False
+        cached_phase = str(cached_view.get("phase") or "")
+        if cached_phase not in _ACTIVE_EXPORTER_PHASES:
+            return False
+        if exporter_inactive_phase(cached_view) is not None:
+            return False
+        if exporter_view_transition_inconsistency(cached_view) is not None:
+            return False
+        if self._latest_view_source not in (None, "tcp", "unknown"):
+            return False
+        return True
+
+    def _resync_inconsistent_transition(
+        self, initial_view: Mapping[str, Any], reason: str
+    ) -> tuple[dict[str, Any] | None, str, str | None]:
+        """Drain toward the newest frame after a mixed-phase transition view.
+
+        Returns ``(view, source_kind, None)`` on success, or
+        ``(None, source_kind, reason)`` when no consistent frame arrives within
+        the bounded transition resync window.
+        """
+        deadline = time.monotonic() + max(
+            0.0,
+            min(self.exporter_receive_timeout_s, EXPORTER_TRANSITION_RESYNC_MAX_S),
+        )
+        view: Mapping[str, Any] = initial_view
+        reason_now: str | None = reason
+        drained = 0
+        while reason_now is not None:
+            if drained >= EXPORTER_TRANSITION_RESYNC_MAX_FRAMES:
+                break
+            drained += 1
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                next_view = self._receiver.receive(timeout=0.0)
+                if next_view is None and remaining > 0.0:
+                    next_view = self._receiver.receive(timeout=remaining)
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    None,
+                    "unknown",
+                    "exporter transition resync failed: "
+                    f"{type(exc).__name__}: {exc}",
+                )
+            if next_view is None:
+                break
+            view = next_view
+            reason_now = exporter_view_transition_inconsistency(view)
+        if reason_now is not None:
+            return (
+                None,
+                "unknown",
+                f"exporter transition inconsistency: {reason}",
+            )
+        source_kind = getattr(self._receiver, "last_source", None)
+        if source_kind not in ("tcp", "file"):
+            source_kind = "unknown"
+        return dict(view), source_kind, None
+
     def _exporter_sample(
         self,
     ) -> tuple[LiveStateSample | None, str | None, str | None]:
@@ -490,26 +659,18 @@ class LiveStateSource:
             return None, self._receiver_error or "exporter receiver is not started", None
         replay_cached_view = False
         cached_view = self._latest_player_view
-        cached_phase = (
-            str(cached_view.get("phase") or "")
-            if isinstance(cached_view, Mapping)
-            else ""
-        )
-        can_replay_cached = (
-            isinstance(cached_view, Mapping)
-            and cached_phase in _ACTIVE_EXPORTER_PHASES
-            and exporter_inactive_phase(cached_view) is None
-        )
+        can_replay_cached = self._cached_view_idle_replayable(cached_view)
+        idle_block_reason: str | None = None
         try:
             if can_replay_cached:
-                # Active phase (selecting_hand, round_eval, shop, etc.): the
-                # exporter is change-driven and intentionally suppresses
-                # duplicate frames when the board has not changed (animations,
-                # highlight-only updates, or consecutive polls). Fast-poll for
-                # a fresh frame and otherwise reuse the cached public view only
-                # while a live TCP client is still connected (preserving
-                # game-closed watchdog detection and stale-view rejection via
-                # _validate_exporter_sample).
+                # Idle reuse for active phases: the exporter is change-driven
+                # and intentionally suppresses duplicate frames when the board
+                # has not changed (animations, highlight-only updates, or
+                # consecutive polls). Fast-poll for a fresh frame first; only
+                # reuse the cached public view when the TCP peer is still alive
+                # and its latest frame is recent. Post-action transitions and
+                # inconsistent/disconnected states take the fresh-wait/resync
+                # path instead, preserving watchdog and stale-view rejection.
                 view = self._receiver.receive(timeout=0.0)
                 if view is None:
                     grace = min(
@@ -519,32 +680,56 @@ class LiveStateSource:
                     if grace > 0.0:
                         view = self._receiver.receive(timeout=grace)
                 if view is None:
-                    prune_fn = getattr(self._receiver, "prune_disconnected_clients", None)
-                    if callable(prune_fn):
-                        try:
-                            client_alive = int(prune_fn()) > 0
-                        except Exception:  # noqa: BLE001
-                            client_alive = False
+                    if not self._receiver_client_alive():
+                        idle_block_reason = (
+                            "no new PlayerView received before timeout "
+                            "(exporter TCP client disconnected)"
+                        )
                     else:
-                        active_count = getattr(self._receiver, "active_client_count", None)
-                        if active_count is not None:
-                            client_alive = int(active_count) > 0
+                        age = self._receiver_cached_frame_age_s()
+                        if (
+                            age is not None
+                            and age > EXPORTER_IDLE_REPLAY_MAX_AGE_S
+                        ):
+                            idle_block_reason = (
+                                "exporter cached view stale: "
+                                f"last frame age {age:.3f}s > "
+                                f"{EXPORTER_IDLE_REPLAY_MAX_AGE_S:.1f}s"
+                            )
                         else:
-                            client_alive = bool(getattr(self._receiver, "has_clients", False))
-                    if client_alive:
-                        view = copy.deepcopy(dict(cached_view))
-                        replay_cached_view = True
+                            view = copy.deepcopy(dict(cached_view))
+                            replay_cached_view = True
             else:
                 view = self._receiver.receive(timeout=self.exporter_receive_timeout_s)
         except Exception as exc:  # noqa: BLE001
             return None, f"{type(exc).__name__}: {exc}", None
         if view is None:
-            return None, "no new PlayerView received before timeout", None
+            return None, idle_block_reason or "no new PlayerView received before timeout", None
         source_kind = getattr(self._receiver, "last_source", None)
         if replay_cached_view:
-            source_kind = "tcp"
+            source_kind = (
+                self._latest_view_source
+                if self._latest_view_source in ("tcp", "unknown")
+                else "tcp"
+            )
         if source_kind not in ("tcp", "file"):
             source_kind = "unknown"
+
+        inconsistency = exporter_view_transition_inconsistency(view)
+        if inconsistency is not None:
+            # Never cache/replay a mixed-phase frame; drop the old cached view
+            # and resynchronize to the newest consistent frame or RPC state.
+            self._latest_player_view = None
+            self._latest_view_source = None
+            resynced, resync_source_kind, resync_reason = (
+                self._resync_inconsistent_transition(view, inconsistency)
+            )
+            if resynced is None:
+                return None, resync_reason, resync_source_kind
+            view = resynced
+            source_kind = resync_source_kind
+            replay_cached_view = False
+
         if isinstance(view, Mapping) and exporter_game_over_is_nonterminal(view):
             fallback_phase = self._last_non_terminal_phase or "selecting_hand"
             repaired_view = dict(view)
@@ -669,6 +854,29 @@ class LiveStateSource:
             used_cache,
         )
 
+    def _invalidate_rpc_reference_after_exporter_accept(
+        self, sample: LiveStateSample, source_kind: str
+    ) -> None:
+        """Drop a pre-transition RPC reference once a fresher TCP view is accepted.
+
+        Otherwise a <=2s cached RPC state (e.g. shop) would keep rejecting a
+        legitimate later cached replay across a same-round wrap such as
+        shop -> blind_select -> selecting_hand.
+        """
+        if source_kind == "file" or sample.player_view is None:
+            return
+        if self._last_rpc_gamestate is None:
+            return
+        rpc_key = _rpc_state_freshness(self._last_rpc_gamestate)
+        if rpc_key is None:
+            return
+        exporter_key = _exporter_state_freshness(
+            sample.player_view, sample.snapshot or {}
+        )
+        if exporter_key != rpc_key:
+            self._last_rpc_gamestate = None
+            self._last_rpc_at = None
+
     def fetch(self) -> LiveStateSample:
         """Fetch the next public state sample.
 
@@ -704,7 +912,11 @@ class LiveStateSource:
                     self.log("[live-state] exporter state source recovered")
                 self._fallback_logged = False
                 self._last_stale_reason = None
+                self._invalidate_rpc_reference_after_exporter_accept(
+                    sample, source_kind or "unknown"
+                )
                 self._latest_player_view = sample.player_view
+                self._latest_view_source = source_kind or "unknown"
                 self.exporter_count += 1
                 return sample
             reason = reason or "exporter unavailable"

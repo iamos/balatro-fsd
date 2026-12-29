@@ -82,7 +82,7 @@ class _FakeRoundEvalReceiver:
         return self.alive
 
     def last_frame_age_s(self) -> float | None:
-        return 999.0
+        return 0.0
 
     def close(self) -> None:
         pass
