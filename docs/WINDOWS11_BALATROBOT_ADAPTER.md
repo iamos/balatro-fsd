@@ -242,6 +242,8 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 
 1. `artifacts\live_autolaunch.log`에 진행/오류를 기록하고 `artifacts\live_autolaunch.lock` PID 락으로
    Balatro 재시작/Lua 모드 리로드 시 중복 `run_balatrobot_agent.py` 실행을 방지합니다(죽은 PID는 경고 로그 후 안전하게 회수, 살아있는 PID는 거부).
+   락 소유 PID는 `Win32_Process` 명령줄(`sync_and_launch_live.ps1`/`run_balatrobot_agent.py`)로 검증해
+   PID 재사용을 구분하며, 재사용된 무관 프로세스는 종료하지 않고 stale 락 파일만 회수합니다.
 2. 추적 중인 변경 파일이 없을 때만(`git diff --quiet` + `git diff --cached --quiet`) `git pull --ff-only origin main`을 시도하고,
    untracked 임시 파일은 허용하며 충돌하는 untracked 파일은 보존한 채 경고 후 계속 진행합니다.
 3. git `origin` 원격에서 `owner/repo`를 해석해 GitHub REST API(`/releases/latest` 또는 `/releases/tags/<tag>`)로
@@ -265,7 +267,12 @@ Windows에서 `BalatroFSD_HUD` 모드가 로드되면 메인 스레드를 막지
 5. 에이전트 실행 전 `POST /` JSON-RPC `health`로 BalatroBot 서버를 확인합니다. healthy가 아니면
    pinned `uv run --no-project --with balatrobot==1.5.2 balatrobot serve --host 127.0.0.1 --port 12346 --fast`를
    시작하고 health=ok까지 대기한 뒤에만 다음 단계로 진행합니다(실패 시 경고 후 에이전트의 `--wait-for-server`에 위임).
-6. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
+6. 실행/재실행 프리플라이트에서 `fsd_agent.lock`과 BalatroBot RPC health를 함께 확인합니다.
+   살아있는 유효 에이전트가 락을 보유하고 RPC가 healthy면 중복 에이전트를 띄우지 않고 launcher 락을 유지한 채
+   기존 에이전트에 합류(adopt)합니다. 에이전트가 살아있지만 RPC가 bounded 재시도 후에도 무응답이고
+   명령줄로 `run_balatrobot_agent.py`가 강하게 검증된 경우에만 해당 exact PID를 종료하고 stale 락을 회수한 뒤
+   새 에이전트를 시작합니다(검증 불가 시 종료하지 않고 중복 실행을 차단).
+7. `scripts/run_balatrobot_agent.py --checkpoint <latest.pt> --device cuda --auto-joker-reorder`
    (추가로 `--mode auto --wait-for-server --exit-on-disconnect --state-source exporter --exporter-port 47830 --single-instance-lock ... --log-file artifacts\live_agent.log`)를
    백그라운드로 실행합니다(`-StateSource balatrobot`으로 변경 가능).
 
