@@ -15,9 +15,10 @@
 ## 차기 실행 큐 (우선순위 순)
 
 1. **학습 기반 복구 (최우선)**:
-   - `[~]` Readout Collapse 수정 (`feat/readout-collapse-fix` 진행 중)
-   - `[ ]` `v40` `MACRO_MISS(Discard 95%)` / `cSell` postmortem 분석 및 `p_win_calib_head` 캘리브레이션 (`val_ece_pwin < 0.08` at peak WR)
-2. **Wave 2 / CI 오라클 마무리**: `chore/remove-legacy-plr-pingpong` (merged: `2e12695`), `compare_checkpoints` 공식 500판 승격 기준 감사 완료, `.github/workflows/ci.yml` `luajit-oracles` fast gate 배선 완료 (commit: `9551df1`), `verify_sim2sim_diff.py`
+   - `[x]` Readout Collapse 수정 (`feat/readout-collapse-fix` merged: `f4114fd`)
+   - `[~]` 무결성 강화 (`fix/integrity-hardening`, `61d546f`, QA in flight — 2회 Read-Only 전수 감사 기반 Python-only 무결성 수정 5건)
+   - `[ ]` `v40` 정량 진단 기반 `v41` 학습 기반 개선 (`MACRO_MISS` Discard-over-Lethal, Normal-Joker `cSell`, `p_win_calib_head` FDR base-rate bias, `near_loss`/`reroll_boss` — 상세는 Wave 3.8)
+2. **Wave 2 / CI 오라클 마무리**: `chore/remove-legacy-plr-pingpong` (merged: `2e12695`), `compare_checkpoints` 공식 500판 승격 기준 감사 완료, `.github/workflows/ci.yml` `luajit-oracles` fast gate 배선 완료 (commit: `9551df1`), `actions/checkout@v6` SHA-256 CI fix (`099003d`; merge: `9dc2c59`), `verify_sim2sim_diff.py`
 3. **Wave 3.9 라이브 패리티 마무리**: F1/F2/F3/F6/F8/F10 시뮬·인코더 폐쇄 완료; `player_view_adapter.py` P1 라이브 패리티 수정 완료 (`2c3df41`)
 4. **Wave 4 확장**: 원클릭 배포·패키징, Tier 2 라이브 PIMC, 15 Decks x 8 Stakes (Win11 양방향 TCP/Lua 버스·HUD/Agent FSM·Steam 프로세스 정리 완료: `2e2257c`)
 
@@ -61,7 +62,7 @@
 
 - [x] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관(`vendor/jackdaw-balatro` 고정 커밋 스냅샷, upstream 바이트 불변) + 외부 sibling 경로 의존 0 + path dependency/governance 전환 (vendor import commit: `718dba5`; path/governance/scripts/tests commit: `d2e9ef8`; merge: a2f5610)
 - [x] [Rust-rebuild | core-infer] PublicView `from_player_view` 공통 reseed/hydration API + FDR hidden-state 누수 봉합 + opt-in `RecentAnteRing = PublicSnapshotRing<3>` 프리미티브 (WT-E1; commits: `90b15c9`, `d21f507`, `42cfbf2`; merge: 2035d51; FDR restore 실패 fail-safe 폴백 포함)
-- [x] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트 + CI 워크플로우 배선 완료: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` (commit: `d21f507`; merge: `2035d51`; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s) + `.github/workflows/ci.yml` `luajit-oracles` job 배선 (commit: `9551df1`; `ubuntu-latest` + Rust + Python 3.14 + `cargo fetch --locked`, 외부 `luajit` 바이너리 불필요)
+- [x] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트 + CI 워크플로우 배선 완료: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` (commit: `d21f507`; merge: `2035d51`; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s) + `.github/workflows/ci.yml` `luajit-oracles` job 배선 (commit: `9551df1`; `ubuntu-latest` + Rust + Python 3.14 + `cargo fetch --locked`, 외부 `luajit` 바이너리 불필요) + `actions/checkout@v6` SHA-256 CI fix (`099003d`; merge: `9dc2c59`)
 - [x] [Rust-rebuild | core-infer] Step 2-1 5-way 통합(cleanup/vendor/WT-E1/WT-A/WT-D) + 단일 PGO 빌드·전수 게이트: merges `2e12695`, `a2f5610`, `2035d51`, `4872044`, `332b750`; native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes); bit-exact 20/20, solver signoff PASS, R1/R2 PASS, H3/parity 83 tests OK, Python full suite 677 OK (skipped=1)
 - [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` (Phase 4 확정: full PlayerView snapshot 기반 자동 차분 검증) — 차기 실행 큐 2순위
 
@@ -73,8 +74,13 @@
 - [x] [Python-only | review] v39c 사전 게이트 재검증 PASS: GRVC 1600/400 gap 0.019684, audit PASS (accepted 383/11,800, combat_panic_sell 30, noncombat induced 0.0%, guard override 0.0%); positive_mining 최종 0행(미달 4클러스터 8행 prune) — 현 audit PASS dataset으로 v39c 본 학습 진행
 - [~] [Python-only | review] v39c Seg1..12 학습 detached 실행 중 (베이스라인 v39a_seg4, `EXIT_TRAIN_18000..19999`, 재사용 GRVC 1600/400 + audit PASS exit dataset, default pwin replay pending 512, dignity-aware BEST guard ON) + 완료 후 Unseen-500 비교 (Release 자동 업로드 금지; WT-Z 계약 테스트 스위트는 워크트리 QA PASS·v39c 종료 후 머지 대기)
 - [ ] [Python-only | review] v39d: positive_mining 선정량/클러스터 커버리지 확장 (audit min visit 3 / seed support 3 유지; v39c는 clean audit PASS dataset·positive 0행으로 본 학습 진행, v39d는 별도 실험)
-- [~] [Python-only | train-review] Readout Collapse 수정 (`feat/readout-collapse-fix` 진행 중 — 차기 실행 큐 최우선)
-- [ ] [Python-only | train-review] `v40` `MACRO_MISS(Discard 95%)` / `cSell` postmortem 분석 및 `p_win_calib_head` 캘리브레이션 (`val_ece_pwin < 0.08` at peak WR — 차기 실행 큐 최우선)
+- [x] [Python-only | train-review] Readout Collapse 수정 (`feat/readout-collapse-fix`, merged: `f4114fd`)
+- [~] [Python-only | train-review] 무결성 강화 (`fix/integrity-hardening`, commit: `61d546f`, QA in flight — 2회 Read-Only 전수 감사 기반 Python-only 무결성 수정 5건)
+- [ ] [Python-only | train-review] **`v40` 정량 진단 기반 `v41` 학습 기반 개선** (Read-Only 감사 완료 — 차기 실행 큐 최우선):
+  - **P0 — `MACRO_MISS` Discard-over-Lethal**: `macro_miss_share` `94.28%–95.63%` (`Discard` 단독 `76.1%–78.6%` of `mTot`; `seg6->seg9` 동안 `subset` 미스는 `5.7% -> 4.4%` 개선된 반면 `Discard`는 `30.09% -> 32.51% -> 34.51%` 악화). `hands_left == 1` lethal 1-shot 가능 상황에서도 Discard **`29.3%–30.9%`** 선택 (`hl1_fatal` = `403–515`, 0점 버림 낭비 `40.5%`). Subtask: `missed_oneshot_audit` eval JSON에 Ante/`hands_left`/blind-type/`macro_other` 분해를 먼저 추가한 뒤, dominance invariance를 깨지 않는 `v41` macro/lethal credit assignment 실험.
+  - **P0 — Normal-Joker Combat Selling (`cSell`)**: `47.6% -> 55.6% -> 56.6%` (`seg6->seg8->seg9`) 상승. Verdant Leaf 아님(`0–3`건, `<0.5%`), 빈곤 패닉 매각 아님(중앙값 `$15–$16`, `60%–66%`가 `hl > 1`): **`65.1%–68.9%`가 스티커 없는 일반 조커**(`eternal=0`). `seg6->seg8` Gold 하락(`27.0%->22.4%`)이 Ante 6+ `cSell` 급증, `joker_count_drop` 피크 `0.570`(패배 런 `32.2%`), `final_hand_effort_retained < 0.5` 급증(`9.30% -> 13.17%`)과 정렬됨. Subtask: blind-entry 기준 일반 조커 `cSell` 귀인(`hl==1` / Ante 6+) 분석 + reward hacking이 아닌 `dignity_guard` 체크포인트 선택 차단 평가.
+  - **P1 — `p_win_calib_head` FDR Base-Rate Bias**: `seg6` `val_ece_pwin=0.0872`는 캘리브레이션 붕괴가 **아님** — 전 9개 세그먼트에서 game-weighted `val_ece_pwin_g <= 0.0382`. Step-weighted `val_ece_pwin`은 `evalW%`(`seg5..9`)와 `r=+0.9540` 상관 (`fdr_mix_ratio=0.25`가 실패한 Ante 2–5 시드를 리플레이해 `fdrW% ~12.5%–16.0%`로 낮추며 base-rate lag + step-weighting 증폭 유발; Brier 상승의 ~87%를 `p(1-p)`가 설명). Subtask: 게이팅 시 `val_ece_pwin_g` 우선 사용, eval JSON에 per-bin reliability/`mean(p_win)` 기록, `v41`에서 FDR 리플레이 에피소드를 `p_win_calib_head` BCE에서 마스킹/리웨이트.
+  - **P2 — `near_loss` & Unused `reroll_boss`**: 패배의 `41.2%–43.2%`가 `score_ratio` `[0.8, 1.0)`에서 종료; 패배 런에서 `reroll_boss` 가능 시(`seg6/8` `15–18`건, `seg9` `7`건) **`60%–86%`** 미사용(사용률 `2.2%–3.8%`). Subtask: `GOLD_BENCH` 대상 `--save-postmortem` 오프라인 `reroll_boss` 의사결정 감사.
 
 ## Wave 3.9 — Engine↔Model Zero-Drop 감사 (Full-stack)
 
@@ -91,5 +97,16 @@
 - [ ] [Full-stack | live] Phase 4 라이브 데이터 경로·통신 아키텍처(확정): BalatroBot v1.5.2 fork 금지·버전 pinned 유지(RPC/기본 UI 제어 위임); 공개 상태(PlayerView) 100%를 자체 초경량 Lua Companion Exporter로 Lua `G` 테이블에서 직접 export(Phase 4 설계 기준선); HTTP polling → persistent localhost TCP NDJSON(event-driven push; fallback: atomic JSON file)을 Phase 4 기본 후보로 채택; full PlayerView snapshot 기반 `verify_sim2sim_diff.py` 자동화
 - [ ] [Python-only | live] 외부 사용자 원클릭 배포·패키징(확정): 전체 repo를 `%AppData%/Balatro/Mods/`에 clone 금지 — 임의 경로 clone + 원클릭 런처가 `mods/BalatroFSD*`만 자동 설치·버전 체크; GitHub Release에 `.pt` + prebuilt Windows `_native.pyd`(PyO3 abi3, `target-cpu=native` 금지, baseline x86-64) + `SHA256SUMS.txt` 동봉; release tag 기반 GitHub Actions(`windows-latest`) 자동 빌드; BalatroBot v1.5.2 호환을 위해 현재 pinned Steamodded(smods)+Lovely 버전 유지
 - [x] [Python-only | review] 승리 런 Ante 2~5 상점 피벗 positive mining (Stage 2B 구현 완료: 128cee9; merge: 7beb384; 공식 ON 및 2세대 검증은 Wave 3.8 v39c)
-- [ ] [Full-stack] 15 Decks x 8 Stakes 사전 격차 감사: Plasma/Painted/Black/Checkered 특수 규칙 및 b_red 하드코딩 점검 (after: v39a Red Deck Gold 40%+ 방향성 확인 후 감사만 착수, 구현은 방법론 고정 후)
+- [x] [Full-stack] 15 Decks x 8 Stakes 사전 격차 감사 (Read-Only 감사 완료: `P0: 3 | P1: 5 | P2: 3`; 단일 덱 15종 실행, `v9/v11` deck one-hot + 6개 룰 스칼라, Plasma 스코어링, Erratic >4-rank discard 수식은 이미 배선됨)
+  - [ ] [Python-only | eval/pipeline] `src/balatro_fsd/eval/checkpoint_compare.py:155`의 하드코딩 `b_red` 제거(`NativeEvalArena`에 `deck` 파라미터 노출) 및 `scripts/run_v38_pipeline.py:766` (`"--deck", "b_red"`) 하드코딩 제거
+  - [ ] [Python-only | live/strategy] `src/balatro_fsd/strategy/combat_physics.py:494,968`의 Plasma 판별식을 Rust `is_plasma_deck`과 정합화 (`"b_plasma"` / `"Plasma Deck"`, 대소문자 무관)
+  - [ ] [Rust-rebuild | core-infer] `crates/balatro-infer/src/hybrid_env/{single.rs,vec_pool.rs}`에 `stake_mixture`와 대칭인 `deck_mixture: Vec<(CenterId, f64)>` 추가 (+ Python `ppo_trainer`/`shared_ring`/`native_collector`/`cli_presets` 배선) — 단일 체크포인트 15-deck × 8-stake 학습 해제
+  - [ ] [Rust-rebuild | core-infer] Painted `hand > 16` (`types.rs`/`combat.rs`/`discard_subsets.rs` `u16` subset bitmasks), Black+Neg `jokers > 10`, Magic/Perkeo `consumables > 4` (`pointer.rs`/`token_encoder.rs`/`card_targets.py` `GROUP_MAX_SLOTS`) overflow 텔레메트리/assert 추가
+  - [ ] [Python-only | live] (선택) Erratic fallback deck summary (`balatrobot_adapter.py:3021-3043`) 및 라이브 `joker_limit`/`hand_size` sanity 테스트
 - [ ] [Full-stack] 15 Decks x 8 Stakes 전체 확장 — 차기 실행 큐 4순위
+
+## Wave 4.5 — Cyber Aquarium & Endless Ante 12+ Showcase (after: Wave 4)
+
+- [ ] [Python-only | train] **Endless Ante 12+ 2-Tier Lexicographic Fine-Tuning**: pure Ante 8 baseline 체크포인트를 보존한 별도 쇼케이스 파인튜닝(`stop_on_win=False`, `max_ante=12~14`). 고배율 시너지 빌드(retriggers, Blueprint/Brainstorm, Red Seal Glass/Steel) 유도.
+- [ ] [Full-stack | live] **HUD Spectator / Pivot Highlight Overlay**: 0ms Lua 인메모리 버스(`_G.BALATRO_FSD_BUS`) 위에서 고레버리지 순간만 강조(`+10%p P(Win)` pivot 배지, peak hand 추정치, diegetic Top-1 오버레이).
+- [ ] [Python-only | live] **`--aquarium-mode`**: 15-deck 모델 준비 후 Endless Ante 12+ 자동 실행 및 다중 덱 로테이션 지원.
