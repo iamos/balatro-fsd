@@ -26,6 +26,14 @@ E.DEFAULT_PORT = 47830
 E.DEFAULT_FALLBACK_FILE = "fsd_player_view.json"
 E.DEFAULT_MIN_PUSH_INTERVAL_S = 0.25
 E.MIN_PHASE_URGENT_INTERVAL_S = 0.1
+-- Bounded cap for phase-change and the two readiness edges (phase_ready /
+-- anim_idle false->true). Never bypass per-frame; at most one urgent push per
+-- this interval.
+E.MIN_URGENT_INTERVAL_S = E.MIN_PHASE_URGENT_INTERVAL_S
+E.DEFAULT_HUD_CONTROL_POLL_INTERVAL_S = 0.5
+E.MIN_HUD_CONTROL_POLL_INTERVAL_S = 0.5
+E.MAX_HUD_CONTROL_BYTES = 32768
+E.HUD_CONTROL_FILE = "fsd_hud_control.json"
 E.DEFAULT_FALLBACK_WRITE_INTERVAL_S = 0.5
 E.MIN_FALLBACK_WRITE_INTERVAL_S = 0.5
 E.DEFAULT_FALLBACK_RETRY_BACKOFF_S = 0.25
@@ -64,6 +72,8 @@ E.config = E.config or {
     fallback_retry_backoff_s = E.DEFAULT_FALLBACK_RETRY_BACKOFF_S,
     connect_timeout_s = E.DEFAULT_CONNECT_TIMEOUT_S,
     always_write_file = false,
+    hud_control_path = nil,
+    hud_control_poll_interval_s = E.DEFAULT_HUD_CONTROL_POLL_INTERVAL_S,
 }
 
 E.stats = E.stats or {
@@ -75,6 +85,8 @@ E.stats = E.stats or {
     payload_errors = 0,
     diag_writes = 0,
     diag_errors = 0,
+    pacing_reads = 0,
+    pacing_errors = 0,
 }
 E._verified_win = false
 
@@ -121,6 +133,20 @@ E._run_ref = nil
 E._mod_dir = nil
 E._hooks_installed = false
 E.last_error = nil
+E._pacing_override = nil
+E._pacing_last_read_at = nil
+E._pacing_io_opens = 0
+E._pacing_last_error = nil
+E._prev_phase_ready = nil
+E._prev_anim_idle = nil
+E._pending_urgent_edge = false
+
+-- Forward declarations for helpers defined later but used by the fsd_meta
+-- side-channel / pacing reader above the transport section.
+local resolve_mod_dir
+local now_seconds
+local public_state_fingerprint
+local refresh_pacing_mode_override
 
 -- ---------------------------------------------------------------------------
 -- JSON encoding (explicit null, array/object markers, deterministic keys)
@@ -1559,6 +1585,137 @@ local function update_verified_win(g, phase)
 end
 
 -- ---------------------------------------------------------------------------
+-- Readiness inspection (fsd_meta): phase_ready / anim_idle / queue telemetry
+-- ---------------------------------------------------------------------------
+
+-- Inspect public-only readiness state for speculative PIMC and safe action
+-- execution. Missing E_MANAGER/STATE_COMPLETE fields in simplified mocks are
+-- treated as settled; real game false/incomplete values always block.
+local function inspect_readiness(g, phase)
+    local result = {
+        phase_ready = false,
+        anim_idle = false,
+        state_complete = false,
+        controller_locked = false,
+        queues_base_len = 0,
+        queues_main_len = 0,
+        queues_other_len = 0,
+        queues_pending_n = 0,
+        pack_cards_n = 0,
+        shop_jokers_n = 0,
+        shop_vouchers_n = 0,
+        shop_booster_n = 0,
+        hand_cards_n = 0,
+        joker_cards_n = 0,
+        round_eval_ready = false,
+    }
+    if not is_table(g) then
+        return result
+    end
+    local ok, computed = pcall(function()
+        local cur_phase = phase or current_phase(g)
+        local em = g.E_MANAGER
+        local queues = is_table(em) and em.queues or nil
+        local out = {
+            state_complete = g.STATE_COMPLETE == true,
+            controller_locked = is_table(g.CONTROLLER) and g.CONTROLLER.locked == true,
+            queues_base_len = 0,
+            queues_main_len = 0,
+            queues_other_len = 0,
+            queues_pending_n = 0,
+            pack_cards_n = #area_cards(g.pack_cards),
+            shop_jokers_n = #area_cards(g.shop_jokers),
+            shop_vouchers_n = #area_cards(g.shop_vouchers),
+            shop_booster_n = #area_cards(g.shop_booster),
+            hand_cards_n = #area_cards(g.hand),
+            joker_cards_n = #area_cards(g.jokers),
+            round_eval_ready = round_eval_ready(g, cur_phase),
+        }
+        local base_settled = true
+        local all_settled = true
+        local function scan_queue(q)
+            if not is_table(q) then
+                return nil, true
+            end
+            local settled = true
+            for i = 1, #q do
+                local ev = q[i]
+                if ev ~= nil and not (is_table(ev) and ev.complete == true) then
+                    out.queues_pending_n = out.queues_pending_n + 1
+                    settled = false
+                end
+            end
+            return #q, settled
+        end
+        if is_table(queues) then
+            local base_len, base_ok = scan_queue(queues.base)
+            out.queues_base_len = base_len or 0
+            if base_len ~= nil then
+                base_settled = base_ok == true
+                if not base_settled then
+                    all_settled = false
+                end
+            end
+            local main_len, main_ok = scan_queue(queues.main)
+            out.queues_main_len = main_len or 0
+            if main_len ~= nil and main_ok ~= true then
+                all_settled = false
+            end
+            for k, q in pairs(queues) do
+                if k ~= "base" and k ~= "main" and is_table(q) then
+                    local other_len, other_ok = scan_queue(q)
+                    out.queues_other_len = out.queues_other_len + (other_len or 0)
+                    if other_ok ~= true then
+                        all_settled = false
+                    end
+                end
+            end
+        end
+        -- Logical readiness: public state settled enough to start speculative
+        -- background PIMC after deterministic actions or at draw/shop entry.
+        local phase_ready = false
+        if cur_phase ~= "game_over"
+            and g.STATE_COMPLETE ~= false
+            and out.controller_locked ~= true
+            and base_settled
+        then
+            if cur_phase == "round_eval" then
+                phase_ready = out.round_eval_ready == true
+            elseif cur_phase == "selecting_hand" then
+                phase_ready = out.hand_cards_n > 0
+            elseif cur_phase == "shop" then
+                phase_ready = is_table(g.shop)
+                    or (
+                        is_table(g.shop_jokers)
+                        and is_table(g.shop_vouchers)
+                        and is_table(g.shop_booster)
+                    )
+            elseif cur_phase == "pack_opening" then
+                phase_ready = is_table(g.pack_cards) and out.pack_cards_n > 0
+            elseif cur_phase == "blind_select" then
+                phase_ready = true
+            end
+        end
+        out.phase_ready = phase_ready == true
+        -- Animation idle: logical ready plus every E_MANAGER queue settled
+        -- (no pending card move/flip/scoring events) and input unlocked.
+        out.anim_idle = out.phase_ready
+            and all_settled
+            and out.controller_locked ~= true
+            and g.STATE_COMPLETE ~= false
+        return out
+    end)
+    if ok and is_table(computed) then
+        for k, v in pairs(computed) do
+            if result[k] ~= nil or k == nil then
+                result[k] = v
+            end
+        end
+    end
+    return result
+end
+
+-- ---------------------------------------------------------------------------
 -- Diagnostic log (phase transitions / 10s heartbeat; bounded, pcall-safe)
 -- ---------------------------------------------------------------------------
 
@@ -2071,7 +2228,7 @@ local AREA_FP_NAMES = {
     "discard",
 }
 
-local function fingerprint_state(g)
+local function fingerprint_state(g, now)
     if not is_table(g) then
         return "nil"
     end
@@ -2084,14 +2241,20 @@ local function fingerprint_state(g)
         end
     end
     local phase = current_phase(g)
+    local readiness = inspect_readiness(g, phase)
     add("state", g.STATE)
     add("phase", phase)
     add("states", tostring(g.STATES))
     add("states_map", g.STATES)
     add("state_complete", g.STATE_COMPLETE)
     add("controller_locked", is_table(g.CONTROLLER) and g.CONTROLLER.locked or nil)
-    add("round_eval_ready", round_eval_ready(g, phase) and "1" or "0")
+    add("round_eval_ready", readiness.round_eval_ready and "1" or "0")
     add("verified_win", E._verified_win == true and "1" or "0")
+    add("fsd.phase_ready", readiness.phase_ready and "1" or "0")
+    add("fsd.anim_idle", readiness.anim_idle and "1" or "0")
+    add("fsd.state_fingerprint", public_state_fingerprint(g))
+    local pacing_override = refresh_pacing_mode_override(now)
+    add("fsd.pacing_mode_override", pacing_override or "~")
     local game = is_table(g.GAME) and g.GAME or {}
     local cr = is_table(game.current_round) and game.current_round or {}
     local rr = is_table(game.round_resets) and game.round_resets or {}
@@ -2158,6 +2321,9 @@ local function fingerprint_state(g)
     add("g.last_score", game.last_score)
     add("g.last_play", game.last_play)
     add("g.pack_cards_n", #area_cards(g.pack_cards))
+    add("g.shop_jokers_n", #area_cards(g.shop_jokers))
+    add("g.shop_vouchers_n", #area_cards(g.shop_vouchers))
+    add("g.shop_booster_n", #area_cards(g.shop_booster))
     add("p_blinds", tostring(g.P_BLINDS))
     add("cr.hands_left", cr.hands_left)
     add("cr.discards_left", cr.discards_left)
@@ -2418,10 +2584,316 @@ local function build_blinds_cached(g)
 end
 
 -- ---------------------------------------------------------------------------
+-- Public state fingerprint (fsd_meta.state_fingerprint)
+-- ---------------------------------------------------------------------------
+
+local function hex32(value)
+    local n = math.floor(value) % 4294967296
+    local digits = {}
+    for i = 8, 1, -1 do
+        local d = n % 16
+        digits[i] = string.sub("0123456789abcdef", d + 1, d + 1)
+        n = math.floor(n / 16)
+    end
+    return table.concat(digits)
+end
+
+-- Deterministic, public-state-only string hash (three 32-bit arithmetic lanes;
+-- no bit library / string.pack dependency, exact under Lua double arithmetic).
+local function stable_hash_hex(text)
+    local h1 = 5381
+    local h2 = 0
+    local h3 = 17
+    local len = #text
+    for i = 1, len do
+        local b = string.byte(text, i)
+        h1 = (h1 * 33 + b) % 4294967296
+        h2 = (h2 * 65599 + b + 1) % 4294967296
+        h3 = (h3 * 131 + b * 17 + (i % 65536)) % 4294967296
+    end
+    return hex32(h1) .. hex32(h2) .. hex32(h3)
+end
+
+-- Public card token for the exported state fingerprint. Hidden/face-down cards
+-- return only a public back marker: this path NEVER inspects their center key,
+-- config, or ability table. Visible cards use public fields only.
+local function public_card_state_token(card)
+    if not is_table(card) then
+        return "~"
+    end
+    if card.facing == "back" or card.face_down == true then
+        return "back"
+    end
+    local base = card_base(card)
+    local parts = {
+        center_key(card),
+        type(base) == "table"
+            and (fp_scalar(base.suit) .. ":" .. fp_scalar(base.value))
+            or "~",
+        fp_scalar(card_edition(card)),
+        fp_scalar(card_seal(card)),
+        card.debuff == true and "1" or "0",
+        fp_scalar(card.cost) .. ":" .. fp_scalar(card.sell_cost),
+        ability_fp(card),
+    }
+    return table.concat(parts, "|")
+end
+
+local function public_area_state_token(area)
+    local cards = area_cards(area)
+    local parts = { tostring(#cards) }
+    for i = 1, #cards do
+        parts[#parts + 1] = public_card_state_token(cards[i])
+    end
+    return table.concat(parts, "\1")
+end
+
+-- Deterministic fingerprint over public state only: phase, ante, round,
+-- hands_left, discards_left, dollars, and public hand/joker/shop slots/cards.
+-- Face-down cards never contribute hidden key/ability; unrevealed shop/pack
+-- card identities are gated by the same visibility rules as the PlayerView.
+public_state_fingerprint = function(g)
+    if not is_table(g) then
+        return stable_hash_hex("nil")
+    end
+    local ok, result = pcall(function()
+        local phase = current_phase(g)
+        local game = is_table(g.GAME) and g.GAME or {}
+        local rr = is_table(game.round_resets) and game.round_resets or {}
+        local cr = is_table(game.current_round) and game.current_round or {}
+        local parts = {}
+        local function add(key, value)
+            parts[#parts + 1] = key .. "=" .. fp_scalar(value)
+        end
+        add("phase", phase)
+        add("ante", finite_or(number_or(rr.ante, number_or(game.ante, 1)), 1))
+        add("round", finite_or(number_or(game.round, 0), 0))
+        add("dollars", finite_or(number_or(game.dollars, 0), 0))
+        add("chips", finite_or(number_or(game.chips, 0), 0))
+        add("skips", finite_or(number_or(game.skips, 0), 0))
+        add("hands_played", finite_or(number_or(game.hands_played, 0), 0))
+        add("unused_discards", finite_or(number_or(game.unused_discards, 0), 0))
+        add("hands_left", finite_or(number_or(cr.hands_left, 0), 0))
+        add("discards_left", finite_or(number_or(cr.discards_left, 0), 0))
+        add("round_hands_played", finite_or(number_or(cr.hands_played, 0), 0))
+        add("discards_used", finite_or(number_or(cr.discards_used, 0), 0))
+        add("reroll_cost", finite_or(number_or(cr.reroll_cost, 5), 5))
+        add("free_rerolls", finite_or(number_or(cr.free_rerolls, 0), 0))
+        if phase == "round_eval" then
+            add("cash_out", finite_or(number_or(cr.dollars, 0), 0))
+        end
+        add("back", selected_back_key(g))
+        add("stake", stake_level(g))
+        add("blind_on_deck", optional_string_field(game.blind_on_deck) or "")
+        add("boss_rerolled", rr.boss_rerolled == true)
+        add("won", game.won == true)
+        local blind = is_table(game.blind) and game.blind or nil
+        if blind ~= nil then
+            add("blind_key", blind.key)
+            add("blind_name", blind.name)
+            add("blind_chips", blind.chips)
+            add("blind_mult", blind.mult)
+            add("blind_dollars", blind.dollars)
+            add("blind_boss", blind.boss == true)
+            add("blind_disabled", blind.disabled == true)
+        else
+            add("blind", "~")
+        end
+        local consumeables = g.consumeables or g.consumables
+        local shop_visible = shop_open(g, phase)
+        local pack_visible = phase == "pack_opening"
+        add("hand_n", #area_cards(g.hand))
+        add("jokers_n", #area_cards(g.jokers))
+        add("consumables_n", #area_cards(consumeables))
+        add("shop_jokers_n", #area_cards(g.shop_jokers))
+        add("shop_vouchers_n", #area_cards(g.shop_vouchers))
+        add("shop_booster_n", #area_cards(g.shop_booster))
+        add("pack_cards_n", #area_cards(g.pack_cards))
+        parts[#parts + 1] = "hand=" .. public_area_state_token(g.hand)
+        parts[#parts + 1] = "jokers=" .. public_area_state_token(g.jokers)
+        parts[#parts + 1] = "consumables=" .. public_area_state_token(consumeables)
+        parts[#parts + 1] = "shop_jokers="
+            .. (shop_visible and public_area_state_token(g.shop_jokers) or "")
+        parts[#parts + 1] = "shop_vouchers="
+            .. (shop_visible and public_area_state_token(g.shop_vouchers) or "")
+        parts[#parts + 1] = "shop_booster="
+            .. (shop_visible and public_area_state_token(g.shop_booster) or "")
+        parts[#parts + 1] = "pack_cards="
+            .. (pack_visible and public_area_state_token(g.pack_cards) or "")
+        return stable_hash_hex(table.concat(parts, "\30"))
+    end)
+    if ok and type(result) == "string" then
+        return result
+    end
+    return stable_hash_hex("error")
+end
+
+-- ---------------------------------------------------------------------------
+-- HUD pacing control reader (throttled; never per-frame disk I/O)
+-- ---------------------------------------------------------------------------
+-- HUD F6 writes {"pacing":"normal"|"turbo"} to fsd_hud_control.json in the
+-- BalatroFSD_HUD mod directory. We read it at most once per
+-- hud_control_poll_interval_s (floor 0.5s) and cache the parsed override so
+-- serialization never touches disk per frame. Missing/malformed files keep
+-- pacing_mode_override = null (CLI/default pacing wins).
+
+local function normalize_pacing_value(raw)
+    if type(raw) ~= "string" then
+        return nil
+    end
+    local value = raw:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if value == "normal" or value == "turbo" then
+        return value
+    end
+    return nil
+end
+
+local function hud_control_candidate_paths()
+    local explicit = E.config.hud_control_path
+    if type(explicit) == "string" and explicit ~= "" then
+        return { explicit }
+    end
+    local candidates = {}
+    local seen = {}
+    local function add(path)
+        if type(path) == "string" and path ~= "" and not seen[path] then
+            seen[path] = true
+            candidates[#candidates + 1] = path
+        end
+    end
+    local function add_with_sep(dir, file)
+        if type(dir) ~= "string" or dir == "" then
+            return
+        end
+        if dir:sub(-1) == "/" or dir:sub(-1) == "\\" then
+            add(dir .. file)
+        else
+            local sep = dir:find("\\", 1, true) and "\\" or "/"
+            add(dir .. sep .. file)
+        end
+    end
+    local dir = E._mod_dir
+    if dir == nil and type(resolve_mod_dir) == "function" then
+        local ok_dir, resolved = pcall(resolve_mod_dir)
+        if ok_dir and type(resolved) == "string" then
+            dir = resolved
+        end
+    end
+    if type(dir) == "string" and dir ~= "" then
+        local trimmed = dir:gsub("[/\\]+$", "")
+        local parent, leaf = trimmed:match("^(.*)[/\\]([^/\\]+)$")
+        if parent ~= nil and leaf == "BalatroFSD_Exporter" then
+            local sep = trimmed:sub(#parent + 1, #parent + 1)
+            add(parent .. sep .. "BalatroFSD_HUD" .. sep .. E.HUD_CONTROL_FILE)
+        end
+        add_with_sep(trimmed, E.HUD_CONTROL_FILE)
+    end
+    local fallback = type(E.config.fallback_path) == "string" and E.config.fallback_path or nil
+    if fallback == nil and type(E.fallback_path) == "function" then
+        local ok_fb, resolved_fb = pcall(E.fallback_path)
+        if ok_fb and type(resolved_fb) == "string" then
+            fallback = resolved_fb
+        end
+    end
+    if type(fallback) == "string" and fallback ~= "" then
+        local parent = fallback:match("^(.*[/\\])")
+        if parent ~= nil and parent ~= "" then
+            add(parent .. E.HUD_CONTROL_FILE)
+        end
+    end
+    pcall(function()
+        local appdata = os.getenv and os.getenv("APPDATA")
+        if type(appdata) == "string" and appdata ~= "" then
+            add(appdata .. "\\Balatro\\Mods\\BalatroFSD_HUD\\" .. E.HUD_CONTROL_FILE)
+            add(appdata .. "\\Balatro\\Mods\\BalatroFSD_Exporter\\" .. E.HUD_CONTROL_FILE)
+        end
+    end)
+    return candidates
+end
+
+local function read_hud_pacing_control()
+    local override = nil
+    pcall(function()
+        local candidates = hud_control_candidate_paths()
+        for i = 1, #candidates do
+            local path = candidates[i]
+            E._pacing_io_opens = (E._pacing_io_opens or 0) + 1
+            local fh = io.open(path, "rb")
+            if fh then
+                local ok_read, content = pcall(function()
+                    return fh:read(E.MAX_HUD_CONTROL_BYTES + 1)
+                end)
+                pcall(function() fh:close() end)
+                if ok_read and type(content) == "string" and #content <= E.MAX_HUD_CONTROL_BYTES then
+                    local raw = content:match('"pacing"%s*:%s*"([^"]*)"')
+                    local parsed = normalize_pacing_value(raw)
+                    if parsed ~= nil then
+                        override = parsed
+                        E._pacing_last_error = nil
+                    end
+                end
+                break
+            end
+        end
+    end)
+    return override
+end
+
+refresh_pacing_mode_override = function(now)
+    now = tonumber(now) or now_seconds()
+    local configured = number_or(
+        E.config.hud_control_poll_interval_s,
+        E.DEFAULT_HUD_CONTROL_POLL_INTERVAL_S
+    )
+    if configured < E.MIN_HUD_CONTROL_POLL_INTERVAL_S then
+        configured = E.MIN_HUD_CONTROL_POLL_INTERVAL_S
+    end
+    local last = E._pacing_last_read_at
+    if last ~= nil and now >= last and (now - last) < configured then
+        return E._pacing_override
+    end
+    E._pacing_last_read_at = now
+    local ok, value = pcall(read_hud_pacing_control)
+    if not ok then
+        E.stats.pacing_errors = (E.stats.pacing_errors or 0) + 1
+        E._pacing_last_error = tostring(value)
+        E._pacing_override = nil
+        return nil
+    end
+    E.stats.pacing_reads = (E.stats.pacing_reads or 0) + 1
+    E._pacing_override = value
+    return value
+end
+
+local function build_fsd_meta(g, phase, now)
+    local readiness = inspect_readiness(g, phase)
+    local meta = new_object()
+    meta.phase_ready = readiness.phase_ready == true
+    meta.anim_idle = readiness.anim_idle == true
+    meta.state_fingerprint = public_state_fingerprint(g)
+    local pacing = refresh_pacing_mode_override(now)
+    meta.pacing_mode_override = pacing ~= nil and pacing or JSON_NULL
+    meta.state_complete = readiness.state_complete == true
+    meta.controller_locked = readiness.controller_locked == true
+    meta.queues_base_len = finite_or(readiness.queues_base_len, 0)
+    meta.queues_main_len = finite_or(readiness.queues_main_len, 0)
+    meta.queues_other_len = finite_or(readiness.queues_other_len, 0)
+    meta.queues_pending_n = finite_or(readiness.queues_pending_n, 0)
+    meta.pack_cards_n = finite_or(readiness.pack_cards_n, 0)
+    meta.shop_jokers_n = finite_or(readiness.shop_jokers_n, 0)
+    meta.shop_vouchers_n = finite_or(readiness.shop_vouchers_n, 0)
+    meta.shop_booster_n = finite_or(readiness.shop_booster_n, 0)
+    meta.hand_cards_n = finite_or(readiness.hand_cards_n, 0)
+    meta.joker_cards_n = finite_or(readiness.joker_cards_n, 0)
+    meta.round_eval_ready = readiness.round_eval_ready == true
+    return meta
+end
+
+-- ---------------------------------------------------------------------------
 -- PlayerView assembly
 -- ---------------------------------------------------------------------------
 
-function E.serialize_player_view(g)
+function E.serialize_player_view(g, now)
     g = g or G
     reset_card_ids(g)
     local phase = current_phase(g)
@@ -2431,8 +2903,6 @@ function E.serialize_player_view(g)
     out.format = E.PLAYER_VIEW_FORMAT
     out.phase = phase
     out.run = build_run_cached(g, phase, verified_win)
-    out.round_eval_ready = round_eval_ready(g, phase)
-    out.win_verified = verified_win
     out.game = build_game(g, phase)
     out.current_round = build_current_round(g, phase)
     out.blind = build_blind(g)
@@ -2452,15 +2922,19 @@ function E.serialize_player_view(g)
     out.discard_size = #area_cards(g and g.discard)
     out.last_score = build_last_score(g)
     out.last_play = build_last_play(g)
+    local fsd_meta = build_fsd_meta(g, phase, now)
+    out.fsd_meta = fsd_meta
+    out.round_eval_ready = fsd_meta.round_eval_ready == true
+    out.win_verified = verified_win == true
     return out
 end
 
-function E.build_player_view(g)
-    return E.serialize_player_view(g)
+function E.build_player_view(g, now)
+    return E.serialize_player_view(g, now)
 end
 
-function E.export_json(g)
-    return E.encode_json(E.serialize_player_view(g))
+function E.export_json(g, now)
+    return E.encode_json(E.serialize_player_view(g, now))
 end
 
 -- ---------------------------------------------------------------------------
@@ -2500,6 +2974,31 @@ function E.configure(opts)
         else
             E.config.fallback_path = nil
         end
+        E._pacing_override = nil
+        E._pacing_last_read_at = nil
+    end
+    if opts.hud_control_path ~= nil then
+        if type(opts.hud_control_path) == "string" and opts.hud_control_path ~= "" then
+            E.config.hud_control_path = opts.hud_control_path
+        else
+            E.config.hud_control_path = nil
+        end
+        E._pacing_override = nil
+        E._pacing_last_read_at = nil
+        E._pacing_last_error = nil
+    end
+    if opts.hud_control_poll_interval_s ~= nil then
+        local v = number_or(opts.hud_control_poll_interval_s, nil)
+        if v ~= nil and v == v and v >= E.MIN_HUD_CONTROL_POLL_INTERVAL_S then
+            E.config.hud_control_poll_interval_s = v
+        end
+    end
+    if opts.diag_log_path ~= nil then
+        if type(opts.diag_log_path) == "string" and opts.diag_log_path ~= "" then
+            E.config.diag_log_path = opts.diag_log_path
+        else
+            E.config.diag_log_path = nil
+        end
     end
     for _, key in ipairs({
         "min_push_interval_s",
@@ -2532,6 +3031,8 @@ function E.configure(opts)
         else
             E._mod_dir = nil
         end
+        E._pacing_override = nil
+        E._pacing_last_read_at = nil
     end
     if opts.diag_log_path ~= nil then
         if type(opts.diag_log_path) == "string" and opts.diag_log_path ~= "" then
@@ -2572,11 +3073,14 @@ function E.reset_transport()
     E._cached_state_key = nil
     E._cached_phase = nil
     E._phase_cache_valid = false
+    E._prev_phase_ready = nil
+    E._prev_anim_idle = nil
+    E._pending_urgent_edge = false
     clear_section_caches()
     E.last_error = nil
 end
 
-local function resolve_mod_dir()
+resolve_mod_dir = function()
     if E._mod_dir ~= nil then
         return E._mod_dir
     end
@@ -3135,8 +3639,8 @@ function E.deliver(payload, now, state_key)
     return false
 end
 
-local function export_document(root)
-    local view = E.serialize_player_view(root)
+local function export_document(root, now)
+    local view = E.serialize_player_view(root, now)
     local phase = type(view.phase) == "string" and view.phase or "game_over"
     local game = is_table(view.game) and view.game or {}
     local state_key = tostring(phase)
@@ -3147,20 +3651,21 @@ end
 
 function E.push_once(g, now)
     local root = g or G
-    local ok_build, payload, state_key, phase = pcall(export_document, root)
+    now = now or 0
+    local ok_build, payload, state_key, phase = pcall(export_document, root, now)
     if not ok_build then
         E.stats.payload_errors = E.stats.payload_errors + 1
         E.last_error = "payload: " .. tostring(payload)
         return false, nil
     end
-    local ok_fp, fp = pcall(fingerprint_state, root)
+    local ok_fp, fp = pcall(fingerprint_state, root, now)
     if ok_fp and type(fp) == "string" then
         E._cached_fp = fp
         E._cached_payload = payload
         E._cached_state_key = state_key
         E._cached_phase = phase
     end
-    local ok = E.deliver(payload, now or 0, state_key)
+    local ok = E.deliver(payload, now, state_key)
     if ok then
         E._last_payload = payload
         E._last_pushed_phase = phase
@@ -3168,7 +3673,7 @@ function E.push_once(g, now)
     return ok, payload
 end
 
-local function now_seconds()
+now_seconds = function()
     local ok, t = pcall(function()
         if love and love.timer and love.timer.getTime then
             return love.timer.getTime()
@@ -3405,34 +3910,60 @@ function E.tick(g, now)
         flush_send_buffer(now)
     end
     E.stats.ticks = E.stats.ticks + 1
+    -- Sample the two readiness edges every tick (cheap public-only probe) so
+    -- false->true transitions are not delayed by the normal 0.25s throttle.
+    local phase_now_probe = nil
+    local ok_phase_probe, phase_probe = pcall(current_phase, root)
+    if ok_phase_probe and type(phase_probe) == "string" then
+        phase_now_probe = phase_probe
+    end
+    local readiness_now = nil
+    if phase_now_probe ~= nil then
+        local ok_ready, ready = pcall(inspect_readiness, root, phase_now_probe)
+        if ok_ready and is_table(ready) then
+            readiness_now = ready
+        end
+    end
+    local phase_ready_now = readiness_now ~= nil and readiness_now.phase_ready == true
+    local anim_idle_now = readiness_now ~= nil and readiness_now.anim_idle == true
+    if E._prev_phase_ready ~= nil
+        and E._prev_phase_ready ~= true
+        and phase_ready_now == true
+    then
+        E._pending_urgent_edge = true
+    end
+    if E._prev_anim_idle ~= nil
+        and E._prev_anim_idle ~= true
+        and anim_idle_now == true
+    then
+        E._pending_urgent_edge = true
+    end
+    E._prev_phase_ready = phase_ready_now
+    E._prev_anim_idle = anim_idle_now
+
     local elapsed = nil
     if E._last_tick_t ~= nil then
         elapsed = now - E._last_tick_t
     end
     if elapsed ~= nil then
         local min_interval = E.config.min_push_interval_s
+        local phase_changed = E._last_pushed_phase ~= nil
+            and phase_now_probe ~= nil
+            and phase_now_probe ~= E._last_pushed_phase
+        local edge_urgent = E._pending_urgent_edge == true
+        local urgent_candidate = phase_changed or edge_urgent
         if elapsed < min_interval then
-            local phase_urgent = false
-            if E._last_pushed_phase ~= nil
-                and elapsed >= E.MIN_PHASE_URGENT_INTERVAL_S
-            then
-                phase_urgent = current_phase(root) ~= E._last_pushed_phase
-            end
-            if not phase_urgent then
+            if not (urgent_candidate and elapsed >= E.MIN_URGENT_INTERVAL_S) then
                 return false
             end
-        elseif E._last_pushed_phase ~= nil
-            and elapsed < E.MIN_PHASE_URGENT_INTERVAL_S
-        then
-            -- Even with a tiny configured min_push_interval_s, a phase change
-            -- never bypasses the urgent cap (prevents per-frame retry storms).
-            if current_phase(root) ~= E._last_pushed_phase then
-                return false
-            end
+        elseif urgent_candidate and elapsed < E.MIN_URGENT_INTERVAL_S then
+            -- Even with a tiny configured min_push_interval_s, phase changes
+            -- and readiness edges never bypass the 0.1s urgent cap.
+            return false
         end
     end
     E._last_tick_t = now
-    local ok_fp, fp = pcall(fingerprint_state, root)
+    local ok_fp, fp = pcall(fingerprint_state, root, now)
     if not ok_fp then
         fp = nil
     end
@@ -3449,7 +3980,7 @@ function E.tick(g, now)
     else
         local ok_build
         local build_payload
-        ok_build, build_payload, state_key, phase = pcall(export_document, root)
+        ok_build, build_payload, state_key, phase = pcall(export_document, root, now)
         if not ok_build then
             E.stats.payload_errors = E.stats.payload_errors + 1
             E.last_error = "payload: " .. tostring(build_payload)
@@ -3464,6 +3995,9 @@ function E.tick(g, now)
         end
     end
     if payload == E._last_payload then
+        if E._pending_urgent_edge == true then
+            E._pending_urgent_edge = false
+        end
         if E._pending_fallback_payload ~= nil then
             flush_pending_fallback(now)
         end
@@ -3473,6 +4007,9 @@ function E.tick(g, now)
     if ok then
         E._last_payload = payload
         E._last_pushed_phase = phase
+        if E._pending_urgent_edge == true then
+            E._pending_urgent_edge = false
+        end
     end
     return ok
 end
@@ -3504,6 +4041,8 @@ function E.reset()
         payload_errors = 0,
         diag_writes = 0,
         diag_errors = 0,
+        pacing_reads = 0,
+        pacing_errors = 0,
     }
     E.reset_transport()
     E._card_ids = setmetatable({}, { __mode = "k" })
@@ -3513,6 +4052,13 @@ function E.reset()
     E._diag_last_phase = nil
     E._diag_last_write_t = nil
     E.diag_last_error = nil
+    E._pacing_override = nil
+    E._pacing_last_read_at = nil
+    E._pacing_io_opens = 0
+    E._pacing_last_error = nil
+    E._prev_phase_ready = nil
+    E._prev_anim_idle = nil
+    E._pending_urgent_edge = false
     E.last_error = nil
 end
 

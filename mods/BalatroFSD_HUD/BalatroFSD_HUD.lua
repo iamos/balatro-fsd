@@ -1,6 +1,7 @@
 -- BalatroFSD_HUD: Balatro-native diegetic companion overlay & Zero-Shell launcher
 -- Works alongside coder/balatrobot with zero RPC/hook conflict.
 -- Controls:
+--   F6  : Toggle Normal / Turbo pacing (writes "pacing" to fsd_hud_control.json)
 --   F7  : Toggle Compact / Full panel (persisted in fsd_hud_control.json)
 --   F8  : Toggle AI pause/resume (writes fsd_hud_control.json)
 --   F9  : Toggle Auto-Restart ON/OFF (writes fsd_hud_control.json)
@@ -46,6 +47,7 @@ HUD.state = HUD.state or {
     losses = 0,
     auto_restart = false,
     paused = false,
+    review_status = "idle",
     inference_ms = 0,
     updated_at = 0,
 }
@@ -54,6 +56,7 @@ HUD.control = HUD.control or {
     paused = false,
     auto_restart = false,
     compact = false,
+    pacing = "normal",
     hud_x = nil,
     hud_y = nil,
     seq = 0,
@@ -154,6 +157,53 @@ local function get_time_s()
     return now
 end
 
+local function normalize_pacing(value)
+    if type(value) ~= "string" then
+        return nil
+    end
+    local v = value:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if v == "normal" or v == "turbo" then
+        return v
+    end
+    return nil
+end
+
+-- Minimal review_status state (from fsd_hud_state.json, default "idle"):
+--   idle | reviewing ("검토 중") | confirmed ("확정")
+-- No recent-action ghost/residue feed is rendered by the HUD.
+local function normalize_review_status(value)
+    if type(value) ~= "string" then
+        return "idle"
+    end
+    local v = value:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if v == "" or v == "idle" or v == "none" then
+        return "idle"
+    end
+    if v == "confirmed" or v == "confirm" or v == "done" or v == "complete"
+        or v == "completed" or v == "final" or v == "확정" then
+        return "confirmed"
+    end
+    if v == "reviewing" or v == "review" or v == "in_review" or v == "pending"
+        or v == "checking" or v == "검토 중" or v == "검토중" then
+        return "reviewing"
+    end
+    return "idle"
+end
+
+local function review_status_label(status)
+    if status == "reviewing" then
+        return "검토 중"
+    end
+    if status == "confirmed" then
+        return "확정"
+    end
+    return nil
+end
+
+HUD._normalize_pacing = normalize_pacing
+HUD._normalize_review_status = normalize_review_status
+HUD._review_status_label = review_status_label
+
 local function append_launch_log(msg)
     pcall(function()
         local fh = io.open(file_path(HUD.LAUNCH_LOG_FILE), "ab")
@@ -178,20 +228,66 @@ local function scan_json_string(text, start_pos)
             local nxt = text:sub(j + 1, j + 1)
             if nxt == "\\" or nxt == '"' or nxt == "/" then
                 buf[#buf + 1] = nxt
+                j = j + 2
             elseif nxt == "n" then
                 buf[#buf + 1] = "\n"
+                j = j + 2
             elseif nxt == "r" then
                 buf[#buf + 1] = "\r"
+                j = j + 2
             elseif nxt == "t" then
                 buf[#buf + 1] = "\t"
+                j = j + 2
             elseif nxt == "b" then
                 buf[#buf + 1] = "\b"
+                j = j + 2
             elseif nxt == "f" then
                 buf[#buf + 1] = "\f"
+                j = j + 2
+            elseif nxt == "u" and j + 5 <= #text then
+                local hex = text:sub(j + 2, j + 5)
+                if hex:match("^[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]$") then
+                    local code = tonumber(hex, 16)
+                    j = j + 6
+                    if code >= 0xD800 and code <= 0xDBFF
+                        and text:sub(j, j + 1) == "\\u"
+                    then
+                        local hex2 = text:sub(j + 2, j + 5)
+                        local low = tonumber(hex2, 16)
+                        if low ~= nil and low >= 0xDC00 and low <= 0xDFFF then
+                            code = 0x10000 + (code - 0xD800) * 0x400 + (low - 0xDC00)
+                            j = j + 6
+                        end
+                    end
+                    if code < 0x80 then
+                        buf[#buf + 1] = string.char(code)
+                    elseif code < 0x800 then
+                        buf[#buf + 1] = string.char(
+                            0xC0 + math.floor(code / 0x40),
+                            0x80 + (code % 0x40)
+                        )
+                    elseif code < 0x10000 then
+                        buf[#buf + 1] = string.char(
+                            0xE0 + math.floor(code / 0x1000),
+                            0x80 + (math.floor(code / 0x40) % 0x40),
+                            0x80 + (code % 0x40)
+                        )
+                    else
+                        buf[#buf + 1] = string.char(
+                            0xF0 + math.floor(code / 0x40000),
+                            0x80 + (math.floor(code / 0x1000) % 0x40),
+                            0x80 + (math.floor(code / 0x40) % 0x40),
+                            0x80 + (code % 0x40)
+                        )
+                    end
+                else
+                    buf[#buf + 1] = "u"
+                    j = j + 2
+                end
             else
                 buf[#buf + 1] = nxt
+                j = j + 2
             end
-            j = j + 2
         elseif ch == '"' then
             return table.concat(buf), j + 1
         else
@@ -527,6 +623,12 @@ local function load_ui_prefs()
         end
         if type(ctrl.auto_restart) == "boolean" then
             HUD.control.auto_restart = ctrl.auto_restart
+        end
+        local pacing = normalize_pacing(ctrl.pacing)
+        if pacing ~= nil then
+            HUD.control.pacing = pacing
+        elseif normalize_pacing(HUD.control.pacing) == nil then
+            HUD.control.pacing = "normal"
         end
         if type(ctrl.seq) == "number" then
             local v = finite_number(ctrl.seq, nil, 0, 1000000000)
@@ -997,13 +1099,16 @@ local function write_control_file()
         local y_val = finite_number(HUD.ui.y, nil, -10000, 10000)
         local x_str = (x_val ~= nil) and tostring(math.floor(x_val)) or "null"
         local y_str = (y_val ~= nil) and tostring(math.floor(y_val)) or "null"
+        local pacing = normalize_pacing(HUD.control.pacing) or "normal"
+        HUD.control.pacing = pacing
         local payload = string.format(
-            '{"paused":%s,"auto_restart":%s,"compact":%s,"hud_x":%s,"hud_y":%s,"seq":%d,"updated_at":%d}',
+            '{"paused":%s,"auto_restart":%s,"compact":%s,"hud_x":%s,"hud_y":%s,"pacing":"%s","seq":%d,"updated_at":%d}',
             HUD.control.paused and "true" or "false",
             HUD.control.auto_restart and "true" or "false",
             HUD.ui.compact and "true" or "false",
             x_str,
             y_str,
+            pacing,
             HUD.control.seq,
             ts
         )
@@ -1173,6 +1278,7 @@ local function poll_state_file()
         if type(parsed.paused) == "boolean" then
             HUD.state.paused = parsed.paused
         end
+        HUD.state.review_status = normalize_review_status(parsed.review_status)
 
         if HUD._last_seen_step < 0 then
             HUD._last_seen_step = new_step
@@ -1318,10 +1424,34 @@ local function draw_hud()
         local wl_str = string.format("W%d/L%d", tonumber(HUD.state.wins) or 0, tonumber(HUD.state.losses) or 0)
         local act_label = truncate(HUD.state.action_label or HUD.state.last_action, 32)
         local infer_str = string.format("%.0fms", tonumber(HUD.state.inference_ms) or 0)
+        local pacing = normalize_pacing(HUD.control.pacing) or "normal"
+        local pacing_str = "Pacing " .. (pacing == "turbo" and "Turbo" or "Normal")
+        local review_label = review_status_label(HUD.state.review_status)
+        local compact_txt = string.format(
+            "%s  |  %s  |  %s  |  %s",
+            status,
+            pwin_str,
+            pacing_str,
+            truncate(act_label, 24)
+        )
+        if review_label then
+            compact_txt = compact_txt .. "  |  " .. review_label
+        end
+        local meta_line = string.format(
+            "%s  ·  A%d R%d  ·  %s  ·  Auto:%s  ·  %s",
+            wl_str,
+            tonumber(HUD.state.ante) or 1,
+            tonumber(HUD.state.round) or 0,
+            infer_str,
+            auto_flag,
+            pacing_str
+        )
+        if review_label then
+            meta_line = meta_line .. "  ·  " .. review_label
+        end
 
         local w, h
         if HUD.ui.compact then
-            local compact_txt = string.format("%s  |  %s  |  %s", status, pwin_str, truncate(act_label, 24))
             local pill_w = text_width(prev_font, compact_txt) + pad_x * 2 + 12
             w = math.min(math.max(220, pill_w), math.max(220, sw - 20))
             h = lh + pad_y * 2
@@ -1339,14 +1469,6 @@ local function draw_hud()
             end
             local cand_line = (#cand_parts > 0) and ("Top: " .. table.concat(cand_parts, "  ·  ")) or "Top: -"
             local footer_line = "[F7] Mini  [F8] Pause  [F9] Auto  [F10] Run"
-            local meta_line = string.format(
-                "%s  ·  A%d R%d  ·  %s  ·  Auto:%s",
-                wl_str,
-                tonumber(HUD.state.ante) or 1,
-                tonumber(HUD.state.round) or 0,
-                infer_str,
-                auto_flag
-            )
             local act_line = "Now: " .. act_label
             local header_w = text_width(prev_font, status) + 28 + text_width(prev_font, "Win " .. pwin_str) + 18
 
@@ -1357,15 +1479,11 @@ local function draw_hud()
                 text_width(prev_font, meta_line),
                 text_width(prev_font, footer_line)
             )
-            for i = 1, math.min(3, #(HUD.state.recent_actions or {})) do
-                local rl = "  • " .. truncate(HUD.state.recent_actions[i], 34)
-                max_w = math.max(max_w, text_width(prev_font, rl))
-            end
 
             w = math.min(math.max(300, max_w + pad_x * 2 + 8), math.max(300, sw - 20))
-            local feed_rows = math.max(1, math.min(3, #(HUD.state.recent_actions or {})))
-            -- header + bar + act + cand + feed + meta + footer
-            h = pad_y * 2 + lh + 10 + lh + lh + (lh * feed_rows) + lh + lh + 10
+            -- Minimal panel: header + bar + act + cand + meta + footer
+            -- (no recent-action ghost/residue feed).
+            h = pad_y * 2 + lh + 10 + lh + lh + lh + lh + 10
         end
 
         if type(HUD.ui.x) ~= "number" then
@@ -1394,10 +1512,9 @@ local function draw_hud()
         lg.rectangle("line", x, y, w, h, 10, 10)
 
         if HUD.ui.compact then
-            -- Slim single-line pill: status dot + status + Win% + latest action
+            -- Slim single-line pill: status dot + status + Win% + Pacing + current action
             lg.setColor(sr, sg, sb, 1.0)
             lg.circle("fill", x + pad_x + 4, y + h * 0.5, 4.5)
-            local compact_txt = string.format("%s  |  %s  |  %s", status, pwin_str, truncate(act_label, 24))
             lg.setColor(0.95, 0.97, 1.0, 1.0)
             lg.print(compact_txt, x + pad_x + 14, y + pad_y)
         else
@@ -1452,30 +1569,7 @@ local function draw_hud()
             lg.print(cand_line, x + pad_x, cy)
             cy = cy + lh
 
-            -- 3-line human-readable recent action feed
-            local rec = HUD.state.recent_actions or {}
-            if #rec == 0 then
-                lg.setColor(0.58, 0.66, 0.76, 0.85)
-                lg.print("  • waiting for first decision", x + pad_x, cy)
-                cy = cy + lh
-            else
-                for i = 1, math.min(3, #rec) do
-                    local alpha = (i == 1) and 0.92 or ((i == 2) and 0.72 or 0.56)
-                    lg.setColor(0.84, 0.89, 0.96, alpha)
-                    lg.print("  • " .. truncate(rec[i], 34), x + pad_x, cy)
-                    cy = cy + lh
-                end
-            end
-
-            -- Meta line
-            local meta_line = string.format(
-                "%s  ·  A%d R%d  ·  %s  ·  Auto:%s",
-                wl_str,
-                tonumber(HUD.state.ante) or 1,
-                tonumber(HUD.state.round) or 0,
-                infer_str,
-                auto_flag
-            )
+            -- Meta line (includes Pacing Normal/Turbo and minimal review_status)
             lg.setColor(0.78, 0.84, 0.92, 0.88)
             lg.print(meta_line, x + pad_x, cy + 2)
             cy = cy + lh + 2
@@ -1494,7 +1588,14 @@ end
 
 local function handle_keypressed(key)
     pcall(function()
-        if key == "f7" then
+        if key == "f6" then
+            if not HUD.ui.prefs_loaded then
+                load_ui_prefs()
+            end
+            local cur = normalize_pacing(HUD.control.pacing) or "normal"
+            HUD.control.pacing = (cur == "turbo") and "normal" or "turbo"
+            write_control_file()
+        elseif key == "f7" then
             HUD.ui.compact = not HUD.ui.compact
             HUD.control.compact = HUD.ui.compact
             write_control_file()
