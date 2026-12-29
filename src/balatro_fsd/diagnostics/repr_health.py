@@ -1512,3 +1512,383 @@ def compute_eval_diagnostic_flags(
         if hl1 >= hl1_thresh:
             flags.append("HL1_FATAL")
     return flags
+
+
+# ---------------------------------------------------------------------------
+# v41 opt-in neural utilization ("dye") gate utilities
+# ---------------------------------------------------------------------------
+# Pure diagnostics: these helpers never feed training/search and are not called
+# by default in training/eval loops. Defaults mirror AGENTS.md red-flag rules.
+
+NEURAL_UTILIZATION_MIN_BLOCK_UTIL: float = 1.0e-8
+NEURAL_UTILIZATION_MIN_CLS_TO_POOL_RATIO: float = 0.60
+NEURAL_UTILIZATION_MIN_FINAL_CLS_E90: int = 17  # e90 <= 16 is CLS collapse
+NEURAL_UTILIZATION_MIN_COUNTERFACTUAL_TV: float = 0.0
+
+
+def _as_numpy_float64(values: Any) -> Any:
+    import numpy as np
+
+    if hasattr(values, "detach"):
+        values = values.detach().cpu().numpy()
+    return np.asarray(values, dtype=np.float64)
+
+
+def compute_new_feature_block_utilization(
+    model: Any,
+    *,
+    min_utilization: float = NEURAL_UTILIZATION_MIN_BLOCK_UTIL,
+    include_adapters: bool = True,
+) -> dict[str, Any]:
+    """Compute per-v10/v11-new-feature-block ``mean(|weight * grad|)`` utilization.
+
+    For every append-only feature block (jokers/shop/pack/boss F2/F3/F8 columns and
+    v11 GLOBAL F6/F10 columns), slices the corresponding projection weight columns
+    ``[:, start:end]`` (plus the optional v41 direct adapter weight when present) and
+    reports:
+
+      - ``weight_l2`` / ``grad_l2``
+      - ``weight_grad_mean_abs`` and ``weight_grad_max_abs`` (the utilization score)
+      - ``status``: ``active`` when utilization > ``min_utilization`` else ``dead``
+
+    Blocks with no gradient (``grad is None``) report zero gradient/utilization.
+    Overall report status: ``pass`` (all active), ``warn`` (mix), ``fail`` (all
+    dead), or ``not_applicable`` when the model layout has no v10/v11 new blocks.
+    """
+    import torch
+
+    from balatro_fsd.training.token_model import v41_new_feature_block_specs
+
+    min_util = float(min_utilization)
+    if not math.isfinite(min_util) or min_util < 0.0:
+        raise ValueError(
+            f"min_utilization must be finite and >= 0, got {min_utilization!r}"
+        )
+    specs = v41_new_feature_block_specs(model)
+    params = dict(model.named_parameters()) if model is not None else {}
+    blocks: dict[str, dict[str, Any]] = {}
+    active_blocks: list[str] = []
+    dead_blocks: list[str] = []
+    missing_blocks: list[str] = []
+    if not specs:
+        return {
+            "blocks": blocks,
+            "active_blocks": active_blocks,
+            "dead_blocks": dead_blocks,
+            "missing_blocks": missing_blocks,
+            "num_blocks": 0,
+            "min_utilization": min_util,
+            "status": "not_applicable",
+        }
+    for spec in specs:
+        name = str(spec["name"])
+        start = int(spec["start"])
+        end = int(spec["end"])
+        slices: list[tuple[str, str, torch.Tensor | None, torch.Tensor | None]] = []
+        for role, key in (
+            ("projection", spec.get("param")),
+            (
+                "adapter",
+                spec.get("adapter_param") if include_adapters else None,
+            ),
+        ):
+            if not isinstance(key, str):
+                continue
+            param = params.get(key)
+            if param is None or param.ndim != 2:
+                continue
+            if role == "projection":
+                if int(param.shape[1]) < end:
+                    continue
+                w = param[:, start:end].detach().float()
+                g = (
+                    param.grad[:, start:end].detach().float()
+                    if param.grad is not None
+                    else None
+                )
+            else:
+                w = param.detach().float()
+                g = param.grad.detach().float() if param.grad is not None else None
+            slices.append((role, key, w, g))
+        if not slices:
+            missing_blocks.append(name)
+            blocks[name] = {
+                "status": "missing",
+                "params": [],
+                "weight_l2": 0.0,
+                "grad_l2": 0.0,
+                "weight_grad_mean_abs": 0.0,
+                "weight_grad_max_abs": 0.0,
+                "nonzero_weight_frac": 0.0,
+                "has_grad": False,
+            }
+            continue
+        weight_sq = 0.0
+        grad_sq = 0.0
+        abs_wg_sum = 0.0
+        abs_wg_max = 0.0
+        nonzero_w = 0
+        numel = 0
+        has_grad = False
+        for _role, _key, w, g in slices:
+            if g is not None:
+                has_grad = True
+                gv = g
+            else:
+                gv = torch.zeros_like(w)
+            weight_sq += float(torch.sum(w * w).item())
+            grad_sq += float(torch.sum(gv * gv).item())
+            prod = (w * gv).abs()
+            abs_wg_sum += float(torch.sum(prod).item())
+            if prod.numel() > 0:
+                abs_wg_max = max(abs_wg_max, float(prod.max().item()))
+            nonzero_w += int(torch.count_nonzero(w).item())
+            numel += int(w.numel())
+        utilization = abs_wg_sum / float(numel) if numel > 0 else 0.0
+        is_active = utilization > min_util
+        status = "active" if is_active else "dead"
+        if is_active:
+            active_blocks.append(name)
+        else:
+            dead_blocks.append(name)
+        blocks[name] = {
+            "status": status,
+            "params": [str(s[1]) for s in slices],
+            "slice": [start, end],
+            "numel": int(numel),
+            "weight_l2": float(weight_sq ** 0.5),
+            "grad_l2": float(grad_sq ** 0.5),
+            "weight_grad_mean_abs": float(utilization),
+            "weight_grad_max_abs": float(abs_wg_max),
+            "nonzero_weight_frac": (
+                float(nonzero_w) / float(numel) if numel > 0 else 0.0
+            ),
+            "has_grad": bool(has_grad),
+        }
+    if missing_blocks:
+        overall = "warn"
+    elif not dead_blocks:
+        overall = "pass"
+    elif len(dead_blocks) == len(specs):
+        overall = "fail"
+    else:
+        overall = "warn"
+    return {
+        "blocks": blocks,
+        "active_blocks": active_blocks,
+        "dead_blocks": dead_blocks,
+        "missing_blocks": missing_blocks,
+        "num_blocks": len(specs),
+        "min_utilization": min_util,
+        "status": overall,
+    }
+
+
+def masked_decision_tv(
+    logits_a: Any,
+    logits_b: Any,
+    valid_mask: Any | None = None,
+) -> float:
+    """Mean total-variation distance between softmax decisions over valid actions.
+
+    Invalid actions are excluded from both softmax distributions (masked decision
+    distribution). Rows with no valid action contribute zero; non-finite logits over
+    any valid action make the result ``nan`` so a gate fails closed.
+    """
+    import numpy as np
+
+    a = _as_numpy_float64(logits_a)
+    b = _as_numpy_float64(logits_b)
+    if a.shape != b.shape:
+        raise ValueError(f"logits shape mismatch: {a.shape} vs {b.shape}")
+    if a.ndim == 0:
+        raise ValueError("logits must have at least one action dimension")
+    a2 = a.reshape(-1, a.shape[-1])
+    b2 = b.reshape(-1, b.shape[-1])
+    if valid_mask is None:
+        mask2 = np.ones_like(a2, dtype=bool)
+    else:
+        m = np.asarray(valid_mask, dtype=bool)
+        if m.shape != a.shape:
+            try:
+                m = np.broadcast_to(m, a.shape)
+            except ValueError as exc:
+                raise ValueError(
+                    f"valid_mask shape {m.shape} incompatible with {a.shape}"
+                ) from exc
+        mask2 = np.asarray(m, dtype=bool).reshape(-1, a2.shape[1])
+    tv_sum = 0.0
+    n_rows = 0
+    for row in range(a2.shape[0]):
+        m = mask2[row]
+        if not bool(m.any()):
+            continue
+        av = a2[row, m]
+        bv = b2[row, m]
+        if not (np.all(np.isfinite(av)) and np.all(np.isfinite(bv))):
+            return float("nan")
+        a_shift = av - float(np.max(av))
+        b_shift = bv - float(np.max(bv))
+        pa = np.exp(a_shift)
+        pb = np.exp(b_shift)
+        pa = pa / float(np.sum(pa))
+        pb = pb / float(np.sum(pb))
+        tv_sum += 0.5 * float(np.sum(np.abs(pa - pb)))
+        n_rows += 1
+    if n_rows == 0:
+        return 0.0
+    return float(tv_sum) / float(n_rows)
+
+
+def evaluate_neural_utilization_gate(
+    *,
+    model: Any | None = None,
+    repr_health: dict[str, Any] | None = None,
+    utilization_report: dict[str, Any] | None = None,
+    counterfactual_tv: float | None = None,
+    counterfactual_logits_a: Any | None = None,
+    counterfactual_logits_b: Any | None = None,
+    counterfactual_mask: Any | None = None,
+    thresholds: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate automatic neural-utilization / dye-gate diagnostics.
+
+    Aggregates three pure-diagnostic checks:
+      (a) per-new-feature-block weight x grad utilization (from ``model`` or
+          ``utilization_report``),
+      (b) ``cls_to_pool_ratio`` / ``final_cls_e90`` collapse check from
+          ``repr_health``,
+      (c) counterfactual masked-decision TV > threshold (``counterfactual_tv`` or
+          computed from ``counterfactual_logits_a``/``_b`` + mask).
+
+    Returns ``status`` in ``{"pass", "warn", "fail"}`` plus ``warnings``,
+    ``failures``, ``flags``, ``checks``, and resolved ``thresholds``.
+    """
+    th = {
+        "min_block_utilization": NEURAL_UTILIZATION_MIN_BLOCK_UTIL,
+        "min_cls_to_pool_ratio": NEURAL_UTILIZATION_MIN_CLS_TO_POOL_RATIO,
+        "min_final_cls_e90": float(NEURAL_UTILIZATION_MIN_FINAL_CLS_E90),
+        "min_counterfactual_tv": NEURAL_UTILIZATION_MIN_COUNTERFACTUAL_TV,
+    }
+    if thresholds:
+        for key, value in thresholds.items():
+            if key in th and value is not None:
+                th[key] = float(value)
+    warnings: list[str] = []
+    failures: list[str] = []
+    flags: list[str] = []
+    checks: dict[str, Any] = {}
+
+    if utilization_report is None and model is not None:
+        utilization_report = compute_new_feature_block_utilization(
+            model,
+            min_utilization=float(th["min_block_utilization"]),
+        )
+    if utilization_report is not None:
+        u_status = str(utilization_report.get("status", "not_applicable"))
+        dead = list(utilization_report.get("dead_blocks", []) or [])
+        missing = list(utilization_report.get("missing_blocks", []) or [])
+        checks["new_feature_blocks"] = {
+            "status": u_status,
+            "dead_blocks": dead,
+            "missing_blocks": missing,
+            "num_blocks": int(utilization_report.get("num_blocks", 0) or 0),
+        }
+        if u_status == "fail":
+            failures.append(
+                "NEW_FEATURE_BLOCKS_DEAD: all new-feature blocks have zero weight*grad"
+            )
+            flags.append("NEW_FEATURE_BLOCKS_DEAD")
+        elif u_status == "warn":
+            warnings.append(
+                "NEW_FEATURE_BLOCKS_PARTIAL: dead/missing blocks="
+                f"{','.join([*dead, *missing]) or 'unknown'}"
+            )
+            flags.append("NEW_FEATURE_BLOCKS_PARTIAL")
+    else:
+        checks["new_feature_blocks"] = {"status": "not_evaluated"}
+
+    if repr_health is not None:
+        cls_ratio = repr_health.get("cls_to_pool_ratio")
+        cls_e90 = repr_health.get("final_cls_e90")
+        reasons: list[str] = []
+        min_ratio = float(th["min_cls_to_pool_ratio"])
+        min_e90 = float(th["min_final_cls_e90"])
+        if cls_ratio is not None:
+            try:
+                ratio_v = float(cls_ratio)
+                if math.isfinite(ratio_v) and ratio_v < min_ratio:
+                    reasons.append(f"cls_to_pool_ratio={ratio_v:.4f}<{min_ratio:.4f}")
+            except (TypeError, ValueError):
+                pass
+        if cls_e90 is not None:
+            try:
+                e90_v = int(cls_e90)
+                if float(e90_v) < min_e90:
+                    reasons.append(f"final_cls_e90={e90_v}<{min_e90:g}")
+            except (TypeError, ValueError):
+                pass
+        if reasons:
+            failures.append("CLS_COLLAPSE: " + "; ".join(reasons))
+            flags.append("CLS_COLLAPSE")
+            checks["cls_readout"] = {
+                "status": "fail",
+                "cls_to_pool_ratio": cls_ratio,
+                "final_cls_e90": cls_e90,
+                "reasons": reasons,
+            }
+        else:
+            checks["cls_readout"] = {
+                "status": "pass",
+                "cls_to_pool_ratio": cls_ratio,
+                "final_cls_e90": cls_e90,
+            }
+    else:
+        checks["cls_readout"] = {"status": "not_evaluated"}
+
+    tv = counterfactual_tv
+    if tv is None and counterfactual_logits_a is not None and counterfactual_logits_b is not None:
+        tv = masked_decision_tv(
+            counterfactual_logits_a,
+            counterfactual_logits_b,
+            counterfactual_mask,
+        )
+    if tv is not None:
+        min_tv = float(th["min_counterfactual_tv"])
+        try:
+            tv_v = float(tv)
+        except (TypeError, ValueError):
+            tv_v = float("nan")
+        if not math.isfinite(tv_v) or not (tv_v > min_tv):
+            failures.append(
+                f"COUNTERFACTUAL_TV_ZERO: tv={tv_v:.6g} <= min={min_tv:.6g}"
+            )
+            flags.append("COUNTERFACTUAL_TV_ZERO")
+            checks["counterfactual_tv"] = {
+                "status": "fail",
+                "tv": tv_v,
+                "min_counterfactual_tv": min_tv,
+            }
+        else:
+            checks["counterfactual_tv"] = {
+                "status": "pass",
+                "tv": tv_v,
+                "min_counterfactual_tv": min_tv,
+            }
+    else:
+        checks["counterfactual_tv"] = {"status": "not_evaluated"}
+
+    if failures:
+        status = "fail"
+    elif warnings:
+        status = "warn"
+    else:
+        status = "pass"
+    return {
+        "status": status,
+        "warnings": warnings,
+        "failures": failures,
+        "flags": flags,
+        "checks": checks,
+        "thresholds": th,
+    }

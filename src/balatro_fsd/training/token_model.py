@@ -13,6 +13,8 @@ from balatro_fsd.training.encoder import GLOBAL_DIM, NUM_MACRO_ACTIONS
 from balatro_fsd.training.obs_versions import (
     CONTEXT_GROUPS,
     DEFAULT_OBS_VERSION,
+    GLOBAL_TOKEN_DIM_V10,
+    GROUP_DIMS_V8,
     GROUP_MAX_SLOTS,
     OBS_VERSION_V7,
     OBS_VERSION_V8,
@@ -115,6 +117,90 @@ def ensure_native_physics_summary_support(version: int) -> None:
             "physics_summary_version=2 requires native physics_summary version >= "
             f"{PHYSICS_SUMMARY_VERSION_H3}, got {native_version}"
         )
+
+
+# v41 opt-in architecture options. Defaults preserve v11 checkpoint behavior exactly.
+V41_NEW_FEATURE_GROUP_LABELS: dict[str, str] = {
+    "jokers": "jokers_f2",
+    "shop": "shop_f2",
+    "pack": "pack_f3_f2",
+    "boss": "boss_f8_orbital",
+}
+V41_DEFAULT_NEW_FEATURE_INIT_STD: float = 0.02
+V41_DEFAULT_NEW_FEATURE_INIT_SCALE: float = 0.0
+V41_DEFAULT_CLS_READOUT_INIT_STD: float = 0.02
+
+
+def v41_new_feature_blocks_for_layout(
+    obs_version: object,
+    group_dims: dict[str, int],
+    global_token_dim: int,
+    token_groups: tuple[str, ...] | list[str] | None = None,
+) -> list[dict[str, object]]:
+    """Describe the v10/v11 append-only feature columns relative to v9 baseline.
+
+    Blocks (133 columns total for v11):
+      - jokers_f2: 28 cols appended to jokers (15 -> 43)
+      - shop_f2: 28 cols appended to shop (16 -> 44)
+      - pack_f3_f2: 33 cols appended to pack (15 -> 48)
+      - boss_f8_orbital: 3 cols appended to boss (75 -> 78)
+      - global_f6_f10: 41 cols appended to GLOBAL in v11 (211 -> 252)
+    """
+    try:
+        version = normalize_obs_version(obs_version)
+    except Exception:
+        return []
+    if version not in (OBS_VERSION_V10, OBS_VERSION_V11):
+        return []
+    groups = tuple(str(g) for g in (token_groups or TOKEN_GROUPS))
+    blocks: list[dict[str, object]] = []
+    for idx, name in enumerate(groups):
+        label = V41_NEW_FEATURE_GROUP_LABELS.get(name)
+        if label is None:
+            continue
+        old_dim = int(GROUP_DIMS_V8.get(name, 0))
+        new_dim = int((group_dims or {}).get(name, old_dim))
+        if new_dim <= old_dim:
+            continue
+        blocks.append(
+            {
+                "name": label,
+                "kind": "group",
+                "group": name,
+                "start": old_dim,
+                "end": new_dim,
+                "width": new_dim - old_dim,
+                "param": f"group_projs.{idx}.0.weight",
+                "adapter_param": f"new_feat_group_projs.{name}.weight",
+            }
+        )
+    if version == OBS_VERSION_V11:
+        old_global = int(GLOBAL_TOKEN_DIM_V10)
+        new_global = int(global_token_dim)
+        if new_global > old_global:
+            blocks.append(
+                {
+                    "name": "global_f6_f10",
+                    "kind": "global",
+                    "group": None,
+                    "start": old_global,
+                    "end": new_global,
+                    "width": new_global - old_global,
+                    "param": "global_proj.0.weight",
+                    "adapter_param": "new_feat_global_proj.weight",
+                }
+            )
+    return blocks
+
+
+def v41_new_feature_block_specs(model: object) -> list[dict[str, object]]:
+    """Return v41 new-feature block descriptors for a model instance."""
+    return v41_new_feature_blocks_for_layout(
+        getattr(model, "obs_version", DEFAULT_OBS_VERSION),
+        getattr(model, "group_dims", None) or {},
+        int(getattr(model, "global_token_dim", 0) or 0),
+        getattr(model, "token_groups", None),
+    )
 
 
 class PrivilegedCriticMLP(nn.Module):
@@ -479,6 +565,11 @@ class BalatroEntityTokenTransformer(nn.Module):
         use_l2_readout_skip: bool = False,
         use_phase_readout_adapter: bool = False,
         use_dual_privileged_critic: bool = False,
+        use_v41_new_feature_adapter: bool = False,
+        v41_new_feature_init_std: float = V41_DEFAULT_NEW_FEATURE_INIT_STD,
+        v41_new_feature_init_scale: float = V41_DEFAULT_NEW_FEATURE_INIT_SCALE,
+        use_v41_cls_readout: bool = False,
+        v41_cls_readout_init_std: float = V41_DEFAULT_CLS_READOUT_INIT_STD,
     ) -> None:
         super().__init__()
         layout = obs_layout_for_version(obs_version)
@@ -1133,6 +1224,107 @@ class BalatroEntityTokenTransformer(nn.Module):
             self.phase_readout_val_combat = None
             self.phase_readout_val_shop = None
 
+        self.use_v41_new_feature_adapter = bool(use_v41_new_feature_adapter)
+        self.v41_new_feature_init_std = float(v41_new_feature_init_std)
+        if (
+            not math.isfinite(self.v41_new_feature_init_std)
+            or self.v41_new_feature_init_std < 0.0
+        ):
+            raise ValueError(
+                "v41_new_feature_init_std must be finite and >= 0, got "
+                f"{v41_new_feature_init_std!r}"
+            )
+        self.v41_new_feature_init_scale = float(v41_new_feature_init_scale)
+        if (
+            not math.isfinite(self.v41_new_feature_init_scale)
+            or self.v41_new_feature_init_scale < 0.0
+        ):
+            raise ValueError(
+                "v41_new_feature_init_scale must be finite and >= 0, got "
+                f"{v41_new_feature_init_scale!r}"
+            )
+        self._v41_new_feature_blocks = v41_new_feature_block_specs(self)
+        if self.use_v41_new_feature_adapter:
+            if normalized_version not in (OBS_VERSION_V10, OBS_VERSION_V11):
+                raise ValueError(
+                    "use_v41_new_feature_adapter=True requires "
+                    "obs_version v10_zero_drop or v11_zero_drop_p2"
+                )
+            if not self._v41_new_feature_blocks:
+                raise ValueError(
+                    "use_v41_new_feature_adapter=True found no v10/v11 appended "
+                    "feature blocks in the model layout"
+                )
+            group_blocks = [
+                b for b in self._v41_new_feature_blocks if b["kind"] == "group"
+            ]
+            global_blocks = [
+                b for b in self._v41_new_feature_blocks if b["kind"] == "global"
+            ]
+            if group_blocks:
+                self.new_feat_group_projs: nn.ModuleDict | None = nn.ModuleDict(
+                    {
+                        str(b["group"]): nn.Linear(
+                            int(b["width"]), d_model, bias=False
+                        )
+                        for b in group_blocks
+                    }
+                )
+                for mod in self.new_feat_group_projs.values():
+                    nn.init.normal_(
+                        mod.weight, mean=0.0, std=self.v41_new_feature_init_std
+                    )
+            else:
+                self.new_feat_group_projs = None
+            if global_blocks:
+                global_block = global_blocks[0]
+                self.new_feat_global_proj: nn.Linear | None = nn.Linear(
+                    int(global_block["width"]), d_model, bias=False
+                )
+                nn.init.normal_(
+                    self.new_feat_global_proj.weight,
+                    mean=0.0,
+                    std=self.v41_new_feature_init_std,
+                )
+            else:
+                self.new_feat_global_proj = None
+        else:
+            self.new_feat_group_projs = None
+            self.new_feat_global_proj = None
+        self.use_v41_cls_readout = bool(use_v41_cls_readout)
+        self.v41_cls_readout_init_std = float(v41_cls_readout_init_std)
+        if (
+            not math.isfinite(self.v41_cls_readout_init_std)
+            or self.v41_cls_readout_init_std < 0.0
+        ):
+            raise ValueError(
+                "v41_cls_readout_init_std must be finite and >= 0, got "
+                f"{v41_cls_readout_init_std!r}"
+            )
+        if self.use_v41_cls_readout:
+            self._v41_cls_readout_tap_indices = tuple(
+                range(min(3, max(0, self.num_layers - 1)))
+            )
+            self._v41_cls_readout_levels = len(self._v41_cls_readout_tap_indices) + 1
+            v41_cls_in_dim = self._v41_cls_readout_levels * 2 * d_model
+            self.v41_cls_readout_ln: nn.LayerNorm | None = nn.LayerNorm(
+                v41_cls_in_dim
+            )
+            self.v41_cls_readout_proj: nn.Linear | None = nn.Linear(
+                v41_cls_in_dim, d_model
+            )
+            nn.init.normal_(
+                self.v41_cls_readout_proj.weight,
+                mean=0.0,
+                std=self.v41_cls_readout_init_std,
+            )
+            nn.init.zeros_(self.v41_cls_readout_proj.bias)
+        else:
+            self._v41_cls_readout_tap_indices = ()
+            self._v41_cls_readout_levels = 0
+            self.v41_cls_readout_ln = None
+            self.v41_cls_readout_proj = None
+
         if self.use_p_win_head:
             self.p_win_calib_head: nn.Sequential | None = nn.Sequential(
                 nn.LayerNorm(self.head_in_dim),
@@ -1382,6 +1574,45 @@ class BalatroEntityTokenTransformer(nn.Module):
         q_flat = self.readout_norm(q_out).reshape(kv.shape[0], -1)
         return self.readout_proj(q_flat)
 
+    def _compute_v41_cls_readout(
+        self,
+        tap_hidden: list[torch.Tensor],
+        encoded: torch.Tensor,
+        full_pad_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Masked Mean+Max residual readout over L0..L2 taps + final L3 tokens."""
+        assert (
+            self.v41_cls_readout_ln is not None
+            and self.v41_cls_readout_proj is not None
+        )
+        dtype = encoded.dtype
+        token_valid = ~full_pad_mask[:, 1:].to(dtype=torch.bool)
+        if token_valid.shape[1] <= 0:
+            zeros = torch.zeros(
+                encoded.shape[0],
+                int(self.v41_cls_readout_proj.in_features),
+                dtype=dtype,
+                device=encoded.device,
+            )
+            return self.v41_cls_readout_proj(self.v41_cls_readout_ln(zeros))
+        valid_f = token_valid.to(dtype=dtype).unsqueeze(-1)
+        denom = valid_f.sum(dim=1).clamp(min=1.0)
+        has_valid = token_valid.any(dim=1, keepdim=True)
+        pool_parts: list[torch.Tensor] = []
+        for hidden in [*tap_hidden, encoded]:
+            ent = hidden[:, 1:, :].to(dtype=dtype)
+            mean_pool = (ent * valid_f).sum(dim=1) / denom
+            max_pool = ent.masked_fill(~token_valid.unsqueeze(-1), -1.0e9).amax(
+                dim=1
+            )
+            max_pool = torch.where(has_valid, max_pool, torch.zeros_like(max_pool))
+            pool_parts.append(mean_pool)
+            pool_parts.append(max_pool)
+        pooled = torch.cat(pool_parts, dim=-1).to(dtype=dtype)
+        return self.v41_cls_readout_proj(
+            self.v41_cls_readout_ln(pooled)
+        )
+
     def _encode_sequence_with_readout(
         self,
         global_feats: torch.Tensor,
@@ -1471,6 +1702,16 @@ class BalatroEntityTokenTransformer(nn.Module):
             )
         dtype = self.global_proj[0].weight.dtype
         global_tok = self.global_proj(global_feats.to(dtype=dtype))
+        if self.use_v41_new_feature_adapter:
+            for block in self._v41_new_feature_blocks:
+                if block["kind"] != "global":
+                    continue
+                assert self.new_feat_global_proj is not None
+                g_start = int(block["start"])
+                g_end = int(block["end"])
+                global_tok = global_tok + self.new_feat_global_proj(
+                    global_feats[:, g_start:g_end].to(dtype=dtype)
+                ).to(dtype=dtype)
         global_tok = global_tok + self.type_embedding.weight[0]
 
         cat_in = (
@@ -1479,10 +1720,23 @@ class BalatroEntityTokenTransformer(nn.Module):
             else cat_ids.long()
         )
         attr = self._attribute_sum(cat_in) if self.cat_embeddings is not None else None
-        group_projs_out = [
-            self.group_projs[gi](group_feats[gi].to(dtype=dtype)).to(dtype)
-            for gi in range(len(self.token_groups))
-        ]
+        group_projs_out = []
+        for gi, name in enumerate(self.token_groups):
+            g_out = self.group_projs[gi](group_feats[gi].to(dtype=dtype)).to(dtype)
+            if (
+                self.use_v41_new_feature_adapter
+                and self.new_feat_group_projs is not None
+                and name in self.new_feat_group_projs
+            ):
+                for block in self._v41_new_feature_blocks:
+                    if block["kind"] != "group" or block["group"] != name:
+                        continue
+                    g_start = int(block["start"])
+                    g_end = int(block["end"])
+                    g_out = g_out + self.new_feat_group_projs[name](
+                        group_feats[gi][..., g_start:g_end].to(dtype=dtype)
+                    ).to(dtype=dtype)
+            group_projs_out.append(g_out)
         ent_seq = torch.cat(group_projs_out, dim=1)
         # Bulk-add concatenated [type_emb + pos_emb] and catalog attr in 2 ops.
         tp_parts = []
@@ -1512,15 +1766,23 @@ class BalatroEntityTokenTransformer(nn.Module):
             or (seq.device.type == "cuda" and torch.cuda.is_bf16_supported())
         )
         l2_encoded: torch.Tensor | None = None
+        v41_taps: list[torch.Tensor] = []
         tap_l2_idx = min(2, len(self.encoder.layers) - 1)
+        need_layer_loop = (
+            self.use_l2_readout_skip
+            or self.use_phase_readout_adapter
+            or self.use_v41_cls_readout
+        )
         if use_bf16:
             with torch.autocast(device_type=seq.device.type, dtype=torch.bfloat16):
-                if self.use_l2_readout_skip or self.use_phase_readout_adapter:
+                if need_layer_loop:
                     h = seq
                     for li, layer in enumerate(self.encoder.layers):
                         h = layer(
                             h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
                         )
+                        if li in self._v41_cls_readout_tap_indices:
+                            v41_taps.append(h)
                         if li == tap_l2_idx:
                             l2_encoded = h
                     encoded = self.encoder.norm(h) if self.encoder.norm is not None else h
@@ -1531,13 +1793,16 @@ class BalatroEntityTokenTransformer(nn.Module):
             encoded = encoded.float()
             if l2_encoded is not None:
                 l2_encoded = l2_encoded.float()
+            v41_taps = [t.float() for t in v41_taps]
         else:
-            if self.use_l2_readout_skip or self.use_phase_readout_adapter:
+            if need_layer_loop:
                 h = seq
                 for li, layer in enumerate(self.encoder.layers):
                     h = layer(
                         h, src_mask=attn_mask, src_key_padding_mask=full_pad_mask
                     )
+                    if li in self._v41_cls_readout_tap_indices:
+                        v41_taps.append(h)
                     if li == tap_l2_idx:
                         l2_encoded = h
                 encoded = self.encoder.norm(h) if self.encoder.norm is not None else h
@@ -1561,6 +1826,10 @@ class BalatroEntityTokenTransformer(nn.Module):
             cls_out = cls_out + self.context_fuse(ctx_out.to(dtype=cls_out.dtype)).to(
                 cls_out.dtype
             )
+        if self.use_v41_cls_readout:
+            cls_out = cls_out + self._compute_v41_cls_readout(
+                v41_taps, encoded, full_pad_mask
+            ).to(dtype=cls_out.dtype)
         cls_out = self.norm(cls_out)
         hand_out = None
         hand_pad_mask = None
@@ -2839,6 +3108,19 @@ def model_kwargs_from_config(
         ),
         "use_dual_privileged_critic": bool(
             cfg.get("use_dual_privileged_critic", False)
+        ),
+        "use_v41_new_feature_adapter": bool(
+            cfg.get("use_v41_new_feature_adapter", False)
+        ),
+        "v41_new_feature_init_std": float(
+            cfg.get("v41_new_feature_init_std", V41_DEFAULT_NEW_FEATURE_INIT_STD)
+        ),
+        "v41_new_feature_init_scale": float(
+            cfg.get("v41_new_feature_init_scale", V41_DEFAULT_NEW_FEATURE_INIT_SCALE)
+        ),
+        "use_v41_cls_readout": bool(cfg.get("use_v41_cls_readout", False)),
+        "v41_cls_readout_init_std": float(
+            cfg.get("v41_cls_readout_init_std", V41_DEFAULT_CLS_READOUT_INIT_STD)
         ),
     }
     if use_bf16_autocast is None:
