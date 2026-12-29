@@ -448,6 +448,7 @@ def build_eval_unseen_cmd(
         DEFAULT_DECK,
         "--policy-head-mode",
         "pointer_v1",
+        "--use-ema-eval",
         "--subset-select-mode",
         "--stop-on-win",
         "--stake",
@@ -747,15 +748,94 @@ def _check_base_sha_if_needed(args: argparse.Namespace) -> None:
         verify_file_sha256(ckpt_path, V40_CANDIDATE_SHA256)
 
 
+def _extract_sla_pass(student: dict[str, Any]) -> bool:
+    """Read ``sla.passed`` consistently; fail closed when missing."""
+    sla = student.get("sla")
+    if isinstance(sla, dict) and isinstance(sla.get("passed"), bool):
+        return bool(sla["passed"])
+    return False
+
+
+def _extract_seed_outcomes(student: dict[str, Any]) -> dict[str, int]:
+    """Extract ``{seed_id: 0|1}`` win mapping from an eval student payload."""
+    out: dict[str, int] = {}
+    raw = student.get("outcomes")
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        seed = item.get("seed")
+        if seed is None:
+            continue
+        out[str(seed)] = 1 if bool(item.get("won", False)) else 0
+    return out
+
+
+def _exact_two_sided_binomial_p(k: int, n: int) -> float:
+    """Exact two-sided Binomial(n, 0.5) p-value using overflow-safe log-gamma."""
+    if n <= 0:
+        return 1.0
+    k_eff = min(int(k), int(n) - int(k))
+    log_half_pow_n = -float(n) * math.log(2.0)
+    log_n_fact = math.lgamma(float(n) + 1.0)
+    tail = 0.0
+    for i in range(k_eff + 1):
+        log_prob = (
+            log_n_fact
+            - math.lgamma(float(i) + 1.0)
+            - math.lgamma(float(n - i) + 1.0)
+            + log_half_pow_n
+        )
+        tail += math.exp(log_prob)
+    return min(1.0, max(0.0, 2.0 * tail))
+
+
+def compute_mcnemar_p_vs_v39d(
+    candidate_outcomes: dict[str, int],
+    v39d_outcomes: dict[str, int],
+) -> float | None:
+    """Compute exact two-sided McNemar p-value over paired seeds (None if empty)."""
+    common_seeds = sorted(set(candidate_outcomes.keys()) & set(v39d_outcomes.keys()))
+    if not common_seeds:
+        return None
+    b = 0  # candidate won, v39d lost
+    c = 0  # candidate lost, v39d won
+    for seed in common_seeds:
+        va = candidate_outcomes[seed]
+        vb = v39d_outcomes[seed]
+        if va == 1 and vb == 0:
+            b += 1
+        elif va == 0 and vb == 1:
+            c += 1
+    return _exact_two_sided_binomial_p(min(b, c), b + c)
+
+
+def _load_v39d_outcomes_from_paths(paths: list[str] | None) -> dict[str, int]:
+    """Load merged ``{seed: 0|1}`` outcomes from one or more V39D eval JSON files."""
+    merged: dict[str, int] = {}
+    if not paths:
+        return merged
+    for raw_path in paths:
+        p = Path(raw_path)
+        if not p.is_absolute():
+            p = ROOT / p
+        data = json.loads(p.read_text(encoding="utf-8"))
+        student = (data.get("results") or {}).get("student") or data
+        merged.update(_extract_seed_outcomes(student))
+    return merged
+
+
 def _handle_eval_unseen(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     if not out_dir.is_absolute():
         out_dir = ROOT / out_dir
     unseen_dir = out_dir / "eval_unseen"
     unseen_dir.mkdir(parents=True, exist_ok=True)
+    main_segs = int(args.max_segments or DEFAULT_MAIN_SEGMENTS)
     ckpt = args.eval_checkpoint
     if not ckpt:
-        ckpt = f"{args.out_dir.rstrip('/')}/main/entity_token_v41_main_seg{int(args.max_segments)}.pt"
+        ckpt = f"{args.out_dir.rstrip('/')}/main/entity_token_v41_main_seg{main_segs}.pt"
 
     s1_json = unseen_dir / "unseen_v41_stage1_500.json"
     s2_json = unseen_dir / "unseen_v41_stage2_1000.json"
@@ -811,6 +891,11 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
     g2_status = str((d2.get("neural_utilization_gate") or {}).get("status") or "").lower()
     gate_status = "pass" if (g1_status == "pass" and g2_status == "pass") else "fail"
 
+    cand_outcomes = _extract_seed_outcomes(d1)
+    cand_outcomes.update(_extract_seed_outcomes(d2))
+    v39d_outcomes = _load_v39d_outcomes_from_paths(args.v39d_eval_json)
+    mcnemar_p_vs_v39d = compute_mcnemar_p_vs_v39d(cand_outcomes, v39d_outcomes)
+
     combined_metrics = {
         "games": g1 + g2,
         "wins": wins_total,
@@ -819,13 +904,13 @@ def _handle_eval_unseen(args: argparse.Namespace) -> int:
         "d1_3_death_pct": round(d1_3_pct, 4),
         "val_ece_pwin_g": round(val_ece_pwin_g, 6) if val_ece_pwin_g is not None else None,
         "neural_utilization_gate_status": gate_status,
-        "mcnemar_p_vs_v39d": None,
+        "mcnemar_p_vs_v39d": mcnemar_p_vs_v39d,
         "nan_count": int(d1.get("nan_count", 0) or 0) + int(d2.get("nan_count", 0) or 0),
         "inf_count": int(d1.get("inf_count", 0) or 0) + int(d2.get("inf_count", 0) or 0),
         "refused_actions": int(d1.get("refused_actions", 0) or 0)
         + int(d2.get("refused_actions", 0) or 0),
         "softlocks": int(d1.get("softlocks", 0) or 0) + int(d2.get("softlocks", 0) or 0),
-        "sla_pass": bool(d1.get("sla_pass", True)) and bool(d2.get("sla_pass", True)),
+        "sla_pass": _extract_sla_pass(d1) and _extract_sla_pass(d2),
     }
     verdict = evaluate_v41_promotion(combined_metrics)
     out_summary = {
@@ -865,6 +950,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-sha-check", action="store_true", default=False)
     p.add_argument("--eval-checkpoint", default=None)
     p.add_argument("--eval-device", default="cpu")
+    p.add_argument(
+        "--v39d-eval-json",
+        nargs="+",
+        default=None,
+        help=(
+            "One or more V39D baseline eval JSON files with paired seed outcomes "
+            "for exact McNemar p-value calculation (fail-closed if omitted)."
+        ),
+    )
     return p
 
 

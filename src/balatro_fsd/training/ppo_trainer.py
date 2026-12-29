@@ -2351,6 +2351,47 @@ def ppo_update(
     critic_warmup_frozen_now = False
     ran_any_minibatch = False
     p_win_replay_batch_device: dict[str, Any] | None = None
+    from balatro_fsd.diagnostics.repr_health import (
+        NEURAL_UTILIZATION_MIN_BLOCK_UTIL,
+    )
+    from balatro_fsd.training.token_model import (
+        v41_new_feature_block_specs,
+    )
+
+    _v41_util_specs = v41_new_feature_block_specs(model)
+    _v41_util_params = dict(model.named_parameters()) if _v41_util_specs else {}
+    _v41_util_acc: dict[str, dict[str, Any]] = {}
+    _v41_util_mb_count = 0
+    if _v41_util_specs:
+        for _spec in _v41_util_specs:
+            _bname = str(_spec["name"])
+            _start = int(_spec["start"])
+            _end = int(_spec["end"])
+            _slices: list[tuple[str, torch.nn.Parameter, int | None, int | None]] = []
+            for _role, _key in (
+                ("projection", _spec.get("param")),
+                ("adapter", _spec.get("adapter_param")),
+            ):
+                if not isinstance(_key, str):
+                    continue
+                _param = _v41_util_params.get(_key)
+                if _param is None or _param.ndim != 2:
+                    continue
+                if _role == "projection":
+                    if int(_param.shape[1]) < _end:
+                        continue
+                    _slices.append((_key, _param, _start, _end))
+                else:
+                    _slices.append((_key, _param, None, None))
+            _v41_util_acc[_bname] = {
+                "slices": _slices,
+                "has_grad": False,
+                "grad_mb_count": 0,
+                "wg_sum": torch.zeros((), dtype=torch.float32, device=device),
+                "wg_max": torch.zeros((), dtype=torch.float32, device=device),
+                "grad_sq_sum": torch.zeros((), dtype=torch.float32, device=device),
+                "numel": 0,
+            }
 
     for _epoch in range(args.n_epochs):
         # Generate permutation on CPU to avoid a GPU->CPU sync per epoch.
@@ -3037,6 +3078,60 @@ def ppo_update(
             grad_norm_t = _fast_clip_grad_norm_(
                 model.parameters(), args.max_grad_norm, device=device
             ).detach()
+            if _v41_util_acc:
+                _v41_util_mb_count += 1
+                with torch.no_grad():
+                    for _binfo in _v41_util_acc.values():
+                        _slices = _binfo["slices"]
+                        if not _slices:
+                            continue
+                        _mb_has_grad = False
+                        _mb_numel = 0
+                        _mb_abs_sum = torch.zeros(
+                            (), dtype=torch.float32, device=device
+                        )
+                        _mb_abs_max = torch.zeros(
+                            (), dtype=torch.float32, device=device
+                        )
+                        _mb_grad_sq = torch.zeros(
+                            (), dtype=torch.float32, device=device
+                        )
+                        for _key, _param, _s, _e in _slices:
+                            if _s is not None and _e is not None:
+                                _w = _param[:, _s:_e].detach().float()
+                                _g = (
+                                    _param.grad[:, _s:_e].detach().float()
+                                    if _param.grad is not None
+                                    else None
+                                )
+                            else:
+                                _w = _param.detach().float()
+                                _g = (
+                                    _param.grad.detach().float()
+                                    if _param.grad is not None
+                                    else None
+                                )
+                            _mb_numel += int(_w.numel())
+                            if _g is not None:
+                                _mb_has_grad = True
+                                _mb_grad_sq = _mb_grad_sq + torch.sum(_g * _g)
+                                _prod = (_w * _g).abs()
+                                _mb_abs_sum = _mb_abs_sum + torch.sum(_prod)
+                                if _prod.numel() > 0:
+                                    _mb_abs_max = torch.maximum(
+                                        _mb_abs_max, _prod.max()
+                                    )
+                        _binfo["numel"] = int(_mb_numel)
+                        if _mb_has_grad and _mb_numel > 0:
+                            _binfo["has_grad"] = True
+                            _binfo["grad_mb_count"] += 1
+                            _binfo["wg_sum"] = _binfo["wg_sum"] + (
+                                _mb_abs_sum / float(_mb_numel)
+                            )
+                            _binfo["wg_max"] = torch.maximum(
+                                _binfo["wg_max"], _mb_abs_max
+                            )
+                            _binfo["grad_sq_sum"] = _binfo["grad_sq_sum"] + _mb_grad_sq
             optimizer.step()
             ran_any_minibatch = True
             if warmup_active:
@@ -3168,40 +3263,80 @@ def ppo_update(
             if args.target_kl is not None and epoch_approx_mean > 1.5 * args.target_kl:
                 break
 
-    # Only the last executed epoch's pre-step gradients are reported; compute once
-    # after the loop (including target_kl early breaks) instead of every epoch.
+    # Report cycle-level pre-step gradient utilization accumulated across all
+    # executed minibatches (eliminates final-minibatch flicker on sparse blocks).
     new_feature_block_utilization: dict[str, Any] | None = None
     if ran_any_minibatch:
         with torch.no_grad():
             last_mod_grad_sq = _module_grad_sq_stats(trainable_named)
-            from balatro_fsd.diagnostics.repr_health import (
-                compute_new_feature_block_utilization,
-            )
-            from balatro_fsd.training.token_model import (
-                v41_new_feature_block_specs,
-            )
-
-            if v41_new_feature_block_specs(model):
-                util_raw = compute_new_feature_block_utilization(model)
-                new_feature_block_utilization = {
-                    "status": util_raw.get("status", "not_applicable"),
-                    "num_blocks": int(util_raw.get("num_blocks", 0) or 0),
-                    "active_blocks": list(util_raw.get("active_blocks") or []),
-                    "dead_blocks": list(util_raw.get("dead_blocks") or []),
-                    "missing_blocks": list(util_raw.get("missing_blocks") or []),
-                    "min_utilization": float(util_raw.get("min_utilization", 0.0)),
-                    "blocks": {
-                        str(bname): {
-                            "status": binfo.get("status"),
-                            "weight_l2": round(float(binfo.get("weight_l2", 0.0)), 6),
-                            "grad_l2": round(float(binfo.get("grad_l2", 0.0)), 6),
-                            "weight_grad_mean_abs": float(
-                                f"{float(binfo.get('weight_grad_mean_abs', 0.0)):.6e}"
-                            ),
-                            "has_grad": bool(binfo.get("has_grad", False)),
+            if _v41_util_acc and _v41_util_mb_count > 0:
+                min_util = float(NEURAL_UTILIZATION_MIN_BLOCK_UTIL)
+                active_blocks: list[str] = []
+                dead_blocks: list[str] = []
+                missing_blocks: list[str] = []
+                blocks_out: dict[str, dict[str, Any]] = {}
+                for bname, binfo in _v41_util_acc.items():
+                    slices = binfo["slices"]
+                    if not slices:
+                        missing_blocks.append(bname)
+                        blocks_out[bname] = {
+                            "status": "missing",
+                            "weight_l2": 0.0,
+                            "grad_l2": 0.0,
+                            "weight_grad_mean_abs": 0.0,
+                            "has_grad": False,
                         }
-                        for bname, binfo in (util_raw.get("blocks") or {}).items()
-                    },
+                        continue
+                    weight_sq = 0.0
+                    for _key, _param, _s, _e in slices:
+                        _w = (
+                            _param[:, _s:_e].detach().float()
+                            if (_s is not None and _e is not None)
+                            else _param.detach().float()
+                        )
+                        weight_sq += float(torch.sum(_w * _w).item())
+                    has_grad = bool(binfo["has_grad"])
+                    grad_mb_cnt = int(binfo["grad_mb_count"])
+                    wg_mean = (
+                        float(binfo["wg_sum"].item()) / float(_v41_util_mb_count)
+                        if has_grad
+                        else 0.0
+                    )
+                    grad_l2 = (
+                        math.sqrt(
+                            max(0.0, float(binfo["grad_sq_sum"].item()) / float(grad_mb_cnt))
+                        )
+                        if grad_mb_cnt > 0
+                        else 0.0
+                    )
+                    is_active = wg_mean > min_util
+                    if is_active:
+                        active_blocks.append(bname)
+                    else:
+                        dead_blocks.append(bname)
+                    blocks_out[bname] = {
+                        "status": "active" if is_active else "dead",
+                        "weight_l2": round(math.sqrt(max(0.0, weight_sq)), 6),
+                        "grad_l2": round(grad_l2, 6),
+                        "weight_grad_mean_abs": float(f"{wg_mean:.6e}"),
+                        "has_grad": has_grad,
+                    }
+                if missing_blocks:
+                    overall_status = "warn"
+                elif not dead_blocks:
+                    overall_status = "pass"
+                elif len(dead_blocks) == len(_v41_util_acc):
+                    overall_status = "fail"
+                else:
+                    overall_status = "warn"
+                new_feature_block_utilization = {
+                    "status": overall_status,
+                    "num_blocks": len(_v41_util_acc),
+                    "active_blocks": active_blocks,
+                    "dead_blocks": dead_blocks,
+                    "missing_blocks": missing_blocks,
+                    "min_utilization": min_util,
+                    "blocks": blocks_out,
                 }
 
     def _mean(xs: list[float]) -> float:
