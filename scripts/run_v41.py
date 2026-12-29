@@ -247,6 +247,7 @@ def _common_v41_converge_flags(
         "--fdr-max-replays",
         str(int(DEFAULT_FDR_MAX_REPLAYS)),
         "--pwin-calib-mask-fdr-replay",
+        "--allow-physics-summary-v1-to-v2-warmstart",
         "--exit-coef",
         "0.0",
         "--exit-coef-final",
