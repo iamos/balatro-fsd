@@ -35,6 +35,22 @@ from balatro_fsd.bridge.phase_state_machine import normalize_session_phase
 # IDLE_READY until the public snapshot is prepared.
 PRE_DISPATCH_BLIND_ACTIONS = frozenset({"SelectBlind", "SkipBlind"})
 PRE_DISPATCH_DIAG_INTERVAL_S = 0.5
+TRANSITION_ACTION_KINDS: frozenset[str] = frozenset(
+    {
+        "SkipBlind",
+        "SelectBlind",
+        "NextRound",
+        "CashOut",
+        "PickPackCard",
+        "SkipPack",
+    }
+)
+VALID_BLIND_ON_DECK: frozenset[str] = frozenset({"Small", "Big", "Boss"})
+DEFAULT_DEBOUNCE_NORMAL_S = 0.06
+DEFAULT_DEBOUNCE_TRANSITION_S = 0.18
+DEFAULT_MAX_SAME_EPOCH_REFUSALS = 3
+REFUSAL_BREAKER_BACKOFF_S = 0.15
+_FLOAT_EPS_S = 1e-9
 
 
 class BarrierState(StrEnum):
@@ -476,6 +492,30 @@ def _commit_satisfied(anchor: BarrierAnchor, info: dict[str, Any]) -> bool:
     )
 
 
+def _is_structurally_ready(info: dict[str, Any]) -> bool:
+    if info["controller_locked"] is True:
+        return False
+    if info["state_complete"] is False:
+        return False
+    if info["phase_ready"] is False:
+        return False
+    if info["queues_pending_n"] is not None and info["queues_pending_n"] > 0:
+        return False
+    if info["tag_transition_pending"] is True:
+        return False
+    if info["phase"] == "blind_select":
+        if info["blind_select_ready"] is False:
+            return False
+        if info["blind_status_on_deck"] == "Skipped":
+            return False
+        if (
+            info["has_exporter_meta"]
+            and info["blind_on_deck"] not in VALID_BLIND_ON_DECK
+        ):
+            return False
+    return True
+
+
 def _settle_satisfied(anchor: BarrierAnchor | None, info: dict[str, Any]) -> bool:
     if info["controller_locked"] is True:
         return False
@@ -526,6 +566,9 @@ class ActionBarrierFSM:
         commit_timeout_s: float = 3.0,
         settle_timeout_s: float = 5.0,
         max_recovery_attempts: int = 1,
+        debounce_normal_s: float = DEFAULT_DEBOUNCE_NORMAL_S,
+        debounce_transition_s: float = DEFAULT_DEBOUNCE_TRANSITION_S,
+        max_same_epoch_refusals: int = DEFAULT_MAX_SAME_EPOCH_REFUSALS,
         clock: Callable[[], float] | None = None,
         log: Callable[[str], None] | None = None,
     ) -> None:
@@ -535,9 +578,18 @@ class ActionBarrierFSM:
             raise ValueError("settle_timeout_s must be > 0")
         if max_recovery_attempts < 0:
             raise ValueError("max_recovery_attempts must be >= 0")
+        if debounce_normal_s < 0.0:
+            raise ValueError("debounce_normal_s must be >= 0")
+        if debounce_transition_s < 0.0:
+            raise ValueError("debounce_transition_s must be >= 0")
+        if max_same_epoch_refusals < 1:
+            raise ValueError("max_same_epoch_refusals must be >= 1")
         self.commit_timeout_s = float(commit_timeout_s)
         self.settle_timeout_s = float(settle_timeout_s)
         self.max_recovery_attempts = int(max_recovery_attempts)
+        self.debounce_normal_s = float(debounce_normal_s)
+        self.debounce_transition_s = float(debounce_transition_s)
+        self.max_same_epoch_refusals = int(max_same_epoch_refusals)
         self._clock: Callable[[], float] = clock or time.monotonic
         self._log = log
 
@@ -551,6 +603,11 @@ class ActionBarrierFSM:
         self.pre_dispatch_hold_started_at: float | None = None
         self.pre_dispatch_hold_wait_count: int = 0
         self._pre_dispatch_last_log_at: float | None = None
+        self._ready_since: float | None = None
+        self._ready_key: tuple[int | None, str | None, str | None, str | None] | None = None
+        self._pending_transition_kind: str | None = None
+        self._refusal_key: tuple[int | None, str | None, str | None] | None = None
+        self._same_epoch_refusals: int = 0
 
     @property
     def is_ready(self) -> bool:
@@ -684,6 +741,8 @@ class ActionBarrierFSM:
             self.anchor = BarrierAnchor(
                 **{**self.anchor.__dict__, "started_at": float(now)}
             )
+        self.reset_readiness()
+        self.reset_refusals()
         self.state = BarrierState.AWAITING_COMMIT
 
     def abort_dispatch(self, *, reason: str | None = None) -> None:
@@ -695,9 +754,127 @@ class ActionBarrierFSM:
         self.clear_pre_dispatch_hold()
         self.state = BarrierState.IDLE_READY
 
+    def reset_readiness(self) -> None:
+        """Clear the continuous-readiness debounce timer and state key."""
+        self._ready_since = None
+        self._ready_key = None
+
+    def reset_refusals(self) -> None:
+        """Clear consecutive same-epoch RPC refusal tracking."""
+        self._refusal_key = None
+        self._same_epoch_refusals = 0
+
+    def notify_transition_start(
+        self, kind: str = "new_run", *, now: float | None = None
+    ) -> None:
+        """Mark the start of a transition requiring transition-length debounce."""
+        _ = now
+        self.abort_dispatch(reason=f"transition:{kind}")
+        self.reset_refusals()
+        self.reset_readiness()
+        self._pending_transition_kind = str(kind or "new_run")
+
     def force_reset(self) -> None:
         """Hard reset on new run / terminal game_over."""
         self.abort_dispatch()
+        self.reset_readiness()
+        self.reset_refusals()
+        self._pending_transition_kind = None
+
+    def check_pre_dispatch(
+        self,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        action_kind: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Enforce structural readiness and continuous debounce before RPC dispatch.
+
+        Even when in ``IDLE_READY`` (e.g. first frame or immediately after
+        ``auto_restart``), mutating RPC dispatch must wait for the continuous
+        readiness window on exporter-backed frames. When
+        ``source == "balatrobot"`` (no exporter ``fsd_meta``), debounce is
+        bypassed (0 ms) for backward compatibility with RPC-only mode and
+        static RPC mocks.
+        """
+        if self.state is not BarrierState.IDLE_READY:
+            return False
+        t_now = float(self._clock() if now is None else now)
+        info = _extract_observation(obs, fsd_meta, source=source)
+
+        if not _is_structurally_ready(info):
+            self.reset_readiness()
+            return False
+
+        if source == "balatrobot" or not info["has_exporter_meta"]:
+            self._pending_transition_kind = None
+            return True
+
+        ready_key = (
+            info["state_epoch"],
+            info["phase"],
+            info["blind_on_deck"],
+            info["blind_status_on_deck"],
+        )
+        if self._ready_key != ready_key or self._ready_since is None:
+            self._ready_key = ready_key
+            self._ready_since = t_now
+
+        required_s = (
+            self.debounce_transition_s
+            if (
+                self._pending_transition_kind is not None
+                or (action_kind is not None and action_kind in TRANSITION_ACTION_KINDS)
+            )
+            else self.debounce_normal_s
+        )
+        if (t_now - self._ready_since) + _FLOAT_EPS_S < required_s:
+            return False
+
+        self._pending_transition_kind = None
+        return True
+
+    def record_refusal(
+        self,
+        obs: Mapping[str, Any] | None,
+        fsd_meta: Mapping[str, Any] | None = None,
+        *,
+        source: str = "exporter",
+        action_kind: str | None = None,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Track consecutive RPC refusals on ``(state_epoch, phase, blind_on_deck)``.
+
+        Returns ``True`` when ``max_same_epoch_refusals`` is reached and the
+        circuit breaker trips (emitting a diagnostic line and resetting the
+        debounce timer and refusal counter).
+        """
+        t_now = float(self._clock() if now is None else now)
+        info = _extract_observation(obs, fsd_meta, source=source)
+        key = (info["state_epoch"], info["phase"], info["blind_on_deck"])
+        if key == self._refusal_key:
+            self._same_epoch_refusals += 1
+        else:
+            self._refusal_key = key
+            self._same_epoch_refusals = 1
+        if self._same_epoch_refusals >= self.max_same_epoch_refusals:
+            tripped_count = self._same_epoch_refusals
+            self.reset_refusals()
+            self.reset_readiness()
+            trip_reason = (
+                "refusal_circuit_breaker_tripped"
+                f"(count={tripped_count},action={action_kind or 'unknown'})"
+            )
+            if reason:
+                trip_reason = f"{trip_reason}:{reason}"
+            self._emit_diagnostic(
+                obs, fsd_meta, source=source, now=t_now, reason=trip_reason
+            )
+            return True
+        return False
 
     def format_diagnostic(
         self,
@@ -760,9 +937,25 @@ class ActionBarrierFSM:
         source: str = "exporter",
         now: float | None = None,
     ) -> BarrierState:
-        if self.state in (BarrierState.IDLE_READY, BarrierState.DISPATCHING):
+        if self.state is BarrierState.DISPATCHING:
             return self.state
         t_now = float(self._clock() if now is None else now)
+        if self.state is BarrierState.IDLE_READY:
+            info = _extract_observation(obs, fsd_meta, source=source)
+            if source != "balatrobot" and info["has_exporter_meta"]:
+                if not _is_structurally_ready(info):
+                    self.reset_readiness()
+                else:
+                    ready_key = (
+                        info["state_epoch"],
+                        info["phase"],
+                        info["blind_on_deck"],
+                        info["blind_status_on_deck"],
+                    )
+                    if self._ready_key != ready_key or self._ready_since is None:
+                        self._ready_key = ready_key
+                        self._ready_since = t_now
+            return self.state
         anchor = self.anchor
         if anchor is None:
             self.state = BarrierState.IDLE_READY
@@ -774,6 +967,7 @@ class ActionBarrierFSM:
                 self.anchor = None
                 self.recovery_attempts = 0
                 self._settle_started_at = None
+                self.reset_readiness()
                 self.state = BarrierState.IDLE_READY
             return self.state
 
@@ -819,6 +1013,7 @@ class ActionBarrierFSM:
                 self.anchor = None
                 self.recovery_attempts = 0
                 self._settle_started_at = None
+                self.reset_readiness()
                 self.state = BarrierState.IDLE_READY
                 return self.state
             settle_start = (
