@@ -14,10 +14,12 @@
 
 ## 차기 실행 큐 (우선순위 순)
 
-1. **Wave 2 마무리**: `chore/remove-legacy-plr-pingpong` (merged: 2e12695), `compare_checkpoints` 공식 500판 승격 기준 정비
-2. **Wave 3.5**: `chore/vendor-jackdaw-balatro` (merged: a2f5610), LuaJIT 오라클 CI 워크플로우 배선(`scripts/verify_luajit_oracles.py` 준비 완료), `verify_sim2sim_diff.py`
-3. **Wave 3.8**: v39c `--positive-mining ON`, `EXIT_TRAIN_18000..19999` (v39b는 Unseen-500 REJECT로 Release 미배포; v39d positive_mining 확장은 별도 실험)
-4. **Wave 3.9 / Wave 4**: Engine↔Model Zero-Drop 감사(P1 4건·P2 F4~F26), Phase 4 Lua Companion Exporter·TCP NDJSON 데이터 경로, 원클릭 배포·패키징, Tier 2 라이브 PIMC, 15 Decks x 8 Stakes
+1. **학습 기반 복구 (최우선)**:
+   - `[~]` Readout Collapse 수정 (`feat/readout-collapse-fix` 진행 중)
+   - `[ ]` `v40` `MACRO_MISS(Discard 95%)` / `cSell` postmortem 분석 및 `p_win_calib_head` 캘리브레이션 (`val_ece_pwin < 0.08` at peak WR)
+2. **Wave 2 / CI 오라클 마무리**: `chore/remove-legacy-plr-pingpong` (merged: `2e12695`), `compare_checkpoints` 공식 500판 승격 기준 감사 완료, `.github/workflows/ci.yml` `luajit-oracles` fast gate 배선 완료 (commit: `9551df1`), `verify_sim2sim_diff.py`
+3. **Wave 3.9 라이브 패리티 마무리**: F1/F2/F3/F6/F8/F10 시뮬·인코더 폐쇄 완료; `player_view_adapter.py` P1 라이브 패리티 수정 완료 (`2c3df41`)
+4. **Wave 4 확장**: 원클릭 배포·패키징, Tier 2 라이브 PIMC, 15 Decks x 8 Stakes (Win11 양방향 TCP/Lua 버스·HUD/Agent FSM·Steam 프로세스 정리 완료: `2e2257c`)
 
 ## Wave 1 — v39a 안정화 (Python-only)
 
@@ -37,7 +39,7 @@
 - [x] [Python-only | live] 라이브 보스 임팩트 stake 스케일링 수정 (fix/live-boss-impact-stake-scaling; commit: bb66401; merge: 8c6a7cf)
 - [x] [Python-only | live] 라이브 전 단계 blind view 복원 및 physics parity 수정 (fix/live-blind-view-and-physics-parity; commit: fb9b6ce; merge: 332b750)
 - [x] [Python-only | review] ExIt action-agnostic 게이트 + 승리 런 Ante 2~5 상점 피벗 positive mining (R2 스펙 구현 완료; paired-CRN/split-half 16/16 action-agnostic gate default ON, `--positive-mining` Gen1 default OFF — v39c Phase 2에서 ON) (commit: 128cee9; merge: 7beb384)
-- [ ] [Python-only | train-review] `compare_checkpoints` 공식 500판 승격 기준 정비 — 차기 실행 큐 1순위
+- [x] [Python-only | train-review] `compare_checkpoints` 공식 500판 승격 기준 감사 완료 — 이미 정합 (`seed_registry.py:36,40-41` `UNSEEN_PROMOTION_MIN_GAMES=500`/`UNSEEN_20000..20499`, `promotion_stats.py:21` `PROMOTION_GATE_MIN_GAMES=500`, `promotion_gate.py:267-318` `sample_size_min_500`+paired McNemar+Wilson 95% CI, `compare_checkpoints.py:153,247-260` `--promotion-gate` 시 `<500` 및 비-`UNSEEN_` 차단; 비승격 빠른 진단 기본값은 `test_compare_checkpoints.py:207` 계약상 `--num-seeds 50`)
 - [ ] [Python-only | test] Windows Steam Balatro 리플레이 로그 vs Rust 엔진 점수 Differential 테스트
 
 ## Wave 3 — v39b 차기 Rust 빌드 묶음 (Rust-rebuild, after: v39a)
@@ -59,7 +61,7 @@
 
 - [x] [Full-stack | core-infer] `chore/vendor-jackdaw-balatro`: jackdaw-balatro 내부 vendor 이관(`vendor/jackdaw-balatro` 고정 커밋 스냅샷, upstream 바이트 불변) + 외부 sibling 경로 의존 0 + path dependency/governance 전환 (vendor import commit: `718dba5`; path/governance/scripts/tests commit: `d2e9ef8`; merge: a2f5610)
 - [x] [Rust-rebuild | core-infer] PublicView `from_player_view` 공통 reseed/hydration API + FDR hidden-state 누수 봉합 + opt-in `RecentAnteRing = PublicSnapshotRing<3>` 프리미티브 (WT-E1; commits: `90b15c9`, `d21f507`, `42cfbf2`; merge: 2035d51; FDR restore 실패 fail-safe 폴백 포함)
-- [~] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` 구현·검증 완료 (commit: `d21f507`; merge: 2035d51; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s); `.github/workflows/ci.yml` 워크플로우 배선은 후속
+- [x] [Full-stack | test] 동결 LuaJIT 오라클(150조커/28보스/2,260핸드) 검증 게이트 + CI 워크플로우 배선 완료: `scripts/verify_luajit_oracles.py --mode fast|full` + `crates/balatro-core/tests/luajit_oracles.rs` (commit: `d21f507`; merge: `2035d51`; pinned SHA-256 manifest 15종, fast ~2.1s/full ~55s) + `.github/workflows/ci.yml` `luajit-oracles` job 배선 (commit: `9551df1`; `ubuntu-latest` + Rust + Python 3.14 + `cargo fetch --locked`, 외부 `luajit` 바이너리 불필요)
 - [x] [Rust-rebuild | core-infer] Step 2-1 5-way 통합(cleanup/vendor/WT-E1/WT-A/WT-D) + 단일 PGO 빌드·전수 게이트: merges `2e12695`, `a2f5610`, `2035d51`, `4872044`, `332b750`; native SHA `07ead279094487c76a4714ff87f17aff59cc900acd65995dfbdcc894156a5279` (4,310,752 bytes); bit-exact 20/20, solver signoff PASS, R1/R2 PASS, H3/parity 83 tests OK, Python full suite 677 OK (skipped=1)
 - [ ] [Full-stack | test] TOP 10 엣지 Sim-to-Sim/Real 차분 검증 스크립트 `verify_sim2sim_diff.py` (Phase 4 확정: full PlayerView snapshot 기반 자동 차분 검증) — 차기 실행 큐 2순위
 
@@ -71,16 +73,20 @@
 - [x] [Python-only | review] v39c 사전 게이트 재검증 PASS: GRVC 1600/400 gap 0.019684, audit PASS (accepted 383/11,800, combat_panic_sell 30, noncombat induced 0.0%, guard override 0.0%); positive_mining 최종 0행(미달 4클러스터 8행 prune) — 현 audit PASS dataset으로 v39c 본 학습 진행
 - [~] [Python-only | review] v39c Seg1..12 학습 detached 실행 중 (베이스라인 v39a_seg4, `EXIT_TRAIN_18000..19999`, 재사용 GRVC 1600/400 + audit PASS exit dataset, default pwin replay pending 512, dignity-aware BEST guard ON) + 완료 후 Unseen-500 비교 (Release 자동 업로드 금지; WT-Z 계약 테스트 스위트는 워크트리 QA PASS·v39c 종료 후 머지 대기)
 - [ ] [Python-only | review] v39d: positive_mining 선정량/클러스터 커버리지 확장 (audit min visit 3 / seed support 3 유지; v39c는 clean audit PASS dataset·positive 0행으로 본 학습 진행, v39d는 별도 실험)
+- [~] [Python-only | train-review] Readout Collapse 수정 (`feat/readout-collapse-fix` 진행 중 — 차기 실행 큐 최우선)
+- [ ] [Python-only | train-review] `v40` `MACRO_MISS(Discard 95%)` / `cSell` postmortem 분석 및 `p_win_calib_head` 캘리브레이션 (`val_ece_pwin < 0.08` at peak WR — 차기 실행 큐 최우선)
 
-## Wave 3.9 — Engine↔Model Zero-Drop 감사 (Full-stack, after: v39c 종료 후 머지 / P2는 v39d 또는 Phase 3/4)
+## Wave 3.9 — Engine↔Model Zero-Drop 감사 (Full-stack)
 
-- [x] [Full-stack | core-infer] Zero-Drop 시뮬/인코더 항목(F1/F2/F3/F6/F8/F10) 완료 — `v10_zero_drop` / `v11_zero_drop_p2` 인코더 및 `extract.rs` / `BalatroFSD_Exporter.lua` 반영
-- [~] [Python-only | live] P1 라이브 `player_view_adapter.py` zero-drop parity 수정 (`feat/live-zero-drop-adapter`): F2 26개 flat ability 필드(shop/pack 포함, face-down strictly zeroed), F8 `orbital_hand_small`/`big` (`tag_orbital` gate), F6 7개 round/usage 카운터, `game.shop_free` (Lua `G.GAME.shop_free` export + optional adapter read), defaults 갱신 — QA/머지 대기
-- [ ] [Full-stack | core-infer] Zero-Drop P2 잔여 그룹(F4~F26 중 미처리 항목): 감사 ID별로 추적하며 obs version bump + contract tests와 함께 순차 처리 예정
-- [~] [Full-stack | test] WT-Z 계약 테스트 스위트 (commit `2a189e77`, `docs/ZERO_DROP_CONTRACT_NOTES.md`): 워크트리 QA PASS, main 미머지 — v39c 종료 후 머지 대기
+- [x] [Full-stack | core-infer] Zero-Drop P1 F1(Idol/Mail-In/Ancient/Castle face-up gate) 시뮬/추출기 수정 완료 (commit: `64543e8`)
+- [x] [Full-stack | core-infer] Zero-Drop P1 F2/F3/F8(`v10_zero_drop`: joker public ability fields, pack joker functional stats, Orbital Tag `orbital_hand` + RerollBoss obs alignment) 시뮬·인코더 폐쇄 완료 (commits: `4698f02`, `260d46e`; merge: `ab963c5`)
+- [x] [Full-stack | core-infer] Zero-Drop P2 F6/F10(`v11_zero_drop_p2`: round/usage 7 scalars + `last_tarot_planet` 34 one-hot, `GLOBAL=252`) 및 P2 allowlist closure 완료 (commit: `ee8711b`; merge: `2365704`)
+- [x] [Python-only | live] P1 라이브 `player_view_adapter.py` zero-drop parity 수정: F2 26개 flat ability 필드(shop/pack 포함, face-down strictly zeroed), F8 `orbital_hand_small`/`big` (`tag_orbital` gate), F6 7개 round/usage 카운터, `game.shop_free` (Lua `G.GAME.shop_free` export + optional adapter read), defaults 갱신 (commit: `2c3df41`)
+- [x] [Full-stack | test] WT-Z 계약 테스트 스위트 (`docs/ZERO_DROP_CONTRACT_NOTES.md`, commit: `2a189e7`)
 
 ## Wave 4 — 중장기 확장 (after: v39b)
 
+- [x] [Full-stack | live] Win11 양방향 TCP/Lua 버스(`_G.BALATRO_FSD_BUS` SPSC ring, duplex TCP pump), deadlock-free HUD/Agent FSM, Steam 잔존 프로세스/데드 소켓 정리 통합 완료 (commits: `c0d3d4e`, `9d18690`, `6fbc23a`, `60e9503`; merge: `2e2257c`)
 - [ ] [Python-only | live] Tier 2 라이브 PIMC 탐색 (4배속 애니메이션 이내 150~400ms 선택적 롤아웃, 상태 복원 정합성 검증 선행 — PublicView reseed + `RecentAnteRing<3>` 프리미티브 완료: 2035d51) — 차기 실행 큐 4순위
 - [ ] [Full-stack | live] Phase 4 라이브 데이터 경로·통신 아키텍처(확정): BalatroBot v1.5.2 fork 금지·버전 pinned 유지(RPC/기본 UI 제어 위임); 공개 상태(PlayerView) 100%를 자체 초경량 Lua Companion Exporter로 Lua `G` 테이블에서 직접 export(Phase 4 설계 기준선); HTTP polling → persistent localhost TCP NDJSON(event-driven push; fallback: atomic JSON file)을 Phase 4 기본 후보로 채택; full PlayerView snapshot 기반 `verify_sim2sim_diff.py` 자동화
 - [ ] [Python-only | live] 외부 사용자 원클릭 배포·패키징(확정): 전체 repo를 `%AppData%/Balatro/Mods/`에 clone 금지 — 임의 경로 clone + 원클릭 런처가 `mods/BalatroFSD*`만 자동 설치·버전 체크; GitHub Release에 `.pt` + prebuilt Windows `_native.pyd`(PyO3 abi3, `target-cpu=native` 금지, baseline x86-64) + `SHA256SUMS.txt` 동봉; release tag 기반 GitHub Actions(`windows-latest`) 자동 빌드; BalatroBot v1.5.2 호환을 위해 현재 pinned Steamodded(smods)+Lovely 버전 유지
