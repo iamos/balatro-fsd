@@ -96,6 +96,7 @@ class TestRunV41Commands(unittest.TestCase):
         self.assertEqual(_flag_value(extra, "--fdr-ring-cap"), "512")
         self.assertEqual(_flag_value(extra, "--fdr-max-replays"), "4")
         self.assertIn("--pwin-calib-mask-fdr-replay", extra)
+        self.assertEqual(float(_flag_value(extra, "--v41-adapter-lr-mult")), 5.0)
         self.assertEqual(float(_flag_value(extra, "--exit-coef")), 0.0)
         self.assertEqual(float(_flag_value(extra, "--exit-coef-final")), 0.0)
 
@@ -110,8 +111,27 @@ class TestRunV41Commands(unittest.TestCase):
         self.assertEqual(_flag_value(cmd, "--start-segment"), "1")
         self.assertEqual(_flag_value(cmd, "--end-segment"), "10")
         extra = _extra_train_tokens(cmd)
+        self.assertEqual(float(_flag_value(extra, "--v41-adapter-lr-mult")), 5.0)
         self.assertEqual(float(_flag_value(extra, "--exit-coef")), 0.0)
         self.assertEqual(float(_flag_value(extra, "--exit-coef-final")), 0.0)
+
+        cmd_warn = run_v41.build_main_cmd(
+            out_dir="artifacts/v41_test",
+            max_segments=4,
+            neural_gate_mode="warn",
+            python_exe="python3",
+        )
+        self.assertEqual(_flag_value(cmd_warn, "--neural-gate-mode"), "warn")
+        self.assertEqual(_flag_value(cmd_warn, "--end-segment"), "4")
+
+        parser = run_v41.build_parser()
+        parsed_default = parser.parse_args(["--mode", "main"])
+        self.assertIsNone(parsed_default.neural_gate_mode)
+        parsed_warn = parser.parse_args(
+            ["--mode", "main", "--neural-gate-mode", "warn", "--max-segments", "4"]
+        )
+        self.assertEqual(parsed_warn.neural_gate_mode, "warn")
+        self.assertEqual(parsed_warn.max_segments, 4)
 
     def test_all_emitted_flags_accepted_by_real_parsers(self) -> None:
         converge_parser = run_v32a.build_parser()

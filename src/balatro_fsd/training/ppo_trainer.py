@@ -204,6 +204,12 @@ FREEZE_POLICY_ENCODER_ALLOWED_PREFIXES: tuple[str, ...] = tuple(
 _CALIBRATION_RESET_SEED_PWIN = 40_101
 _CALIBRATION_RESET_SEED_AUX = 40_102
 SUBSET_HEAD_PREFIXES: tuple[str, ...] = ("play_scorer.", "disc_scorer.")
+V41_ADAPTER_PARAM_PREFIXES: tuple[str, ...] = (
+    "v41_cls_readout_ln.",
+    "v41_cls_readout_proj.",
+    "new_feat_global_proj.",
+    "new_feat_group_projs.",
+)
 MODULE_DIAG_GROUPS: tuple[str, ...] = (
     "encoder",
     "readout",
@@ -221,13 +227,17 @@ def build_ppo_optimizer(
     skip_lr_mult: float = 1.0,
     skip_weight_decay: float | None = None,
     p_win_lr_mult: float = 1.0,
+    v41_adapter_lr_mult: float = 1.0,
     base_weight_decay: float = 0.0,
 ) -> torch.optim.AdamW:
-    """Create AdamW with optional physics-skip and p_win_calib_head LR/WD groups."""
+    """Create AdamW with optional physics-skip, p_win_calib_head, and V41 adapter LR/WD groups."""
+    split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
+    split_v41_adapter = abs(float(v41_adapter_lr_mult) - 1.0) > 1e-12
     use_split = (
         abs(float(skip_lr_mult) - 1.0) > 1e-12
         or skip_weight_decay is not None
-        or abs(float(p_win_lr_mult) - 1.0) > 1e-12
+        or split_pwin
+        or split_v41_adapter
     )
     fused = device.type in ("mps", "cuda")
     if not use_split:
@@ -240,7 +250,7 @@ def build_ppo_optimizer(
     base_params: list[torch.nn.Parameter] = []
     skip_params: list[torch.nn.Parameter] = []
     pwin_params: list[torch.nn.Parameter] = []
-    split_pwin = abs(float(p_win_lr_mult) - 1.0) > 1e-12
+    v41_adapter_params: list[torch.nn.Parameter] = []
     for name, param in model.named_parameters():
         if not param.requires_grad:
             continue
@@ -248,6 +258,8 @@ def build_ppo_optimizer(
             pwin_params.append(param)
         elif name.startswith(PHYSICS_SKIP_PARAM_PREFIXES):
             skip_params.append(param)
+        elif split_v41_adapter and name.startswith(V41_ADAPTER_PARAM_PREFIXES):
+            v41_adapter_params.append(param)
         else:
             base_params.append(param)
     groups: list[dict[str, Any]] = [
@@ -279,6 +291,15 @@ def build_ppo_optimizer(
                 "lr": float(lr) * float(p_win_lr_mult),
                 "weight_decay": 0.0,
                 "lr_mult": float(p_win_lr_mult),
+            }
+        )
+    if v41_adapter_params:
+        groups.append(
+            {
+                "params": v41_adapter_params,
+                "lr": float(lr) * float(v41_adapter_lr_mult),
+                "weight_decay": float(base_weight_decay),
+                "lr_mult": float(v41_adapter_lr_mult),
             }
         )
     return torch.optim.AdamW(groups, fused=fused)
@@ -5148,6 +5169,7 @@ def run_ppo(
     want_v41_new_feat_init_std = getattr(args, "v41_new_feature_init_std", None)
     p_win_lr_mult = float(getattr(args, "p_win_lr_mult", 1.0) or 1.0)
     skip_lr_mult = float(getattr(args, "skip_lr_mult", 1.0) or 1.0)
+    v41_adapter_lr_mult = float(getattr(args, "v41_adapter_lr_mult", 1.0) or 1.0)
     skip_weight_decay_arg = getattr(args, "skip_weight_decay", None)
     want_separate_skip = bool(
         want_physics_skip
@@ -5526,6 +5548,7 @@ def run_ppo(
         skip_lr_mult=skip_lr_mult,
         skip_weight_decay=skip_weight_decay_arg,
         p_win_lr_mult=p_win_lr_mult,
+        v41_adapter_lr_mult=v41_adapter_lr_mult,
         base_weight_decay=0.0,
     )
     if len(optimizer.param_groups) > 1:

@@ -44,6 +44,7 @@ class TestV41CliAndSegmentWiring(unittest.TestCase):
         self.assertFalse(bool(defaults.use_v41_new_feature_adapter))
         self.assertIsNone(defaults.v41_cls_readout_init_std)
         self.assertIsNone(defaults.v41_new_feature_init_std)
+        self.assertEqual(float(defaults.v41_adapter_lr_mult), 1.0)
         self.assertEqual(int(defaults.physics_summary_version), 1)
 
         enabled = parser.parse_args(
@@ -56,6 +57,8 @@ class TestV41CliAndSegmentWiring(unittest.TestCase):
                 "--use-v41-new-feature-adapter",
                 "--v41-new-feature-init-std",
                 "0.01",
+                "--v41-adapter-lr-mult",
+                "5.0",
                 "--physics-summary-version",
                 "2",
             ]
@@ -64,6 +67,7 @@ class TestV41CliAndSegmentWiring(unittest.TestCase):
         self.assertEqual(float(enabled.v41_cls_readout_init_std), 0.0)
         self.assertTrue(bool(enabled.use_v41_new_feature_adapter))
         self.assertEqual(float(enabled.v41_new_feature_init_std), 0.01)
+        self.assertEqual(float(enabled.v41_adapter_lr_mult), 5.0)
         self.assertEqual(int(enabled.physics_summary_version), 2)
 
     def test_segment_runner_cmd_builders_and_eval_summary(self) -> None:
@@ -384,3 +388,75 @@ class TestEvalCounterfactualDyeProbe(unittest.TestCase):
         self.assertEqual(
             gate["checks"]["new_feature_blocks"]["status"], "not_evaluated"
         )
+
+
+@unittest.skipUnless(HAS_TORCH, "torch+numpy required")
+class TestV41AdapterDifferentialLR(unittest.TestCase):
+    def test_build_ppo_optimizer_splits_v41_adapter_params(self) -> None:
+        from balatro_fsd.training.ppo_trainer import (
+            V41_ADAPTER_PARAM_PREFIXES,
+            build_ppo_optimizer,
+        )
+        from balatro_fsd.training.token_model import BalatroEntityTokenTransformer
+
+        torch.manual_seed(11)
+        model = BalatroEntityTokenTransformer(
+            num_layers=1,
+            d_model=32,
+            nhead=1,
+            dim_feedforward=64,
+            dropout=0.0,
+            obs_version="v11_zero_drop_p2",
+            policy_head_mode="pointer_v1",
+            enable_subset_scorer=True,
+            critic_mode="hl_gauss",
+            critic_num_bins=11,
+            use_bf16_autocast=False,
+            use_v41_cls_readout=True,
+            v41_cls_readout_init_std=0.0,
+            use_v41_new_feature_adapter=True,
+            v41_new_feature_init_std=0.01,
+        )
+        base_lr = 1.5e-6
+
+        # Default 1.0 stays legacy-identical (single param group).
+        opt_legacy = build_ppo_optimizer(
+            model,
+            lr=base_lr,
+            device=torch.device("cpu"),
+            v41_adapter_lr_mult=1.0,
+            base_weight_decay=0.01,
+        )
+        self.assertEqual(len(opt_legacy.param_groups), 1)
+        self.assertAlmostEqual(float(opt_legacy.param_groups[0]["lr"]), base_lr, places=12)
+
+        # 5.0 splits all V41 adapter params into a dedicated 5x LR group.
+        opt_split = build_ppo_optimizer(
+            model,
+            lr=base_lr,
+            device=torch.device("cpu"),
+            v41_adapter_lr_mult=5.0,
+            base_weight_decay=0.01,
+        )
+        self.assertEqual(len(opt_split.param_groups), 2)
+        base_grp, adapter_grp = opt_split.param_groups
+        self.assertAlmostEqual(float(base_grp["lr"]), base_lr, places=12)
+        self.assertAlmostEqual(float(base_grp["lr_mult"]), 1.0, places=12)
+        self.assertAlmostEqual(float(adapter_grp["lr"]), base_lr * 5.0, places=12)
+        self.assertAlmostEqual(float(adapter_grp["lr_mult"]), 5.0, places=12)
+        self.assertAlmostEqual(float(adapter_grp["weight_decay"]), 0.01, places=12)
+
+        expected_adapter_ids = {
+            id(param)
+            for name, param in model.named_parameters()
+            if param.requires_grad and name.startswith(V41_ADAPTER_PARAM_PREFIXES)
+        }
+        actual_adapter_ids = {id(param) for param in adapter_grp["params"]}
+        actual_base_ids = {id(param) for param in base_grp["params"]}
+        self.assertGreater(len(expected_adapter_ids), 0)
+        self.assertEqual(actual_adapter_ids, expected_adapter_ids)
+        self.assertEqual(actual_adapter_ids & actual_base_ids, set())
+        all_trainable_ids = {
+            id(param) for param in model.parameters() if param.requires_grad
+        }
+        self.assertEqual(actual_adapter_ids | actual_base_ids, all_trainable_ids)
