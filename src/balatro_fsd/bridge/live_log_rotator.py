@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
 import threading
 from collections.abc import Callable, Mapping
@@ -64,9 +65,24 @@ RECORD_FIELDS = (
     "est_score",
     "pimc_ms",
     "pimc_status",
+    "infer_ms",
+    "gamestate_rpc_ms",
+    "action_rpc_ms",
+    "step_total_ms",
     "refused_error",
     "held_jokers",
     "result",
+)
+SESSION_START_FIELDS = (
+    "git_sha",
+    "checkpoint",
+    "obs_version",
+    "weights",
+    "device",
+    "state_source",
+    "deck",
+    "stake",
+    "auto_restart",
 )
 
 
@@ -137,11 +153,17 @@ def summarize_state(fields: Mapping[str, Any]) -> dict[str, Any]:
 def normalize_result(result: Any) -> str:
     """Map a terminal outcome (``win``/``loss``/...) to ``WIN`` or ``LOSS``."""
     text = str(result).strip().lower()
-    if text in ("win", "won", "game_won", "victory"):
+    if text in ("win", "won", "game_won", "victory", "run_win"):
         return "WIN"
-    if text in ("loss", "lose", "lost", "game_over", "game_lost", "defeat"):
+    if text in ("loss", "lose", "lost", "game_over", "game_lost", "defeat", "run_loss"):
         return "LOSS"
     return str(result).strip().upper() or "UNKNOWN"
+
+
+def _sanitize_filename_label(value: Any) -> str:
+    text = str(value).strip() if value is not None else ""
+    text = re.sub(r"[^A-Za-z0-9_.-]+", "_", text)
+    return text.strip("._-") or "UNKNOWN"
 
 
 def _default_warn(message: str) -> None:
@@ -166,6 +188,9 @@ class LiveLogRotator:
         pid: int | None = None,
         warn: Callable[[str], None] | None = None,
         timestamp: datetime | None = None,
+        deck: str | None = None,
+        stake: str | None = None,
+        lazy: bool = False,
     ) -> None:
         if int(max_files) < 1:
             raise ValueError("max_files must be >= 1")
@@ -183,22 +208,204 @@ class LiveLogRotator:
         self._enabled = True
         self._closed = False
         self.path: Path | None = None
+        self.deck: str | None = deck
+        self.stake: str | None = stake
+        self._session_metadata: dict[str, Any] = {}
+        self._session_started = False
+        self._header_bytes = 0
+
+        if lazy:
+            return
+        if deck is not None and stake is not None:
+            self.start_run(deck, stake, timestamp=timestamp)
+            return
 
         with self._lock:
-            try:
-                self.log_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                self._warn(
-                    f"cannot create live log directory {self.log_dir}: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-                self._enabled = False
+            if not self._ensure_dir():
                 return
             self._cleanup_before_new_file()
             moment = timestamp if timestamp is not None else datetime.now(UTC)
             if moment.tzinfo is None:
                 moment = moment.replace(tzinfo=UTC)
             self._open_new_file(moment.strftime("%Y%m%d_%H%M%S"))
+
+    def _ensure_dir(self) -> bool:
+        try:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._warn(
+                f"cannot create live log directory {self.log_dir}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            self._enabled = False
+            return False
+        return True
+
+    def set_session_metadata(self, **fields: Any) -> None:
+        """Store session_start header fields for the current/future run files."""
+        with self._lock:
+            checkpoint = fields.get("checkpoint")
+            if isinstance(checkpoint, str) and checkpoint:
+                fields["checkpoint"] = os.path.basename(
+                    checkpoint.replace("\\", "/")
+                )
+            self._session_metadata.update(fields)
+
+    def _session_start_record(self) -> dict[str, Any]:
+        record: dict[str, Any] = {
+            "timestamp": utc_timestamp(),
+            "event": "session_start",
+        }
+        for key in SESSION_START_FIELDS:
+            record[key] = self._session_metadata.get(key)
+        if self.deck is not None:
+            record["deck"] = self.deck
+        if self.stake is not None:
+            record["stake"] = self.stake
+        return _json_safe(record)
+
+    def _write_session_header(self) -> bool:
+        if self._session_started:
+            return False
+        ok = self._write_record(self._session_start_record())
+        if ok:
+            self._session_started = True
+            self._header_bytes = self._size
+        return ok
+
+    def write_session_start(self, **fields: Any) -> bool:
+        """Write/update the once-per-file ``session_start`` header.
+
+        If metadata is supplied after run creation but before any other record
+        has been appended, the header line is rewritten in place so it remains
+        the file's first line with complete metadata.
+        """
+        with self._lock:
+            if fields:
+                self.set_session_metadata(**fields)
+            if not self._enabled or self._closed or self._handle is None:
+                return False
+            if not self._session_started:
+                return self._write_session_header()
+            if self._header_bytes <= 0 or self._size != self._header_bytes:
+                return False
+            record = self._session_start_record()
+            try:
+                line = (
+                    json.dumps(
+                        record,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        allow_nan=False,
+                    )
+                    + "\n"
+                )
+                data = line.encode("utf-8")
+            except (TypeError, ValueError):
+                return False
+            if len(data) > self.max_bytes:
+                return False
+            try:
+                self._handle.seek(0)
+                self._handle.write(line)
+                self._handle.truncate(len(data))
+                self._handle.flush()
+                self._size = len(data)
+                self._header_bytes = len(data)
+                return True
+            except OSError as exc:
+                self._warn(
+                    f"failed to rewrite session header: {type(exc).__name__}: {exc}"
+                )
+                return False
+
+    def _open_run_file(
+        self, deck: str, stake: str, moment: datetime
+    ) -> tuple[Path, Any] | None:
+        safe_deck = _sanitize_filename_label(deck)
+        safe_stake = _sanitize_filename_label(stake)
+        stamp = moment.strftime("%Y%m%d_%H%M%S")
+        base = f"{stamp}-{safe_deck}-{safe_stake}"
+        suffix_index = 1
+        while suffix_index <= 1000:
+            suffix = "" if suffix_index == 1 else f"-{suffix_index}"
+            candidate = self.log_dir / f"{base}{suffix}{LIVE_LOG_SUFFIX}"
+            try:
+                handle = candidate.open("x", encoding="utf-8", newline="\n")
+            except FileExistsError:
+                suffix_index += 1
+                continue
+            except OSError as exc:
+                self._warn(
+                    f"cannot create live log file {candidate.name}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                self._enabled = False
+                return None
+            return candidate, handle
+        self._warn(f"cannot allocate unique live log file for {base}")
+        self._enabled = False
+        return None
+
+    def start_run(
+        self,
+        deck: Any,
+        stake: Any,
+        *,
+        timestamp: datetime | None = None,
+        session_fields: Mapping[str, Any] | None = None,
+    ) -> Path | None:
+        """Close any open run log and open a fresh per-run file with header."""
+        with self._lock:
+            if self._closed:
+                return None
+            self._close_current_handle()
+            self._session_started = False
+            self._header_bytes = 0
+            self._enabled = True
+            if session_fields:
+                self.set_session_metadata(**dict(session_fields))
+            if not self._ensure_dir():
+                return None
+            self._cleanup_before_new_file()
+            moment = timestamp if timestamp is not None else datetime.now(UTC)
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=UTC)
+            opened = self._open_run_file(str(deck), str(stake), moment)
+            if opened is None:
+                self.path = None
+                return None
+            path, handle = opened
+            self.path = path
+            self._handle = handle
+            self._size = 0
+            self.deck = str(deck)
+            self.stake = str(stake)
+            self._write_session_header()
+            return path
+
+    def _close_current_handle(self) -> None:
+        handle = self._handle
+        self._handle = None
+        self._size = 0
+        self._session_started = False
+        self._header_bytes = 0
+        if handle is not None:
+            try:
+                handle.flush()
+                handle.close()
+            except OSError as exc:
+                self._warn(
+                    f"failed to close live log: {type(exc).__name__}: {exc}"
+                )
+
+    def end_run(self) -> None:
+        """Finish the current run file (flush/close) while keeping usable."""
+        with self._lock:
+            if self._closed:
+                return
+            self._close_current_handle()
+            self.path = None
 
     # -- rotation / filesystem helpers -------------------------------------
 
@@ -211,16 +418,23 @@ class LiveLogRotator:
 
     def _list_managed_files(self, active: Path | None) -> list[tuple[Path, int]]:
         entries: list[tuple[Path, int]] = []
-        pattern = f"{LIVE_LOG_PREFIX}*{LIVE_LOG_SUFFIX}"
+        patterns = (
+            f"{LIVE_LOG_PREFIX}*{LIVE_LOG_SUFFIX}",
+            f"????????_??????-*{LIVE_LOG_SUFFIX}",
+        )
+        candidates: dict[str, Path] = {}
         try:
-            candidates = list(self.log_dir.glob(pattern))
+            for pattern in patterns:
+                for entry in self.log_dir.glob(pattern):
+                    candidates[entry.name] = entry
         except OSError as exc:
             self._warn(
                 f"cannot scan live log directory {self.log_dir}: "
                 f"{type(exc).__name__}: {exc}"
             )
             return []
-        for entry in candidates:
+        for name in sorted(candidates):
+            entry = candidates[name]
             try:
                 if not entry.is_file():
                     continue
@@ -352,11 +566,26 @@ class LiveLogRotator:
             "est_score": remaining.pop("est_score", None),
             "pimc_ms": remaining.pop("pimc_ms", None),
             "pimc_status": remaining.pop("pimc_status", None),
+            "infer_ms": remaining.pop("infer_ms", None),
+            "gamestate_rpc_ms": remaining.pop("gamestate_rpc_ms", None),
+            "action_rpc_ms": remaining.pop("action_rpc_ms", None),
+            "step_total_ms": remaining.pop("step_total_ms", None),
             "refused_error": remaining.pop("refused_error", None),
             "held_jokers": summarize_jokers(held_raw),
             "result": remaining.pop("result", None),
         }
         record.update(remaining)
+        for key in ("infer_ms", "gamestate_rpc_ms", "action_rpc_ms", "step_total_ms"):
+            raw_value = record.get(key)
+            if (
+                isinstance(raw_value, (int, float))
+                and not isinstance(raw_value, bool)
+                and math.isfinite(float(raw_value))
+                and float(raw_value) >= 0.0
+            ):
+                record[key] = round(float(raw_value), 2)
+            else:
+                record[key] = None
         return _json_safe(record)
 
     @staticmethod
@@ -467,17 +696,7 @@ class LiveLogRotator:
             if self._closed:
                 return
             self._closed = True
-            handle = self._handle
-            self._handle = None
-            if handle is None:
-                return
-            try:
-                handle.flush()
-                handle.close()
-            except OSError as exc:
-                self._warn(
-                    f"failed to close live log: {type(exc).__name__}: {exc}"
-                )
+            self._close_current_handle()
 
     def __enter__(self) -> LiveLogRotator:
         return self

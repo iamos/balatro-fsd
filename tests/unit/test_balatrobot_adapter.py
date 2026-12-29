@@ -2836,7 +2836,13 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             log_path.unlink()
         stdout = io.StringIO()
         stderr = io.StringIO()
-        with redirect_stdout(stdout), redirect_stderr(stderr):
+        from unittest import mock
+
+        with (
+            redirect_stdout(stdout),
+            redirect_stderr(stderr),
+            mock.patch.object(cli, "ROUND_EVAL_CASH_OUT_SETTLE_S", 0.0),
+        ):
             code = cli.run_agent(
                 [
                     "--checkpoint",
@@ -2878,7 +2884,11 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
             for line in log_path.read_text(encoding="utf-8").splitlines()
             if line.strip()
         ]
-        active_lines = [line for line in lines if line.get("action") is not None]
+        active_lines = [
+            line
+            for line in lines
+            if line.get("action") is not None and not line.get("terminal")
+        ]
         self.assertGreaterEqual(len(active_lines), 5)
         for line in active_lines:
             for key in (
@@ -3467,7 +3477,7 @@ class MockJsonRpcEndToEndTest(unittest.TestCase):
         states = [
             _base_gamestate(state="BLIND_SELECT", blinds=_blinds(small_status="SELECT")),
             _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
-            _base_gamestate(state="GAME_OVER", blinds=_blinds(small_status="CURRENT")),
+            _base_gamestate(state="GAME_WON", blinds=_blinds(small_status="CURRENT")),
         ]
         states[2]["won"] = True
         idx_box = {"i": 0, "in_menu": False}

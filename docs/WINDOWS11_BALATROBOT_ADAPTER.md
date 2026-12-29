@@ -413,7 +413,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `--dump-gamestate <json>` | 없음 | 원본 `gamestate` JSON 1회 저장 후 종료 |
 | `--dry-run` | 꺼짐 | 실제 액션 RPC 없이 선택 액션/지연시간(ms)만 출력 |
 | `--log-jsonl <path>` | 없음 | 타임스탬프/상태 요약/액션/추론 ms/RPC ms JSONL 기록 (명시 시 자동 회전 로거는 비활성) |
-| `--auto-log-rotate` / `--no-auto-log-rotate` | 켜짐 | `--log-jsonl` 미지정 시 `artifacts/live_logs/live_run_YYYYMMDD_HHMMSS_<pid>.jsonl`에 스텝/거부/최종 WIN-LOSS JSONL 자동 기록·회전(파일 20개, 총 50MB 상한, 오래된 파일부터 삭제; Zero-Shell `launch_agent.vbs`도 기본 전달) |
+| `--auto-log-rotate` / `--no-auto-log-rotate` | 켜짐 | `--log-jsonl` 미지정 시 `artifacts/live_logs/YYYYMMDD_HHMMSS-{deck}-{stake}.jsonl`(같은 초 충돌 시 `-2`, `-3` 접미사)에 런(게임)별로 스텝/거부/최종 WIN-LOSS JSONL 자동 기록·회전(파일 20개, 총 50MB 상한, 오래된 파일부터 삭제; Zero-Shell `launch_agent.vbs`도 기본 전달). 첫 줄은 `event="session_start"` 헤더(`git_sha`, basename `checkpoint`, `obs_version`, `weights`, `device`, `state_source`, `deck`, `stake`, `auto_restart`)이며 첫 gamestate에서 deck/stake가 확인될 때 lazy 생성됩니다. 런 종료 또는 새 런(`ante=1`,`round=0`) 시작 시 파일을 닫고 다음 런은 새 파일을 엽니다. |
 | `--state-source {balatrobot,exporter}` | `balatrobot` | 공개 상태 소스: BalatroBot `gamestate` RPC 또는 `BalatroFSD_Exporter` loopback PlayerView NDJSON/atomic JSON. 제어 RPC는 항상 BalatroBot |
 | `--exporter-host <host>` | `127.0.0.1` | exporter receiver loopback host |
 | `--exporter-port <port>` | `47830` | exporter receiver loopback TCP port |
@@ -523,8 +523,19 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
   거부, Windows OpenProcess 권한 오류는 살아있는 것으로 보수 처리).
 - JSONL 레코드에는 `timestamp`, `step`, `state` 요약(`phase`, `ante`, `round`,
   `dollars`, `hands_left`, `discards_left`, 손/조커/소모품/상점/팩 수), `action`,
-  `method`, `params`, `inference_ms`, `rpc_ms`(총 RPC), `gamestate_rpc_ms`,
-  `action_rpc_ms`, `dry_run`, `fallback`, `p_win`이 기록됩니다.
+  `method`, `params`, `inference_ms`, `rpc_ms`(총 RPC), `infer_ms`,
+  `gamestate_rpc_ms`, `action_rpc_ms`, `step_total_ms`(2자리 반올림, 미측정 `null`),
+  `dry_run`, `fallback`, `p_win`이 기록됩니다.
+- CashOut은 exporter 상태 소스에서 `PlayerView.round_eval_ready`가 제공되면 그 값이
+  `true`일 때만 허용하고, raw BalatroBot fallback에서는 `ROUND_EVAL` 진입 후 0.8초
+  이상 안정적으로 유지된 경우에만 전송합니다. 같은 `(ante, round)`에서 CashOut RPC가
+  타임아웃 등 모호한 결과를 낸 경우 요청이 전송되었을 가능성을 보수적으로 간주해 해당
+  `round_eval`을 벗어나거나 새 라운드가 시작될 때까지 중복 CashOut을 보내지 않습니다.
+- Ante 8 보스 실패는 raw `G.GAME.won=true`를 가지므로 `GAME_OVER`의 raw `won`을
+  승리로 신뢰하지 않습니다. Exporter `run.won`/`win_verified`는 실제 승리(활성 중
+  확인된 승리 또는 Endless ante≥9)만 노출하고, `GAME_OVER`+raw `won=true`는
+  `RUN_LOSS`/`LOSS`로 분류합니다. (모델 `p_win` 보정은 `crates/balatro-infer`의
+  true-win latch 및 재학습이 필요한 별도 후속 작업입니다.)
 
 ---
 
@@ -618,7 +629,7 @@ PYTHONPATH=src python scripts/run_balatrobot_agent.py \
 | `can_select_blind` / `can_skip_blind` | `blind_select` / (`blind_select`이고 `blind_on_deck != "Boss"`). |
 | `can_play_hand` / `can_discard` | `selecting_hand` + 손패 존재 + `hands_left>0` / `discards_left>0`. |
 | `forced_hand_indices` | `forced_selection=true`인 hand index. |
-| `can_cash_out` | `phase == round_eval`. |
+| `can_cash_out` | `phase == round_eval` (exporter PlayerView에 `round_eval_ready`가 있으면 `true`일 때만; raw BalatroBot은 phase-only이며 agent가 0.8s settle/읽기 가드 적용). |
 | `can_reroll` | `phase == shop` + `reroll_cost <= dollars - bankrupt_at`. |
 | `can_next_round` | `phase == shop`. |
 | `buyable_shop_indices` | `phase == shop` + 가격 <= spendable + (Joker 슬롯 여유 / 소모품 슬롯 여유). |

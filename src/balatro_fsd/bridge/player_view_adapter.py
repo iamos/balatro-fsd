@@ -750,7 +750,12 @@ def _edition_arithmetic(card: Mapping[str, Any]) -> tuple[float, float, float]:
     return EDITION_ARITHMETIC_BONUS.get(edition.strip().lower(), (0.0, 0.0, 1.0))
 
 
-def _joker_functional_stats(card: Mapping[str, Any]) -> tuple[float, float, float, bool, float]:
+def _joker_functional_stats(
+    card: Mapping[str, Any],
+    *,
+    phase: Any = None,
+    hands_left: Any = None,
+) -> tuple[float, float, float, bool, float]:
     key = _to_str(card.get("key"), "")
     if _set_for_key(key) != "Joker":
         return (0.0, 0.0, 0.0, False, 0.0)
@@ -769,6 +774,15 @@ def _joker_functional_stats(card: Mapping[str, Any]) -> tuple[float, float, floa
             xm_val = _to_float(xm, 0.0)
             if xm_val > 1.0:
                 x_mult_val = max(x_mult_val, xm_val)
+    if key == "j_acrobat":
+        # Public scalar ability.extra=3 is Acrobat's last-hand xMult, active
+        # only while selecting a hand with hands_left <= 1; otherwise neutral.
+        acrobat_active = (
+            _to_str(phase, "") == "selecting_hand"
+            and hands_left is not None
+            and max(0, _to_int(hands_left, 0)) <= 1
+        )
+        x_mult_val = 3.0 if acrobat_active else 1.0
     ed_chips, ed_mult, ed_x = _edition_arithmetic(card)
     chips_val += ed_chips
     mult_val += ed_mult
@@ -855,7 +869,13 @@ def _translate_hand_card(card: Mapping[str, Any], index: int) -> dict[str, Any]:
     }
 
 
-def _translate_joker(card: Mapping[str, Any], index: int) -> dict[str, Any]:
+def _translate_joker(
+    card: Mapping[str, Any],
+    index: int,
+    *,
+    phase: Any = None,
+    hands_left: Any = None,
+) -> dict[str, Any]:
     if _is_hidden_card(card):
         return {
             "index": index,
@@ -878,7 +898,7 @@ def _translate_joker(card: Mapping[str, Any], index: int) -> dict[str, Any]:
     key = _to_str(card.get("key"), "")
     stickers = _sticker_fields(card)
     chips_val, mult_val, x_mult_val, is_scaling, scaling_counter = (
-        _joker_functional_stats(card)
+        _joker_functional_stats(card, phase=phase, hands_left=hands_left)
     )
     return {
         "index": index,
@@ -1169,6 +1189,8 @@ class PlayerViewAdapter:
         run = _as_mapping(view.get("run"))
         game = _as_mapping(view.get("game"))
         cr = _as_mapping(view.get("current_round"))
+        phase_view = _to_str(view.get("phase"), "game_over")
+        hands_left_view = max(0, _to_int(cr.get("hands_left"), 0))
         blind_raw = view.get("blind")
         blind_map = blind_raw if isinstance(blind_raw, Mapping) else None
         blinds = _as_mapping(view.get("blinds"))
@@ -1185,7 +1207,12 @@ class PlayerViewAdapter:
             for i, card in enumerate(hand_raw)
         ]
         jokers = [
-            _translate_joker(_as_mapping(card), i)
+            _translate_joker(
+                _as_mapping(card),
+                i,
+                phase=phase_view,
+                hands_left=hands_left_view,
+            )
             for i, card in enumerate(jokers_raw)
         ]
         consumables = [
@@ -1310,13 +1337,20 @@ class PlayerViewAdapter:
         blind_on_deck = game.get("blind_on_deck")
         last_tarot_planet = game.get("last_tarot_planet")
 
+        raw_won = _to_bool(run.get("won"), False)
+        if phase_view == "game_over":
+            # Only an explicitly verified genuine win may surface as won on
+            # game_over; raw G.GAME.won is also true on an Ante-8 boss loss.
+            won = raw_won and _to_bool(view.get("win_verified"), False)
+        else:
+            won = raw_won
         return {
             "schema_version": SCHEMA_VERSION,
-            "phase": _to_str(view.get("phase"), "game_over"),
+            "phase": phase_view,
             "ante": max(1, _to_int(game.get("ante"), 1)),
             "round": max(0, _to_int(game.get("round"), 0)),
             "stake": stake,
-            "won": _to_bool(run.get("won"), False),
+            "won": won,
             "dollars": _round_i64(game.get("dollars"), 0),
             "interest_cap": _round_i64(game.get("interest_cap"), 25),
             "reroll_cost": _round_i64(cr.get("reroll_cost"), 5),
@@ -1463,6 +1497,8 @@ class PlayerViewAdapter:
             and snapshot["discards_left"] > 0
         )
         can_cash_out = phase == "round_eval"
+        if can_cash_out and "round_eval_ready" in view:
+            can_cash_out = _to_bool(view.get("round_eval_ready"), False)
         free_rerolls = _to_int(snapshot.get("free_rerolls"), 0)
         can_reroll = phase == "shop" and (
             free_rerolls > 0 or spend_ok(_to_int(snapshot.get("reroll_cost"), 5))

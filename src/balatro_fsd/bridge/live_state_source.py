@@ -263,15 +263,27 @@ def exporter_view_to_gamestate(
 
     This is not a BalatroBot RPC payload and contains no hidden fields; it only
     carries the public phase/terminal status needed by existing loop guards.
+
+    On ``game_over`` the raw ``run.won`` flag is not sufficient: vanilla/jackdaw
+    sets ``G.GAME.won`` for the boss of exactly ``win_ante`` before checking
+    game over, so an Ante-8 boss loss also carries ``won=true``. Only an
+    explicitly verified genuine win side-channel (``win_verified`` emitted by
+    the current exporter) maps ``game_over`` to ``GAME_WON``; raw/legacy views
+    without it are treated as ``GAME_OVER``.
     """
     phase = str(view.get("phase") or snapshot.get("phase") or "game_over")
     run = view.get("run")
-    won = bool(snapshot.get("won"))
-    if phase == "game_over" and isinstance(run, Mapping) and "won" in run:
-        won = bool(run.get("won"))
+    raw_won = bool(snapshot.get("won"))
+    if isinstance(run, Mapping) and "won" in run:
+        raw_won = bool(run.get("won"))
     if phase == "game_over":
+        win_verified = view.get("win_verified")
+        if win_verified is None:
+            win_verified = view.get("won_verified")
+        won = raw_won and win_verified is True
         state = "GAME_WON" if won else "GAME_OVER"
     else:
+        won = raw_won
         state = _EXPORTER_RAW_STATES.get(phase, phase.upper())
     return {"state": state, "phase": phase, "won": won}
 

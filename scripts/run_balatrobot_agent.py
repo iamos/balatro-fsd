@@ -19,6 +19,7 @@ import errno
 import json
 import math
 import os
+import subprocess
 import sys
 import time
 import traceback
@@ -75,6 +76,13 @@ ACTION_TRANSPORT_RECOVERY_MAX_ATTEMPTS = 3
 ACTION_TRANSPORT_RECOVERY_INTERVAL_S = 0.5
 TRANSIENT_UI_RETRY_MAX_RETRIES = 2
 TRANSIENT_UI_RETRY_WAIT_MS = 200.0
+ROUND_EVAL_CASH_OUT_SETTLE_S = 0.8
+JSONL_TIMING_FIELDS = (
+    "infer_ms",
+    "gamestate_rpc_ms",
+    "action_rpc_ms",
+    "step_total_ms",
+)
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -617,11 +625,83 @@ def _utc_now() -> str:
 def _append_jsonl(path: str | None, record: dict[str, Any]) -> None:
     if not path:
         return
+    for field in JSONL_TIMING_FIELDS:
+        record.setdefault(field, None)
     out = Path(path)
     if out.parent and not out.parent.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _repo_git_sha() -> str:
+    """Return current repo HEAD SHA for session_start headers; never raise."""
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        sha = proc.stdout.strip()
+        if proc.returncode == 0 and sha:
+            return sha
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _rounded_ms_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
+    return round(_safe_nonneg_ms(value), 2)
+
+
+def _elapsed_ms(t0: float) -> float:
+    return (time.perf_counter() - t0) * 1000.0
+
+
+def choose_joker_reorder_plan(
+    native_plan: Mapping[str, Any] | None,
+    arithmetic_plan: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Choose the native solver's improved plan over arithmetic tie-breaks.
+
+    The native solver is the authoritative physics score/order path. The public
+    arithmetic planner is only used when it improves ordering beyond the native
+    plan (or when native is unavailable/no-op). If the native solver reports a
+    score-improving reorder, it is never overridden by an arithmetic plan whose
+    only justification is a canonical/tie-break order.
+    """
+    native = dict(native_plan) if isinstance(native_plan, Mapping) else {}
+    arithmetic = dict(arithmetic_plan) if isinstance(arithmetic_plan, Mapping) else {}
+    native_available = bool(native.get("available"))
+    arithmetic_available = bool(arithmetic.get("available"))
+    native_should = bool(native.get("should_rearrange"))
+    arithmetic_should = bool(arithmetic.get("should_rearrange"))
+    native_improved = bool(native.get("improved")) or (
+        float(native.get("after_score") or 0.0)
+        > float(native.get("before_score") or 0.0) + 1e-9
+    )
+    if native_available and native_should and native_improved:
+        if (
+            arithmetic_available
+            and arithmetic_should
+            and list(arithmetic.get("target_order") or [])
+            == list(native.get("target_order") or [])
+        ):
+            return arithmetic
+        return native
+    if arithmetic_available and arithmetic_should:
+        return arithmetic
+    if native_available:
+        return native
+    if arithmetic_available:
+        return arithmetic
+    return native
 
 
 MAX_LIVE_PIMC_PLAYER_VIEW_BYTES = 4 * 1024 * 1024
@@ -1934,6 +2014,16 @@ def _run_agent_locked(
     last_round = 0
     run_active = False
     run_win_logged = False
+    verified_win_latched = False
+    round_eval_since: float | None = None
+    round_eval_key: tuple[int, int] | None = None
+    cash_out_sent_keys: set[tuple[int, int]] = set()
+    live_log_run_open = False
+    log_run_deck: str | None = None
+    log_run_stake: str | None = None
+    log_seen_progress = False
+    log_prev_is_start: bool | None = None
+    log_last_phase: str | None = None
     consecutive_action_recovery_failures = 0
     startup_transition_attempted = False
     repeat_last_run = bool(getattr(args, "repeat_last_run", False))
@@ -2520,7 +2610,21 @@ def _run_agent_locked(
         try:
             from balatro_fsd.bridge.live_log_rotator import LiveLogRotator
 
-            live_log = LiveLogRotator()
+            live_log = LiveLogRotator(lazy=True)
+            checkpoint_name = Path(
+                str(getattr(args, "checkpoint", "") or "").replace("\\", "/")
+            ).name
+            live_log.set_session_metadata(
+                git_sha=_repo_git_sha(),
+                checkpoint=checkpoint_name,
+                obs_version=str(getattr(policy, "obs_version", "")),
+                weights="ema" if getattr(policy, "used_ema", False) else "online",
+                device=str(resolved_device),
+                state_source=str(getattr(args, "state_source", "balatrobot")),
+                deck=str(args.deck),
+                stake=str(args.stake),
+                auto_restart=bool(args.auto_restart),
+            )
         except Exception as exc:
             print(
                 f"[balatrobot] auto live log init failed (non-fatal): "
@@ -2529,6 +2633,105 @@ def _run_agent_locked(
                 flush=True,
             )
             live_log = None
+
+    def _end_live_log_run() -> None:
+        nonlocal live_log_run_open, log_run_deck, log_run_stake
+        nonlocal log_seen_progress, log_prev_is_start, log_last_phase
+        if live_log is not None and live_log_run_open:
+            try:
+                live_log.end_run()
+            except Exception as exc:
+                print(
+                    f"[balatrobot] live log end_run failed (non-fatal): "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        live_log_run_open = False
+        log_run_deck = None
+        log_run_stake = None
+        log_seen_progress = False
+        log_prev_is_start = None
+        log_last_phase = None
+
+    def _ensure_live_log_run(
+        snapshot: Mapping[str, Any],
+        *,
+        phase_now: str,
+        deck_norm: str | None,
+        stake_norm: str | None,
+    ) -> None:
+        nonlocal live_log_run_open, log_run_deck, log_run_stake
+        nonlocal log_seen_progress, log_prev_is_start, log_last_phase
+        if live_log is None or phase_now == "game_over":
+            return
+        if not deck_norm or not stake_norm:
+            return
+        try:
+            ante_num = int(snapshot.get("ante") or 1)
+        except (TypeError, ValueError):
+            ante_num = 1
+        try:
+            round_num = int(snapshot.get("round") or 0)
+        except (TypeError, ValueError):
+            round_num = 0
+        is_run_start = ante_num == 1 and round_num == 0
+
+        def _open_new() -> None:
+            nonlocal live_log_run_open, log_run_deck, log_run_stake
+            nonlocal log_seen_progress, log_prev_is_start, log_last_phase
+            path = None
+            try:
+                path = live_log.start_run(deck_norm, stake_norm)
+            except Exception as exc:
+                print(
+                    f"[balatrobot] live log start_run failed (non-fatal): "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if path is None:
+                live_log_run_open = False
+                return
+            live_log_run_open = True
+            log_run_deck = deck_norm
+            log_run_stake = stake_norm
+            log_seen_progress = (
+                not is_run_start
+                or phase_now not in ("", "blind_select")
+            )
+            log_prev_is_start = is_run_start
+            log_last_phase = phase_now
+
+        if not live_log_run_open:
+            _open_new()
+            return
+
+        identity_changed = (
+            deck_norm != log_run_deck or stake_norm != log_run_stake
+        )
+        phase_restart_into_start = (
+            is_run_start
+            and log_prev_is_start is True
+            and log_seen_progress
+            and phase_now == "blind_select"
+            and log_last_phase not in (None, "blind_select")
+        )
+        new_run_start = (
+            is_run_start
+            and log_prev_is_start is False
+            and log_seen_progress
+        ) or phase_restart_into_start
+        if (identity_changed and log_seen_progress) or new_run_start:
+            with contextlib.suppress(Exception):
+                live_log.end_run()
+            live_log_run_open = False
+            _open_new()
+            return
+        if not is_run_start or phase_now not in ("", "blind_select"):
+            log_seen_progress = True
+        log_prev_is_start = is_run_start
+        log_last_phase = phase_now
 
     def _live_log_step_fields(
         *,
@@ -2540,6 +2743,10 @@ def _run_agent_locked(
         est_score: Any,
         pimc_ms: Any,
         pimc_status: Any,
+        infer_ms: Any = None,
+        gamestate_rpc_ms: Any = None,
+        action_rpc_ms: Any = None,
+        step_total_ms: Any = None,
     ) -> dict[str, Any]:
         snap = snapshot or {}
         summ = summary or {}
@@ -2560,6 +2767,10 @@ def _run_agent_locked(
             if live_pimc_enabled
             else 0.0,
             "pimc_status": str(pimc_status) if live_pimc_enabled else "-",
+            "infer_ms": _rounded_ms_or_none(infer_ms),
+            "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
+            "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
+            "step_total_ms": _rounded_ms_or_none(step_total_ms),
             "held_jokers": snap.get("jokers"),
             "hands_left": summ.get("hands_left"),
             "discards_left": summ.get("discards_left"),
@@ -2586,6 +2797,7 @@ def _run_agent_locked(
             _refresh_lock(now_loop)
 
             step += 1
+            t_step0 = time.perf_counter()
             state_sample = None
             t_gs0 = time.perf_counter()
             pre_snapshot: dict[str, Any] | None = None
@@ -2877,6 +3089,13 @@ def _run_agent_locked(
                 break
 
             _observe_run_identity_and_cancel(snapshot, step=step, raw_state=raw_state)
+            log_deck_norm, log_stake_norm = run_identity_from_snapshot(snapshot)
+            _ensure_live_log_run(
+                snapshot,
+                phase_now=str(snapshot.get("phase") or ""),
+                deck_norm=log_deck_norm,
+                stake_norm=log_stake_norm,
+            )
 
             if snapshot.get("phase") == "pack_opening" and not snapshot_has_pack_cards(snapshot):
                 pack_wait_s = float(args.pack_wait_s)
@@ -3005,7 +3224,85 @@ def _run_agent_locked(
             last_phase = str(summary.get("phase") or "-")
             last_ante = int(summary.get("ante") or 1)
             last_round = int(summary.get("round") or 0)
-            terminal_outcome = terminal_outcome_for_gamestate(gamestate, snapshot)
+            phase_now = str(snapshot.get("phase") or "")
+            snapshot_won = bool(snapshot.get("won"))
+            if phase_now != "game_over":
+                if not run_active:
+                    run_win_logged = False
+                    verified_win_latched = False
+                if snapshot_won or last_ante >= 9:
+                    verified_win_latched = True
+            elif snapshot_won and last_ante >= 9:
+                verified_win_latched = True
+            terminal_outcome = terminal_outcome_for_gamestate(
+                gamestate, snapshot, verified_win=verified_win_latched
+            )
+
+            now_round_eval = time.monotonic()
+            if phase_now == "round_eval":
+                cash_key = (last_ante, last_round)
+                if round_eval_key != cash_key or round_eval_since is None:
+                    round_eval_key = cash_key
+                    round_eval_since = now_round_eval
+            else:
+                round_eval_key = None
+                round_eval_since = None
+                cash_out_sent_keys.clear()
+            exporter_round_eval_ready: bool | None = None
+            if state_sample is not None:
+                sample_view = getattr(state_sample, "player_view", None)
+                if isinstance(sample_view, Mapping) and "round_eval_ready" in sample_view:
+                    exporter_round_eval_ready = bool(
+                        sample_view.get("round_eval_ready")
+                    )
+            if phase_now == "round_eval":
+                cash_block_reason: str | None = None
+                cash_key = (last_ante, last_round)
+                if cash_key in cash_out_sent_keys:
+                    cash_block_reason = "cash_out_already_sent"
+                elif exporter_round_eval_ready is not None:
+                    if not exporter_round_eval_ready:
+                        cash_block_reason = "round_eval_not_ready"
+                else:
+                    settle_elapsed = (
+                        now_round_eval - round_eval_since
+                        if round_eval_since is not None
+                        else 0.0
+                    )
+                    if settle_elapsed < ROUND_EVAL_CASH_OUT_SETTLE_S:
+                        cash_block_reason = "round_eval_settle_wait"
+                if cash_block_reason is not None:
+                    _append_jsonl(
+                        args.log_jsonl,
+                        {
+                            "timestamp": _utc_now(),
+                            "step": step,
+                            "state": summary,
+                            "action": None,
+                            "wait": cash_block_reason,
+                            "phase": "round_eval",
+                            "ante": last_ante,
+                            "round": last_round,
+                            "exporter_round_eval_ready": exporter_round_eval_ready,
+                            "infer_ms": None,
+                            "gamestate_rpc_ms": _rounded_ms_or_none(
+                                gamestate_rpc_ms
+                            ),
+                            "action_rpc_ms": None,
+                            "step_total_ms": _rounded_ms_or_none(
+                                _elapsed_ms(t_step0)
+                            ),
+                        },
+                    )
+                    if args.dry_run:
+                        break
+                    if args.mode == "auto":
+                        time.sleep(
+                            _auto_poll_interval(args.delay_ms / 1000.0)
+                        )
+                    elif args.delay_ms > 0:
+                        time.sleep(args.delay_ms / 1000.0)
+                    continue
             in_post_start_cooldown = transition_state.in_post_start_cooldown()
             if in_post_start_cooldown and (
                 terminal_outcome is not None
@@ -3108,15 +3405,24 @@ def _run_agent_locked(
                                 "timestamp": _utc_now(),
                                 "step": step,
                                 "state": summary,
-                                "action": None,
+                                "action": last_action,
                                 "inference_ms": 0.0,
                                 "probe_ms": 0.0,
                                 "subset_ms": 0.0,
                                 "model_ms": 0.0,
                                 "rpc_ms": round(gamestate_rpc_ms, 3),
+                                "infer_ms": None,
+                                "gamestate_rpc_ms": _rounded_ms_or_none(
+                                    gamestate_rpc_ms
+                                ),
+                                "action_rpc_ms": None,
+                                "step_total_ms": _rounded_ms_or_none(
+                                    _elapsed_ms(t_step0)
+                                ),
                                 "dry_run": bool(args.dry_run),
                                 "terminal": True,
                                 "outcome": run_outcome,
+                                "result": "WIN" if run_outcome == "win" else "LOSS",
                                 "wins": wins,
                                 "losses": losses,
                                 "last_deck": last_deck,
@@ -3142,8 +3448,13 @@ def _run_agent_locked(
                                     est_score=last_est_score,
                                     pimc_ms=last_pimc_ms,
                                     pimc_status=last_pimc_status,
+                                    infer_ms=None,
+                                    gamestate_rpc_ms=gamestate_rpc_ms,
+                                    action_rpc_ms=None,
+                                    step_total_ms=_elapsed_ms(t_step0),
                                 ),
                             )
+                _end_live_log_run()
                 run_active = False
                 _sync_hud_control()
                 if args.dry_run:
@@ -3268,8 +3579,6 @@ def _run_agent_locked(
                 _sleep_with_heartbeat(wait_s)
                 continue
 
-            if not run_active:
-                run_win_logged = False
             # Ante 8 Boss cleared -> Endless (Ante 9+) instead of GAME_WON:
             # record exactly one WIN outcome for this run, preserving normal
             # GAME_WON handling when Endless is not entered.
@@ -3300,10 +3609,15 @@ def _run_agent_locked(
                         "subset_ms": round(float(last_subset_ms), 3),
                         "model_ms": round(float(last_model_ms), 3),
                         "rpc_ms": round(gamestate_rpc_ms, 3),
+                        "infer_ms": None,
+                        "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
+                        "action_rpc_ms": None,
+                        "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                         "dry_run": bool(args.dry_run),
                         "terminal": False,
                         "endless_win": True,
                         "outcome": "win",
+                        "result": "WIN",
                         "wins": wins,
                         "losses": losses,
                         "last_deck": last_deck,
@@ -3328,6 +3642,10 @@ def _run_agent_locked(
                             est_score=last_est_score,
                             pimc_ms=last_pimc_ms,
                             pimc_status=last_pimc_status,
+                            infer_ms=None,
+                            gamestate_rpc_ms=gamestate_rpc_ms,
+                            action_rpc_ms=None,
+                            step_total_ms=_elapsed_ms(t_step0),
                         ),
                     )
 
@@ -3423,6 +3741,7 @@ def _run_agent_locked(
                     f"[balatrobot] inference failed: {type(exc).__name__}: {exc}",
                     file=sys.stderr,
                 )
+                inference_error_elapsed_ms = _elapsed_ms(t_inf0)
                 inference_error_record = {
                     "timestamp": _utc_now(),
                     "step": step,
@@ -3432,6 +3751,10 @@ def _run_agent_locked(
                     "subset_ms": round(subset_ms, 3),
                     "model_ms": round(model_ms, 3),
                     "rpc_ms": round(gamestate_rpc_ms, 3),
+                    "infer_ms": _rounded_ms_or_none(inference_error_elapsed_ms),
+                    "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
+                    "action_rpc_ms": None,
+                    "step_total_ms": _rounded_ms_or_none(_elapsed_ms(t_step0)),
                 }
                 if live_pimc_enabled:
                     inference_error_record["pimc_ms"] = round(pimc_ms, 3)
@@ -3449,6 +3772,10 @@ def _run_agent_locked(
                             est_score=None,
                             pimc_ms=pimc_ms,
                             pimc_status=pimc_status,
+                            infer_ms=inference_error_elapsed_ms,
+                            gamestate_rpc_ms=gamestate_rpc_ms,
+                            action_rpc_ms=None,
+                            step_total_ms=_elapsed_ms(t_step0),
                         ),
                     )
                 exit_code = 1
@@ -3528,6 +3855,14 @@ def _run_agent_locked(
                             "subset_ms": round(subset_ms, 3),
                             "model_ms": round(model_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
+                            "infer_ms": _rounded_ms_or_none(inference_ms),
+                            "gamestate_rpc_ms": _rounded_ms_or_none(
+                                gamestate_rpc_ms
+                            ),
+                            "action_rpc_ms": None,
+                            "step_total_ms": _rounded_ms_or_none(
+                                _elapsed_ms(t_step0)
+                            ),
                             "dry_run": bool(args.dry_run),
                             "error": note,
                             "ui_retry": no_action_ui_retry,
@@ -3553,6 +3888,10 @@ def _run_agent_locked(
                                 est_score=decision.expected_score,
                                 pimc_ms=pimc_ms,
                                 pimc_status=pimc_status,
+                                infer_ms=inference_ms,
+                                gamestate_rpc_ms=gamestate_rpc_ms,
+                                action_rpc_ms=None,
+                                step_total_ms=_elapsed_ms(t_step0),
                             ),
                         )
                     pending_ui_retry = None
@@ -3569,14 +3908,9 @@ def _run_agent_locked(
                     if not reordered_this_state:
                         native_reorder_plan = compute_joker_reorder(snapshot)
                         arithmetic_reorder_plan = compute_arithmetic_joker_reorder(snapshot)
-                        joker_reorder_plan = native_reorder_plan
-                        if bool(arithmetic_reorder_plan.get("available")):
-                            if bool(arithmetic_reorder_plan.get("should_rearrange")):
-                                # Prefer canonical public-arithmetic +Chips -> +Mult -> xMult
-                                # ordering when dynamic public values are available.
-                                joker_reorder_plan = arithmetic_reorder_plan
-                            elif not bool(native_reorder_plan.get("available")):
-                                joker_reorder_plan = arithmetic_reorder_plan
+                        joker_reorder_plan = choose_joker_reorder_plan(
+                            native_reorder_plan, arithmetic_reorder_plan
+                        )
                         if not bool(joker_reorder_plan.get("available")):
                             joker_reorder_stats["joker_reorders_failed"] += 1
                             if joker_reorder_plan.get("error"):
@@ -3698,8 +4032,14 @@ def _run_agent_locked(
                             "subset_ms": round(subset_ms, 3),
                             "model_ms": round(model_ms, 3),
                             "rpc_ms": round(gamestate_rpc_ms, 3),
-                            "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
+                            "gamestate_rpc_ms": _rounded_ms_or_none(
+                                gamestate_rpc_ms
+                            ),
                             "action_rpc_ms": 0.0,
+                            "infer_ms": _rounded_ms_or_none(inference_ms),
+                            "step_total_ms": _rounded_ms_or_none(
+                                _elapsed_ms(t_step0)
+                            ),
                             "dry_run": True,
                             "fallback": used_fallback,
                             "fallback_note": note,
@@ -3727,6 +4067,10 @@ def _run_agent_locked(
                                 est_score=decision.expected_score,
                                 pimc_ms=pimc_ms,
                                 pimc_status=pimc_status,
+                                infer_ms=inference_ms,
+                                gamestate_rpc_ms=gamestate_rpc_ms,
+                                action_rpc_ms=0.0,
+                                step_total_ms=_elapsed_ms(t_step0),
                             )
                         )
                     print("[balatrobot] dry-run complete; no action RPC sent.")
@@ -3767,6 +4111,8 @@ def _run_agent_locked(
                     while True:
                         call_attempt = ui_retry_retries_used + 1
                         try:
+                            if cmd.method == "cash_out":
+                                cash_out_sent_keys.add((last_ante, last_round))
                             pack_skip_timeout = _pack_skip_call_timeout_s(
                                 client,
                                 cmd.method,
@@ -3781,6 +4127,13 @@ def _run_agent_locked(
                                 client.call(cmd.method, cmd.params)
                         except BalatroBotRPCError as exc:
                             ui_class = classify_transient_ui_error(exc)
+                            if cmd.method == "cash_out" and (
+                                ui_class is not None
+                                or (exc.error_name or "").strip().upper()
+                                in {"BAD_REQUEST", "INVALID_STATE", "NOT_ALLOWED"}
+                                or exc.code in {-32001, -32002, -32003}
+                            ):
+                                cash_out_sent_keys.discard((last_ante, last_round))
                             if ui_class is not None:
                                 ui_retry_error_class = ui_class
                                 ui_retry_last_error = f"{type(exc).__name__}: {exc}"
@@ -3990,8 +4343,12 @@ def _run_agent_locked(
                         "subset_ms": round(subset_ms, 3),
                         "model_ms": round(model_ms, 3),
                         "rpc_ms": round(total_rpc_ms, 3),
-                        "gamestate_rpc_ms": round(gamestate_rpc_ms, 3),
-                        "action_rpc_ms": round(action_rpc_ms, 3),
+                        "gamestate_rpc_ms": _rounded_ms_or_none(gamestate_rpc_ms),
+                        "action_rpc_ms": _rounded_ms_or_none(action_rpc_ms),
+                        "infer_ms": _rounded_ms_or_none(inference_ms),
+                        "step_total_ms": _rounded_ms_or_none(
+                            _elapsed_ms(t_step0)
+                        ),
                         "dry_run": False,
                         "fallback": used_fallback,
                         "fallback_note": note,
@@ -4057,6 +4414,10 @@ def _run_agent_locked(
                         est_score=decision.expected_score,
                         pimc_ms=pimc_ms,
                         pimc_status=pimc_status,
+                        infer_ms=inference_ms,
+                        gamestate_rpc_ms=gamestate_rpc_ms,
+                        action_rpc_ms=action_rpc_ms,
+                        step_total_ms=_elapsed_ms(t_step0),
                     )
                     last_live_state = live_fields
                     if refusal_error is not None:
