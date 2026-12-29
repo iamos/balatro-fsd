@@ -226,7 +226,10 @@ python scripts\win11\setup_zero_shell.py
 `F10`(수동 재기동) 핫키와 헤더 드래그 이동을 지원합니다.
 `F10` 수동 실행은 repo에 `scripts\win11\sync_and_launch_live.ps1`가 있으면 detached WMI helper로
 그 런처를 호출해 최신 Release `.pt` 검증 다운로드/`SHA256SUMS.txt` sidecar 검증과 native/mod
-동기화를 거친 뒤 에이전트를 실행합니다. 런처 스크립트가 없는 경우에만 `launch_agent.vbs`/직접
+동기화를 거친 뒤 에이전트를 실행합니다. 런처는 HUD 설정의 `state_source`/`exporter_port`/
+`auto_restart`/`repeat_last_run`(또는 `no_repeat_last_run`)/`device`/`url`/`delay_ms`/`deck`/
+`stake`/`start_paused`/`auto_log_rotate`를 backward-compatible 선택 인자로 받아 에이전트
+명령에 동일하게 전달합니다. 런처 스크립트가 없는 경우에만 `launch_agent.vbs`/직접
 detached VBS fallback을 사용합니다. 자동 동기화 경로도 같은 런처를 사용합니다.
 `fsd_hud_config.json`의 `state_source`(미지정 시 `exporter`), `exporter_port`(미지정 시
 `47830`), `auto_restart`(미지정 시 `false`)는 직접 실행 경로와 자동 동기화 경로 모두에서

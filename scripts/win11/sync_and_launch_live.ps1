@@ -61,6 +61,14 @@ param(
     [string]$StateSource = "exporter",
     [ValidateRange(1, 65535)]
     [int]$ExporterPort = 47830,
+    [string]$Url = "http://127.0.0.1:12346",
+    [ValidateRange(0, 600000)]
+    [int]$DelayMs = 400,
+    [string]$Deck = "RED",
+    [string]$Stake = "WHITE",
+    [switch]$StartPaused,
+    [switch]$AutoLogRotate,
+    [switch]$NoAutoLogRotate,
     [switch]$NoLiveOverlapPimc,
     [switch]$SkipServerStart
 )
@@ -73,6 +81,13 @@ $script:NoAutoRestart = [bool]$NoAutoRestart
 $script:NoRepeatLastRun = [bool]$NoRepeatLastRun
 $script:StateSource = [string]$StateSource
 $script:ExporterPort = [int]$ExporterPort
+$script:Url = [string]$Url
+$script:DelayMs = [int]$DelayMs
+$script:Deck = [string]$Deck
+$script:Stake = [string]$Stake
+$script:StartPaused = [bool]$StartPaused
+$script:AutoLogRotate = [bool]$AutoLogRotate
+$script:NoAutoLogRotate = [bool]$NoAutoLogRotate
 $script:NoLiveOverlapPimc = [bool]$NoLiveOverlapPimc
 $script:SkipServerStart = [bool]$SkipServerStart
 $script:ReleaseTag = [string]$ReleaseTag
@@ -2089,6 +2104,8 @@ function Wait-NativeModUpdaterBackground {
         TimedOut = $false
         Stopped = $false
         StatusRefreshed = $false
+        Phase = ""
+        TerminalStatus = $false
         Handled = $false
         NativeReady = $false
         RestartRequired = $false
@@ -2118,6 +2135,9 @@ function Wait-NativeModUpdaterBackground {
                 $result.TimedOut = $true
                 Write-LiveLog "WARN" ("background native/mod updater pid=" + $ProcessId + " exceeded " + $TimeoutMs + "ms; stopping it before agent launch to avoid a native binary replacement race")
                 try {
+                    # Stop the updater parent; an orphaned cargo child cannot install
+                    # _native.pyd without this parent, and the existing native binary
+                    # is revalidated/restored from .bak below before launch.
                     Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
                     [void]$proc.WaitForExit(3000)
                     if (-not $proc.HasExited) {
@@ -2148,6 +2168,12 @@ function Wait-NativeModUpdaterBackground {
                     if ($statusSeq -gt $PreviousSeq) {
                         $result.StatusRefreshed = $true
                         $result.Handled = $true
+                        if ($status.PSObject.Properties.Name -contains "phase") {
+                            try { $result.Phase = ([string]$status.phase).ToLowerInvariant() } catch { $result.Phase = "" }
+                        }
+                        if (($result.Phase -eq "updated") -or ($result.Phase -eq "error") -or ($result.Phase -eq "idle")) {
+                            $result.TerminalStatus = $true
+                        }
                         if ($status.PSObject.Properties.Name -contains "message") {
                             $result.Message = [string]$status.message
                         }
@@ -2207,11 +2233,14 @@ function Build-AgentArguments {
     $agentArgs = @(
         $agentScript,
         "--checkpoint", $Checkpoint,
+        "--url", $script:Url,
         "--device", $DeviceName,
         "--auto-joker-reorder",
         "--use-ema",
         "--mode", "auto",
-        "--delay-ms", "400",
+        "--delay-ms", "$script:DelayMs",
+        "--deck", $script:Deck,
+        "--stake", $script:Stake,
         "--wait-for-server",
         "--exit-on-disconnect",
         "--state-source", $script:StateSource,
@@ -2234,6 +2263,14 @@ function Build-AgentArguments {
         }
     } else {
         $agentArgs += "--no-auto-restart"
+    }
+    if ($script:StartPaused) {
+        $agentArgs += "--start-paused"
+    }
+    if ($script:NoAutoLogRotate) {
+        $agentArgs += "--no-auto-log-rotate"
+    } elseif ($script:AutoLogRotate) {
+        $agentArgs += "--auto-log-rotate"
     }
     if ($HudDirectory) {
         $agentArgs += @("--hud-dir", $HudDirectory)
@@ -2359,7 +2396,7 @@ try {
                     Write-LiveLog "INFO" ("native/mod updater running in background pid=" + $backgroundUpdater.Pid + "; waiting up to " + $script:NativeUpdaterWaitTimeoutMs + "ms before agent launch to avoid native binary replacement race")
                     $backgroundWait = Wait-NativeModUpdaterBackground -Process $backgroundUpdater.Process -ProcessId $backgroundUpdater.Pid -StatusFile $backgroundUpdater.StatusFile -PreviousSeq $backgroundUpdater.PreviousSeq -TimeoutMs $script:NativeUpdaterWaitTimeoutMs
                     $updaterInfo.Handled = $true
-                    if ($backgroundWait.StatusRefreshed -and (-not $backgroundWait.TimedOut)) {
+                    if ($backgroundWait.StatusRefreshed -and $backgroundWait.TerminalStatus -and (-not $backgroundWait.TimedOut)) {
                         $updaterInfo.NativeReady = $backgroundWait.NativeReady
                         $updaterInfo.RestartRequired = $backgroundWait.RestartRequired
                         $updaterInfo.Message = $backgroundWait.Message
@@ -2374,6 +2411,9 @@ try {
                             if ($backgroundWait.TimedOut) {
                                 $updaterInfo.Message = "background updater timed out; using validated existing native binary"
                                 Write-LiveLog "WARN" ("background native/mod updater timed out after " + $script:NativeUpdaterWaitTimeoutMs + "ms and was stopped; continuing with validated existing native binary")
+                            } elseif ($backgroundWait.StatusRefreshed) {
+                                $updaterInfo.Message = "background updater ended without terminal status; using validated existing native binary"
+                                Write-LiveLog "WARN" ("background native/mod updater ended in non-terminal phase '" + $backgroundWait.Phase + "'; continuing with validated existing native binary")
                             } else {
                                 $updaterInfo.Message = "background updater did not report status; using validated existing native binary"
                                 Write-LiveLog "WARN" "background native/mod updater exited without refreshed status; continuing with validated existing native binary"

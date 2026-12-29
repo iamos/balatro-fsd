@@ -565,6 +565,50 @@ class Ps1LauncherDefaultsTest(unittest.TestCase):
         self.assertIn("$script:NoLiveOverlapPimc", fn)
         self.assertIn('$agentArgs += "--live-overlap-pimc"', fn)
 
+    def test_sync_ps1_forwards_agent_launch_config_fields(self) -> None:
+        sync_text = (
+            REPO / "scripts" / "win11" / "sync_and_launch_live.ps1"
+        ).read_text(encoding="utf-8")
+        _assert_ps_delimiters_balanced(sync_text)
+        for needle in (
+            '[string]$Url = "http://127.0.0.1:12346"',
+            "[ValidateRange(0, 600000)]",
+            "[int]$DelayMs = 400",
+            '[string]$Deck = "RED"',
+            '[string]$Stake = "WHITE"',
+            "[switch]$StartPaused",
+            "[switch]$AutoLogRotate",
+            "[switch]$NoAutoLogRotate",
+            "[switch]$NoRepeatLastRun",
+            "$script:Url = [string]$Url",
+            "$script:DelayMs = [int]$DelayMs",
+            "$script:Deck = [string]$Deck",
+            "$script:Stake = [string]$Stake",
+            "$script:StartPaused = [bool]$StartPaused",
+            "$script:AutoLogRotate = [bool]$AutoLogRotate",
+            "$script:NoAutoLogRotate = [bool]$NoAutoLogRotate",
+        ):
+            self.assertIn(needle, sync_text, needle)
+        fn = _extract_ps_function(sync_text, "Build-AgentArguments")
+        for needle in (
+            '"--url", $script:Url',
+            '"--delay-ms", "$script:DelayMs"',
+            '"--deck", $script:Deck',
+            '"--stake", $script:Stake',
+            "if ($script:StartPaused) {",
+            '$agentArgs += "--start-paused"',
+            "if ($script:NoAutoLogRotate) {",
+            '$agentArgs += "--no-auto-log-rotate"',
+            "} elseif ($script:AutoLogRotate) {",
+            '$agentArgs += "--auto-log-rotate"',
+            "if (-not $script:NoRepeatLastRun) {",
+            '$agentArgs += "--repeat-last-run"',
+        ):
+            self.assertIn(needle, fn, needle)
+        # Existing defaults preserve previous launcher behavior when flags are omitted.
+        self.assertIn('$agentArgs += "--auto-restart"', fn)
+        self.assertIn('$agentArgs += "--no-auto-restart"', fn)
+
     def test_setup_zero_shell_vbs_forwards_explicit_pacing_state_and_restart(self) -> None:
         setup_path = REPO / "scripts" / "win11" / "setup_zero_shell.py"
         spec = importlib.util.spec_from_file_location(

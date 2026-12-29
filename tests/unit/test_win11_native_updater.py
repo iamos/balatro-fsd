@@ -1536,6 +1536,44 @@ class ModLuaSyncTest(unittest.TestCase):
         self.assertEqual(saved["notice"], RESTART_NOTICE)
         self.assertEqual(saved["message"], nu.OFFLINE_FALLBACK_NOTICE)
 
+    def test_exception_after_lua_sync_preserves_error_restart_notice(self) -> None:
+        repo = self.tmp / "repo-exception-lua"
+        old_pe = _pe_bytes(extra=b"OLD")
+        _write_native(repo, old_pe)
+        _make_mods(repo)
+        hud_dir = self.tmp / "hud-exception-lua"
+        release = {
+            "tagName": "v-test-exception",
+            "publishedAt": "2026-01-01T00:00:00Z",
+            "assets": [],
+        }
+        with mock.patch.object(
+            nu, "sync_release_native", side_effect=RuntimeError("boom")
+        ):
+            result = nu.run_update(
+                repo,
+                hud_dir=hud_dir,
+                appdata=self.appdata,
+                release=release,
+                sync_mods_enabled=True,
+                allow_dev_build=False,
+                which=lambda _name: None,
+                now_fn=lambda: 2200.0,
+                sleep_fn=lambda _s: None,
+            )
+        self.assertEqual(result["phase"], "error")
+        self.assertEqual(result["outcome"], "error")
+        self.assertEqual(result["message"], "Update error: RuntimeError")
+        self.assertTrue(result["lua_changed"])
+        self.assertTrue(result["restart_required"])
+        self.assertEqual(result["notice"], RESTART_NOTICE)
+        saved = nu.read_status(hud_dir / nu.DEFAULT_STATUS_FILENAME)
+        assert saved is not None
+        self.assertEqual(saved["phase"], "error")
+        self.assertTrue(saved["restart_required"])
+        self.assertEqual(saved["notice"], RESTART_NOTICE)
+        self.assertEqual(saved["message"], "Update error: RuntimeError")
+
     def test_native_and_lua_update_sets_combined_restart_notice(self) -> None:
         repo = self.tmp / "repo-both"
         old_pe = _pe_bytes(extra=b"OLD")
@@ -2197,11 +2235,13 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             existing_block, "if ($backgroundUpdater.Started) {"
         )
         for needle in (
-            "if ($backgroundWait.TimedOut) {",
+            "if ($backgroundWait.StatusRefreshed -and $backgroundWait.TerminalStatus "
+            "-and (-not $backgroundWait.TimedOut)) {",
             "background updater timed out; using validated existing native binary",
             "background native/mod updater timed out after ",
             "and was stopped; continuing with validated existing native binary",
             "$updaterInfo.RestartRequired = $backgroundWait.RestartRequired",
+            "background native/mod updater ended in non-terminal phase",
             "background native/mod updater exited without refreshed status",
         ):
             self.assertIn(needle, started_block, needle)
@@ -2211,6 +2251,9 @@ class Win11UpdaterStaticIntegrationTest(unittest.TestCase):
             "PreviousSeq",
             "$statusSeq -gt $PreviousSeq",
             "StatusRefreshed = $true",
+            "TerminalStatus = $false",
+            "if (($result.Phase -eq \"updated\") -or ($result.Phase -eq \"error\") "
+            "-or ($result.Phase -eq \"idle\")) {",
             "NativeReady = [bool]$status.native_ready",
             "RestartRequired = [bool]$status.restart_required",
             "$proc.WaitForExit($TimeoutMs)",

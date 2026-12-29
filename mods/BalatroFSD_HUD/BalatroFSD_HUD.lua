@@ -1770,10 +1770,25 @@ local function configured_auto_restart(cfg)
     return false
 end
 
+local function configured_repeat_last_run(cfg)
+    if type(cfg) == "table" then
+        local no_repeat = normalize_bool_value(cfg.no_repeat_last_run)
+        if no_repeat ~= nil then
+            return no_repeat ~= true
+        end
+        local repeat_last_run = normalize_bool_value(cfg.repeat_last_run)
+        if repeat_last_run ~= nil then
+            return repeat_last_run == true
+        end
+    end
+    return true
+end
+
 HUD._normalize_bool_value = normalize_bool_value
 HUD._configured_state_source = configured_state_source
 HUD._configured_exporter_port = configured_exporter_port
 HUD._configured_auto_restart = configured_auto_restart
+HUD._configured_repeat_last_run = configured_repeat_last_run
 
 local function vbs_decode_codepoints(s)
     local out = {}
@@ -1970,16 +1985,62 @@ local function build_launcher_script_command(cfg, repo_win, script_path, mod_win
     local state_source = configured_state_source(cfg)
     local exporter_port = configured_exporter_port(cfg)
     local auto_restart = configured_auto_restart(cfg)
+    local repeat_last_run = configured_repeat_last_run(cfg)
+    local url = "http://127.0.0.1:12346"
+    local deck = "RED"
+    local stake = "WHITE"
+    local device = nil
+    local delay_ms = 400
+    if type(cfg) == "table" then
+        url = tostring(cfg.url or url)
+        deck = tostring(cfg.deck or deck)
+        stake = tostring(cfg.stake or stake)
+        delay_ms = math.floor(finite_number(cfg.delay_ms, 400, 0, 600000))
+        if type(cfg.device) == "string" then
+            local device_norm = cfg.device:gsub("^%s+", ""):gsub("%s+$", ""):lower()
+            if device_norm == "auto" or device_norm == "cpu" or device_norm == "cuda" then
+                device = device_norm
+            end
+        end
+    end
+    for _, text_value in ipairs({ url, deck, stake }) do
+        if not is_safe_win_arg(text_value) then
+            return nil
+        end
+    end
+    if device ~= nil and not is_safe_win_arg(device) then
+        return nil
+    end
     ps_args[#ps_args + 1] = "-StateSource"
     ps_args[#ps_args + 1] = win_quote(state_source)
     ps_args[#ps_args + 1] = "-ExporterPort"
     ps_args[#ps_args + 1] = string.format("%d", exporter_port)
-    if type(cfg) == "table" and type(cfg.device) == "string" then
-        local device = cfg.device:gsub("^%s+", ""):gsub("%s+$", ""):lower()
-        if device == "auto" or device == "cpu" or device == "cuda" then
-            ps_args[#ps_args + 1] = "-Device"
-            ps_args[#ps_args + 1] = win_quote(device)
-        end
+    ps_args[#ps_args + 1] = "-Url"
+    ps_args[#ps_args + 1] = win_quote(url)
+    if device ~= nil then
+        ps_args[#ps_args + 1] = "-Device"
+        ps_args[#ps_args + 1] = win_quote(device)
+    end
+    ps_args[#ps_args + 1] = "-DelayMs"
+    ps_args[#ps_args + 1] = string.format("%d", delay_ms)
+    ps_args[#ps_args + 1] = "-Deck"
+    ps_args[#ps_args + 1] = win_quote(deck)
+    ps_args[#ps_args + 1] = "-Stake"
+    ps_args[#ps_args + 1] = win_quote(stake)
+    if type(cfg) == "table" and cfg.start_paused == true then
+        ps_args[#ps_args + 1] = "-StartPaused"
+    end
+    local auto_log_rotate = nil
+    if type(cfg) == "table" then
+        auto_log_rotate = normalize_bool_value(cfg.auto_log_rotate)
+    end
+    if auto_log_rotate == true then
+        ps_args[#ps_args + 1] = "-AutoLogRotate"
+    elseif auto_log_rotate == false then
+        ps_args[#ps_args + 1] = "-NoAutoLogRotate"
+    end
+    if not repeat_last_run then
+        ps_args[#ps_args + 1] = "-NoRepeatLastRun"
     end
     local live_overlap = nil
     if type(cfg) == "table" then
@@ -2008,6 +2069,10 @@ local function launch_via_launcher_script(
     helper_file
 )
     local target_cmd = build_launcher_script_command(cfg, repo_win, script_path, mod_win)
+    if type(target_cmd) ~= "string" or #target_cmd == 0 then
+        append_launch_log(log_prefix .. " error: unsafe launcher arguments rejected")
+        return false
+    end
     local helper_dir = mod_win
     if #helper_dir == 0 then
         local temp_dir = nil
@@ -2159,7 +2224,9 @@ local function write_launch_vbs_from_config(
     end
     if auto_restart then
         args[#args + 1] = "--auto-restart"
-        args[#args + 1] = "--repeat-last-run"
+        if configured_repeat_last_run(cfg) then
+            args[#args + 1] = "--repeat-last-run"
+        end
     else
         args[#args + 1] = "--no-auto-restart"
     end
@@ -2364,12 +2431,21 @@ local function launch_agent(manual)
             extra = extra .. " --live-overlap-pimc"
         end
         if auto_restart then
-            extra = extra .. " --auto-restart --repeat-last-run"
+            if configured_repeat_last_run(cfg) then
+                extra = extra .. " --auto-restart --repeat-last-run"
+            else
+                extra = extra .. " --auto-restart"
+            end
         else
             extra = extra .. " --no-auto-restart"
         end
         if cfg.start_paused == true then
             extra = extra .. " --start-paused"
+        end
+        local auto_log_rotate = normalize_bool_value(cfg.auto_log_rotate)
+        if auto_log_rotate ~= nil then
+            extra = extra
+                .. (auto_log_rotate and " --auto-log-rotate" or " --no-auto-log-rotate")
         end
 
         local target_cmd = string.format(

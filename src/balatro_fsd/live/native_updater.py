@@ -2082,6 +2082,10 @@ def run_update(
             return emit("error", "Native binary missing")
         return emit("idle", "Up to date")
     except Exception as exc:  # noqa: BLE001 - never block agent launch
+        lua_changed = bool(state.get("lua_changed"))
+        native_updated = bool(state.get("native_updated"))
+        state["restart_required"] = bool(lua_changed or native_updated)
+        state["notice"] = restart_notice_for(lua_changed, native_updated)
         state["outcome"] = "error"
         return emit(
             "error",
